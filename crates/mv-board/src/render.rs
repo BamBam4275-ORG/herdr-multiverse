@@ -594,9 +594,10 @@ mod tests {
         );
         assert_ne!(colored, plain);
         // The Linux board-tab screenshot showed `[92m` / `[0m` as literal
-        // text with no ESC glyph: this crate emits the ESC byte (0x1b)
-        // in front of every SGR. If a pane then drops C0, the viewer
-        // prints the rest as text and visible_width undercounts.
+        // text with no ESC glyph. This crate does emit the ESC byte
+        // (0x1b) in front of every SGR; the fragments came from
+        // `watch::draw` handing those raw sequences to ratatui, which
+        // dropped the ESC and drew the rest (see `watch::sgr_text`).
         assert!(
             colored.iter().any(|line| line.contains('\u{1b}')),
             "colored render must include the ESC byte, not just [NNm: {colored:?}"

@@ -387,12 +387,48 @@ Why each one looks like this:
   `lend_interactive_to_workers = true` at the top of the config. With
   that set, Builder and Nexus share one budget.
 
-`multiverse add <path>` and `multiverse new <name>` write a starting chain
-table for a new project along these lines. They follow the same vendor
-preferences and always leave out the interactive seat. They also apply
-one rule this set does not: when Seer would lead on Critic's vendor,
-they move Seer's first seat from another vendor to the front of its
-chain and say so in a `# seer:` comment.
+### What `multiverse add` and `multiverse new` write
+
+`multiverse add <path>` and `multiverse new <name>` write the same
+recommended set as `onboard`, built by the same code, so all three write
+identical chains for the same seats. Only seats you have are named:
+
+- A seat goes in when it is available, its kind has a model for the role,
+  and its `roles_allowed` admits the role. The interactive seat is left
+  out unless `lend_interactive_to_workers = true`.
+- Each role lists its seats in the vendor order shown above. A role with
+  none of its recommended vendors falls back to every eligible seat,
+  cloud seats first.
+- Critic and Artisan lead on a seat off Builder's vendor when one exists;
+  if none does, a `# critic:` or `# artisan:` comment says so.
+- A local seat goes last, and only into Scout and Archivist. Council
+  takes one seat per vendor.
+- Nexus names the interactive seat.
+
+This replaced an older vendor-family order inherited from the Python CLI
+(card `20261123-b-4700bb`). For example, with a ChatGPT seat `seat-a`, a
+Grok seat `seat-b`, Claude only on the interactive seat `seat-i`, and
+every role having a model for all three kinds, `add` writes:
+
+```toml
+# Recommended set: critic off builder's vendor, artisan off the house vendor (builder's lead), read-only roles on the cheap seat first, local only last in scout and archivist.
+nexus = ["seat-i"]
+builder = ["seat-a"]
+seer = ["seat-a"]
+critic = ["seat-b", "seat-a"]
+artisan = ["seat-b", "seat-a"]
+scout = ["seat-b"]
+archivist = ["seat-b", "seat-a"]
+watcher = ["seat-a"]
+council = ["seat-a", "seat-b"]
+```
+
+To reorder a chain, edit that role's array under
+`[projects.<name>.chains]` in `config.toml`: the first entry leads, so
+move the seat you want first to the front (for the example, change
+Archivist to `["seat-a", "seat-b"]` to lead it on ChatGPT). You can also override one project's chains in its
+`.multiverse/roster.toml`, as described next. Run `multiverse check`
+afterwards to see which seat each role would pick.
 
 ### Editing chains
 
@@ -412,9 +448,8 @@ chain and say so in a `# seer:` comment.
   shows which seat each role would pick right now.
 
 <!-- source: crates/mv-cli/src/commands/onboard.rs (RECOMMENDED, CHAIN_RULES,
-recommended_chains), crates/mv-cli/src/commands/add.rs (lead_vendor_family,
-no_local, chain_lines, lead_differs_from), crates/mv-engine/src/selector.rs
-(should_stop),
+recommended_chains, recommended_chain_lines), crates/mv-cli/src/commands/add.rs
+(register), crates/mv-engine/src/selector.rs (should_stop),
 crates/mv-cli/src/commands/check.rs (default_on_exhausted),
 config.example.toml (Projects and account chains, roster overrides) -->
 

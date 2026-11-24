@@ -156,8 +156,10 @@ use clap::ArgMatches;
 use mv_config::load::{Config, Project};
 use mv_engine::fleet_start::FleetState;
 use mv_engine::mv_herdr::argv as herdr_argv;
+use mv_engine::mv_herdr::envelope::AgentState;
 use mv_engine::runner::{
-    deliver_heartbeat, dialog_or_menu_reason, Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing,
+    attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason, Heartbeat,
+    Herdr, ProcessHerdr, RunnerError, Timing,
 };
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::tasks::{
@@ -1251,6 +1253,189 @@ fn stall_wake_notes(
     vec![format!("{label}: {}", woke_ids.join(", "))]
 }
 
+/// One AWAITING dispatch whose pane was parked on a trust dialog and is
+/// now an idle composer (card `20261122-b-19f279`). `sent` is true only
+/// when this pass actually handed the brief to the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrustRedeliver {
+    pub task_id: String,
+    pub pane: String,
+    pub sent: bool,
+}
+
+const TRUST_DIALOG_EVIDENCE: &str = "reason: needs-attention:trust-dialog";
+const TRUST_DIALOG_REASON: &str = "trust dialog";
+
+/// Re-deliver a brief that dispatch never sent because readiness ran out
+/// while the pane was still on a folder-trust dialog. Candidates:
+/// `event=dispatch`, no `event=started`, evidence tagged
+/// `needs-attention:trust-dialog`, a live pane that no longer shows that
+/// dialog and is idle at a composer. At most once per task: a successful
+/// send appends `event=started`, so a later pass never matches. `apply`
+/// is the pass's write mode (`sweep` without `--dry-run`, `tasks
+/// --reconcile` without `--read-only`); a read-only pass still names the
+/// candidate (`sent: false`) so the caller can report "would re-deliver".
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn redeliver_cleared_trust_dialogs(
+    root: &Path,
+    tasks: &[SweepTask],
+    live: Option<&[LiveAgentStatus]>,
+    config: Option<&Config>,
+    apply: bool,
+    only_task: Option<&str>,
+    herdr: &mut impl Herdr,
+    timing: &Timing,
+) -> Vec<TrustRedeliver> {
+    let Some(live) = live else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    for task in tasks {
+        if let Some(only) = only_task {
+            if task.task_id != only {
+                continue;
+            }
+        }
+        if !trust_redeliver_candidate(root, task, live) {
+            continue;
+        }
+        let pane = task.pane.as_deref().expect("candidate required a pane");
+        let agent = task.agent.as_deref().expect("candidate required an agent");
+        let kind = account_kind(config, task.account.as_deref());
+        let Some(text) = read_pane_visible(herdr, pane) else {
+            continue;
+        };
+        if attention_reason(&text) == Some(TRUST_DIALOG_REASON)
+            || dialog_or_menu_reason(&text, kind).is_some()
+        {
+            continue;
+        }
+        let Some(brief) = task_brief_path(root, task) else {
+            continue;
+        };
+        if !apply {
+            actions.push(TrustRedeliver {
+                task_id: task.task_id.clone(),
+                pane: pane.to_string(),
+                sent: false,
+            });
+            continue;
+        }
+        let prompt = dispatch_brief_prompt(&brief);
+        if let Ok(()) = deliver_prompt_to(herdr, agent, pane, &prompt, kind, 0, timing) {
+            let when = mv_core::time::now_stamp();
+            let line = format!("{when}\tevent=started\ttask={}\tpane={pane}", task.task_id);
+            let _ = mv_state::log::ProjectLog::new(root).append(&line);
+            actions.push(TrustRedeliver {
+                task_id: task.task_id.clone(),
+                pane: pane.to_string(),
+                sent: true,
+            });
+        }
+    }
+    actions
+}
+
+/// Sweep / `tasks --reconcile` summary fragment. A write pass names only
+/// the tasks whose brief actually went out; a dry-run / `--read-only`
+/// pass names every candidate as "would re-deliver".
+pub(crate) fn trust_redeliver_notes(actions: &[TrustRedeliver], dry_run: bool) -> Vec<String> {
+    let mut ids: Vec<&str> = actions
+        .iter()
+        .filter(|action| dry_run || action.sent)
+        .map(|action| action.task_id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    ids.sort_unstable();
+    let label = if dry_run {
+        "would re-deliver"
+    } else {
+        "re-delivered"
+    };
+    vec![format!("{label}: {}", ids.join(", "))]
+}
+
+fn trust_redeliver_candidate(root: &Path, task: &SweepTask, live: &[LiveAgentStatus]) -> bool {
+    if task.recorded || task.started_at.is_some() || task.file_status.is_some() {
+        return false;
+    }
+    if task.dispatched_at.is_none() {
+        return false;
+    }
+    let Some(pane) = task.pane.as_deref() else {
+        return false;
+    };
+    let Some(agent) = task.agent.as_deref() else {
+        return false;
+    };
+    if !trust_dialog_evidence(root, &task.task_id) {
+        return false;
+    }
+    live.iter().any(|current| {
+        current.pane_id == pane
+            && current.name.as_deref() == Some(agent)
+            && current.status.is_some_and(AgentState::is_ready_for_input)
+    })
+}
+
+fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
+    let path = root
+        .join(".multiverse/evidence")
+        .join(format!("{task_id}-failed-to-start.txt"));
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        text.lines()
+            .next()
+            .is_some_and(|line| line.trim() == TRUST_DIALOG_EVIDENCE)
+    })
+}
+
+fn task_brief_path(root: &Path, task: &SweepTask) -> Option<PathBuf> {
+    let lane = lane_task_id(task);
+    let worktree = root
+        .join(".multiverse/worktrees")
+        .join(lane)
+        .join(".multiverse/tasks")
+        .join(&task.task_id)
+        .join("brief.md");
+    if worktree.is_file() {
+        return Some(worktree);
+    }
+    let main = root
+        .join(".multiverse/tasks")
+        .join(&task.task_id)
+        .join("brief.md");
+    main.is_file().then_some(main)
+}
+
+fn dispatch_brief_prompt(brief: &Path) -> String {
+    format!(
+        "Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
+        brief.display(),
+        brief.with_file_name("result.md").display(),
+        brief.with_file_name("status").display(),
+    )
+}
+
+fn account_kind<'a>(config: Option<&'a Config>, account: Option<&str>) -> &'a str {
+    config
+        .and_then(|config| account.and_then(|name| config.accounts.get(name)))
+        .map(|account| account.kind.as_str())
+        .unwrap_or("")
+}
+
+fn read_pane_visible(herdr: &mut impl Herdr, pane: &str) -> Option<String> {
+    let result = herdr
+        .call(
+            &herdr_argv::pane_read(pane, Some("visible"), None),
+            StdDuration::from_secs(30),
+        )
+        .ok()?;
+    let text = result.stdout;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn run_with(
     args: &ArgMatches,
     agents: &mut impl AgentPanes,
@@ -1428,6 +1613,21 @@ fn run_with(
                 .collect();
             notes.push(format!("awaiting, partial result: {}", named.join(", ")));
         }
+        // Card `20261122-b-19f279`: an AWAITING dispatch whose pane was
+        // still on a trust dialog when readiness ran out never got its
+        // brief. Once that pane is idle at a composer, this pass sends it
+        // once (or reports "would re-deliver" under `--dry-run`).
+        let redelivered = redeliver_cleared_trust_dialogs(
+            path,
+            &tasks,
+            live.as_deref(),
+            Some(&config),
+            !dry_run,
+            None,
+            herdr,
+            &timing,
+        );
+        notes.extend(trust_redeliver_notes(&redelivered, dry_run));
         // Card `20261102-b-b4ede0`: the three one-shot claim-then-act
         // nudges ([`mv_engine::sweep_nudges`]'s own module doc comment has
         // the full narrowing list) — a halted fleet forces `apply=false`
@@ -1453,9 +1653,23 @@ fn run_with(
         // elapsed time. `sweep_nudges::run`'s own `elapsed_since` now
         // computes each task's overlap against its own window instead (see
         // that module's doc comment) — see this task's result.md.
+        // A task this pass just re-delivered is no longer waiting on a
+        // human; the live snapshot still shows it idle, so drop it from
+        // the nudge set rather than finish-nudging a brief that just
+        // landed (card `20261122-b-19f279`).
+        let redelivered_ids: HashSet<&str> = redelivered
+            .iter()
+            .filter(|action| action.sent)
+            .map(|action| action.task_id.as_str())
+            .collect();
+        let nudge_tasks: Vec<SweepTask> = tasks
+            .iter()
+            .filter(|task| !redelivered_ids.contains(task.task_id.as_str()))
+            .cloned()
+            .collect();
         let nudges = mv_engine::sweep_nudges::run(
             path,
-            &tasks,
+            &nudge_tasks,
             &config,
             nudges_apply,
             now,
@@ -5111,5 +5325,224 @@ mod tests {
         // Plain sweep, --tick, --tick --dry-run, then --tick while halted.
         // apply is true whenever the pass is not a dry-run.
         assert_eq!(calls, [true, true, false, true]);
+    }
+
+    // --- Card `20261122-b-19f279`: re-deliver a brief once a trust
+    // dialog that blocked dispatch has been cleared. ---
+
+    const TRUST_DIALOG_PANE: &str = "Do you trust the contents of this directory? y/n";
+    const IDLE_COMPOSER: &str = "Ready >\n";
+    const REDELIVER_TASK: &str = "20261122-builder-aaaaaa";
+    const REDELIVER_AGENT: &str = "sandbox-buil-gk";
+
+    fn trust_redeliver_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let task_dir = root.join(".multiverse/tasks").join(REDELIVER_TASK);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::create_dir_all(root.join(".multiverse/evidence")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-11-22T00:00:00+00:00\tevent=dispatch\ttask={REDELIVER_TASK}\t\
+                 role=builder\taccount=grok-main\tagent={REDELIVER_AGENT}\t\
+                 branch=multiverse/{REDELIVER_TASK}\n\
+                 2026-11-22T00:00:01+00:00\tevent=pane\ttask={REDELIVER_TASK}\tpane=w1:p1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".multiverse/evidence")
+                .join(format!("{REDELIVER_TASK}-failed-to-start.txt")),
+            "reason: needs-attention:trust-dialog\nagent list entry:\n<none>\n",
+        )
+        .unwrap();
+        std::fs::write(task_dir.join("brief.md"), "# Task\nDo the thing.\n").unwrap();
+        (dir, root)
+    }
+
+    fn idle_trust_live() -> Vec<LiveAgentStatus> {
+        vec![LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: Some(REDELIVER_AGENT.into()),
+            status: Some(mv_engine::mv_herdr::envelope::AgentState::Idle),
+        }]
+    }
+
+    fn zero_timing() -> Timing {
+        Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::ZERO,
+            poll: Duration::ZERO,
+        }
+    }
+
+    /// Scripted Herdr for the re-delivery proof: an idle composer (or a
+    /// still-up trust dialog) on `pane read`, and a prompt that lands by
+    /// flipping the agent to `working` with the brief gone from the pane.
+    struct RedeliverFake {
+        pane_text: String,
+        prompts: Vec<String>,
+        seq: u64,
+        status: &'static str,
+    }
+
+    impl RedeliverFake {
+        fn idle() -> Self {
+            Self {
+                pane_text: IDLE_COMPOSER.into(),
+                prompts: Vec::new(),
+                seq: 1,
+                status: "idle",
+            }
+        }
+
+        fn dialog() -> Self {
+            Self {
+                pane_text: TRUST_DIALOG_PANE.into(),
+                prompts: Vec::new(),
+                seq: 1,
+                status: "idle",
+            }
+        }
+    }
+
+    impl Herdr for RedeliverFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("pane", "read") | ("agent", "read") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: self.pane_text.clone(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                }),
+                ("agent", "prompt") => {
+                    self.prompts.push(command.argv[4].clone());
+                    self.seq += 1;
+                    self.status = "working";
+                    self.pane_text = "working on the brief\n".into();
+                    Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: Some(json!({"result": {}})),
+                        protocol_error: None,
+                    })
+                }
+                ("agent", "get") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(json!({"result": {"agent": {
+                        "name": REDELIVER_AGENT,
+                        "pane_id": "w1:p1",
+                        "agent_status": self.status,
+                        "state_change_seq": self.seq,
+                    }}})),
+                    protocol_error: None,
+                }),
+                other => panic!("unexpected Herdr call {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn redeliver_cleared_trust_dialog_sends_the_brief_once_and_appends_started() {
+        let (_dir, root) = trust_redeliver_fixture();
+        let live = idle_trust_live();
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let mut herdr = RedeliverFake::idle();
+        let first = redeliver_cleared_trust_dialogs(
+            &root,
+            &tasks,
+            Some(&live),
+            None,
+            true,
+            None,
+            &mut herdr,
+            &zero_timing(),
+        );
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].sent, "{first:?}");
+        assert_eq!(herdr.prompts.len(), 1, "{:?}", herdr.prompts);
+        assert!(
+            herdr.prompts[0].contains("brief.md"),
+            "{}",
+            herdr.prompts[0]
+        );
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains(&format!("event=started\ttask={REDELIVER_TASK}\tpane=w1:p1")),
+            "{log}"
+        );
+
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let again = redeliver_cleared_trust_dialogs(
+            &root,
+            &tasks,
+            Some(&live),
+            None,
+            true,
+            None,
+            &mut herdr,
+            &zero_timing(),
+        );
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(herdr.prompts.len(), 1, "second pass must not re-send");
+    }
+
+    #[test]
+    fn redeliver_cleared_trust_dialog_sends_nothing_while_the_dialog_still_shows() {
+        let (_dir, root) = trust_redeliver_fixture();
+        let live = idle_trust_live();
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let mut herdr = RedeliverFake::dialog();
+        let actions = redeliver_cleared_trust_dialogs(
+            &root,
+            &tasks,
+            Some(&live),
+            None,
+            true,
+            None,
+            &mut herdr,
+            &zero_timing(),
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(herdr.prompts.is_empty(), "{:?}", herdr.prompts);
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(!log.contains("event=started"), "{log}");
+    }
+
+    #[test]
+    fn redeliver_cleared_trust_dialog_read_only_pass_reports_would_re_deliver() {
+        let (_dir, root) = trust_redeliver_fixture();
+        let live = idle_trust_live();
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let mut herdr = RedeliverFake::idle();
+        let actions = redeliver_cleared_trust_dialogs(
+            &root,
+            &tasks,
+            Some(&live),
+            None,
+            false,
+            None,
+            &mut herdr,
+            &zero_timing(),
+        );
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(!actions[0].sent, "{actions:?}");
+        assert!(herdr.prompts.is_empty(), "{:?}", herdr.prompts);
+        let notes = trust_redeliver_notes(&actions, true);
+        assert_eq!(notes, [format!("would re-deliver: {REDELIVER_TASK}")]);
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(!log.contains("event=started"), "{log}");
     }
 }

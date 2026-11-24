@@ -7,8 +7,19 @@ use scale_support::{
     prune_archive_candidate_workload, prune_real_removal_workload, prune_workload, History,
 };
 
+/// Card `20261124-b-831813`: every prune below reads the cwd override,
+/// never the host's own `lsof`/`ps` probe, which timed out under
+/// full-suite load and kept lanes `prune_real_removal_workload` asserts
+/// were removed. No workload here holds a lane. Edition 2021: `set_var`
+/// is safe, and it runs once, before either test spawns anything.
+fn no_host_cwd_probe() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var(mv_state::worktrees::CWD_PROBE_OVERRIDE_ENV, "none"));
+}
+
 #[test]
 fn synthetic_history_preserves_state_read_contracts() {
+    no_host_cwd_probe();
     let history = History::new(1_000, 50);
     history_workloads(&history);
     prune_workload(&history, 2);
@@ -30,6 +41,7 @@ fn synthetic_history_preserves_state_read_contracts() {
 
 #[test]
 fn release_scale_budgets() {
+    no_host_cwd_probe();
     if std::env::var("MV_STATE_SCALE").as_deref() != Ok("1") {
         eprintln!("set MV_STATE_SCALE=1 and use --release to run scale budgets");
         return;

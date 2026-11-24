@@ -307,7 +307,6 @@ mod tests {
     use super::*;
     use mv_state::seatstate_store::SeatMap;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     /// Serializes this module's own `HERDR_BIN_PATH` mutations. No other
     /// test in this crate's test binary sets that env var directly (the
@@ -350,24 +349,25 @@ mod tests {
     /// `dispatch.rs`'s `live_agent_statuses`); this proves that bound is
     /// really applied for one of the two (`live_seat_open_counts` is the
     /// identical one-line fix against the same `agent_list()` call, not
-    /// separately proven here). A fake Herdr that sleeps 25s — comfortably
-    /// longer than the 10s bound, comfortably shorter than letting a
-    /// reverted fix run out its full 30s default — lets this fail fast and
-    /// distinctly on revert rather than hang: either the call returns
-    /// (fail-open `None`) near the 10s mark, or the assertion below
-    /// catches a ~25s completion instead.
+    /// separately proven here). A fake Herdr that sleeps 25s — longer than
+    /// the 10s bound, shorter than a reverted fix's full 30s default —
+    /// then lists one agent on this seat. Card `20261123-b-c2b3f1`: the
+    /// proof is the answer, not the elapsed time (a loaded host can stretch
+    /// either): the 10s bound kills the fake before it answers, so the
+    /// count is unknown (`None`); a reverted fix waits it out and counts
+    /// the agent (`Some(1)`).
     #[test]
     fn live_open_count_times_out_well_before_the_30s_default() {
         let _lock = HERDR_BIN_PATH_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let previous = std::env::var("HERDR_BIN_PATH").ok();
-        let script = fake_herdr_script("sleep 25");
+        let script = fake_herdr_script(
+            "sleep 25\nprintf '%s' '{\"result\": {\"agents\": [{\"name\": \"w-probe-seat\"}]}}'",
+        );
         std::env::set_var("HERDR_BIN_PATH", &script);
 
-        let start = Instant::now();
         let result = live_open_count("probe-seat");
-        let elapsed = start.elapsed();
 
         std::fs::remove_file(&script).ok();
         match previous {
@@ -375,10 +375,10 @@ mod tests {
             None => std::env::remove_var("HERDR_BIN_PATH"),
         }
 
-        assert_eq!(result, None, "a timed-out probe must fail open to unknown");
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "took {elapsed:?}; a listing call must not wait anywhere near the 30s default"
+        assert_eq!(
+            result, None,
+            "the listing call must give up at its 10s bound, before the fake answers at 25s \
+             (a count here means it waited toward the 30s default)"
         );
     }
 

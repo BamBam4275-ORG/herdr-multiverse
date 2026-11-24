@@ -17,7 +17,7 @@ excluded. Paths, timestamps, generated ids and the intentional role rename
 are normalized; task ids retain distinct per-sequence identities. Existing
 accepted dry-run rendering exceptions remain limited to dry-run reports.
 Herdr calls stay ordered; only the documented prompt-polling, repeated
-read-only polls, start-roster, cd-quoting, launch-command-quoting,
+read-only polls, start-roster, cd-quoting, launch-command-quoting/launch.sh,
 dispatcher-env-propagation, workers' stalled-pane read, and reseed's extra
 pane lookup allowlist below is folded. Council calls are compared in order
 within each seat and within the non-seat stream, allowing concurrent seats
@@ -542,12 +542,23 @@ def _register_task_ids(sandbox: Sandbox, task_ids: dict[str, str]) -> None:
                     sandbox.paths.add(task, token)
 
 
-def _read_calls(path: Path, paths) -> list[list[str]]:
+def _read_calls(path: Path, paths, *, rust: bool = False) -> list[list[str]]:
     """Every Herdr call this step made, in order, each argv normalized."""
     if not path.exists():
         return []
-    return [[normalize_text(arg, paths) for arg in json.loads(line)]
-            for line in path.read_text().splitlines()]
+    calls = []
+    for line in path.read_text().splitlines():
+        call = json.loads(line)
+        # Resolve launch.sh before path placeholders and sandbox cleanup make
+        # its contents inaccessible. Keep other calls for the ordered allowlist.
+        if rust and len(call) == 4 and call[:2] == ["pane", "run"]:
+            match = _CD_PATH_RE.match(call[3])
+            if match and call[3][match.end():].startswith(" && . "):
+                cwd = shlex.split(match.group(1))[0]
+                tail = _normalize_pane_run_tail(call[3][match.end():], rust=True, cwd=cwd)
+                call = call[:3] + [call[3][:match.end()] + tail]
+        calls.append([normalize_text(arg, paths) for arg in call])
+    return calls
 
 
 _TABLE_CELL_RE = re.compile(r"(?<!\S)(\S+)( +)(?=\S|$)")
@@ -745,7 +756,7 @@ def run_sequence(
         except (OSError, subprocess.TimeoutExpired) as exc:
             outcomes.append(StepOutcome(
                 argv, None, "", "", error=f"could not run: {exc}", probe=action.probe,
-                herdr_calls=_read_calls(calls_path, sandbox.paths),
+                herdr_calls=_read_calls(calls_path, sandbox.paths, rust=impl == "rust"),
             ))
             continue
 
@@ -755,7 +766,7 @@ def run_sequence(
                 captures[action.capture_name] = match.group(1)
 
         _register_task_ids(sandbox, task_ids)
-        herdr_calls = _read_calls(calls_path, sandbox.paths)
+        herdr_calls = _read_calls(calls_path, sandbox.paths, rust=impl == "rust")
 
         outcomes.append(StepOutcome(
             argv,
@@ -1010,21 +1021,59 @@ def _is_pane_watch_read(call: list[str]) -> bool:
 # the value quoted, the same way `quote_command_words` builds it.
 _QUOTED_WORD = r"(?:[A-Za-z_]\w*=)?'(?:[^']|'\"'\"')*'"
 _QUOTED_TAIL_RE = re.compile(r"^" + _QUOTED_WORD + r"(?: " + _QUOTED_WORD + r")*$")
+_LAUNCH_LINE = " && <launch-line>"
 
 
-def _normalize_pane_run_tail(rest: str) -> str:
+def _normalize_pane_run_tail(rest: str, *, rust: bool = False, cwd: str = "") -> str:
     """Unquote a `cd ... && <tail>` tail to a plain space join, but only
     when `rest` is *exactly* `" && "` followed by nothing but a sequence of
     fully-quoted words end to end — so a genuinely different tail (extra
     text, stray whitespace, a tail that was never quoted at all) is left
-    untouched and still compares byte-strict.
+    untouched and still compares byte-strict. Card 20261124-b-a2fcca extends
+    class E to Rust's exact `. <path>/launch.sh` command-route wrapper: read
+    its full launch line, retaining any changed cd or command. An unreadable
+    script gets a marker, paired only with its corresponding oracle call.
     """
     if not rest.startswith(" && "):
         return rest
+    if rust and rest.startswith(" && . "):
+        match = _CD_PATH_RE.fullmatch("cd " + rest[6:])
+        if match:
+            path = Path(shlex.split(match.group(1))[0])
+            if path.name == "launch.sh":
+                try:
+                    line = path.read_text().removesuffix("\n")
+                except (OSError, UnicodeError):
+                    return _LAUNCH_LINE
+                launch_cd = _CD_PATH_RE.match(line)
+                if launch_cd and shlex.split(launch_cd.group(1))[0] == cwd:
+                    rest = line[launch_cd.end():]
+                else:
+                    rest = " && " + line
     body = rest[4:]
     if _QUOTED_TAIL_RE.fullmatch(body):
         return " && " + " ".join(shlex.split(body))
     return rest
+
+
+def _fold_launch_fallbacks(python: list[list[str]], rust: list[list[str]]) -> list[list[str]]:
+    """Fold only the paired oracle tail for an unreadable Rust launch.sh.
+
+    Call count, order, pane and cd remain strict. Command contents cannot be
+    checked in this fallback; readable scripts always compare their contents.
+    """
+    out = list(python)
+    if len(python) != len(rust):
+        return out
+    for i, (p, r) in enumerate(zip(python, rust)):
+        if len(p) != 4 or len(r) != 4 or p[:2] != ["pane", "run"] or p[:3] != r[:3]:
+            continue
+        match = _CD_PATH_RE.match(r[3])
+        if match and r[3][match.end():] == _LAUNCH_LINE:
+            prefix = r[3][:match.end()] + " && "
+            if p[3].startswith(prefix) and len(p[3]) > len(prefix):
+                out[i] = p[:3] + [r[3]]
+    return out
 
 
 def normalize_herdr_calls(calls: list[list[str]], argv: list[str], *, rust: bool,
@@ -1045,7 +1094,9 @@ def normalize_herdr_calls(calls: list[list[str]], argv: list[str], *, rust: bool
        launch-command tail fully composed of `runner.rs::quote`d words
        (card 20261116-b-9dbf0d class E) compares by its shlex tokens instead
        of by its quoting; anything else after the cd word, including a bare
-       (unquoted) tail, is untouched and stays byte-strict.
+       (unquoted) tail, is untouched and stays byte-strict. Rust's sourced
+       launch.sh (card 20261124-b-a2fcca) compares by its contents when
+       readable; otherwise only the paired oracle tail folds to <launch-line>.
     4. Host load changes counts of identical consecutive read-only polls.
        Fold each run to one on both sides, in every command. Only exact
        agent-list/get and visible agent/pane reads qualify; writes, other
@@ -1124,7 +1175,7 @@ def normalize_herdr_calls(calls: list[list[str]], argv: list[str], *, rust: bool
             match = _CD_PATH_RE.match(call[3])
             if match:
                 path = shlex.split(match.group(1))[0]
-                rest = _normalize_pane_run_tail(call[3][match.end():])
+                rest = _normalize_pane_run_tail(call[3][match.end():], rust=rust, cwd=path)
                 call = call[:3] + ["cd " + shlex.quote(path) + rest]
         out.append(call)
         if len(call) == 4 and call[:2] == ["agent", "rename"]:
@@ -1260,6 +1311,15 @@ def compare(py_run: SequenceRun, rs_run: SequenceRun) -> list[str]:
         normalize_calls = normalize_council_calls if p.argv[:1] == ["council"] else normalize_herdr_calls
         p_calls = normalize_calls(p_calls, p.argv, rust=False, bindings=p_bindings)
         r_calls = normalize_calls(r.herdr_calls, p.argv, rust=True, bindings=r_bindings)
+        if p.argv[:1] == ["council"]:
+            p_global, p_seats = p_calls
+            r_global, r_seats = r_calls
+            p_calls = (_fold_launch_fallbacks(p_global, r_global), {
+                seat: _fold_launch_fallbacks(calls, r_seats.get(seat, []))
+                for seat, calls in p_seats.items()
+            })
+        else:
+            p_calls = _fold_launch_fallbacks(p_calls, r_calls)
         if p_calls != r_calls:
             diffs.append(f"{label}: herdr calls mismatch python={p_calls!r} rust={r_calls!r}")
         if p.error or r.error:

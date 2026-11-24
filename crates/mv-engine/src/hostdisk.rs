@@ -1858,7 +1858,6 @@ mod tests {
         }
         let now = mv_core::time::now_utc();
         let mut open_calls = 0usize;
-        let started = Instant::now();
         let lines = stale_temp_report_with(
             &config,
             &BTreeMap::new(),
@@ -1874,11 +1873,8 @@ mod tests {
             },
             Duration::from_millis(100),
         );
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(800),
-            "slow tree ran past the budget: {elapsed:?} open_calls={open_calls}"
-        );
+        // Card `20261123-b-c2b3f1`: the budget is proved by how many slow
+        // probes ran, not by an elapsed-time bound a loaded host stretches.
         assert!(
             open_calls < 4,
             "budget must stop before every candidate is probed: open_calls={open_calls}"

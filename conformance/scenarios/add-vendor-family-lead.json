@@ -1,6 +1,6 @@
 {
   "id": "add-vendor-family-lead",
-  "description": "`add --dry-run` leads Critic on a vendor other than Builder's (`cli.py` `_cmd_add_locked` rules 1-3). Two vendors; Builder has only chatgpt so its lead is chatgpt, Critic prefers chatgpt too and is forced onto grok, Seer then moves off grok. Chains use current role keys. Writes nothing.",
+  "description": "Intentional Rust-only difference from the frozen Python oracle (card 20261123-b-4700bb): `add --dry-run` now writes `onboard`'s recommended chain set instead of `cli.py` `_cmd_add_locked`'s vendor-family order, so `--impl python` is expected to fail this scenario. Two vendors; Builder has only chatgpt so its lead is chatgpt, and Critic (recommended chatgpt then grok) leads off Builder's vendor onto grok. Seer's recommended vendors are chatgpt then claude, so it keeps only the chatgpt seat and is no longer moved off Critic's lead (no `# seer:` comment). Chains use current role keys. Writes nothing.",
   "dirs": {
     "codex-home": {},
     "grok-home": {}
@@ -28,10 +28,13 @@
         "stdout_contains": [
           "Would append to <STATE_DIR>/config.toml:",
           "[projects.newrepo.chains]",
+          "# Recommended set: critic off builder's vendor",
           "builder = [\"zz-chatgpt\"]",
-          "critic = [\"aa-grok\", \"zz-chatgpt\"]",
-          "seer = [\"zz-chatgpt\", \"aa-grok\"]",
-          "leads on a vendor other than builder's",
+          "seer = [\"zz-chatgpt\"]\n",
+          "critic = [\"aa-grok\", \"zz-chatgpt\"]"
+        ],
+        "stdout_not_contains": [
+          "# seer:",
           "moved off grok"
         ]
       }

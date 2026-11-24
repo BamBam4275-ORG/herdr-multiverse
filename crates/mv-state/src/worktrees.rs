@@ -4,14 +4,28 @@
 //! A removed lane's branch is reclaimed with `-d` only after its outcome is
 //! recorded and its tip is reachable from HEAD; forced unrecorded removal
 //! retains the branch.
+//!
+//! An unmerged branch is archived (moved to `refs/multiverse/archive/<task>`,
+//! never deleted) only with archive authority: its patches already landed on
+//! HEAD (patch-id), a completed Scout/Seer `retire` sidecar names its exact
+//! tip, or `refs/multiverse/archive/<task>` already holds exactly that tip —
+//! nothing is lost by retiring a branch its archive ref already preserves. An
+//! archive ref at any other commit refuses, naming both commits.
+//!
+//! A registered lane whose owner branch no longer exists is branchless:
+//! `prune` checks it against the worktree's own last commit (its `HEAD`
+//! reflog), rescues its state, removes the checkout, and reports the branch
+//! as already retired. That last commit must still be on some ref.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mv_config::load::{resolve_home_dir, SecretsScan};
@@ -782,6 +796,36 @@ fn ancestor(root: &Path, tip: &str) -> Result<bool> {
     }
 }
 
+/// Whether a branchless lane (see [`Worktrees::clean_lane`]) differs from
+/// `last`, its own last commit: its index against `last`, then its working
+/// tree against that index and any untracked file. With an unborn `HEAD`,
+/// `git status` lists every tracked file as a staged addition (`A `), so
+/// only a second column or an untracked/ignored marker counts there.
+/// `skip_state` passes over `.multiverse` itself, the same exemption
+/// `remove_lane`'s late-write check gives its quarantine redirect.
+fn branchless_changes(lane: &Path, last: &str, skip_state: bool) -> Result<bool> {
+    let staged = git_output(lane, &["diff", "--cached", "--quiet", last, "--"], None)?;
+    match staged.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(true),
+        _ => {
+            return Err(WorktreeError::Refused(
+                "cannot compare the branchless lane with its last commit".into(),
+            ))
+        }
+    }
+    let status = git(
+        lane,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        None,
+    )?;
+    Ok(status.split('\0').filter(|v| !v.is_empty()).any(|record| {
+        let path = record.get(3..).unwrap_or("");
+        let state = skip_state && (path == ".multiverse" || path.starts_with(".multiverse/"));
+        !state && (record.as_bytes().get(1) != Some(&b' ') || record.starts_with('?'))
+    }))
+}
+
 fn utf8_path(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| WorktreeError::Refused("non-UTF-8 lane path".into()))
@@ -926,6 +970,11 @@ pub trait LaneObserver {
         task_records: &[crate::index::IndexedRecord],
     ) -> Result<()>;
 }
+
+/// [`PruneOutcome::Removed`]/[`PruneOutcome::WouldRemove`]'s
+/// `branch_refusal` for a branchless lane (card `20261122-b-5815c2`): its
+/// owner branch was already gone, so there was nothing to reclaim.
+pub const BRANCH_ALREADY_RETIRED: &str = "branch already retired";
 
 /// What `Worktrees::prune`/`prune_with_ignored` did with one lane. `Kept`
 /// covers every refusal reason (dirty, unmerged with no archive
@@ -2806,6 +2855,10 @@ impl Worktrees {
         // (no task directory ever written for it), so a pristine,
         // never-used lane from a bare `create` stays freely adoptable.
         self.terminal_statuses(&lane, false, true, false, &self.task_records())?;
+        // The cwd probe stays here: `create` (dispatch's fresh-id path)
+        // never runs it, because a lane this process just made cannot yet
+        // hold another process. `adopt` is `--into` (and any later reuse)
+        // of an existing checkout, which may still have leftovers.
         if has_process_cwd(&lane.path)? {
             return Err(WorktreeError::Refused(LIVE_CWD_REFUSAL.into()));
         }
@@ -2823,14 +2876,81 @@ impl Worktrees {
         .into())
     }
 
-    fn clean(&self, lane: &Lane, allow_state_commits: bool, allow_ignored: bool) -> Result<()> {
-        self.registered(lane)?;
-        let status = git(
-            &lane.path,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    /// A branchless lane's own last commit: the newest entry in its
+    /// per-worktree `HEAD` reflog, which still records the commit the
+    /// checkout was last on after its branch is deleted. Refuses when that
+    /// reflog is unreadable, or when no ref still contains that commit —
+    /// removing the checkout would drop its last reference.
+    fn branchless_last_commit(&self, lane: &Lane) -> Result<String> {
+        let unreadable = || {
+            WorktreeError::Refused(format!(
+                "{} is gone and the lane's last commit cannot be read from its HEAD reflog",
+                lane.branch
+            ))
+        };
+        let log = git(&lane.path, &["rev-parse", "--git-path", "logs/HEAD"], None)?;
+        let log = lane.path.join(log.trim());
+        let history = fs::read_to_string(&log).map_err(|_| unreadable())?;
+        let last = history
+            .lines()
+            .rev()
+            .find_map(|line| line.split_whitespace().nth(1))
+            .filter(|sha| {
+                sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha.bytes().any(|b| b != b'0')
+            })
+            .ok_or_else(unreadable)?
+            .to_owned();
+        let contained = git_output(
+            &self.project,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+                &last,
+            ],
             None,
         )?;
-        if !status.is_empty() {
+        if !contained.status.success() || contained.stdout.trim_ascii().is_empty() {
+            return Err(WorktreeError::Refused(format!(
+                "{} is gone and its last commit {} is on no other ref; restore it with \
+                 `git branch {} {last}` first",
+                lane.branch,
+                &last[..12.min(last.len())],
+                lane.branch
+            )));
+        }
+        Ok(last)
+    }
+
+    fn clean(&self, lane: &Lane, allow_state_commits: bool, allow_ignored: bool) -> Result<()> {
+        self.clean_lane(lane, allow_state_commits, allow_ignored, false)
+    }
+
+    /// [`Self::clean`], or with `branchless` the same bar for a lane whose
+    /// owner branch is already gone: its changes are measured against its
+    /// own last commit ([`Self::branchless_last_commit`]) rather than an
+    /// unborn `HEAD` every tracked file would read as added to.
+    fn clean_lane(
+        &self,
+        lane: &Lane,
+        allow_state_commits: bool,
+        allow_ignored: bool,
+        branchless: bool,
+    ) -> Result<()> {
+        self.registered(lane)?;
+        let dirty = if branchless {
+            let last = self.branchless_last_commit(lane)?;
+            branchless_changes(&lane.path, &last, false)?
+        } else {
+            !git(
+                &lane.path,
+                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                None,
+            )?
+            .is_empty()
+        };
+        if dirty {
             return Err(WorktreeError::Refused(
                 "lane has uncommitted changes".into(),
             ));
@@ -3199,6 +3319,11 @@ impl Worktrees {
             // this same closure's own error-to-`Kept` handling, not abort
             // `prune` outright on `?`.
             let mut skip_never_dispatched = false;
+            // Card `20261122-b-5815c2`: a registered lane whose owner branch
+            // is already gone (retired by hand) has no tip to reclaim or
+            // archive. It is checked against its own last commit instead
+            // (`clean_lane`), removed, and reported as already retired.
+            let mut branchless = false;
             let check = (|| {
                 observer.check(&lane, force)?;
                 pane_clear = true;
@@ -3214,9 +3339,19 @@ impl Worktrees {
                     skip_never_dispatched,
                     &task_records,
                 )?;
+                if self.registered(&lane).is_ok() && !self.owner_branch_exists(&lane.branch)? {
+                    branchless = true;
+                    self.clean_lane(&lane, true, allow_ignored, true)?;
+                    check_copy(
+                        &lane.path.join(".multiverse"),
+                        &self.project.join(".multiverse"),
+                    )?;
+                    return Ok(false);
+                }
                 let tip = self.tip(&lane.task)?;
                 let archiving = !ancestor(&self.project, &tip)?;
                 if archiving
+                    && self.existing_archive(&lane.task, &tip)?.is_none()
                     && !self.patch_landed(&tip)?
                     && !self.retirement_authorized_with(
                         &lane.task,
@@ -3272,8 +3407,10 @@ impl Worktrees {
                         build_dir: build_dir.path,
                     }
                 } else {
-                    let branch_refusal = self
-                        .terminal_statuses(
+                    let branch_refusal = if branchless {
+                        Some(BRANCH_ALREADY_RETIRED.into())
+                    } else {
+                        self.terminal_statuses(
                             &lane,
                             false,
                             skip_never_dispatched,
@@ -3281,7 +3418,8 @@ impl Worktrees {
                             &task_records,
                         )
                         .err()
-                        .map(|_| format!("no recorded outcome for {}", lane.task));
+                        .map(|_| format!("no recorded outcome for {}", lane.task))
+                    };
                     PruneOutcome::WouldRemove {
                         task: lane.task,
                         branch_refusal,
@@ -3316,7 +3454,8 @@ impl Worktrees {
                         scoped_lane_build_dir(root, main_dir.as_deref(), &lane.path),
                     )
                 });
-                let retained_state = self.remove_lane(&lane, archiving, allow_ignored)?;
+                let retained_state =
+                    self.remove_lane(&lane, archiving, allow_ignored, branchless)?;
                 // That lane's task dirs now live in the main checkout (the
                 // rescue above), not in the lane just removed, so the
                 // shared listing would point a later lane's authority check
@@ -3338,7 +3477,9 @@ impl Worktrees {
                         build_dir: build_dir.path,
                     }
                 } else {
-                    let branch_refusal = if has_terminal_outcome_in(&task_records, &lane.task)
+                    let branch_refusal = if branchless {
+                        Some(BRANCH_ALREADY_RETIRED.into())
+                    } else if has_terminal_outcome_in(&task_records, &lane.task)
                         || skip_never_dispatched
                     {
                         self.reclaim_locked(&lane.task).err().map(|e| e.to_string())
@@ -3489,8 +3630,14 @@ impl Worktrees {
         lane: &Lane,
         allow_state_commits: bool,
         allow_ignored: bool,
+        branchless: bool,
     ) -> Result<Option<PathBuf>> {
-        self.clean(lane, allow_state_commits, allow_ignored)?;
+        self.clean_lane(lane, allow_state_commits, allow_ignored, branchless)?;
+        let last = if branchless {
+            Some(self.branchless_last_commit(lane)?)
+        } else {
+            None
+        };
         let state = lane.path.join(".multiverse");
         // Even a previously empty lane needs a redirect for a first late write.
         if !state.try_exists()? {
@@ -3520,15 +3667,21 @@ impl Worktrees {
             None
         };
         let removed = (|| {
-            let status = git(
-                &lane.path,
-                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                None,
-            )?;
-            if status.split('\0').filter(|v| !v.is_empty()).any(|record| {
-                let path = record.get(3..).unwrap_or("");
-                path != ".multiverse" && !path.starts_with(".multiverse/")
-            }) {
+            let late = match &last {
+                Some(last) => branchless_changes(&lane.path, last, true)?,
+                None => {
+                    let status = git(
+                        &lane.path,
+                        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                        None,
+                    )?;
+                    status.split('\0').filter(|v| !v.is_empty()).any(|record| {
+                        let path = record.get(3..).unwrap_or("");
+                        path != ".multiverse" && !path.starts_with(".multiverse/")
+                    })
+                }
+            };
+            if late {
                 return Err(WorktreeError::Refused(
                     "late checkout write; removal refused".into(),
                 ));
@@ -4010,7 +4163,10 @@ impl Worktrees {
                 "remove the lane before archiving its branch".into(),
             ));
         }
-        if !self.patch_landed(tip)? && !self.retirement_authorized(task, tip)? {
+        if self.existing_archive(task, tip)?.is_none()
+            && !self.patch_landed(tip)?
+            && !self.retirement_authorized(task, tip)?
+        {
             return Err(WorktreeError::Refused(
                 "no patch-id or completed assessment retirement authority".into(),
             ));
@@ -4018,32 +4174,44 @@ impl Worktrees {
         Ok(())
     }
 
-    fn archive_locked(&self, task: &str) -> Result<String> {
+    /// `refs/multiverse/archive/<task>`'s current commit when it already
+    /// holds exactly `tip` — itself archive authority (card
+    /// `20261122-b-5815c2`): retiring a branch whose tip that ref already
+    /// preserves loses nothing — or `None` when there is no such ref. A ref
+    /// at any other commit refuses, naming both: `task` was reused for a
+    /// second lane, and the first archive must not be overwritten.
+    fn existing_archive(&self, task: &str, tip: &str) -> Result<Option<String>> {
         let branch = branch_name(task)?;
-        let tip = self.tip(task)?;
-        self.check_archive(task, &tip)?;
         let reference = format!("refs/multiverse/archive/{task}");
-        let pending = format!("refs/multiverse/archive-pending/{task}");
-        let zero = "0".repeat(tip.len());
         let existing = git_output(
             &self.project,
             &["rev-parse", "--verify", "--quiet", &reference],
             None,
         )?;
-        let old = if existing.status.success() {
-            let sha = String::from_utf8_lossy(&existing.stdout).trim().to_owned();
-            if sha != tip {
-                return Err(WorktreeError::Refused(format!(
-                    "{reference} already holds {}, a different commit than {branch}'s tip {}: \
-                     {task} was reused for a second lane. Refusing to overwrite the first archive.",
-                    &sha[..12],
-                    &tip[..12]
-                )));
-            }
-            sha
-        } else {
-            zero.clone()
-        };
+        if !existing.status.success() {
+            return Ok(None);
+        }
+        let sha = String::from_utf8_lossy(&existing.stdout).trim().to_owned();
+        if sha != tip {
+            return Err(WorktreeError::Refused(format!(
+                "{reference} already holds {}, a different commit than {branch}'s tip {}: \
+                 {task} was reused for a second lane. Refusing to overwrite the first archive.",
+                &sha[..12],
+                &tip[..12]
+            )));
+        }
+        Ok(Some(sha))
+    }
+
+    fn archive_locked(&self, task: &str) -> Result<String> {
+        let branch = branch_name(task)?;
+        let tip = self.tip(task)?;
+        self.check_archive(task, &tip)?;
+        let pending = format!("refs/multiverse/archive-pending/{task}");
+        let zero = "0".repeat(tip.len());
+        let old = self
+            .existing_archive(task, &tip)?
+            .unwrap_or_else(|| zero.clone());
         let transaction = format!(
             "start\ncreate {pending} {tip}\ndelete refs/heads/{branch} {tip}\nprepare\ncommit\n"
         );
@@ -5815,6 +5983,158 @@ fn has_process_cwd(lane: &Path) -> Result<bool> {
 /// to name those holders, and by `worktrees --prune`'s own reaper notes.
 const LIVE_CWD_REFUSAL: &str = "lane has a live process cwd";
 
+/// Per-invocation bound for each `ps` [`process_cwd_holders`] runs, and
+/// the floor of both macOS `lsof` passes' [`cwd_lsof_timeout`]. Same 10s `mv_engine::dockerreport::host_probe` uses for host-wide
+/// `ps`/`lsof` (its private `DEFAULT_TIMEOUT`). Shorter than
+/// [`lock::LOCK_ACQUIRE_TIMEOUT`] (30s) so a hung probe cannot occupy the
+/// fleet/project lock for as long as another waiter would wait for it.
+const CWD_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Both macOS `lsof` passes' bound: [`CWD_LSOF_TIME_PER_PID`] for each
+/// of this uid's pids `ps` listed, clamped to `[base, CWD_LSOF_MAX_TIMEOUT]`
+/// (see [`cwd_lsof_timeout`]; `base` is [`CWD_PROBE_TIMEOUT`] in
+/// production). One formula for both, because both walk the same pids:
+///
+/// - the per-pid recheck (`lsof -p <pids>`, card `20261124-b-b3678e`):
+///   about 1ms per pid at load ~30 on a ~780-process macOS host, and
+///   enough more at load ~80 that a flat [`CWD_PROBE_TIMEOUT`] overran
+///   and every prune refused;
+/// - the host-wide pass (`lsof -u <uid>`, card `20261124-b-e08803`): still
+///   under the flat [`CWD_PROBE_TIMEOUT`] after the recheck was scaled,
+///   and timed out at load ~30, so prune/merge/adopt failed closed on an
+///   ordinary busy host. `-u` limits it to the same uid's processes the
+///   recheck reads — a lane's leftovers always run as the operator, and a
+///   non-root `lsof` cannot read another uid's cwd anyway.
+const CWD_LSOF_TIME_PER_PID: Duration = Duration::from_millis(30);
+
+/// Upper bound on [`cwd_lsof_timeout`]: still under
+/// [`lock::LOCK_ACQUIRE_TIMEOUT`] (30s), for the reason
+/// [`CWD_PROBE_TIMEOUT`] gives.
+const CWD_LSOF_MAX_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Either `lsof` pass's deadline for `pids` pids (see
+/// [`CWD_LSOF_TIME_PER_PID`]): that much each, clamped to
+/// `[base, CWD_LSOF_MAX_TIMEOUT]` (a test's tiny injected `base` stays tiny
+/// for a small pid list).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn cwd_lsof_timeout(base: Duration, pids: usize) -> Duration {
+    let per_pid = CWD_LSOF_TIME_PER_PID.saturating_mul(u32::try_from(pids).unwrap_or(u32::MAX));
+    per_pid.clamp(base, CWD_LSOF_MAX_TIMEOUT.max(base))
+}
+
+/// How often [`run_with_deadline`] polls the child. Matches `mv_herdr::run`'s
+/// 5ms poll so a sub-30ms test deadline is observed promptly.
+const CWD_PROBE_POLL: Duration = Duration::from_millis(5);
+
+/// A subprocess [`run_with_deadline`] either reaped, or killed because its
+/// bound elapsed. `TimedOut.pid` is the direct child, already sent SIGKILL
+/// (process group) and `wait`ed, so a caller can assert it is gone.
+enum DeadlineRun {
+    Finished(Output),
+    TimedOut {
+        /// Direct child, already SIGKILL'd and reaped. Tests assert it is
+        /// gone; production only cares that the wait ended.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pid: u32,
+    },
+}
+
+/// Spawn `command`, poll `try_wait` until it exits or `timeout` elapses,
+/// and kill the child's process group on expiry so a hung `lsof`/`ps`
+/// cannot hold a lock forever. Synchronous — no async runtime. Stdout and
+/// stderr are drained on their own threads so a chatty child cannot
+/// deadlock on a full pipe while this thread only polls for exit.
+fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    // Own process group so a timeout can kill grandchildren (`lsof` that
+    // exec'd a helper, or a test stub that `sleep`s) without signalling
+    // this process's group.
+    let _ = command.process_group(0);
+
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    kill_and_reap(&mut child);
+                    break None;
+                }
+                thread::sleep(CWD_PROBE_POLL);
+            }
+            Err(_) => {
+                if start.elapsed() >= timeout {
+                    kill_and_reap(&mut child);
+                    break None;
+                }
+                break child.wait().ok();
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    match status {
+        Some(status) => Ok(DeadlineRun::Finished(Output {
+            status,
+            stdout,
+            stderr,
+        })),
+        None => Ok(DeadlineRun::TimedOut { pid }),
+    }
+}
+
+/// Kill the child's process group (the child is started with
+/// `process_group(0)`, so its pgid equals its pid) then reap it. Killing
+/// only the direct child leaves a `sleep`/helper grandchild running after
+/// a timeout; waiting after the group kill is what prevents a zombie.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let pid = child.id();
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Map a probe subprocess's I/O error: a deadline is unknown (keep/refuse
+/// with a reason), anything else stays an I/O failure.
+fn probe_deadline<T>(result: io::Result<T>, what: &str) -> Result<T> {
+    result.map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            WorktreeError::Refused(format!(
+                "cannot confirm no process has its cwd in the lane: {what} timed out"
+            ))
+        } else {
+            error.into()
+        }
+    })
+}
+
+fn timed_out(program: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out"))
+}
+
 /// One process [`process_cwd_holders`] found with its cwd at or under a
 /// lane: its pid, that cwd, and its command line (empty when `ps` could not
 /// name it — the process may have exited since the cwd probe ran).
@@ -5877,6 +6197,88 @@ fn name_cwd_holders(project: &Path, lane: &Path, error: WorktreeError) -> Worktr
 /// sibling `<lane>-other` never matches), with the same fail-closed rules
 /// [`has_process_cwd`] documents. Never includes this process itself.
 fn process_cwd_holders(lane: &Path) -> Result<Vec<CwdHolder>> {
+    Ok(lane_cwd_pids(lane)?
+        .into_iter()
+        .map(|(pid, cwd)| CwdHolder {
+            pid,
+            command: process_command(pid),
+            cwd,
+        })
+        .collect())
+}
+
+// Card `20261124-b-b3678e`: the pids with a cwd in a lane that
+// `prune`/`merge`/`adopt`/`clean` read under test — none unless a test
+// injects one naming its own spawned child. The real host probe (`lsof`
+// twice plus `ps` on macOS) timed out under full-suite load and refused a
+// prune the test expected to succeed. A thread-local, as `mv-cli`'s
+// `lane_process_table` is, so parallel `#[test]` functions never see each
+// other's holders.
+#[cfg(test)]
+thread_local! {
+    static LANE_CWD_PIDS: std::cell::RefCell<Vec<(u32, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`host_lane_cwd_pids`] — under test, the holders this thread injected
+/// whose cwd is at or under `lane`, instead; with the `test-support`
+/// feature, whatever [`CWD_PROBE_OVERRIDE_ENV`] says, when it is set.
+fn lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    #[cfg(test)]
+    return Ok(LANE_CWD_PIDS.with(|pids| {
+        pids.borrow()
+            .iter()
+            .filter(|(_, cwd)| cwd.starts_with(lane))
+            .cloned()
+            .collect()
+    }));
+    #[cfg(not(test))]
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(pids) = cwd_probe_override(std::env::var_os(CWD_PROBE_OVERRIDE_ENV).as_deref())?
+        {
+            return Ok(pids);
+        }
+        host_lane_cwd_pids(lane)
+    }
+}
+
+/// Card `20261124-b-831813`: test-only. The environment variable that
+/// stands in for the host cwd probe in a build of this crate with the
+/// `test-support` feature — enabled only from `mv-state`'s and `mv-cli`'s
+/// own `[dev-dependencies]`, so a release `cargo build -p mv-cli` never
+/// compiles the read at all. Integration tests link this crate without
+/// `cfg(test)`, so the thread-local `#[cfg(test)]` injection never
+/// reaches them, and `mv-cli`'s run the binary as a subprocess; under
+/// full-suite load the real `lsof`/`ps` timed out and kept lanes the
+/// tests expected `prune` to remove. Unset or empty reads the host as
+/// usual; `none` means no process holds any lane; any other value is a
+/// refusal ("cannot confirm"), never a silent fall back to the host.
+#[cfg(any(test, feature = "test-support"))]
+pub const CWD_PROBE_OVERRIDE_ENV: &str = "MULTIVERSE_TEST_CWD_PROBE";
+
+/// [`CWD_PROBE_OVERRIDE_ENV`]'s answer for [`lane_cwd_pids`]: `None` —
+/// read the host — unless it is explicitly set (unset or empty never
+/// overrides), no holders for `none`, and a refusal for anything else, so
+/// a mistyped override fails closed rather than silently probing the host.
+#[cfg(any(test, feature = "test-support"))]
+fn cwd_probe_override(value: Option<&std::ffi::OsStr>) -> Result<Option<Vec<(u32, PathBuf)>>> {
+    match value {
+        None => Ok(None),
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) if value == "none" => Ok(Some(Vec::new())),
+        Some(value) => Err(WorktreeError::Refused(format!(
+            "cannot confirm no process has its cwd in the lane: \
+             {CWD_PROBE_OVERRIDE_ENV}={} is not `none`",
+            value.to_string_lossy()
+        ))),
+    }
+}
+
+/// The host's own answer for [`process_cwd_holders`]: `/proc` on Linux,
+/// [`lsof_lane_cwds`] on macOS.
+#[cfg_attr(test, allow(dead_code))]
+fn host_lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
     let own = std::process::id();
     let mut found: Vec<(u32, PathBuf)> = Vec::new();
     #[cfg(target_os = "linux")]
@@ -5938,25 +6340,7 @@ fn process_cwd_holders(lane: &Path) -> Result<Vec<CwdHolder>> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("lsof")
-            .args(["-a", "-d", "cwd", "-Fn"])
-            .stdin(Stdio::null())
-            .output()?;
-        if !output.status.success() {
-            return Err(WorktreeError::Refused("cannot inspect process cwd".into()));
-        }
-        // `-F n` output: a `p<pid>` line opens each process's own record,
-        // followed by its `f`/`n` lines for the one `cwd` descriptor.
-        let mut pid = None;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some(value) = line.strip_prefix('p') {
-                pid = value.parse::<u32>().ok();
-            } else if let (Some(path), Some(pid)) = (line.strip_prefix('n'), pid) {
-                if pid != own && Path::new(path).starts_with(lane) {
-                    found.push((pid, PathBuf::from(path)));
-                }
-            }
-        }
+        found.extend(lsof_lane_cwds(lane, own, &mut HostLsof::default())?);
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -5965,29 +6349,315 @@ fn process_cwd_holders(lane: &Path) -> Result<Vec<CwdHolder>> {
             "process cwd inspection unsupported".into(),
         ));
     }
-    Ok(found
+    Ok(found)
+}
+
+/// One `lsof` run as [`lsof_lane_cwds`] judges it: its exit code (`None`
+/// when a signal ended it), stdout and stderr.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct LsofRun {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// The process sources [`lsof_lane_cwds`] reads, injectable so its
+/// fail-closed rules are unit-testable without the host's own `lsof`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+trait LsofProbe {
+    /// This process's own effective uid, and every pid `ps` enumerates
+    /// with it — independently of `lsof`'s own walk. Card
+    /// `20261124-b-b3678e`: only those, as the Linux `/proc` walk in
+    /// [`host_lane_cwd_pids`] skips another uid's processes, so both
+    /// passes' cost (linear in these pids) leaves out the host's system
+    /// daemons. Read first: its count sizes both passes' deadline
+    /// ([`cwd_lsof_timeout`], card `20261124-b-e08803`).
+    fn pids(&mut self) -> io::Result<SameUidPids>;
+    /// [`host_wide_lsof`]: every process of `same_uid.uid` that `lsof`
+    /// itself enumerates, bounded by [`cwd_lsof_timeout`] over
+    /// `same_uid.pids`.
+    fn host_wide(&mut self, same_uid: &SameUidPids) -> io::Result<LsofRun>;
+    /// [`recheck_lsof`]: the cwd of exactly these pids.
+    fn confirm(&mut self, pids: &[u32]) -> io::Result<LsofRun>;
+}
+
+/// This process's own effective uid and every pid `ps` listed with it
+/// (see [`same_uid_pids`]).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+struct SameUidPids {
+    uid: u32,
+    pids: Vec<u32>,
+}
+
+/// The host's own `lsof` and `ps`. `timeout` is [`CWD_PROBE_TIMEOUT`] in
+/// production; tests inject a tiny deadline so a never-exiting child is
+/// killed without waiting in real time.
+#[cfg(target_os = "macos")]
+struct HostLsof {
+    timeout: Duration,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for HostLsof {
+    fn default() -> Self {
+        Self {
+            timeout: CWD_PROBE_TIMEOUT,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl LsofProbe for HostLsof {
+    fn pids(&mut self) -> io::Result<SameUidPids> {
+        let mut command = Command::new("ps");
+        command.args(["-axo", "pid=,uid="]);
+        let output = match run_with_deadline(&mut command, self.timeout)? {
+            DeadlineRun::Finished(output) => output,
+            DeadlineRun::TimedOut { .. } => return Err(timed_out("ps")),
+        };
+        if !output.status.success() {
+            return Err(io::Error::other("ps could not list processes"));
+        }
+        same_uid_pids(&String::from_utf8_lossy(&output.stdout), std::process::id())
+    }
+
+    fn host_wide(&mut self, same_uid: &SameUidPids) -> io::Result<LsofRun> {
+        let (args, timeout) = host_wide_lsof(self.timeout, same_uid);
+        lsof_run(&args, timeout)
+    }
+
+    fn confirm(&mut self, pids: &[u32]) -> io::Result<LsofRun> {
+        let (args, timeout) = recheck_lsof(self.timeout, pids);
+        lsof_run(&args, timeout)
+    }
+}
+
+/// No host, port or login-name lookups: none appears in `-Fn` cwd output,
+/// and each can stall on a loaded host. Never `-w` — a warning on stderr
+/// is one of the ways [`lsof_lane_cwds`] keeps the lane.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const LSOF_NO_LOOKUPS: [&str; 3] = ["-n", "-P", "-l"];
+
+/// The host-wide pass's `lsof` argv and deadline: the cwd of every
+/// process of `same_uid.uid`, bounded by [`cwd_lsof_timeout`] over
+/// `same_uid.pids` (card `20261124-b-e08803`; see
+/// [`CWD_LSOF_TIME_PER_PID`]).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn host_wide_lsof(base: Duration, same_uid: &SameUidPids) -> (Vec<String>, Duration) {
+    let args = LSOF_NO_LOOKUPS
         .into_iter()
-        .map(|(pid, cwd)| CwdHolder {
-            pid,
-            command: process_command(pid),
-            cwd,
-        })
-        .collect())
+        .map(String::from)
+        .chain(["-a".into(), "-u".into(), same_uid.uid.to_string()])
+        .chain(["-d", "cwd", "-Fn"].map(String::from))
+        .collect();
+    (args, cwd_lsof_timeout(base, same_uid.pids.len()))
+}
+
+/// The per-pid recheck's `lsof` argv and deadline: the cwd of exactly
+/// `pids`, bounded by [`cwd_lsof_timeout`] over them.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn recheck_lsof(base: Duration, pids: &[u32]) -> (Vec<String>, Duration) {
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let args = LSOF_NO_LOOKUPS
+        .into_iter()
+        .chain(["-a", "-d", "cwd", "-Fn", "-p"])
+        .map(String::from)
+        .chain([list])
+        .collect();
+    (args, cwd_lsof_timeout(base, pids.len()))
+}
+
+/// The pids in `ps -o pid=,uid=` output whose uid is `own`'s own, read
+/// from `own`'s own row. No row for `own`, or a row that does not parse,
+/// is an error — a partial process list is unknown, never a shorter one.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn same_uid_pids(ps: &str, own: u32) -> io::Result<SameUidPids> {
+    let mut rows = Vec::new();
+    for line in ps.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (Some(Ok(pid)), Some(Ok(uid)), None) = (
+            fields.next().map(str::parse::<u32>),
+            fields.next().map(str::parse::<u32>),
+            fields.next(),
+        ) else {
+            return Err(io::Error::other(format!(
+                "ps listed an unreadable row `{line}`"
+            )));
+        };
+        rows.push((pid, uid));
+    }
+    let Some(&(_, own_uid)) = rows.iter().find(|(pid, _)| *pid == own) else {
+        return Err(io::Error::other(format!(
+            "ps did not list this process itself (pid {own})"
+        )));
+    };
+    Ok(SameUidPids {
+        uid: own_uid,
+        pids: rows
+            .into_iter()
+            .filter(|(_, uid)| *uid == own_uid)
+            .map(|(pid, _)| pid)
+            .collect(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn lsof_run(args: &[String], timeout: Duration) -> io::Result<LsofRun> {
+    let mut command = Command::new("lsof");
+    command.args(args);
+    match run_with_deadline(&mut command, timeout)? {
+        DeadlineRun::Finished(output) => Ok(LsofRun {
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }),
+        DeadlineRun::TimedOut { .. } => Err(timed_out("lsof")),
+    }
+}
+
+/// Card `20261123-b-e7ad5d`: at host load ~83 a host-wide `lsof` pass
+/// exited 0 without listing a live process whose cwd was inside the lane,
+/// and `prune` removed the lane under it. So "nothing holds this lane" now
+/// needs two passes that agree: the host-wide pass, then — only when that
+/// one names no holder — a second pass over the pids `ps` enumerates on
+/// its own (this process's own uid's, card `20261124-b-b3678e`). `ps`
+/// runs first, since its pid count sizes both passes' deadline (card
+/// `20261124-b-e08803`). Anything short of that is unknown, and keeps the
+/// lane:
+///
+/// - either pass writing to stderr (an `lsof` warning), or ended by a
+///   signal; the host-wide pass exiting non-zero (the confirming pass
+///   exits 1 whenever a pid `ps` listed has exited since, a normal race);
+/// - `ps` hitting [`CWD_PROBE_TIMEOUT`] (card `20261123-b-923b50`), or
+///   either `lsof` pass hitting its own [`cwd_lsof_timeout`]: a hung probe
+///   is unknown, never an empty list;
+/// - partial output: a process record with no cwd name, an unparsable
+///   pid, a cut-off last line, or a pass that does not list this process
+///   itself — always alive, same uid, with a readable cwd, so a pass that
+///   misses it missed others too;
+/// - the confirming pass finding a holder the host-wide pass did not.
+///
+/// Never includes `own` among the holders.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lsof_lane_cwds(
+    lane: &Path,
+    own: u32,
+    probe: &mut impl LsofProbe,
+) -> Result<Vec<(u32, PathBuf)>> {
+    let unknown = |why: String| {
+        WorktreeError::Refused(format!(
+            "cannot confirm no process has its cwd in the lane: {why}"
+        ))
+    };
+    let same_uid = probe_deadline(probe.pids(), "ps")?;
+    let host_wide = probe_deadline(probe.host_wide(&same_uid), "host-wide lsof")?;
+    if host_wide.code != Some(0) {
+        return Err(WorktreeError::Refused("cannot inspect process cwd".into()));
+    }
+    let found = lsof_cwds(lane, own, &host_wide, "host-wide lsof").map_err(unknown)?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let mut pids = same_uid.pids;
+    if !pids.contains(&own) {
+        pids.push(own);
+    }
+    let confirm = probe_deadline(probe.confirm(&pids), "per-pid lsof recheck")?;
+    if !matches!(confirm.code, Some(0 | 1)) {
+        return Err(unknown("lsof's per-pid recheck failed".into()));
+    }
+    let confirmed = lsof_cwds(lane, own, &confirm, "per-pid lsof recheck").map_err(unknown)?;
+    if !confirmed.is_empty() {
+        let named = confirmed
+            .iter()
+            .map(|(pid, cwd)| format!("pid {pid} (cwd {})", cwd.display()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(WorktreeError::Refused(format!(
+            "lane may have a live process cwd: host-wide lsof listed none, but a per-pid \
+             recheck found {named}; keeping the lane"
+        )));
+    }
+    Ok(Vec::new())
+}
+
+/// One `lsof -Fn` pass's processes with their cwd at or under `lane`, or
+/// why that pass cannot be trusted (see [`lsof_lane_cwds`]). `-F n`
+/// output: a `p<pid>` line opens each process's own record, followed by
+/// its `f`/`n` lines for the one `cwd` descriptor.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lsof_cwds(
+    lane: &Path,
+    own: u32,
+    run: &LsofRun,
+    pass: &str,
+) -> std::result::Result<Vec<(u32, PathBuf)>, String> {
+    if let Some(warning) = String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        return Err(format!("{pass} warned: {warning}"));
+    }
+    if !run.stderr.is_empty() {
+        return Err(format!("{pass} wrote to stderr"));
+    }
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    if !stdout.is_empty() && !stdout.ends_with('\n') {
+        return Err(format!("{pass} output was cut off"));
+    }
+    let mut found = Vec::new();
+    let mut seen_own = false;
+    // The open record's pid, and whether it has named its cwd yet.
+    let mut record: Option<(u32, bool)> = None;
+    for line in stdout.lines() {
+        if let Some(value) = line.strip_prefix('p') {
+            if let Some((pid, false)) = record {
+                return Err(format!("{pass} listed pid {pid} without its cwd"));
+            }
+            let Ok(pid) = value.parse::<u32>() else {
+                return Err(format!("{pass} listed an unreadable pid `{value}`"));
+            };
+            seen_own |= pid == own;
+            record = Some((pid, false));
+        } else if let Some(path) = line.strip_prefix('n') {
+            let Some((pid, named)) = record.as_mut() else {
+                return Err(format!("{pass} named a cwd outside any process record"));
+            };
+            *named = true;
+            if *pid != own && Path::new(path).starts_with(lane) {
+                found.push((*pid, PathBuf::from(path)));
+            }
+        }
+    }
+    if let Some((pid, false)) = record {
+        return Err(format!("{pass} listed pid {pid} without its cwd"));
+    }
+    if !seen_own {
+        return Err(format!(
+            "{pass} did not list this process itself (pid {own}), so its output is partial"
+        ));
+    }
+    Ok(found)
 }
 
 /// `pid`'s own command line via `ps -o command=`, or empty when `ps`
 /// cannot name it (already exited, or no `ps` at all). Descriptive only:
 /// nothing decides anything from it.
 fn process_command(pid: u32) -> String {
-    Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .unwrap_or_default()
+    let mut command = Command::new("ps");
+    command.args(["-o", "command=", "-p", &pid.to_string()]);
+    match run_with_deadline(&mut command, CWD_PROBE_TIMEOUT) {
+        Ok(DeadlineRun::Finished(output)) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -6067,6 +6737,13 @@ pub(crate) mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// Card `20261124-b-b3678e`: tell this thread's [`lane_cwd_pids`] that
+    /// `pid` has its cwd at `cwd`, standing in for the host `lsof`/`/proc`
+    /// probe no `mv-state` unit test reads.
+    fn hold_lane_cwd(pid: u32, cwd: &Path) {
+        LANE_CWD_PIDS.with(|pids| pids.borrow_mut().push((pid, cwd.to_path_buf())));
     }
 
     struct Observer {
@@ -9495,7 +10172,8 @@ pub(crate) mod tests {
         assert!(
             matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("live"))
         );
-        let _child = LaneChild::sleep_in(&lane.path);
+        let child = LaneChild::sleep_in(&lane.path);
+        hold_lane_cwd(child.id(), &lane.path);
         let outcomes = store.prune_with_ignored(&mut Observer::idle(), true, false, true, true);
         assert!(
             matches!(&outcomes.unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("live process"))
@@ -9508,11 +10186,481 @@ pub(crate) mod tests {
         let repo = TempRepo::new();
         let store = repo.store();
         let lane = store.create("owner", "HEAD").unwrap();
-        let _child = LaneChild::sleep_in(&lane.path);
+        let child = LaneChild::sleep_in(&lane.path);
+        hold_lane_cwd(child.id(), &lane.path);
         let result = store.prune(&mut Observer::idle(), true, false);
         assert!(
             matches!(&result.unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("live process"))
         );
+    }
+
+    /// Canned `lsof`/`ps` output for [`lsof_lane_cwds`], with no host
+    /// `lsof` involved; records whether the confirming pass ran at all.
+    /// A `*_timeout` flag stands in for a hung subprocess so the mapping
+    /// to "unknown" is testable without waiting in real time.
+    struct FakeLsof {
+        host_wide: (Option<i32>, String, String),
+        pids: Vec<u32>,
+        confirm: (Option<i32>, String, String),
+        confirmed: bool,
+        /// The pid count `host_wide` was handed: `ps` ran before it.
+        host_wide_pids: Option<usize>,
+        host_wide_timeout: bool,
+        pids_timeout: bool,
+        confirm_timeout: bool,
+    }
+
+    const OWN: u32 = 100;
+    const OWN_UID: u32 = 501;
+
+    impl FakeLsof {
+        fn new(host_wide: &str, confirm: &str) -> Self {
+            Self {
+                host_wide: (Some(0), host_wide.into(), String::new()),
+                pids: vec![1, OWN, 4242],
+                confirm: (Some(1), confirm.into(), String::new()),
+                confirmed: false,
+                host_wide_pids: None,
+                host_wide_timeout: false,
+                pids_timeout: false,
+                confirm_timeout: false,
+            }
+        }
+    }
+
+    impl LsofProbe for FakeLsof {
+        fn host_wide(&mut self, same_uid: &SameUidPids) -> io::Result<LsofRun> {
+            assert_eq!(same_uid.uid, OWN_UID);
+            self.host_wide_pids = Some(same_uid.pids.len());
+            if self.host_wide_timeout {
+                return Err(timed_out("lsof"));
+            }
+            let (code, stdout, stderr) = self.host_wide.clone();
+            Ok(LsofRun {
+                code,
+                stdout: stdout.into_bytes(),
+                stderr: stderr.into_bytes(),
+            })
+        }
+
+        fn pids(&mut self) -> io::Result<SameUidPids> {
+            if self.pids_timeout {
+                return Err(timed_out("ps"));
+            }
+            Ok(SameUidPids {
+                uid: OWN_UID,
+                pids: self.pids.clone(),
+            })
+        }
+
+        fn confirm(&mut self, pids: &[u32]) -> io::Result<LsofRun> {
+            assert!(pids.contains(&OWN), "{pids:?}");
+            self.confirmed = true;
+            if self.confirm_timeout {
+                return Err(timed_out("lsof"));
+            }
+            let (code, stdout, stderr) = self.confirm.clone();
+            Ok(LsofRun {
+                code,
+                stdout: stdout.into_bytes(),
+                stderr: stderr.into_bytes(),
+            })
+        }
+    }
+
+    const LANE: &str = "/lanes/owner";
+    const OWN_ONLY: &str = "p100\nfcwd\nn/repo\n";
+    const WITH_HOLDER: &str = "p100\nfcwd\nn/repo\np4242\nfcwd\nn/lanes/owner/src\n";
+
+    /// Card `20261123-b-e7ad5d`: a host-wide pass that misses the holder a
+    /// per-pid recheck then finds keeps the lane, naming that pid.
+    #[test]
+    fn lsof_probe_keeps_the_lane_when_only_the_recheck_finds_a_holder() {
+        let mut probe = FakeLsof::new(OWN_ONLY, WITH_HOLDER);
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("live process cwd"), "{error}");
+        assert!(error.contains("pid 4242"), "{error}");
+    }
+
+    #[test]
+    fn lsof_probe_keeps_the_lane_on_an_lsof_warning() {
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.host_wide.2 = "lsof: WARNING: can't stat() hfs file system /x\n".into();
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot confirm") && error.contains("WARNING: can't stat()"),
+            "{error}"
+        );
+
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.confirm.2 = "lsof: WARNING: something\n".into();
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("per-pid lsof recheck warned"), "{error}");
+    }
+
+    /// Partial output — a record with no cwd, a cut-off last line, or a
+    /// pass that does not even list this process — is unknown, not empty.
+    #[test]
+    fn lsof_probe_keeps_the_lane_on_partial_output() {
+        for (host_wide, expected) in [
+            (
+                "p100\nfcwd\nn/repo\np4242\nfcwd\n",
+                "pid 4242 without its cwd",
+            ),
+            ("p100\nfcwd\nn/repo\np4242\nfcwd\nn/lanes/ow", "cut off"),
+            ("p7\nfcwd\nn/repo\n", "did not list this process itself"),
+            ("", "did not list this process itself"),
+        ] {
+            let mut probe = FakeLsof::new(host_wide, OWN_ONLY);
+            let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{host_wide:?}: {error}");
+        }
+        let mut probe = FakeLsof::new(OWN_ONLY, "");
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("per-pid lsof recheck did not list"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn lsof_probe_keeps_the_lane_when_either_pass_fails() {
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.host_wide.0 = Some(1);
+        assert!(lsof_lane_cwds(Path::new(LANE), OWN, &mut probe).is_err());
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.confirm.0 = None;
+        assert!(lsof_lane_cwds(Path::new(LANE), OWN, &mut probe).is_err());
+    }
+
+    /// Both passes agreeing nothing holds the lane is the one way to an
+    /// empty answer, i.e. a removable lane; a sibling `<lane>-other` and
+    /// this process's own cwd in the lane never count as holders.
+    #[test]
+    fn lsof_probe_reports_no_holder_only_when_both_passes_agree() {
+        let clean = "p100\nfcwd\nn/lanes/owner\np5\nfcwd\nn/lanes/owner-other\n";
+        let mut probe = FakeLsof::new(clean, clean);
+        assert!(lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap()
+            .is_empty());
+        assert_eq!(probe.host_wide_pids, Some(3));
+        assert!(probe.confirmed);
+    }
+
+    /// A holder the host-wide pass already lists is the answer; the
+    /// confirming pass costs nothing extra then.
+    #[test]
+    fn lsof_probe_skips_the_recheck_once_the_host_wide_pass_finds_a_holder() {
+        let mut probe = FakeLsof::new(WITH_HOLDER, "");
+        let found = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe).unwrap();
+        assert_eq!(found, vec![(4242, PathBuf::from("/lanes/owner/src"))]);
+        assert!(!probe.confirmed);
+    }
+
+    /// Card `20261124-b-831813`: the integration-test override stays out
+    /// of the way unless explicitly set — unset and empty both leave the
+    /// host probe in charge.
+    #[test]
+    fn cwd_probe_override_is_ignored_unless_explicitly_set() {
+        assert_eq!(cwd_probe_override(None).unwrap(), None);
+        assert_eq!(
+            cwd_probe_override(Some(std::ffi::OsStr::new(""))).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn cwd_probe_override_none_reports_no_holder() {
+        assert_eq!(
+            cwd_probe_override(Some(std::ffi::OsStr::new("none"))).unwrap(),
+            Some(Vec::new())
+        );
+    }
+
+    /// A mistyped override is unknown, not "no holder" and not a silent
+    /// fall back to the host probe.
+    #[test]
+    fn cwd_probe_override_fails_closed_on_any_other_value() {
+        for value in ["None", "off", "/tmp/holders"] {
+            let error = cwd_probe_override(Some(std::ffi::OsStr::new(value)))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("cannot confirm") && error.contains(CWD_PROBE_OVERRIDE_ENV),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    /// Card `20261123-b-923b50`: a hung `lsof`/`ps` is unknown, never an
+    /// empty holder list. Instant flags so these never wait in real time;
+    /// the live-child kill is [`run_with_deadline_times_out_and_kills_the_child`].
+    #[test]
+    fn lsof_probe_keeps_the_lane_when_host_wide_lsof_times_out() {
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.host_wide_timeout = true;
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot confirm") && error.contains("host-wide lsof timed out"),
+            "{error}"
+        );
+        assert!(!probe.confirmed);
+    }
+
+    #[test]
+    fn lsof_probe_keeps_the_lane_when_ps_times_out() {
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.pids_timeout = true;
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot confirm") && error.contains("ps timed out"),
+            "{error}"
+        );
+        assert_eq!(probe.host_wide_pids, None);
+        assert!(!probe.confirmed);
+    }
+
+    #[test]
+    fn lsof_probe_keeps_the_lane_when_the_recheck_times_out() {
+        let mut probe = FakeLsof::new(OWN_ONLY, OWN_ONLY);
+        probe.confirm_timeout = true;
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot confirm") && error.contains("per-pid lsof recheck timed out"),
+            "{error}"
+        );
+        assert!(probe.confirmed);
+    }
+
+    /// Injected runner: a child that never exits (`sleep 5`) is killed
+    /// within the injected deadline, and the probe refuses with that
+    /// timeout as the unknown reason. `sleep 5` (not 3600) so a reverted
+    /// deadline fails this test in 5s instead of hanging the suite.
+    #[test]
+    fn lsof_probe_times_out_a_hung_lsof_within_the_injected_deadline() {
+        struct HungLsof {
+            timeout: Duration,
+            killed_pid: Option<u32>,
+        }
+        impl LsofProbe for HungLsof {
+            fn host_wide(&mut self, _: &SameUidPids) -> io::Result<LsofRun> {
+                let mut command = Command::new("sleep");
+                command.arg("5");
+                match run_with_deadline(&mut command, self.timeout)? {
+                    DeadlineRun::TimedOut { pid } => {
+                        self.killed_pid = Some(pid);
+                        Err(timed_out("lsof"))
+                    }
+                    DeadlineRun::Finished(output) => Ok(LsofRun {
+                        code: output.status.code(),
+                        stdout: output.stdout,
+                        stderr: output.stderr,
+                    }),
+                }
+            }
+            fn pids(&mut self) -> io::Result<SameUidPids> {
+                Ok(SameUidPids {
+                    uid: OWN_UID,
+                    pids: vec![OWN],
+                })
+            }
+            fn confirm(&mut self, _: &[u32]) -> io::Result<LsofRun> {
+                panic!("host-wide timeout must not reach confirm");
+            }
+        }
+
+        let mut probe = HungLsof {
+            timeout: Duration::from_millis(30),
+            killed_pid: None,
+        };
+        let started = Instant::now();
+        let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung lsof waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("cannot confirm") && error.contains("host-wide lsof timed out"),
+            "{error}"
+        );
+        let pid = probe.killed_pid.expect("timeout must name the child");
+        assert!(
+            !process_alive(pid),
+            "pid {pid} still alive after deadline kill"
+        );
+    }
+
+    /// Cards `20261124-b-b3678e`/`20261124-b-e08803`: both `lsof` passes'
+    /// bound grows with the pid list, never below the base deadline nor
+    /// above the cap.
+    #[test]
+    fn cwd_lsof_timeout_scales_with_the_pid_count_within_its_bounds() {
+        assert_eq!(cwd_lsof_timeout(CWD_PROBE_TIMEOUT, 0), CWD_PROBE_TIMEOUT);
+        assert_eq!(cwd_lsof_timeout(CWD_PROBE_TIMEOUT, 100), CWD_PROBE_TIMEOUT);
+        assert_eq!(
+            cwd_lsof_timeout(CWD_PROBE_TIMEOUT, 500),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            cwd_lsof_timeout(CWD_PROBE_TIMEOUT, 100_000),
+            CWD_LSOF_MAX_TIMEOUT
+        );
+        assert_eq!(
+            cwd_lsof_timeout(Duration::from_millis(30), 1),
+            Duration::from_millis(30)
+        );
+    }
+
+    /// Card `20261124-b-e08803`: the host-wide pass skips name/port/login
+    /// lookups, reads only this uid's processes, and is bounded by the
+    /// same pid-scaled deadline as the recheck, not a flat
+    /// [`CWD_PROBE_TIMEOUT`].
+    #[test]
+    fn host_wide_lsof_reads_only_this_uid_within_a_pid_scaled_deadline() {
+        let same_uid = SameUidPids {
+            uid: OWN_UID,
+            pids: (1..=600).collect(),
+        };
+        let (args, timeout) = host_wide_lsof(CWD_PROBE_TIMEOUT, &same_uid);
+        assert_eq!(
+            args,
+            ["-n", "-P", "-l", "-a", "-u", "501", "-d", "cwd", "-Fn"]
+        );
+        assert_eq!(timeout, Duration::from_secs(18));
+        let few = SameUidPids {
+            uid: 0,
+            pids: vec![OWN],
+        };
+        let (args, timeout) = host_wide_lsof(CWD_PROBE_TIMEOUT, &few);
+        assert_eq!(args[4..6], ["-u", "0"]);
+        assert_eq!(timeout, CWD_PROBE_TIMEOUT);
+    }
+
+    #[test]
+    fn recheck_lsof_reads_exactly_its_pids_within_a_pid_scaled_deadline() {
+        let (args, timeout) = recheck_lsof(CWD_PROBE_TIMEOUT, &[7, OWN, 4242]);
+        assert_eq!(
+            args,
+            [
+                "-n",
+                "-P",
+                "-l",
+                "-a",
+                "-d",
+                "cwd",
+                "-Fn",
+                "-p",
+                "7,100,4242"
+            ]
+        );
+        assert_eq!(timeout, CWD_PROBE_TIMEOUT);
+        let pids: Vec<u32> = (1..=500).collect();
+        assert_eq!(
+            recheck_lsof(CWD_PROBE_TIMEOUT, &pids).1,
+            Duration::from_secs(15)
+        );
+    }
+
+    /// Only this process's own uid's pids reach the recheck, read from
+    /// its own row; no own row, or an unreadable row, is an error.
+    #[test]
+    fn same_uid_pids_keeps_only_this_processs_uid_and_fails_closed() {
+        let ps = "    1     0\n  100   501\n  200   501\n  300    0\n";
+        assert_eq!(
+            same_uid_pids(ps, 100).unwrap(),
+            SameUidPids {
+                uid: 501,
+                pids: vec![100, 200]
+            }
+        );
+        assert_eq!(
+            same_uid_pids(ps, 300).unwrap(),
+            SameUidPids {
+                uid: 0,
+                pids: vec![1, 300]
+            }
+        );
+        let error = same_uid_pids(ps, 7).unwrap_err().to_string();
+        assert!(
+            error.contains("did not list this process itself"),
+            "{error}"
+        );
+        let error = same_uid_pids("  100   501\n  2x0   501\n", 100)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unreadable row"), "{error}");
+        assert!(same_uid_pids("  100\n", 100).is_err());
+    }
+
+    #[test]
+    fn run_with_deadline_returns_stdout_of_a_finished_command() {
+        let mut command = Command::new("echo");
+        command.arg("cwd-probe");
+        match run_with_deadline(&mut command, CWD_PROBE_TIMEOUT).unwrap() {
+            DeadlineRun::Finished(output) => {
+                assert!(output.status.success(), "{:?}", output.status);
+                assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "cwd-probe");
+            }
+            DeadlineRun::TimedOut { pid } => panic!("echo timed out, pid {pid}"),
+        }
+    }
+
+    /// Direct child of a 5s `sleep` is killed at a 30ms deadline and
+    /// reaped (not a zombie). Reverting the kill leaves the pid alive;
+    /// reverting the deadline lets `sleep 5` finish and this asserts
+    /// `TimedOut`.
+    #[test]
+    fn run_with_deadline_times_out_and_kills_the_child() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let started = Instant::now();
+        match run_with_deadline(&mut command, Duration::from_millis(30)).unwrap() {
+            DeadlineRun::TimedOut { pid } => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "deadline waited {:?}",
+                    started.elapsed()
+                );
+                for _ in 0..20 {
+                    if !process_alive(pid) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                panic!("pid {pid} still alive after deadline kill");
+            }
+            DeadlineRun::Finished(_) => panic!("sleep 5 finished before a 30ms deadline"),
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 
     /// Card `20261122-b-78bcf9`: a lane kept for any reason — here an
@@ -9575,7 +10723,7 @@ pub(crate) mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(500));
-        let result = has_process_cwd(&lane.path);
+        let result = host_lane_cwd_pids(&lane.path);
         child.kill().unwrap();
         child.wait().unwrap();
         result.unwrap();
@@ -11191,7 +12339,10 @@ pub(crate) mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("note"), "before").unwrap();
         let before = snapshot_state(&state).unwrap();
-        let retained = store.remove_lane(&lane, false, false).unwrap().unwrap();
+        let retained = store
+            .remove_lane(&lane, false, false, false)
+            .unwrap()
+            .unwrap();
         fs::write(retained.join("note"), "late content").unwrap();
         assert!(store
             .restore_if_changed(&lane, &retained, &before)
@@ -11711,8 +12862,8 @@ pub(crate) mod tests {
     /// Card `20261122-b-78bcf9`: a done lane some leftover still uses as
     /// its cwd is refused with that holder's own pid, command and cwd named,
     /// plus the reap verb that ends it — never the bare "live process cwd"
-    /// that named nothing. Skips (never fails) where this host's process
-    /// cwd probe is unavailable, e.g. a sandbox that hides `lsof`/`/proc`.
+    /// that named nothing. The holder is injected (card
+    /// `20261124-b-b3678e`); its command is still read from `ps`.
     #[test]
     fn merge_refusal_names_each_live_cwd_holder_and_the_reap_verb() {
         let repo = TempRepo::new();
@@ -11721,10 +12872,7 @@ pub(crate) mod tests {
         let script = fake_scanner("exit 0");
         let secrets = secrets_scan_with(&script);
         let child = LaneChild::sleep_in(&lane.path);
-        if !matches!(has_process_cwd(&lane.path), Ok(true)) {
-            eprintln!("skipped: this host's process cwd probe cannot see a spawned child");
-            return;
-        }
+        hold_lane_cwd(child.id(), &lane.path);
 
         let error = store.merge("held-task", &secrets, &[]).unwrap_err();
         fs::remove_file(&script).ok();
@@ -12532,5 +13680,205 @@ pub(crate) mod tests {
                 "{pattern} vs {path}"
             );
         }
+    }
+
+    /// Card `20261122-b-5815c2`: a lane with one unique commit and a
+    /// finished, recorded-in-lane task — archivable only by authority.
+    /// The commit's content names the task, so two lanes made within the
+    /// same second never share a commit (card `20261123-b-3702c3`).
+    fn finished_unmerged_lane(store: &Worktrees, task: &str) -> (Lane, String) {
+        let lane = store.create(task, "HEAD").unwrap();
+        fs::write(lane.path.join("feature"), format!("unique {task}\n")).unwrap();
+        git(&lane.path, &["add", "feature"], None).unwrap();
+        git(&lane.path, &["commit", "-m", "unique feature"], None).unwrap();
+        let own_task_dir = lane.path.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&own_task_dir).unwrap();
+        fs::write(own_task_dir.join("status"), "done\n").unwrap();
+        fs::write(own_task_dir.join("result.md"), "builder findings\n").unwrap();
+        let tip = store.tip(task).unwrap();
+        (lane, tip)
+    }
+
+    #[test]
+    fn prune_archives_a_branch_its_archive_ref_already_holds_at_the_tip() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261122-builder-4074d8";
+        let (lane, tip) = finished_unmerged_lane(&store, task);
+        let reference = format!("refs/multiverse/archive/{task}");
+        git(&repo.0, &["update-ref", &reference, &tip], None).unwrap();
+
+        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        assert!(
+            matches!(&preview[..], [PruneOutcome::WouldArchive { .. }]),
+            "{preview:?}"
+        );
+        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        assert!(
+            matches!(&outcomes[..], [PruneOutcome::Archived { tip: archived, .. }] if archived == &tip),
+            "{outcomes:?}"
+        );
+        assert!(!lane.path.exists());
+        assert!(!store.branch_exists(task).unwrap());
+        assert_eq!(
+            git(&repo.0, &["rev-parse", &reference], None)
+                .unwrap()
+                .trim(),
+            tip
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_lane_whose_archive_ref_holds_a_different_commit_naming_both() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261122-builder-4074d9";
+        let (lane, tip) = finished_unmerged_lane(&store, task);
+        let other = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        let other = other.trim();
+        let reference = format!("refs/multiverse/archive/{task}");
+        git(&repo.0, &["update-ref", &reference, other], None).unwrap();
+
+        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let [PruneOutcome::Kept { reason, .. }] = &outcomes[..] else {
+            panic!("{outcomes:?}");
+        };
+        assert!(reason.contains(&other[..12]), "{reason}");
+        assert!(reason.contains(&tip[..12]), "{reason}");
+        assert!(lane.path.exists());
+        assert_eq!(store.tip(task).unwrap(), tip);
+        assert_eq!(
+            git(&repo.0, &["rev-parse", &reference], None)
+                .unwrap()
+                .trim(),
+            other
+        );
+    }
+
+    #[test]
+    fn prune_removes_a_lane_whose_branch_was_already_retired() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261122-builder-4074da";
+        let (lane, tip) = finished_unmerged_lane(&store, task);
+        git(
+            &repo.0,
+            &[
+                "update-ref",
+                &format!("refs/multiverse/archive/{task}"),
+                &tip,
+            ],
+            None,
+        )
+        .unwrap();
+        git(
+            &repo.0,
+            &["update-ref", "-d", &format!("refs/heads/{}", lane.branch)],
+            None,
+        )
+        .unwrap();
+
+        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        assert!(
+            matches!(&preview[..], [PruneOutcome::WouldRemove { branch_refusal: Some(r), .. }] if r == BRANCH_ALREADY_RETIRED),
+            "{preview:?}"
+        );
+        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let [PruneOutcome::Removed {
+            branch_refusal: Some(refusal),
+            rescued,
+            ..
+        }] = &outcomes[..]
+        else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(refusal, BRANCH_ALREADY_RETIRED);
+        assert!(!lane.path.exists());
+        assert!(
+            rescued.iter().any(|path| path.ends_with("status")),
+            "{rescued:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.0.join(".multiverse/tasks").join(task).join("status")).unwrap(),
+            "done\n"
+        );
+        assert!(!store.branch_exists(task).unwrap());
+        assert!(registered_paths(&store)
+            .iter()
+            .all(|path| path != &lane.path));
+    }
+
+    #[test]
+    fn prune_keeps_a_branchless_lane_with_changes_or_a_commit_on_no_other_ref() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let dirty = "20261122-builder-4074db";
+        let (dirty_lane, tip) = finished_unmerged_lane(&store, dirty);
+        git(
+            &repo.0,
+            &[
+                "update-ref",
+                &format!("refs/multiverse/archive/{dirty}"),
+                &tip,
+            ],
+            None,
+        )
+        .unwrap();
+        git(
+            &repo.0,
+            &[
+                "update-ref",
+                "-d",
+                &format!("refs/heads/{}", dirty_lane.branch),
+            ],
+            None,
+        )
+        .unwrap();
+        fs::write(dirty_lane.path.join("feature"), "edited\n").unwrap();
+
+        let unreferenced = "20261122-builder-4074dc";
+        let (bare_lane, bare_tip) = finished_unmerged_lane(&store, unreferenced);
+        assert_ne!(
+            tip, bare_tip,
+            "the dirty lane's archive ref must not hold the bare tip"
+        );
+        git(
+            &repo.0,
+            &[
+                "update-ref",
+                "-d",
+                &format!("refs/heads/{}", bare_lane.branch),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let reason = |task: &str| match outcomes.iter().find(|o| outcome_task(o) == task) {
+            Some(PruneOutcome::Kept { reason, .. }) => reason.clone(),
+            other => panic!("{task}: {other:?}"),
+        };
+        assert_eq!(reason(dirty), "lane has uncommitted changes");
+        let bare = reason(unreferenced);
+        assert!(
+            bare.contains("is on no other ref") && bare.contains(&bare_tip[..12]),
+            "{bare}"
+        );
+        assert!(dirty_lane.path.exists());
+        assert!(bare_lane.path.exists());
+    }
+
+    fn registered_paths(store: &Worktrees) -> Vec<PathBuf> {
+        let listed = git(
+            &store.project,
+            &["worktree", "list", "--porcelain", "-z"],
+            None,
+        )
+        .unwrap();
+        listed
+            .split('\0')
+            .filter_map(|field| field.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .collect()
     }
 }

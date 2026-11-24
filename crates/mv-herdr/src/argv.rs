@@ -665,13 +665,34 @@ pub fn agent_read(name: &str, source: Option<&str>, lines: Option<u32>) -> Herdr
     command(argv, "read the agent's screen (diagnostics)")
 }
 
+/// Herdr types a `pane run` script into the pane's terminal, and refuses
+/// any line this long or longer while that terminal is in canonical mode
+/// ("input contains a N-byte line but the terminal is in canonical mode
+/// with a 1024-byte limit"). Every script handed to [`pane_run`] must keep
+/// each of its lines under it (card `20261124-b-258fad`).
+pub const PANE_RUN_LINE_LIMIT: usize = 1024;
+
+/// Whether every line of `script` is under [`PANE_RUN_LINE_LIMIT`] bytes —
+/// the check a caller makes before [`pane_run`] so an overlong line is a
+/// clear refusal rather than Herdr's canonical-mode error.
+pub fn pane_run_fits(script: &str) -> bool {
+    script
+        .split('\n')
+        .all(|line| line.len() < PANE_RUN_LINE_LIMIT)
+}
+
 /// Run a shell command in a pane, in the shell the agent will start
 /// from. Used for exactly one thing: clearing inherited auth variables
 /// before `agent start`, which `--env` cannot do (an empty value still
 /// counts as set, so the variable must actually be unset). Because the
 /// agent is started in this same shell, state changed here is inherited
-/// by the agent.
+/// by the agent. Callers check [`pane_run_fits`] first; a longer line is
+/// a bug in the caller, not something Herdr would accept.
 pub fn pane_run(pane_id: &str, script: &str) -> HerdrCommand {
+    debug_assert!(
+        pane_run_fits(script),
+        "pane run script has a line of {PANE_RUN_LINE_LIMIT} bytes or more"
+    );
     command(
         vec![
             herdr_binary(),
@@ -1431,6 +1452,14 @@ mod tests {
         assert!(!in_herdr_pane(Some(&unset)));
 
         assert!(!in_herdr_pane(Some(&std::collections::HashMap::new())));
+    }
+
+    #[test]
+    fn pane_run_fits_checks_every_line_against_the_canonical_mode_limit() {
+        assert!(pane_run_fits(&"x".repeat(PANE_RUN_LINE_LIMIT - 1)));
+        assert!(!pane_run_fits(&"x".repeat(PANE_RUN_LINE_LIMIT)));
+        let lines = format!("short\n{}", "x".repeat(PANE_RUN_LINE_LIMIT));
+        assert!(!pane_run_fits(&lines));
     }
 
     #[test]

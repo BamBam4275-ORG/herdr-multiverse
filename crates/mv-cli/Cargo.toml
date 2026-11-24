@@ -32,3 +32,6 @@ rustix = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
 mv-herdr = { workspace = true }
+# Card 20261124-b-831813: the test binary honours MULTIVERSE_TEST_CWD_PROBE
+# (tests/support sets it), so no integration test runs the host lsof probe.
+mv-state = { workspace = true, features = ["test-support"] }

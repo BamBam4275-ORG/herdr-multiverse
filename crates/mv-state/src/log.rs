@@ -712,27 +712,13 @@ pub(crate) mod tests {
             );
         }
         fs::write(project.0.join("start"), b"go").unwrap();
-        let start = Instant::now();
+        // Card `20261123-b-c2b3f1`: waits for each worker however long a
+        // loaded host makes it take; a 20s cap here failed a correct run.
         let mut failure = None;
         for child in &mut children {
-            loop {
-                match child.try_wait().unwrap() {
-                    Some(status) => {
-                        if !status.success() {
-                            failure = Some(format!("child exited {status}"));
-                        }
-                        break;
-                    }
-                    None if start.elapsed() < Duration::from_secs(20) => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    None => {
-                        child.kill().unwrap();
-                        child.wait().unwrap();
-                        failure = Some("child timed out".into());
-                        break;
-                    }
-                }
+            let status = child.wait().unwrap();
+            if !status.success() {
+                failure = Some(format!("child exited {status}"));
             }
         }
         assert!(failure.is_none(), "{failure:?}");

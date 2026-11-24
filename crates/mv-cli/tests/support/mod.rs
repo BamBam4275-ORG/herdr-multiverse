@@ -68,6 +68,16 @@ impl KillOnDrop {
             .expect("child not already taken")
             .wait_with_output()
     }
+
+    /// Whether the child has already exited, without waiting for it.
+    pub fn has_exited(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .expect("child not already taken")
+            .try_wait()
+            .expect("poll background child")
+            .is_some()
+    }
 }
 
 impl Drop for KillOnDrop {
@@ -79,20 +89,69 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// A hang guard, not a property under test: how long a test waits for an
+/// event (a marker file, a background exit) before failing with a message
+/// naming what never happened. Generous on purpose — prepare alone has been
+/// seen to take ~50s at host load ~60 (card `20261123-b-d8749d`) — so load
+/// can never run it out on correct code; it exists only so a regression that
+/// never produces the event fails instead of hanging the suite.
+pub const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// See [`Sandbox::dispatch_background_with_slow_pane_layout`].
 pub struct SlowPaneLayoutDispatch {
-    pub child: KillOnDrop,
-    pub layout_started: PathBuf,
-    pub layout_finished: PathBuf,
+    child: KillOnDrop,
+    layout_started: PathBuf,
     layout_release: PathBuf,
 }
 
 impl SlowPaneLayoutDispatch {
-    /// Lets the paused `pane layout` call proceed. Call this only after
-    /// observing whatever the test needed to observe while it was paused —
-    /// releasing early is the point, not a courtesy.
+    /// Blocks until the fake Herdr is provably parked inside the first
+    /// `pane layout` call (its `layout_started` marker exists), so whatever
+    /// the test does next happens while dispatch cannot get past that call.
+    /// Fails at once with dispatch's own output if dispatch exits before
+    /// ever reaching it, and only after [`HANG_GUARD`] if it neither parks
+    /// nor exits.
+    pub fn wait_until_pane_layout_parked(&mut self) {
+        let guard = std::time::Instant::now() + HANG_GUARD;
+        while !self.layout_started.exists() {
+            if self.child.has_exited() {
+                let output = KillOnDrop(self.child.0.take()).wait_with_output().unwrap();
+                panic!(
+                    "dispatch exited before reaching the parked pane layout call\n\
+                     stdout:\n{}\nstderr:\n{}",
+                    stdout(&output),
+                    stderr(&output)
+                );
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "hang guard: dispatch neither reached the pane layout call nor exited \
+                 within {HANG_GUARD:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Lets the parked `pane layout` call proceed. Call this only after
+    /// observing whatever the test needed to observe while it was parked —
+    /// releasing is the test's decision, never a timeout's.
     pub fn release_pane_layout(&self) {
         fs::write(&self.layout_release, b"").unwrap();
+    }
+
+    /// Waits for dispatch to exit — call [`Self::release_pane_layout`] first.
+    pub fn wait_with_output(mut self) -> Output {
+        KillOnDrop(self.child.0.take())
+            .wait_with_output()
+            .expect("dispatch must exit")
+    }
+}
+
+impl Drop for SlowPaneLayoutDispatch {
+    /// On a panic path the parked wrapper would otherwise wait for a release
+    /// that never comes; release it before `child`'s own drop kills dispatch.
+    fn drop(&mut self) {
+        let _ = fs::write(&self.layout_release, b"");
     }
 }
 
@@ -230,7 +289,11 @@ recipient = ["sandbox"]
             .env("HERDR_PANE_ID", "w52:p1")
             .env("CODEX_HOME", self.root.join("codex-home"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.root.join("home/.gitconfig"));
+            .env("GIT_CONFIG_GLOBAL", self.root.join("home/.gitconfig"))
+            // Card 20261124-b-831813: never the host's own `lsof`/`ps` cwd
+            // probe, which timed out under full-suite load and kept lanes
+            // `prune` was expected to remove. No test here holds a lane.
+            .env(mv_state::worktrees::CWD_PROBE_OVERRIDE_ENV, "none");
         command
     }
 
@@ -286,38 +349,33 @@ recipient = ["sandbox"]
     }
 
     /// Spawns `dispatch` in the background against a `HERDR_BIN_PATH`
-    /// wrapper that pauses on the very first `pane layout` call — the
+    /// wrapper that parks on the very first `pane layout` call — the
     /// earliest Herdr round trip dispatch makes once pane placement starts —
     /// then execs the repository's real `fake-herdr` for every call,
     /// including that one, so the dispatch itself still completes normally.
-    /// The pause is a signal the test controls, not a sleep: the wrapper
-    /// drops a marker file the instant it starts pausing (`layout_started`),
-    /// then polls for a release marker ([`SlowPaneLayoutDispatch::release_pane_layout`])
-    /// every 100ms before dropping a second marker the instant it stops
-    /// (`layout_finished`) and exec'ing the real call. A test can therefore
-    /// observe whether the layout call is still in progress, and control
-    /// exactly how long it stays that way, without racing a wall-clock
-    /// bound: it can assert a concurrent `activity send` into the same
-    /// project completed while `layout_finished` does not yet exist, to
-    /// prove dispatch's own project lock (`routing.log.lock`) was not still
-    /// held across that Herdr call (card `20261115-b-c8bcb5`). The poll is
-    /// itself bounded to 5s so that a regression which keeps the lock held
-    /// (and so keeps the concurrent `activity send` blocked, so the test
-    /// never reaches the point of releasing the pane layout call) still
-    /// resolves as a failed assertion — `layout_finished` already present by
-    /// the time the blocked call returns — rather than hanging forever.
+    /// The park is an event handshake, not a sleep and not a deadline: the
+    /// wrapper drops a `layout_started` marker the instant it parks
+    /// ([`SlowPaneLayoutDispatch::wait_until_pane_layout_parked`] waits for
+    /// it), then stays parked for as long as it takes until the test writes
+    /// the release marker ([`SlowPaneLayoutDispatch::release_pane_layout`]).
+    /// Anything the test runs in between therefore runs while dispatch is
+    /// provably inside that Herdr call, however slow the host is — e.g. a
+    /// concurrent `activity send` into the same project, proving dispatch's
+    /// own project lock (`routing.log.lock`) was not held across the call
+    /// (cards `20261115-b-c8bcb5`, `20261123-b-d8749d`). The wrapper gives up
+    /// (exit 1) only if the sandbox root disappears, so a panicked test
+    /// cannot leave it polling forever.
     pub fn dispatch_background_with_slow_pane_layout(&self, task: &str) -> SlowPaneLayoutDispatch {
         let script_path = self.root.join("slow-herdr.sh");
         let layout_started = self.root.join("layout-started");
-        let layout_finished = self.root.join("layout-finished");
         let layout_release = self.root.join("layout-release");
         fs::write(
             &script_path,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = pane ] && [ \"$2\" = layout ]; then\n  : > \"{started}\"\n  i=0\n  while [ ! -f \"{release}\" ] && [ \"$i\" -lt 50 ]; do\n    sleep 0.1\n    i=$((i + 1))\n  done\n  : > \"{finished}\"\nfi\nexec \"{real}\" \"$@\"\n",
+                "#!/bin/sh\nif [ \"$1\" = pane ] && [ \"$2\" = layout ]; then\n  : > \"{started}\"\n  while [ ! -f \"{release}\" ]; do\n    [ -d \"{root}\" ] || exit 1\n    sleep 0.1\n  done\nfi\nexec \"{real}\" \"$@\"\n",
                 started = layout_started.display(),
                 release = layout_release.display(),
-                finished = layout_finished.display(),
+                root = self.root.display(),
                 real = fake_binary().display(),
             ),
         )
@@ -347,7 +405,6 @@ recipient = ["sandbox"]
         SlowPaneLayoutDispatch {
             child: KillOnDrop::new(child),
             layout_started,
-            layout_finished,
             layout_release,
         }
     }
@@ -431,7 +488,10 @@ pub fn stderr(output: &Output) -> String {
 
 /// Proves `KillOnDrop` actually kills a still-running child when dropped
 /// without `wait_with_output` ever being called — the panic path a failed
-/// `assert!` would take.
+/// `assert!` would take. `drop` both kills and reaps the child before it
+/// returns, so the pid is gone the moment `drop` does: one check, no
+/// deadline. A drop that skipped the kill leaves `sleep 60` running, and one
+/// that skipped the reap leaves a zombie `ps` still lists — both fail here.
 #[test]
 fn kill_on_drop_kills_a_still_running_child() {
     let child = Command::new("sleep")
@@ -440,18 +500,13 @@ fn kill_on_drop_kills_a_still_running_child() {
         .expect("spawn a long-running child to kill");
     let pid = child.id();
     drop(KillOnDrop::new(child));
-    let alive = || {
-        Command::new("ps")
-            .args(["-p", &pid.to_string()])
-            .status()
-            .is_ok_and(|status| status.success())
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while alive() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "child {pid} was still alive 5s after KillOnDrop dropped it"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let alive = Command::new("ps")
+        .args(["-p", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    assert!(
+        !alive,
+        "child {pid} was still listed after KillOnDrop's drop returned"
+    );
 }

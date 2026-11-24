@@ -318,28 +318,27 @@ things before it lands a lane:
 ## Board colour
 
 `multiverse board` emits ANSI SGR color only when the terminal is
-confirmed. A first Linux install inside a Herdr board tab otherwise
-prints fragments like `[92m` / `[0m` as text: the renderer emits a
-real ESC byte (`0x1b`) in front of every SGR sequence, `visible_width`
-skips those sequences, and if the pane then drops the ESC the leftover
-brackets become visible characters the width math did not count, so
-cards overlap.
+confirmed. A Herdr pane is treated like any other terminal: it passes
+SGR through and exports `TERM=xterm-256color` / `COLORTERM=truecolor`,
+so the board is colored there by default. `board --watch` draws through
+ratatui, which does not interpret ANSI, so the watch view converts each
+SGR sequence into a cell style rather than drawing it. (An earlier
+build passed the raw sequences straight to ratatui, which dropped the
+ESC byte and drew fragments like `[92m` / `[0m` as text; that was the
+watch renderer, not Herdr.)
 
 Color stays **off** unless every one of these is true:
 
 - stdout is a tty
 - `TERM` is unset or is not `dumb`
-- the process is not inside a Herdr pane (`HERDR_ENV=1` or a non-empty
-  `HERDR_PANE_ID` — plugin-directory variables and `HERDR_BIN_PATH` do
-  not count)
 - the terminal names color support: a non-empty `COLORTERM`, or `TERM`
   containing `color`, `256`, or `xterm` (matched case-insensitively)
 
 `--no-color` and a non-empty `NO_COLOR` always suppress color, including
 when the terminal is confirmed and when `--color always` is passed.
 `--color {always,auto,never}` (default `auto`) is the board flag:
-`always` forces color on even inside a Herdr pane and even when stdout
-is not a tty; `never` is the same as `--no-color`. `--no-color` wins if
+`always` forces color on even when stdout is not a tty or the terminal
+is unconfirmed; `never` is the same as `--no-color`. `--no-color` wins if
 both are passed. `[board].color` is a boolean (default `false`); `true`
 is the config equivalent of `--color always`, for a fleet that wants
 color in the dashboard / home board tabs Herdr starts. A non-boolean
@@ -434,27 +433,42 @@ consulted for it:
 - `permissions.fleet.extends=":workspace"` — reads anywhere, writes to the
   workspace root (`-C <worktree>`) and temp directories.
 - `permissions.fleet.filesystem={...}` — `write` on the worktree, the
-  project's common `.git` and the lane's own gitdir, `~/.docker/buildx`,
+  shared git objects and the lane's own gitdir, `~/.docker/buildx`,
   and Go's hardcoded caches `$HOME/Library/Caches/go-build` and
   `$HOME/go/pkg/mod` (`crates/mv-engine/src/codex_worktree_permissions.rs`);
   `deny` on every entry *beside* the path from the project's parent
   directory down to the worktree — sibling projects, the main checkout's
-  own files and `.multiverse` state, and other lanes' worktrees. Other
-  lanes' gitdirs under `<common>/.git/worktrees/` are denied the same
-  way, and `.git/hooks` is always denied, so a seat cannot retarget
-  another lane's HEAD/index or plant a hook that later runs unsandboxed.
+  own files and `.multiverse` state, and other lanes' worktrees — written
+  as complement globs that match every name at that level except the
+  path's next component and the names kept there.
+- The common gitdir (`.git` in the main checkout) is `read`. A writer
+  lane gets `write` only on shared `objects`, its private gitdir
+  (`.git/worktrees/<id>`), and its own loose branch ref
+  `refs/heads/multiverse/<task-id>` and reflog, including their lock
+  files. The ref grants require that branch to be checked out at launch;
+  a reader or a lane on a different or detached HEAD gets no shared ref
+  writes. Other branches, tags, `packed-refs`, and the main checkout's
+  HEAD/index/reflog cannot be rewritten. The common gitdir's `config`,
+  `config.worktree`, `info`, and `modules`, and the lane gitdir's
+  `config.worktree`, stay `read`. `.git/hooks` is always denied, so a
+  lane cannot plant a hook that later runs unsandboxed. Other lanes'
+  gitdirs that exist at launch are denied outright; later gitdirs
+  inherit the common gitdir's `read` boundary.
 - For a writer lane, `write` on the project's `.multiverse` directory
   itself, so the lane-side commands its brief names keep working:
   `multiverse activity update` and `activity inbox --peek` append to
   `routing.log` under `routing.log.lock`, maintain the
   `routing.log.index`/`routing.log.index.fp` sidecars and rewrite
   `activity.lastseen`, and `multiverse scratch open|read|close` takes the
-  same lock. Those entries are left undenied; `worktrees` and
-  `activity.cursor` are narrowed back to `read` (a lane may read the
-  Nexus's inbox cursor but never advance it), and every other entry
-  there — `tasks` (other tasks), `briefs`, `inputs`, `evidence`,
-  `rescued`, `worktree-state`, the Nexus seed, `PASSDOWN.md` — stays
-  `deny`, which also refuses renaming or deleting it. The lane's own
+  same lock. Those entries, and the `.tmp*` temp files the sidecars are
+  replaced through, are left undenied; `worktrees`, `activity.cursor` (a
+  lane may read the Nexus's inbox cursor but never advance it), and
+  `roster.toml` (every `multiverse` call's config load reads it) are
+  narrowed back to `read`, and every other name there — `tasks` (other
+  tasks), `briefs`, `inputs`, `evidence`, `rescued`, `worktree-state`,
+  the Nexus seed, `PASSDOWN.md`, and anything created later — is
+  `deny`, which also refuses creating, renaming, or deleting it. The
+  project's `.venv` is `read`. The lane's own
   `result.md` and `status` live in `<worktree>/.multiverse/tasks/<task>`,
   inside the worktree's own grant. Directory-level `write` is needed
   because the lock path sets the directory's mode and the sidecars are
@@ -469,24 +483,41 @@ consulted for it:
   carve-out that stops a rewrite of `PASSDOWN.md`, other tasks, briefs,
   or the checkout. The task directory stays writable as a child `write`
   under `tasks` `read`. That seat can still write its own
-  `result.md`/`status` and append to the routing log.
+  `result.md`/`status` and append to the routing log. Only the code
+  root gets complement globs for a reader; a new child of the project or
+  its `.multiverse` created after launch stays writable to it.
+
+Avoid packing refs in the main checkout while Codex lanes are running:
+`git gc` or `git pack-refs --all` can pack a live lane's branch, after
+which each commit in that lane prints
+`error: Unable to create .git/packed-refs.lock: Operation not permitted`
+even though the commit lands. Plain `git pack-refs` (without `--all`)
+packs tags and already-packed refs, leaving branch refs that have never
+been packed loose; it does not unpack an already-packed lane ref
+([Git reference](https://git-scm.com/docs/git-pack-refs)).
 
 A profile with a `deny` entry is the only Codex setting that restricts
 reads: Codex's macOS Seatbelt policy then drops its blanket read allow, so
 a denied path is unreadable to every command the agent runs. The parent
 directories themselves stay readable (git needs them to resolve the
 worktree's real path), so a lane can list sibling names but not open
-them. The deny list is computed when the lane launches; anything created
-after that — a later lane's worktree — stays readable, and a new entry
-directly under the project's `.multiverse` is also writable. Ancestors of
-`$HOME` are never listed. A project sitting directly in `$HOME` does
-deny its HOME-level siblings (`~/other-project`, `~/.ssh`) except the
-toolchain directories the builder already names (`~/.cargo`,
+them. Seatbelt checks a glob deny when a path is accessed, so an entry
+created after launch — a later lane's worktree, a new sibling project, a
+new file under the project's `.multiverse` — is denied too. A level whose
+path or kept names use a character outside `[A-Za-z0-9._-]` cannot be
+written as a glob; that level falls back to listing the entries that
+exist at launch, and anything created there afterwards stays readable.
+Ancestors of `$HOME` are never covered. A project sitting directly in
+`$HOME` does deny its HOME-level siblings (`~/other-project`, `~/.ssh`)
+except the toolchain directories the builder already names (`~/.cargo`,
 `~/.rustup`, `~/.codex`, and the ancestors of the HOME-relative write
-grants). If `$HOME` does not resolve, those HOME-relative grants are
-omitted rather than rewritten under `/`. Sibling names that contain C0
-control characters are escaped in the table so a planted newline cannot
-drop the filesystem map. The profile is never combined with
+grants) and the fleet's own `~/.config` and `~/.local`. If `$HOME` does
+not resolve, those HOME-relative grants are omitted rather than
+rewritten under `/`. Sibling names that contain C0 control characters
+are escaped in the table so a planted newline cannot drop the
+filesystem map. A `roster.toml` the process may not read is treated as
+absent, so a denied sibling project's roster does not break a lane's
+config load. The profile is never combined with
 `--sandbox`/`sandbox_mode`, which cannot deny reads. The builder is
 `crates/mv-engine/src/codex_worktree_permissions.rs`.
 
@@ -524,9 +555,14 @@ already been typed, the brief is sent again once. If the dialog is still
 up when the wait ends, the pane is kept, the task is **not** recorded
 `failed-to-start` (it stays awaiting on that live pane), and
 `.multiverse/evidence/<task>-failed-to-start.txt` is written with
-`reason: needs-attention:trust-dialog`. If the pane has left the dialog
-by then, the dispatch is recorded `failed-to-start` with that reason as
-usual.
+`reason: needs-attention:trust-dialog`. If the pane has already left
+the dialog when the wait ends, the dispatch is recorded
+`failed-to-start` with that reason as usual. A later write pass of
+`tasks --reconcile` or `sweep` re-delivers the brief once that
+still-awaiting pane is idle at a composer with the dialog gone,
+appending `event=started` so the send happens at most once. A
+`tasks --reconcile --read-only` or `sweep --dry-run` pass reports
+`would re-deliver` and sends nothing.
 
 **Failed-to-start evidence.** When a dispatch fails after a pane exists,
 `finalize_dispatch_attempt` writes
@@ -542,10 +578,45 @@ field (`failed_to_start_reason`):
 - `needs-attention:trust-dialog` — a trust dialog (evidence is written;
   the task is not recorded `failed-to-start` while the dialog is still
   up)
-- `not-ready-timeout` — the pane did not become readable and ready
+- `never-started` — in the whole readiness budget, no `agent list`
+  entry for the agent ever appeared or no pane read ever showed any text.
+  This is recorded only after a retry in a fresh pane also never started
+  (see below)
+- `not-ready-timeout` — the agent was detected and readable but never
+  became ready
 - `unreadable-pane` — the pane is unreadable
 - `blank-after-prompt` — the pane went blank after the prompt was typed
 - `start-error` — every other start failure
+
+**Never-started retry.** A dispatch whose agent never started gets one
+retry; the plain `not-ready-timeout` above gets none. The retry works
+like this:
+
+1. The dead pane's evidence is saved as
+   `.multiverse/evidence/<task>-never-started-first-pane.txt`.
+2. That pane is closed, even with `keep_pane_on_failure`, because it
+   shows nothing.
+3. Under the fleet lock, the fleet halt is checked again and a fresh pane
+   is opened, which writes a second `event=pane` line to `routing.log`.
+   The agent is then started there under the same name. `start_dispatch`
+   already holds that lock on a command-routed never-detected miss and
+   reuses it; `prompt_dispatch` has dropped it and takes it again.
+
+If the second pane never starts either, the dispatch is recorded
+`failed-to-start` with `reason=never-started` and that pane is kept.
+A command-routed seat that Herdr never detects (`Herdr never detected
+an agent`) is this same class: one retry in a fresh pane. A trust
+dialog or other dialog, an agent that was detected but stayed busy, a
+brief that never submitted, and a command-routed bad command or spawn
+failure all fail on their one pane.
+
+**Load-scaled budgets.** `dispatch` and `council` stretch the 120 s
+readiness and prompt budgets when the host is overloaded. The
+multiplier is the 1-minute load average divided by the CPU count
+(`/proc/loadavg`, or `sysctl -n vm.loadavg` on macOS), applied only
+above 1.0 and capped at 3.0, so each budget is at most 360 s. The poll
+interval does not change. If the load cannot be read, the budgets stay
+at 120 s (`Timing::for_host` in `crates/mv-engine/src/runner.rs`).
 
 ## Redaction
 

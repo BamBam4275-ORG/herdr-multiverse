@@ -317,20 +317,15 @@ fn down_does_not_wait_on_an_unreachable_project() {
     unname_the_nexus_agent(&sandbox);
     blank_the_nexus_pane_label(&sandbox);
 
-    let started = std::time::Instant::now();
-    let output = sandbox.cli(&["down", "sandbox", "--timeout", "600"]);
-    let elapsed = started.elapsed();
+    // The proof is the absence of a TIMEOUT line, not how long `down` took
+    // (card `20261123-b-d8749d`). A one-second budget makes that observation
+    // load-independent both ways: correct code never waits on this project,
+    // so the budget is never consulted; a regression that waits on it can
+    // never see PASSDOWN.md confirmed, so it prints TIMEOUT once the budget
+    // runs out — however fast or slow the host is.
+    let output = sandbox.cli(&["down", "sandbox", "--timeout", "1"]);
     let text = stdout(&output);
 
-    // The real proof is the absence of a TIMEOUT line below; this bound is
-    // a generous sanity margin (a fifth of --timeout) against the command
-    // hanging, not the thing under test, so widening host load cannot flake
-    // it without the command actually waiting out a meaningful fraction of
-    // --timeout.
-    assert!(
-        elapsed.as_secs() < 120,
-        "an UNREACHABLE project must not wait out the --timeout: {elapsed:?}, {text}"
-    );
     assert_eq!(
         text.matches("UNREACHABLE").count(),
         1,

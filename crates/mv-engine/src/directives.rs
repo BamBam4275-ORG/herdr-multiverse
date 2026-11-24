@@ -378,6 +378,7 @@ pub(crate) mod tests {
     #[test]
     fn reads_existing_directives_and_expiration() {
         let dir = TempDir::new();
+        let before = SystemTime::now();
         let path = write_checked(
             &dir.0,
             "demo",
@@ -392,12 +393,11 @@ pub(crate) mod tests {
         );
         let directive = read(&dir.0, "demo").unwrap().unwrap();
         assert_eq!(directive.body, "Continue history.");
-        assert!(
-            SystemTime::now()
-                .duration_since(directive.written_at)
-                .unwrap()
-                < Duration::from_secs(5)
-        );
+        // Card `20261123-b-c2b3f1`: bracketed by the write itself rather
+        // than "within 5s of now", which a loaded host can stretch. The
+        // 2s slack is mtime granularity on coarse filesystems, not time.
+        assert!(directive.written_at + Duration::from_secs(2) >= before);
+        assert!(directive.written_at <= SystemTime::now());
         let boundary = parse_until("2026-11-02T00:00:00Z").unwrap();
         assert_eq!(directive.until, Some(boundary));
         assert!(active(&dir.0, "demo", boundary).unwrap().is_none());

@@ -30,16 +30,25 @@
 //! `.multiverse` state, and every other lane's worktree. Entries on the
 //! way to a granted path (the common `.git`, say) are never denied.
 //! Ancestors of `$HOME` are skipped so a walk that starts above `$HOME`
-//! never denies other users' homes. `$HOME` itself is listed when the
+//! never denies other users' homes. `$HOME` itself is covered when the
 //! project sits directly in it, so sibling projects and `~/.ssh` are
 //! denied; the toolchain directories this module already names
 //! (`~/.cargo`, `~/.rustup`, `~/.codex`, plus ancestors of the
-//! HOME-relative write grants) stay unlisted. `mv_config::load::resolve_home_dir`
-//! is the home primitive: when it returns `None`, the HOME-relative write
-//! grants are omitted rather than falling back to `/`. The denies are
-//! listed when the lane launches: an entry created afterwards — a later
-//! lane's worktree — stays readable. Glob denies cannot close that gap:
-//! an explicit glob deny beats the worktree's own `write` re-grant.
+//! HOME-relative write grants) and the fleet's own `~/.config` and
+//! `~/.local` stay readable. `mv_config::load::resolve_home_dir` is the
+//! home primitive: when it returns `None`, the HOME-relative write
+//! grants are omitted rather than falling back to `/`.
+//!
+//! Card `20261122-b-d4012a`: each level is denied with *complement
+//! globs* (`complement`) — patterns matching every name except the
+//! chain component and the level's kept names — rather than by listing
+//! the entries that exist at launch. Codex turns a glob deny into a
+//! Seatbelt regex checked when a path is accessed, so an entry created
+//! after launch (a later lane's worktree, a new sibling project) is
+//! denied too. The glob never matches the chain or a kept name, so it
+//! never overrides the worktree's own `write`. A level whose path or kept
+//! names fall outside `[A-Za-z0-9._-]` falls back to listing what exists
+//! at launch, which leaves later entries readable there.
 //!
 //! Finding `20261122-b-9b2612`: a writer lane still runs the lane-side
 //! `multiverse` commands its brief names — `activity update` and
@@ -53,16 +62,17 @@
 //! replaced through a same-directory temp file, so a `write` on each file
 //! is not enough (Codex sandbox: `file-write-mode` on `.multiverse`).
 //! The state directory is therefore granted `write` itself
-//! (`LANE_STATE_ENTRIES` stay undenied beneath it), the entry on the
-//! way to the worktree (`worktrees`) and `activity.cursor` are narrowed
-//! back to `read`, and every other entry there — other tasks, briefs,
-//! inputs, evidence, the Nexus seed, PASSDOWN — stays `deny`, which also
-//! refuses renaming or unlinking it. The lane's own task directory is
+//! (`LANE_STATE_ENTRIES` and `.tmp*` temp files stay undenied beneath
+//! it), the entry on the way to the worktree (`worktrees`),
+//! `activity.cursor`, and `roster.toml` (every config load reads each
+//! configured project's roster) are narrowed back to `read`, and every
+//! other name there — other tasks, briefs, inputs, evidence, the Nexus
+//! seed, PASSDOWN, and anything created later — is `deny`, which also
+//! refuses creating, renaming, or unlinking it. The project's `.venv` is
+//! `read` too. The lane's own task directory is
 //! `<worktree>/.multiverse/tasks/<task>` (`runner::write_brief` writes it
 //! under the launch cwd), so the worktree grant already covers its
-//! `result.md`/`status`. The cost: a new top-level file under the
-//! project's `.multiverse` is creatable, and an entry created there after
-//! launch is readable.
+//! `result.md`/`status`.
 //!
 //! A reader dispatch (`worktree` and `project_root` resolve to the same
 //! place) has to write its own `result.md`/`status` under the project's
@@ -71,8 +81,10 @@
 //! that task directory, and the lane-state files; `read` on every other
 //! existing child of `.multiverse` and of the project (so
 //! `:workspace`'s write on the cwd cannot rewrite PASSDOWN, other
-//! tasks, briefs, or the checkout); and the same sibling denies as a
-//! writer. A `read` on the project root itself loses to `:workspace`
+//! tasks, briefs, or the checkout); and the same complement globs at the
+//! code root as a writer. Its other levels are unchanged, so a child of
+//! the project or `.multiverse` created after launch is writable to it.
+//! A `read` on the project root itself loses to `:workspace`
 //! write on that same path (`deny` > `write` > `read`); more-specific
 //! child `read` is the supported carve-out, and child `write` under
 //! `tasks` `read` is what lets the task directory stay writable.
@@ -80,11 +92,35 @@
 //! Codex's automatic workspace deny includes the worktree's own private
 //! gitdir, so the common `.git` entry a main-checkout launch relies on
 //! cannot by itself permit a commit from a writer lane. The common dir
-//! stays `write`, then `<common>/.git/worktrees/*` is enumerated the
-//! same way `worktrees/` is: other lanes' gitdirs are `deny`, the
-//! lane's own gitdir stays `write`. `.git/hooks` is always `deny`, even
+//! is `read` (card `20261124-b-8e8bb8`): only `objects`, the lane's
+//! private gitdir, and its task branch's loose ref/reflog and lock files
+//! get `write`. The branch must be `refs/heads/multiverse/<task_id>` at
+//! launch; a reader or a mismatched/detached branch gets no shared ref
+//! writes. Other refs, the main checkout's HEAD/index/reflog, and
+//! `packed-refs` stay readable but cannot be rewritten. Complement globs
+//! deny descendants of each granted ref/reflog file, preventing a lane
+//! from replacing it with a directory of additional branches. Other
+//! lanes' gitdirs that exist at launch stay listed as `deny`.
+//!
+//! Updating a packed task ref writes a loose ref; deleting a packed ref
+//! or packing refs requires an out-of-lane operation. Fetch must omit a
+//! destination refspec (`git fetch --no-tags --refmap= <remote> <branch>`
+//! writes the private FETCH_HEAD and shared objects); updating remote-tracking refs/tags
+//! and repository-wide maintenance that rewrites `packed-refs` is refused.
+//! `.git/hooks` is always `deny`, even
 //! when the directory does not exist yet, so a planted hook cannot run
-//! later unsandboxed. Codex's buildx integration also writes activity
+//! later unsandboxed. For the same reason (card `20261124-b-88f37b`) the
+//! common dir's `config`, `config.worktree`, `info`, and `modules`, and
+//! the lane gitdir's `config.worktree`, are `read`: otherwise a lane
+//! could set `core.hooksPath` or `core.fsmonitor` in the common `config`
+//! and have it run unsandboxed in the main checkout.
+//!
+//! Card `20261124-b-2498b4`: Codex reads any key containing `*`, `?`,
+//! `[`, or `]` as a glob. An exact `deny` key with one of them is
+//! backslash-escaped (`exact_deny_key`); an exact `read` or `write`
+//! cannot be expressed at all (a glob only supports `deny`), so the
+//! table is refused with [`UnrepresentablePath`] rather than emitted
+//! wrong. Codex's buildx integration also writes activity
 //! beneath the user's Docker config, and Go's build/module caches are
 //! shared in the user's home, so the lane gets those exact directories
 //! in the same narrow override when home resolves. Plan time (before
@@ -92,6 +128,8 @@
 //! `--sandbox`/`sandbox_mode`: Codex refuses both as overrides, and
 //! the legacy sandbox cannot deny a read.
 
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -113,13 +151,77 @@ const LANE_STATE_ENTRIES: &[&str] = &[
 
 /// Entries directly under the project's `.multiverse` that the lane-side
 /// commands only read: `activity inbox --peek` reads the Nexus's cursor
-/// but must never advance it.
-const LANE_STATE_READ_ENTRIES: &[&str] = &["activity.cursor"];
+/// but must never advance it, and every `multiverse` call's config load
+/// reads the project's `roster.toml` (`mv_config::roster::load_roster`).
+const LANE_STATE_READ_ENTRIES: &[&str] = &["activity.cursor", "roster.toml"];
+
+/// The name prefix kept beside the lane-state files: the routing-log
+/// sidecars are replaced through a same-directory `NamedTempFile`
+/// (`mv_core::atomic`), whose default name starts with `.tmp`.
+const LANE_STATE_TEMP_PREFIX: &str = ".tmp";
+
+/// Entries directly under the project root a writer lane reads beside
+/// the chain: a project virtualenv its tooling may run from.
+const LANE_READ_ENTRIES: &[&str] = &[".venv"];
 
 /// HOME-level directories a HOME-direct project must not deny. Write
 /// grants under `$HOME` (buildx, Go caches) keep their ancestor
 /// directories through the same `kept` filter.
 const HOME_TOOLCHAIN_ENTRIES: &[&str] = &[".cargo", ".rustup", ".codex"];
+
+/// HOME-level directories holding the fleet's own config and state
+/// (`~/.config`, `~/.local/state`), which every lane-side `multiverse`
+/// call reads; a HOME-direct project keeps them too.
+const HOME_FLEET_ENTRIES: &[&str] = &[".config", ".local"];
+
+/// Entries under the common gitdir that git reads as configuration for
+/// the main checkout, kept `read` even under a writable private gitdir
+/// (card `20261124-b-88f37b`): `config` and `config.worktree`
+/// (`core.hooksPath`, `core.fsmonitor`, filter/diff/merge drivers,
+/// `include.path`), `info` (`attributes` names those drivers), and
+/// `modules`, the main checkout's submodule gitdirs with their own
+/// `config` and `hooks`. A `read` on a path that does not exist yet still
+/// refuses creating it. A lane's commit, branch, log, and status never
+/// write these.
+const COMMON_GITDIR_READ_ENTRIES: &[&str] = &["config", "config.worktree", "info", "modules"];
+
+/// Entries under the lane's own gitdir that git reads as configuration:
+/// `config.worktree` (honoured once `extensions.worktreeConfig` is set).
+const LANE_GITDIR_READ_ENTRIES: &[&str] = &["config.worktree"];
+
+/// Characters Codex 0.169.0 reads as glob metacharacters in a
+/// filesystem-table key (probed with `codex sandbox` on macOS: `{`, `}`,
+/// `!`, `,`, and `^` stay literal, and escaping them fails open).
+const CODEX_GLOB_METACHARS: &[char] = &['*', '?', '[', ']'];
+
+/// The fleet table cannot be built because a path it must grant `read`
+/// or `write` holds `*`, `?`, `[`, or `]`. Codex reads such
+/// a key as a glob, escaped or not, and a glob only supports `deny`, so
+/// no key expresses the grant (card `20261124-b-2498b4`). The launch is
+/// refused rather than run without the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnrepresentablePath {
+    /// The path the grant names.
+    pub path: PathBuf,
+    /// The access it needed (`read` or `write`).
+    pub access: &'static str,
+}
+
+impl std::fmt::Display for UnrepresentablePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot build the Codex fleet permission profile: `{}` access to {} \
+             cannot be expressed, because Codex reads `*`, `?`, `[`, and `]` in a \
+             filesystem path as a glob, which only supports `deny`; rename the path \
+             or dispatch this task to a non-Codex seat",
+            self.access,
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for UnrepresentablePath {}
 
 /// Escape `value` for use inside a TOML basic string's quotes. Paths are
 /// the only input here, and POSIX allows `"`, `\`, and C0 controls in a
@@ -146,11 +248,49 @@ fn toml_basic_string_body(value: &str) -> String {
     out
 }
 
-fn git_rev_parse(worktree: &Path, arg: &str) -> Option<String> {
+fn has_codex_glob_metachar(path: &str) -> bool {
+    path.contains(CODEX_GLOB_METACHARS)
+}
+
+/// The `deny` key for the exact path `path`. A path without a
+/// [`CODEX_GLOB_METACHARS`] character is used as-is (a lone `\` is then
+/// literal to Codex). Otherwise Codex would read it as a glob and match
+/// the wrong paths (fail open), so each metacharacter and `\` is escaped
+/// with `\`, which Codex 0.169.0 reads back as that exact path and its
+/// subtree. Only `deny` accepts such a key.
+fn exact_deny_key(path: &str) -> String {
+    if !has_codex_glob_metachar(path) {
+        return path.to_string();
+    }
+    let mut out = String::with_capacity(path.len() + 4);
+    for ch in path.chars() {
+        if ch == '\\' || CODEX_GLOB_METACHARS.contains(&ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The key for an exact `read` or `write` grant on `path`, or the refusal
+/// when Codex cannot express it (see [`UnrepresentablePath`]).
+fn exact_grant_key(path: &Path, access: &'static str) -> Result<String, UnrepresentablePath> {
+    let key = path.to_string_lossy();
+    if has_codex_glob_metachar(&key) {
+        return Err(UnrepresentablePath {
+            path: path.to_path_buf(),
+            access,
+        });
+    }
+    Ok(key.into_owned())
+}
+
+fn git_rev_parse(worktree: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["rev-parse", arg])
+        .arg("rev-parse")
+        .args(args)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -161,9 +301,9 @@ fn git_rev_parse(worktree: &Path, arg: &str) -> Option<String> {
 
 /// The worktree's common and private gitdirs, or `None` outside a repo.
 fn git_dirs(worktree: &Path) -> Option<(PathBuf, PathBuf)> {
-    let lane_gitdir = git_rev_parse(worktree, "--absolute-git-dir")?;
+    let lane_gitdir = git_rev_parse(worktree, &["--absolute-git-dir"])?;
     let lane_gitdir = Path::new(&lane_gitdir).canonicalize().ok()?;
-    let common_dir_raw = git_rev_parse(worktree, "--git-common-dir")?;
+    let common_dir_raw = git_rev_parse(worktree, &["--git-common-dir"])?;
     let common_dir = Path::new(&common_dir_raw);
     let common_dir = if common_dir.is_absolute() {
         common_dir.canonicalize().ok()?
@@ -177,18 +317,148 @@ fn skip_home_ancestor(home: Option<&Path>, level: &Path) -> bool {
     home.is_some_and(|home| home.starts_with(level) && home != level)
 }
 
-/// Every entry beside the chain from `project_parent` down to
-/// `worktree`, at each level of it, except entries on the way to a
-/// `kept` path. Ancestors of `home` are not listed (see the module
-/// docs); `$HOME` itself is, so a HOME-direct project denies its
-/// siblings. Nothing is denied when `worktree` is not under
-/// `project_parent`.
+/// True when `name` uses only `[A-Za-z0-9._-]`, the characters
+/// [`complement`] places literally in a glob and in a negated class.
+fn glob_safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// True when `level` can lead a glob: it holds no glob metacharacter.
+fn glob_safe_level(level: &str) -> bool {
+    !level.chars().any(|c| "*?[]{}\\".contains(c))
+}
+
+/// Deny entries matching every entry directly under `level` except the
+/// `keep` names and names starting with a `keep_prefixes` entry, and
+/// their subtrees. Codex checks a glob deny when a path is accessed, so
+/// this also covers an entry created after launch. It walks a trie of
+/// the kept names; at each prefix `p`:
+///
+/// - `level/p` is denied exactly unless `p` is kept, empty, `.` or `..`
+///   (an exact `level/.` normalizes to `level` and would deny the chain);
+/// - `level/p[!C/]**` denies, in one pattern, every name continuing `p`
+///   with a character outside the next characters `C`, plus its subtree;
+/// - a kept `p` with no continuation gets `level/p?**`;
+/// - a `keep_prefixes` entry stops the walk.
+///
+/// The class always excludes `/`: Codex 0.169.0's negated class matches
+/// the separator, so `p[!C]**` alone would deny a kept directory's own
+/// subtree whenever another kept name extends it. `-` leads the class,
+/// since a trailing `-` makes Seatbelt reject the regex. `p[!C]*` paired
+/// with `p[!C]*/**` is never emitted: that form runs Seatbelt out of
+/// backtracking at about 31 characters along one chain. Callers check
+/// [`glob_safe_level`] and [`glob_safe_name`] first.
+fn complement(level: &str, keep: &[&str], keep_prefixes: &[&str]) -> Vec<String> {
+    let mut denies = Vec::new();
+    complement_from(level, "", keep, keep_prefixes, &mut denies);
+    denies
+}
+
+fn complement_from(
+    level: &str,
+    prefix: &str,
+    keep: &[&str],
+    keep_prefixes: &[&str],
+    denies: &mut Vec<String>,
+) {
+    if !prefix.is_empty() && keep_prefixes.contains(&prefix) {
+        return;
+    }
+    let kept = keep.contains(&prefix);
+    if !prefix.is_empty() && !kept && prefix != "." && prefix != ".." {
+        denies.push(format!("{level}/{prefix}"));
+    }
+    let next: BTreeSet<char> = keep
+        .iter()
+        .chain(keep_prefixes)
+        .filter_map(|name| name.strip_prefix(prefix)?.chars().next())
+        .collect();
+    if next.is_empty() {
+        denies.push(format!("{level}/{prefix}?**"));
+        return;
+    }
+    let mut class = String::new();
+    if next.contains(&'-') {
+        class.push('-');
+    }
+    class.extend(next.iter().filter(|&&c| c != '-'));
+    denies.push(format!("{level}/{prefix}[!{class}/]**"));
+    for c in next {
+        complement_from(level, &format!("{prefix}{c}"), keep, keep_prefixes, denies);
+    }
+}
+
+/// [`complement`] at `level`, or `None` when `level` or a kept name
+/// cannot sit in a glob (the caller then lists what exists).
+fn glob_level(level: &Path, keep: &[&OsStr], keep_prefixes: &[&OsStr]) -> Option<Vec<String>> {
+    let level = level.to_str().filter(|level| glob_safe_level(level))?;
+    Some(complement(
+        level.trim_end_matches('/'),
+        &glob_names(keep)?,
+        &glob_names(keep_prefixes)?,
+    ))
+}
+
+fn glob_names<'a>(names: &[&'a OsStr]) -> Option<Vec<&'a str>> {
+    names
+        .iter()
+        .map(|name| name.to_str().filter(|name| glob_safe_name(name)))
+        .collect()
+}
+
+/// The entries under `level` that exist now, except entries on the way
+/// to `worktree` or a `kept` path and names starting with a
+/// `keep_prefixes` entry: the fallback for a level [`glob_level`] cannot
+/// cover, which leaves later entries undenied.
+fn level_entries(
+    level: &Path,
+    worktree: &Path,
+    kept: &[PathBuf],
+    keep_prefixes: &[&OsStr],
+) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(level) else {
+        return Vec::new();
+    };
+    let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    children.sort();
+    children
+        .into_iter()
+        .filter(|child| {
+            !worktree.starts_with(child) && !kept.iter().any(|path| path.starts_with(child))
+        })
+        .filter(|child| {
+            !child
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    keep_prefixes
+                        .iter()
+                        .filter_map(|prefix| prefix.to_str())
+                        .any(|prefix| name.starts_with(prefix))
+                })
+        })
+        .collect()
+}
+
+/// Deny entries for every entry beside the chain from `project_parent`
+/// down to `worktree`, at each level of it, except entries on the way to
+/// a `kept` path and names starting with the last component of a
+/// `kept_prefixes` path in that path's parent. Each level is a
+/// [`complement`], so an entry created after launch is denied too; a
+/// level [`glob_level`] cannot cover falls back to [`level_entries`].
+/// Ancestors of `home` are not listed (see the module docs); `$HOME`
+/// itself is, so a HOME-direct project denies its siblings. Nothing is
+/// denied when `worktree` is not under `project_parent`.
 fn sibling_denies(
     project_parent: &Path,
     worktree: &Path,
     kept: &[PathBuf],
+    kept_prefixes: &[PathBuf],
     home: Option<&Path>,
-) -> Vec<PathBuf> {
+) -> Vec<String> {
     let Ok(below) = worktree.strip_prefix(project_parent) else {
         return Vec::new();
     };
@@ -196,15 +466,24 @@ fn sibling_denies(
     let mut level = project_parent.to_path_buf();
     for component in below.components() {
         if !skip_home_ancestor(home, &level) {
-            if let Ok(entries) = std::fs::read_dir(&level) {
-                let mut children: Vec<PathBuf> =
-                    entries.filter_map(Result::ok).map(|e| e.path()).collect();
-                children.sort();
-                denies.extend(
-                    children
-                        .into_iter()
-                        .filter(|child| !kept.iter().any(|path| path.starts_with(child))),
-                );
+            let mut keep = vec![component.as_os_str()];
+            keep.extend(
+                kept.iter()
+                    .filter_map(|path| path.strip_prefix(&level).ok()?.components().next())
+                    .map(|first| first.as_os_str()),
+            );
+            let prefixes: Vec<&OsStr> = kept_prefixes
+                .iter()
+                .filter(|path| path.parent() == Some(level.as_path()))
+                .filter_map(|path| path.file_name())
+                .collect();
+            match glob_level(&level, &keep, &prefixes) {
+                Some(globs) => denies.extend(globs),
+                None => denies.extend(
+                    level_entries(&level, worktree, kept, &prefixes)
+                        .iter()
+                        .map(|path| exact_deny_key(&path.to_string_lossy())),
+                ),
             }
         }
         level.push(component);
@@ -213,8 +492,8 @@ fn sibling_denies(
 }
 
 /// Other lanes' gitdirs under `<common>/.git/worktrees/*`, plus
-/// `.git/hooks`. The common dir stays `write`; these more-specific
-/// `deny` entries carve it.
+/// `.git/hooks`. These remain unreadable as well as unwritable beneath
+/// the common dir's `read` entry.
 fn gitdir_denies(common_dir: &Path, kept: &[PathBuf]) -> Vec<PathBuf> {
     let mut denies = Vec::new();
     let worktrees = common_dir.join("worktrees");
@@ -241,6 +520,21 @@ fn unique_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
+/// A `write` grant names a subtree even when git expects a file. Deny
+/// every child of a ref/reflog/lock file so replacing it with a directory
+/// cannot authorize nested refs. Unlike an exact key, this prefix is
+/// always part of a glob, so escape backslashes and braces too.
+fn git_file_descendant_denies(path: &Path) -> Vec<String> {
+    let mut level = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if "\\*?[]{}".contains(ch) {
+            level.push('\\');
+        }
+        level.push(ch);
+    }
+    complement(&level, &[], &[])
+}
+
 /// The fleet profile's filesystem override for a Codex worktree, if it
 /// is real.
 ///
@@ -254,11 +548,18 @@ fn unique_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// on `.multiverse`, `.multiverse/tasks/<task_id>`, and the lane-state
 /// files; `read` on the other existing project and `.multiverse`
 /// children; and the same sibling denies as a writer.
+///
+/// # Errors
+///
+/// [`UnrepresentablePath`] when a path the table must grant `read` or
+/// `write` holds a character Codex reads as a glob. The caller must
+/// refuse the launch: without the table the lane would run with no
+/// denies at all.
 pub fn codex_worktree_permissions(
     worktree: &Path,
     project_root: &Path,
     task_id: &str,
-) -> Option<String> {
+) -> Result<Option<String>, UnrepresentablePath> {
     permissions_table(
         worktree,
         project_root,
@@ -272,11 +573,13 @@ fn permissions_table(
     project_root: &Path,
     task_id: &str,
     home: Option<PathBuf>,
-) -> Option<String> {
+) -> Result<Option<String>, UnrepresentablePath> {
     if !worktree.exists() {
-        return None;
+        return Ok(None);
     }
-    let resolved_worktree = worktree.canonicalize().ok()?;
+    let Ok(resolved_worktree) = worktree.canonicalize() else {
+        return Ok(None);
+    };
     let resolved_root = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
@@ -286,6 +589,8 @@ fn permissions_table(
     let mut granted: Vec<PathBuf> = Vec::new();
     let mut read_only: Vec<PathBuf> = Vec::new();
     let mut kept: Vec<PathBuf> = Vec::new();
+    let mut kept_prefixes: Vec<PathBuf> = Vec::new();
+    let mut git_file_denies = Vec::new();
     let is_reader = resolved_worktree == resolved_root;
     let state_dir = resolved_root.join(".multiverse");
 
@@ -324,21 +629,64 @@ fn permissions_table(
                     .map(|name| state_dir.join(name)),
             );
             kept.extend(LANE_STATE_ENTRIES.iter().map(|name| state_dir.join(name)));
+            kept_prefixes.push(state_dir.join(LANE_STATE_TEMP_PREFIX));
+        }
+        if resolved_worktree.starts_with(&resolved_root) {
+            read_only.extend(
+                LANE_READ_ENTRIES
+                    .iter()
+                    .map(|name| resolved_root.join(name)),
+            );
         }
     }
 
     let mut common_gitdir = None;
     if let Some((common_dir, lane_gitdir)) = git_dirs(worktree) {
         common_gitdir = Some(common_dir.clone());
-        granted.push(common_dir);
-        granted.push(lane_gitdir);
+        read_only.push(common_dir.clone());
+        if !is_reader && lane_gitdir != common_dir {
+            // Keep the common dir read-only, including future refs and
+            // gitdirs. Only this worktree's private metadata is writable.
+            granted.push(lane_gitdir.clone());
+            granted.push(common_dir.join("objects"));
+            let expected_ref = format!("refs/heads/multiverse/{task_id}");
+            if git_rev_parse(worktree, &["--symbolic-full-name", "HEAD"]).as_deref()
+                == Some(expected_ref.as_str())
+            {
+                for prefix in ["", "logs/"] {
+                    for suffix in ["", ".lock"] {
+                        let file = common_dir.join(format!("{prefix}{expected_ref}{suffix}"));
+                        git_file_denies.extend(git_file_descendant_denies(&file));
+                        granted.push(file);
+                    }
+                }
+            }
+        }
+        // Card `20261124-b-88f37b`: what git reads as configuration stays
+        // `read`, so a lane cannot plant `core.hooksPath`/`core.fsmonitor`
+        // or a filter driver that runs unsandboxed in the main checkout.
+        read_only.extend(
+            COMMON_GITDIR_READ_ENTRIES
+                .iter()
+                .map(|name| common_dir.join(name)),
+        );
+        read_only.extend(
+            LANE_GITDIR_READ_ENTRIES
+                .iter()
+                .map(|name| lane_gitdir.join(name)),
+        );
     }
 
     if let Some(home) = &home {
         granted.push(home.join(".docker").join("buildx"));
         granted.push(home.join("Library").join("Caches").join("go-build"));
         granted.push(home.join("go").join("pkg").join("mod"));
-        kept.extend(HOME_TOOLCHAIN_ENTRIES.iter().map(|name| home.join(name)));
+        kept.extend(
+            HOME_TOOLCHAIN_ENTRIES
+                .iter()
+                .chain(HOME_FLEET_ENTRIES)
+                .map(|name| home.join(name)),
+        );
         if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
             if !codex_home.is_empty() {
                 kept.push(PathBuf::from(codex_home));
@@ -372,26 +720,39 @@ fn permissions_table(
     kept.extend(granted.iter().chain(&read_only).cloned());
     let mut denies = resolved_root
         .parent()
-        .map(|parent| sibling_denies(parent, &resolved_worktree, &kept, home.as_deref()))
-        .unwrap_or_default();
-    if let Some(common_dir) = &common_gitdir {
-        denies.extend(gitdir_denies(common_dir, &kept));
-    }
-
-    let entries = granted
-        .iter()
-        .map(|path| (path, "write"))
-        .chain(read_only.iter().map(|path| (path, "read")))
-        .chain(denies.iter().map(|path| (path, "deny")))
-        .map(|(path, access)| {
-            format!(
-                "\"{}\"=\"{access}\"",
-                toml_basic_string_body(&path.to_string_lossy())
+        .map(|parent| {
+            sibling_denies(
+                parent,
+                &resolved_worktree,
+                &kept,
+                &kept_prefixes,
+                home.as_deref(),
             )
         })
+        .unwrap_or_default();
+    if let Some(common_dir) = &common_gitdir {
+        denies.extend(
+            gitdir_denies(common_dir, &kept)
+                .iter()
+                .map(|path| exact_deny_key(&path.to_string_lossy())),
+        );
+    }
+    denies.extend(git_file_denies);
+
+    let mut entries = Vec::new();
+    for path in &granted {
+        entries.push((exact_grant_key(path, "write")?, "write"));
+    }
+    for path in &read_only {
+        entries.push((exact_grant_key(path, "read")?, "read"));
+    }
+    entries.extend(denies.into_iter().map(|key| (key, "deny")));
+    let entries = entries
+        .iter()
+        .map(|(key, access)| format!("\"{}\"=\"{access}\"", toml_basic_string_body(key)))
         .collect::<Vec<_>>()
         .join(", ");
-    Some(format!("permissions.fleet.filesystem={{{entries}}}"))
+    Ok(Some(format!("permissions.fleet.filesystem={{{entries}}}")))
 }
 
 #[cfg(test)]
@@ -452,7 +813,95 @@ mod tests {
         let path = path.to_string_lossy();
         entries
             .iter()
-            .find(|(key, _)| *key == path)
+            .find(|(key, _)| exact_path(key) == path)
+            .map(|(_, access)| access.clone())
+    }
+
+    /// The path an exact key names, undoing [`exact_deny_key`]'s escape
+    /// the way Codex 0.169.0 does.
+    fn exact_path(key: &str) -> String {
+        if !has_codex_glob_metachar(key) {
+            return key.to_string();
+        }
+        let mut out = String::new();
+        let mut chars = key.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                out.extend(chars.next());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Match `path` against a glob the way Codex 0.169.0's Seatbelt
+    /// translation does: `**` crosses `/`, `*` and `?` never do, and a
+    /// negated class matches `/` unless it lists it.
+    fn glob_matches(pattern: &[char], path: &[char]) -> bool {
+        match pattern.first() {
+            None => path.is_empty(),
+            Some('*') if pattern.get(1) == Some(&'*') => {
+                (0..=path.len()).any(|i| glob_matches(&pattern[2..], &path[i..]))
+            }
+            Some('*') => (0..=path.len())
+                .take_while(|&i| i == 0 || path[i - 1] != '/')
+                .any(|i| glob_matches(&pattern[1..], &path[i..])),
+            Some('?') => {
+                path.first().is_some_and(|&c| c != '/') && glob_matches(&pattern[1..], &path[1..])
+            }
+            Some('[') => {
+                let close = pattern.iter().position(|&c| c == ']').unwrap();
+                let (negated, set) = match pattern[1] {
+                    '!' => (true, &pattern[2..close]),
+                    _ => (false, &pattern[1..close]),
+                };
+                path.first().is_some_and(|c| set.contains(c) != negated)
+                    && glob_matches(&pattern[close + 1..], &path[1..])
+            }
+            Some('\\') => path.first() == pattern.get(1) && glob_matches(&pattern[2..], &path[1..]),
+            Some(&c) => path.first() == Some(&c) && glob_matches(&pattern[1..], &path[1..]),
+        }
+    }
+
+    fn is_glob(key: &str) -> bool {
+        key.ends_with("**")
+    }
+
+    fn glob_matches_path(key: &str, path: &Path) -> bool {
+        let pattern: Vec<char> = key.chars().collect();
+        let path: Vec<char> = path.to_string_lossy().chars().collect();
+        glob_matches(&pattern, &path)
+    }
+
+    /// Whether any `deny` — a glob, or an exact entry's subtree — covers
+    /// `path`.
+    fn denied(entries: &[(String, String)], path: &Path) -> bool {
+        entries
+            .iter()
+            .filter(|(_, access)| access == "deny")
+            .any(|(key, _)| {
+                if is_glob(key) {
+                    glob_matches_path(key, path)
+                } else {
+                    path.starts_with(exact_path(key))
+                }
+            })
+    }
+
+    /// The access Codex gives `path`: a matching glob `deny` wins outright;
+    /// otherwise the most specific exact entry at or above it.
+    fn effective(entries: &[(String, String)], path: &Path) -> Option<String> {
+        if entries
+            .iter()
+            .any(|(key, access)| access == "deny" && is_glob(key) && glob_matches_path(key, path))
+        {
+            return Some("deny".to_string());
+        }
+        entries
+            .iter()
+            .filter(|(key, _)| !is_glob(key) && path.starts_with(exact_path(key)))
+            .max_by_key(|(key, _)| exact_path(key).len())
             .map(|(_, access)| access.clone())
     }
 
@@ -488,7 +937,9 @@ mod tests {
         std::fs::write(state.join("PASSDOWN.md"), "").unwrap();
         std::fs::write(state.join("routing.log"), "").unwrap();
 
-        let permissions = codex_worktree_permissions(&project, &project, TASK).unwrap();
+        let permissions = codex_worktree_permissions(&project, &project, TASK)
+            .unwrap()
+            .unwrap();
         let entries = parse(&permissions);
 
         // `:workspace` already writes the project cwd; listing it as
@@ -511,22 +962,19 @@ mod tests {
             "{permissions}"
         );
         assert_eq!(
-            access(&entries, &code_root.join("sibling")).as_deref(),
+            effective(&entries, &code_root.join("sibling")).as_deref(),
             Some("deny"),
             "{permissions}"
         );
-        // The reader's gitdir is both its common and private gitdir: one
-        // key, not two (which `parse` would refuse as a duplicate).
+        // A reader has no private gitdir to grant; its common gitdir
+        // stays read-only, including refs and the main checkout's index.
         assert_eq!(
             access(&entries, &project.join(".git")).as_deref(),
-            Some("write")
+            Some("read")
         );
-        assert!(
-            entries
-                .iter()
-                .all(|(key, access)| access != "deny" || !project.starts_with(key)),
-            "{permissions}"
-        );
+        for chain in [&code_root, &project, &state, &task_dir] {
+            assert!(!denied(&entries, chain), "{chain:?} in {permissions}");
+        }
         assert_eq!(access(&entries, &code_root), None, "{permissions}");
     }
 
@@ -541,7 +989,7 @@ mod tests {
         let not_yet = project.path().join("not-created-yet");
         assert_eq!(
             codex_worktree_permissions(&not_yet, project.path(), TASK),
-            None
+            Ok(None)
         );
     }
 
@@ -570,7 +1018,9 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane", "other"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK).unwrap();
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
         let entries = parse(&permissions);
 
         let common_gitdir = project.join(".git");
@@ -581,13 +1031,14 @@ mod tests {
             .unwrap();
         // The project's `.multiverse` itself is writable, so the lane-side
         // `multiverse` commands can lock and append to `routing.log`.
-        for written in [&lane, &common_gitdir, &lane_gitdir, &state] {
+        for written in [&lane, &lane_gitdir, &state] {
             assert_eq!(
                 access(&entries, written).as_deref(),
                 Some("write"),
                 "{written:?} in {permissions}"
             );
         }
+        assert_eq!(access(&entries, &common_gitdir).as_deref(), Some("read"));
         assert!(
             permissions.contains(".docker/buildx\"=\"write\""),
             "{permissions}"
@@ -615,7 +1066,7 @@ mod tests {
             worktrees.join("other"),
         ] {
             assert_eq!(
-                access(&entries, &denied).as_deref(),
+                effective(&entries, &denied).as_deref(),
                 Some("deny"),
                 "{denied:?} in {permissions}"
             );
@@ -630,6 +1081,11 @@ mod tests {
             assert_eq!(
                 access(&entries, &state.join(routing)),
                 None,
+                "{routing} in {permissions}"
+            );
+            assert_eq!(
+                effective(&entries, &state.join(routing)).as_deref(),
+                Some("write"),
                 "{routing} in {permissions}"
             );
         }
@@ -655,7 +1111,9 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane", "other"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK).unwrap();
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
         let entries = parse(&permissions);
 
         let common_gitdir = project.join(".git");
@@ -678,7 +1136,7 @@ mod tests {
         );
         assert_eq!(
             access(&entries, &common_gitdir).as_deref(),
-            Some("write"),
+            Some("read"),
             "{permissions}"
         );
     }
@@ -690,7 +1148,9 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         init_repo(&project);
 
-        let permissions = permissions_table(&project, &project, TASK, None).unwrap();
+        let permissions = permissions_table(&project, &project, TASK, None)
+            .unwrap()
+            .unwrap();
         assert!(!permissions.contains(".docker/buildx"), "{permissions}");
         assert!(
             !permissions.contains("Library/Caches/go-build"),
@@ -709,7 +1169,6 @@ mod tests {
         init_repo(&project);
         for name in [
             "other-project",
-            ".ssh",
             ".cargo",
             ".rustup",
             ".codex",
@@ -718,23 +1177,32 @@ mod tests {
             std::fs::create_dir_all(home.join(name)).unwrap();
         }
 
-        let permissions = permissions_table(&project, &project, TASK, Some(home.clone())).unwrap();
+        let permissions = permissions_table(&project, &project, TASK, Some(home.clone()))
+            .unwrap()
+            .unwrap();
         let entries = parse(&permissions);
 
-        assert_eq!(
-            access(&entries, &home.join("other-project")).as_deref(),
-            Some("deny"),
-            "{permissions}"
-        );
-        assert_eq!(
-            access(&entries, &home.join(".ssh")).as_deref(),
-            Some("deny"),
-            "{permissions}"
-        );
-        for kept in [".cargo", ".rustup", ".codex", ".docker"] {
+        // `.ssh` created after launch is denied all the same.
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        for denied in ["other-project", ".ssh", ".ssh/id_ed25519"] {
             assert_eq!(
-                access(&entries, &home.join(kept)),
-                None,
+                effective(&entries, &home.join(denied)).as_deref(),
+                Some("deny"),
+                "{denied} in {permissions}"
+            );
+        }
+        for kept in [
+            ".cargo",
+            ".rustup",
+            ".codex",
+            ".docker",
+            ".config/multiverse/config.toml",
+            ".local/state/multiverse",
+            "go/pkg/mod",
+            "Library/Caches/go-build",
+        ] {
+            assert!(
+                !denied(&entries, &home.join(kept)),
                 "{kept} in {permissions}"
             );
         }
@@ -757,27 +1225,36 @@ mod tests {
         std::fs::create_dir_all(me.join(".ssh")).unwrap();
         std::fs::create_dir_all(project.join("src")).unwrap();
 
-        let denies = sibling_denies(&users, &lane, std::slice::from_ref(&lane), Some(&me));
+        let denies: Vec<(String, String)> =
+            sibling_denies(&users, &lane, std::slice::from_ref(&lane), &[], Some(&me))
+                .into_iter()
+                .map(|deny| (deny, "deny".to_string()))
+                .collect();
 
         assert!(
-            !denies.contains(&otheruser),
+            !denied(&denies, &otheruser),
             "an ancestor of $HOME must not be listed: {denies:?}"
         );
-        assert!(denies.contains(&me.join(".ssh")), "{denies:?}");
-        assert!(denies.contains(&project.join("src")), "{denies:?}");
+        assert!(denied(&denies, &me.join(".ssh")), "{denies:?}");
+        assert!(denied(&denies, &project.join("src")), "{denies:?}");
+        assert!(!denied(&denies, &lane.join("file")), "{denies:?}");
     }
 
     #[test]
     fn sibling_names_with_c0_controls_are_escaped_and_denied() {
         let code = tempfile::tempdir().unwrap();
         let code_root = code.path().canonicalize().unwrap();
-        let project = code_root.join("proj");
+        // A space keeps the project name out of a glob, so the code root
+        // falls back to listing its entries, planted sibling included.
+        let project = code_root.join("proj 1");
         std::fs::create_dir_all(&project).unwrap();
         init_repo(&project);
         let planted = code_root.join("sib\nling");
         std::fs::create_dir(&planted).unwrap();
 
-        let permissions = codex_worktree_permissions(&project, &project, TASK).unwrap();
+        let permissions = codex_worktree_permissions(&project, &project, TASK)
+            .unwrap()
+            .unwrap();
         assert!(permissions.contains("sib\\nling"), "{permissions}");
         let entries = parse(&permissions);
         assert_eq!(
@@ -795,7 +1272,9 @@ mod tests {
         let code = tempfile::tempdir().unwrap();
         let project = code.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
-        let permissions = codex_worktree_permissions(&project, &project, TASK).unwrap();
+        let permissions = codex_worktree_permissions(&project, &project, TASK)
+            .unwrap()
+            .unwrap();
         let entries = parse(&permissions);
         let project = project.canonicalize().unwrap();
         assert_eq!(access(&entries, &project), None, "{permissions}");
@@ -816,10 +1295,12 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         init_repo(other.path());
 
-        let permissions = codex_worktree_permissions(project.path(), other.path(), TASK).unwrap();
+        let permissions = codex_worktree_permissions(project.path(), other.path(), TASK)
+            .unwrap()
+            .unwrap();
         let gitdir = project.path().canonicalize().unwrap().join(".git");
         assert!(
-            permissions.contains(&format!("\"{}\"=\"write\"", gitdir.display())),
+            permissions.contains(&format!("\"{}\"=\"read\"", gitdir.display())),
             "{permissions}"
         );
         assert_eq!(
@@ -829,6 +1310,587 @@ mod tests {
                 .map(|(_, access)| access.as_str()),
             Some("deny"),
             "{permissions}"
+        );
+    }
+
+    #[test]
+    fn complement_walks_a_trie_of_the_kept_names() {
+        assert_eq!(
+            complement("/L", &["ab", "a-c"], &[]),
+            [
+                "/L/[!a/]**",
+                "/L/a",
+                "/L/a[!-b/]**",
+                "/L/a-",
+                "/L/a-[!c/]**",
+                "/L/a-c?**",
+                "/L/ab?**",
+            ]
+        );
+        // A keep prefix stops the walk; `.` and `..` are never emitted
+        // as exact entries (they normalize to the level or its parent).
+        assert_eq!(
+            complement("/L", &[".git"], &[".tmp"]),
+            [
+                "/L/[!./]**",
+                "/L/.[!gt/]**",
+                "/L/.g",
+                "/L/.g[!i/]**",
+                "/L/.gi",
+                "/L/.gi[!t/]**",
+                "/L/.git?**",
+                "/L/.t",
+                "/L/.t[!m/]**",
+                "/L/.tm",
+                "/L/.tm[!p/]**",
+            ]
+        );
+        let dots = complement("/L", &["..x"], &[]);
+        assert!(
+            !dots.iter().any(|deny| deny == "/L/." || deny == "/L/.."),
+            "{dots:?}"
+        );
+        // A kept directory that another kept name extends keeps its own
+        // subtree: the class lists `/`.
+        let denies: Vec<(String, String)> = complement("/L", &["go", "gopher"], &[])
+            .into_iter()
+            .map(|deny| (deny, "deny".to_string()))
+            .collect();
+        for kept in ["/L/go", "/L/go/pkg/mod", "/L/gopher", "/L/gopher/x"] {
+            assert!(!denied(&denies, Path::new(kept)), "{kept} in {denies:?}");
+        }
+        for other in ["/L/g", "/L/gox", "/L/gophers", "/L/gop/x", "/L/x/y"] {
+            assert!(denied(&denies, Path::new(other)), "{other} in {denies:?}");
+        }
+    }
+
+    #[test]
+    fn a_writer_table_denies_nothing_the_lane_needs() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let state = project.join(".multiverse");
+        let worktrees = state.join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane", "other"]);
+        let lane = worktrees.join("lane");
+
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+
+        let common_gitdir = project.join(".git");
+        let lane_gitdir = common_gitdir.join("worktrees").join("lane");
+        for needed in [
+            code_root.clone(),
+            project.clone(),
+            state.clone(),
+            worktrees.clone(),
+            lane.clone(),
+            lane.join("src/main.rs"),
+            lane.join(".multiverse/tasks").join(TASK).join("result.md"),
+            common_gitdir.clone(),
+            common_gitdir.join("HEAD"),
+            common_gitdir.join("objects/ab/cdef"),
+            common_gitdir.join("worktrees"),
+            lane_gitdir.clone(),
+            lane_gitdir.join("index"),
+            project.join(".venv"),
+            project.join(".venv/bin/python"),
+            state.join("roster.toml"),
+            state.join("routing.log"),
+            state.join("routing.log.lock"),
+            state.join("routing.log.index"),
+            state.join("routing.log.index.fp"),
+            state.join("activity.lastseen"),
+            state.join("activity.cursor"),
+            state.join(".tmpAbc123"),
+        ] {
+            assert!(!denied(&entries, &needed), "{needed:?} in {permissions}");
+        }
+        for (path, expected) in [
+            (project.join(".venv"), "read"),
+            (state.join("roster.toml"), "read"),
+            (common_gitdir.join("worktrees"), "read"),
+            (lane_gitdir.clone(), "write"),
+            (lane_gitdir.join("index"), "write"),
+            (common_gitdir.join("HEAD"), "read"),
+        ] {
+            assert_eq!(
+                effective(&entries, &path).as_deref(),
+                Some(expected),
+                "{path:?} in {permissions}"
+            );
+        }
+    }
+
+    /// Card `20261122-b-d4012a`: an entry created after the lane launched
+    /// is denied by the table the lane already holds.
+    #[test]
+    fn entries_created_after_launch_are_denied() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let state = project.join(".multiverse");
+        let worktrees = state.join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane"]);
+        let lane = worktrees.join("lane");
+
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+
+        add_worktrees(&project, &worktrees, &["later", "lanex", "lan"]);
+        std::fs::write(project.join("newfile"), "").unwrap();
+        std::fs::write(state.join("newfile"), "").unwrap();
+        std::fs::create_dir_all(code_root.join("newproj")).unwrap();
+
+        for later in [
+            worktrees.join("later"),
+            worktrees.join("later/Cargo.toml"),
+            worktrees.join("lanex"),
+            worktrees.join("lan"),
+            project.join("newfile"),
+            state.join("newfile"),
+            code_root.join("newproj"),
+        ] {
+            assert_eq!(
+                effective(&entries, &later).as_deref(),
+                Some("deny"),
+                "{later:?} in {permissions}"
+            );
+        }
+        // A later lane's gitdir: `<common>/worktrees` is `read` and no
+        // `write` re-grant reaches it.
+        let later_gitdir = project.join(".git/worktrees/later");
+        for path in [later_gitdir.clone(), later_gitdir.join("HEAD")] {
+            assert_eq!(
+                effective(&entries, &path).as_deref(),
+                Some("read"),
+                "{path:?} in {permissions}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_level_a_glob_cannot_name_falls_back_to_listing_its_entries() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        // `{` keeps the level out of a complement glob but is literal to
+        // Codex, so the grants beneath it stay expressible.
+        let project = code_root.join("proj{1}");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(code_root.join("sibling")).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse").join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane", "other"]);
+        let lane = worktrees.join("lane");
+
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+
+        assert!(
+            entries.iter().all(|(key, _)| !is_glob(key)),
+            "{permissions}"
+        );
+        for listed in [code_root.join("sibling"), worktrees.join("other")] {
+            assert_eq!(
+                access(&entries, &listed).as_deref(),
+                Some("deny"),
+                "{listed:?} in {permissions}"
+            );
+        }
+        assert_eq!(access(&entries, &project), None, "{permissions}");
+    }
+
+    #[test]
+    fn a_long_task_id_keeps_the_table_bounded() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse").join("worktrees");
+        let id = format!("20261124-builder-{}", "a".repeat(64 - 17));
+        assert_eq!(id.len(), 64);
+        add_worktrees(&project, &worktrees, &[&id]);
+        let lane = worktrees.join(&id);
+
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+        let under_worktrees = format!("{}/", worktrees.display());
+        let lane_level = entries
+            .iter()
+            .filter(|(key, access)| access == "deny" && key.starts_with(&under_worktrees))
+            .count();
+        assert!(
+            lane_level <= 2 * id.len() + 1,
+            "{lane_level}: {permissions}"
+        );
+        assert!(entries.len() < 500, "{}: {permissions}", entries.len());
+        assert!(!denied(&entries, &lane.join("src")), "{permissions}");
+
+        let reader = parse(
+            &codex_worktree_permissions(&project, &project, TASK)
+                .unwrap()
+                .unwrap(),
+        );
+        let under_code_root = format!("{}/", code_root.display());
+        assert!(
+            reader.iter().any(|(key, access)| access == "deny"
+                && is_glob(key)
+                && key.starts_with(&under_code_root)
+                && !key.starts_with(&format!("{}/", project.display()))),
+            "{reader:?}"
+        );
+    }
+
+    /// Card `20261124-b-88f37b`: no `write` reaches what git reads as
+    /// configuration, while what a lane's commit/branch/fetch writes
+    /// stays writable.
+    #[test]
+    fn no_write_grant_covers_git_config_files() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse").join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane"]);
+        let lane = worktrees.join("lane");
+        let common = project.join(".git");
+        let lane_gitdir = common.join("worktrees").join("lane");
+
+        let writer = codex_worktree_permissions(&lane, &project, "lane")
+            .unwrap()
+            .unwrap();
+        let reader = codex_worktree_permissions(&project, &project, TASK)
+            .unwrap()
+            .unwrap();
+        for permissions in [&writer, &reader] {
+            let entries = parse(permissions);
+            for config in [
+                common.join("config"),
+                common.join("config.worktree"),
+                common.join("info/attributes"),
+                common.join("info/exclude"),
+                common.join("modules/sub/config"),
+                common.join("modules/sub/hooks/pre-commit"),
+            ] {
+                assert_eq!(
+                    effective(&entries, &config).as_deref(),
+                    Some("read"),
+                    "{config:?} in {permissions}"
+                );
+            }
+            assert_eq!(
+                effective(&entries, &common.join("hooks/pre-commit")).as_deref(),
+                Some("deny"),
+                "{permissions}"
+            );
+            for protected in [
+                common.join("HEAD"),
+                common.join("ORIG_HEAD"),
+                common.join("packed-refs"),
+            ] {
+                assert_eq!(
+                    effective(&entries, &protected).as_deref(),
+                    Some("read"),
+                    "{protected:?} in {permissions}"
+                );
+            }
+        }
+        let entries = parse(&writer);
+        for written in [
+            common.join("objects/ab/cdef"),
+            common.join("refs/heads/multiverse/lane"),
+            common.join("logs/refs/heads/multiverse/lane"),
+        ] {
+            assert_eq!(effective(&entries, &written).as_deref(), Some("write"));
+        }
+        assert_eq!(
+            effective(&entries, &lane_gitdir.join("config.worktree")).as_deref(),
+            Some("read"),
+            "{writer}"
+        );
+        for written in ["index", "HEAD", "ORIG_HEAD", "logs/HEAD", "COMMIT_EDITMSG"] {
+            assert_eq!(
+                effective(&entries, &lane_gitdir.join(written)).as_deref(),
+                Some("write"),
+                "{written} in {writer}"
+            );
+        }
+    }
+
+    /// Card `20261124-b-8e8bb8`: existing and future refs outside the
+    /// task's branch stay readable but cannot be rewritten or locked.
+    #[test]
+    fn only_the_tasks_branch_and_reflog_are_writable() {
+        let code = tempfile::tempdir().unwrap();
+        let project = code.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        add_worktrees(&project, &worktrees, &[TASK, "other"]);
+        let lane = worktrees.join(TASK);
+        let common = project.canonicalize().unwrap().join(".git");
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+
+        for prefix in ["refs/heads", "logs/refs/heads"] {
+            let own = common.join(prefix).join("multiverse").join(TASK);
+            for writable in [own.clone(), own.with_extension("lock")] {
+                assert_eq!(effective(&entries, &writable).as_deref(), Some("write"));
+            }
+            for name in ["main", "multiverse/other", "multiverse/later"] {
+                let other = common.join(prefix).join(name);
+                for protected in [other.clone(), other.with_extension("lock")] {
+                    assert_eq!(
+                        effective(&entries, &protected).as_deref(),
+                        Some("read"),
+                        "{protected:?} in {permissions}"
+                    );
+                }
+            }
+        }
+        for name in [
+            "packed-refs",
+            "packed-refs.lock",
+            "refs/tags/v1",
+            "refs/tags/v1.lock",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/main.lock",
+            "HEAD",
+            "HEAD.lock",
+            "ORIG_HEAD",
+            "index",
+            "logs/HEAD",
+            "worktrees/later/HEAD",
+            "refs/replace/new",
+            "refs/new-namespace/new",
+        ] {
+            let protected = common.join(name);
+            assert_eq!(
+                effective(&entries, &protected).as_deref(),
+                Some("read"),
+                "{protected:?} in {permissions}"
+            );
+        }
+        for name in ["objects/ab/cdef", "objects/pack/tmp_pack_test"] {
+            let path = common.join(name);
+            assert_eq!(effective(&entries, &path).as_deref(), Some("write"));
+        }
+        // The profile is fixed before these refs are created.
+        git(&project, &["branch", "multiverse/later"]);
+        assert_eq!(
+            effective(&entries, &common.join("refs/heads/multiverse/later")).as_deref(),
+            Some("read")
+        );
+        assert!(entries
+            .iter()
+            .filter(|(_, access)| access != "deny")
+            .all(|(key, _)| !has_codex_glob_metachar(key)));
+    }
+
+    #[test]
+    fn ref_file_grants_do_not_authorize_nested_branches() {
+        let code = tempfile::tempdir().unwrap();
+        // Exercise escaping in the glob prefix, not a launch-time list.
+        let project = code.path().join(r"proj{1}\dir");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        add_worktrees(&project, &worktrees, &[TASK]);
+        let permissions = codex_worktree_permissions(&worktrees.join(TASK), &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+        for prefix in ["refs/heads", "logs/refs/heads"] {
+            let own = project
+                .canonicalize()
+                .unwrap()
+                .join(".git")
+                .join(prefix)
+                .join("multiverse")
+                .join(TASK);
+            assert_eq!(effective(&entries, &own).as_deref(), Some("write"));
+            for path in [own.join("child"), own.with_extension("lock").join("child")] {
+                assert!(denied(&entries, &path), "{path:?} in {permissions}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_or_wrong_branch_gets_no_shared_ref_writes() {
+        let code = tempfile::tempdir().unwrap();
+        let project = code.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        add_worktrees(&project, &worktrees, &["other"]);
+        for cwd in [&project, &worktrees.join("other")] {
+            let permissions = codex_worktree_permissions(cwd, &project, TASK)
+                .unwrap()
+                .unwrap();
+            let entries = parse(&permissions);
+            for prefix in ["refs/heads", "logs/refs/heads"] {
+                let own = project
+                    .canonicalize()
+                    .unwrap()
+                    .join(".git")
+                    .join(prefix)
+                    .join("multiverse")
+                    .join(TASK);
+                assert_eq!(
+                    effective(&entries, &own).as_deref(),
+                    Some("read"),
+                    "{permissions}"
+                );
+            }
+        }
+    }
+
+    /// Card `20261124-b-2498b4`: Codex reads `*?[]` in a key as a glob, so
+    /// every exact `deny` key carrying one is backslash-escaped.
+    #[test]
+    fn exact_deny_keys_with_glob_metacharacters_are_escaped() {
+        assert_eq!(exact_deny_key("/a/x[1]"), r"/a/x\[1\]");
+        assert_eq!(exact_deny_key("/a/b*?"), r"/a/b\*\?");
+        assert_eq!(exact_deny_key(r"/a/h\[3]"), r"/a/h\\\[3\]");
+        // No metacharacter: a lone `\` and `{}` are literal to Codex, and
+        // escaping them would name another path.
+        assert_eq!(exact_deny_key(r"/a/b\c"), r"/a/b\c");
+        assert_eq!(exact_deny_key("/a/e{1}"), "/a/e{1}");
+
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        // `{` sends the code root to the listing fallback.
+        let project = code_root.join("proj{1}");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        for sibling in ["x[1]", "a*", r"h\[3]", "x1"] {
+            std::fs::create_dir_all(code_root.join(sibling)).unwrap();
+        }
+        let worktrees = project.join(".multiverse").join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane"]);
+        // `[` is not allowed in a branch name, only in the worktree path
+        // git names the gitdir after.
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "multiverse/o2",
+                worktrees.join("o[2]").to_str().unwrap(),
+            ],
+        );
+        let lane = worktrees.join("lane");
+
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+        // Git sanitizes the gitdir name (`o-2]`); a `]` is still a glob
+        // metacharacter to Codex.
+        let other_gitdir = std::fs::read_dir(project.join(".git/worktrees"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| !path.ends_with("lane"))
+            .unwrap();
+        for denied in [
+            code_root.join("x[1]"),
+            code_root.join("a*"),
+            code_root.join(r"h\[3]"),
+            other_gitdir.clone(),
+        ] {
+            let key = exact_deny_key(&denied.to_string_lossy());
+            assert_ne!(key, denied.to_string_lossy(), "{denied:?}");
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, access)| access.as_str()),
+                Some("deny"),
+                "{key} in {permissions}"
+            );
+            assert!(
+                !entries.iter().any(|(k, _)| *k == denied.to_string_lossy()),
+                "raw glob key for {denied:?} in {permissions}"
+            );
+        }
+        assert_eq!(
+            effective(&entries, &code_root.join("x[1]/f")).as_deref(),
+            Some("deny"),
+            "{permissions}"
+        );
+    }
+
+    /// Card `20261124-b-2498b4`: a `read` or `write` on a path Codex would
+    /// read as a glob cannot be expressed, so the table is refused rather
+    /// than emitted wrong or dropped (which would launch with no denies).
+    #[test]
+    fn a_grant_codex_cannot_express_refuses_the_table() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj[1]");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse").join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane"]);
+        let lane = worktrees.join("lane");
+
+        let refused = codex_worktree_permissions(&lane, &project, TASK).unwrap_err();
+        assert_eq!(refused.access, "write");
+        assert_eq!(refused.path, lane);
+        assert!(
+            refused.to_string().contains(&lane.display().to_string()),
+            "{refused}"
+        );
+
+        // A reader whose project holds such a child cannot `read`-protect it.
+        let reader = code_root.join("reader");
+        std::fs::create_dir_all(reader.join("x[1]")).unwrap();
+        init_repo(&reader);
+        let refused = codex_worktree_permissions(&reader, &reader, TASK).unwrap_err();
+        assert_eq!(refused.access, "read");
+        assert_eq!(refused.path, reader.join("x[1]"));
+
+        // A legal Git ref can still contain `]`, which Codex treats as
+        // a glob. The new task-ref grant must fail closed too.
+        let project = code_root.join("plain");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "multiverse/lane]",
+                worktrees.join("lane").to_str().unwrap(),
+            ],
+        );
+        let refused =
+            codex_worktree_permissions(&worktrees.join("lane"), &project, "lane]").unwrap_err();
+        assert_eq!(refused.access, "write");
+        assert_eq!(
+            refused.path,
+            project.join(".git/refs/heads/multiverse/lane]")
         );
     }
 

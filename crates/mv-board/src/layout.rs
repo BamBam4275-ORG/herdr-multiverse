@@ -84,13 +84,13 @@ pub fn terminal_height() -> Option<usize> {
 /// `--no-color` and a non-empty `NO_COLOR` map to [`ColorRequest::Never`].
 /// `--color always` and `[board].color = true` map to
 /// [`ColorRequest::Always`]. Everything else is [`ColorRequest::Auto`]:
-/// emit color only when the terminal is confirmed, and never by default
-/// inside a Herdr pane.
+/// emit color only when stdout is a tty and the terminal is confirmed.
+/// A Herdr pane is treated like any other terminal: it passes SGR through,
+/// so its own `TERM`/`COLORTERM` decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorRequest {
     /// Default: emit SGR only when stdout is a tty, `TERM` is not `dumb`,
-    /// the process is not inside a Herdr pane, and the terminal looks like
-    /// it actually understands color (`COLORTERM` set, or `TERM` contains
+    /// and the terminal looks like it actually understands color (`COLORTERM` set, or `TERM` contains
     /// `color`, `256`, or `xterm`).
     Auto,
     /// Force SGR on. Still loses to [`ColorRequest::Never`] / `NO_COLOR`.
@@ -159,7 +159,6 @@ pub fn color_enabled_with(request: ColorRequest, is_tty: bool) -> bool {
         std::env::var("NO_COLOR").ok().as_deref(),
         std::env::var("TERM").ok().as_deref(),
         std::env::var("COLORTERM").ok().as_deref(),
-        in_herdr_pane(),
     )
 }
 
@@ -208,7 +207,6 @@ fn color_enabled_from(
     no_color: Option<&str>,
     term: Option<&str>,
     colorterm: Option<&str>,
-    herdr_pane: bool,
 ) -> bool {
     if request == ColorRequest::Never {
         return false;
@@ -219,7 +217,7 @@ fn color_enabled_from(
     if request == ColorRequest::Always {
         return true;
     }
-    is_tty && !herdr_pane && terminal_confirms_color(term, colorterm)
+    is_tty && terminal_confirms_color(term, colorterm)
 }
 
 /// How many of `n` equal-width cards fit on one row of `width` cells, and
@@ -279,7 +277,7 @@ fn skip_until_st_or_bel(chars: &mut std::iter::Peekable<impl Iterator<Item = cha
 }
 
 /// Consume the rest of an ISO-6429 sequence after the ESC introducer.
-fn skip_after_esc(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
+pub(crate) fn skip_after_esc(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
     match chars.next() {
         Some('[') => skip_csi(chars),
         Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => skip_until_st_or_bel(chars),
@@ -1031,16 +1029,8 @@ mod tests {
         no_color: Option<&str>,
         term: Option<&str>,
         colorterm: Option<&str>,
-        herdr_pane: bool,
     ) -> bool {
-        color_enabled_from(
-            ColorRequest::Auto,
-            is_tty,
-            no_color,
-            term,
-            colorterm,
-            herdr_pane,
-        )
+        color_enabled_from(ColorRequest::Auto, is_tty, no_color, term, colorterm)
     }
 
     #[test]
@@ -1051,59 +1041,60 @@ mod tests {
             None,
             Some("xterm-256color"),
             Some("truecolor"),
-            false,
         ));
-        assert!(!auto(true, Some("1"), Some("xterm-256color"), None, false));
+        assert!(!auto(true, Some("1"), Some("xterm-256color"), None));
         // Empty NO_COLOR is unset per no-color.org; confirmation still
         // has to come from TERM/COLORTERM.
-        assert!(!auto(true, Some(""), None, None, false));
-        assert!(auto(true, Some(""), Some("xterm-256color"), None, false));
+        assert!(!auto(true, Some(""), None, None));
+        assert!(auto(true, Some(""), Some("xterm-256color"), None));
     }
 
     #[test]
     fn color_enabled_is_off_for_term_dumb_or_a_non_tty() {
-        assert!(!auto(true, None, Some("dumb"), None, false));
-        assert!(!auto(true, None, Some("dumb"), Some("truecolor"), false));
-        assert!(!auto(false, None, Some("xterm-256color"), None, false));
-        assert!(!auto(false, None, None, None, false));
+        assert!(!auto(true, None, Some("dumb"), None));
+        assert!(!auto(true, None, Some("dumb"), Some("truecolor")));
+        assert!(!auto(false, None, Some("xterm-256color"), None));
+        assert!(!auto(false, None, None, None));
     }
 
     #[test]
     fn auto_color_stays_off_until_the_terminal_is_confirmed() {
         // Unset TERM, no COLORTERM: not confirmed.
-        assert!(!auto(true, None, None, None, false));
+        assert!(!auto(true, None, None, None));
         // Common Linux/vt/screen values look like terminals but do not
         // name color support.
-        assert!(!auto(true, None, Some("linux"), None, false));
-        assert!(!auto(true, None, Some("vt100"), None, false));
-        assert!(!auto(true, None, Some("screen"), None, false));
+        assert!(!auto(true, None, Some("linux"), None));
+        assert!(!auto(true, None, Some("vt100"), None));
+        assert!(!auto(true, None, Some("screen"), None));
         // COLORTERM is enough even when TERM is generic.
-        assert!(auto(true, None, Some("linux"), Some("truecolor"), false));
-        assert!(auto(true, None, Some("linux"), Some("24bit"), false));
+        assert!(auto(true, None, Some("linux"), Some("truecolor")));
+        assert!(auto(true, None, Some("linux"), Some("24bit")));
         // TERM containing color / 256 / xterm is enough without COLORTERM.
-        assert!(auto(true, None, Some("xterm-256color"), None, false));
-        assert!(auto(true, None, Some("xterm"), None, false));
-        assert!(auto(true, None, Some("rxvt-unicode-256color"), None, false));
-        assert!(auto(true, None, Some("tmux-256color"), None, false));
-        assert!(auto(true, None, Some("ansi-color"), None, false));
+        assert!(auto(true, None, Some("xterm-256color"), None));
+        assert!(auto(true, None, Some("xterm"), None));
+        assert!(auto(true, None, Some("rxvt-unicode-256color"), None));
+        assert!(auto(true, None, Some("tmux-256color"), None));
+        assert!(auto(true, None, Some("ansi-color"), None));
     }
 
     #[test]
-    fn herdr_pane_keeps_auto_color_off_even_on_a_confirmed_terminal() {
+    fn herdr_pane_gets_auto_color_on_a_confirmed_terminal() {
+        // A Herdr pane exports TERM=xterm-256color / COLORTERM=truecolor
+        // and passes SGR through, so Auto follows those like any terminal.
+        assert!(auto(true, None, Some("xterm-256color"), Some("truecolor")));
+        // NO_COLOR and --no-color still win in a pane.
         assert!(!auto(
+            true,
+            Some("1"),
+            Some("xterm-256color"),
+            Some("truecolor")
+        ));
+        assert!(!color_enabled_from(
+            ColorRequest::Never,
             true,
             None,
             Some("xterm-256color"),
             Some("truecolor"),
-            true,
-        ));
-        assert!(color_enabled_from(
-            ColorRequest::Always,
-            true,
-            None,
-            Some("xterm-256color"),
-            None,
-            true,
         ));
         // --color always still loses to NO_COLOR.
         assert!(!color_enabled_from(
@@ -1112,7 +1103,6 @@ mod tests {
             Some("1"),
             Some("xterm-256color"),
             None,
-            true,
         ));
     }
 
@@ -1124,7 +1114,6 @@ mod tests {
             None,
             Some("dumb"),
             None,
-            false,
         ));
     }
 

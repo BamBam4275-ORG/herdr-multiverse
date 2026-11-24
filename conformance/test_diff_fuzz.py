@@ -1020,6 +1020,59 @@ class IntentionalDivergenceNormalizationTests(unittest.TestCase):
         rs = [["pane", "run", "w1:p1", "cd '/tmp/project' && CACHE='1' 'fake-claude'"]]
         self.assertEqual(self.diffs(py, rs), [])
 
+    def test_class_e_launch_script_compares_its_command_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "task with spaces" / "launch.sh"
+            script.parent.mkdir()
+            rs = [["pane", "run", "w1:p1",
+                   "cd '/tmp/project' && . " + diff_fuzz.shlex.quote(str(script))]]
+            py = [["pane", "run", "w1:p1",
+                   "cd /tmp/project && fake-claude --effort high"]]
+            script.write_text("cd '/tmp/project' && 'fake-claude' '--effort' 'high'\n")
+            self.assertEqual(self.diffs(py, rs), [])
+            script.write_text("cd '/tmp/project' && 'fake-claude' '--effort' 'low'\n")
+            self.assertTrue(self.diffs(py, rs))
+            script.write_text("cd '/tmp/other' && 'fake-claude' '--effort' 'high'\n")
+            self.assertTrue(self.diffs(py, rs))
+
+    def test_class_e_launch_script_is_read_before_paths_are_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "launch.sh"
+            script.write_text(f"cd '{root}' && 'fake-claude' '--effort' 'high'\n")
+            calls = root / "calls.jsonl"
+            calls.write_text(json.dumps([
+                "pane", "run", "w1:p1", f"cd '{root}' && . '{script}'",
+            ]) + "\n")
+            paths = PathMap()
+            paths.add(str(root), "<PROJECT:sandbox>")
+            rs = diff_fuzz._read_calls(calls, paths, rust=True)
+            script.unlink()
+            py = [["pane", "run", "w1:p1",
+                   "cd <PROJECT:sandbox> && fake-claude --effort high"]]
+            self.assertEqual(self.diffs(py, rs), [])
+            self.assertTrue(self.diffs(py, [rs[0][:3] + [rs[0][3].replace("high", "low")]]))
+
+    def test_class_e_unreadable_launch_script_folds_only_the_matching_call(self):
+        py = [["pane", "run", "w1:p1", "cd <PROJECT:sandbox> && fake-claude --effort high"]]
+        rs = [["pane", "run", "w1:p1",
+               "cd '<PROJECT:sandbox>' && . '<PROJECT:sandbox>/.multiverse/tasks/<TASK:6>/launch.sh'"]]
+        for command in ("dispatch", "start", "council"):
+            with self.subTest(command=command):
+                self.assertEqual(self.diffs(py, rs, command), [])
+                self.assertTrue(self.diffs(py, [rs[0][:2] + ["w1:p2", rs[0][3]]], command))
+                self.assertTrue(self.diffs(py, [rs[0][:3] + [rs[0][3].replace(
+                    "cd '<PROJECT:sandbox>'", "cd '/other'")]], command))
+                self.assertTrue(self.diffs(py, rs + rs, command))
+                self.assertTrue(self.diffs(rs, py, command))
+        # A discovered council seat is compared separately from global calls.
+        rename = ["agent", "rename", "w1:p1", "seat"]
+        self.assertEqual(self.diffs(py + [rename], rs + [rename], "council"), [])
+        self.assertTrue(self.diffs(py, rs, "tasks"))
+        for suffix in (" ", "; echo bad", " && echo bad"):
+            self.assertTrue(self.diffs(py, [rs[0][:3] + [rs[0][3] + suffix]]))
+        self.assertTrue(self.diffs(py, [rs[0][:3] + [rs[0][3].replace("launch.sh", "other.sh")]]))
+
     # --- F: start/start --reseed's extra pane list --workspace ---
 
     def test_class_f_start_reseed_extra_pane_list_is_dropped(self):

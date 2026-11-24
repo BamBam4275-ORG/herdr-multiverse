@@ -45,61 +45,37 @@ fn dispatch_requires_yes_before_any_side_effect() {
 /// `routing.log.lock` across a Herdr call. `mv_engine::runner::start_dispatch`
 /// scopes that lock to `prepare`/`validate`/`write_brief` only — pure
 /// filesystem work — and drops it before the first Herdr round trip pane
-/// placement makes (`pane layout`). A fake Herdr that pauses on exactly that
-/// call — held open by a release signal this test controls, not a sleep —
-/// lets a concurrent `activity send` into the same project (which takes the
-/// identical lock file under `mv_state::activity`'s own "activity" name)
-/// prove the lock is already free: the proof is an ordering observation
-/// against the layout call's own start/end marker files, not a wall-clock
-/// bound, so it cannot flake under load. Before this scoping existed, the
-/// send would block until dispatch's pane layout call — and so the whole
-/// lock-holding span — had finished, meaning `layout_finished` would already
-/// exist by the time `send` returned. If a regression reintroduces that
-/// blocking, `send` here blocks on the lock instead of returning, so this
-/// test never reaches the point of releasing the paused layout call; that
-/// pause is itself bounded (5s, see
-/// `support::Sandbox::dispatch_background_with_slow_pane_layout`), so the
-/// paused call proceeds on its own after that bound, `layout_finished` is
-/// already present by the time the blocked `send` returns, and the
-/// assertion below fails — rather than the test hanging.
+/// placement makes (`pane layout`). A fake Herdr parks on exactly that call
+/// until this test releases it, so a concurrent `activity send` into the same
+/// project (which takes the identical lock file under `mv_state::activity`'s
+/// own "activity" name) runs while dispatch is provably still inside the
+/// call. Nothing here is timed (card `20261123-b-d8749d`): the park lasts as
+/// long as the test needs, however loaded the host. The decisive check is a
+/// non-blocking `flock` probe of the lock file taken the moment the fake is
+/// parked: a regression that holds the lock across pane creation makes it
+/// report "would block" at once, with no wait to run out. The `activity send`
+/// after it is the end-to-end form of the same property.
 #[test]
 fn dispatch_releases_the_project_lock_before_pane_creation() {
     let sandbox = Sandbox::new();
-    let dispatch = sandbox.dispatch_background_with_slow_pane_layout("Map the repository");
+    let mut dispatch = sandbox.dispatch_background_with_slow_pane_layout("Map the repository");
 
-    // Let prepare/validate/write_brief — the only span that should ever
-    // hold the project lock — finish before racing the slow pane layout
-    // call this test is actually about.
-    let tasks_dir = sandbox.project.join(".multiverse/tasks");
-    let brief_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if tasks_dir
-            .read_dir()
-            .is_ok_and(|mut entries| entries.next().is_some())
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < brief_deadline,
-            "dispatch never wrote its task directory"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    // Parked in `pane layout` implies prepare/validate/write_brief — the only
+    // span that should ever hold the project lock — already ran.
+    dispatch.wait_until_pane_layout_parked();
+    assert!(
+        !sandbox.task_dirs().is_empty(),
+        "dispatch reached pane layout without writing its task directory"
+    );
 
-    // Wait for the pane layout call itself to begin pausing, so the absence
-    // of `layout_finished` checked below reflects "still in progress," not
-    // "hasn't started yet."
-    let layout_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if dispatch.layout_started.exists() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < layout_deadline,
-            "dispatch never reached the slow pane layout call"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let lock = fs::File::open(sandbox.project.join(".multiverse/routing.log.lock"))
+        .expect("prepare must have created the project lock file");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect(
+        "dispatch is parked in its pane layout call yet still holds routing.log.lock \
+         — the project lock must be dropped before pane creation",
+    );
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+    drop(lock);
 
     let send = sandbox.cli_in(
         &sandbox.recipient,
@@ -107,22 +83,13 @@ fn dispatch_releases_the_project_lock_before_pane_creation() {
             "activity",
             "send",
             "sandbox",
-            "concurrent while dispatch is slow",
+            "concurrent while dispatch is parked in pane layout",
         ],
     );
     assert_code(&send, 0);
-    assert!(
-        !dispatch.layout_finished.exists(),
-        "activity send only completed after dispatch's pane layout call finished \
-         pausing — dispatch must have still been holding routing.log.lock \
-         across that Herdr call"
-    );
     dispatch.release_pane_layout();
 
-    let output = dispatch
-        .child
-        .wait_with_output()
-        .expect("dispatch must exit");
+    let output = dispatch.wait_with_output();
     assert_code(&output, 0);
 }
 
@@ -1122,6 +1089,74 @@ fn wait_for_seat_waits_on_a_fleet_workers_reads_as_full() {
         "{diagnostic}"
     );
     assert_eq!(fs::read_to_string(&routing_log).unwrap(), before);
+}
+
+/// Card `20261123-b-6a9e97`: `council --yes` admission must count the
+/// fleet the way `workers` does. One live worker pane no task history
+/// accounts for, at `max_concurrent = 2`, leaves no room for a two-seat
+/// council (1 + 2 > 2): convene must refuse under the fleet lock and seat
+/// nobody — no council pane, no `role=council` dispatch line, no council
+/// task directory. Revert check: restore `fleet_capacity_inputs`'s
+/// conservative first pass (no `agent list` unless it already refuses),
+/// and convene counts 0/2, admits, and starts both councillors.
+#[test]
+fn council_refuses_a_fleet_an_untracked_worker_pane_fills() {
+    let sandbox = Sandbox::new();
+    fs::create_dir(sandbox.root.join("claude-home")).unwrap();
+    let config_path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap().replace(
+        "builder = [\"test-seat\"]\n",
+        "builder = [\"test-seat\"]\ncouncil = [\"claude-seat\", \"test-seat\"]\n",
+    );
+    let config = format!(
+        "{config}\n[accounts.claude-seat]\nkind = \"claude\"\nshort = \"cs\"\n\
+         config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = '{}'\n\
+         pool = \"claude:integration\"\ncommand = \"claude-seat\"\n\n\
+         [roles.council]\nwrite_scope = \"none\"\n\n\
+         [roles.council.models]\nclaude = \"opus\"\ncodex = \"gpt-test\"\n",
+        sandbox.root.join("claude-home").display(),
+    );
+    fs::write(&config_path, &config).unwrap();
+    set_max_concurrent(&sandbox, 2);
+
+    let pane_id = split_pane(&sandbox);
+    sandbox.herdr(&["agent", "rename", &pane_id, &lane_name("sandbox", "buil")]);
+    let workers = sandbox.cli(&["workers", "--read-only"]);
+    assert_code(&workers, 0);
+    let table = stdout(&workers);
+    assert!(table.contains("workers 1/2"), "{table}");
+
+    let routing_log = sandbox.project.join(".multiverse/routing.log");
+    let log_before = fs::read_to_string(&routing_log).ok();
+    let agents_before = stdout(&sandbox.herdr(&["agent", "list"]));
+
+    let output = sandbox.cli(&[
+        "council",
+        sandbox.project.to_str().unwrap(),
+        "should we ship?",
+        "--yes",
+        "--timeout",
+        "5",
+    ]);
+    assert_code(&output, 1);
+    let diagnostic = stderr(&output);
+    // Card `20261122-b-8a6be8`: council's refusal leads with the same
+    // `workers N/CAP` count the panel above printed.
+    assert!(
+        diagnostic.contains(
+            "workers 1/2: 1 agent(s) already running and max_concurrent is 2; nothing was started"
+        ),
+        "{diagnostic}"
+    );
+    assert_eq!(fs::read_to_string(&routing_log).ok(), log_before);
+    assert_eq!(stdout(&sandbox.herdr(&["agent", "list"])), agents_before);
+    let council_tasks = fs::read_dir(sandbox.project.join(".multiverse/tasks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains("-council-"))
+        .count();
+    assert_eq!(council_tasks, 0);
 }
 
 /// Card `20261123-b-03108f`: a single-seat (`queue`) chain whose seat

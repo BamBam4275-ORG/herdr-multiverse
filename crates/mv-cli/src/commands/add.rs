@@ -21,14 +21,13 @@
 //! so this write does not silently narrow permissions on a config that was
 //! e.g. group-readable.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
-use mv_config::load::{Account, Config};
-use mv_config::roles::Role;
+use mv_config::load::Config;
 
 use super::doctor::{project_path, resolve_config_path};
+use super::onboard::recommended_chain_lines;
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
 use crate::exit::{Failure, NEEDS_CONFIG};
 
@@ -42,317 +41,6 @@ fn print_config_load_error(message: &str) {
     } else {
         println!("Run `multiverse doctor` for a full readiness check.");
     }
-}
-
-/// Python `RoleId` iteration order (`roles.py:29-37`), mapped onto the
-/// current config keys. `add` writes chains in this order so a generated
-/// block matches `_cmd_add_locked` rather than `Role::ALL`.
-const ADD_ROLE_ORDER: [Role; 9] = [
-    Role::Nexus,
-    Role::Scout,
-    Role::Seer,
-    Role::Builder,
-    Role::Critic,
-    Role::Council,
-    Role::Archivist,
-    Role::Artisan,
-    Role::Watcher,
-];
-
-/// Vendor family each role's chain leads on when an eligible seat of
-/// that family exists (`cli.py` `_LEAD_VENDOR_FAMILY`). A preference,
-/// not a requirement: a missing family falls through to config order.
-fn lead_vendor_family(role: Role) -> &'static [&'static str] {
-    match role {
-        Role::Scout | Role::Seer | Role::Builder | Role::Watcher => &["claude"],
-        Role::Critic => &["chatgpt"],
-        Role::Archivist => &["grok"],
-        Role::Artisan => &["grok", "chatgpt"],
-        Role::Nexus | Role::Council => &[],
-    }
-}
-
-const LOCAL_VENDOR: &str = "local";
-
-fn no_local(role: Role) -> bool {
-    matches!(role, Role::Seer | Role::Watcher | Role::Council)
-}
-
-fn usable_accounts(config: &Config) -> Vec<&Account> {
-    config
-        .accounts
-        .values()
-        .filter(|account| account.available && !account.interactive)
-        .collect()
-}
-
-fn serves(config: &Config, role: Role, account: &Account) -> bool {
-    config
-        .roles
-        .get(&role)
-        .is_some_and(|settings| settings.models.contains_key(&account.kind))
-}
-
-fn split_local<'a>(seats: &[&'a Account]) -> (Vec<&'a Account>, Vec<&'a Account>) {
-    let non_local = seats
-        .iter()
-        .copied()
-        .filter(|account| account.vendor != LOCAL_VENDOR)
-        .collect();
-    let local = seats
-        .iter()
-        .copied()
-        .filter(|account| account.vendor == LOCAL_VENDOR)
-        .collect();
-    (non_local, local)
-}
-
-fn prefer_vendor_family<'a>(seats: &[&'a Account], families: &[&str]) -> Vec<&'a Account> {
-    if families.is_empty() {
-        return seats.to_vec();
-    }
-    let preferred: Vec<_> = seats
-        .iter()
-        .copied()
-        .filter(|account| families.contains(&account.vendor.as_str()))
-        .collect();
-    let rest: Vec<_> = seats
-        .iter()
-        .copied()
-        .filter(|account| !families.contains(&account.vendor.as_str()))
-        .collect();
-    preferred.into_iter().chain(rest).collect()
-}
-
-fn lead_differs_from<'a>(
-    seats: Vec<&'a Account>,
-    avoid_vendor: Option<&str>,
-) -> (Vec<&'a Account>, bool) {
-    let Some(avoid) = avoid_vendor else {
-        return (seats, true);
-    };
-    if seats.is_empty() || seats[0].vendor != avoid {
-        return (seats, true);
-    }
-    if let Some(index) = seats.iter().position(|account| account.vendor != avoid) {
-        let mut reordered = Vec::with_capacity(seats.len());
-        reordered.push(seats[index]);
-        reordered.extend(seats.iter().take(index).copied());
-        reordered.extend(seats.iter().skip(index + 1).copied());
-        return (reordered, true);
-    }
-    (seats, false)
-}
-
-fn format_chain(accounts: &[&Account]) -> String {
-    accounts
-        .iter()
-        .map(|account| format!("{:?}", account.name))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The `[projects.<name>.chains]` body: one `<role> = [...]` line per
-/// role with at least one eligible account, rendered under the role's
-/// *current* key (`Role::config_key()`). Order follows `_cmd_add_locked`
-/// (`cli.py:6480-6646`): vendor-family lead, Critic off Builder's
-/// vendor, Seer prefers off Critic, local last or dropped, Council one
-/// seat per vendor, Nexus is the interactive seat only. `None` means no
-/// role can be served — the caller must refuse rather than append an
-/// empty table.
-pub(crate) fn chain_lines(config: &Config) -> Option<String> {
-    let usable = usable_accounts(config);
-    let mut ordered: BTreeMap<Role, Vec<&Account>> = BTreeMap::new();
-    let mut local_tail: BTreeMap<Role, Vec<&Account>> = BTreeMap::new();
-
-    for role in ADD_ROLE_ORDER {
-        if matches!(role, Role::Nexus | Role::Council) {
-            continue;
-        }
-        if !config.roles.contains_key(&role) {
-            continue;
-        }
-        let seats: Vec<_> = usable
-            .iter()
-            .copied()
-            .filter(|account| serves(config, role, account))
-            .collect();
-        let (non_local, local) = if no_local(role) {
-            (
-                seats
-                    .iter()
-                    .copied()
-                    .filter(|account| account.vendor != LOCAL_VENDOR)
-                    .collect(),
-                Vec::new(),
-            )
-        } else {
-            split_local(&seats)
-        };
-        ordered.insert(
-            role,
-            prefer_vendor_family(&non_local, lead_vendor_family(role)),
-        );
-        local_tail.insert(role, local);
-    }
-
-    let mut critic_comment: Option<String> = None;
-    if ordered.contains_key(&Role::Critic) {
-        let builder_vendor = ordered
-            .get(&Role::Builder)
-            .and_then(|seats| seats.first())
-            .map(|account| account.vendor.as_str());
-        let (reordered, satisfied) = lead_differs_from(
-            ordered.remove(&Role::Critic).unwrap_or_default(),
-            builder_vendor,
-        );
-        ordered.insert(Role::Critic, reordered);
-        if let Some(vendor) = builder_vendor {
-            critic_comment = Some(if satisfied {
-                format!(
-                    "# critic: leads on a vendor other than builder's \
-                     ({vendor}) on purpose — reviewing on the vendor \
-                     that wrote the code is theatre; same family, same blind \
-                     spots."
-                )
-            } else {
-                format!(
-                    "# critic: every eligible seat here is {vendor}, \
-                     same as builder's lead. Cross-vendor review is not \
-                     achievable with the accounts configured for this \
-                     project — add a seat from another vendor to close this \
-                     gap."
-                )
-            });
-        }
-    }
-
-    let mut seer_comment: Option<String> = None;
-    if ordered.contains_key(&Role::Seer) && ordered.contains_key(&Role::Critic) {
-        let critic_vendor = ordered
-            .get(&Role::Critic)
-            .and_then(|seats| seats.first())
-            .map(|account| account.vendor.as_str());
-        let before = ordered
-            .get(&Role::Seer)
-            .and_then(|seats| seats.first())
-            .map(|account| account.vendor.clone());
-        let (reordered, _) = lead_differs_from(
-            ordered.remove(&Role::Seer).unwrap_or_default(),
-            critic_vendor,
-        );
-        let after = reordered.first().map(|account| account.vendor.clone());
-        ordered.insert(Role::Seer, reordered);
-        if let (Some(before), Some(after)) = (before, after) {
-            if before != after {
-                seer_comment = Some(format!(
-                    "# seer: moved off {before} to also differ from \
-                     critic's lead — otherwise a seer re-checking a \
-                     critic finding would be the same seat marking its own \
-                     homework."
-                ));
-            }
-        }
-    }
-
-    let mut council_seats: Vec<&Account> = Vec::new();
-    if config.roles.contains_key(&Role::Council) {
-        let mut seen_vendors = BTreeSet::new();
-        for account in &usable {
-            if !serves(config, Role::Council, account) || account.vendor == LOCAL_VENDOR {
-                continue;
-            }
-            if !seen_vendors.insert(account.vendor.as_str()) {
-                continue;
-            }
-            council_seats.push(*account);
-        }
-    }
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut has_chain = false;
-    if config.roles.contains_key(&Role::Nexus) {
-        if let Some(seat) = config.accounts.values().find(|account| account.interactive) {
-            lines.push(format!("nexus = [{:?}]", seat.name));
-            has_chain = true;
-        } else {
-            lines.push(
-                "# nexus: no account is marked `interactive = \
-                 true`, so there is no seat to name here yet. `start` \
-                 selects it that way, never through this table — mark \
-                 one and add the line yourself."
-                    .into(),
-            );
-        }
-    }
-
-    for role in ADD_ROLE_ORDER {
-        if role == Role::Nexus {
-            continue;
-        }
-        if role == Role::Council {
-            if council_seats.is_empty() {
-                continue;
-            }
-            lines.push(
-                "# council: one seat per vendor, never two of the same — a \
-                 second account of a vendor already seated is silently \
-                 skipped, so this writes only the one that would actually \
-                 run."
-                    .into(),
-            );
-            lines.push(
-                "# council: no local — a candidate pool is not a fallback \
-                 chain, and adding it here would seat a local model in the \
-                 council rather than give the council a floor."
-                    .into(),
-            );
-            lines.push(format!("council = [{}]", format_chain(&council_seats)));
-            has_chain = true;
-            continue;
-        }
-        let Some(seats) = ordered.get(&role) else {
-            continue;
-        };
-        let mut full = seats.clone();
-        if let Some(local) = local_tail.get(&role) {
-            full.extend(local.iter().copied());
-        }
-        if full.is_empty() {
-            continue;
-        }
-        if role == Role::Critic {
-            if let Some(comment) = &critic_comment {
-                lines.push(comment.clone());
-            }
-        }
-        if role == Role::Seer {
-            lines.push(
-                "# seer: no local — `on_exhausted = \"queue\"` means \
-                 waiting beats a confident wrong answer from the smallest \
-                 model."
-                    .into(),
-            );
-            if let Some(comment) = &seer_comment {
-                lines.push(comment.clone());
-            }
-        }
-        if role == Role::Watcher {
-            lines.push(
-                "# watcher: no local — a local model can't see the \
-                 screenshot it was dispatched to look at."
-                    .into(),
-            );
-        }
-        lines.push(format!("{} = [{}]", role.config_key(), format_chain(&full)));
-        has_chain = true;
-    }
-
-    has_chain.then(|| {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        out
-    })
 }
 
 /// Escapes `s` for use inside a TOML basic string (`"…"`): backslash,
@@ -402,6 +90,12 @@ fn toml_quote_key(name: &str) -> String {
 /// after `git init`, matching spec-cli.md §2's description of the Python
 /// original: "`new`... calls `cmd_add`/`cmd_start` directly (in-process)").
 ///
+/// The `[projects.<name>.chains]` body is `onboard`'s recommended set
+/// ([`recommended_chain_lines`], `docs/ONBOARDING.md` "A recommended
+/// default set"), so `add`, `new` and `onboard` write the same chains for
+/// the same seats. This is an intentional break from the Python original's
+/// `_cmd_add_locked` vendor-family ordering (card `20261123-b-4700bb`).
+///
 /// The write rereads `config_path`'s current bytes, appends the block in
 /// memory, and rewrites the whole file through
 /// [`mv_core::atomic::write_atomic`] — a same-directory temp file, fsync,
@@ -423,15 +117,14 @@ pub(crate) fn register(
         config,
         canonical_path,
         name,
-        chain_lines(config),
+        recommended_chain_lines(config),
         dry_run,
     )
 }
 
 /// [`register`] with the chain table body supplied by the caller rather
-/// than derived by [`chain_lines`]: `onboard` writes the recommended set
-/// from `docs/ONBOARDING.md` instead. `None` is refused exactly as an
-/// empty [`chain_lines`] is.
+/// than derived here. `None` (no role has a seat) is refused rather than
+/// appended as an empty table.
 pub(crate) fn register_with_chains(
     config_path: &Path,
     config: &Config,
@@ -874,10 +567,84 @@ codex = "m"
             .collect()
     }
 
-    /// Row #26: each role's documented vendor family leads when an
-    /// eligible seat of it exists (`cli.py` `_LEAD_VENDOR_FAMILY`).
+    /// Card `20261123-b-4700bb`: `add` (and `new`, which calls
+    /// [`register`]) writes `onboard`'s recommended set, not the Python
+    /// original's vendor-family order. Neutral seats: ChatGPT `seat-a`,
+    /// Grok `seat-b`, Claude only on the interactive `seat-i`. The old
+    /// order led Artisan on Builder's vendor (`["seat-a", "seat-b"]`) and
+    /// Scout on ChatGPT; the recommended set takes Artisan off the house
+    /// vendor and puts Scout on the cheap seat.
     #[test]
-    fn add_leads_each_role_on_its_vendor_family() {
+    fn add_writes_onboards_recommended_chains_byte_for_byte() {
+        let toml = format!(
+            r#"
+[accounts.seat-a]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "/abs/seat-a"
+pool = "chatgpt:a"
+short = "sa"
+
+[accounts.seat-b]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "/abs/seat-b"
+pool = "grok"
+short = "sb"
+
+[accounts.seat-i]
+kind = "claude"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = "/abs/seat-i"
+pool = "claude:i"
+short = "si"
+command = "seat-i"
+interactive = true
+
+{roles}
+"#,
+            roles = role_models(
+                &[
+                    "nexus",
+                    "scout",
+                    "seer",
+                    "builder",
+                    "critic",
+                    "council",
+                    "archivist",
+                    "artisan",
+                    "watcher",
+                ],
+                "claude = \"m\"\ncodex = \"m\"\ngrok = \"m\"",
+            )
+        );
+        let config = mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap();
+        let block = dry_run_block(&toml).unwrap();
+        let chains = block.split("[projects.newrepo.chains]\n").nth(1).unwrap();
+
+        assert_eq!(
+            chains,
+            "# Recommended set: critic off builder's vendor, artisan off the house vendor \
+             (builder's lead), read-only roles on the cheap seat first, local only last in \
+             scout and archivist.\n\
+             nexus = [\"seat-i\"]\n\
+             builder = [\"seat-a\"]\n\
+             seer = [\"seat-a\"]\n\
+             critic = [\"seat-b\", \"seat-a\"]\n\
+             artisan = [\"seat-b\", \"seat-a\"]\n\
+             scout = [\"seat-b\"]\n\
+             archivist = [\"seat-b\", \"seat-a\"]\n\
+             watcher = [\"seat-a\"]\n\
+             council = [\"seat-a\", \"seat-b\"]\n"
+        );
+        assert_eq!(Some(chains), recommended_chain_lines(&config).as_deref());
+    }
+
+    /// Local goes last and only into Scout and Archivist; Council keeps
+    /// one seat per vendor; the interactive seat stays out of worker
+    /// chains (no `lend_interactive_to_workers` here).
+    #[test]
+    fn add_puts_local_last_and_only_in_scout_and_archivist() {
         let toml = format!(
             r#"
 [accounts.claude-work]
@@ -930,69 +697,34 @@ pool = "local"
         );
         let block = dry_run_block(&toml).unwrap();
         let chains = block.split("[projects.newrepo.chains]").nth(1).unwrap();
-        assert!(
-            chains.contains(
-                "scout = [\"claude-work\", \"chatgpt-personal\", \"chatgpt-work\", \"grok\", \"local\"]"
-            ),
-            "{chains}"
-        );
-        assert!(
-            chains.contains(
-                "builder = [\"claude-work\", \"chatgpt-personal\", \"chatgpt-work\", \"grok\", \"local\"]"
-            ),
-            "{chains}"
-        );
-        assert!(
-            chains.contains(
-                "critic = [\"chatgpt-personal\", \"chatgpt-work\", \"claude-work\", \"grok\", \"local\"]"
-            ),
-            "{chains}"
-        );
-        assert!(
-            chains.contains("archivist = [\"grok\",") && chains.contains("\"local\"]"),
-            "{chains}"
-        );
-        assert!(
-            chains.contains("artisan = [\"chatgpt-personal\", \"chatgpt-work\", \"grok\","),
-            "{chains}"
-        );
-        assert!(
-            chains.contains(
-                "seer = [\"claude-work\", \"chatgpt-personal\", \"chatgpt-work\", \"grok\"]"
-            ),
-            "{chains}"
-        );
-        assert!(
-            !chains.contains("seer = [") || {
-                let line = chains
-                    .lines()
-                    .find(|line| line.starts_with("seer = ["))
-                    .unwrap();
-                !line.contains("local")
-            }
-        );
-        let watcher = chains
+        for expected in [
+            "builder = [\"claude-work\", \"chatgpt-personal\", \"chatgpt-work\"]",
+            "seer = [\"chatgpt-personal\", \"chatgpt-work\", \"claude-work\"]",
+            "critic = [\"chatgpt-personal\", \"chatgpt-work\", \"grok\"]",
+            "artisan = [\"grok\", \"chatgpt-personal\", \"chatgpt-work\"]",
+            "scout = [\"grok\", \"claude-work\", \"local\"]",
+            "archivist = [\"grok\", \"chatgpt-personal\", \"chatgpt-work\", \"local\"]",
+            "watcher = [\"claude-work\", \"chatgpt-personal\", \"chatgpt-work\"]",
+            "council = [\"claude-work\", \"chatgpt-personal\", \"grok\"]",
+        ] {
+            assert!(chains.contains(expected), "missing {expected}:\n{chains}");
+        }
+        let with_local: Vec<&str> = chains
             .lines()
-            .find(|line| line.starts_with("watcher = ["))
-            .unwrap();
-        assert!(!watcher.contains("local"), "{watcher}");
+            .filter(|line| line.contains("\"local\""))
+            .collect();
+        assert_eq!(with_local.len(), 2, "{chains}");
         assert!(
-            chains.contains("council = [\"chatgpt-personal\", \"claude-work\", \"grok\"]")
-                || chains.contains("council = [\"claude-work\", \"chatgpt-personal\", \"grok\"]"),
+            with_local.iter().all(|line| line.ends_with("\"local\"]")),
             "{chains}"
         );
-        let council = chains
-            .lines()
-            .find(|line| line.starts_with("council = ["))
-            .unwrap();
-        assert!(!council.contains("chatgpt-work"), "{council}");
-        assert!(!council.contains("local"), "{council}");
     }
 
-    /// Row #26 rule 2/3: Critic must not lead on Builder's vendor; Seer
-    /// then prefers off Critic's (forced) lead.
+    /// Critic leads off Builder's vendor. Nothing moves Seer off Critic's
+    /// lead any more: that Python-order rule (and its `# seer:` comment)
+    /// is gone with the switch to the recommended set.
     #[test]
-    fn add_forces_critic_off_builders_vendor_and_moves_seer() {
+    fn add_forces_critic_off_builders_vendor_without_moving_seer() {
         let toml = r#"
 [accounts.aa-grok]
 kind = "grok"
@@ -1025,25 +757,15 @@ grok = "m"
             chains.contains("critic = [\"aa-grok\", \"zz-chatgpt\"]"),
             "{chains}"
         );
-        assert!(
-            chains.contains("seer = [\"zz-chatgpt\", \"aa-grok\"]"),
-            "{chains}"
-        );
-        assert!(
-            chains.contains("leads on a vendor other than builder's"),
-            "{chains}"
-        );
-        assert!(chains.contains("moved off grok"), "{chains}");
-        assert!(!chains.contains("§12.1"), "{chains}");
-        assert!(!chains.contains("§3.6"), "{chains}");
-        assert!(!chains.contains("20B"), "{chains}");
-        assert!(!chains.contains("Opus"), "{chains}");
+        assert!(chains.contains("seer = [\"zz-chatgpt\"]"), "{chains}");
+        assert!(!chains.contains("# seer:"), "{chains}");
+        assert!(!chains.contains("# critic:"), "{chains}");
     }
 
-    /// Row #26 rule 2 honesty clause: one vendor cannot satisfy
-    /// cross-vendor review, and the block says so.
+    /// One vendor cannot take Critic off Builder's vendor, and the block
+    /// says so (onboard's wording, which also covers Artisan).
     #[test]
-    fn add_says_cross_vendor_review_is_not_achievable_with_one_vendor() {
+    fn add_says_when_critic_cannot_leave_builders_vendor() {
         let toml = format!(
             r#"
 [accounts.cl1]
@@ -1068,7 +790,7 @@ short = "c2"
         assert!(chains.contains("builder = [\"cl1\", \"cl2\"]"), "{chains}");
         assert!(chains.contains("critic = [\"cl1\", \"cl2\"]"), "{chains}");
         assert!(
-            chains.contains("Cross-vendor review is not achievable"),
+            chains.contains("# critic: every eligible seat is claude, builder's vendor"),
             "{chains}"
         );
     }

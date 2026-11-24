@@ -957,30 +957,34 @@ impl RealEngine {
     }
 }
 
-/// Fleet capacity inputs for one convene's admission check, built the same
-/// way `commands::dispatch`'s own `capacity_source` closure builds them: a
-/// conservative, no-Herdr-call [`super::dispatch::fleet_open_counts`]
-/// first, and a live `agent list` retry (via
-/// [`super::dispatch::live_agent_statuses`]) only when that conservative
-/// count would itself refuse — so a fleet nowhere near its cap never pays
-/// for the round trip (card `20261116-b-8b5b22`). `commands::council` used
-/// to keep a private copy of `fleet_open_counts` with no such retry at
-/// all, so a stranded worker (no recorded result, no status file, no live
-/// pane, outside its account's startup grace) held a fleet slot forever
-/// here even after cards `20261116-b-8b5b22`/`20261117-b-d49eb3` fixed the
-/// same bug for `commands::dispatch`'s own caller; this now shares that
-/// exact fix instead of re-deriving a second, drifting copy of it (card
-/// `20261117-b-f2b742`).
+/// Fleet capacity inputs for one convene's admission check, built from
+/// the same live count `commands::dispatch`'s own admission recheck
+/// (`RealDispatchStore::recheck_admission`) enforces and `workers N/CAP`
+/// prints: one [`super::dispatch::live_agent_statuses`] reading, asked
+/// unconditionally, fed to [`super::dispatch::fleet_open_counts`]. This
+/// runs only from `convene`'s admission closure, under the fleet lock, so
+/// a dry run never reaches it. Card `20261123-b-6a9e97`: it used to take
+/// a conservative, no-Herdr-call count first and ask for the listing only
+/// when that count already refused (card `20261116-b-8b5b22`'s posture),
+/// so a live dispatched-named worker pane no task history accounts for
+/// was invisible and convene seated councillors past `max_concurrent` —
+/// the same bug card `20261123-b-a80bc1` fixed for dispatch admission. A
+/// stranded worker (no recorded result, no status file, no live pane,
+/// outside its account's startup grace) still frees its slot on that
+/// listing (card `20261117-b-f2b742`), and a failed listing (Herdr
+/// unreachable) keeps the conservative count: an unknown never frees a
+/// slot.
 fn fleet_capacity_inputs(
     council: &council::Council,
     config: &Config,
     project_name: &str,
     project_root: &Path,
 ) -> engine_dispatch::FleetCapacityInputs {
+    let live_statuses = super::dispatch::live_agent_statuses();
     let (fleet_open, other_floor_gaps) =
-        super::dispatch::fleet_open_counts(config, project_name, None);
+        super::dispatch::fleet_open_counts(config, project_name, live_statuses.as_ref());
     let project = &config.projects[project_name];
-    let mut inputs = engine_dispatch::FleetCapacityInputs {
+    engine_dispatch::FleetCapacityInputs {
         max_concurrent: config.max_concurrent,
         fleet_open,
         project_open: super::dispatch::open_task_count(project_root),
@@ -988,13 +992,7 @@ fn fleet_capacity_inputs(
         project_max_slots: project.max_slots,
         other_floor_gaps,
         batch_count: council.councillors.iter().filter(|c| !c.skipped).count() as u32,
-    };
-    if engine_dispatch::check_fleet_capacity(&inputs).is_err() {
-        let live_statuses = super::dispatch::live_agent_statuses();
-        inputs.fleet_open =
-            super::dispatch::fleet_open_counts(config, project_name, live_statuses.as_ref()).0;
     }
-    inputs
 }
 
 impl Engine for RealEngine {
@@ -1045,7 +1043,7 @@ impl Engine for RealEngine {
         }
 
         let current_pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
-        let timing = runner::Timing::default();
+        let timing = runner::Timing::for_host();
         let timeout = Duration::from_secs_f64(request.timeout_seconds.max(0.0));
 
         let real_breaker = super::dispatch::real_breaker(&resolved.config_dir);

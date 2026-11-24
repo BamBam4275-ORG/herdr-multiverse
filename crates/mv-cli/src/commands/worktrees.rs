@@ -51,6 +51,17 @@
 //! signals, waits, and re-checks pid identity before escalating, then
 //! prunes once more so a now-clean lane is actually removed/archived in the
 //! same run.
+//! Card `20261124-b-445c35`: both prune and `tasks --reclaimable` share
+//! the reap loop; SSH sessions and plain remote commands are named and
+//! kept, while known SSH mux masters and `-W` proxies remain reap targets.
+//!
+//! Card `20261122-b-5815c2`: `--prune` archives an unmerged lane's branch
+//! only with archive authority — its patches already on HEAD (patch-id), a
+//! completed Scout/Seer `retire` sidecar naming its tip, or an existing
+//! `refs/multiverse/archive/<task>` at exactly that tip (reported "archived
+//! at `<sha>`"). An archive ref at any other commit keeps the lane, naming
+//! both commits. A lane whose branch was already deleted is removed after
+//! the usual checks and rescue, and reported "branch already retired".
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,7 +69,7 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use mv_state::worktrees::{
     BranchOutcome, HerdrLaneObserver, MergeError, OrphanedBuildDir, PruneOutcome,
-    QuarantineOutcome, QuarantineReason, RescueReport, Worktrees,
+    QuarantineOutcome, QuarantineReason, RescueReport, Worktrees, BRANCH_ALREADY_RETIRED,
 };
 
 use super::doctor::resolve_config_path;
@@ -132,7 +143,10 @@ fn orphaned_build_dir_lines(build_dirs: &[OrphanedBuildDir], preview: bool) -> V
 /// process and its ancestors), since a shell left behind there (`zsh -c`)
 /// is exactly the leftover that blocks `--merge`; otherwise the wider
 /// [`mv_engine::dockerreport::protected`] list, which also spares shells.
-fn reap_lane_notes(
+/// Both modes spare SSH sessions ([`ssh_never_reaped`]). Shared with
+/// `tasks --reclaimable`, which supplies a dead lane and indents the notes
+/// beneath its own candidate line.
+pub(crate) fn reap_lane_notes(
     lane_path: &Path,
     snapshot: Option<&[mv_engine::dockerreport::ProcessCwd]>,
     dead: bool,
@@ -158,6 +172,16 @@ fn reap_lane_notes(
         if protected {
             notes.push(format!(
                 "    lane process {label} (protected, never reaped)"
+            ));
+        } else if ssh_never_reaped(&process) {
+            let holder = mv_engine::dockerreport::ProcessCwd {
+                command: ssh_args(&process).unwrap_or_else(|| process.command.clone()),
+                ..process
+            };
+            let label = mv_engine::dockerreport::process_label(&holder);
+            notes.push(format!(
+                "    lane process {label} (ssh session, not a mux master or -W proxy; never \
+                 reaped)"
             ));
         } else if !reap {
             notes.push(format!(
@@ -202,27 +226,55 @@ pub(crate) fn leftover_protected(
 /// exit -S <socket>`, then always [`mv_engine::dockerreport::reap`] —
 /// SIGTERM, a short wait, pid identity (command and cwd) re-confirmed,
 /// SIGKILL only if it is still the same process. A master the `-O exit`
-/// already ended makes that SIGTERM a no-op.
+/// already ended makes that SIGTERM a no-op; an `ssh -W` proxy, like
+/// anything else, gets the SIGTERM alone.
 ///
 /// Card `20261123-b-ccc2cc`: a snapshot's `command` is `ps`'s `comm=`
 /// column, which on macOS is only the executable (`ssh`), never the
 /// master's own `[mux]` title or its `-S` socket — so an `ssh` whose
 /// snapshot command alone does not show a master has its full argument
-/// list read ([`mv_engine::dockerreport::process_parent`]) before the
-/// `-O exit` decision.
+/// list read ([`leftover_args`]) before the `-O exit` decision.
 pub(crate) fn end_leftover(
     process: &mv_engine::dockerreport::ProcessCwd,
 ) -> mv_engine::dockerreport::ReapOutcome {
+    let needs_args = ssh_mux_master_socket(&process.command).is_none()
+        && leftover_command_name(&process.command) == "ssh";
+    let args = needs_args.then(|| leftover_args(process.pid)).flatten();
+    end_leftover_with(
+        process,
+        args.as_deref(),
+        &mut ssh_mux_exit,
+        &mut |process| {
+            mv_engine::dockerreport::reap(process, mv_engine::dockerreport::DEFAULT_REAP_GRACE)
+        },
+    )
+}
+
+/// [`end_leftover`]'s decision with its effects injected: `args` is the
+/// holder's full argument list when one was read, `mux_exit` runs one
+/// `ssh -O exit` argv ([`ssh_mux_exit_argv`]), and `reap` is the SIGTERM
+/// that always follows. A socket still holding an unexpanded `%` token
+/// (`ControlPath=~/.ssh/cm-%C`) is never passed to `-O exit` — ssh would
+/// expand it against the placeholder destination, not the master's own —
+/// so that master falls back to the SIGTERM alone.
+fn end_leftover_with(
+    process: &mv_engine::dockerreport::ProcessCwd,
+    args: Option<&str>,
+    mux_exit: &mut dyn FnMut(&[String]),
+    reap: &mut dyn FnMut(
+        &mv_engine::dockerreport::ProcessCwd,
+    ) -> mv_engine::dockerreport::ReapOutcome,
+) -> mv_engine::dockerreport::ReapOutcome {
     let socket = ssh_mux_master_socket(&process.command).or_else(|| {
         (leftover_command_name(&process.command) == "ssh")
-            .then(|| mv_engine::dockerreport::process_parent(process.pid))
+            .then_some(args)
             .flatten()
-            .and_then(|parent| ssh_mux_master_socket(&parent.args))
+            .and_then(ssh_mux_master_socket)
     });
-    if let Some(socket) = socket {
-        ssh_mux_exit(&socket);
+    if let Some(socket) = socket.filter(|socket| !socket.contains('%')) {
+        mux_exit(&ssh_mux_exit_argv(&socket));
     }
-    mv_engine::dockerreport::reap(process, mv_engine::dockerreport::DEFAULT_REAP_GRACE)
+    reap(process)
 }
 
 /// One line saying what [`end_leftover`] found, printed under its own
@@ -240,23 +292,57 @@ pub(crate) fn reap_outcome_text(outcome: mv_engine::dockerreport::ReapOutcome) -
 /// The control socket of an ssh ControlMaster `command` describes, when
 /// it is visibly one: OpenSSH's own `ssh: <socket> [mux]` process title for
 /// a backgrounded master, or an `ssh` command line that both asks to be a
-/// master (`-M`, or `-o ControlMaster=yes`) and names its socket (`-S
+/// master (`-M`, or `-o ControlMaster=yes|auto`) and names its socket (`-S
 /// <socket>`, or `-o ControlPath=<socket>`). A plain client using some
 /// other master's socket is deliberately never matched: `-O exit` on it
 /// would close a master that may be shared outside this lane, while a
 /// SIGTERM ends only the client.
+///
+/// Card `20261124-b-8b4bba`: `ControlMaster=auto` counts too — it is what
+/// `docker --context` over ssh's own config sets, and the master it
+/// leaves behind keeps its original command line, not a `[mux]` title.
 fn ssh_mux_master_socket(command: &str) -> Option<String> {
     let tokens: Vec<&str> = command.split_whitespace().collect();
-    let first = *tokens.first()?;
-    if first == "ssh:" {
+    if *tokens.first()? == "ssh:" {
         return (tokens.len() >= 3 && tokens.last() == Some(&"[mux]"))
             .then(|| tokens[1..tokens.len() - 1].join(" "));
     }
+    let options = ssh_options(command)?;
+    options
+        .socket
+        .filter(|s| options.master && !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+}
+
+/// Card `20261124-b-8b4bba`: whether `command` is an `ssh -W host:port`
+/// stdio proxy (what a `ProxyJump` hop runs) — never an interactive
+/// session or a remote command of its own.
+fn ssh_stdio_proxy(command: &str) -> bool {
+    ssh_options(command).is_some_and(|options| options.proxy)
+}
+
+/// What [`ssh_options`] read off one `ssh` command line.
+struct SshOptions {
+    /// `-M`, or `-o ControlMaster=yes|auto`.
+    master: bool,
+    /// `-S <socket>`, or `-o ControlPath=<socket>`.
+    socket: Option<String>,
+    /// `-W host:port` with a non-empty target.
+    proxy: bool,
+}
+
+/// The options of an `ssh` `command` line ahead of its destination, or
+/// `None` when it is not an `ssh` command line at all.
+fn ssh_options(command: &str) -> Option<SshOptions> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let first = *tokens.first()?;
     if first.rsplit('/').next() != Some("ssh") {
         return None;
     }
-    let mut master = false;
-    let mut socket = None;
+    let mut options = SshOptions {
+        master: false,
+        socket: None,
+        proxy: false,
+    };
     // ssh's own option grammar: a cluster of flags, the first of these
     // that takes an argument consuming the rest of its token (or, when
     // that is empty, the next token). The first non-option token is the
@@ -272,7 +358,7 @@ fn ssh_mux_master_socket(command: &str) -> Option<String> {
         }
         for (at, flag) in cluster.char_indices() {
             if !TAKES_ARG.contains(flag) {
-                master |= flag == 'M';
+                options.master |= flag == 'M';
                 continue;
             }
             let inline = &cluster[at + flag.len_utf8()..];
@@ -282,13 +368,15 @@ fn ssh_mux_master_socket(command: &str) -> Option<String> {
                 inline.to_string()
             };
             match flag {
-                'S' => socket = Some(value),
+                'S' => options.socket = Some(value),
+                'W' => options.proxy |= !value.is_empty(),
                 'o' => {
                     if let Some((key, val)) = value.split_once('=') {
                         if key.eq_ignore_ascii_case("ControlMaster") {
-                            master |= val.eq_ignore_ascii_case("yes");
+                            options.master |=
+                                val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("auto");
                         } else if key.eq_ignore_ascii_case("ControlPath") {
-                            socket = Some(val.to_string());
+                            options.socket = Some(val.to_string());
                         }
                     }
                 }
@@ -297,18 +385,99 @@ fn ssh_mux_master_socket(command: &str) -> Option<String> {
             break;
         }
     }
-    socket.filter(|s| master && !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    Some(options)
+}
+
+/// Card `20261124-b-8b4bba`: the leftover class of an `ssh` process from
+/// its full command line `args` — a ControlMaster mux master
+/// ([`ssh_mux_master_socket`]) or a `-W` stdio proxy
+/// ([`ssh_stdio_proxy`]) — or `None` for anything else: an interactive
+/// session or a plain remote command is never a leftover, whatever its cwd.
+/// The one classifier `--merge` ([`benign_leftover`]), `worktrees --prune
+/// --reap`, and `tasks --reclaimable`'s reap ([`ssh_never_reaped`]) use.
+fn ssh_leftover_class(args: &str) -> Option<&'static str> {
+    if ssh_mux_master_socket(args).is_some() {
+        Some("ssh mux master")
+    } else if ssh_stdio_proxy(args) {
+        Some("ssh -W proxy")
+    } else {
+        None
+    }
+}
+
+/// `process`'s full command line for the ssh checks above: the snapshot's
+/// own `command` when it already carries arguments, else `ps`'s full
+/// argument list ([`leftover_args`]) — on macOS the snapshot's `comm=`
+/// column is only `ssh`. `None` when neither can be read.
+fn ssh_args(process: &mv_engine::dockerreport::ProcessCwd) -> Option<String> {
+    if process.command.split_whitespace().nth(1).is_some() {
+        return Some(process.command.clone());
+    }
+    leftover_args(process.pid)
+}
+
+/// Card `20261124-b-8b4bba`: an `ssh` lane process both lane reapers
+/// must leave alone — one whose full command line
+/// ([`ssh_args`]) is neither a mux master nor a `-W` proxy, or could not be
+/// read. Anything that is not `ssh` is never decided here.
+pub(crate) fn ssh_never_reaped(process: &mv_engine::dockerreport::ProcessCwd) -> bool {
+    matches!(leftover_command_name(&process.command), "ssh" | "ssh:")
+        && ssh_args(process)
+            .as_deref()
+            .and_then(ssh_leftover_class)
+            .is_none()
+}
+
+// Card `20261124-b-8b4bba`: under test, the full argument lists
+// [`leftover_args`] answers and the `ssh -O exit` argv [`ssh_mux_exit`]
+// would have run — a test injects the one and reads the other, so no test
+// ever reads a real host's `ps` for these or runs a real `ssh`. Thread
+// locals, like `LANE_PROCESS_TABLE`, so parallel tests never mix.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LEFTOVER_ARGS: std::cell::RefCell<HashMap<u32, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    pub(crate) static SSH_MUX_EXITS: std::cell::RefCell<Vec<Vec<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `pid`'s full argument list ([`mv_engine::dockerreport::process_parent`])
+/// — under test, the one this thread injected instead.
+fn leftover_args(pid: u32) -> Option<String> {
+    #[cfg(test)]
+    return LEFTOVER_ARGS.with(|args| args.borrow().get(&pid).cloned());
+    #[cfg(not(test))]
+    mv_engine::dockerreport::process_parent(pid).map(|parent| parent.args)
 }
 
 /// `ssh -O exit -S <socket>` with no config file read (`-F /dev/null`), so
 /// nothing in the operator's own `~/.ssh/config` runs; the destination is
-/// a placeholder `-O` never connects to. Bounded to a few seconds and its
-/// result ignored: [`end_leftover`]'s SIGTERM follows regardless.
-fn ssh_mux_exit(socket: &str) {
+/// a placeholder `-O` never connects to.
+fn ssh_mux_exit_argv(socket: &str) -> Vec<String> {
+    ["ssh", "-F", "/dev/null", "-S", socket, "-O", "exit", "mux"]
+        .map(str::to_string)
+        .to_vec()
+}
+
+/// Runs one [`ssh_mux_exit_argv`], bounded to a few seconds and its result
+/// ignored: [`end_leftover`]'s SIGTERM follows regardless. Under test it
+/// only records `argv` (`SSH_MUX_EXITS`) — no test ever runs a real `ssh`.
+fn ssh_mux_exit(argv: &[String]) {
+    #[cfg(test)]
+    SSH_MUX_EXITS.with(|exits| exits.borrow_mut().push(argv.to_vec()));
+    #[cfg(not(test))]
+    run_ssh_mux_exit(argv);
+}
+
+#[cfg(not(test))]
+fn run_ssh_mux_exit(argv: &[String]) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let Ok(mut child) = Command::new("ssh")
-        .args(["-F", "/dev/null", "-S", socket, "-O", "exit", "mux"])
+    let Some((program, args)) = argv.split_first() else {
+        return;
+    };
+    let Ok(mut child) = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -347,8 +516,12 @@ const LIVE_CWD_REFUSAL: &str = "lane has a live process cwd";
 ///
 /// - `caffeinate` (an agent's own `caffeinate -t 300`), orphaned or with
 ///   its pane gone;
-/// - an ssh ControlMaster ([`ssh_mux_master_socket`] on its full argument
-///   list), orphaned or with its pane gone — a plain ssh client never;
+/// - an ssh ControlMaster mux master or `-W` stdio proxy
+///   ([`ssh_leftover_class`] on its full argument list), whether or not it
+///   is orphaned or its pane is gone: card `20261124-b-8b4bba`, the lane
+///   being merged is itself the Nexus ending it, and a `docker --context`
+///   master otherwise holds the lane for its whole `ControlPersist`
+///   window. An interactive ssh or a plain remote command never is;
 /// - a Monitor's `tail`/`ugrep`/`grep`, only once orphaned;
 /// - a shell, only once its pane is gone.
 ///
@@ -368,9 +541,7 @@ fn benign_leftover(
     let orphaned = parent.ppid == 1;
     match leftover_command_name(&process.command) {
         "caffeinate" if orphaned || pane_gone() => Some("caffeinate"),
-        "ssh" if ssh_mux_master_socket(&parent.args).is_some() && (orphaned || pane_gone()) => {
-            Some("ssh mux master")
-        }
+        "ssh" => ssh_leftover_class(&parent.args),
         "tail" | "ugrep" | "grep" if orphaned => Some("orphaned monitor"),
         "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "csh" | "tcsh" | "nu" if pane_gone() => {
             Some("shell of a gone pane")
@@ -437,7 +608,7 @@ impl MergeLeftovers for HostMergeLeftovers<'_> {
     }
 
     fn snapshot(&mut self) -> Option<Vec<mv_engine::dockerreport::ProcessCwd>> {
-        mv_engine::dockerreport::process_cwds()
+        lane_process_table()
     }
 
     fn parent(&mut self, pid: u32) -> Option<mv_engine::dockerreport::ProcessParent> {
@@ -467,6 +638,28 @@ impl MergeLeftovers for HostMergeLeftovers<'_> {
     ) -> mv_engine::dockerreport::ReapOutcome {
         end_leftover(process)
     }
+}
+
+// Card `20261123-b-57db68`: the process table `--prune`'s reap pass and
+// `--merge`'s leftover check read under test — empty unless a test
+// injects rows naming its own spawned child. The real host-wide `ps`/
+// `lsof` probe can time out on a loaded host, and the CLI tests here used
+// to skip ("cannot see spawned pid") rather than run without it. A
+// thread-local, as `tasks`'s own `lane_process_table` is, so parallel
+// `#[test]` functions never see each other's tables.
+#[cfg(test)]
+thread_local! {
+    static LANE_PROCESS_TABLE: std::cell::RefCell<Vec<mv_engine::dockerreport::ProcessCwd>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One [`mv_engine::dockerreport::process_cwds`] snapshot — under test,
+/// the table this thread injected instead.
+fn lane_process_table() -> Option<Vec<mv_engine::dockerreport::ProcessCwd>> {
+    #[cfg(test)]
+    return Some(LANE_PROCESS_TABLE.with(|table| table.borrow().clone()));
+    #[cfg(not(test))]
+    mv_engine::dockerreport::process_cwds()
 }
 
 /// One holder named in a `--merge` refusal: pid, full command line when
@@ -702,9 +895,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             let Some(lane_path) = lane_paths.get(task) else {
                 continue;
             };
-            let processes = snapshot
-                .get_or_insert_with(mv_engine::dockerreport::process_cwds)
-                .as_deref();
+            let processes = snapshot.get_or_insert_with(lane_process_table).as_deref();
             if processes.is_none() && !live_cwd {
                 // Only a lane already refused for a live cwd warns that the
                 // probe failed; a dead lane kept for another reason stays
@@ -866,7 +1057,11 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             | PruneOutcome::Removed { branch_refusal, .. } => {
                 removed += 1;
                 if let Some(reason) = branch_refusal {
-                    println!("    kept branch — {reason}");
+                    if reason == BRANCH_ALREADY_RETIRED {
+                        println!("    {reason}");
+                    } else {
+                        println!("    kept branch — {reason}");
+                    }
                 } else {
                     reclaimed += 1;
                     println!("    reclaimed branch multiverse/{task}");
@@ -1249,6 +1444,33 @@ pub(crate) mod lane_child {
 
         pub(crate) fn id(&self) -> u32 {
             self.0.id()
+        }
+
+        /// One line the child wrote to its piped stdout, newline dropped —
+        /// a blocking read, so it waits on the child having written it,
+        /// never on a timer.
+        pub(crate) fn stdout_line(&mut self) -> String {
+            use std::io::Read;
+            let stdout = self.0.stdout.as_mut().expect("spawned with a piped stdout");
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while stdout.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+                line.push(byte[0]);
+            }
+            String::from_utf8(line).unwrap()
+        }
+
+        /// This child as one process-table row with its cwd in `dir` and
+        /// `ps`'s `comm` of `command` — what a test injects in place of the
+        /// real host-wide `ps`/`lsof` snapshot, which a loaded host can
+        /// time out (card `20261123-b-c2b3f1`).
+        pub(crate) fn row(&self, dir: &Path, command: &str) -> mv_engine::dockerreport::ProcessCwd {
+            mv_engine::dockerreport::ProcessCwd {
+                pid: self.id(),
+                cwd: dir.to_path_buf(),
+                command: command.to_string(),
+                cpu_percent: "0.0".to_string(),
+            }
         }
 
         /// Nothing has signalled the child: it is still running, or it
@@ -2101,49 +2323,73 @@ mod tests {
         git(&["merge", "--abort"]);
     }
 
-    /// One real process snapshot taken after `pid` was spawned with its cwd
-    /// in `dir`, or `None` — after printing why — when this host's probe
-    /// cannot see it (e.g. a sandbox that hides `lsof`/`/proc`), so a test
-    /// needing real process cwd visibility skips rather than fails.
-    ///
-    /// Polls briefly: a snapshot taken the instant after `spawn` can still
-    /// show the child under this test binary's own command line, before
-    /// its `exec`, which would make every by-name check meaningless.
-    fn lane_snapshot(dir: &Path, pid: u32) -> Option<Vec<mv_engine::dockerreport::ProcessCwd>> {
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let snapshot = mv_engine::dockerreport::process_cwds();
-            let visible = snapshot.as_deref().is_some_and(|processes| {
-                mv_engine::dockerreport::processes_under(dir, processes)
-                    .iter()
-                    .any(|process| {
-                        process.pid == pid && (own.is_empty() || !process.command.contains(&own))
-                    })
-            });
-            if visible {
-                return snapshot;
+    /// Makes `rows` the process table `--prune`'s reap pass and
+    /// `--merge`'s leftover check see on this test's thread (card
+    /// `20261123-b-57db68`) — the real host-wide probe never runs here.
+    fn inject_lane_processes(rows: Vec<mv_engine::dockerreport::ProcessCwd>) {
+        super::LANE_PROCESS_TABLE.with(|table| *table.borrow_mut() = rows);
+    }
+
+    /// A pid this test did not spawn itself — a shell's own `sleep` —
+    /// signalled on drop only while it was never seen gone and still
+    /// names `sleep`, so a failed assertion cannot orphan an hour-long
+    /// process, and a pid already reused is never touched.
+    struct Grandchild {
+        pid: u32,
+        gone: bool,
+    }
+
+    impl Grandchild {
+        fn alive(&self) -> bool {
+            Command::new("kill")
+                .args(["-0", &self.pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        }
+
+        /// Whether the pid is gone within `secs` — a hang guard only: the
+        /// reap already signalled it, and launchd/init reaps an orphan.
+        fn gone_within(&mut self, secs: u64) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while self.alive() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if std::time::Instant::now() >= deadline {
-                eprintln!("skipped: this host's process cwd probe cannot see spawned pid {pid}");
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.gone = true;
+            true
         }
     }
 
-    /// Proof item 1: a kept lane names the lingering pid without `--reap`,
-    /// and kills nothing.
+    impl Drop for Grandchild {
+        fn drop(&mut self) {
+            if self.gone {
+                return;
+            }
+            let pid = self.pid.to_string();
+            let named = Command::new("ps")
+                .args(["-o", "comm=", "-p", &pid])
+                .output()
+                .map(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .ends_with("sleep")
+                })
+                .unwrap_or(false);
+            if named {
+                let _ = Command::new("kill").args(["-KILL", &pid]).status();
+            }
+        }
+    }
+
     #[test]
     fn reap_lane_notes_without_reap_names_the_pid_and_signals_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = LaneChild::sleep_in(dir.path());
-        let Some(snapshot) = lane_snapshot(dir.path(), child.id()) else {
-            return;
-        };
+        let snapshot = vec![child.row(dir.path(), "sleep")];
         let (notes, any_reaped) =
             reap_lane_notes(dir.path(), Some(&snapshot), false, false, false, &[]);
         assert!(!any_reaped);
@@ -2165,9 +2411,7 @@ mod tests {
     fn reap_lane_notes_dry_run_previews_and_signals_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = LaneChild::sleep_in(dir.path());
-        let Some(snapshot) = lane_snapshot(dir.path(), child.id()) else {
-            return;
-        };
+        let snapshot = vec![child.row(dir.path(), "sleep")];
         let (notes, any_reaped) =
             reap_lane_notes(dir.path(), Some(&snapshot), false, true, true, &[]);
         assert!(!any_reaped);
@@ -2185,9 +2429,7 @@ mod tests {
     fn reap_lane_notes_reaps_a_real_spawned_child() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = LaneChild::sleep_in(dir.path());
-        let Some(snapshot) = lane_snapshot(dir.path(), child.id()) else {
-            return;
-        };
+        let snapshot = vec![child.row(dir.path(), "sleep")];
         let (notes, any_reaped) =
             reap_lane_notes(dir.path(), Some(&snapshot), false, true, false, &[]);
         assert!(any_reaped);
@@ -2196,6 +2438,41 @@ mod tests {
             child.signalled_within(30).is_some(),
             "--reap must signal the process"
         );
+    }
+
+    /// Card `20261124-b-445c35`: plain SSH and unreadable SSH arguments
+    /// stay kept holders in both dead and live lanes, including previews.
+    #[test]
+    fn reap_lane_notes_never_reaps_an_ssh_session_and_names_its_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = LaneChild::sleep_in(dir.path());
+        let snapshot = vec![child.row(dir.path(), "ssh")];
+        for args in [Some("ssh build-host"), Some("ssh build-host uptime"), None] {
+            LEFTOVER_ARGS.with(|table| {
+                let mut table = table.borrow_mut();
+                table.clear();
+                if let Some(args) = args {
+                    table.insert(child.id(), args.to_string());
+                }
+            });
+            for dead in [false, true] {
+                for (reap, dry_run) in [(false, false), (true, true), (true, false)] {
+                    let (notes, any_reaped) =
+                        reap_lane_notes(dir.path(), Some(&snapshot), dead, reap, dry_run, &[]);
+                    assert!(!any_reaped, "{notes:?}");
+                    assert_eq!(notes.len(), 1, "{notes:?}");
+                    assert!(
+                        notes[0].contains(&format!("pid {}", child.id()))
+                            && notes[0].contains(args.unwrap_or("ssh"))
+                            && notes[0].contains("ssh session")
+                            && notes[0].contains("never reaped"),
+                        "{notes:?}"
+                    );
+                    assert!(child.not_signalled(), "{notes:?}");
+                }
+            }
+        }
+        SSH_MUX_EXITS.with(|exits| assert!(exits.borrow().is_empty()));
     }
 
     /// Proof item 4: a sibling directory's process is never matched, even
@@ -2208,9 +2485,7 @@ mod tests {
         std::fs::create_dir_all(&lane).unwrap();
         std::fs::create_dir_all(&sibling).unwrap();
         let mut child = LaneChild::sleep_in(&sibling);
-        let Some(snapshot) = lane_snapshot(&sibling, child.id()) else {
-            return;
-        };
+        let snapshot = vec![child.row(&sibling, "sleep")];
         let (notes, any_reaped) = reap_lane_notes(&lane, Some(&snapshot), true, true, false, &[]);
         assert!(!any_reaped);
         assert!(notes.is_empty(), "{notes:?}");
@@ -2238,9 +2513,7 @@ mod tests {
     fn reap_lane_notes_never_reaps_a_pid_in_the_ancestor_list() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = LaneChild::sleep_in(dir.path());
-        let Some(snapshot) = lane_snapshot(dir.path(), child.id()) else {
-            return;
-        };
+        let snapshot = vec![child.row(dir.path(), "sleep")];
         let (notes, any_reaped) = reap_lane_notes(
             dir.path(),
             Some(&snapshot),
@@ -2259,20 +2532,35 @@ mod tests {
 
     /// Card `20261122-b-78bcf9`: a shell left behind in a *dead* lane (the
     /// `zsh -c` the card saw) is a reap target there, while the same shell
-    /// in a lane not known dead stays protected by name. `; :` keeps the
-    /// shell resident instead of exec-ing straight into `sleep`.
+    /// in a lane not known dead stays protected by name. `wait` keeps the
+    /// shell resident instead of exec-ing straight into `sleep`, and `$!`
+    /// hands this test the `sleep`'s own pid, so the table below names
+    /// both (card `20261123-b-57db68`: no host probe) and the `sleep` is
+    /// proven ended too, never left an orphan.
     #[test]
     fn reap_lane_notes_reaps_a_leftover_shell_only_in_a_dead_lane() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = LaneChild::spawn(
             Command::new("sh")
-                .args(["-c", "sleep 3600; :"])
+                .args(["-c", "sleep 3600 & echo $!; wait"])
+                .stdout(std::process::Stdio::piped())
                 .current_dir(dir.path()),
         );
-        let Some(snapshot) = lane_snapshot(dir.path(), child.id()) else {
-            return;
+        let mut grandchild = Grandchild {
+            pid: child.stdout_line().trim().parse().unwrap(),
+            gone: false,
         };
+        let snapshot = vec![
+            child.row(dir.path(), "sh"),
+            mv_engine::dockerreport::ProcessCwd {
+                pid: grandchild.pid,
+                cwd: dir.path().to_path_buf(),
+                command: "sleep".to_string(),
+                cpu_percent: "0.0".to_string(),
+            },
+        ];
         let shell = format!("pid {} ", child.id());
+        let sleep = format!("pid {} ", grandchild.pid);
 
         // A preview: its `sleep` child shares the cwd and is no shell, so a
         // real reap here would end it, and the shell with it.
@@ -2284,9 +2572,16 @@ mod tests {
             "{notes:?}"
         );
         assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(&format!("would reap {sleep}"))),
+            "{notes:?}"
+        );
+        assert!(
             child.not_signalled(),
             "a shell in a lane not known dead must never be reaped"
         );
+        assert!(grandchild.alive(), "a preview must never signal the sleep");
 
         let (notes, any_reaped) =
             reap_lane_notes(dir.path(), Some(&snapshot), true, true, false, &[]);
@@ -2298,8 +2593,18 @@ mod tests {
             "{notes:?}"
         );
         assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(&format!("reaping {sleep}"))),
+            "{notes:?}"
+        );
+        assert!(
             child.signalled_within(30).is_some(),
             "a dead lane's leftover shell must be ended"
+        );
+        assert!(
+            grandchild.gone_within(30),
+            "the shell's own sleep must be ended too, never left an orphan"
         );
     }
 
@@ -2326,7 +2631,13 @@ mod tests {
         );
         assert_eq!(ssh_mux_master_socket("ssh -S /tmp/cm.sock host"), None);
         assert_eq!(
-            ssh_mux_master_socket("ssh -o ControlMaster=auto -o ControlPath=/tmp/c host"),
+            ssh_mux_master_socket("ssh -o ControlMaster=auto -o ControlPath=/tmp/c host")
+                .as_deref(),
+            Some("/tmp/c"),
+            "card 20261124-b-8b4bba: docker --context's own ControlMaster=auto"
+        );
+        assert_eq!(
+            ssh_mux_master_socket("ssh -o ControlMaster=no -o ControlPath=/tmp/c host"),
             None
         );
         assert_eq!(ssh_mux_master_socket("ssh -M host"), None);
@@ -2336,6 +2647,110 @@ mod tests {
         );
         assert_eq!(ssh_mux_master_socket("ssh -M -S none host"), None);
         assert_eq!(ssh_mux_master_socket("sshd: u [priv]"), None);
+    }
+
+    /// Card `20261124-b-8b4bba`: the one ssh classifier `--merge` and
+    /// `tasks --reclaimable`'s reap share — a mux master or a `-W host:port`
+    /// proxy is a leftover; an interactive session, a plain remote command,
+    /// a `-W` after the destination, and a client on someone else's socket
+    /// never are.
+    #[test]
+    fn ssh_leftover_class_names_only_a_master_or_a_stdio_proxy() {
+        assert_eq!(
+            ssh_leftover_class("ssh: /tmp/cm-u@host:22 [mux]"),
+            Some("ssh mux master")
+        );
+        assert_eq!(
+            ssh_leftover_class(
+                "ssh -o ControlMaster=auto -o ControlPath=/tmp/cm -o ControlPersist=15m \
+                 -l u -- host docker system dial-stdio"
+            ),
+            Some("ssh mux master")
+        );
+        assert_eq!(
+            ssh_leftover_class("ssh -l u -W [10.0.0.5]:22 jump"),
+            Some("ssh -W proxy")
+        );
+        assert_eq!(
+            ssh_leftover_class("/usr/bin/ssh -W10.0.0.5:22 jump"),
+            Some("ssh -W proxy")
+        );
+        for plain in [
+            "ssh build-host",
+            "ssh -tt build-host make",
+            "ssh -S /tmp/cm host uptime",
+            "ssh host run -W x:1",
+            "ssh -W",
+            "sshd: u [priv]",
+        ] {
+            assert_eq!(ssh_leftover_class(plain), None, "{plain}");
+        }
+    }
+
+    /// Card `20261124-b-8b4bba`: the ender. A master — whether its socket
+    /// is on the snapshot's own `[mux]` title or only on the full argument
+    /// list — gets `ssh -O exit -S <socket>` and then the SIGTERM; a `-W`
+    /// proxy and a master whose socket still holds an unexpanded `%` token
+    /// get the SIGTERM alone.
+    #[test]
+    fn end_leftover_with_asks_a_master_to_exit_and_always_reaps() {
+        let process = |pid: u32, comm: &str| mv_engine::dockerreport::ProcessCwd {
+            pid,
+            cwd: PathBuf::from("/lane"),
+            command: comm.into(),
+            cpu_percent: "0.0".into(),
+        };
+        let run = |process: &mv_engine::dockerreport::ProcessCwd, args: Option<&str>| {
+            let mut exits = Vec::new();
+            let mut reaped = Vec::new();
+            end_leftover_with(
+                process,
+                args,
+                &mut |argv| exits.push(argv.to_vec()),
+                &mut |process| {
+                    reaped.push(process.pid);
+                    mv_engine::dockerreport::ReapOutcome::Reaped
+                },
+            );
+            (exits, reaped)
+        };
+        let (exits, reaped) = run(
+            &process(7, "ssh"),
+            Some("ssh -o ControlMaster=auto -o ControlPath=/tmp/cm host docker"),
+        );
+        assert_eq!(exits, vec![ssh_mux_exit_argv("/tmp/cm")]);
+        assert_eq!(
+            exits[0],
+            [
+                "ssh",
+                "-F",
+                "/dev/null",
+                "-S",
+                "/tmp/cm",
+                "-O",
+                "exit",
+                "mux"
+            ]
+        );
+        assert_eq!(reaped, vec![7], "the SIGTERM always follows -O exit");
+
+        let (exits, reaped) = run(&process(8, "ssh: /tmp/cm-u@h:22 [mux]"), None);
+        assert_eq!(exits, vec![ssh_mux_exit_argv("/tmp/cm-u@h:22")]);
+        assert_eq!(reaped, vec![8]);
+
+        let (exits, reaped) = run(&process(9, "ssh"), Some("ssh -W [10.0.0.5]:22 jump"));
+        assert!(exits.is_empty(), "a -W proxy is never sent -O exit");
+        assert_eq!(reaped, vec![9]);
+
+        let (exits, reaped) = run(
+            &process(10, "ssh"),
+            Some("ssh -M -o ControlPath=~/.ssh/cm-%C host"),
+        );
+        assert!(
+            exits.is_empty(),
+            "an unexpanded token falls back to SIGTERM"
+        );
+        assert_eq!(reaped, vec![10]);
     }
 
     /// Card `20261122-b-78bcf9`, through the real CLI: a done lane whose
@@ -2353,9 +2768,7 @@ mod tests {
         let _herdr = HerdrEnvGuard::unreachable();
 
         let mut child = LaneChild::sleep_in(&lane.path);
-        if lane_snapshot(&lane.path, child.id()).is_none() {
-            return;
-        }
+        inject_lane_processes(vec![child.row(&lane.path, "sleep")]);
 
         let path = repo.0.to_str().unwrap();
         for preview in [
@@ -2402,6 +2815,57 @@ mod tests {
         );
     }
 
+    /// Card `20261124-b-445c35`: the actual prune path ends only the mux
+    /// master and proxy, never the operator's SSH session beside them.
+    #[test]
+    fn cli_prune_reap_spares_interactive_ssh_and_ends_mux_and_proxy() {
+        let repo = TempRepo::new();
+        let worktrees = Worktrees::new(&repo.0).unwrap();
+        let lane = done_lane(&worktrees, "20261101-builder-445c35");
+        let _herdr = HerdrEnvGuard::unreachable();
+        let mut master = LaneChild::sleep_in(&lane.path);
+        let mut proxy = LaneChild::sleep_in(&lane.path);
+        let mut session = LaneChild::sleep_in(&lane.path);
+        inject_lane_processes(vec![
+            master.row(&lane.path, "ssh"),
+            proxy.row(&lane.path, "ssh"),
+            session.row(&lane.path, "ssh"),
+        ]);
+        LEFTOVER_ARGS.with(|args| {
+            let mut args = args.borrow_mut();
+            args.clear();
+            args.insert(
+                master.id(),
+                "ssh -o ControlMaster=auto -o ControlPath=/tmp/cm-445c35 -- host docker \
+                 system dial-stdio"
+                    .to_string(),
+            );
+            args.insert(proxy.id(), "ssh -W [10.0.0.5]:22 jump".to_string());
+            args.insert(session.id(), "ssh build-host".to_string());
+        });
+        SSH_MUX_EXITS.with(|exits| exits.borrow_mut().clear());
+
+        let matches = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "worktrees",
+                repo.0.to_str().unwrap(),
+                "--prune",
+                "--reap",
+                "--yes",
+            ])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        assert!(run(sub).is_ok());
+        assert!(master.signalled_within(30).is_some(), "mux must end");
+        assert!(proxy.signalled_within(30).is_some(), "proxy must end");
+        assert!(session.not_signalled(), "interactive SSH must survive");
+        assert!(lane.path.is_dir(), "the unmerged lane must stay kept");
+        SSH_MUX_EXITS.with(|exits| {
+            assert_eq!(*exits.borrow(), vec![ssh_mux_exit_argv("/tmp/cm-445c35")]);
+        });
+    }
+
     /// Card `20261122-b-78bcf9`, through the real CLI: `--merge`'s
     /// live-cwd refusal names the holder's pid and the reap verb.
     #[test]
@@ -2411,9 +2875,7 @@ mod tests {
         let task = "20261101-fixer-cdefab";
         let lane = done_lane(&worktrees, task);
         let child = LaneChild::sleep_in(&lane.path);
-        if lane_snapshot(&lane.path, child.id()).is_none() {
-            return;
-        }
+        inject_lane_processes(vec![child.row(&lane.path, "sleep")]);
         let config_dir = tempfile::tempdir().unwrap();
         let config_path = config_dir.path().join("config.toml");
         std::fs::write(
@@ -2441,6 +2903,9 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("--prune --reap --yes"), "{message}");
+        // `merge_through_leftovers`'s own wording, never `mv_state`'s: the
+        // injected table, not only the first refusal, named the holder.
+        assert!(message.contains("not a known leftover"), "{message}");
     }
 
     /// Full `--prune --reap --yes` CLI path: a done, pane-clear lane with a
@@ -2470,6 +2935,7 @@ mod tests {
         let _herdr = HerdrEnvGuard::unreachable();
 
         let mut child = LaneChild::sleep_in(&lane.path);
+        inject_lane_processes(vec![child.row(&lane.path, "sleep")]);
 
         let path = repo.0.to_str().unwrap();
         let plain = crate::args::command()
@@ -2628,6 +3094,7 @@ mod tests {
         pane_gone: bool,
         pane_asked: u32,
         ended: Vec<u32>,
+        mux_exits: Vec<Vec<String>>,
     }
 
     impl FakeLeftovers {
@@ -2641,6 +3108,7 @@ mod tests {
                 pane_gone: false,
                 pane_asked: 0,
                 ended: Vec::new(),
+                mux_exits: Vec::new(),
             };
             let first = fake.rows(rows);
             fake.snapshots.push(first);
@@ -2693,12 +3161,27 @@ mod tests {
             self.pane_asked += 1;
             self.pane_gone
         }
+        /// [`end_leftover`]'s own decision ([`end_leftover_with`]) on the
+        /// injected argument list, recording each `ssh -O exit` argv and
+        /// each SIGTERM instead of running either.
         fn end(
             &mut self,
             process: &mv_engine::dockerreport::ProcessCwd,
         ) -> mv_engine::dockerreport::ReapOutcome {
-            self.ended.push(process.pid);
-            mv_engine::dockerreport::ReapOutcome::Reaped
+            let args = self
+                .parents
+                .get(&process.pid)
+                .map(|parent| parent.args.clone());
+            let (mux_exits, ended) = (&mut self.mux_exits, &mut self.ended);
+            end_leftover_with(
+                process,
+                args.as_deref(),
+                &mut |argv| mux_exits.push(argv.to_vec()),
+                &mut |process| {
+                    ended.push(process.pid);
+                    mv_engine::dockerreport::ReapOutcome::Reaped
+                },
+            )
         }
     }
 
@@ -2794,6 +3277,83 @@ mod tests {
         assert_eq!(attempts, 1, "a refusal is never retried");
     }
 
+    /// Card `20261124-b-8b4bba` proof: a `docker --context` ssh
+    /// ControlMaster (`ControlMaster=auto`, its original command line, not
+    /// a `[mux]` title) and a `ProxyJump` hop's `ssh -W` proxy in the lane
+    /// cwd — neither orphaned, the pane still open — are ended and the
+    /// merge goes through: the master via `ssh -O exit -S <socket>` then
+    /// SIGTERM, the proxy via SIGTERM alone.
+    #[test]
+    fn merge_ends_a_docker_context_mux_master_and_w_proxy_and_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fake = FakeLeftovers::new(
+            dir.path(),
+            &[
+                (
+                    601,
+                    "ssh",
+                    700,
+                    "ssh -o ControlMaster=auto -o ControlPath=/tmp/cm-601 \
+                     -o ControlPersist=15m -l u -- host docker system dial-stdio",
+                ),
+                (602, "ssh", 601, "ssh -l u -W [10.0.0.5]:22 jump"),
+            ],
+        );
+        let (notes, outcome, attempts) = merge_with(&mut fake, 1);
+        assert_eq!(outcome.unwrap(), "merged");
+        assert_eq!(attempts, 2);
+        assert_eq!(fake.ended, vec![601, 602]);
+        assert_eq!(
+            fake.mux_exits,
+            vec![ssh_mux_exit_argv("/tmp/cm-601")],
+            "only the master is asked to -O exit"
+        );
+        let printed = notes.join("\n");
+        assert!(
+            printed.contains("pid 601 `ssh -o ControlMaster=auto"),
+            "{printed}"
+        );
+        assert!(printed.contains("ssh mux master"), "{printed}");
+        assert!(
+            printed.contains("pid 602 `ssh -l u -W [10.0.0.5]:22 jump`"),
+            "{printed}"
+        );
+        assert!(printed.contains("ssh -W proxy"), "{printed}");
+    }
+
+    /// Card `20261124-b-8b4bba`: an interactive `ssh host` (or a plain
+    /// remote command) in the lane cwd is never a leftover, even with its
+    /// pane gone and orphaned: the merge refuses naming its pid and full
+    /// command, and nothing — not the master beside it — is ended.
+    #[test]
+    fn merge_refuses_an_interactive_ssh_naming_pid_and_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fake = FakeLeftovers::new(
+            dir.path(),
+            &[
+                (611, "ssh", 1, "ssh build-host"),
+                (612, "ssh", 1, "ssh build-host uptime"),
+                (613, "ssh", 1, "ssh -M -S /tmp/cm-613 build-host"),
+            ],
+        );
+        fake.pane_gone = true;
+        let (notes, outcome, attempts) = merge_with(&mut fake, 1);
+        let Err(MergeError::Refused(message)) = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert!(message.starts_with(LIVE_CWD_REFUSAL), "{message}");
+        assert!(
+            message.contains("pid 611 `ssh build-host` (cwd ")
+                && message.contains("pid 612 `ssh build-host uptime`")
+                && message.contains("not a known leftover"),
+            "{message}"
+        );
+        assert!(fake.ended.is_empty(), "nothing signaled: {:?}", fake.ended);
+        assert!(fake.mux_exits.is_empty());
+        assert!(notes.is_empty());
+        assert_eq!(attempts, 1);
+    }
+
     /// Never by cwd alone: a shell is benign only once its pane is gone; a
     /// `tail` or `caffeinate` still parented by a live shell is not; a
     /// plain ssh client is never a mux master; and this process's own
@@ -2840,6 +3400,16 @@ mod tests {
         assert_eq!(
             class(9, "ssh", 500, "ssh -fNM -S /tmp/cm.sock host", true, &[]),
             Some("ssh mux master")
+        );
+        assert_eq!(
+            class(9, "ssh", 500, "ssh -W h:22 jump", false, &[]),
+            Some("ssh -W proxy"),
+            "card 20261124-b-8b4bba: the lane being merged is enough"
+        );
+        assert_eq!(
+            class(9, "ssh", 500, "ssh -W h:22 jump", false, &[9]),
+            None,
+            "an ancestor"
         );
         assert_eq!(class(9, "sleep", 1, "sleep 300", true, &[]), None);
         assert_eq!(

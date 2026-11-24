@@ -319,6 +319,74 @@ impl Default for Timing {
     }
 }
 
+/// Upper bound on [`load_multiplier`]. Default budgets of 120 s
+/// therefore never stretch past 360 s, however loaded the host is.
+pub const LOAD_MULTIPLIER_CAP: f64 = 3.0;
+
+/// How much to stretch the readiness and prompt budgets for a host whose
+/// 1-minute load average per CPU is `load_per_cpu` (card
+/// `20261122-b-b8c4b7`). At or below one runnable process per CPU the
+/// budgets are unchanged (`1.0`). Above that, the multiplier is the load
+/// per CPU itself, capped at [`LOAD_MULTIPLIER_CAP`]. In the field, at load
+/// 150-220, a pane needed well over the fixed 120 s to come up. An unknown
+/// or non-finite load reads as `1.0`.
+pub fn load_multiplier(load_per_cpu: Option<f64>) -> f64 {
+    match load_per_cpu {
+        Some(load) if load.is_finite() && load > 1.0 => load.min(LOAD_MULTIPLIER_CAP),
+        _ => 1.0,
+    }
+}
+
+/// The 1-minute load average from `/proc/loadavg` (`0.52 0.58 0.59 1/389
+/// 12345`) or macOS `sysctl -n vm.loadavg` (`{ 1.88 2.01 2.10 }`): the
+/// first number either way.
+fn parse_loadavg(text: &str) -> Option<f64> {
+    text.trim()
+        .trim_start_matches('{')
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// This host's 1-minute load average divided by its CPU count, or `None`
+/// when either cannot be read. Production only; tests pass a load to
+/// [`Timing::scaled_for_load`] instead and never read the real host.
+pub fn host_load_per_cpu() -> Option<f64> {
+    let text = fs::read_to_string("/proc/loadavg").ok().or_else(|| {
+        let output = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })?;
+    let cpus = thread::available_parallelism().ok()?.get();
+    Some(parse_loadavg(&text)? / cpus as f64)
+}
+
+impl Timing {
+    /// These budgets with `readiness` and `prompt` stretched by
+    /// [`load_multiplier`] for `load_per_cpu`. `poll` is left unchanged,
+    /// so a loaded host keeps polling just as often for longer.
+    pub fn scaled_for_load(&self, load_per_cpu: Option<f64>) -> Self {
+        let multiplier = load_multiplier(load_per_cpu);
+        Self {
+            readiness: self.readiness.mul_f64(multiplier),
+            prompt: self.prompt.mul_f64(multiplier),
+            poll: self.poll,
+        }
+    }
+
+    /// [`Timing::default`] scaled for this host's current load. A
+    /// dispatch or council start uses this.
+    pub fn for_host() -> Self {
+        Self::default().scaled_for_load(host_load_per_cpu())
+    }
+}
+
 /// A started, prompted dispatch, returned once the pane exists and the
 /// prompt has been sent — everything a caller needs to watch it run.
 #[derive(Debug)]
@@ -452,6 +520,46 @@ fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     File::open(&state)?.sync_all()?;
     File::open(&launch.cwd)?.sync_all()?;
     Ok(brief)
+}
+
+/// Card `20261124-b-258fad`: the command route's full launch line —
+/// `cd`, env-prefix words, the seat command and every native arg, the
+/// Codex fleet permission table included — runs to several KB, past the
+/// 1024-byte line Herdr will type into a canonical-mode terminal. Write it
+/// to `launch.sh` in the task directory instead, byte-for-byte the line
+/// that used to be typed, and source it from a short `pane run` line:
+/// sourcing (not `exec sh`) keeps today's semantics — same interactive
+/// shell, same env and cwd, and a configured shell-function wrapper still
+/// resolves. Holds nothing the typed line did not already carry, in the
+/// same owner-only task directory as `brief.md`. Rewritten (not
+/// `create_new`) so the never-started retry can reuse it.
+fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, RunnerError> {
+    let path = task_dir(launch).join("launch.sh");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o700)
+        .open(&path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    file.write_all(format!("{line}\n").as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+/// [`argv::pane_run`], refused with a clear reason instead of handing
+/// Herdr a line its canonical-mode terminal would reject (card
+/// `20261124-b-258fad`).
+fn pane_run_checked(pane: &str, script: &str) -> Result<HerdrCommand, RunnerError> {
+    if !argv::pane_run_fits(script) {
+        return Err(RunnerError::Refused(format!(
+            "launch line for pane {pane} is {} bytes; Herdr refuses a typed line of {} \
+             bytes or more",
+            script.len(),
+            argv::PANE_RUN_LINE_LIMIT
+        )));
+    }
+    Ok(argv::pane_run(pane, script))
 }
 
 #[path = "naming.rs"]
@@ -609,10 +717,11 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
 /// undefined profile, so this function always defines `fleet` via
 /// [`codex_worktree_permissions::CODEX_FLEET_PROFILE_EXTENDS`] even when
 /// the filesystem table cannot be built. The select and the profile
-/// therefore cannot diverge.
-fn apply_codex_worktree_permissions(launch: &mut PreparedLaunch) {
+/// therefore cannot diverge. A table that cannot be expressed (card
+/// `20261124-b-2498b4`) refuses the launch instead of running without it.
+fn apply_codex_worktree_permissions(launch: &mut PreparedLaunch) -> Result<(), RunnerError> {
     if launch.kind != "codex" {
-        return;
+        return Ok(());
     }
     launch.native_args.push("-c".to_string());
     launch
@@ -622,10 +731,13 @@ fn apply_codex_worktree_permissions(launch: &mut PreparedLaunch) {
         &launch.cwd,
         &launch.project_root,
         &launch.task_id,
-    ) {
+    )
+    .map_err(|e| RunnerError::Refused(e.to_string()))?
+    {
         launch.native_args.push("-c".to_string());
         launch.native_args.push(permissions);
     }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1241,6 +1353,14 @@ fn read_for_classification(herdr: &mut impl Herdr, pane: &str) -> Option<String>
 /// sequence Herdr reported at that point, for callers to use as a baseline.
 /// Fails fast on a dialog/menu ([`RunnerError::NeedsAttention`]) rather than
 /// waiting it out.
+///
+/// A timeout is told apart by what the wait ever saw (card
+/// `20261122-b-b8c4b7`). If no `agent list` entry for this agent and pane
+/// ever appeared, or no pane read ever returned any text, the agent never
+/// started, and the error says `never started` (`is_never_started`). An
+/// agent that was detected and readable but never reported ready gets the
+/// generic `did not become readable and ready` error. That one may be a
+/// slow live agent, so it is never retried.
 pub fn wait_ready(
     herdr: &mut impl Herdr,
     agent: &str,
@@ -1248,6 +1368,8 @@ pub fn wait_ready(
     timing: &Timing,
 ) -> Result<u64, RunnerError> {
     let start = Instant::now();
+    let mut detected = false;
+    let mut readable = false;
     loop {
         // Read even a not-yet-detected agent's pane: startup can be parked at
         // a trust dialog before Herdr gives it a usable agent state.
@@ -1255,6 +1377,7 @@ pub fn wait_ready(
         if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
             return Err(error);
         }
+        readable |= screen.is_ok();
         if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
             if let Some(agents) = result
                 .payload
@@ -1262,6 +1385,7 @@ pub fn wait_ready(
                 .and_then(|p| p["result"]["agents"].as_array())
             {
                 if let Some((state, seq)) = agents.iter().find_map(|a| snapshot(a, agent, pane)) {
+                    detected = true;
                     if state.is_ready_for_input()
                         && screen.as_ref().is_ok_and(|s| !update_screen(s))
                     {
@@ -1271,11 +1395,40 @@ pub fn wait_ready(
             }
         }
         if !pause(start, timing.readiness, timing.poll) {
-            return Err(RunnerError::Refused(format!(
-                "agent {agent} in pane {pane} did not become readable and ready"
-            )));
+            let never = match (detected, readable) {
+                (false, false) => {
+                    Some("no agent list entry ever appeared and no pane read showed any text")
+                }
+                (false, true) => Some("no agent list entry ever appeared"),
+                (true, false) => Some("no pane read ever showed any text"),
+                (true, true) => None,
+            };
+            return Err(RunnerError::Refused(match never {
+                Some(why) => format!("agent {agent} {NEVER_STARTED} in pane {pane}: {why}"),
+                None => format!("agent {agent} in pane {pane} did not become readable and ready"),
+            }));
         }
     }
+}
+
+/// The phrase [`wait_ready`] puts in its error for a pane whose agent never
+/// came up. [`is_never_started`] and [`failed_to_start_reason`] look for it.
+const NEVER_STARTED: &str = "never started";
+
+/// The phrase [`wait_detected`] puts in its error when Herdr never lists
+/// an agent in a command-routed pane. [`is_never_started`] treats that
+/// miss as the same class as [`wait_ready`]'s never-started timeout.
+const NEVER_DETECTED: &str = "never detected";
+
+/// Whether `error` is a never-started pane: [`wait_ready`]'s timeout, or
+/// [`wait_detected`]'s command-route miss. That is the one failure class
+/// retried in a fresh pane ([`prompt_dispatch`] and [`start_dispatch`]).
+fn is_never_started(error: &RunnerError) -> bool {
+    matches!(
+        error,
+        RunnerError::Refused(message)
+            if message.contains(NEVER_STARTED) || message.contains(NEVER_DETECTED)
+    )
 }
 
 /// Poll `pane` after a trust dialog was seen until a later read shows the
@@ -1332,7 +1485,8 @@ fn wait_for_trust_dialog_to_clear(
 /// `wait_until_ready(..., require_ready=False)` (`runner.py:3328-3366`).
 /// Renaming before this returns can fail with "agent target <pane> not
 /// found" the moment Herdr has not yet classified a freshly run seat
-/// command (A29).
+/// command (A29). A timeout is [`is_never_started`], retried once in a
+/// fresh pane by [`start_dispatch`] (card `20261124-b-976ac1`).
 fn wait_detected(herdr: &mut impl Herdr, pane: &str, timing: &Timing) -> Result<(), RunnerError> {
     let start = Instant::now();
     loop {
@@ -1349,7 +1503,7 @@ fn wait_detected(herdr: &mut impl Herdr, pane: &str, timing: &Timing) -> Result<
         }
         if !pause(start, timing.readiness, timing.poll) {
             return Err(RunnerError::Refused(format!(
-                "Herdr never detected an agent in pane {pane}"
+                "Herdr {NEVER_DETECTED} an agent in pane {pane}"
             )));
         }
     }
@@ -2049,6 +2203,9 @@ pub struct StartedDispatch {
     pane: String,
     brief: PathBuf,
     started_at: SystemTime,
+    /// The pane the dispatch was placed beside, kept so a never-started
+    /// retry ([`prompt_dispatch`]) can place its fresh pane the same way.
+    current_pane: String,
 }
 
 /// Start one already-planned dispatch. The caller supplies the current pane
@@ -2067,6 +2224,12 @@ pub fn dispatch(
 /// countable. Drops a lock this call itself acquired before returning;
 /// does not acquire (and therefore cannot drop) a lock the caller still
 /// holds.
+///
+/// A command-routed seat whose pane Herdr never detects (`wait_detected`)
+/// is retried once in a fresh pane, reusing the fleet lock this call
+/// already holds rather than taking it again. A second miss fails with
+/// `reason=never-started`. Other start errors (a bad command, a spawn
+/// failure) are not retried.
 pub fn start_dispatch(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -2086,7 +2249,7 @@ pub fn start_dispatch(
                 "dispatch requires HERDR_PANE_ID".into(),
             ));
         }
-        let fleet = match lock {
+        let mut fleet = match lock {
             FleetLock::Acquire => Some(store.lock_fleet()?),
             FleetLock::AlreadyHeld => None,
         };
@@ -2131,215 +2294,378 @@ pub fn start_dispatch(
         // its doing (finding 4; Python's `append_routing_log`).
         store.record_dispatch(&launch)?;
         dispatched = Some(launch.clone());
-        let env: Vec<_> = launch
-            .environment
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let layout = checked(herdr, argv::pane_layout(current_pane), COMMAND_TIMEOUT)
-            .ok()
-            .and_then(|r| rectangles(&r));
-        let decision = layout
-            .as_ref()
-            .map_or(Placement::Split(None, "right"), |panes| {
-                placement(current_pane, panes)
-            });
-        // The fleet could have been halted since planning; this is the last
-        // check before a pane is actually created (finding 5).
-        store.check_halt_before_pane_creation()?;
-        let pane = match decision {
-            Placement::Split(split_pane, direction) => {
-                let split = checked(
-                    herdr,
-                    argv::pane_split(
-                        &launch.cwd,
-                        &env,
-                        split_pane.as_deref(),
-                        split_pane.is_none(),
-                        Some(direction),
-                        false,
-                    ),
-                    COMMAND_TIMEOUT,
-                )?;
-                let pane = pane_id_from(&split)?;
-                if pane.trim().is_empty()
-                    || pane == current_pane
-                    || split_pane.as_deref() == Some(pane.as_str())
-                    || layout
-                        .as_ref()
-                        .is_some_and(|panes| panes.iter().any(|p| p.pane == pane))
-                {
-                    return Err(RunnerError::Refused(
-                        "split did not return a new pane id".into(),
-                    ));
-                }
-                equalize(herdr, &pane);
-                pane
-            }
-            Placement::NewTab => {
-                let pane = open_overflow_tab(
-                    herdr,
-                    current_pane,
-                    &launch.cwd,
-                    &pane_label(&launch),
-                    &env,
-                )?;
-                if pane.trim().is_empty() || pane == current_pane {
-                    return Err(RunnerError::Refused(
-                        "new tab did not return a usable pane id".into(),
-                    ));
-                }
-                pane
-            }
-        };
-        owned_pane = Some(pane.clone());
-        owned_agent = Some(launch.agent_name.clone());
-        // Durable the instant the pane exists — before rename, start, or
-        // prompt, any of which can be the kill point this is guarding
-        // against (finding 1).
-        if let Err(error) = store.record_pane(&launch, &pane) {
-            store.warn(&format!(
-                "could not record pane for task {:?}: {error}",
-                launch.task_id
-            ));
-        }
-        checked(
+        let mut pane = create_pane(
+            store,
             herdr,
-            argv::pane_rename(&pane, &pane_label(&launch)),
-            COMMAND_TIMEOUT,
+            &launch,
+            current_pane,
+            &mut owned_pane,
+            &mut owned_agent,
         )?;
         ensure_codex_trust(&launch)?;
         ensure_grok_trust(&launch)?;
-        apply_codex_worktree_permissions(&mut launch);
-        let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
-        if let Some(command) = &launch.command {
-            let command = quote_command_words(command);
-            let args = launch
-                .native_args
-                .iter()
-                .map(|s| quote(s))
-                .collect::<Vec<_>>()
-                .join(" ");
-            checked(
-                herdr,
-                argv::pane_run(&pane, &format!("{cd} && {command} {args}")),
-                COMMAND_TIMEOUT,
-            )?;
-            // Herdr has to *notice* the agent before it can be renamed; that
-            // is not immediate for a command run in a pane's own shell
-            // (finding 2).
-            wait_detected(herdr, &pane, timing)?;
-            checked(
-                herdr,
-                argv::agent_rename(&pane, &launch.agent_name),
-                COMMAND_TIMEOUT,
-            )?;
-        } else {
-            let vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
-            let script = if vars.is_empty() {
-                cd
-            } else {
-                format!("{cd} && {}", argv::clear_auth_script(&vars))
-            };
-            checked(herdr, argv::pane_run(&pane, &script), COMMAND_TIMEOUT)?;
-            let result = herdr.call(
-                &argv::agent_start(
-                    &launch.agent_name,
-                    &launch.kind,
-                    &pane,
-                    Some(60_000),
-                    &launch.native_args,
-                ),
-                Duration::from_secs(65),
-            )?;
-            let result = if result.ok() {
-                result
-            } else {
-                // `agent start` can race a shell that has not finished
-                // coming up yet; retry it for a few seconds before giving up
-                // (finding 9).
-                retry_agent_start(
+        apply_codex_worktree_permissions(&mut launch)?;
+        match start_agent_in_pane(store, herdr, &launch, &pane, timing, &mut fleet) {
+            Ok(()) => drop(fleet),
+            Err(first) if is_never_started(&first) => {
+                pane = restart_never_started(
+                    store,
                     herdr,
                     &launch,
                     &pane,
+                    current_pane,
                     timing,
-                    store.shell_ready_retry(),
-                    result,
-                )?
-            };
-            if !result.ok() {
-                // Release before any screen/readiness wait, including startup
-                // errors that may be recoverable trust dialogs.
-                drop(fleet);
-                let screen = visible(herdr, &launch.agent_name, &pane);
-                if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
-                    return Err(error);
-                }
-                if matches!(
-                    result.error_code(),
-                    Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
-                ) {
-                    return Err(attention(&launch.agent_name, &pane, result.message()));
-                }
-                return Err(RunnerError::Refused(result.message()));
+                    first,
+                    &mut owned_pane,
+                    fleet,
+                    lock,
+                )?;
             }
+            Err(error) => return Err(error),
         }
-        drop(fleet);
         Ok(StartedDispatch {
             launch,
             pane,
             brief,
             started_at,
+            current_pane: current_pane.to_owned(),
         })
     })();
     finalize_dispatch_attempt(store, herdr, owned_pane, owned_agent, dispatched, attempt)
 }
 
+/// Open the dispatch's pane — a split beside `current_pane`, or an
+/// overflow tab — after a last fleet-halt check, record it the instant it
+/// exists, and label it. `owned_pane`/`owned_agent` are set as soon as the
+/// pane exists, so [`finalize_dispatch_attempt`] knows what to clean up
+/// even when a later step fails. The caller holds the fleet lock.
+fn create_pane<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    current_pane: &str,
+    owned_pane: &mut Option<String>,
+    owned_agent: &mut Option<String>,
+) -> Result<String, RunnerError> {
+    let env: Vec<_> = launch
+        .environment
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let layout = checked(herdr, argv::pane_layout(current_pane), COMMAND_TIMEOUT)
+        .ok()
+        .and_then(|r| rectangles(&r));
+    let decision = layout
+        .as_ref()
+        .map_or(Placement::Split(None, "right"), |panes| {
+            placement(current_pane, panes)
+        });
+    // The fleet could have been halted since planning; this is the last
+    // check before a pane is actually created (finding 5).
+    store.check_halt_before_pane_creation()?;
+    let pane = match decision {
+        Placement::Split(split_pane, direction) => {
+            let split = checked(
+                herdr,
+                argv::pane_split(
+                    &launch.cwd,
+                    &env,
+                    split_pane.as_deref(),
+                    split_pane.is_none(),
+                    Some(direction),
+                    false,
+                ),
+                COMMAND_TIMEOUT,
+            )?;
+            let pane = pane_id_from(&split)?;
+            if pane.trim().is_empty()
+                || pane == current_pane
+                || split_pane.as_deref() == Some(pane.as_str())
+                || layout
+                    .as_ref()
+                    .is_some_and(|panes| panes.iter().any(|p| p.pane == pane))
+            {
+                return Err(RunnerError::Refused(
+                    "split did not return a new pane id".into(),
+                ));
+            }
+            equalize(herdr, &pane);
+            pane
+        }
+        Placement::NewTab => {
+            let pane =
+                open_overflow_tab(herdr, current_pane, &launch.cwd, &pane_label(launch), &env)?;
+            if pane.trim().is_empty() || pane == current_pane {
+                return Err(RunnerError::Refused(
+                    "new tab did not return a usable pane id".into(),
+                ));
+            }
+            pane
+        }
+    };
+    *owned_pane = Some(pane.clone());
+    *owned_agent = Some(launch.agent_name.clone());
+    // Durable the instant the pane exists — before rename, start, or
+    // prompt, any of which can be the kill point this is guarding
+    // against (finding 1).
+    if let Err(error) = store.record_pane(launch, &pane) {
+        store.warn(&format!(
+            "could not record pane for task {:?}: {error}",
+            launch.task_id
+        ));
+    }
+    checked(
+        herdr,
+        argv::pane_rename(&pane, &pane_label(launch)),
+        COMMAND_TIMEOUT,
+    )?;
+    Ok(pane)
+}
+
+/// Run the launch line in `pane` and start (or, on the command route,
+/// detect and rename) the agent there. Takes the fleet lock guard by
+/// mutable reference and drops it before any screen read on a failed start,
+/// and before returning otherwise — except a never-started `wait_detected`
+/// miss, which leaves the lock in place so [`restart_never_started`] can
+/// reuse it rather than take it again.
+fn start_agent_in_pane<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    fleet: &mut Option<S::Guard>,
+) -> Result<(), RunnerError> {
+    let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
+    if let Some(command) = &launch.command {
+        let command = quote_command_words(command);
+        let args = launch
+            .native_args
+            .iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = write_launch_script(launch, &format!("{cd} && {command} {args}"))?;
+        let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
+        checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
+        // Herdr has to *notice* the agent before it can be renamed; that
+        // is not immediate for a command run in a pane's own shell
+        // (finding 2). A never-detected miss leaves `fleet` held so the
+        // one start retry can reuse it (card `20261124-b-976ac1`).
+        if let Err(error) = wait_detected(herdr, pane, timing) {
+            if !is_never_started(&error) {
+                drop(fleet.take());
+            }
+            return Err(error);
+        }
+        checked(
+            herdr,
+            argv::agent_rename(pane, &launch.agent_name),
+            COMMAND_TIMEOUT,
+        )?;
+    } else {
+        let vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
+        let script = if vars.is_empty() {
+            cd
+        } else {
+            format!("{cd} && {}", argv::clear_auth_script(&vars))
+        };
+        checked(herdr, pane_run_checked(pane, &script)?, COMMAND_TIMEOUT)?;
+        let result = herdr.call(
+            &argv::agent_start(
+                &launch.agent_name,
+                &launch.kind,
+                pane,
+                Some(60_000),
+                &launch.native_args,
+            ),
+            Duration::from_secs(65),
+        )?;
+        let result = if result.ok() {
+            result
+        } else {
+            // `agent start` can race a shell that has not finished
+            // coming up yet; retry it for a few seconds before giving up
+            // (finding 9).
+            retry_agent_start(
+                herdr,
+                launch,
+                pane,
+                timing,
+                store.shell_ready_retry(),
+                result,
+            )?
+        };
+        if !result.ok() {
+            // Release before any screen/readiness wait, including startup
+            // errors that may be recoverable trust dialogs.
+            drop(fleet.take());
+            let screen = visible(herdr, &launch.agent_name, pane);
+            if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
+                return Err(error);
+            }
+            if matches!(
+                result.error_code(),
+                Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
+            ) {
+                return Err(attention(&launch.agent_name, pane, result.message()));
+            }
+            return Err(RunnerError::Refused(result.message()));
+        }
+    }
+    drop(fleet.take());
+    Ok(())
+}
+
+/// [`wait_ready`], then, on a trust dialog at startup (grok's first run in
+/// a repo, card `20261122-b-1961a6`), wait for a later read to show it
+/// cleared. That dialog is one human keypress away from a usable agent.
+/// It is never answered here. If it does not clear in time,
+/// `finalize_dispatch_attempt` keeps the pane and does not record it
+/// failed.
+fn wait_ready_or_trust_cleared(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+) -> Result<u64, RunnerError> {
+    match wait_ready(herdr, agent, pane, timing) {
+        Err(dialog) if is_trust_dialog(&dialog) => {
+            wait_for_trust_dialog_to_clear(herdr, agent, pane, timing, dialog)
+        }
+        other => other,
+    }
+}
+
+/// The one bounded start retry (cards `20261122-b-b8c4b7` and
+/// `20261124-b-976ac1`). It runs on [`wait_ready`]'s never-started timeout
+/// and on [`wait_detected`]'s command-route miss. Every other failure
+/// class is left as it was, including a detected-but-busy agent, a dialog,
+/// a prompt that never submitted, a bad command, and a spawn failure.
+///
+/// The steps, in order:
+/// 1. Save the dead pane's evidence as `<task>-never-started-first-pane.txt`,
+///    so the final failed-to-start capture cannot overwrite it.
+/// 2. Close that pane. This departs from `keep_pane_on_failure`: the
+///    pane is blank or agentless, so it holds nothing a human needs, and
+///    closing it frees the agent name for the restart. If the close
+///    fails, `first` is returned unchanged and nothing is retried.
+/// 3. Open a fresh pane (which re-checks the fleet halt and appends a
+///    second `event=pane` routing-log line), then start the agent there
+///    and release the lock. When [`prompt_dispatch`] has already dropped
+///    the fleet lock, take it for this restart (`lock` is
+///    [`FleetLock::Acquire`] and `fleet` is `None`). When [`start_dispatch`]
+///    still holds it, reuse `fleet` and do not take the lock again.
+///
+/// [`DispatchStore::recheck_admission`] is deliberately not re-run here.
+/// In the real store it rebinds a task id whose branch already exists,
+/// which here is this dispatch's own, and it would settle this very
+/// dispatch as a collision predecessor. It would also count this
+/// dispatch's own open slot against it. The fresh pane replaces the
+/// closed one one for one, so fleet occupancy does not change.
+#[allow(clippy::too_many_arguments)]
+fn restart_never_started<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    dead_pane: &str,
+    current_pane: &str,
+    timing: &Timing,
+    first: RunnerError,
+    owned_pane: &mut Option<String>,
+    mut fleet: Option<S::Guard>,
+    lock: FleetLock,
+) -> Result<String, RunnerError> {
+    capture_failed_to_start_evidence(
+        store,
+        herdr,
+        launch,
+        dead_pane,
+        "never-started",
+        "never-started-first-pane",
+    );
+    if let Err(cleanup) = checked(herdr, argv::pane_close(dead_pane), COMMAND_TIMEOUT) {
+        store.warn(&format!(
+            "could not close never-started pane {dead_pane}; not retrying: {cleanup}"
+        ));
+        return Err(first);
+    }
+    *owned_pane = None;
+    store.warn(&format!(
+        "task {:?}: {first}; closed it and retrying once in a fresh pane",
+        launch.task_id
+    ));
+    if fleet.is_none() && matches!(lock, FleetLock::Acquire) {
+        fleet = Some(store.lock_fleet()?);
+    }
+    let mut owned_agent = None;
+    let pane = create_pane(
+        store,
+        herdr,
+        launch,
+        current_pane,
+        owned_pane,
+        &mut owned_agent,
+    )?;
+    start_agent_in_pane(store, herdr, launch, &pane, timing, &mut fleet)?;
+    Ok(pane)
+}
+
 /// Readiness wait, lane setup, and prompt — Python's post-`_fleet_lock`
 /// span (`runner.py:2735-2777`). The fleet lock must already have been
 /// dropped by the caller (or by [`start_dispatch`] when it acquired it).
+/// A pane whose agent never started is retried once in a fresh pane
+/// (`restart_never_started`), which takes the fleet lock this call no
+/// longer holds. If that one never starts either, the dispatch fails
+/// with `reason=never-started`. A command-routed never-detected pane is
+/// retried earlier, in [`start_dispatch`], while that lock is still held.
 pub fn prompt_dispatch(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
     started: StartedDispatch,
     timing: &Timing,
 ) -> Result<Dispatched, RunnerError> {
-    let owned_pane = Some(started.pane.clone());
-    let owned_agent = Some(started.launch.agent_name.clone());
-    let dispatched = Some(started.launch.clone());
+    let StartedDispatch {
+        launch,
+        pane,
+        brief,
+        started_at,
+        current_pane,
+    } = started;
+    let mut owned_pane = Some(pane.clone());
+    let owned_agent = Some(launch.agent_name.clone());
+    let dispatched = Some(launch.clone());
     let attempt = (|| {
-        store.setup_lane(&started.launch)?;
-        // A trust dialog at startup (grok's first run in a repo, card
-        // `20261122-b-1961a6`) is one human keypress away from a usable
-        // agent: wait for a later read to show it cleared, then deliver the
-        // brief as normal. Never answered here; if it does not clear in
-        // time, `finalize_dispatch_attempt` keeps the pane and does not
-        // record it failed.
+        store.setup_lane(&launch)?;
+        let mut pane = pane;
         let baseline_seq =
-            match wait_ready(herdr, &started.launch.agent_name, &started.pane, timing) {
-                Err(dialog) if is_trust_dialog(&dialog) => wait_for_trust_dialog_to_clear(
-                    herdr,
-                    &started.launch.agent_name,
-                    &started.pane,
-                    timing,
-                    dialog,
-                )?,
+            match wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing) {
+                Err(first) if is_never_started(&first) => {
+                    pane = restart_never_started(
+                        store,
+                        herdr,
+                        &launch,
+                        &pane,
+                        &current_pane,
+                        timing,
+                        first,
+                        &mut owned_pane,
+                        None,
+                        FleetLock::Acquire,
+                    )?;
+                    wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing)?
+                }
                 other => other?,
             };
-        refuse_if_parked_on_dialog(
-            herdr,
-            &started.launch.agent_name,
-            &started.pane,
-            &started.launch.kind,
-        )?;
+        refuse_if_parked_on_dialog(herdr, &launch.agent_name, &pane, &launch.kind)?;
         let mut task = Dispatched {
-            launch: started.launch,
-            pane: started.pane,
+            launch,
+            pane,
             baseline_seq,
             warnings: Vec::new(),
-            started_at: started.started_at,
+            started_at,
         };
-        deliver_prompt(herdr, &task, &started.brief, timing)?;
+        deliver_prompt(herdr, &task, &brief, timing)?;
         // The prompt landing is what "started" means (finding 4; Python's
         // `_append_started_record`, written only after `_prompt_once`
         // returns without raising).
@@ -2363,6 +2689,10 @@ fn failed_to_start_reason(error: &RunnerError) -> &'static str {
         // recorded `failed-to-start` while it is still up.
         error if is_trust_dialog(error) => "needs-attention:trust-dialog",
         RunnerError::NeedsAttention { .. } => "needs-attention",
+        // Cards `20261122-b-b8c4b7` / `20261124-b-976ac1`: no agent entry
+        // or no pane text in the whole readiness budget, or a command-route
+        // pane Herdr never detected, after the one fresh-pane retry.
+        error if is_never_started(error) => "never-started",
         RunnerError::Refused(message) if message.contains("did not become readable and ready") => {
             "not-ready-timeout"
         }
@@ -2392,13 +2722,17 @@ fn failed_to_start_reason(error: &RunnerError) -> &'static str {
 /// other cleanup in [`finalize_dispatch_attempt`] — a failed capture must
 /// not replace the dispatch error that triggered it, so failures only ever
 /// reach `store.warn`. Named for every failed-to-start reason, not only a
-/// not-ready timeout (Scout finding 8 on card `20261122-b-a8b112`).
+/// not-ready timeout (Scout finding 8 on card `20261122-b-a8b112`). Written
+/// to `.multiverse/evidence/<task>-<name>.txt`: `name` is `failed-to-start`
+/// for the final failure, and something else for a pane captured before a
+/// retry replaces it.
 fn capture_failed_to_start_evidence(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
     launch: &PreparedLaunch,
     pane: &str,
     reason: &str,
+    name: &str,
 ) {
     let mut report = format!("reason: {reason}\n");
     match checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
@@ -2462,7 +2796,7 @@ fn capture_failed_to_start_evidence(
             }
         }
     }
-    let path = directory.join(format!("{}-failed-to-start.txt", launch.task_id));
+    let path = directory.join(format!("{}-{name}.txt", launch.task_id));
     let report = mv_core::redact::redact_text(&report);
     if let Err(error) = mv_core::atomic::write_atomic(&path, report.as_bytes()) {
         store.warn(&format!(
@@ -2557,7 +2891,14 @@ fn finalize_dispatch_attempt<T>(
         // captured twice.
         if !breaker_tripped {
             if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
-                capture_failed_to_start_evidence(store, herdr, launch, pane, reason);
+                capture_failed_to_start_evidence(
+                    store,
+                    herdr,
+                    launch,
+                    pane,
+                    reason,
+                    "failed-to-start",
+                );
             }
         }
         // A start or prompt that never lands must not leave the task
@@ -2965,6 +3306,14 @@ mod tests {
         /// How many leading `agent start` calls fail with a generic,
         /// uncoded "shell not ready" error before succeeding (finding 9).
         start_failures: usize,
+        /// How many leading successful `agent start` calls leave their pane
+        /// blank for good — an agent Herdr lists but whose screen never
+        /// shows a byte (card `20261122-b-b8c4b7`).
+        blank_starts: usize,
+        /// How many leading successful `agent start` calls leave no `agent
+        /// list` entry behind — Herdr accepted the start but never shows
+        /// the agent (card `20261122-b-b8c4b7`).
+        entryless_starts: usize,
         /// Command-route (Claude) fixtures only: once a pane has been
         /// split and before it has been detected once, synthesize `agent
         /// list` responses instead of asking the real fake-herdr backend,
@@ -3424,7 +3773,11 @@ mod tests {
             }
             if action == "start" || (command.argv[1] == "agent" && action == "rename") {
                 let trust = self.trust;
-                let unreadable = self.unreadable;
+                let blank = action == "start" && self.blank_starts > 0;
+                self.blank_starts -= usize::from(blank);
+                let entryless = action == "start" && self.entryless_starts > 0;
+                self.entryless_starts -= usize::from(entryless);
+                let unreadable = self.unreadable || blank;
                 let banner = self.banner;
                 let never_ready = self.never_ready;
                 self.edit(|state| {
@@ -3440,6 +3793,9 @@ mod tests {
                     } else {
                         banner.unwrap_or("Ready >")
                     });
+                    if entryless {
+                        state["agents"].as_array_mut().unwrap().pop();
+                    }
                 });
             }
             if action == "start" && self.start_not_ready {
@@ -3989,6 +4345,8 @@ mod tests {
             start_not_ready: false,
             never_ready: false,
             start_failures: 0,
+            blank_starts: 0,
+            entryless_starts: 0,
             command_route: false,
             claude_detect_delay: 0,
             split_done: false,
@@ -4238,7 +4596,7 @@ mod tests {
             !missing.exists(),
             "this test is the None path: cwd must not exist"
         );
-        apply_codex_worktree_permissions(&mut launch);
+        apply_codex_worktree_permissions(&mut launch).unwrap();
 
         let selected = launch
             .native_args
@@ -4379,22 +4737,174 @@ mod tests {
         assert_eq!(fake.called("pane", "rename").len(), 1);
     }
 
+    fn evidence(store: &Store, name: &str) -> Option<String> {
+        fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-{name}.txt", store.launch.task_id)),
+        )
+        .ok()
+    }
+
+    /// Card `20261122-b-b8c4b7`: a pane that stays unreadable is retried
+    /// in a fresh pane exactly once, never a third time, and the second
+    /// failure is `never-started`. The dead first pane is closed; the
+    /// last one is kept, per `keep_pane_on_failure`.
     #[test]
-    fn unreadable_pane_is_never_prompted_and_is_kept_open() {
+    fn an_unreadable_pane_is_retried_once_then_never_prompted_and_kept_open() {
         let (_sandbox, mut store, mut fake) = fixture();
         fake.unreadable = true;
-        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("never started"), "{error}");
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        let closed: Vec<_> = fake
+            .called("pane", "close")
+            .iter()
+            .map(|c| c.argv[3].clone())
+            .collect();
+        assert_eq!(closed, [store.panes[0].1.clone()], "only the first pane");
         assert!(fake.called("agent", "prompt").is_empty());
-        assert!(fake.called("pane", "close").is_empty());
-        assert_eq!(store.failed_to_start.len(), 1);
-        // An unreadable screen never lets `wait_ready`'s own readiness
-        // check succeed (its `screen.is_ok_and(...)` term), so this still
-        // surfaces as the generic readiness timeout rather than the
-        // dedicated `unreadable-pane` tag — that one belongs to
-        // `refuse_if_parked_on_dialog`'s own later read, after readiness
-        // has already been satisfied.
-        assert_eq!(store.failed_to_start[0].2, "not-ready-timeout");
         assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.panes.len(), 2);
+        assert_ne!(store.panes[0].1, store.panes[1].1);
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].1, store.panes[1].1);
+        assert_eq!(store.failed_to_start[0].2, "never-started");
+        assert_eq!(store.released, 1);
+        let first = evidence(&store, "never-started-first-pane")
+            .expect("the closed first pane must leave its own evidence");
+        assert!(first.starts_with("reason: never-started\n"), "{first}");
+        let last = evidence(&store, "failed-to-start").expect("final evidence");
+        assert!(last.starts_with("reason: never-started\n"), "{last}");
+    }
+
+    /// Card `20261122-b-b8c4b7`: the first pane comes up blank, the retry
+    /// comes up fine, and the brief is delivered there, once. Both panes
+    /// reach the routing log (`event=pane` via `record_pane`).
+    #[test]
+    fn a_blank_first_pane_is_retried_once_in_a_fresh_pane_and_the_dispatch_starts() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.blank_starts = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        assert_eq!(store.panes.len(), 2, "both attempts are in the routing log");
+        let (first, second) = (store.panes[0].1.clone(), store.panes[1].1.clone());
+        assert_ne!(first, second);
+        let closed: Vec<_> = fake
+            .called("pane", "close")
+            .iter()
+            .map(|c| c.argv[3].clone())
+            .collect();
+        assert_eq!(closed, [first]);
+        assert_eq!(task.pane, second);
+        assert_eq!(fake.agent_pane("example-builder"), second);
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.released, 0);
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(prompts.len(), 1);
+        let start_index = fake
+            .calls
+            .iter()
+            .rposition(|c| c.argv[1] == "agent" && c.argv[2] == "start")
+            .unwrap();
+        let prompt_index = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "agent" && c.argv[2] == "prompt")
+            .unwrap();
+        assert!(prompt_index > start_index, "prompted only after the retry");
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("retrying once in a fresh pane")));
+        assert!(evidence(&store, "never-started-first-pane").is_some());
+        assert!(evidence(&store, "failed-to-start").is_none());
+    }
+
+    /// Card `20261122-b-b8c4b7`: Herdr accepts `agent start` but the agent
+    /// never shows up in `agent list`, on both attempts. That is retried
+    /// once and then fails `never-started`, not `not-ready-timeout`.
+    #[test]
+    fn an_agent_that_never_appears_is_retried_once_then_fails_never_started() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.entryless_starts = 2;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no agent list entry ever appeared"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(store.panes.len(), 2);
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "never-started");
+    }
+
+    /// Card `20261122-b-b8c4b7`: only a never-started pane is retried. A
+    /// trust dialog, a detected-but-busy agent, and a brief that never
+    /// submitted all fail on the one pane they had.
+    #[test]
+    fn a_trust_dialog_a_busy_agent_or_an_unsubmitted_prompt_is_never_retried() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.trust = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(fake.called("agent", "start").len(), 1);
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(fake.called("agent", "start").len(), 1);
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "not-ready-timeout");
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = usize::MAX;
+        fake.enter_submits = false;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            error.to_string().contains("still shows the prompt"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "start").len(), 1);
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.panes.len(), 1);
+    }
+
+    /// Card `20261122-b-b8c4b7`: readiness and prompt budgets stretch with
+    /// an injected load per CPU, never below 1x or above the cap, and the
+    /// poll interval is left alone. The real host load is never read here.
+    #[test]
+    fn readiness_budgets_scale_with_an_injected_host_load() {
+        let base = Timing::default();
+        let idle = base.scaled_for_load(Some(0.4));
+        assert_eq!(idle.readiness, Duration::from_secs(120));
+        assert_eq!(idle.prompt, Duration::from_secs(120));
+        let busy = base.scaled_for_load(Some(2.0));
+        assert_eq!(busy.readiness, Duration::from_secs(240));
+        assert_eq!(busy.prompt, Duration::from_secs(240));
+        assert_eq!(busy.poll, base.poll);
+        let swamped = base.scaled_for_load(Some(18.0));
+        assert_eq!(swamped.readiness, Duration::from_secs(360));
+        assert_eq!(swamped.prompt, Duration::from_secs(360));
+        assert_eq!(load_multiplier(None), 1.0);
+        assert_eq!(load_multiplier(Some(f64::NAN)), 1.0);
+        assert_eq!(load_multiplier(Some(f64::INFINITY)), 1.0);
+        assert_eq!(load_multiplier(Some(1.5)), 1.5);
+        assert_eq!(parse_loadavg("{ 18.40 17.02 15.90 }\n"), Some(18.40));
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 1/389 12345\n"), Some(0.52));
+        assert_eq!(parse_loadavg(""), None);
     }
 
     #[test]
@@ -4436,12 +4946,86 @@ mod tests {
         let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         assert!(fake.called("agent", "start").is_empty());
         assert_eq!(fake.called("agent", "rename")[0].argv[3], task.pane);
-        let script = &fake.called("pane", "run")[0].argv[4];
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
         assert!(
             script.contains("CACHE='1' 'test-wrapper' '--model' 'test-model' '--effort' 'high'")
         );
         assert!(script.contains("'\"'\"'"));
         assert!(pane_label(&task.launch).contains(" · test-wrapper · "));
+    }
+
+    /// Card `20261124-b-258fad`: a command-routed codex seat carries the
+    /// fleet permission table in its native args, a launch line of several
+    /// KB. Herdr refuses to type any line of 1024 bytes or more, so the
+    /// full line goes to `launch.sh` — byte-for-byte the line that used to
+    /// be typed — and `pane run` only types a short line sourcing it.
+    #[test]
+    fn command_route_sources_a_launch_script_instead_of_typing_a_long_line() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("CACHE=1 codex-wrapper".into());
+        store
+            .launch
+            .native_args
+            .extend(["-c".to_string(), format!("extra={}", "x".repeat(4096))]);
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let cwd = quote(&task.launch.cwd.to_string_lossy());
+        let joined = format!(
+            "cd {cwd} && {} {}",
+            quote_command_words("CACHE=1 codex-wrapper"),
+            task.launch
+                .native_args
+                .iter()
+                .map(|s| quote(s))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert!(joined.len() > argv::PANE_RUN_LINE_LIMIT, "{}", joined.len());
+        assert!(task
+            .launch
+            .native_args
+            .iter()
+            .any(|arg| arg.starts_with("permissions.fleet")));
+        let path = task_dir(&task.launch).join("launch.sh");
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{joined}\n"));
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "launch.sh mode was {mode:o}");
+        let runs = fake.called("pane", "run");
+        assert_eq!(runs.len(), 1);
+        let line = &runs[0].argv[4];
+        assert_eq!(
+            line,
+            &format!("cd {cwd} && . {}", quote(&path.to_string_lossy()))
+        );
+        assert!(line.len() < argv::PANE_RUN_LINE_LIMIT, "{}", line.len());
+    }
+
+    /// Card `20261124-b-258fad`: the non-command route still types its own
+    /// short `cd ... && unset ...` line and writes no launch script.
+    #[test]
+    fn non_command_route_still_types_its_auth_clear_line() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let runs = fake.called("pane", "run");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].argv[4],
+            format!(
+                "cd {} && unset OPENAI_API_KEY",
+                quote(&task.launch.cwd.to_string_lossy())
+            )
+        );
+        assert!(!task_dir(&task.launch).join("launch.sh").exists());
+        assert_eq!(fake.called("agent", "start").len(), 1);
+    }
+
+    #[test]
+    fn pane_run_checked_refuses_a_line_herdr_would_not_type() {
+        let long = "x".repeat(argv::PANE_RUN_LINE_LIMIT);
+        let error = pane_run_checked("w1:p1", &long).unwrap_err().to_string();
+        assert!(error.contains("1024 bytes"), "{error}");
+        assert!(!error.contains("retry"), "{error}");
+        assert!(pane_run_checked("w1:p1", "cd '/x' && unset A").is_ok());
     }
 
     #[test]
@@ -4485,8 +5069,51 @@ mod tests {
         assert_eq!(fake.called("agent", "rename")[0].argv[3], task.pane);
     }
 
+    /// Card `20261124-b-976ac1`: a command-routed pane Herdr never
+    /// detects is retried once in a fresh pane, and the brief is delivered
+    /// there. Both panes reach the routing log (`event=pane` via
+    /// `record_pane`).
     #[test]
-    fn command_route_never_detected_refuses_without_renaming() {
+    fn a_command_route_never_detected_first_pane_is_retried_once_and_the_dispatch_starts() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        // One intercepted miss exhausts `timing()`'s zero readiness budget;
+        // the retry's `wait_detected` then sees the fresh pane.
+        fake.claude_detect_delay = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(fake.called("agent", "rename").len(), 1);
+        assert_eq!(store.panes.len(), 2, "both attempts are in the routing log");
+        let (first, second) = (store.panes[0].1.clone(), store.panes[1].1.clone());
+        assert_ne!(first, second);
+        let closed: Vec<_> = fake
+            .called("pane", "close")
+            .iter()
+            .map(|c| c.argv[3].clone())
+            .collect();
+        assert_eq!(closed, [first]);
+        assert_eq!(task.pane, second);
+        assert_eq!(fake.called("agent", "rename")[0].argv[3], second);
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("retrying once in a fresh pane")));
+        assert!(evidence(&store, "never-started-first-pane").is_some());
+        assert!(evidence(&store, "failed-to-start").is_none());
+    }
+
+    /// Card `20261124-b-976ac1`: both command-routed panes go undetected.
+    /// That is retried once and then fails `never-started`, not `start-error`.
+    #[test]
+    fn a_command_route_never_detected_pane_is_retried_once_then_fails_never_started() {
         let (_sandbox, mut store, mut fake) = fixture();
         store.launch.kind = "claude".into();
         store.launch.command = Some("CACHE=1 test-wrapper".into());
@@ -4500,9 +5127,47 @@ mod tests {
             poll: Duration::from_millis(1),
         };
         let error = dispatch(&mut store, &mut fake, "w52:p1", &impatient).unwrap_err();
-        assert!(error.to_string().contains("never detected"));
+        assert!(error.to_string().contains("never detected"), "{error}");
         assert!(fake.called("agent", "rename").is_empty());
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(store.panes.len(), 2);
+        assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "never-started");
+        let first = evidence(&store, "never-started-first-pane")
+            .expect("the closed first pane must leave its own evidence");
+        assert!(first.starts_with("reason: never-started\n"), "{first}");
+        let last = evidence(&store, "failed-to-start").expect("final evidence");
+        assert!(last.starts_with("reason: never-started\n"), "{last}");
+    }
+
+    /// Card `20261124-b-976ac1`: only a never-detected miss is retried on
+    /// the command route. A pane-run spawn failure is `start-error` on the
+    /// one pane it had.
+    #[test]
+    fn a_command_route_start_error_is_not_retried() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        fake.fail = Some("run");
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(fake.called("agent", "rename").is_empty());
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.panes.len(), 1);
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "start-error");
+        assert!(store
+            .warnings
+            .iter()
+            .all(|w| !w.contains("retrying once in a fresh pane")));
     }
 
     #[test]

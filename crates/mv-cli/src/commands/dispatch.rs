@@ -1874,28 +1874,9 @@ fn to_engine_error(
         | engine_dispatch::DispatchError::FleetHaltUnreadable { .. }) => {
             EngineError::FleetHalted(halt.to_string())
         }
-        other => EngineError::NeedsConfig(capacity_refusal_text(&other)),
-    }
-}
-
-/// `error`'s own `Display`, with a fleet-cap refusal led by the same
-/// `workers N/CAP` count `multiverse workers` prints (card
-/// `20261122-b-4ad223`), so an operator reading the refusal sees the
-/// number the panel shows rather than a second phrasing of it.
-fn capacity_refusal_text(error: &engine_dispatch::DispatchError) -> String {
-    match error {
-        engine_dispatch::DispatchError::FleetCapExceeded { running, cap } => {
-            format!("workers {running}/{cap}: {error}")
-        }
-        engine_dispatch::DispatchError::CapacityWaitTimedOut {
-            refusal,
-            waited_secs,
-        } => format!(
-            "{}{}",
-            capacity_refusal_text(refusal),
-            engine_dispatch::waited_note(*waited_secs)
-        ),
-        other => other.to_string(),
+        // A fleet-cap refusal already leads with the `workers N/CAP` count
+        // in `DispatchError`'s own `Display` (card `20261122-b-8a6be8`).
+        other => EngineError::NeedsConfig(other.to_string()),
     }
 }
 
@@ -2178,6 +2159,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         &runner::pane_label(&launch),
     ));
     let cd = format!("cd {}", shell_quote(&cwd.to_string_lossy()));
+    let mut launcher = None;
     if !account.command.trim().is_empty() {
         let mut words = Vec::new();
         let mut in_prefix = true;
@@ -2198,10 +2180,20 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
             words.push(shell_quote(word));
         }
         words.extend(native.iter().map(|s| shell_quote(s)));
-        commands.push(argv::pane_run(
-            "<new-pane>",
-            &format!("{cd} && {}", words.join(" ")),
+        // Card 20261124-b-258fad: the runner writes this line to the task's
+        // `launch.sh` and types only a short line sourcing it, since Herdr
+        // refuses a typed line of 1024 bytes or more.
+        let script = cwd
+            .join(".multiverse/tasks")
+            .join(&resolved.task_id)
+            .join("launch.sh");
+        let line = format!("{cd} && . {}", shell_quote(&script.to_string_lossy()));
+        launcher = Some((
+            commands.len(),
+            script,
+            format!("{cd} && {}", words.join(" ")),
         ));
+        commands.push(argv::pane_run("<new-pane>", &line));
         commands.push(argv::agent_rename("<new-pane>", &name));
     } else {
         commands.push(argv::pane_run(
@@ -2217,7 +2209,13 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         ));
     }
     commands.push(argv::agent_prompt(&name, &prompt, false, None));
-    for command in commands {
+    for (index, command) in commands.into_iter().enumerate() {
+        if let Some((_, script, line)) = launcher.as_ref().filter(|l| l.0 == index) {
+            out.push_str(&format!(
+                "  # write {} (mode 0700) for `pane run` to source\n  {line}\n\n",
+                script.display()
+            ));
+        }
         out.push_str(&format!(
             "  # {}\n  {}\n\n",
             command.purpose,
@@ -2817,7 +2815,7 @@ impl Engine for RealEngine {
         let mut store = RealDispatchStore::new(resolved, request);
         let mut herdr = runner::ProcessHerdr;
         let current_pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
-        let timing = runner::Timing::default();
+        let timing = runner::Timing::for_host();
 
         // Python `runner.py:2642-2645`: taken before the agent exists, so
         // anything that appears afterwards is its doing. Only a read-only
@@ -3105,15 +3103,18 @@ impl Engine for RealEngine {
                 })
             }
             // Critic finding 2 / the smoke finding's exit-code bug: a
-            // trust/approval dialog is already recorded as
-            // `failed-to-start` by `runner::dispatch`'s own cleanup, and
-            // the prompt is never sent — the agent did not actually start.
-            // Python records the same way and raises; this used to map
-            // `NeedsAttention` to `Ok` so the CLI printed a successful
-            // `Dispatched …` line and exited 0 anyway. It is now reported
-            // like any other failed start: non-zero exit, with the pane
-            // named (via `RunnerError`'s own `Display`) so a human knows
-            // where to confirm the dialog before retrying.
+            // needs-attention pane (trust dialog or any other) is a failed
+            // start of *this* CLI invocation — the prompt was never sent,
+            // so we must not print `Dispatched …` and exit 0. A pane still
+            // parked on a trust dialog is not recorded `failed-to-start`
+            // (card `20261122-b-1961a6`); the task stays AWAITING on that
+            // live pane and `tasks --reconcile` / `sweep` re-delivers the
+            // brief once a later pass finds the dialog gone (card
+            // `20261122-b-19f279`). Every other needs-attention pane is
+            // recorded `failed-to-start` by `runner::dispatch`'s own
+            // cleanup. Reported like any other failed start: non-zero
+            // exit, with the pane named (via `RunnerError`'s own
+            // `Display`) so a human knows where to look.
             Err(error) => Err(EngineError::Refused(format!(
                 "dispatch: {role_display} on {seat_name}: {error}"
             ))),
@@ -4513,7 +4514,7 @@ impl DispatchStore for RealDispatchStore {
             batch_count: 1,
         };
         if let Err(e) = engine_dispatch::check_fleet_capacity(&capacity) {
-            let text = capacity_refusal_text(&e);
+            let text = e.to_string();
             self.admission_fleet_full = Some(text.clone());
             return Err(RunnerError::Refused(text));
         }
@@ -6232,6 +6233,47 @@ review_scope = "repo"
         assert_eq!(std::fs::read_to_string(input).unwrap(), "evidence");
     }
 
+    /// Card `20261124-b-258fad`: a command-routed seat's preview shows the
+    /// launch line written to the task's `launch.sh`, and a short `pane
+    /// run` line sourcing it — the same shape the runner issues.
+    #[test]
+    fn dry_run_command_route_sources_a_launch_script() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, request) = parity_fixture("builder");
+        let config = dir.path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replacen(
+                "short = \"cx\"",
+                "short = \"cx\"\ncommand = \"CACHE=1 wrap\"",
+                1,
+            ),
+        )
+        .unwrap();
+        let plan = RealEngine.plan(&request).unwrap();
+        let report = &plan.dry_run_report;
+        let script = std::fs::canonicalize(&request.project_path)
+            .unwrap()
+            .join(".multiverse/worktrees")
+            .join(&plan.task_id)
+            .join(".multiverse/tasks")
+            .join(&plan.task_id)
+            .join("launch.sh");
+        assert!(
+            report.contains(&format!("  # write {} (mode 0700)", script.display())),
+            "{report}"
+        );
+        assert!(report.contains("&& CACHE='1' 'wrap' "), "{report}");
+        let run = report
+            .lines()
+            .find(|line| line.contains(" pane run "))
+            .unwrap_or_else(|| panic!("no pane run in {report}"));
+        assert!(run.contains("&& . "), "{run}");
+        assert!(!run.contains("'wrap'"), "{run}");
+        assert!(run.len() < argv::PANE_RUN_LINE_LIMIT, "{run}");
+    }
+
     // --- card 20261110-b-f29855: worker panes must get the dispatcher's
     // resolved config path and state dir, not just the seat's auth-dir var -
 
@@ -6661,14 +6703,16 @@ review_scope = "repo"
     }
 
     /// Critic finding 2 / the smoke finding's exit-code bug: a trust dialog
-    /// (or any other needs-attention pane) is a failed start, not a
-    /// successful dispatch — the routing log already says
-    /// `failed-to-start` and the prompt was never sent, so the CLI must
-    /// not print `Dispatched …` and exit 0 for it. This test used to pin
-    /// exactly that wrong behavior (`Plan::trust_pane`, now removed); a
-    /// real `Engine::dispatch` now reports a needs-attention pane the same
-    /// way it reports any other failed start: `Err`, non-zero exit,
-    /// pane named in the message.
+    /// (or any other needs-attention pane) is a failed start of *this*
+    /// CLI invocation, not a successful dispatch — the prompt was never
+    /// sent, so the CLI must not print `Dispatched …` and exit 0 for it.
+    /// A pane still at a trust dialog is not recorded `failed-to-start`
+    /// (the task stays AWAITING on that live pane; card
+    /// `20261122-b-1961a6`); every other needs-attention pane is. This
+    /// test used to pin the wrong behavior (`Plan::trust_pane`, now
+    /// removed); a real `Engine::dispatch` now reports a needs-attention
+    /// pane the same way it reports any other failed start: `Err`,
+    /// non-zero exit, pane named in the message.
     #[test]
     fn a_trust_dialog_refuses_with_a_nonzero_exit_and_names_the_pane() {
         let fake = Fake {
@@ -7126,11 +7170,15 @@ review_scope = "repo"
         };
         let refusal = engine_dispatch::check_fleet_capacity(&inputs).unwrap_err();
         assert_eq!(
-            capacity_refusal_text(&refusal),
+            refusal.to_string(),
             "workers 6/6: 6 agent(s) already running and max_concurrent is 6; nothing was started"
         );
         match to_engine_error(refusal, "Builder", "delta") {
-            EngineError::NeedsConfig(text) => assert!(text.starts_with("workers 6/6: "), "{text}"),
+            // Exactly one `workers N/CAP` prefix (card `20261122-b-8a6be8`).
+            EngineError::NeedsConfig(text) => assert_eq!(
+                text,
+                "workers 6/6: 6 agent(s) already running and max_concurrent is 6; nothing was started"
+            ),
             other => panic!("expected a NeedsConfig refusal, got {other:?}"),
         }
 
@@ -8862,13 +8910,14 @@ review_scope = "repo"
         /// `agent get`'s own `cwd`, reported through `confirm_live` for
         /// every matching pane/name — the gate's second witness.
         cwd: Option<std::path::PathBuf>,
-        /// Stands in for a slow Herdr `pane close` round trip (card
-        /// `20261115-b-078277`): when set, `close` flips the flag — so a
-        /// concurrent probe knows the call has actually started, rather
-        /// than racing a guessed delay — then sleeps for the duration
-        /// before returning. `None` (the default) is an immediate close,
-        /// same as before this field existed.
-        close_delay: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, Duration)>,
+        /// Card `20261115-b-078277`: when set, `close` asks — from a
+        /// fresh thread, so this thread's own held guard cannot answer —
+        /// whether this project's `routing.log.lock` is free at that very
+        /// moment, and records the answer in `lock_free_during_close`.
+        /// A single non-blocking try (card `20261123-b-c2b3f1`): no timer
+        /// a loaded host could run out. `None` (the default) asks nothing.
+        close_lock_probe: Option<std::path::PathBuf>,
+        lock_free_during_close: Option<bool>,
     }
 
     impl FakeLiveAgents {
@@ -8882,7 +8931,8 @@ review_scope = "repo"
                 close_result: true,
                 label: None,
                 cwd: None,
-                close_delay: None,
+                close_lock_probe: None,
+                lock_free_during_close: None,
             }
         }
 
@@ -8911,12 +8961,8 @@ review_scope = "repo"
             self
         }
 
-        fn closing_sleeps(
-            mut self,
-            started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-            delay: Duration,
-        ) -> Self {
-            self.close_delay = Some((started, delay));
+        fn closing_probes_lock(mut self, root: &Path) -> Self {
+            self.close_lock_probe = Some(root.to_path_buf());
             self
         }
     }
@@ -8932,9 +8978,15 @@ review_scope = "repo"
         }
 
         fn close(&mut self, pane_id: &str) -> bool {
-            if let Some((started, delay)) = &self.close_delay {
-                started.store(true, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(*delay);
+            if let Some(root) = self.close_lock_probe.clone() {
+                let free = thread::spawn(move || {
+                    mv_state::log::ProjectLog::new(&root)
+                        .lock_timeout(Duration::ZERO)
+                        .is_ok()
+                })
+                .join()
+                .unwrap();
+                self.lock_free_during_close = Some(free);
             }
             self.closed.push(pane_id.to_string());
             if self.close_result {
@@ -9702,65 +9754,43 @@ review_scope = "repo"
     /// `routing.log.lock`), so that lock being held for as long as the
     /// close call ran is exactly what would have blocked it.
     ///
-    /// Spawns `supersede_collision_predecessor` on its own thread against a
-    /// fake Herdr whose `close` sleeps, and proves the lock is free *while
-    /// that sleep is in progress* — not merely after the whole call
-    /// returns, which would miss a lock released partway through and
-    /// re-taken before return. Revert check: re-wrapping the re-verify
-    /// (`check_dirty`/`check_unrescued`/`confirm_live`/`pane_label`) and
-    /// close in an explicit `ProjectLog::new(root).lock()` guard, as before
-    /// this fix, makes the `lock_timeout` probe below time out instead of
-    /// succeeding in well under `sleep_for`.
+    /// The fake Herdr's own `close` asks, while it is running, whether
+    /// `routing.log.lock` is free — one non-blocking try from a fresh
+    /// thread — so this proves the lock is free *during* the close call,
+    /// not merely after the whole call returns, which would miss a lock
+    /// released partway through and re-taken before return. Card
+    /// `20261123-b-c2b3f1`: this used to race a sleeping close against a
+    /// 5s start deadline and an elapsed-time bound, both of which a
+    /// loaded host could run out with the code correct. Revert check:
+    /// re-wrapping the re-verify (`check_dirty`/`check_unrescued`/
+    /// `confirm_live`/`pane_label`) and close in an explicit
+    /// `ProjectLog::new(root).lock()` guard, as before this fix, makes the
+    /// in-close probe find the lock held.
     #[test]
     fn supersede_collision_predecessor_never_holds_the_project_lock_across_the_close_call() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         write_routing_log(&root, idle_predecessor_log());
 
-        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sleep_for = Duration::from_millis(1500);
         let mut agents = FakeLiveAgents::new(vec![idle_live_agent()])
             .with_label("builder · 20260101-builder-aaaaaa")
-            .closing_sleeps(started.clone(), sleep_for);
+            .closing_probes_lock(&root);
 
-        let thread_root = root.clone();
-        let handle = thread::spawn(move || {
-            supersede_collision_predecessor(
-                &thread_root,
-                "20260101-builder-aaaaaa-2",
-                "20260101-builder-aaaaaa",
-                &mut agents,
-            )
-            .unwrap();
-            agents.closed
-        });
+        supersede_collision_predecessor(
+            &root,
+            "20260101-builder-aaaaaa-2",
+            "20260101-builder-aaaaaa",
+            &mut agents,
+        )
+        .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !started.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "supersede_collision_predecessor never reached the close call"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        let probe_started = Instant::now();
-        let lock = mv_state::log::ProjectLog::new(&root).lock_timeout(Duration::from_millis(500));
-        let probe_elapsed = probe_started.elapsed();
-        assert!(
-            lock.is_ok(),
-            "routing.log.lock must be free while the close call is sleeping, not held across it"
+        assert_eq!(agents.closed, vec!["w1:p1".to_string()]);
+        assert_eq!(
+            agents.lock_free_during_close,
+            Some(true),
+            "routing.log.lock must be free while the close call runs — \
+             supersede_collision_predecessor must not hold it across a Herdr call"
         );
-        assert!(
-            probe_elapsed < sleep_for,
-            "acquiring the project lock took {probe_elapsed:?} while the close call was \
-             sleeping for {sleep_for:?} — supersede_collision_predecessor must not hold \
-             routing.log.lock across a Herdr call"
-        );
-        drop(lock);
-
-        let closed = handle.join().unwrap();
-        assert_eq!(closed, vec!["w1:p1".to_string()]);
     }
 
     /// `prepare`'s own `--into` `adopt` call runs under
@@ -9784,8 +9814,9 @@ review_scope = "repo"
     /// elapsed version of this proof is flaky under host load: `prepare`
     /// alone can take 2.3-3.1s on a busy host, independent of any extra
     /// Herdr call, so comparing its wall-clock time against a fixed
-    /// subprocess sleep fails even when the code is correct.) A generous
-    /// 30s bound is kept only as a hang guard, not as the proof. Revert
+    /// subprocess sleep fails even when the code is correct.) Card
+    /// `20261123-b-c2b3f1`: no wall-clock bound remains — a 30s hang
+    /// guard here still failed at 48.5s on a host at load ~60. Revert
     /// check: putting `HerdrLaneObserver::new(...)` back in `prepare`'s
     /// own `adopt` call, as before this fix, makes `prepare` log a fresh
     /// `agent list` call while the lock is held, failing the
@@ -9872,9 +9903,7 @@ review_scope = "repo"
             .count();
 
         let _project_lock = mv_state::log::ProjectLog::new(&project).lock().unwrap();
-        let started = Instant::now();
         let launch = store.prepare().unwrap();
-        let elapsed = started.elapsed();
         let during = std::fs::read_to_string(calls.path()).unwrap();
         drop(_project_lock);
 
@@ -9885,10 +9914,6 @@ review_scope = "repo"
             "prepare() made Herdr call(s) {calls_while_locked:?} while routing.log.lock was \
              held — prepare's own --into adopt call must not ask Herdr again while that lock \
              is held"
-        );
-        assert!(
-            elapsed < Duration::from_secs(30),
-            "prepare() took {elapsed:?} while routing.log.lock was held — possible hang"
         );
     }
 }

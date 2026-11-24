@@ -1098,7 +1098,12 @@ mod tests {
             error,
             dispatch::DispatchError::FleetCapExceeded { running: 8, cap: 9 }
         ));
-        assert!(error.to_string().contains("max_concurrent"));
+        assert!(
+            error
+                .to_string()
+                .starts_with("workers 8/9: 8 agent(s) already running"),
+            "{error}"
+        );
     }
 
     #[test]

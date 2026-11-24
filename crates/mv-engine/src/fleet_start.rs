@@ -489,6 +489,16 @@ pub fn launch_script_and_seed(
     pointer: &str,
     timing: &Timing,
 ) -> SeatOutcome {
+    // Card 20261124-b-258fad: Herdr refuses to type a line of 1024 bytes
+    // or more; say so plainly rather than relaying its retry advice.
+    if !argv::pane_run_fits(script) {
+        return unseeded(format!(
+            "{launch_command} failed to start: launch line is {} bytes; Herdr refuses a \
+             typed line of {} bytes or more",
+            script.len(),
+            argv::PANE_RUN_LINE_LIMIT
+        ));
+    }
     match herdr.call(&argv::pane_run(pane, script), COMMAND_TIMEOUT) {
         Ok(result) if result.ok() => {}
         Ok(result) => {

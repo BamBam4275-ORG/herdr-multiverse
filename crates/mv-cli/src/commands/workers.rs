@@ -2238,7 +2238,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         assert!(
             refusal
                 .to_string()
-                .starts_with("5 agent(s) already running and max_concurrent is 5"),
+                .starts_with("workers 5/5: 5 agent(s) already running and max_concurrent is 5"),
             "{refusal}"
         );
     }

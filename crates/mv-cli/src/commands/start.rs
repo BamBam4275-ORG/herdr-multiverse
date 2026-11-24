@@ -128,10 +128,10 @@ fn with_extra_lines(mut message: String, lines: Vec<String>) -> String {
 /// steer production code through it.
 ///
 /// Does not pass `--color` / `--no-color`. The board process decides:
-/// a Herdr pane (`HERDR_ENV=1` / `HERDR_PANE_ID`) is unconfirmed, so
-/// Auto colour stays off unless the operator later passes `--color always`
-/// or sets `[board].color = true`. Baking `--no-color` into this script
-/// would make that opt-in unreachable.
+/// Auto follows the pane's own `TERM`/`COLORTERM` (Herdr exports a
+/// confirmed color terminal), and `NO_COLOR`, `--color always`, or
+/// `[board].color = true` still apply. Baking either flag into this
+/// script would override those choices.
 fn dashboard_tab_script(invocation: &str, config_path: &Path, target: &str) -> String {
     format!(
         "{invocation} --config {} board {target} --watch",
@@ -145,6 +145,16 @@ fn home_board_script(invocation: &str, config_path: &Path) -> String {
     format!(
         "{invocation} --config {} board --all --read-only",
         posix_quote(&config_path.display().to_string())
+    )
+}
+
+/// Card `20261124-b-258fad`: Herdr refuses to type a line of 1024 bytes or
+/// more, so a board-tab script that long is reported, never sent.
+fn overlong_pane_run(script: &str) -> String {
+    format!(
+        "script is {} bytes; Herdr refuses a typed line of {} bytes or more",
+        script.len(),
+        argv::PANE_RUN_LINE_LIMIT
     )
 }
 
@@ -249,6 +259,12 @@ fn ensure_dashboard_tab(
         posix_quote(&project.name)
     };
     let script = dashboard_tab_script(&nexus_seed::multiverse_invocation(), config_path, &target);
+    if !argv::pane_run_fits(&script) {
+        return vec![format!(
+            "      dashboard tab created, but watch failed: {}",
+            overlong_pane_run(&script)
+        )];
+    }
     match herdr.call(&argv::pane_run(&pane, &script), HERDR_TIMEOUT) {
         Ok(result) if result.ok() => vec!["      dashboard tab running".to_string()],
         Ok(result) => vec![format!(
@@ -280,6 +296,12 @@ fn ensure_home_board_tab(
         Err(lines) => return lines,
     };
     let script = home_board_script(&nexus_seed::multiverse_invocation(), config_path);
+    if !argv::pane_run_fits(&script) {
+        return vec![format!(
+            "      board tab created, but board failed: {}",
+            overlong_pane_run(&script)
+        )];
+    }
     match herdr.call(&argv::pane_run(&pane, &script), HERDR_TIMEOUT) {
         Ok(result) if result.ok() => vec!["      board tab running".to_string()],
         Ok(result) => vec![format!(
@@ -2472,10 +2494,9 @@ mod tests {
 
     #[test]
     fn board_tab_scripts_do_not_force_color_on_or_off() {
-        // The Linux first-install screenshot printed `[92m` as text after
-        // Herdr dropped the ESC byte. Colour is decided inside `board`
-        // (Herdr pane → Auto off), not by the pane-run argv, so an
-        // operator can still opt in without this script fighting them.
+        // Colour is decided inside `board` (Auto follows the pane's
+        // TERM/COLORTERM; NO_COLOR and `[board].color` still apply), not
+        // by the pane-run argv, so this script never fights the operator.
         let config_path = Path::new("/sandbox/config.toml");
         let dashboard = dashboard_tab_script("multiverse", config_path, "--all");
         let home = home_board_script("multiverse", config_path);

@@ -194,11 +194,9 @@ fn hub_project_note(name: &str) -> &'static str {
 /// `docs/ONBOARDING.md` and fails if any anchor here is not one of its
 /// headings.
 ///
-/// Two lines are deliberately not linked yet: the missing-gitleaks note
-/// (`#gitleaks`) and the not-inside-a-Herdr-pane warning
-/// (`#outside-a-herdr-pane`). `conformance/scenarios/
-/// check-missing-accounts.json` pins both byte-for-byte, so linking them
-/// lands together with that scenario's update.
+/// The missing-gitleaks note and the not-inside-a-Herdr-pane warning are
+/// linked too (card `20261122-b-4d4e4e`); `conformance/scenarios/
+/// check-missing-accounts.json` pins both lines, link included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoteKind {
     ClaudeCommand,
@@ -210,11 +208,13 @@ enum NoteKind {
     Awaiting,
     Prunable,
     StaleSeed,
+    Gitleaks,
+    OutsidePane,
 }
 
 impl NoteKind {
     #[cfg(test)]
-    const ALL: [NoteKind; 9] = [
+    const ALL: [NoteKind; 11] = [
         NoteKind::ClaudeCommand,
         NoteKind::DockerContext,
         NoteKind::RoutingLogSize,
@@ -224,6 +224,8 @@ impl NoteKind {
         NoteKind::Awaiting,
         NoteKind::Prunable,
         NoteKind::StaleSeed,
+        NoteKind::Gitleaks,
+        NoteKind::OutsidePane,
     ];
 
     /// The `docs/ONBOARDING.md` heading anchor that explains this note.
@@ -237,6 +239,8 @@ impl NoteKind {
             NoteKind::Unrecorded | NoteKind::Awaiting => "unrecorded-and-stranded-lanes",
             NoteKind::Prunable => "prunable-lanes",
             NoteKind::StaleSeed => "stale-nexus-seed",
+            NoteKind::Gitleaks => "gitleaks",
+            NoteKind::OutsidePane => "outside-a-herdr-pane",
         }
     }
 }
@@ -1332,12 +1336,15 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
 
     if config.secrets_scan.required && !scanner_available(&config.secrets_scan.gitleaks) {
-        blocks.push(format!(
-            "note: [secrets_scan] requires gitleaks ({}) but it could not be found. \
-             `multiverse worktrees <path> --merge <task>` will refuse with exit code 3 \
-             until it is installed (https://github.com/gitleaks/gitleaks#installing) or \
-             [secrets_scan] required is set to false.",
-            config.secrets_scan.gitleaks
+        blocks.push(with_onboarding_link(
+            format!(
+                "note: [secrets_scan] requires gitleaks ({}) but it could not be found. \
+                 `multiverse worktrees <path> --merge <task>` will refuse with exit code 3 \
+                 until it is installed (https://github.com/gitleaks/gitleaks#installing) or \
+                 [secrets_scan] required is set to false.",
+                config.secrets_scan.gitleaks
+            ),
+            NoteKind::Gitleaks,
         ));
     }
 
@@ -1437,12 +1444,13 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         if dispatch_only {
             unresolved = true;
         }
-        blocks.push(
+        blocks.push(with_onboarding_link(
             "warning: NOT inside a Herdr pane (HERDR_PANE_ID is unset).\n  \
              `dispatch` would fail here \u{2014} it splits the pane it runs in.\n  \
              `multiverse start` works from anywhere; run dispatches from a project's pane."
                 .to_string(),
-        );
+            NoteKind::OutsidePane,
+        ));
     }
 
     if let Some(warning) = idle_sleep_warning() {
@@ -1640,9 +1648,8 @@ mod tests {
         );
     }
 
-    /// The two pinned lines `NoteKind`'s own doc names still need real
-    /// headings for their follow-up, and the slugger must reject a
-    /// misspelling rather than accept anything.
+    /// The slugger finds the gitleaks and outside-a-Herdr-pane headings,
+    /// and must reject a misspelling rather than accept anything.
     #[test]
     fn onboarding_anchor_check_rejects_a_misspelt_anchor() {
         let anchors = onboarding_anchors();

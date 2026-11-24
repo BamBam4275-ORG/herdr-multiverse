@@ -1,6 +1,6 @@
 {
   "id": "check-missing-accounts",
-  "description": "multiverse check against a config with a project but zero accounts: EXIT_NEEDS_CONFIG (3), read-only, calls no herdr command at all. The host's pmset-derived idle-sleep warning line is host state, not CLI behavior, so normalize.py drops it rather than asserting on it.",
+  "description": "multiverse check against a config with a project but zero accounts: EXIT_NEEDS_CONFIG (3), read-only, calls no herdr command at all. The host's pmset-derived idle-sleep warning line is host state, not CLI behavior, so normalize.py drops it rather than asserting on it. The gitleaks note and the not-inside-a-Herdr-pane warning end in a `— see docs/ONBOARDING.md#<anchor>` link (card `20261122-b-4d4e4e`), corrected by hand from the Python oracle's recording, which has no such link: this expect text is Rust's contract and `--impl python` no longer matches it.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -17,7 +17,7 @@
       "transcript": [],
       "expect": {
         "exit": 3,
-        "stdout": "config: <STATE_DIR>/config.toml\nstate directory: <RUNTIME_DIR>\naccounts: 0   projects: 1   roles: 0   max_concurrent: 3\n\nNo accounts configured. Add at least one [accounts.<name>] table to the config.\n\nnote: [secrets_scan] requires gitleaks (gitleaks) but it could not be found. `multiverse worktrees <path> --merge <task>` will refuse with exit code 3 until it is installed (https://github.com/gitleaks/gitleaks#installing) or [secrets_scan] required is set to false.\n\nprojects:\n  sandbox: short=(none — derived slug)  slots: 0 open, floor 0, ceiling 3\n\nadvisory scan: worktree pile check skipped; rerun `multiverse check --verbose` for details.\n\nadvisory scans skipped; use `multiverse check --verbose` for details.\n\nno unfilled placeholders.\n\nwarning: NOT inside a Herdr pane (HERDR_PANE_ID is unset).\n  `dispatch` would fail here — it splits the pane it runs in.\n  `multiverse start` works from anywhere; run dispatches from a project's pane."
+        "stdout": "config: <STATE_DIR>/config.toml\nstate directory: <RUNTIME_DIR>\naccounts: 0   projects: 1   roles: 0   max_concurrent: 3\n\nNo accounts configured. Add at least one [accounts.<name>] table to the config.\n\nnote: [secrets_scan] requires gitleaks (gitleaks) but it could not be found. `multiverse worktrees <path> --merge <task>` will refuse with exit code 3 until it is installed (https://github.com/gitleaks/gitleaks#installing) or [secrets_scan] required is set to false. — see docs/ONBOARDING.md#gitleaks\n\nprojects:\n  sandbox: short=(none — derived slug)  slots: 0 open, floor 0, ceiling 3\n\nadvisory scan: worktree pile check skipped; rerun `multiverse check --verbose` for details.\n\nadvisory scans skipped; use `multiverse check --verbose` for details.\n\nno unfilled placeholders.\n\nwarning: NOT inside a Herdr pane (HERDR_PANE_ID is unset).\n  `dispatch` would fail here — it splits the pane it runs in.\n  `multiverse start` works from anywhere; run dispatches from a project's pane. — see docs/ONBOARDING.md#outside-a-herdr-pane"
       }
     }
   ],

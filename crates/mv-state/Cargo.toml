@@ -25,3 +25,14 @@ crc32fast = { workspace = true }
 time = { workspace = true }
 sha2 = { workspace = true }
 rustc-stable-hash = { workspace = true }
+
+[features]
+# Test-only (card 20261124-b-831813): honour MULTIVERSE_TEST_CWD_PROBE in
+# place of the host lsof/ps cwd probe. Enabled only from [dev-dependencies]
+# (here and in mv-cli), never by a release build.
+test-support = []
+
+[dev-dependencies]
+# This crate's own integration tests (tests/scale_history.rs) link it
+# without cfg(test); this turns test-support on for them.
+mv-state = { workspace = true, features = ["test-support"] }

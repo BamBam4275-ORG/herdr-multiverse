@@ -19,9 +19,9 @@
 //! uses. Color follows [`mv_board::layout::ColorRequest`]: `--no-color`
 //! and a non-empty `NO_COLOR` force it off; `--color always` and
 //! `[board].color = true` force it on; Auto emits SGR only when stdout
-//! is a tty, `TERM` is not `dumb`, the process is not inside a Herdr
-//! pane, and the terminal is confirmed (`COLORTERM` or `TERM` containing
-//! `color`/`256`/`xterm`).
+//! is a tty, `TERM` is not `dumb`, and the terminal is confirmed
+//! (`COLORTERM` or `TERM` containing `color`/`256`/`xterm`) — a Herdr
+//! pane included, since it exports both and passes SGR through.
 
 use clap::ArgMatches;
 use mv_board::layout::ColorRequest;
@@ -88,8 +88,8 @@ pub trait BoardDataSource {
         fingerprint_view(view)
     }
 
-    /// `[board].color = true` forces SGR even inside a Herdr pane.
-    /// Default false; `LiveSource` reads the loaded config field.
+    /// `[board].color = true` forces SGR even on an unconfirmed terminal
+    /// or piped stdout. Default false; `LiveSource` reads the loaded config field.
     /// `--no-color` still wins at the request layer.
     fn force_color(&self) -> bool {
         false

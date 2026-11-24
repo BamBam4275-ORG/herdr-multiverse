@@ -98,27 +98,27 @@ binding — see each one's own module doc for the complete list.
 
 | Command | Purpose | Status |
 |---|---|---|
-| `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: agent-name minting's exact byte budget, and a partial task-id collision rebind) |
+| `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (agent names use the shared naming budget, and a task-id collision rebind supersedes its predecessor; see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: Python's race-narrowing second dirty check immediately before the predecessor's pane close) |
 | `halt on\|off\|status` | Fleet halt | Real |
 | `scratch open\|read\|close` | Isolated scratch panes | Real |
-| `start` | Start Nexus for selected projects | Real: opens a live Nexus pane through `mv-engine::fleet_start`, and `--reseed` on an already-open project now re-points its live session (dialog/blocked detection, agent-identity-by-name matching, retry-with-probe landing confirmation) (see `commands::start`'s own module doc for what is not yet ported to full Python parity: the project-level concurrency lock, the Claude deny-list launch wrapper, the dashboard tab, the per-role dispatch-availability table, and Python's exact agent-naming scheme) |
+| `start` | Start Nexus for selected projects | Real: opens a live Nexus pane through `mv-engine::fleet_start`, and `--reseed` on an already-open project now re-points its live session (dialog/blocked detection, agent-identity-by-name matching, retry-with-probe landing confirmation). Also ported: the project-level concurrency lock around check-then-create, the Claude deny-list launch wrapper (`mv-engine::trust::claude_orchestrator_launch`), the `--dashboard` tab, the seed's per-role dispatch-availability table (each configured chain walked through the same selector a real dispatch uses), and Python's agent-naming budget (with the current `nexu` role code; a lookup also matches Python's `orch` panes) (`commands::start`'s own module doc) |
 | `down` | Halt dispatch, ask each project's Nexus to wrap, then close its workspace | Real, Rust-only: thin CLI orchestration over `halt on` (reason prefixed `fleet down: `), a wrap prompt delivered to each open project's live Nexus through the same `deliver_prompt_to` path `start --reseed` uses, and a poll of `.multiverse/passdown.state` until it reads `wrapped` behind a non-empty `.multiverse/PASSDOWN.md`. Closes a wrapped workspace only once every live agent in it — not only the Nexus — is idle or done. Never runs `docker`/`compose`/`sync-public`, never commits or merges, never passes `--force` to a close; a project with no open Nexus is skipped with a warning, never started as a side effect (see `commands::lifecycle`'s own module doc) |
 | `up` | Start project Nexus sessions and clear a halt `down` set | Real, Rust-only: starts every targeted project in-process through `start`'s own launch path (so a pending PASSDOWN resumes through the seed resume hook in `mv-engine::nexus_seed`), waits on whichever projects were pending/wrapped before the call until their sidecar reads `up`, then clears the fleet halt only when its reason still carries the exact `fleet down: ` prefix `down` wrote — never a `maintenance` halt or any other operator-set reason (see `commands::lifecycle`'s own module doc) |
 | `projects` | List configured projects | Real |
 | `stop` | Stop project sessions | Real |
 | `add` | Register an existing project | Real (plain-text append, not yet through `mv-config::edit`) |
-| `new` | Create, register, and start a project | Real for create/register; its final `start` step shares `start`'s scope cuts above |
+| `new` | Create, register, and start a project | Real for create/register; its final step runs `start` in-process |
 | `onboard` | Interactive first-run setup | Real, Rust-only: writes `config.toml` from `config.example.toml`, walks vendor seats, offers recommended chains and model tiers, and can register the first project (`commands::onboard`'s own module doc). `--non-interactive` applies those defaults; `--dry-run` prints the plan without writing; a config that already has accounts is left untouched unless `--yes` (or interactive confirmation) |
-| `tasks` | Inspect or update project tasks | Real for listing/reconcile/`--close-stranded`/`--reclaimable`/`--supersede`/`--acknowledge` (each a dry run by default, `--yes` to write); Python's unattended, lease-expiry-gated auto-supersede pass (`converge_stale`) is not ported anywhere in this workspace (`commands::tasks`'s own module doc) |
-| `board` | One-shot text board; `--watch` is reserved for the interactive view | Real |
-| `council` | Ask Council; execution requires `--yes` | Real: a missing `--yes` seats the roster and prints it before refusing; `--yes` convenes every seated seat through `mv-engine::council::convene` against `ProcessHerdr` (see `commands::council`'s own module doc for scope cuts: no live `agent list` probe while seating, `accounts prefer` reordering not applied, per-seat result lines not rendered) |
+| `tasks` | Inspect or update project tasks | Real for listing/reconcile/`--close-stranded`/`--reclaimable`/`--supersede`/`--acknowledge` (each a dry run by default, `--yes` to write); the listing also runs Python's `converge_stale` pass through `mv_state::tasks::sweep_project_with_tasks` — auto-supersede first, with no elapsed-time gate, then lease-expire the remaining AWAITING tasks (`commands::tasks`'s own module doc) |
+| `board` | One-shot text board; `--watch` redraws it on an interval as the interactive view | Real |
+| `council` | Ask Council; execution requires `--yes` | Real: a missing `--yes` seats the roster and prints it before refusing; `--yes` convenes every seated seat through `mv-engine::council::convene` against `ProcessHerdr` and prints a per-seat result line before the tally; seating reads one live `agent list` for capped seats' open counts, and `accounts prefer` reorders the council chain (see `commands::council`'s own module doc for the remaining scope cut: no post-start grace-window credit on that open count) |
 | `accounts` | List accounts, or `trip` / `reset` / `limit` / `usage` / `lend` / `prefer` | Real |
 | `seat show` | Inspect an account seat | Real |
 | `worktrees` | Inspect, prune, rescue, restore, or merge task worktrees | Real |
 | `check` | Readiness (exit 0 ready, 3 needs configuration) | Real |
 | `doctor` | Installation prerequisites (exit 0 pass, 1 fail) | Real |
 | `import-python` | Copy a standalone Python install's config and fleet state into this install's config/state directories | Real: copies only, never moves or deletes the source; refuses to overwrite an existing destination file without `--force` |
-| `presence` | Operator presence (exit 2 if unknown) | Real; always reports `unknown` — no idle-probe exists yet |
+| `presence` | Operator presence (exit 2 if unknown) | Real: reads macOS's HID idle timer (`ioreg -c IOHIDSystem`) and reports active/away/unknown with exit 0/1/2; any probe failure, including a non-macOS host, reports `unknown` (`commands::presence`'s own module doc) |
 | `health` | Fleet health | Real |
 | `review-policy` | Effective review policy | Real |
 | `sweep` | Inspect and maintain fleet state | Real |
@@ -145,8 +145,8 @@ Plugin actions in `herdr-plugin.toml` invoke the same binary:
 `multiverse-doctor`, `multiverse-check`, `multiverse-accounts`,
 `multiverse-tasks`, `multiverse-board`, `multiverse-start`,
 `multiverse-workers`, `multiverse-import-python`, and the `dashboard` pane
-(`board --all --watch --read-only`). `multiverse-start` shares `start`'s
-scope cuts above.
+(`board --all --watch --read-only`). `multiverse-start` runs the same
+`start` handler as the CLI.
 `dispatch` and `council` are deliberately absent from the action list.
 See [`docs/install.md`](install.md) for the install path.
 

@@ -514,8 +514,15 @@ pub enum DispatchError {
     #[error("dispatch refused: could not verify fleet halt ({detail})")]
     FleetHaltUnreadable { detail: String },
 
-    /// Starting this batch would exceed `max_concurrent`.
-    #[error("{running} agent(s) already running and max_concurrent is {cap}; nothing was started")]
+    /// Starting this batch would exceed `max_concurrent`. Led by the same
+    /// `workers N/CAP` count `multiverse workers` prints (cards
+    /// `20261122-b-4ad223`, `20261122-b-8a6be8`), so dispatch, council, and
+    /// the `--wait-for-seat` progress line all name the number the panel
+    /// shows rather than a second phrasing of it.
+    #[error(
+        "workers {running}/{cap}: {running} agent(s) already running and max_concurrent is {cap}; \
+         nothing was started"
+    )]
     FleetCapExceeded { running: u32, cap: u32 },
 
     /// Starting this batch would exceed the project's own slot ceiling.
@@ -1599,7 +1606,12 @@ mod tests {
         assert_eq!(polls.get(), 3);
         assert_eq!(sleeper.calls.len(), 2);
         assert_eq!(messages.len(), 2);
-        assert!(messages[0].contains("already running"));
+        assert!(
+            messages[0]
+                .starts_with("waiting for fleet capacity: workers 1/1: 1 agent(s) already running"),
+            "{}",
+            messages[0]
+        );
     }
 
     #[test]
@@ -1632,7 +1644,7 @@ mod tests {
         assert_eq!(*waited_secs, 5.0);
         assert_eq!(
             err.to_string(),
-            "1 agent(s) already running and max_concurrent is 1; nothing was started \
+            "workers 1/1: 1 agent(s) already running and max_concurrent is 1; nothing was started \
              (gave up after waiting 5s with --wait-for-seat)"
         );
     }
@@ -1895,8 +1907,8 @@ mod tests {
         );
         assert_eq!(
             err.to_string(),
-            "12 agent(s) already running and max_concurrent is 10; nothing was started \
-             (gave up after waiting 45s with --wait-for-seat)"
+            "workers 12/10: 12 agent(s) already running and max_concurrent is 10; nothing was \
+             started (gave up after waiting 45s with --wait-for-seat)"
         );
     }
 

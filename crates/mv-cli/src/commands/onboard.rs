@@ -792,20 +792,7 @@ fn collect_seats(
             writeln!(out, "Skipping {}.", vendor.id).map_err(io_fail)?;
             continue;
         }
-        let config_dir = prompt.ask(
-            out,
-            &format!(
-                "{} for {} (absolute; ~ is not expanded)",
-                vendor.config_dir_var, vendor.account
-            ),
-            &default_dir,
-        )?;
-        if !config_dir.starts_with('/') {
-            return Err(Failure::Config(format!(
-                "accounts.{}.config_dir must be an absolute path, got {config_dir:?}",
-                vendor.account
-            )));
-        }
+        let config_dir = ask_config_dir(prompt, home, out, vendor, &default_dir)?;
         writeln!(out, "Would write:").map_err(io_fail)?;
         writeln!(out, "  [accounts.{}]", vendor.account).map_err(io_fail)?;
         writeln!(out, "  kind = {:?}", vendor.kind).map_err(io_fail)?;
@@ -842,6 +829,56 @@ fn collect_seats(
         });
     }
     Ok(())
+}
+
+/// Ask for a seat's config dir, expanding a leading `~` or `~/` against
+/// `home` (never `~user`). An answer that is still not absolute is asked
+/// again, up to [`ATTEMPTS`] times, so one typo does not discard every
+/// earlier answer.
+fn ask_config_dir(
+    prompt: &mut impl Prompt,
+    home: &Path,
+    out: &mut dyn Write,
+    vendor: &Vendor,
+    default_dir: &str,
+) -> Result<String, Failure> {
+    let mut last = String::new();
+    for _ in 0..ATTEMPTS {
+        let answer = prompt.ask(
+            out,
+            &format!(
+                "{} for {} (absolute, or ~/...)",
+                vendor.config_dir_var, vendor.account
+            ),
+            default_dir,
+        )?;
+        let config_dir = expand_home(&answer, home);
+        if config_dir.starts_with('/') {
+            return Ok(config_dir);
+        }
+        writeln!(
+            out,
+            "{config_dir:?} is not an absolute path; start it with / or ~/."
+        )
+        .map_err(io_fail)?;
+        last = config_dir;
+    }
+    Err(Failure::Config(format!(
+        "accounts.{}.config_dir must be an absolute path, got {last:?} ({ATTEMPTS} tries)",
+        vendor.account
+    )))
+}
+
+/// `~` alone or a leading `~/` resolved against `home`; anything else,
+/// including `~user/...`, is returned unchanged.
+fn expand_home(answer: &str, home: &Path) -> String {
+    if answer == "~" {
+        home.display().to_string()
+    } else if let Some(rest) = answer.strip_prefix("~/") {
+        home.join(rest).display().to_string()
+    } else {
+        answer.to_owned()
+    }
 }
 
 fn seat_names(seats: &[SeatPlan]) -> Vec<&'static str> {
@@ -1404,9 +1441,11 @@ fn recommended_chains(config: &Config) -> (Vec<(Role, Vec<&Account>)>, Option<St
 }
 
 /// The `[projects.<name>.chains]` body onboard prints in its banner and
-/// writes: the ONBOARDING.md §3 set for these seats. `None` when no role
-/// has a seat, which the caller refuses rather than write an empty table.
-fn recommended_chain_lines(config: &Config) -> Option<String> {
+/// writes: the ONBOARDING.md §3 set for these seats. `add` and `new` write
+/// the same body through [`add::register`], so every command that writes a
+/// chain table agrees. `None` when no role has a seat, which the caller
+/// refuses rather than write an empty table.
+pub(crate) fn recommended_chain_lines(config: &Config) -> Option<String> {
     let mut lines = vec![format!("# Recommended set: {CHAIN_RULES}.")];
     let mut has_chain = false;
     if config.roles.contains_key(&Role::Nexus) {
@@ -2157,6 +2196,83 @@ mod tests {
             true,
         );
         assert_eq!(result.unwrap_err().code(), NEEDS_CONFIG);
+        assert!(!config.exists());
+    }
+
+    fn config_dir_of(config: &Path, account: &str) -> String {
+        let doc: DocumentMut = fs::read_to_string(config).unwrap().parse().unwrap();
+        doc["accounts"][account]["config_dir"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    // Card 94c293: a leading `~/` in a config_dir answer is expanded
+    // against HOME, not refused.
+    #[test]
+    fn config_dir_answer_expands_a_leading_tilde() {
+        let env = Env::new();
+        let config = env.config_path();
+        let (result, out) = run_full(
+            &["onboard", "--config", config.to_str().unwrap()],
+            &format!("\n~/.claude\n{}n\n", "\n".repeat(16)),
+            true,
+        );
+        result.unwrap_or_else(|error| panic!("{error}\n{out}"));
+        let home = env.dir.path().join("home");
+        assert_eq!(
+            config_dir_of(&config, "claude-personal"),
+            home.join(".claude").display().to_string()
+        );
+        assert_eq!(expand_home("~", &home), home.display().to_string());
+        assert_eq!(expand_home("~user/x", &home), "~user/x");
+        assert_eq!(expand_home("/abs", &home), "/abs");
+    }
+
+    // Card 94c293: a relative config_dir answer is asked again, keeping
+    // every earlier answer.
+    #[test]
+    fn relative_config_dir_answer_is_asked_again() {
+        let env = Env::new();
+        let config = env.config_path();
+        let (result, out) = run_full(
+            &["onboard", "--config", config.to_str().unwrap()],
+            &format!(
+                "\n/abs/claude\n\n\nrelative\n/abs/codex\n{}n\n",
+                "\n".repeat(13)
+            ),
+            true,
+        );
+        result.unwrap_or_else(|error| panic!("{error}\n{out}"));
+        assert!(
+            out.contains("\"relative\" is not an absolute path"),
+            "{out}"
+        );
+        assert_eq!(out.matches("CODEX_HOME for chatgpt-personal").count(), 2);
+        assert_eq!(config_dir_of(&config, "claude-personal"), "/abs/claude");
+        assert_eq!(config_dir_of(&config, "chatgpt-personal"), "/abs/codex");
+    }
+
+    // Card 94c293: the re-ask is bounded; after ATTEMPTS relative answers
+    // onboard still stops with the config failure and writes nothing.
+    #[test]
+    fn relative_config_dir_answers_give_up_after_the_bound() {
+        let env = Env::new();
+        let config = env.config_path();
+        let (result, out) = run_full(
+            &["onboard", "--config", config.to_str().unwrap()],
+            "\nrel1\nrel2\nrel3\n/abs/claude\n",
+            true,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        let message = err.to_string();
+        assert!(message.contains("must be an absolute path"), "{message}");
+        assert!(
+            message.contains(&format!("({ATTEMPTS} tries)")),
+            "{message}"
+        );
+        assert_eq!(out.matches("is not an absolute path").count(), ATTEMPTS);
         assert!(!config.exists());
     }
 

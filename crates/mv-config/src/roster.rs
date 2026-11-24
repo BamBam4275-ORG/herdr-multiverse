@@ -39,10 +39,23 @@ pub struct RosterOverride {
 /// Loads `<project>/.multiverse/roster.toml`, or `Ok(None)` if the
 /// project has no local override at all — distinct from a present but
 /// empty `[chains]` table, which parses to `Some` with an empty map.
+///
+/// A roster this process may not read is also `Ok(None)`: it cannot be
+/// applied anyway, and a sandboxed Codex lane is denied every other
+/// project's `.multiverse` while each config load reads every configured
+/// project's roster (card `20261122-b-9b2612`). The cost is that a
+/// mis-permissioned roster is ignored silently, for the Nexus too.
 pub fn load_roster(path: &Path) -> Result<Option<RosterOverride>, ConfigError> {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None)
+        }
         Err(e) => {
             return Err(ConfigError::at(
                 path,
@@ -286,6 +299,23 @@ critic = ["claude-work"]
         let dir = tempdir().unwrap();
         let path = dir.path().join("roster.toml");
         assert_eq!(load_roster(&path).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_roster_file_is_none_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("roster.toml");
+        fs::write(&path, "[chains]\ncritic = [\"grok-work\"]\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_to_string(&path).is_ok() {
+            // Running as root: mode 000 does not stop the read.
+            return;
+        }
+        assert_eq!(load_roster(&path).unwrap(), None);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[test]

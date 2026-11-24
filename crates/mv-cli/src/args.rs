@@ -433,7 +433,7 @@ fn board() -> Command {
             value(
                 "color",
                 "{always,auto,never}",
-                "When to emit ANSI color (default auto: only a confirmed color terminal; inside a Herdr pane auto is off)",
+                "When to emit ANSI color (default auto: only a confirmed color terminal, including a Herdr pane)",
             )
             .value_parser(["always", "auto", "never"])
             .default_value("auto"),

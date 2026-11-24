@@ -1205,8 +1205,8 @@ fn list(
             probe_blocking_prompt(root, row, args, agents, config, live.as_deref());
         }
     }
-    if !read_only {
-        if explicit_reconcile {
+    if explicit_reconcile {
+        if !read_only {
             reconcile_and_report(
                 root,
                 project_name,
@@ -1217,6 +1217,9 @@ fn list(
                 live.as_deref(),
             );
         }
+        redeliver_trust_dialogs_and_report(root, args, config, live.as_deref(), !read_only);
+    }
+    if !read_only {
         if args.get_flag("close-stranded") {
             close_stranded_and_report(root, &rows, args, agents, live.as_deref());
         }
@@ -1482,6 +1485,10 @@ fn reclaimable_and_report(
 /// pane is closed (or, previewing, would be) or already gone, so the lane
 /// is dead and [`super::worktrees::leftover_protected`]'s short list
 /// applies — a `zsh -c` left behind is ended like the `tail -f` beside it.
+/// Card `20261124-b-8b4bba`: an `ssh` there is ended only when `--merge`'s
+/// own classifier calls it a mux master or `-W` proxy
+/// ([`super::worktrees::ssh_never_reaped`]); an interactive session or a
+/// plain remote command is named and left alone.
 /// `--yes` reaps after its own close whether or not `--reap` was given;
 /// `explicit` (`--reap`) only decides whether a failed process probe is
 /// worth a warning line, so a plain `--reclaimable` prints nothing new
@@ -1504,32 +1511,43 @@ fn reap_lane_notes(
     if !lane_path.is_dir() {
         return Vec::new();
     }
-    let Some(snapshot) = mv_engine::dockerreport::process_cwds() else {
+    let Some(snapshot) = lane_process_table() else {
         return if explicit {
             vec!["      warning: process-cwd probe unknown".to_string()]
         } else {
             Vec::new()
         };
     };
-    let mut notes = Vec::new();
-    for process in mv_engine::dockerreport::processes_under(&lane_path, &snapshot) {
-        let label = mv_engine::dockerreport::process_label(&process);
-        if super::worktrees::leftover_protected(&process, ancestors) {
-            notes.push(format!(
-                "      lane process {label} (protected, never reaped)"
-            ));
-        } else if apply {
-            notes.push(format!("      reaping {label}"));
-            let outcome = super::worktrees::end_leftover(&process);
-            notes.push(format!(
-                "        {}",
-                super::worktrees::reap_outcome_text(outcome)
-            ));
-        } else {
-            notes.push(format!("      would reap {label}"));
-        }
-    }
-    notes
+    let (notes, _) = super::worktrees::reap_lane_notes(
+        &lane_path,
+        Some(&snapshot),
+        true,
+        true,
+        !apply,
+        ancestors,
+    );
+    notes.into_iter().map(|note| format!("  {note}")).collect()
+}
+
+// Card `20261123-b-c2b3f1`: the process table `reap_lane_notes` reads
+// under test — empty unless a test injects rows naming its own spawned
+// child. The real host-wide `ps`/`lsof` probe timed out on a loaded host
+// ("process-cwd probe unknown") and nothing was reaped, so no test here
+// runs it. A thread-local, like `board_data`'s probe counters, so parallel
+// `#[test]` functions never see each other's tables.
+#[cfg(test)]
+thread_local! {
+    static LANE_PROCESS_TABLE: std::cell::RefCell<Vec<mv_engine::dockerreport::ProcessCwd>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One [`mv_engine::dockerreport::process_cwds`] snapshot — under test,
+/// the table this thread injected instead.
+fn lane_process_table() -> Option<Vec<mv_engine::dockerreport::ProcessCwd>> {
+    #[cfg(test)]
+    return Some(LANE_PROCESS_TABLE.with(|table| table.borrow().clone()));
+    #[cfg(not(test))]
+    mv_engine::dockerreport::process_cwds()
 }
 
 /// `--reconcile`'s own write leg, run after the listing above has already
@@ -1558,6 +1576,35 @@ fn reclaim_pane_is_safe(
         return false;
     }
     current.status.is_some_and(AgentState::is_ready_for_input)
+}
+
+/// Card `20261122-b-19f279`: `tasks --reconcile` (and `--read-only`)
+/// re-delivers a brief that dispatch never sent because the pane was
+/// still on a trust dialog. Write mode actually sends; read-only reports
+/// "would re-deliver".
+fn redeliver_trust_dialogs_and_report(
+    root: &Path,
+    args: &ArgMatches,
+    config: Option<&mv_config::load::Config>,
+    live: Option<&[LiveAgentStatus]>,
+    apply: bool,
+) {
+    let tasks = mv_state::tasks::sweep_tasks(root);
+    let only_task = args.get_one::<String>("task").map(String::as_str);
+    let mut herdr = mv_engine::runner::ProcessHerdr;
+    let actions = super::sweep::redeliver_cleared_trust_dialogs(
+        root,
+        &tasks,
+        live,
+        config,
+        apply,
+        only_task,
+        &mut herdr,
+        &mv_engine::runner::Timing::default(),
+    );
+    for note in super::sweep::trust_redeliver_notes(&actions, !apply) {
+        println!("  {note}");
+    }
 }
 
 fn reconcile_and_report(
@@ -3398,6 +3445,7 @@ mod tests {
         );
         let lane = init_clean_lane(&root.join(".multiverse/worktrees").join(task_id));
         let mut child = LaneChild::sleep_in(&lane);
+        inject_lane_process(&lane, &child);
 
         let args = matches(&["tasks", "--reclaimable", "--reap"]);
         let mut agents = FakeAgents::new(&["w1:p1"]);
@@ -3439,6 +3487,7 @@ mod tests {
         );
         let lane = init_clean_lane(&root.join(".multiverse/worktrees").join(task_id));
         let mut child = LaneChild::sleep_in(&lane);
+        inject_lane_process(&lane, &child);
 
         let args = matches(&["tasks", "--reclaimable", "--yes", "--reap"]);
         let mut agents = FakeAgents::new(&["w1:p1"])
@@ -3456,26 +3505,12 @@ mod tests {
         );
     }
 
-    /// Whether this host's process cwd probe can see `pid` with its cwd in
-    /// `lane` — `false`, after printing why, where it cannot (a sandbox
-    /// hiding `lsof`/`/proc`), so a test needing it skips rather than fails.
-    fn probe_sees(lane: &Path, pid: u32) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let seen = mv_engine::dockerreport::process_cwds().is_some_and(|processes| {
-                mv_engine::dockerreport::processes_under(lane, &processes)
-                    .iter()
-                    .any(|process| process.pid == pid)
-            });
-            if seen {
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                eprintln!("skipped: this host's process cwd probe cannot see spawned pid {pid}");
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+    /// Makes `child`, `sleep` with its cwd in `lane`, the one process
+    /// `reap_lane_notes` sees on this test's thread (card
+    /// `20261123-b-c2b3f1`) — the real host-wide probe never runs here.
+    fn inject_lane_process(lane: &Path, child: &LaneChild) {
+        let row = child.row(lane, "sleep");
+        super::LANE_PROCESS_TABLE.with(|table| *table.borrow_mut() = vec![row]);
     }
 
     fn recorded_done_lane(root: &Path, task_id: &str) -> PathBuf {
@@ -3508,9 +3543,7 @@ mod tests {
         let task_id = "20261101-fixer-hhhhhh";
         let lane = recorded_done_lane(&root, task_id);
         let mut child = LaneChild::sleep_in(&lane);
-        if !probe_sees(&lane, child.id()) {
-            return;
-        }
+        inject_lane_process(&lane, &child);
 
         let args = matches(&["tasks", "--reclaimable", "--yes"]);
         let mut agents = FakeAgents::new(&["w1:p1"])
@@ -3533,6 +3566,7 @@ mod tests {
         let task_id = "20261101-fixer-iiiiii";
         let lane = recorded_done_lane(&root, task_id);
         let mut child = LaneChild::sleep_in(&lane);
+        inject_lane_process(&lane, &child);
 
         let args = matches(&["tasks", "--reclaimable"]);
         let mut agents = FakeAgents::new(&["w1:p1"]);
@@ -3552,9 +3586,7 @@ mod tests {
         let task_id = "20261101-fixer-jjjjjj";
         let lane = recorded_done_lane(&root, task_id);
         let mut child = LaneChild::sleep_in(&lane);
-        if !probe_sees(&lane, child.id()) {
-            return;
-        }
+        inject_lane_process(&lane, &child);
 
         let args = matches(&["tasks", "--reclaimable", "--reap", "--yes"]);
         let mut agents = FakeAgents::new(&["w9:p9"]);
@@ -3562,6 +3594,76 @@ mod tests {
         assert!(
             child.signalled_within(30).is_some(),
             "--reap --yes must end a stale lane's leftover"
+        );
+    }
+
+    /// Card `20261124-b-8b4bba` proof: `--reclaimable --reap --yes` on a
+    /// dead lane uses `--merge`'s own ssh classifier and ender. The
+    /// snapshot shows each of three ssh processes only as `ssh` (macOS's
+    /// `comm=`); their full command lines say a `docker --context`
+    /// ControlMaster, a `-W` proxy, and an interactive session. The master
+    /// is asked to `-O exit` (argv recorded, never run) and SIGTERMed, the
+    /// proxy SIGTERMed, and the interactive ssh is named and never
+    /// signaled.
+    #[test]
+    fn reclaimable_reap_ends_ssh_mux_and_w_proxy_but_never_an_interactive_ssh() {
+        use crate::commands::worktrees::{LEFTOVER_ARGS, SSH_MUX_EXITS};
+        let root = temp_dir("reclaimable-reap-ssh");
+        let task_id = "20261101-fixer-kkkkkk";
+        let lane = recorded_done_lane(&root, task_id);
+        let mut master = LaneChild::sleep_in(&lane);
+        let mut proxy = LaneChild::sleep_in(&lane);
+        let mut session = LaneChild::sleep_in(&lane);
+        let rows = vec![
+            master.row(&lane, "ssh"),
+            proxy.row(&lane, "ssh"),
+            session.row(&lane, "ssh"),
+        ];
+        super::LANE_PROCESS_TABLE.with(|table| *table.borrow_mut() = rows);
+        LEFTOVER_ARGS.with(|args| {
+            let mut args = args.borrow_mut();
+            args.insert(
+                master.id(),
+                "ssh -o ControlMaster=auto -o ControlPath=/tmp/cm-kkkkkk -o \
+                 ControlPersist=15m -- host docker system dial-stdio"
+                    .to_string(),
+            );
+            args.insert(proxy.id(), "ssh -W [10.0.0.5]:22 jump".to_string());
+            args.insert(session.id(), "ssh build-host".to_string());
+        });
+        SSH_MUX_EXITS.with(|exits| exits.borrow_mut().clear());
+
+        let args = matches(&["tasks", "--reclaimable", "--reap", "--yes"]);
+        let mut agents = FakeAgents::new(&["w9:p9"]);
+        assert!(list(&root, None, &args, &mut agents, None).is_ok());
+        assert!(
+            master.signalled_within(30).is_some(),
+            "the mux master must be ended"
+        );
+        assert!(
+            proxy.signalled_within(30).is_some(),
+            "the -W proxy must be ended"
+        );
+        assert!(
+            session.not_signalled(),
+            "an interactive ssh must never be signaled"
+        );
+        let exits = SSH_MUX_EXITS.with(|exits| exits.borrow().clone());
+        assert_eq!(
+            exits,
+            vec![[
+                "ssh",
+                "-F",
+                "/dev/null",
+                "-S",
+                "/tmp/cm-kkkkkk",
+                "-O",
+                "exit",
+                "mux"
+            ]
+            .map(str::to_string)
+            .to_vec()],
+            "only the master is asked to -O exit"
         );
     }
 

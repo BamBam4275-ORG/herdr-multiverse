@@ -9,6 +9,164 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-11-24
+
+### Changed
+
+- CLI: `multiverse add` and `multiverse new` now write the same
+  recommended chain set as `onboard`, replacing the Python CLI's
+  vendor-family order: Artisan leads off Builder's vendor, Scout and
+  Archivist lead on the cheap seat, local seats appear only last in Scout
+  and Archivist, `roles_allowed` and `lend_interactive_to_workers` are
+  honoured, and Seer is no longer moved off Critic's lead. This is an
+  intentional break from Python parity: chains written by `add`/`new`
+  differ from what the Python CLI wrote for the same seats.
+  `docs/ONBOARDING.md` now says that `add`, `new` and `onboard` write
+  identical chains.
+- CLI: `multiverse check` now links its missing-gitleaks note and its
+  "NOT inside a Herdr pane" warning to `docs/ONBOARDING.md#gitleaks` and
+  `#outside-a-herdr-pane`, like its other notes and warnings.
+- CLI: every fleet-cap refusal now leads with the `workers N/CAP` count
+  `multiverse workers` prints — `council`'s own refusal and the
+  `--wait-for-seat` "waiting for fleet capacity:" progress line as well as
+  `dispatch`, which already did. All three now share one message, so they
+  cannot drift apart again.
+- Docs: `docs/architecture.md`'s commands table no longer lists ported
+  features as missing. `start` names the concurrency lock, Claude deny-list
+  launch wrapper, dashboard tab, seed dispatch-availability table and
+  agent-naming budget as ported; `dispatch`, `council`, `tasks`, `board`,
+  `presence` and `new` rows now match their command modules.
+
+### Fixed
+
+- CLI: `tasks --reconcile` and `sweep` now re-deliver a dispatch brief
+  that never landed because the pane was still on a folder-trust dialog
+  when readiness ran out. Once a later pass finds that AWAITING task's
+  pane idle at a composer (evidence still `needs-attention:trust-dialog`,
+  no `event=started`), the brief is sent once and `event=started` is
+  appended. A read-only / `--dry-run` pass reports `would re-deliver` and
+  sends nothing.
+- CLI: `worktrees --prune` now treats an existing
+  `refs/multiverse/archive/<task>` that already holds exactly the branch
+  tip as archive authority, alongside patch-id and a Scout/Seer `retire`
+  sidecar: the lane is removed and its branch retired, reported
+  "archived at <sha>", with the ref kept. An archive ref at any other
+  commit keeps the lane, naming both commits. A lane whose branch was
+  already deleted no longer fails with git's "Needed a single
+  revision": after the usual checks against the checkout's own last
+  commit (which must still be on some ref) its state is rescued, the
+  worktree removed, and the branch reported "branch already retired",
+  without `--force`.
+- `council --yes` no longer seats councillors past `max_concurrent` while
+  `multiverse workers` reads the fleet as full. Convene admission now asks
+  Herdr for a fresh listing under the fleet lock every time, as dispatch
+  admission does, so a live worker pane with no task history holds its
+  slot. Before, admission skipped the listing whenever its cheaper count
+  from task history had room. If Herdr cannot be asked, every unrecorded
+  worker lane still counts.
+- Codex lanes: the `fleet` permission profile isolates a lane more
+  tightly.
+  - Each level beside the worktree is now denied with complement globs
+    instead of a list of the entries that existed at launch, so a later
+    lane's worktree, a new sibling project, or a new file under the
+    project's `.multiverse` is denied too. A level whose path or kept
+    names fall outside `[A-Za-z0-9._-]` still uses the launch-time list.
+  - A writer lane's `<common>/.git/worktrees` is narrowed to `read`, so a
+    later lane's gitdir is not writable.
+  - A lane can no longer write what git reads as configuration: the
+    common gitdir's `config`, `config.worktree`, `info` and `modules`, and
+    the lane gitdir's `config.worktree`, are now `read` beneath the
+    gitdir's `write`. Before this, a lane could set `core.hooksPath` or
+    `core.fsmonitor` and have it run unsandboxed later in the main
+    checkout. Lane commit, rebase and fetch still work; which refs a
+    lane may write is narrowed further below.
+  - Exact `deny` keys whose path contains `*`, `?`, `[` or `]` are now
+    backslash-escaped, because Codex reads such keys as globs and left
+    them readable. A `read` or `write` grant on such a path cannot be
+    expressed to Codex at all, so the launch is now refused with a clear
+    error instead.
+  - Lanes can now read the project's `roster.toml` and `.venv`, keep
+    `.tmp*` sidecar temp files, and keep `~/.config`/`~/.local` when the
+    project sits directly in `$HOME`. An unreadable `roster.toml` is
+    treated as absent, so a denied sibling project's roster no longer
+    breaks every lane-side `multiverse` call.
+- Worktrees: on macOS, the live-cwd check behind `worktrees --prune`,
+  `--merge`, `adopt` and every other lane removal is more careful.
+  One host-wide `lsof` pass that lists nothing is no longer taken as proof
+  that no process is using the lane: when that pass names no holder, a
+  second pass rechecks every pid `ps` lists, and the lane is removed only
+  when both passes agree. An `lsof` warning on stderr, partial output (a
+  process with no cwd, a cut-off line, or a pass that misses this process
+  itself), or a holder found only by the recheck now keeps the lane and
+  gives the reason. Each `lsof`/`ps` call is also bounded by a
+  deadline; a hung probe is killed and treated as unknown, so the command
+  refuses or keeps the lane with a timeout reason instead of holding the
+  fleet and project locks forever. A loaded host had seen `--prune`
+  remove a lane while a live process was still using it as its cwd.
+- Worktrees: on macOS, the per-pid `lsof` recheck of a lane's live-process
+  cwd now covers only this user's own pids, skips host/port/login lookups,
+  and gets a deadline that scales with its pid count (30ms each, 10–20s)
+  instead of a flat 10s, so a loaded host no longer refuses with "per-pid
+  lsof recheck timed out". Fail-closed rules are unchanged.
+- `onboard`: a `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GROK_HOME` answer
+  starting with `~` or `~/` is now expanded against `HOME` (`~user` is
+  not), and an answer that is still not absolute is asked again, up to
+  three tries, instead of ending the run with exit 3 and discarding every
+  earlier answer. After the third unusable answer onboard still stops with
+  exit 3 and writes nothing.
+- Dispatch: if a pane's agent never starts — no `agent list` entry, a
+  blank pane for the whole readiness wait, or (for a command-routed seat)
+  `Herdr never detected an agent` — the dispatch closes that pane and
+  retries once in a fresh one. A second miss is recorded
+  `failed-to-start` with the new `reason=never-started`. A trust dialog, a
+  busy agent, a brief that never submitted, a bad command or a spawn
+  failure is still not retried. Readiness and prompt budgets for
+  `dispatch` and `council` now stretch with the host's 1-minute load per
+  CPU, up to 3x.
+- Codex fleet permissions keep the common Git directory read-only and grant
+  writers only shared objects, their private worktree metadata, and their own
+  `multiverse/<task>` branch ref, reflog, and lock files. Other branches, tags,
+  remote-tracking refs, `packed-refs`, and the main checkout's metadata cannot
+  be rewritten, including refs created after launch. A reader, detached lane,
+  or lane on a different branch gets no shared ref writes. Nested refs cannot
+  be created through the task ref's file grant. Updating a packed task ref
+  writes a loose ref; packing/deleting packed refs remains an outside-lane
+  operation. Fetch with `--no-tags --refmap= <remote> <branch>` writes only
+  objects and the private `FETCH_HEAD`.
+- State: on macOS the host-wide `lsof` cwd pass behind `prune`/`merge`/`adopt`
+  now reads only this user's processes (`lsof -u <uid>`, still with no
+  name/port/login lookups) and shares the per-pid recheck's pid-scaled
+  deadline (30ms per same-uid pid, clamped to 10–20s) instead of a flat 10s,
+  so it no longer fails closed with "host-wide lsof timed out" on an ordinary
+  busy host. `ps` now runs first so its pid count sizes both passes;
+  fail-closed behavior is unchanged.
+- CLI: `worktrees --merge` now ends a lane's leftover ssh ControlMaster
+  mux master (`-M`, `ControlMaster=yes|auto` with a ControlPath, or the
+  `[mux]` title) and `ssh -W host:port` proxy, the processes a
+  `docker --context` over ssh leaves in the lane cwd, whether or not they
+  are orphaned or the pane is gone. Before, the merge refused "lane has a
+  live process cwd" for the whole `ControlPersist` window. A master gets
+  `ssh -O exit -S <socket>` and then SIGTERM; a proxy gets SIGTERM.
+  `tasks --reclaimable` reap uses the same ssh classifier and ender: it
+  ends a master or proxy in a dead lane, and it now names an interactive
+  ssh or a plain remote command there and never signals it.
+- CLI: `worktrees --prune --reap` now leaves interactive and plain-command SSH
+  sessions alone, naming their pid and command as kept holders. Prune and
+  `tasks --reclaimable` share the same reaper, which still ends SSH mux masters
+  and `-W` proxies in dead lanes.
+- Dispatch: a command-routed seat no longer types its multi-KB launch line
+  (the Codex fleet permission table included) into the pane, which Herdr
+  refused once the terminal was in canonical mode with a 1024-byte line
+  limit. The line is written byte-for-byte to the task's `launch.sh`
+  (mode 0700) and `pane run` sources it with a short `cd … && . …` line.
+  Every `pane run` caller now refuses a line of 1024 bytes or more with a
+  clear error instead of relaying Herdr's retry advice.
+- Board: `board --color auto` now colors inside a Herdr pane when the
+  pane's `TERM`/`COLORTERM` confirm a color terminal, instead of always
+  staying off there. `NO_COLOR` and `--no-color` still win.
+- Board: `board --watch` turns the board's SGR color codes into ratatui
+  cell styles instead of drawing them as literal `[92m` / `[0m` text.
+
 ## [0.1.17] - 2026-11-23
 
 ### Added
@@ -1658,6 +1816,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.18]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.18
 [0.1.17]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.17
 [0.1.16]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.16
 [0.1.15]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.15
