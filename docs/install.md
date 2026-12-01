@@ -198,6 +198,68 @@ pane is caught by the same generic blocked/dialog detection
 patterns) as a trust dialog, so expect to dismiss it by hand once per
 seat the same way.
 
+### Upgrade to the latest release
+
+Because `plugin update` re-fetches the tag you installed, it never moves
+you to a newer release. To upgrade, look up the latest tag and reinstall
+with it. With the GitHub CLI:
+
+```sh
+TAG=$(gh release view -R BamBam4275/herdr-multiverse --json tagName -q .tagName)
+echo "$TAG"
+```
+
+Without `gh`, read the newest tag from the
+[releases page](https://github.com/BamBam4275/herdr-multiverse/releases),
+or list the repository's release tags and keep the highest one:
+
+```sh
+TAG=$(git ls-remote --tags --refs https://github.com/BamBam4275/herdr-multiverse.git 'v*' |
+  sed -n 's|.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' |
+  sort -t . -k 1.2,1n -k 2,2n -k 3,3n | tail -n 1)
+echo "$TAG"
+```
+
+The `git ls-remote` form skips pre-release tags, but it can also see a tag
+whose release is still being built. If the install below cannot download
+the release archive, wait for that tag to appear on the releases page
+before retrying. Reinstall from that tag, then check the version:
+
+```sh
+herdr plugin install BamBam4275/herdr-multiverse --ref "$TAG" --yes
+multiverse --version
+```
+
+`multiverse --version` prints `multiverse X.Y.Z`; it should match the tag
+without its leading `v`. Plugin actions always run the binary inside the
+new install. A bare `multiverse` on your shell's `PATH` can be a symlink
+or copy you made earlier, and it keeps pointing at the old install. Each
+reinstall can resolve to a different install directory. If the version
+is still old, find out what your shell runs:
+
+```sh
+command -v multiverse
+ls -l "$(command -v multiverse)"
+```
+
+If that entry is a symlink into an older install's `bin/multiverse`,
+re-point it at the new install's `bin/multiverse`. Set `NEW_ROOT` to the
+new install's checkout directory, as reported for the plugin by
+`herdr plugin list --plugin multiverse --json`:
+
+```sh
+NEW_ROOT=/path/to/new/install
+ln -sf "$NEW_ROOT/bin/multiverse" "$(command -v multiverse)"
+multiverse --version
+```
+
+If the entry is a copy you made, replace it the same way. If it is an
+older install's own `bin/multiverse`, reached through a `PATH` entry,
+change that `PATH` entry in your shell profile to `$NEW_ROOT/bin` rather
+than overwriting a file inside the old install. Then stop active work and
+reseed project Nexus sessions as described above, so they pick up the new
+invocation.
+
 ### Fleet down / up
 
 `multiverse down [projects...]` and `multiverse up [projects...]` pause and

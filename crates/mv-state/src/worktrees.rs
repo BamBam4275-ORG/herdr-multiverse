@@ -575,10 +575,20 @@ pub(crate) fn guarded_path(root: &Path, relative: &Path, missing: bool) -> Resul
             }
             Ok(_) => (),
             Err(e) if missing && e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(io_at(&path, e)),
         }
     }
     Ok(path)
+}
+
+/// `error`, with `path` named in its message and its `kind` kept — a bare
+/// "No such file or directory (os error 2)" never says which file a caller
+/// should go and look for (card `20261124-b-458d3f`).
+fn io_at(path: &Path, error: io::Error) -> WorktreeError {
+    WorktreeError::Io(io::Error::new(
+        error.kind(),
+        format!("{}: {error}", path.display()),
+    ))
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
@@ -3078,7 +3088,25 @@ impl Worktrees {
                 )));
             }
             if status.trim() == "done" {
-                let result = read_regular(root, &relative.with_file_name("result.md"))?;
+                // Card `20261124-b-458d3f`: a missing `result.md` is an
+                // absent optional file, not an I/O failure — a failed-to-
+                // start lane whose `done` status outlived its result used to
+                // be kept on a bare "No such file or directory", even with
+                // `force`. Absence gets the same pass a missing status file
+                // does (`force`, or a terminal outcome the routing log
+                // already recorded); otherwise the refusal names the path.
+                let result_relative = relative.with_file_name("result.md");
+                let result_path = guarded_path(root, &result_relative, true)?;
+                if !result_path.try_exists()? {
+                    if force || has_terminal_outcome_in(task_records, &task) {
+                        continue;
+                    }
+                    return Err(WorktreeError::Refused(format!(
+                        "{task}'s status is done but {} is missing",
+                        result_path.display()
+                    )));
+                }
+                let result = read_regular(root, &result_relative)?;
                 if result.trim().is_empty() {
                     return Err(WorktreeError::Refused(format!("empty result for {task}")));
                 }
@@ -5592,7 +5620,7 @@ fn recorded_task_outcomes_in(
 /// `symlink_metadata` call alone.
 pub(crate) fn read_regular(root: &Path, relative: &Path) -> Result<String> {
     let path = guarded_path(root, relative, false)?;
-    let before = fs::symlink_metadata(&path)?;
+    let before = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
     // Task artifacts are bounded; the append-only ledger grows with history.
     let limit = if relative == Path::new(".multiverse/routing.log") {
         u64::MAX
@@ -5604,9 +5632,9 @@ pub(crate) fn read_regular(root: &Path, relative: &Path) -> Result<String> {
             "expected a regular, unlinked file".into(),
         ));
     }
-    let file = File::open(&path)?;
+    let file = File::open(&path).map_err(|e| io_at(&path, e))?;
     let opened = file.metadata()?;
-    let after = fs::symlink_metadata(&path)?;
+    let after = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
     // Re-check identity after opening: the first stat and the open are two
     // separate syscalls, so the path could have been unlinked and
     // recreated (same name, different file) in between. Comparing the
@@ -6475,6 +6503,9 @@ fn recheck_lsof(base: Duration, pids: &[u32]) -> (Vec<String>, Duration) {
 /// The pids in `ps -o pid=,uid=` output whose uid is `own`'s own, read
 /// from `own`'s own row. No row for `own`, or a row that does not parse,
 /// is an error — a partial process list is unknown, never a shorter one.
+/// A uid is read as signed: macOS `ps` prints `nobody` as -2, a readable
+/// row of another user that is skipped like any other (card
+/// `20261130-b-6a6549`).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn same_uid_pids(ps: &str, own: u32) -> io::Result<SameUidPids> {
     let mut rows = Vec::new();
@@ -6482,7 +6513,7 @@ fn same_uid_pids(ps: &str, own: u32) -> io::Result<SameUidPids> {
         let mut fields = line.split_whitespace();
         let (Some(Ok(pid)), Some(Ok(uid)), None) = (
             fields.next().map(str::parse::<u32>),
-            fields.next().map(str::parse::<u32>),
+            fields.next().map(str::parse::<i64>),
             fields.next(),
         ) else {
             return Err(io::Error::other(format!(
@@ -6496,11 +6527,16 @@ fn same_uid_pids(ps: &str, own: u32) -> io::Result<SameUidPids> {
             "ps did not list this process itself (pid {own})"
         )));
     };
+    let Ok(uid) = u32::try_from(own_uid) else {
+        return Err(io::Error::other(format!(
+            "ps listed an unreadable uid {own_uid} for this process itself"
+        )));
+    };
     Ok(SameUidPids {
-        uid: own_uid,
+        uid,
         pids: rows
             .into_iter()
-            .filter(|(_, uid)| *uid == own_uid)
+            .filter(|(_, row_uid)| *row_uid == own_uid)
             .map(|(pid, _)| pid)
             .collect(),
     })
@@ -7449,6 +7485,123 @@ pub(crate) mod tests {
             matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("ignored"))
         );
         assert!(lane.path.exists());
+    }
+
+    /// Card `20261124-b-458d3f`: a clean, failed-to-start lane whose `done`
+    /// status outlived its `result.md` — in the lane's own copy or, after
+    /// `--rescue`, the project's — was kept on a bare "No such file or
+    /// directory (os error 2)" even with `force`, the ENOENT coming from
+    /// `terminal_statuses` reading that missing `result.md`. Without
+    /// `force` (and with nothing in the routing log) it is still kept, but
+    /// the reason names the missing file; with `force` it is removed.
+    #[test]
+    fn prune_treats_a_done_lanes_missing_result_as_absent() {
+        let task = "20261124-builder-458d3f";
+        for rescued in [false, true] {
+            let repo = TempRepo::new();
+            let store = repo.store();
+            let lane = store.create(task, "HEAD").unwrap();
+            let root = if rescued { &repo.0 } else { &lane.path };
+            let task_dir = root.join(".multiverse/tasks").join(task);
+            fs::create_dir_all(&task_dir).unwrap();
+            fs::write(task_dir.join("status"), "done\n").unwrap();
+            let missing = task_dir.join("result.md");
+
+            let kept = store.prune(&mut Observer::idle(), false, false).unwrap();
+            let PruneOutcome::Kept { reason, .. } = &kept[0] else {
+                panic!("rescued={rescued}: expected Kept, got {:?}", kept[0]);
+            };
+            assert!(
+                reason.contains(&missing.display().to_string()) && !reason.contains("os error"),
+                "rescued={rescued}: {reason}"
+            );
+            assert!(lane.path.exists());
+
+            let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+            assert!(
+                matches!(&outcomes[0], PruneOutcome::Removed { .. }),
+                "rescued={rescued}: {:?}",
+                outcomes[0]
+            );
+            assert!(!lane.path.exists());
+        }
+    }
+
+    /// The same missing `result.md` needs no `force` once the routing log
+    /// already records a terminal outcome for the task — the log is the
+    /// authority, exactly as for a missing status file.
+    #[test]
+    fn prune_accepts_a_missing_result_when_the_log_records_an_outcome() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261124-builder-458d3f";
+        let lane = store.create(task, "HEAD").unwrap();
+        let task_dir = lane.path.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("status"), "done\n").unwrap();
+        fs::write(
+            repo.0.join(".multiverse/routing.log"),
+            format!(
+                "2026-11-24T07:00:00Z\tevent=dispatch\ttask={task}\tbranch={}\n\
+                 2026-11-24T07:05:00Z\tevent=result\ttask={task}\tstatus=failed\n",
+                lane.branch
+            ),
+        )
+        .unwrap();
+        let outcomes = store.prune(&mut Observer::idle(), false, true).unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::WouldRemove { .. }),
+            "{:?}",
+            outcomes[0]
+        );
+    }
+
+    /// Treating a missing `result.md` as absent relaxes only that file:
+    /// a dirty or unmerged-committed lane is still kept, even with `force`.
+    #[test]
+    fn prune_still_refuses_a_dirty_or_committed_lane_missing_its_result() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261124-builder-458d3f";
+        let lane = store.create(task, "HEAD").unwrap();
+        let task_dir = lane.path.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("status"), "done\n").unwrap();
+        fs::write(lane.path.join("README.md"), "dirty").unwrap();
+        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("uncommitted")),
+            "{:?}",
+            outcomes[0]
+        );
+        git(&lane.path, &["commit", "-am", "unique"], None).unwrap();
+        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("not merged")),
+            "{:?}",
+            outcomes[0]
+        );
+        assert!(lane.path.exists());
+    }
+
+    /// The I/O error itself names its path, so any other missing file a
+    /// guarded read trips over is no longer a bare "os error 2".
+    #[test]
+    fn read_regular_names_the_missing_path() {
+        let repo = TempRepo::new();
+        let relative = Path::new(".multiverse/tasks/20261124-builder-458d3f/result.md");
+        fs::create_dir_all(repo.0.join(relative).parent().unwrap()).unwrap();
+        let error = read_regular(&repo.0, relative).unwrap_err();
+        assert!(
+            matches!(&error, WorktreeError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&repo.0.join(relative).display().to_string()),
+            "expected the missing path in {error}"
+        );
     }
 
     /// Card `20261108-b-51a656`: a finished lane `prune` keeps anyway (here,
@@ -10608,7 +10761,29 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unreadable row"), "{error}");
+        let error = same_uid_pids("  100   501\n  200   5x1\n", 100)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unreadable row"), "{error}");
         assert!(same_uid_pids("  100\n", 100).is_err());
+    }
+
+    /// macOS `ps` prints uid -2 for `nobody` (`/usr/sbin/distnoted`):
+    /// a negative uid is a readable row of another user, skipped — not
+    /// an unreadable row that fails the whole probe closed (card
+    /// `20261130-b-6a6549`).
+    #[test]
+    fn same_uid_pids_skips_a_negative_uid_row_of_another_user() {
+        let ps = "    1     0\n  100   501\n26493    -2\n  200   501\n";
+        assert_eq!(
+            same_uid_pids(ps, 100).unwrap(),
+            SameUidPids {
+                uid: 501,
+                pids: vec![100, 200]
+            }
+        );
+        let error = same_uid_pids(ps, 26493).unwrap_err().to_string();
+        assert!(error.contains("unreadable uid"), "{error}");
     }
 
     #[test]

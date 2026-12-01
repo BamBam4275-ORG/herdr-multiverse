@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.18`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.19`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -160,6 +160,12 @@ need:
 ```sh
 herdr plugin install BamBam4275/herdr-multiverse --ref vX.Y.Z --yes
 ```
+
+`herdr plugin update` keeps re-fetching the tag you installed. To move to
+the newest release, follow
+[Upgrade to the latest release](docs/install.md#upgrade-to-the-latest-release):
+look up the latest tag, rerun `plugin install` with it, and confirm with
+`multiverse --version`.
 
 For local development against a checkout instead of a release:
 

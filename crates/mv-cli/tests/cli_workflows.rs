@@ -2716,6 +2716,48 @@ fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes()
     }
 }
 
+/// Card `20261124-b-458d3f`: a clean, failed-to-start lane (0 commits, no
+/// pane) whose `done` status outlived its `result.md` was kept by `--prune`
+/// on a bare "No such file or directory (os error 2)", even with `--force`
+/// after `--rescue`. Plain `--prune` now keeps it naming the missing file;
+/// `--force` removes it.
+#[test]
+fn worktrees_prune_force_removes_a_rescued_lane_missing_its_result() {
+    let sandbox = Sandbox::new();
+    fs::write(
+        sandbox.project.join(".gitignore"),
+        ".multiverse/\nignored/\n",
+    )
+    .unwrap();
+    worktree_git(&sandbox, &["add", ".gitignore"]);
+    worktree_git(&sandbox, &["commit", "-m", "ignore fixture state"]);
+    let task = "20261124-builder-458d3f";
+    let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+    let lane = worktrees.create(task, "HEAD").unwrap();
+    let task_dir = lane.path.join(".multiverse/tasks").join(task);
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::write(task_dir.join("status"), "done\n").unwrap();
+    let path = sandbox.project.to_str().unwrap();
+
+    let rescue = sandbox.cli(&["worktrees", path, "--rescue", "--yes"]);
+    assert_code(&rescue, 0);
+    // The project's copy `--rescue` just made: that status now wins.
+    let missing = format!("/.multiverse/tasks/{task}/result.md is missing");
+
+    let kept = sandbox.cli(&["worktrees", path, "--prune"]);
+    assert_code(&kept, 0);
+    let report = stdout(&kept);
+    assert!(
+        report.contains("kept — ") && report.contains(&missing) && !report.contains("os error"),
+        "{report}"
+    );
+    assert!(lane.path.exists());
+
+    let forced = sandbox.cli(&["worktrees", path, "--prune", "--force"]);
+    assert_code(&forced, 0);
+    assert!(!lane.path.exists(), "{}", stdout(&forced));
+}
+
 /// Card `20261119-b-73759c`: `worktrees --prune` without `--yes` used to
 /// delete an orphaned shared-build hash dir anyway, since that sweep read
 /// only `--dry-run`. Every combination short of a real `--yes` now leaves

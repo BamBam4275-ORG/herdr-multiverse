@@ -398,6 +398,171 @@ fn idle_sleep_warning_with_timeout(timeout: Duration) -> Option<String> {
     None
 }
 
+/// The newer-release lookup's cache, in the fleet state directory — the one
+/// file `check` may write (card `20261124-b-48c1ac`). One line:
+/// `<unix seconds>\t<tag>`, `-` for "no release tag", `?` for a failed lookup.
+const RELEASE_CHECK_CACHE: &str = "release-check";
+/// How long a completed lookup is reused before `check` asks again.
+const RELEASE_CHECK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a failed lookup (offline, timeout, no `git`) is reused, so an
+/// offline host pays the timeout at most once an hour rather than per run.
+const RELEASE_CHECK_FAILED_TTL: Duration = Duration::from_secs(60 * 60);
+/// Budget for the `git ls-remote` lookup itself.
+const RELEASE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Where the newer-release warning points.
+const UPGRADE_DOCS: &str = "docs/install.md#upgrade-to-the-latest-release";
+
+/// What one release-tag lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReleaseLookup {
+    /// The highest `vX.Y.Z` release tag, or `None` when there is none.
+    Latest(Option<String>),
+    /// Offline, timed out, tool missing, or a failing exit — stay quiet.
+    Unavailable,
+}
+
+/// `X.Y.Z` with every part plain ASCII digits; anything else (a
+/// pre-release suffix, a `-source` tag, a fourth part) is not a release.
+fn parse_release_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.split('.').map(|part| {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            None
+        } else {
+            part.parse::<u64>().ok()
+        }
+    });
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+/// The highest `vX.Y.Z` tag in `git ls-remote --tags --refs` output,
+/// compared numerically (`v0.1.17` beats `v0.1.9`), the same pick as
+/// `docs/install.md`'s no-`gh` lookup.
+fn latest_release_tag(ls_remote: &str) -> Option<String> {
+    ls_remote
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1)?.strip_prefix("refs/tags/"))
+        .filter_map(|tag| Some((parse_release_version(tag.strip_prefix('v')?)?, tag)))
+        .max()
+        .map(|(_, tag)| tag.to_string())
+}
+
+/// The lookup `check` runs: this repository's release tags via `git
+/// ls-remote`, never prompting (no askpass, ssh in batch mode).
+fn release_lookup_command(git: &str) -> argv::HerdrCommand {
+    argv::HerdrCommand {
+        argv: vec![
+            git.into(),
+            "-c".into(),
+            "core.askPass=true".into(),
+            "-c".into(),
+            "core.sshCommand=ssh -o BatchMode=yes".into(),
+            "ls-remote".into(),
+            "--tags".into(),
+            "--refs".into(),
+            format!("{}.git", env!("CARGO_PKG_REPOSITORY")),
+            "v*".into(),
+        ],
+        purpose: "look up the latest release tag".into(),
+        stdin: None,
+        expects_json: false,
+        is_herdr: false,
+    }
+}
+
+/// Runs [`release_lookup_command`]; every failure — missing binary,
+/// timeout, non-zero exit — collapses to [`ReleaseLookup::Unavailable`].
+fn lookup_latest_release(git: &str, timeout: Duration) -> ReleaseLookup {
+    match mv_engine::mv_herdr::run::run(&release_lookup_command(git), Some(timeout)) {
+        Ok(output) if output.ok() => ReleaseLookup::Latest(latest_release_tag(&output.stdout)),
+        _ => ReleaseLookup::Unavailable,
+    }
+}
+
+/// A cached lookup still inside its TTL at `now`; `None` when missing,
+/// unreadable, malformed, expired, or dated in the future.
+fn read_release_cache(path: &Path, now: u64) -> Option<ReleaseLookup> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (checked, value) = text.trim_end().split_once('\t')?;
+    let age = now.checked_sub(checked.parse::<u64>().ok()?)?;
+    let (lookup, ttl) = match value {
+        "?" => (ReleaseLookup::Unavailable, RELEASE_CHECK_FAILED_TTL),
+        "-" => (ReleaseLookup::Latest(None), RELEASE_CHECK_TTL),
+        tag => {
+            parse_release_version(tag.strip_prefix('v')?)?;
+            (
+                ReleaseLookup::Latest(Some(tag.to_string())),
+                RELEASE_CHECK_TTL,
+            )
+        }
+    };
+    (age < ttl.as_secs()).then_some(lookup)
+}
+
+/// Best effort: a state directory that does not exist yet, or cannot be
+/// written, only costs the next `check` another lookup.
+fn write_release_cache(path: &Path, now: u64, lookup: &ReleaseLookup) {
+    let value = match lookup {
+        ReleaseLookup::Latest(Some(tag)) => tag.as_str(),
+        ReleaseLookup::Latest(None) => "-",
+        ReleaseLookup::Unavailable => "?",
+    };
+    let _ = mv_core::atomic::write_atomic(path, format!("{now}\t{value}\n").as_bytes());
+}
+
+/// The newer-release warning for `running`, using the cache under
+/// `state_dir` when fresh and `lookup` otherwise. Never a failure: an
+/// unavailable lookup or an unparsable version prints nothing.
+fn newer_release_warning_at(
+    state_dir: &Path,
+    running: &str,
+    now: u64,
+    lookup: impl FnOnce() -> ReleaseLookup,
+) -> Option<String> {
+    let cache = state_dir.join(RELEASE_CHECK_CACHE);
+    let found = read_release_cache(&cache, now).unwrap_or_else(|| {
+        let fresh = lookup();
+        write_release_cache(&cache, now, &fresh);
+        fresh
+    });
+    let ReleaseLookup::Latest(Some(tag)) = found else {
+        return None;
+    };
+    let latest = parse_release_version(tag.strip_prefix('v')?)?;
+    if latest > parse_release_version(running)? {
+        Some(format!(
+            "warning: multiverse {tag} is available; this is {running}. `herdr plugin update` \
+             keeps a pinned tag, so reinstall from the new tag \u{2014} see {UPGRADE_DOCS}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether to skip the lookup: under `MULTIVERSE_READ_ONLY=1` (every plugin
+/// action but `start`), and under `MULTIVERSE_ALLOW_TEMP_PROJECTS=1`, which
+/// only an isolated test or rehearsal sandbox sets — the integration tests,
+/// conformance, and diff-fuzz harnesses all do, so none reaches the network.
+fn release_check_skipped(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["MULTIVERSE_READ_ONLY", "MULTIVERSE_ALLOW_TEMP_PROJECTS"]
+        .iter()
+        .any(|name| var(name).as_deref() == Some("1"))
+}
+
+/// `check`'s newer-release warning, from the real `git` lookup.
+fn newer_release_warning(state_dir: &Path) -> Option<String> {
+    if cfg!(test) || release_check_skipped(|name| std::env::var(name).ok()) {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    newer_release_warning_at(state_dir, env!("CARGO_PKG_VERSION"), now, || {
+        lookup_latest_release("git", RELEASE_LOOKUP_TIMEOUT)
+    })
+}
+
 /// `cli.py` `_CHECK_LINE_WIDTH`: clip leading problem lines to one 100-col row.
 const CHECK_LINE_WIDTH: usize = 100;
 /// `cli.py` `TMP_WARN_KB`: `$TMPDIR` + `/private/tmp` together, in KB.
@@ -1456,6 +1621,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     if let Some(warning) = idle_sleep_warning() {
         blocks.push(with_onboarding_link(warning, NoteKind::IdleSleep));
     }
+    // A warning, never a failure: `unresolved` (and so the exit code) is
+    // untouched whatever the lookup finds.
+    blocks.extend(newer_release_warning(&state_dir));
 
     println!("{}", blocks.join("\n\n"));
 
@@ -2328,5 +2496,279 @@ mod tests {
         assert!(hub_project_note("multiverse").contains("not a project you added"));
         assert_eq!(hub_project_note("sandbox"), "");
         assert_eq!(hub_project_note("webapp"), "");
+    }
+
+    /// Card `20261124-b-48c1ac`: a lookup closure that must not run —
+    /// proof the cached answer was used instead.
+    fn no_lookup() -> ReleaseLookup {
+        panic!("the cache was fresh; the lookup must not run")
+    }
+
+    fn latest(tag: &str) -> ReleaseLookup {
+        ReleaseLookup::Latest(Some(tag.to_string()))
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_newer_release_tag_warns_and_points_at_the_upgrade_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let warning = newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.19"))
+            .expect("v0.1.19 is newer than 0.1.18");
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(warning.contains("v0.1.19"), "{warning}");
+        assert!(warning.contains("0.1.18"), "{warning}");
+        assert!(
+            warning.ends_with("see docs/install.md#upgrade-to-the-latest-release"),
+            "{warning}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(RELEASE_CHECK_CACHE)).unwrap(),
+            format!("{NOW}\tv0.1.19\n")
+        );
+    }
+
+    /// Numeric, not lexical: `0.1.10` is newer than `0.1.9`, and a major
+    /// or minor bump outranks any patch number.
+    #[test]
+    fn release_versions_compare_numerically() {
+        for (tag, running) in [
+            ("v0.1.10", "0.1.9"),
+            ("v0.2.0", "0.1.99"),
+            ("v1.0.0", "0.9.9"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                newer_release_warning_at(dir.path(), running, NOW, || latest(tag)).is_some(),
+                "{tag} vs {running}"
+            );
+        }
+    }
+
+    /// Revert check: change `latest > running` in `newer_release_warning_at`
+    /// to `>=` and this fails.
+    #[test]
+    fn the_same_release_tag_prints_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.18")),
+            None
+        );
+    }
+
+    /// Revert check: change `latest > running` to `!=` (or drop the
+    /// comparison and warn on any tag) and this fails.
+    #[test]
+    fn an_older_release_tag_prints_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.17")),
+            None
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.10", NOW, || latest("v0.1.9")),
+            None
+        );
+    }
+
+    #[test]
+    fn no_release_tag_or_an_unparsable_running_version_prints_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", NOW, || ReleaseLookup::Latest(None)),
+            None
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18-dev", NOW, || latest("v0.1.19")),
+            None
+        );
+    }
+
+    /// Offline/error: no warning, and the failure is cached for its shorter
+    /// TTL so an offline host does not pay the timeout on every run.
+    #[test]
+    fn an_unavailable_lookup_prints_nothing_and_is_cached_for_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", NOW, || ReleaseLookup::Unavailable),
+            None
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(RELEASE_CHECK_CACHE)).unwrap(),
+            format!("{NOW}\t?\n")
+        );
+        let within = NOW + RELEASE_CHECK_FAILED_TTL.as_secs() - 1;
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", within, no_lookup),
+            None
+        );
+        let after = NOW + RELEASE_CHECK_FAILED_TTL.as_secs();
+        assert!(
+            newer_release_warning_at(dir.path(), "0.1.18", after, || latest("v0.1.19")).is_some()
+        );
+    }
+
+    /// Cached: a fresh entry answers without a lookup (and still compares
+    /// against the running version, so upgrading clears the warning); an
+    /// expired, future-dated, or malformed one is looked up again.
+    #[test]
+    fn a_fresh_cached_tag_is_reused_without_a_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(RELEASE_CHECK_CACHE);
+        fs::write(&cache, format!("{NOW}\tv0.1.19\n")).unwrap();
+        let within = NOW + RELEASE_CHECK_TTL.as_secs() - 1;
+        let warning = newer_release_warning_at(dir.path(), "0.1.18", within, no_lookup)
+            .expect("the cached v0.1.19 is newer");
+        assert!(warning.contains("v0.1.19"), "{warning}");
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.19", within, no_lookup),
+            None
+        );
+
+        let after = NOW + RELEASE_CHECK_TTL.as_secs();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", after, || latest("v0.1.18")),
+            None,
+            "an expired entry must be looked up again"
+        );
+        assert_eq!(
+            fs::read_to_string(&cache).unwrap(),
+            format!("{after}\tv0.1.18\n")
+        );
+
+        for stale in [
+            format!("{}\tv0.1.19\n", NOW + 60),
+            "garbage".to_string(),
+            format!("{NOW}\tv0.1\n"),
+        ] {
+            fs::write(&cache, stale.as_bytes()).unwrap();
+            assert_eq!(
+                newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.18")),
+                None,
+                "{stale:?} must not be trusted"
+            );
+        }
+
+        fs::write(&cache, format!("{NOW}\t-\n")).unwrap();
+        assert_eq!(
+            newer_release_warning_at(dir.path(), "0.1.18", NOW, no_lookup),
+            None
+        );
+    }
+
+    /// A state directory that does not exist yet must not turn the
+    /// warning into a failure; the cache write is simply skipped.
+    #[test]
+    fn a_missing_state_dir_still_warns_without_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-created");
+        assert!(newer_release_warning_at(&missing, "0.1.18", NOW, || latest("v0.1.19")).is_some());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn latest_release_tag_picks_the_highest_plain_release() {
+        let output = "aaa\trefs/tags/v0.1.9\n\
+                      bbb\trefs/tags/v0.1.17\n\
+                      ccc\trefs/tags/v0.1.18-source\n\
+                      ddd\trefs/tags/v0.2.0-rc1\n\
+                      eee\trefs/tags/v0.1.16\n\
+                      fff\trefs/tags/nightly\n";
+        assert_eq!(latest_release_tag(output).as_deref(), Some("v0.1.17"));
+        assert_eq!(latest_release_tag(""), None);
+        assert_eq!(latest_release_tag("aaa\trefs/tags/v0.1.18-source\n"), None);
+    }
+
+    /// The real lookup path, against fakes only: a missing tool and a
+    /// timeout both fail soft, and a working `git` stand-in's output is
+    /// parsed. Never the network — `git` itself is not run.
+    #[test]
+    fn lookup_latest_release_fails_soft_and_parses_a_fake_git() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-git");
+        assert_eq!(
+            lookup_latest_release(missing.to_str().unwrap(), Duration::from_secs(2)),
+            ReleaseLookup::Unavailable
+        );
+
+        let slow = dir.path().join("fake-git-slow");
+        fs::write(&slow, "#!/bin/sh\nsleep 2\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            lookup_latest_release(slow.to_str().unwrap(), Duration::from_millis(5)),
+            ReleaseLookup::Unavailable
+        );
+
+        let failing = dir.path().join("fake-git-offline");
+        fs::write(
+            &failing,
+            "#!/bin/sh\necho 'fatal: unable to access' >&2\nexit 128\n",
+        )
+        .unwrap();
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            lookup_latest_release(failing.to_str().unwrap(), Duration::from_secs(2)),
+            ReleaseLookup::Unavailable
+        );
+
+        let fake = dir.path().join("fake-git");
+        fs::write(
+            &fake,
+            "#!/bin/sh\nprintf 'aaa\\trefs/tags/v0.1.9\\nbbb\\trefs/tags/v0.1.17\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            lookup_latest_release(fake.to_str().unwrap(), Duration::from_secs(2)),
+            latest("v0.1.17")
+        );
+    }
+
+    #[test]
+    fn release_lookup_asks_this_repository_for_release_tags_without_prompting() {
+        let argv = release_lookup_command("git").argv;
+        assert_eq!(argv[0], "git");
+        assert!(argv.contains(&"core.askPass=true".to_string()), "{argv:?}");
+        assert!(argv.contains(&"ls-remote".to_string()), "{argv:?}");
+        assert!(
+            argv.contains(&format!("{}.git", env!("CARGO_PKG_REPOSITORY"))),
+            "{argv:?}"
+        );
+        assert_eq!(argv.last().map(String::as_str), Some("v*"));
+    }
+
+    #[test]
+    fn release_check_is_skipped_read_only_and_in_test_sandboxes() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        assert!(!release_check_skipped(env(&[])));
+        assert!(release_check_skipped(env(&[("MULTIVERSE_READ_ONLY", "1")])));
+        assert!(release_check_skipped(env(&[(
+            "MULTIVERSE_ALLOW_TEMP_PROJECTS",
+            "1"
+        )])));
+        assert!(!release_check_skipped(env(&[(
+            "MULTIVERSE_READ_ONLY",
+            "0"
+        )])));
+    }
+
+    /// The warning's link must land on a real `docs/install.md` heading.
+    #[test]
+    fn the_upgrade_link_names_a_real_install_heading() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/install.md");
+        let anchors = heading_anchors(&fs::read_to_string(&path).unwrap());
+        let (file, anchor) = UPGRADE_DOCS.split_once('#').unwrap();
+        assert_eq!(file, "docs/install.md");
+        assert!(anchors.contains(anchor), "{anchor} not in {anchors:?}");
     }
 }

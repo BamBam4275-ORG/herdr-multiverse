@@ -9,6 +9,43 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-01
+
+### Added
+
+- CLI: `multiverse check` warns when a newer release tag exists than the
+  running version, pointing at `docs/install.md#upgrade-to-the-latest-release`.
+  It is a warning only (the exit code is unchanged), looks the tag up with a
+  3-second `git ls-remote`, stays quiet when offline, timed out, or without
+  `git`, and caches the answer in the fleet state directory's `release-check`
+  file (24 hours; a failed lookup, 1 hour). The lookup is skipped under
+  `MULTIVERSE_READ_ONLY=1` (so every plugin action but `start`) and under
+  `MULTIVERSE_ALLOW_TEMP_PROJECTS=1` test and rehearsal sandboxes.
+
+### Changed
+
+- Docs: `docs/install.md` gained an "Upgrade to the latest release" section
+  with copy-paste POSIX sh steps: look up the newest tag (with `gh` or
+  `git ls-remote`), rerun `herdr plugin install --ref <tag> --yes`, confirm
+  with `multiverse --version`, and re-point a stale `PATH` symlink at the
+  new install's `bin/multiverse`. The README's install section links to it,
+  since `herdr plugin update` keeps re-fetching the tag already installed.
+
+### Fixed
+
+- `worktrees --prune`/`--merge` and `dispatch --into` no longer refuse on
+  macOS with "ps listed an unreadable row" when a host process runs as
+  `nobody` (uid -2, e.g. `distnoted`): the cwd probe reads the uid as
+  signed and skips other users' rows; a non-numeric pid or uid still
+  fails closed.
+- CLI: `worktrees --prune` no longer keeps a clean, failed-to-start lane on a
+  bare "No such file or directory (os error 2)" when its `done` status has no
+  `result.md` (even with `--force` after `--rescue`). A missing `result.md` is
+  now treated as absent, like a missing status file: `--force` or a terminal
+  outcome already in the routing log lets prune remove the lane. Otherwise
+  prune keeps the lane and names the missing file. Dirty and unmerged lanes
+  are still refused, and guarded file-read errors now name their path.
+
 ## [0.1.18] - 2026-11-24
 
 ### Changed
@@ -1816,6 +1853,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.19]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.19
 [0.1.18]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.18
 [0.1.17]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.17
 [0.1.16]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.16
