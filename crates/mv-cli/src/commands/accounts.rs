@@ -35,6 +35,19 @@ pub trait AccountsSource {
     fn usage(&self, detail: Option<&str>, json: bool) -> Result<Vec<String>, Failure>;
     fn lend(&self, seat: &str, lend: bool) -> Result<(), Failure>;
     fn prefer(&self, seat: Option<&str>, clear: bool) -> Result<(), Failure>;
+    /// `accounts statusline --install|--uninstall ACCOUNT`: set or remove
+    /// the usage statusLine in a claude seat's `settings.json`, returning
+    /// the diff and an outcome line. `dry_run` writes nothing.
+    fn statusline(&self, request: &StatusLineRequest<'_>) -> Result<Vec<String>, Failure>;
+}
+
+/// One `accounts statusline` install or uninstall, as parsed from the
+/// command line.
+pub struct StatusLineRequest<'a> {
+    pub account: &'a str,
+    pub uninstall: bool,
+    pub dry_run: bool,
+    pub force: bool,
 }
 
 #[cfg(test)]
@@ -70,6 +83,9 @@ impl AccountsSource for Unconfigured {
         Err(unconfigured())
     }
     fn prefer(&self, _seat: Option<&str>, _clear: bool) -> Result<(), Failure> {
+        Err(unconfigured())
+    }
+    fn statusline(&self, _request: &StatusLineRequest<'_>) -> Result<Vec<String>, Failure> {
         Err(unconfigured())
     }
 }
@@ -232,6 +248,35 @@ struct UsageRow {
 }
 
 impl LiveConfig {
+    /// A `kind = "claude"` seat's gauge without a live pane: `stored` (the
+    /// pool's persisted entry), superseded by the pool's statusLine sidecar
+    /// ([`mv_engine::usage::read_claude_usage_sidecar`]) when that is at
+    /// least as new. See [`limits::claude_statusline_gauge`] for the
+    /// weekly-primary shape, the UTC reset clocks and the newer-evidence
+    /// rule. Recorded into the store unless `read_only`, so DRAINING and the
+    /// board see the same reading, the way a codex seat's rollout is. Any
+    /// other seat, or a missing or malformed sidecar, leaves `stored` as it
+    /// was. That is never an error.
+    fn claude_statusline_gauge(
+        &self,
+        account: &Account,
+        stored: Option<GaugeEntry>,
+        read_only: bool,
+    ) -> Option<GaugeEntry> {
+        if account.kind != "claude" {
+            return stored;
+        }
+        let Some(reading) =
+            mv_engine::usage::read_claude_usage_sidecar(&self.state_dir, &account.pool)
+        else {
+            return stored;
+        };
+        if !read_only {
+            limits::record_claude_statusline(&self.state_dir, &account.pool, &reading);
+        }
+        limits::claude_statusline_gauge(&reading, stored.as_ref()).or(stored)
+    }
+
     /// The structured form of [`AccountsSource::usage`]'s bare (no
     /// `--detail`) listing — the same gauge/grok-summary/breaker-suffix
     /// computation the text table has always used, kept exactly once so
@@ -245,7 +290,8 @@ impl LiveConfig {
                 let read_only =
                     std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
                 let gauge = if matches!(account.vendor.as_str(), "grok" | "claude") {
-                    mv_state::gauge::load(&self.state_dir).remove(&account.pool)
+                    let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
+                    self.claude_statusline_gauge(account, stored, read_only)
                 } else if matches!(account.vendor.as_str(), "codex" | "chatgpt") {
                     account.config_dir.value().and_then(|dir| {
                         let reading = if read_only {
@@ -451,7 +497,6 @@ impl AccountsSource for LiveConfig {
                 .or_default()
                 .push(account.name.as_str());
         }
-        let gauges = mv_state::gauge::load(&self.state_dir);
         // Python's `cmd_accounts` plain listing builds one `AccountSelector`
         // for the whole render with `read_only=_read_only_mode(args)`, and
         // every breaker check it makes — this account's own pool and each
@@ -460,6 +505,16 @@ impl AccountsSource for LiveConfig {
         // on `accounts` itself (only on report commands like `tasks`), so
         // `MULTIVERSE_READ_ONLY` is the only gate, same as `usage` below.
         let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
+        let mut gauges = mv_state::gauge::load(&self.state_dir);
+        // Card `20261203-b-fb7134`: a claude seat's statusLine sidecar feeds
+        // its pool's gauge here too, so the quota line and DRAINING state
+        // need no live pane.
+        for account in &accounts {
+            let stored = gauges.remove(&account.pool);
+            if let Some(entry) = self.claude_statusline_gauge(account, stored, read_only) {
+                gauges.insert(account.pool.clone(), entry);
+            }
+        }
         // Card `20261115-b-234610`: a busy Nexus pane must never inflate a
         // worker seat's open count here, the same exclusion
         // `commands::dispatch`'s `is_nexus_role` already applies — resolved
@@ -697,6 +752,213 @@ impl AccountsSource for LiveConfig {
         println!("{name}: ahead of every same-kind sibling in its chains now.");
         Ok(())
     }
+
+    /// Card `20261203-b-fb7134`: the usage statusLine lives in the seat's
+    /// own `<config_dir>/settings.json`, so each Claude account reports its
+    /// own pool. Only the `statusLine` key changes (see
+    /// [`mv_engine::usage::set_claude_statusline`] and
+    /// [`mv_engine::usage::remove_claude_statusline`]). A
+    /// symlinked `settings.json` is written through to its target.
+    fn statusline(&self, request: &StatusLineRequest<'_>) -> Result<Vec<String>, Failure> {
+        let name = self.seat_name(request.account)?;
+        let account = &self.config.accounts[name];
+        if account.kind != "claude" {
+            return Err(Failure::AccountSelection(format!(
+                "{name} is a kind = {:?} seat; the usage statusLine is for kind = \"claude\" seats only",
+                account.kind
+            )));
+        }
+        let Some(config_dir) = account.config_dir.value() else {
+            return Err(Failure::Config(format!(
+                "{name}'s config_dir is still a placeholder; set it before installing a statusLine"
+            )));
+        };
+        let config_dir = Path::new(config_dir);
+        if !config_dir.is_dir() {
+            return Err(Failure::Config(format!(
+                "{name}'s config_dir {} is not a directory",
+                config_dir.display()
+            )));
+        }
+        let path = config_dir.join(CLAUDE_SETTINGS_FILE);
+        let target = if path.is_symlink() {
+            std::fs::canonicalize(&path).map_err(|error| {
+                Failure::Operation(format!("cannot resolve {}: {error}", path.display()))
+            })?
+        } else {
+            path.clone()
+        };
+        let before = match std::fs::read_to_string(&target) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(Failure::Operation(format!(
+                    "cannot read {}: {error}",
+                    target.display()
+                )))
+            }
+        };
+        let after = if request.uninstall {
+            mv_engine::usage::remove_claude_statusline(before.as_deref(), request.force)
+        } else {
+            let state_dir = std::path::absolute(&self.state_dir).map_err(|error| {
+                Failure::Operation(format!(
+                    "cannot resolve the state dir {}: {error}",
+                    self.state_dir.display()
+                ))
+            })?;
+            let command = statusline_command(&account.pool, &state_dir);
+            mv_engine::usage::set_claude_statusline(before.as_deref(), &command, request.force)
+        }
+        .map_err(|message| Failure::Operation(format!("{}: {message}", path.display())))?;
+        let Some(after) = after else {
+            let outcome = if request.uninstall {
+                "has no usage statusLine; nothing to remove"
+            } else {
+                "already has this usage statusLine; nothing to change"
+            };
+            return Ok(vec![format!("{name}: {} {outcome}.", path.display())]);
+        };
+        let mut lines = settings_diff(&path, before.as_deref(), &after);
+        if request.dry_run {
+            lines.push(format!("dry run: {} not written.", path.display()));
+            return Ok(lines);
+        }
+        mv_core::atomic::write_atomic(&target, after.as_bytes()).map_err(|error| {
+            Failure::Operation(format!("cannot write {}: {error}", target.display()))
+        })?;
+        lines.push(if request.uninstall {
+            format!(
+                "{name}: removed the usage statusLine from {}.",
+                path.display()
+            )
+        } else {
+            format!(
+                "{name}: installed the usage statusLine in {} (pool {}).",
+                path.display(),
+                account.pool
+            )
+        });
+        Ok(lines)
+    }
+}
+
+// --- Claude usage statusLine (card `20261203-b-fb7134`) -----------------
+
+/// The Claude Code settings file, directly inside a seat's `config_dir`,
+/// whose `statusLine` key the install edits.
+const CLAUDE_SETTINGS_FILE: &str = "settings.json";
+
+/// Bound on how much statusLine stdin `--emit` reads. Real payloads are a
+/// few kilobytes.
+const STATUSLINE_STDIN_LIMIT: u64 = 1 << 20;
+
+/// `accounts statusline --emit POOL [--state-dir DIR]`: the command Claude
+/// Code runs for the status bar. It reads stdin, writes the pool's
+/// sidecar, and prints one line. It always exits 0 with some line, even
+/// on a panic, because a failing statusLine command blanks the user's
+/// status bar. A missing or relative `--state-dir` writes nothing. A
+/// relative path would resolve against whatever directory Claude Code was
+/// started in.
+fn emit_statusline(pool: &str, state_dir: Option<&Path>) {
+    use std::io::{Read, Write};
+    std::panic::set_hook(Box::new(|_| {}));
+    let state_dir = state_dir.filter(|dir| dir.is_absolute());
+    let line = std::panic::catch_unwind(|| {
+        let mut stdin = String::new();
+        let _ = std::io::stdin()
+            .lock()
+            .take(STATUSLINE_STDIN_LIMIT)
+            .read_to_string(&mut stdin);
+        mv_engine::usage::claude_statusline_emit(
+            &stdin,
+            pool,
+            state_dir,
+            mv_core::time::now_utc(),
+            mv_core::time::local_datetime,
+        )
+    })
+    .unwrap_or_else(|_| mv_engine::usage::CLAUDE_STATUSLINE_FALLBACK.to_owned());
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// The shell command the install writes: the plugin wrapper's
+/// script-derived `MULTIVERSE_INVOCATION` when set, else this binary's own
+/// path, then `--emit` for `pool` with the absolute state dir baked in,
+/// because Claude Code runs the command without the fleet's environment.
+fn statusline_command(pool: &str, state_dir: &Path) -> String {
+    let invocation = std::env::var("MULTIVERSE_INVOCATION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|exe| shell_word(&exe.to_string_lossy()))
+        })
+        .unwrap_or_else(|| "multiverse".to_owned());
+    format!(
+        "{invocation}{}{} --state-dir {}",
+        mv_engine::usage::CLAUDE_STATUSLINE_EMIT_MARKER,
+        shell_word(pool),
+        shell_word(&state_dir.to_string_lossy())
+    )
+}
+
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// A unified-style diff of one contiguous change from `before` (`None`
+/// for a new file) to `after`, with up to two lines of context.
+fn settings_diff(path: &Path, before: Option<&str>, after: &str) -> Vec<String> {
+    const CONTEXT: usize = 2;
+    let old: Vec<&str> = before
+        .map(|text| text.lines().collect())
+        .unwrap_or_default();
+    let new: Vec<&str> = after.lines().collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let lead = prefix.saturating_sub(CONTEXT);
+    let trail = CONTEXT.min(suffix);
+    let old_end = old.len() - suffix + trail;
+    let new_end = new.len() - suffix + trail;
+    let mut lines = vec![
+        match before {
+            Some(_) => format!("--- {}", path.display()),
+            None => "--- /dev/null".to_owned(),
+        },
+        format!("+++ {}", path.display()),
+        format!(
+            "@@ -{},{} +{},{} @@",
+            lead + 1,
+            old_end - lead,
+            lead + 1,
+            new_end - lead
+        ),
+    ];
+    lines.extend(old[lead..prefix].iter().map(|line| format!(" {line}")));
+    lines.extend(
+        old[prefix..old.len() - suffix]
+            .iter()
+            .map(|line| format!("-{line}")),
+    );
+    lines.extend(
+        new[prefix..new.len() - suffix]
+            .iter()
+            .map(|line| format!("+{line}")),
+    );
+    lines.extend(
+        old[old.len() - suffix..old_end]
+            .iter()
+            .map(|line| format!(" {line}")),
+    );
+    lines
 }
 
 /// One seat's STATE column, mirroring `accounts.py`'s `_account_state` in
@@ -1275,6 +1537,14 @@ fn parse_lend_state(raw: &str) -> Result<bool, Failure> {
 /// and dispatches the requested subcommand (or the plain listing) through
 /// [`run_with`].
 pub fn run(args: &ArgMatches) -> Result<(), Failure> {
+    // The statusLine command must work, and exit 0, without loading config:
+    // Claude Code runs it outside the fleet's environment.
+    if let Some(("statusline", sub)) = args.subcommand() {
+        if let Some(pool) = sub.get_one::<String>("emit") {
+            emit_statusline(pool, sub.get_one::<String>("state-dir").map(Path::new));
+            return Ok(());
+        }
+    }
     run_with(args, &LiveConfig::load(args)?)
 }
 
@@ -1331,6 +1601,25 @@ fn run_with(args: &ArgMatches, source: &dyn AccountsSource) -> Result<(), Failur
             let seat = sub.get_one::<String>("seat").map(String::as_str);
             source.prefer(seat, sub.get_flag("clear"))
         }
+        "statusline" => {
+            let (account, uninstall) = match sub.get_one::<String>("install") {
+                Some(account) => (account, false),
+                None => (
+                    sub.get_one::<String>("uninstall")
+                        .expect("clap requires --install or --uninstall"),
+                    true,
+                ),
+            };
+            for line in source.statusline(&StatusLineRequest {
+                account,
+                uninstall,
+                dry_run: sub.get_flag("dry-run"),
+                force: sub.get_flag("force"),
+            })? {
+                println!("{line}");
+            }
+            Ok(())
+        }
         _ => unreachable!("clap only accepts accounts' own subcommands"),
     }
 }
@@ -1351,6 +1640,7 @@ mod tests {
         limited: RefCell<Option<(String, Option<u32>)>>,
         lent: RefCell<Option<(String, bool)>>,
         preferred: RefCell<Option<(Option<String>, bool)>>,
+        statusline: RefCell<Option<(String, bool, bool, bool)>>,
     }
 
     impl AccountsSource for Fake {
@@ -1388,6 +1678,15 @@ mod tests {
         fn prefer(&self, seat: Option<&str>, clear: bool) -> Result<(), Failure> {
             *self.preferred.borrow_mut() = Some((seat.map(str::to_owned), clear));
             Ok(())
+        }
+        fn statusline(&self, request: &StatusLineRequest<'_>) -> Result<Vec<String>, Failure> {
+            *self.statusline.borrow_mut() = Some((
+                request.account.to_owned(),
+                request.uninstall,
+                request.dry_run,
+                request.force,
+            ));
+            Ok(Vec::new())
         }
     }
 
@@ -1489,6 +1788,29 @@ mod tests {
         );
         run_with(&matches(&["accounts", "prefer", "--clear"]), &fake).unwrap();
         assert_eq!(fake.preferred.borrow().as_ref().unwrap(), &(None, true));
+    }
+
+    #[test]
+    fn statusline_install_and_uninstall_reach_the_source() {
+        let fake = Fake::default();
+        run_with(
+            &matches(&["accounts", "statusline", "--install", "seat", "--dry-run"]),
+            &fake,
+        )
+        .unwrap();
+        assert_eq!(
+            fake.statusline.borrow().as_ref().unwrap(),
+            &("seat".to_owned(), false, true, false)
+        );
+        run_with(
+            &matches(&["accounts", "statusline", "--uninstall", "seat", "--force"]),
+            &fake,
+        )
+        .unwrap();
+        assert_eq!(
+            fake.statusline.borrow().as_ref().unwrap(),
+            &("seat".to_owned(), true, false, true)
+        );
     }
 
     #[test]
@@ -1909,6 +2231,328 @@ short = "s2"
         }
     }
 
+    /// One `kind = "claude"` seat (pool `claude:seat`) whose `config_dir`
+    /// is `claude_home`, plus a `kind = "codex"` seat. When `used` is
+    /// given, the pool's statusLine sidecar holds a synthetic reading at
+    /// `observed_at`: `used`% of the weekly window, resetting in two days,
+    /// and 20% of the five-hour window.
+    fn claude_statusline_live_config(
+        state_dir: &Path,
+        claude_home: &Path,
+        used: Option<f64>,
+        observed_at: time::OffsetDateTime,
+    ) -> LiveConfig {
+        if let Some(used) = used {
+            let window = |used_percentage, resets_at: time::OffsetDateTime| {
+                mv_engine::usage::ClaudeRateWindow {
+                    used_percentage,
+                    resets_at: Some(resets_at.unix_timestamp()),
+                }
+            };
+            mv_engine::usage::write_claude_usage_sidecar(
+                state_dir,
+                &mv_engine::usage::ClaudeStatusLineUsage {
+                    pool: "claude:seat".into(),
+                    observed_at: mv_core::time::format_seconds_utc(observed_at),
+                    seven_day: Some(window(used, observed_at + time::Duration::days(2))),
+                    five_hour: Some(window(20.0, observed_at + time::Duration::hours(2))),
+                },
+            )
+            .unwrap();
+        }
+        let content = format!(
+            r#"
+[accounts.claude-seat]
+kind = "claude"
+short = "cs"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = '{}'
+pool = "claude:seat"
+
+[accounts.codex-seat]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = '{}'
+pool = "codex:seat"
+"#,
+            claude_home.display(),
+            claude_home.display(),
+        );
+        LiveConfig {
+            config: load::load_config_str(&content, Path::new("config.toml"))
+                .expect("valid fixture"),
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+
+    /// Card `20261203-b-fb7134`: a claude seat with no pane and no stored
+    /// gauge shows the weekly `% used` from its pool's statusLine sidecar,
+    /// with the reset clock in UTC, and the reading is recorded for
+    /// DRAINING and the board.
+    #[test]
+    fn claude_seat_usage_reads_the_statusline_sidecar_without_a_pane_and_records_it() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let observed = time::macros::datetime!(2026-12-03 09:00:00 UTC);
+        let live = claude_statusline_live_config(state.path(), home.path(), Some(42.0), observed);
+        let lines = live.usage(None, false).unwrap();
+        assert!(
+            lines.iter().any(|line| line.starts_with("claude-seat")
+                && line.contains("42% used · resets 2026-12-05T09:00Z · weekly limit")),
+            "{lines:?}"
+        );
+        let stored = &mv_state::gauge::load(state.path())["claude:seat"];
+        assert_eq!(stored.percent_left, Some(58.0));
+        assert_eq!(
+            stored.resets_at.as_deref(),
+            Some("2026-12-05T09:00:00+00:00")
+        );
+        assert_eq!(stored.percent_left_secondary, Some(80.0));
+        assert_eq!(
+            stored.resets_at_secondary.as_deref(),
+            Some("2026-12-03T11:00:00+00:00")
+        );
+        assert_eq!(
+            stored.observed_at.as_deref(),
+            Some("2026-12-03T09:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn claude_seat_with_no_or_a_malformed_sidecar_shows_no_gauge_and_no_error() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let live = claude_statusline_live_config(
+            state.path(),
+            home.path(),
+            None,
+            mv_core::time::now_utc(),
+        );
+        let unknown = |live: &LiveConfig| {
+            let lines = live.usage(None, false).unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("claude-seat") && line.ends_with("unknown")),
+                "{lines:?}"
+            );
+            assert!(live.list().is_ok());
+            assert!(!mv_state::gauge::load(state.path()).contains_key("claude:seat"));
+        };
+        unknown(&live);
+        let path = mv_engine::usage::claude_usage_sidecar_path(state.path(), "claude:seat");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ truncated").unwrap();
+        unknown(&live);
+    }
+
+    /// The bare listing feeds the same reading into DRAINING, and the
+    /// sidecar's `observed_at` is the gauge's: a 99%-used reading from
+    /// minutes ago drains the seat; the same reading from seven hours ago
+    /// is past the six-hour staleness rule and does not.
+    #[test]
+    fn statusline_observed_at_drives_draining_through_the_staleness_rule() {
+        let now = mv_core::time::now_utc();
+        let state_of = |observed_at| {
+            let state = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let live =
+                claude_statusline_live_config(state.path(), home.path(), Some(99.0), observed_at);
+            let lines = live.list().unwrap();
+            lines
+                .iter()
+                .find(|line| line.starts_with("claude-seat"))
+                .cloned()
+                .unwrap()
+        };
+        let fresh = state_of(now - time::Duration::minutes(5));
+        assert!(fresh.contains("DRAINING"), "{fresh}");
+        let stale = state_of(now - time::Duration::hours(7));
+        assert!(!stale.contains("DRAINING"), "{stale}");
+        assert!(stale.contains("available"), "{stale}");
+    }
+
+    fn statusline_request(
+        account: &str,
+        uninstall: bool,
+        dry_run: bool,
+        force: bool,
+    ) -> StatusLineRequest<'_> {
+        StatusLineRequest {
+            account,
+            uninstall,
+            dry_run,
+            force,
+        }
+    }
+
+    const SEAT_SETTINGS: &str =
+        "{\n  \"theme\": \"dark\",\n  \"permissions\": {\n    \"allow\": [\"Bash(ls)\"]\n  }\n}\n";
+
+    /// Card `20261203-b-fb7134`: the install adds only `statusLine`, keeps
+    /// every other key byte for byte, and bakes in the pool and the
+    /// absolute state dir; the uninstall restores the original bytes.
+    #[test]
+    fn statusline_install_adds_only_the_key_and_uninstall_restores_the_file() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings.json");
+        std::fs::write(&settings, SEAT_SETTINGS).unwrap();
+        let live = claude_statusline_live_config(
+            state.path(),
+            home.path(),
+            None,
+            mv_core::time::now_utc(),
+        );
+
+        let lines = live
+            .statusline(&statusline_request("cs", false, false, false))
+            .unwrap();
+        assert!(
+            lines.iter().any(|line| line == "+  \"statusLine\": {"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("installed the usage statusLine"),
+            "{lines:?}"
+        );
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(
+            text.starts_with("{\n  \"theme\": \"dark\",\n  \"permissions\": {\n    \"allow\": [\"Bash(ls)\"]\n  },\n  \"statusLine\": {\n    \"type\": \"command\",\n"),
+            "{text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        let command = parsed["statusLine"]["command"].as_str().unwrap();
+        assert!(
+            command.ends_with(&format!(
+                " accounts statusline --emit 'claude:seat' --state-dir '{}'",
+                state.path().display()
+            )),
+            "{command}"
+        );
+
+        // Installing again changes nothing.
+        let again = live
+            .statusline(&statusline_request("claude-seat", false, false, false))
+            .unwrap();
+        assert!(again[0].contains("nothing to change"), "{again:?}");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+
+        live.statusline(&statusline_request("claude-seat", true, false, false))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), SEAT_SETTINGS);
+        let none = live
+            .statusline(&statusline_request("claude-seat", true, false, false))
+            .unwrap();
+        assert!(none[0].contains("nothing to remove"), "{none:?}");
+    }
+
+    #[test]
+    fn statusline_dry_run_prints_a_diff_and_writes_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let live = claude_statusline_live_config(
+            state.path(),
+            home.path(),
+            None,
+            mv_core::time::now_utc(),
+        );
+        let settings = home.path().join("settings.json");
+
+        // No settings.json yet: the diff is a new file, and none appears.
+        let lines = live
+            .statusline(&statusline_request("claude-seat", false, true, false))
+            .unwrap();
+        assert_eq!(lines[0], "--- /dev/null");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("+    \"command\": ")),
+            "{lines:?}"
+        );
+        assert!(lines.last().unwrap().starts_with("dry run:"), "{lines:?}");
+        assert!(!settings.exists());
+
+        std::fs::write(&settings, SEAT_SETTINGS).unwrap();
+        let lines = live
+            .statusline(&statusline_request("claude-seat", false, true, false))
+            .unwrap();
+        assert_eq!(lines[0], format!("--- {}", settings.display()));
+        assert!(
+            lines.contains(&"+  \"statusLine\": {".to_owned()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"+  },".to_owned()), "{lines:?}");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), SEAT_SETTINGS);
+
+        // Uninstall's dry run leaves an installed key in place too.
+        live.statusline(&statusline_request("claude-seat", false, false, false))
+            .unwrap();
+        let installed = std::fs::read_to_string(&settings).unwrap();
+        let lines = live
+            .statusline(&statusline_request("claude-seat", true, true, false))
+            .unwrap();
+        assert!(
+            lines.iter().any(|line| line == "-  \"statusLine\": {"),
+            "{lines:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), installed);
+    }
+
+    #[test]
+    fn statusline_refuses_a_foreign_status_line_unless_forced() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings.json");
+        let foreign =
+            "{\n  \"statusLine\": {\"type\": \"command\", \"command\": \"~/bin/my-line\"},\n  \"theme\": \"dark\"\n}\n";
+        std::fs::write(&settings, foreign).unwrap();
+        let live = claude_statusline_live_config(
+            state.path(),
+            home.path(),
+            None,
+            mv_core::time::now_utc(),
+        );
+
+        for uninstall in [false, true] {
+            let error = live
+                .statusline(&statusline_request("claude-seat", uninstall, false, false))
+                .unwrap_err();
+            assert!(error.to_string().contains("--force"), "{error}");
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), foreign);
+        }
+
+        live.statusline(&statusline_request("claude-seat", false, false, true))
+            .unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(!text.contains("my-line"), "{text}");
+        assert!(text.ends_with("  },\n  \"theme\": \"dark\"\n}\n"), "{text}");
+    }
+
+    #[test]
+    fn statusline_install_refuses_a_non_claude_seat_and_an_unknown_one() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let live = claude_statusline_live_config(
+            state.path(),
+            home.path(),
+            None,
+            mv_core::time::now_utc(),
+        );
+        let error = live
+            .statusline(&statusline_request("codex-seat", false, true, false))
+            .unwrap_err();
+        assert!(error.to_string().contains("kind = \"claude\""), "{error}");
+        assert!(live
+            .statusline(&statusline_request("no-such-seat", false, true, false))
+            .is_err());
+        assert!(!home.path().join("settings.json").exists());
+    }
+
     /// `LiveConfig::prefer` used to always return `unconfigured()`
     /// (card `20261102-b-2f8d8e`) even with seats configured; this
     /// exercises the real write path through `seatstate::set_prefer`.
@@ -2314,7 +2958,7 @@ config_dir_var = "LOCAL_HOME"
 config_dir = "<<PLACEHOLDER: path>>"
 pool = "local:ollama-win"
 short = "ow"
-health_url = "http://100.100.24.245:1234/v1/models"
+health_url = "http://192.0.2.1:1234/v1/models"
 "#;
         let config =
             load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
@@ -2336,7 +2980,7 @@ health_url = "http://100.100.24.245:1234/v1/models"
         let live = local_seat_live_config(dir.path());
         let gauges = mv_state::gauge::load(dir.path());
         let probe = FakeLocalProbe(Err(
-            "local seat health check failed at http://100.100.24.245:1234/v1/models (timed out)"
+            "local seat health check failed at http://192.0.2.1:1234/v1/models (timed out)"
                 .to_string(),
         ));
         let state = account_state(
@@ -2349,7 +2993,7 @@ health_url = "http://100.100.24.245:1234/v1/models"
         );
         assert_eq!(
             state,
-            "local seat health check failed at http://100.100.24.245:1234/v1/models (timed out)"
+            "local seat health check failed at http://192.0.2.1:1234/v1/models (timed out)"
         );
     }
 

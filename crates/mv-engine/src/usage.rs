@@ -1,10 +1,22 @@
 //! Vendor usage parsers feeding the gauge store.
 //!
-//! Claude: reads `<config_dir>/.claude.json`'s `cachedUsageUtilization`
-//! block for the already-computed five-hour/seven-day utilization, and
-//! separately sums token usage out of session transcripts. Parsing here is
-//! pure — every function takes already-read JSON/text, not a path — so the
-//! file-walking (finding `.claude.json`, enumerating
+//! Claude: a seat's live weekly and five-hour usage comes from Claude
+//! Code's statusLine stdin JSON (`rate_limits.seven_day` /
+//! `rate_limits.five_hour`, card `20261203-b-fb7134`). The seat's
+//! statusLine command (`multiverse accounts statusline --emit`) hands that
+//! JSON to [`claude_statusline_emit`], which keeps only those two windows in
+//! a small per-pool sidecar under the fleet state dir
+//! ([`claude_usage_sidecar_path`]) and returns the one line the status bar
+//! shows; `accounts` reads the sidecar back with
+//! [`read_claude_usage_sidecar`]. [`parse_claude_utilization`] is the
+//! ported Python parser for `.claude.json`'s `cachedUsageUtilization`
+//! block. It is not wired anywhere: that key is not a documented Claude
+//! Code source, and the fleet's seat files do not carry it.
+//!
+//! Separately this module sums token usage out of session transcripts.
+//! Those parsers are pure. Every one takes already-read JSON/text, not a
+//! path — so the
+//! file-walking (enumerating
 //! `<config_dir>/projects/*/*.jsonl`) and the separate `usage-cache.json` /
 //! `usage-files-cache.json` caches described in `spec-seats-quotas.md` and
 //! `audit-dispatch-tasks-seats.md` finding 2 are **not** covered here: no
@@ -13,7 +25,11 @@
 //! caching layer is left for whichever file ends up owning it — see this
 //! task's `result.md`.
 
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 
 /// `cachedUsageUtilization.utilization.{five_hour,seven_day}` plus the
 /// cache key `cachedUsageUtilization.fetchedAtMs` (epoch milliseconds) —
@@ -39,6 +55,467 @@ pub fn parse_claude_utilization(claude_json: &Value) -> Option<ClaudeUtilization
         seven_day_percent: utilization.get("seven_day")?.as_f64()?,
         fetched_at_ms: node.get("fetchedAtMs")?.as_i64()?,
     })
+}
+
+// --- Claude Code statusLine sidecar (card `20261203-b-fb7134`) ---------
+
+/// The directory, directly inside the fleet state dir, that holds one
+/// statusLine sidecar per pool.
+pub const CLAUDE_USAGE_DIR: &str = "claude-usage";
+
+/// What a statusLine command prints when it has nothing to show: stdin
+/// that is not JSON, a payload with neither window (before the session's
+/// first API response, or a seat without a claude.ai plan), or any other
+/// error.
+pub const CLAUDE_STATUSLINE_FALLBACK: &str = "usage n/a";
+
+/// One `rate_limits` window from the statusLine stdin JSON, as Claude Code
+/// states it: `used_percentage` is 0-100, `resets_at` is Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeRateWindow {
+    pub used_percentage: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+/// One pool's statusLine sidecar: the two windows and when the statusLine
+/// command saw them. Nothing else from the stdin payload (session id,
+/// cwd, transcript path, model, cost) is kept. Either window may be
+/// absent, because Claude Code drops a window once its reset passes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeStatusLineUsage {
+    /// The pool this reading belongs to, checked on read so two pool names
+    /// that sanitize to one file name cannot read each other's reading.
+    pub pool: String,
+    /// When the statusLine command ran, written by
+    /// `mv_core::time::format_seconds_utc`.
+    pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day: Option<ClaudeRateWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<ClaudeRateWindow>,
+}
+
+/// `rate_limits.<name>` out of a statusLine payload. `None` when the
+/// window is absent, `used_percentage` is not a number in 0-100 (a JSON
+/// boolean is not a number), or the node is malformed. A missing or
+/// non-integer `resets_at` keeps the percentage and drops the clock.
+fn claude_rate_window(payload: &Value, name: &str) -> Option<ClaudeRateWindow> {
+    let window = payload.get("rate_limits")?.get(name)?;
+    let used = window.get("used_percentage")?.as_f64()?;
+    if !(0.0..=100.0).contains(&used) {
+        return None;
+    }
+    let resets_at = window
+        .get("resets_at")
+        .and_then(Value::as_i64)
+        .filter(|seconds| OffsetDateTime::from_unix_timestamp(*seconds).is_ok());
+    Some(ClaudeRateWindow {
+        used_percentage: used,
+        resets_at,
+    })
+}
+
+/// Parse one statusLine stdin payload into `pool`'s sidecar reading,
+/// stamped `observed_at`. `None` when the payload is not JSON or carries
+/// neither window.
+pub fn parse_claude_statusline(
+    stdin: &str,
+    pool: &str,
+    observed_at: OffsetDateTime,
+) -> Option<ClaudeStatusLineUsage> {
+    let payload: Value = serde_json::from_str(stdin).ok()?;
+    let seven_day = claude_rate_window(&payload, "seven_day");
+    let five_hour = claude_rate_window(&payload, "five_hour");
+    if seven_day.is_none() && five_hour.is_none() {
+        return None;
+    }
+    Some(ClaudeStatusLineUsage {
+        pool: pool.to_owned(),
+        observed_at: mv_core::time::format_seconds_utc(observed_at),
+        seven_day,
+        five_hour,
+    })
+}
+
+/// `<state_dir>/claude-usage/<pool>.json`. Any character in `pool` outside
+/// `[A-Za-z0-9._-]` becomes `_`; the sidecar's own `pool` field tells
+/// apart two pools that map to one name.
+pub fn claude_usage_sidecar_path(state_dir: &Path, pool: &str) -> PathBuf {
+    let name: String = pool
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    state_dir
+        .join(CLAUDE_USAGE_DIR)
+        .join(format!("{name}.json"))
+}
+
+/// Write `usage` to its pool's sidecar atomically, creating the
+/// `claude-usage` directory first.
+pub fn write_claude_usage_sidecar(
+    state_dir: &Path,
+    usage: &ClaudeStatusLineUsage,
+) -> std::io::Result<()> {
+    let path = claude_usage_sidecar_path(state_dir, &usage.pool);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(usage).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    mv_core::atomic::write_atomic(&path, &bytes)
+}
+
+/// `pool`'s sidecar, or `None` when it is missing, unreadable, malformed,
+/// or written for a different pool. Never an error: a seat with no
+/// sidecar shows no gauge.
+pub fn read_claude_usage_sidecar(state_dir: &Path, pool: &str) -> Option<ClaudeStatusLineUsage> {
+    let text = std::fs::read_to_string(claude_usage_sidecar_path(state_dir, pool)).ok()?;
+    let usage: ClaudeStatusLineUsage = serde_json::from_str(&text).ok()?;
+    (usage.pool == pool).then_some(usage)
+}
+
+/// The one status-bar line for a reading: the weekly window when present
+/// (`wk 42% · resets Thu 17:00 · 5h 12%`), otherwise the five-hour window
+/// (`5h 12% · resets Thu 17:00`). `to_local` turns a reset instant into
+/// the wall clock to print. When it cannot, the clock prints in UTC with a
+/// `UTC` suffix.
+pub fn claude_statusline_text(
+    usage: &ClaudeStatusLineUsage,
+    to_local: impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> String {
+    let (tag, primary, secondary) = match (usage.seven_day, usage.five_hour) {
+        (Some(weekly), session) => ("wk", weekly, session),
+        (None, Some(session)) => ("5h", session, None),
+        (None, None) => return CLAUDE_STATUSLINE_FALLBACK.to_owned(),
+    };
+    let mut line = format!("{tag} {:.0}%", primary.used_percentage);
+    let reset = primary
+        .resets_at
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    if let Some(reset) = reset {
+        let format = time::macros::format_description!("[weekday repr:short] [hour]:[minute]");
+        let clock = match to_local(reset) {
+            Some(local) => local.format(&format).ok(),
+            None => reset.format(&format).ok().map(|utc| format!("{utc} UTC")),
+        };
+        if let Some(clock) = clock {
+            line.push_str(&format!(" · resets {clock}"));
+        }
+    }
+    if let Some(session) = secondary {
+        line.push_str(&format!(" · 5h {:.0}%", session.used_percentage));
+    }
+    line
+}
+
+/// One statusLine refresh for `pool`: parse `stdin`, write the sidecar
+/// under `state_dir` when either window is present, and return the line to
+/// print. It never fails. A payload with no window, or input that is not
+/// JSON, writes nothing and returns [`CLAUDE_STATUSLINE_FALLBACK`]. A
+/// failed write still returns the reading's line, because the status bar
+/// should not go blank over a full disk.
+pub fn claude_statusline_emit(
+    stdin: &str,
+    pool: &str,
+    state_dir: Option<&Path>,
+    now: OffsetDateTime,
+    to_local: impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> String {
+    let Some(usage) = parse_claude_statusline(stdin, pool, now) else {
+        return CLAUDE_STATUSLINE_FALLBACK.to_owned();
+    };
+    if let Some(state_dir) = state_dir {
+        let _ = write_claude_usage_sidecar(state_dir, &usage);
+    }
+    claude_statusline_text(&usage, to_local)
+}
+
+// --- Claude settings.json statusLine edit (card `20261203-b-fb7134`) --
+
+/// The words every statusLine command `multiverse accounts statusline
+/// --install` writes contains. They mark a `statusLine` as Multiverse's
+/// own rather than someone else's.
+pub const CLAUDE_STATUSLINE_EMIT_MARKER: &str = " accounts statusline --emit ";
+
+/// Whether a `statusLine` value is one this install wrote.
+pub fn is_multiverse_statusline(value: &Value) -> bool {
+    value
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| command.contains(CLAUDE_STATUSLINE_EMIT_MARKER))
+}
+
+/// One top-level member of a JSON object's source text, as byte offsets:
+/// where its key starts, and where its value starts and ends.
+struct JsonMember {
+    key: String,
+    start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+/// The top-level object of `text`: the offsets of its `{` and `}` and its
+/// members in source order. `text` must already have parsed as a JSON
+/// object, so this scanner only has to find boundaries, not validate.
+fn json_object_members(text: &str) -> Option<(usize, usize, Vec<JsonMember>)> {
+    let bytes = text.as_bytes();
+    let skip_ws = |mut at: usize| {
+        while bytes
+            .get(at)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            at += 1;
+        }
+        at
+    };
+    let string_end = |at: usize| {
+        let mut at = at + 1;
+        while let Some(byte) = bytes.get(at) {
+            match byte {
+                b'\\' => at += 2,
+                b'"' => return Some(at + 1),
+                _ => at += 1,
+            }
+        }
+        None
+    };
+    let value_end = |at: usize| match bytes.get(at)? {
+        b'"' => string_end(at),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut at = at;
+            while let Some(byte) = bytes.get(at) {
+                match byte {
+                    b'"' => {
+                        at = string_end(at)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(at + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            None
+        }
+        _ => {
+            let mut at = at;
+            while bytes.get(at).is_some_and(|byte| {
+                !matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+            }) {
+                at += 1;
+            }
+            Some(at)
+        }
+    };
+    let open = skip_ws(0);
+    if bytes.get(open) != Some(&b'{') {
+        return None;
+    }
+    let mut members = Vec::new();
+    let mut at = skip_ws(open + 1);
+    loop {
+        match bytes.get(at)? {
+            b'}' => return Some((open, at, members)),
+            b',' => at = skip_ws(at + 1),
+            b'"' => {
+                let key_end = string_end(at)?;
+                let key: String = serde_json::from_str(&text[at..key_end]).ok()?;
+                let colon = skip_ws(key_end);
+                if bytes.get(colon) != Some(&b':') {
+                    return None;
+                }
+                let value_start = skip_ws(colon + 1);
+                let end = value_end(value_start)?;
+                members.push(JsonMember {
+                    key,
+                    start: at,
+                    value_start,
+                    value_end: end,
+                });
+                at = skip_ws(end);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse `text` as a JSON object for an edit, refusing anything else.
+fn settings_object(text: &str) -> Result<serde_json::Map<String, Value>, String> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err("is not a JSON object; fix it by hand first".to_owned()),
+        Err(error) => Err(format!("is not valid JSON ({error}); fix it by hand first")),
+    }
+}
+
+/// Check an edit before it is written: `after` must parse, hold exactly
+/// `status_line` (or no `statusLine` when `None`), and keep every other
+/// key of `before` unchanged.
+fn verify_statusline_edit(
+    before: &serde_json::Map<String, Value>,
+    after: &str,
+    status_line: Option<&Value>,
+) -> Result<(), String> {
+    let mut after = settings_object(after)
+        .map_err(|_| "the edit would not leave valid JSON; nothing written".to_owned())?;
+    let mut before = before.clone();
+    let wrote = after.remove("statusLine");
+    before.remove("statusLine");
+    if wrote.as_ref() != status_line || after != before {
+        return Err("the edit would change more than statusLine; nothing written".to_owned());
+    }
+    Ok(())
+}
+
+/// The leading whitespace of the line `at` is on, when that line holds
+/// nothing before `at` but whitespace. `None` means the member shares its
+/// line with something else, i.e. the object is written on one line.
+fn line_indent(text: &str, at: usize) -> Option<&str> {
+    let line_start = text[..at].rfind('\n')? + 1;
+    let indent = &text[line_start..at];
+    indent.chars().all(char::is_whitespace).then_some(indent)
+}
+
+/// `{"type": "command", "command": ...}`, laid out to match its
+/// surroundings: one line when `indent` is `None`, otherwise one key per
+/// line at two levels of `indent`.
+fn render_statusline_value(command: &str, indent: Option<&str>) -> String {
+    let command = Value::String(command.to_owned()).to_string();
+    match indent {
+        None => format!("{{\"type\": \"command\", \"command\": {command}}}"),
+        Some(indent) => format!(
+            "{{\n{indent}{indent}\"type\": \"command\",\n{indent}{indent}\"command\": {command}\n{indent}}}"
+        ),
+    }
+}
+
+/// The `settings.json` text with `statusLine` set to run `command`, or
+/// `None` when it already does. Every other byte stays as it was: an
+/// existing `statusLine` value is replaced in place, a new one goes after
+/// the last key, laid out like its neighbours. A `statusLine` this install
+/// did not write is refused unless `force`. `before` of `None` is a
+/// missing file, which becomes a new one.
+pub fn set_claude_statusline(
+    before: Option<&str>,
+    command: &str,
+    force: bool,
+) -> Result<Option<String>, String> {
+    let status_line = serde_json::json!({"type": "command", "command": command});
+    let Some(before) = before else {
+        return Ok(Some(format!(
+            "{{\n  \"statusLine\": {}\n}}\n",
+            render_statusline_value(command, Some("  "))
+        )));
+    };
+    let object = settings_object(before)?;
+    if let Some(existing) = object.get("statusLine") {
+        if existing.get("command") == status_line.get("command")
+            && existing.get("type") == status_line.get("type")
+        {
+            return Ok(None);
+        }
+        if !force && !is_multiverse_statusline(existing) {
+            return Err(format!(
+                "already has a different statusLine ({existing}); pass --force to replace it"
+            ));
+        }
+    }
+    let (open, close, members) = json_object_members(before)
+        .ok_or_else(|| "could not be scanned for its keys".to_owned())?;
+    let mut ours = members.iter().filter(|member| member.key == "statusLine");
+    let (existing, duplicate) = (ours.next(), ours.next());
+    if duplicate.is_some() {
+        return Err("has more than one statusLine key; fix it by hand first".to_owned());
+    }
+    let after = if let Some(member) = existing {
+        let value = render_statusline_value(command, line_indent(before, member.start));
+        format!(
+            "{}{value}{}",
+            &before[..member.value_start],
+            &before[member.value_end..]
+        )
+    } else if let Some(last) = members.last() {
+        let indent = line_indent(before, members[0].start);
+        let value = render_statusline_value(command, indent);
+        let separator = indent.map_or_else(|| " ".to_owned(), |indent| format!("\n{indent}"));
+        format!(
+            "{},{separator}\"statusLine\": {value}{}",
+            &before[..last.value_end],
+            &before[last.value_end..]
+        )
+    } else {
+        format!(
+            "{}\n  \"statusLine\": {}\n{}",
+            &before[..=open],
+            render_statusline_value(command, Some("  ")),
+            &before[close..]
+        )
+    };
+    verify_statusline_edit(&object, &after, Some(&status_line))?;
+    Ok(Some(after))
+}
+
+/// The `settings.json` text without its `statusLine` member, or `None`
+/// when it has none (or the file is missing). Removes exactly that member
+/// and the comma that joined it. A `statusLine` this install did not
+/// write is refused unless `force`.
+pub fn remove_claude_statusline(
+    before: Option<&str>,
+    force: bool,
+) -> Result<Option<String>, String> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    let object = settings_object(before)?;
+    let Some(existing) = object.get("statusLine") else {
+        return Ok(None);
+    };
+    if !force && !is_multiverse_statusline(existing) {
+        return Err(format!(
+            "has a statusLine this install did not write ({existing}); pass --force to remove it"
+        ));
+    }
+    let (open, close, members) = json_object_members(before)
+        .ok_or_else(|| "could not be scanned for its keys".to_owned())?;
+    let positions: Vec<usize> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| member.key == "statusLine")
+        .map(|(index, _)| index)
+        .collect();
+    let [index] = positions[..] else {
+        return Err("has more than one statusLine key; fix it by hand first".to_owned());
+    };
+    let after = if let Some(next) = members.get(index + 1) {
+        format!(
+            "{}{}",
+            &before[..members[index].start],
+            &before[next.start..]
+        )
+    } else if let Some(previous) = index.checked_sub(1).map(|at| &members[at]) {
+        format!(
+            "{}{}",
+            &before[..previous.value_end],
+            &before[members[index].value_end..]
+        )
+    } else {
+        format!("{}{}", &before[..=open], &before[close..])
+    };
+    verify_statusline_edit(&object, &after, None)?;
+    Ok(Some(after))
 }
 
 /// Sum every numeric field of one assistant message's `usage` block —
@@ -230,5 +707,370 @@ mod tests {
             codex_session_tokens(r#"{"total_token_usage":{"input_tokens":"not a number"}}"#),
             None
         );
+    }
+
+    // --- statusLine sidecar (card `20261203-b-fb7134`) -----------------
+
+    /// A statusLine payload in the documented shape, with the unrelated
+    /// fields a real one carries so the tests can check none is kept.
+    fn statusline_payload(rate_limits: Value) -> String {
+        json!({
+            "session_id": "synthetic-session",
+            "transcript_path": "/synthetic/transcript.jsonl",
+            "cwd": "/synthetic/project",
+            "model": {"id": "synthetic-model", "display_name": "Synthetic"},
+            "cost": {"total_cost_usd": 1.25},
+            "rate_limits": rate_limits,
+        })
+        .to_string()
+    }
+
+    /// 2026-10-19T12:00:00Z, a Monday.
+    const RESET_SECONDS: i64 = 1_792_411_200;
+
+    fn observed() -> OffsetDateTime {
+        time::macros::datetime!(2026-10-18 09:30:00 UTC)
+    }
+
+    fn utc_clock(instant: OffsetDateTime) -> Option<time::PrimitiveDateTime> {
+        Some(time::PrimitiveDateTime::new(instant.date(), instant.time()))
+    }
+
+    #[test]
+    fn statusline_payload_with_both_windows_keeps_both_and_nothing_else() {
+        let stdin = statusline_payload(json!({
+            "seven_day": {"used_percentage": 41.6, "resets_at": RESET_SECONDS},
+            "five_hour": {"used_percentage": 12.5, "resets_at": RESET_SECONDS - 3600},
+        }));
+        let state = tempfile::tempdir().unwrap();
+        let line = claude_statusline_emit(
+            &stdin,
+            "claude:seat",
+            Some(state.path()),
+            observed(),
+            utc_clock,
+        );
+        assert_eq!(line, "wk 42% · resets Mon 12:00 · 5h 12%");
+
+        let path = claude_usage_sidecar_path(state.path(), "claude:seat");
+        assert_eq!(path, state.path().join("claude-usage/claude_seat.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        for private in [
+            "synthetic-session",
+            "transcript",
+            "/synthetic/project",
+            "cost",
+        ] {
+            assert!(!text.contains(private), "{private} leaked into {text}");
+        }
+        let usage = read_claude_usage_sidecar(state.path(), "claude:seat").unwrap();
+        assert_eq!(usage.observed_at, "2026-10-18T09:30:00+00:00");
+        assert_eq!(
+            usage.seven_day,
+            Some(ClaudeRateWindow {
+                used_percentage: 41.6,
+                resets_at: Some(RESET_SECONDS),
+            })
+        );
+        assert_eq!(
+            usage.five_hour,
+            Some(ClaudeRateWindow {
+                used_percentage: 12.5,
+                resets_at: Some(RESET_SECONDS - 3600),
+            })
+        );
+    }
+
+    #[test]
+    fn statusline_payload_missing_a_window_keeps_the_other() {
+        let state = tempfile::tempdir().unwrap();
+        let weekly_only = statusline_payload(json!({
+            "seven_day": {"used_percentage": 42, "resets_at": RESET_SECONDS},
+        }));
+        let line = claude_statusline_emit(
+            &weekly_only,
+            "claude:seat",
+            Some(state.path()),
+            observed(),
+            utc_clock,
+        );
+        assert_eq!(line, "wk 42% · resets Mon 12:00");
+        let usage = read_claude_usage_sidecar(state.path(), "claude:seat").unwrap();
+        assert!(usage.seven_day.is_some());
+        assert_eq!(usage.five_hour, None);
+        assert!(
+            !std::fs::read_to_string(claude_usage_sidecar_path(state.path(), "claude:seat"))
+                .unwrap()
+                .contains("five_hour")
+        );
+
+        let session_only = statusline_payload(json!({
+            "five_hour": {"used_percentage": 7, "resets_at": RESET_SECONDS},
+        }));
+        let line = claude_statusline_emit(
+            &session_only,
+            "claude:seat",
+            Some(state.path()),
+            observed(),
+            utc_clock,
+        );
+        assert_eq!(line, "5h 7% · resets Mon 12:00");
+        let usage = read_claude_usage_sidecar(state.path(), "claude:seat").unwrap();
+        assert_eq!(usage.seven_day, None);
+        assert_eq!(usage.five_hour.unwrap().used_percentage, 7.0);
+    }
+
+    #[test]
+    fn statusline_without_any_window_or_with_malformed_stdin_writes_nothing_and_falls_back() {
+        let state = tempfile::tempdir().unwrap();
+        for stdin in [
+            String::new(),
+            "not json at all".to_owned(),
+            "{ truncated".to_owned(),
+            "[1, 2]".to_owned(),
+            json!({"session_id": "x"}).to_string(),
+            statusline_payload(json!({})),
+            statusline_payload(json!("nope")),
+            statusline_payload(json!({"seven_day": {"used_percentage": 140}})),
+            statusline_payload(json!({"seven_day": {"used_percentage": -1}})),
+            statusline_payload(json!({"seven_day": {"used_percentage": true}})),
+            statusline_payload(json!({"seven_day": {"used_percentage": "42"}})),
+            statusline_payload(json!({"five_hour": {"resets_at": RESET_SECONDS}})),
+        ] {
+            let line = claude_statusline_emit(
+                &stdin,
+                "claude:seat",
+                Some(state.path()),
+                observed(),
+                utc_clock,
+            );
+            assert_eq!(line, CLAUDE_STATUSLINE_FALLBACK, "{stdin:?}");
+        }
+        assert!(!state.path().join(CLAUDE_USAGE_DIR).exists());
+    }
+
+    #[test]
+    fn statusline_window_without_a_usable_reset_keeps_its_percentage() {
+        let stdin = statusline_payload(json!({
+            "seven_day": {"used_percentage": 30, "resets_at": "soon"},
+        }));
+        let usage = parse_claude_statusline(&stdin, "claude:seat", observed()).unwrap();
+        assert_eq!(
+            usage.seven_day,
+            Some(ClaudeRateWindow {
+                used_percentage: 30.0,
+                resets_at: None,
+            })
+        );
+        assert_eq!(claude_statusline_text(&usage, utc_clock), "wk 30%");
+    }
+
+    #[test]
+    fn statusline_clock_prints_in_utc_when_no_local_zone_resolves() {
+        let stdin = statusline_payload(json!({
+            "seven_day": {"used_percentage": 42, "resets_at": RESET_SECONDS},
+        }));
+        let usage = parse_claude_statusline(&stdin, "claude:seat", observed()).unwrap();
+        assert_eq!(
+            claude_statusline_text(&usage, |_| None),
+            "wk 42% · resets Mon 12:00 UTC"
+        );
+    }
+
+    #[test]
+    fn statusline_still_prints_its_line_when_the_sidecar_cannot_be_written() {
+        let state = tempfile::tempdir().unwrap();
+        // A file where the `claude-usage` directory would go.
+        std::fs::write(state.path().join(CLAUDE_USAGE_DIR), "").unwrap();
+        let stdin = statusline_payload(json!({
+            "seven_day": {"used_percentage": 42, "resets_at": RESET_SECONDS},
+        }));
+        let line = claude_statusline_emit(
+            &stdin,
+            "claude:seat",
+            Some(state.path()),
+            observed(),
+            utc_clock,
+        );
+        assert_eq!(line, "wk 42% · resets Mon 12:00");
+    }
+
+    #[test]
+    fn a_sidecar_for_another_pool_or_a_malformed_one_reads_as_none() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(read_claude_usage_sidecar(state.path(), "claude:seat").is_none());
+        let usage = ClaudeStatusLineUsage {
+            pool: "claude_seat".into(),
+            observed_at: "2026-10-18T09:30:00+00:00".into(),
+            seven_day: Some(ClaudeRateWindow {
+                used_percentage: 1.0,
+                resets_at: None,
+            }),
+            five_hour: None,
+        };
+        write_claude_usage_sidecar(state.path(), &usage).unwrap();
+        assert_eq!(
+            read_claude_usage_sidecar(state.path(), "claude_seat"),
+            Some(usage)
+        );
+        assert!(
+            read_claude_usage_sidecar(state.path(), "claude:seat").is_none(),
+            "same file name, different pool"
+        );
+        std::fs::write(
+            claude_usage_sidecar_path(state.path(), "claude:seat"),
+            "{ truncated",
+        )
+        .unwrap();
+        assert!(read_claude_usage_sidecar(state.path(), "claude:seat").is_none());
+    }
+
+    // --- settings.json statusLine edit ---------------------------------
+
+    const OURS: &str =
+        "'/bin/multiverse' accounts statusline --emit 'claude:seat' --state-dir '/state'";
+
+    #[test]
+    fn set_statusline_creates_a_missing_file() {
+        let text = set_claude_statusline(None, OURS, false).unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"statusLine": {"type": "command", "command": OURS}})
+        );
+        assert!(text.starts_with("{\n  \"statusLine\": {\n    \"type\": \"command\",\n"));
+    }
+
+    #[test]
+    fn set_statusline_appends_in_the_files_own_layout_and_touches_nothing_else() {
+        // Strings holding braces, brackets, commas, escaped quotes and a
+        // `statusLine` look-alike must not confuse the key scanner.
+        let pretty = "{\n    \"note\": \"a } ] , \\\" \\\\ \\\"statusLine\\\": x\",\n    \"nested\": {\"statusLine\": 1, \"list\": [1, {\"a\": [2]}]},\n    \"n\": -1.5e3,\n    \"t\": true\n}\n";
+        let after = set_claude_statusline(Some(pretty), OURS, false)
+            .unwrap()
+            .unwrap();
+        let expected_head = "{\n    \"note\": \"a } ] , \\\" \\\\ \\\"statusLine\\\": x\",\n    \"nested\": {\"statusLine\": 1, \"list\": [1, {\"a\": [2]}]},\n    \"n\": -1.5e3,\n    \"t\": true,\n    \"statusLine\": {\n        \"type\": \"command\",\n        \"command\": ";
+        assert!(after.starts_with(expected_head), "{after}");
+        assert!(after.ends_with("\n    }\n}\n"), "{after}");
+
+        let compact = r#"{"a":1,"b":[1,2]}"#;
+        let after = set_claude_statusline(Some(compact), OURS, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.starts_with(r#"{"a":1,"b":[1,2], "statusLine": {"type": "command", "command": "#),
+            "{after}"
+        );
+        assert!(after.ends_with("}}"), "{after}");
+
+        for empty in ["{}", "{ }\n", "\n{\n}\n"] {
+            let after = set_claude_statusline(Some(empty), OURS, false)
+                .unwrap()
+                .unwrap();
+            let parsed: Value = serde_json::from_str(&after).unwrap();
+            assert_eq!(parsed["statusLine"]["command"], OURS, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn set_statusline_replaces_its_own_value_in_place_and_leaves_a_match_alone() {
+        let older = "{\n  \"statusLine\": {\"type\": \"command\", \"command\": \"'/old/multiverse' accounts statusline --emit 'claude:seat' --state-dir '/state'\"},\n  \"theme\": \"dark\"\n}\n";
+        let after = set_claude_statusline(Some(older), OURS, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.starts_with("{\n  \"statusLine\": {\n    \"type\": \"command\",\n"),
+            "{after}"
+        );
+        assert!(
+            after.ends_with("\n  },\n  \"theme\": \"dark\"\n}\n"),
+            "{after}"
+        );
+        assert_eq!(
+            set_claude_statusline(Some(&after), OURS, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn set_statusline_refuses_a_foreign_value_unless_forced() {
+        let foreign = r#"{"statusLine": {"type": "command", "command": "echo hi"}, "x": 1}"#;
+        let error = set_claude_statusline(Some(foreign), OURS, false).unwrap_err();
+        assert!(
+            error.contains("--force") && error.contains("echo hi"),
+            "{error}"
+        );
+        let forced = set_claude_statusline(Some(foreign), OURS, true)
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&forced).unwrap();
+        assert_eq!(parsed["statusLine"]["command"], OURS);
+        assert_eq!(parsed["x"], 1);
+    }
+
+    #[test]
+    fn statusline_edits_refuse_malformed_settings_and_duplicate_keys() {
+        for bad in ["", "{ truncated", "[1, 2]", "\"text\"", "\u{feff}{}"] {
+            assert!(
+                set_claude_statusline(Some(bad), OURS, true).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                remove_claude_statusline(Some(bad), true).is_err(),
+                "{bad:?}"
+            );
+        }
+        let duplicate = format!(
+            r#"{{"statusLine": 1, "statusLine": {{"type": "command", "command": "{}"}}}}"#,
+            OURS
+        );
+        assert!(set_claude_statusline(
+            Some(&duplicate),
+            "other accounts statusline --emit x",
+            false
+        )
+        .unwrap_err()
+        .contains("more than one"));
+        assert!(remove_claude_statusline(Some(&duplicate), false)
+            .unwrap_err()
+            .contains("more than one"));
+    }
+
+    #[test]
+    fn remove_statusline_takes_out_exactly_its_member() {
+        let value = format!(r#"{{"type": "command", "command": {}}}"#, json!(OURS));
+        let first = format!("{{\n  \"statusLine\": {value},\n  \"a\": 1,\n  \"b\": 2\n}}\n");
+        assert_eq!(
+            remove_claude_statusline(Some(&first), false)
+                .unwrap()
+                .unwrap(),
+            "{\n  \"a\": 1,\n  \"b\": 2\n}\n"
+        );
+        let middle = format!("{{\n  \"a\": 1,\n  \"statusLine\": {value},\n  \"b\": 2\n}}\n");
+        assert_eq!(
+            remove_claude_statusline(Some(&middle), false)
+                .unwrap()
+                .unwrap(),
+            "{\n  \"a\": 1,\n  \"b\": 2\n}\n"
+        );
+        let last = format!("{{\n  \"a\": 1,\n  \"statusLine\": {value}\n}}\n");
+        assert_eq!(
+            remove_claude_statusline(Some(&last), false)
+                .unwrap()
+                .unwrap(),
+            "{\n  \"a\": 1\n}\n"
+        );
+        let only = format!("{{\"statusLine\": {value}}}\n");
+        assert_eq!(
+            remove_claude_statusline(Some(&only), false)
+                .unwrap()
+                .unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            remove_claude_statusline(Some("{\"a\": 1}"), false).unwrap(),
+            None
+        );
+        assert_eq!(remove_claude_statusline(None, false).unwrap(), None);
     }
 }

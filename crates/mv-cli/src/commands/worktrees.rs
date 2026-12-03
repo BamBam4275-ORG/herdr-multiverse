@@ -1522,8 +1522,10 @@ mod tests {
     use super::herdr_env::HerdrEnvGuard;
     use super::lane_child::LaneChild;
     use super::*;
-    use mv_state::worktrees::{Lane, LaneObserver};
+    use mv_state::worktrees::{CwdProbeOverride, Lane, LaneObserver};
+    use std::cell::RefCell;
     use std::process::Command;
+    use std::rc::Rc;
 
     /// Nanoseconds alone are not enough: this crate's test binary runs
     /// every `#[test]` fn as a thread of one process, and under heavy
@@ -1800,6 +1802,7 @@ mod tests {
     /// [`rescue_item_lines`].
     #[test]
     fn cli_rescue_skips_a_task_dir_venv_and_copies_artifacts() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let task = "20261101-builder-4961e4";
@@ -1918,6 +1921,7 @@ mod tests {
     /// `HEAD` exactly where it was.
     #[test]
     fn cli_merge_refuses_on_a_gitleaks_finding_and_leaves_main_unchanged() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let task = "20261101-fixer-abcdef";
@@ -1979,6 +1983,7 @@ mod tests {
     /// merge sha, matching what `HEAD` now points at.
     #[test]
     fn cli_merge_merges_a_clean_lane_and_prints_the_merge_sha() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let task = "20261101-fixer-abcdef";
@@ -2073,6 +2078,7 @@ mod tests {
     /// though round 1's own status file still reads `blocked`.
     #[test]
     fn cli_merge_of_an_adopted_task_id_lands_the_adopted_lanes_branch() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let owner = "20261101-builder-aaaaaa";
@@ -2109,6 +2115,7 @@ mod tests {
     /// written by hand.
     #[test]
     fn cli_merge_honors_a_supersede_of_an_abandoned_lane() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let owner = "20261101-builder-dddddd";
@@ -2156,6 +2163,7 @@ mod tests {
     /// declared gitignored `lane_setup` output no longer refuses the merge.
     #[test]
     fn cli_merge_honors_the_projects_declared_regenerable_paths() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         std::fs::write(repo.0.join(".gitignore"), "gen/\n").unwrap();
         for args in [
@@ -2197,6 +2205,7 @@ mod tests {
     /// `44d217a`) instead of refusing it as an unrescued ignored file.
     #[test]
     fn cli_merge_does_not_refuse_an_ignored_egg_info_directory() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         std::fs::write(repo.0.join(".gitignore"), "*.egg-info/\n").unwrap();
         for args in [
@@ -2228,6 +2237,7 @@ mod tests {
     /// an install hint, and merges nothing.
     #[test]
     fn cli_merge_exits_needs_config_when_gitleaks_is_missing_and_required() {
+        let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let task = "20261101-fixer-abcdef";
@@ -2328,6 +2338,23 @@ mod tests {
     /// `20261123-b-57db68`) — the real host-wide probe never runs here.
     fn inject_lane_processes(rows: Vec<mv_engine::dockerreport::ProcessCwd>) {
         super::LANE_PROCESS_TABLE.with(|table| *table.borrow_mut() = rows);
+    }
+
+    /// Makes `child` the one process `mv_state`'s own live-cwd check sees
+    /// holding `cwd` on this test's thread, for as long as the returned
+    /// guard lives (card `20261124-b-a1b918`) — the host `lsof`/`ps` probe
+    /// never runs here. Once something signals `child` it is no longer
+    /// named, as the host probe stops listing a process that has exited.
+    fn hold_lane_cwd(child: &Rc<RefCell<LaneChild>>, cwd: &Path) -> CwdProbeOverride {
+        let (child, cwd) = (Rc::clone(child), cwd.to_path_buf());
+        CwdProbeOverride::holders(move || {
+            let mut child = child.borrow_mut();
+            if child.not_signalled() {
+                vec![(child.id(), cwd.clone())]
+            } else {
+                Vec::new()
+            }
+        })
     }
 
     /// A pid this test did not spawn itself — a shell's own `sleep` —
@@ -2668,11 +2695,11 @@ mod tests {
             Some("ssh mux master")
         );
         assert_eq!(
-            ssh_leftover_class("ssh -l u -W [10.0.0.5]:22 jump"),
+            ssh_leftover_class("ssh -l u -W [192.0.2.5]:22 jump"),
             Some("ssh -W proxy")
         );
         assert_eq!(
-            ssh_leftover_class("/usr/bin/ssh -W10.0.0.5:22 jump"),
+            ssh_leftover_class("/usr/bin/ssh -W192.0.2.5:22 jump"),
             Some("ssh -W proxy")
         );
         for plain in [
@@ -2738,7 +2765,7 @@ mod tests {
         assert_eq!(exits, vec![ssh_mux_exit_argv("/tmp/cm-u@h:22")]);
         assert_eq!(reaped, vec![8]);
 
-        let (exits, reaped) = run(&process(9, "ssh"), Some("ssh -W [10.0.0.5]:22 jump"));
+        let (exits, reaped) = run(&process(9, "ssh"), Some("ssh -W [192.0.2.5]:22 jump"));
         assert!(exits.is_empty(), "a -W proxy is never sent -O exit");
         assert_eq!(reaped, vec![9]);
 
@@ -2840,7 +2867,7 @@ mod tests {
                  system dial-stdio"
                     .to_string(),
             );
-            args.insert(proxy.id(), "ssh -W [10.0.0.5]:22 jump".to_string());
+            args.insert(proxy.id(), "ssh -W [192.0.2.5]:22 jump".to_string());
             args.insert(session.id(), "ssh build-host".to_string());
         });
         SSH_MUX_EXITS.with(|exits| exits.borrow_mut().clear());
@@ -2874,8 +2901,9 @@ mod tests {
         let worktrees = Worktrees::new(&repo.0).unwrap();
         let task = "20261101-fixer-cdefab";
         let lane = done_lane(&worktrees, task);
-        let child = LaneChild::sleep_in(&lane.path);
-        inject_lane_processes(vec![child.row(&lane.path, "sleep")]);
+        let child = Rc::new(RefCell::new(LaneChild::sleep_in(&lane.path)));
+        inject_lane_processes(vec![child.borrow().row(&lane.path, "sleep")]);
+        let _cwd = hold_lane_cwd(&child, &lane.path);
         let config_dir = tempfile::tempdir().unwrap();
         let config_path = config_dir.path().join("config.toml");
         std::fs::write(
@@ -2899,7 +2927,7 @@ mod tests {
         assert_eq!(error.code(), crate::exit::ERROR);
         let message = error.to_string();
         assert!(
-            message.contains(&format!("pid {}", child.id())),
+            message.contains(&format!("pid {}", child.borrow().id())),
             "{message}"
         );
         assert!(message.contains("--prune --reap --yes"), "{message}");
@@ -2934,8 +2962,9 @@ mod tests {
             .success());
         let _herdr = HerdrEnvGuard::unreachable();
 
-        let mut child = LaneChild::sleep_in(&lane.path);
-        inject_lane_processes(vec![child.row(&lane.path, "sleep")]);
+        let child = Rc::new(RefCell::new(LaneChild::sleep_in(&lane.path)));
+        inject_lane_processes(vec![child.borrow().row(&lane.path, "sleep")]);
+        let _cwd = hold_lane_cwd(&child, &lane.path);
 
         let path = repo.0.to_str().unwrap();
         let plain = crate::args::command()
@@ -2948,7 +2977,7 @@ mod tests {
             "a plain --prune must keep a lane with a live process cwd"
         );
         assert!(
-            child.not_signalled(),
+            child.borrow_mut().not_signalled(),
             "a plain --prune must never signal the process"
         );
 
@@ -2966,7 +2995,7 @@ mod tests {
         assert!(run(sub).is_ok());
 
         assert!(
-            child.signalled_within(30).is_some(),
+            child.borrow_mut().signalled_within(30).is_some(),
             "--prune --reap must signal the process"
         );
         assert!(
@@ -3296,7 +3325,7 @@ mod tests {
                     "ssh -o ControlMaster=auto -o ControlPath=/tmp/cm-601 \
                      -o ControlPersist=15m -l u -- host docker system dial-stdio",
                 ),
-                (602, "ssh", 601, "ssh -l u -W [10.0.0.5]:22 jump"),
+                (602, "ssh", 601, "ssh -l u -W [192.0.2.5]:22 jump"),
             ],
         );
         let (notes, outcome, attempts) = merge_with(&mut fake, 1);
@@ -3315,7 +3344,7 @@ mod tests {
         );
         assert!(printed.contains("ssh mux master"), "{printed}");
         assert!(
-            printed.contains("pid 602 `ssh -l u -W [10.0.0.5]:22 jump`"),
+            printed.contains("pid 602 `ssh -l u -W [192.0.2.5]:22 jump`"),
             "{printed}"
         );
         assert!(printed.contains("ssh -W proxy"), "{printed}");

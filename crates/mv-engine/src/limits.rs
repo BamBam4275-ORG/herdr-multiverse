@@ -656,15 +656,48 @@ fn claude_gauge_re() -> &'static Regex {
     })
 }
 
-/// Python's `_CLAUDE_TZ_OFFSETS`: the only two timezone abbreviations
+/// Python's `_CLAUDE_TZ_OFFSETS` (`UTC`, `IST`), widened with the US
+/// Pacific and Eastern zones: the timezone abbreviations
 /// [`parse_claude_reset`] resolves a reset clock against — an abbreviation
 /// not listed here still yields a [`Gauge`], just with `resets_at: None`.
-fn claude_tz_offset(abbrev: &str) -> Option<time::UtcOffset> {
-    match abbrev.trim() {
-        "UTC" => Some(time::UtcOffset::UTC),
-        "IST" => time::UtcOffset::from_hms(5, 30, 0).ok(),
-        _ => None,
-    }
+/// The explicit `PST`/`PDT`/`EST`/`EDT` forms are fixed offsets; the
+/// generic `PT`/`ET` forms pick standard or daylight time from `local`, the
+/// banner's own wall-clock reading, via [`us_daylight_time`].
+fn claude_tz_offset(abbrev: &str, local: time::PrimitiveDateTime) -> Option<time::UtcOffset> {
+    let hours = match abbrev.trim() {
+        "UTC" => return Some(time::UtcOffset::UTC),
+        "IST" => return time::UtcOffset::from_hms(5, 30, 0).ok(),
+        "PST" => -8,
+        "PDT" => -7,
+        "PT" if us_daylight_time(local) => -7,
+        "PT" => -8,
+        "EST" => -5,
+        "EDT" => -4,
+        "ET" if us_daylight_time(local) => -4,
+        "ET" => -5,
+        _ => return None,
+    };
+    time::UtcOffset::from_hms(hours, 0, 0).ok()
+}
+
+/// Whether a US wall-clock reading falls in daylight time: from 02:00 on
+/// the second Sunday of March up to 02:00 on the first Sunday of November
+/// (the rule since 2007). The repeated 01:00-01:59 hour in November reads
+/// as daylight time — a banner with a bare `PT`/`ET` cannot say which.
+fn us_daylight_time(local: time::PrimitiveDateTime) -> bool {
+    let nth_sunday = |month: time::Month, nth: i64| {
+        let first = time::Date::from_calendar_date(local.year(), month, 1).ok()?;
+        let to_sunday = (7 - i64::from(first.weekday().number_days_from_sunday())) % 7;
+        Some(first + time::Duration::days(to_sunday + 7 * (nth - 1)))
+    };
+    let (Some(start), Some(end)) = (
+        nth_sunday(time::Month::March, 2),
+        nth_sunday(time::Month::November, 1),
+    ) else {
+        return false;
+    };
+    let two_am = time::Time::from_hms(2, 0, 0).expect("02:00 is a valid time");
+    start.with_time(two_am) <= local && local < end.with_time(two_am)
 }
 
 /// Python's `_CLAUDE_RESET_DATE_FORMAT` ("%b %d, %Y, %I:%M %p" — "Oct 19,
@@ -702,7 +735,6 @@ fn claude_reset_month(abbrev: &str) -> Option<time::Month> {
 /// date that does not match [`claude_reset_date_re`], yields `None` rather
 /// than a guessed offset; the gauge itself still stands either way.
 fn parse_claude_reset(date_text: &str, tz_abbrev: &str) -> Option<OffsetDateTime> {
-    let offset = claude_tz_offset(tz_abbrev)?;
     let caught = claude_reset_date_re().captures(date_text.trim())?;
     let month = claude_reset_month(&caught[1])?;
     let day: u8 = caught[2].parse().ok()?;
@@ -719,11 +751,9 @@ fn parse_claude_reset(date_text: &str, tz_abbrev: &str) -> Option<OffsetDateTime
     }
     let date = time::Date::from_calendar_date(year, month, day).ok()?;
     let time_of_day = time::Time::from_hms(hour, minute, 0).ok()?;
-    Some(
-        date.with_time(time_of_day)
-            .assume_offset(offset)
-            .to_offset(time::UtcOffset::UTC),
-    )
+    let local = date.with_time(time_of_day);
+    let offset = claude_tz_offset(tz_abbrev, local)?;
+    Some(local.assume_offset(offset).to_offset(time::UtcOffset::UTC))
 }
 
 /// Python's `_read_claude_gauge`: claude/claude-alt's own "You've used N% of
@@ -834,6 +864,114 @@ pub fn record_gauge(state_dir: &Path, pool: &str, gauge: &Gauge, observed_at: Of
             .map(mv_core::time::format_seconds_utc)
             .or(carried_resets_at);
         entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
+    });
+}
+
+// --- Claude statusLine gauge (card `20261203-b-fb7134`) -----------------
+//
+// A claude seat's statusLine command keeps the `rate_limits` windows from
+// Claude Code's statusLine stdin in a per-pool sidecar
+// ([`crate::usage::read_claude_usage_sidecar`]), so a seat shows a gauge
+// without a live pane to scrape. It lands in the same pool-keyed store
+// [`record_gauge`] writes, so every reader of that store — `accounts`,
+// DRAINING, the board — sees it.
+
+/// The label a Claude gauge's weekly window carries — the same text
+/// [`read_claude_gauge`] builds from a "weekly limit" banner, so a banner's
+/// clock can be matched back to its window.
+const CLAUDE_WEEKLY_LABEL: &str = "weekly limit";
+
+/// The five-hour window's label, matching a "session limit" banner.
+const CLAUDE_SESSION_LABEL: &str = "session limit";
+
+/// The gauge entry a statusLine sidecar reading makes of `previous` (the
+/// pool's stored entry, if any), or `None` to leave the store as it is.
+///
+/// - The weekly (`seven_day`) window is the primary `percent_left` and the
+///   five-hour window is the secondary. When the weekly window is absent
+///   (Claude Code drops a window once its reset passes), the five-hour
+///   window is the primary and there is no secondary. Both are percent
+///   *used* in the sidecar, inverted through [`percent_left_from_used`].
+/// - Each window's `resets_at` (Unix seconds) is stored as a UTC
+///   timestamp. A window with no clock of its own keeps a stored banner
+///   clock for the same window (matched by label) while that clock is
+///   still after the reading. A clock that had already passed is dropped.
+/// - The sidecar's `observed_at` is the entry's `observed_at`, so the
+///   accounts listing's six-hour staleness rule ages the reading from when
+///   the statusLine command ran.
+/// - Newer stored evidence wins: a `previous` observed after the reading
+///   (a pane banner the tick just read) is never replaced by an older one.
+pub fn claude_statusline_gauge(
+    reading: &crate::usage::ClaudeStatusLineUsage,
+    previous: Option<&mv_state::gauge::GaugeEntry>,
+) -> Option<mv_state::gauge::GaugeEntry> {
+    let parse = crate::breaker::parse_stored_timestamp;
+    let observed_at = parse(&reading.observed_at)?;
+    if previous
+        .and_then(|entry| entry.observed_at.as_deref())
+        .and_then(parse)
+        .is_some_and(|stored_at| stored_at > observed_at)
+    {
+        return None;
+    }
+    let left = |window: Option<crate::usage::ClaudeRateWindow>| {
+        let window = window?;
+        Some((percent_left_from_used(window.used_percentage)?, window))
+    };
+    let (primary, primary_label, secondary) =
+        match (left(reading.seven_day), left(reading.five_hour)) {
+            (Some(weekly), session) => (weekly, CLAUDE_WEEKLY_LABEL, session),
+            (None, Some(session)) => (session, CLAUDE_SESSION_LABEL, None),
+            (None, None) => return None,
+        };
+    let banner_clock = |label: &str| {
+        let entry = previous?;
+        [
+            (&entry.label, &entry.resets_at),
+            (&entry.label_secondary, &entry.resets_at_secondary),
+        ]
+        .into_iter()
+        .find(|(window, _)| window.as_deref() == Some(label))
+        .and_then(|(_, clock)| clock.clone())
+        .filter(|clock| parse(clock).is_some_and(|reset_at| reset_at > observed_at))
+    };
+    let clock = |window: crate::usage::ClaudeRateWindow, label: &str| {
+        window
+            .resets_at
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .map(mv_core::time::format_seconds_utc)
+            .or_else(|| banner_clock(label))
+    };
+
+    let mut entry = previous.cloned().unwrap_or_default();
+    entry.vendor = Some("claude".to_owned());
+    entry.percent_left = Some(primary.0);
+    entry.label = Some(primary_label.to_owned());
+    entry.resets_at = clock(primary.1, primary_label);
+    entry.window_minutes = None;
+    entry.percent_left_secondary = secondary.map(|(left, _)| left);
+    entry.label_secondary = secondary.map(|_| CLAUDE_SESSION_LABEL.to_owned());
+    entry.resets_at_secondary =
+        secondary.and_then(|(_, window)| clock(window, CLAUDE_SESSION_LABEL));
+    entry.window_minutes_secondary = None;
+    entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
+    Some(entry)
+}
+
+/// Persist a statusLine sidecar reading as `pool`'s gauge through
+/// [`claude_statusline_gauge`], read-modify-write under the store's own
+/// lock so the newer-evidence check sees whatever a concurrent tick just
+/// wrote. Best-effort, like [`record_gauge`]: a lock or write failure is
+/// swallowed.
+pub fn record_claude_statusline(
+    state_dir: &Path,
+    pool: &str,
+    reading: &crate::usage::ClaudeStatusLineUsage,
+) {
+    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+        if let Some(entry) = claude_statusline_gauge(reading, map.get(pool)) {
+            map.insert(pool.to_owned(), entry);
+        }
     });
 }
 
@@ -1335,11 +1473,90 @@ mod tests {
     #[test]
     fn claude_banner_with_an_unlisted_timezone_still_yields_a_gauge_with_no_reset_clock() {
         let gauge = read_claude_gauge(
-            "You've used 10% of your weekly limit · resets Oct 19, 2026, 5:30 PM (PST)",
+            "You've used 10% of your weekly limit · resets Oct 19, 2026, 5:30 PM (CET)",
         )
         .unwrap();
         assert_eq!(gauge.percent_left, 90.0);
         assert_eq!(gauge.resets_at, None);
+    }
+
+    #[test]
+    fn claude_pst_banner_records_its_reset_clock_in_utc() {
+        let dir = tempfile::tempdir().unwrap();
+        let gauge = read_claude_gauge(
+            "You've used 10% of your weekly limit · resets Oct 19, 2026, 5:30 PM (PST)",
+        )
+        .unwrap();
+        // 17:30 PST (-08:00) == Oct 20, 01:30 UTC.
+        assert_eq!(
+            gauge.resets_at,
+            Some(time::macros::datetime!(2026-10-20 01:30:00 UTC))
+        );
+        record_gauge(
+            dir.path(),
+            "claude:seat",
+            &gauge,
+            time::macros::datetime!(2026-10-19 20:00:00 UTC),
+        );
+        assert_eq!(
+            mv_state::gauge::load(dir.path())["claude:seat"]
+                .resets_at
+                .as_deref(),
+            Some("2026-10-20T01:30:00+00:00")
+        );
+    }
+
+    #[test]
+    fn claude_us_zone_abbreviations_resolve_to_their_offsets() {
+        let reset = |tz: &str, date: &str| {
+            read_claude_gauge(&format!(
+                "You've used 10% of your weekly limit · resets {date} ({tz})"
+            ))
+            .unwrap()
+            .resets_at
+        };
+        use time::macros::datetime;
+        let summer = "Jul 1, 2026, 9:00 AM";
+        let winter = "Jan 15, 2026, 9:00 AM";
+        assert_eq!(reset("PDT", summer), Some(datetime!(2026-07-01 16:00 UTC)));
+        assert_eq!(reset("PT", summer), Some(datetime!(2026-07-01 16:00 UTC)));
+        assert_eq!(reset("PST", winter), Some(datetime!(2026-01-15 17:00 UTC)));
+        assert_eq!(reset("PT", winter), Some(datetime!(2026-01-15 17:00 UTC)));
+        assert_eq!(reset("EDT", summer), Some(datetime!(2026-07-01 13:00 UTC)));
+        assert_eq!(reset("ET", summer), Some(datetime!(2026-07-01 13:00 UTC)));
+        assert_eq!(reset("EST", winter), Some(datetime!(2026-01-15 14:00 UTC)));
+        assert_eq!(reset("ET", winter), Some(datetime!(2026-01-15 14:00 UTC)));
+        // An explicit abbreviation is a fixed offset, whatever the date.
+        assert_eq!(reset("PST", summer), Some(datetime!(2026-07-01 17:00 UTC)));
+    }
+
+    #[test]
+    fn generic_us_zones_switch_at_the_2026_daylight_boundaries() {
+        let reset = |date: &str| {
+            read_claude_gauge(&format!(
+                "You've used 10% of your weekly limit · resets {date} (PT)"
+            ))
+            .unwrap()
+            .resets_at
+        };
+        use time::macros::datetime;
+        // 2026: daylight time runs Mar 8 02:00 to Nov 1 02:00 local.
+        assert_eq!(
+            reset("Mar 8, 2026, 1:59 AM"),
+            Some(datetime!(2026-03-08 09:59 UTC))
+        );
+        assert_eq!(
+            reset("Mar 8, 2026, 3:00 AM"),
+            Some(datetime!(2026-03-08 10:00 UTC))
+        );
+        assert_eq!(
+            reset("Nov 1, 2026, 1:30 AM"),
+            Some(datetime!(2026-11-01 08:30 UTC))
+        );
+        assert_eq!(
+            reset("Nov 1, 2026, 2:00 AM"),
+            Some(datetime!(2026-11-01 10:00 UTC))
+        );
     }
 
     #[test]
@@ -1438,6 +1655,211 @@ mod tests {
         assert_eq!(
             last_probe_at(&mv_state::gauge::load(dir.path())["claude"]),
             Some("stamped")
+        );
+    }
+
+    // --- claude_statusline_gauge / record_claude_statusline (card
+    // `20261203-b-fb7134`) ------------------------------------------------
+
+    fn statusline_window(
+        used: f64,
+        resets_at: Option<OffsetDateTime>,
+    ) -> crate::usage::ClaudeRateWindow {
+        crate::usage::ClaudeRateWindow {
+            used_percentage: used,
+            resets_at: resets_at.map(OffsetDateTime::unix_timestamp),
+        }
+    }
+
+    fn statusline_reading(
+        seven_day: Option<crate::usage::ClaudeRateWindow>,
+        five_hour: Option<crate::usage::ClaudeRateWindow>,
+        observed_at: OffsetDateTime,
+    ) -> crate::usage::ClaudeStatusLineUsage {
+        crate::usage::ClaudeStatusLineUsage {
+            pool: "claude:seat".into(),
+            observed_at: mv_core::time::format_seconds_utc(observed_at),
+            seven_day,
+            five_hour,
+        }
+    }
+
+    #[test]
+    fn statusline_gauge_takes_weekly_as_primary_and_five_hour_as_secondary_with_utc_clocks() {
+        use time::macros::datetime;
+        let reading = statusline_reading(
+            Some(statusline_window(
+                42.0,
+                Some(datetime!(2026-10-25 17:00 UTC)),
+            )),
+            Some(statusline_window(
+                12.5,
+                Some(datetime!(2026-10-19 15:00 UTC)),
+            )),
+            datetime!(2026-10-19 12:00:00 UTC),
+        );
+        let entry = claude_statusline_gauge(&reading, None).unwrap();
+        assert_eq!(entry.vendor.as_deref(), Some("claude"));
+        assert_eq!(entry.percent_left, Some(58.0));
+        assert_eq!(entry.label.as_deref(), Some("weekly limit"));
+        assert_eq!(
+            entry.resets_at.as_deref(),
+            Some("2026-10-25T17:00:00+00:00")
+        );
+        assert_eq!(entry.percent_left_secondary, Some(87.5));
+        assert_eq!(entry.label_secondary.as_deref(), Some("session limit"));
+        assert_eq!(
+            entry.resets_at_secondary.as_deref(),
+            Some("2026-10-19T15:00:00+00:00")
+        );
+        assert_eq!(
+            entry.observed_at.as_deref(),
+            Some("2026-10-19T12:00:00+00:00"),
+            "observed_at is when the statusLine command ran"
+        );
+    }
+
+    #[test]
+    fn statusline_gauge_without_a_weekly_window_makes_five_hour_the_primary() {
+        let observed = time::macros::datetime!(2026-10-19 12:00:00 UTC);
+        let reading = statusline_reading(None, Some(statusline_window(20.0, None)), observed);
+        let entry = claude_statusline_gauge(&reading, None).unwrap();
+        assert_eq!(entry.percent_left, Some(80.0));
+        assert_eq!(entry.label.as_deref(), Some("session limit"));
+        assert_eq!(entry.percent_left_secondary, None);
+        assert_eq!(entry.label_secondary, None);
+
+        let weekly_only = statusline_reading(Some(statusline_window(10.0, None)), None, observed);
+        let entry = claude_statusline_gauge(&weekly_only, None).unwrap();
+        assert_eq!(entry.percent_left, Some(90.0));
+        assert_eq!(entry.label.as_deref(), Some("weekly limit"));
+        assert_eq!(entry.percent_left_secondary, None);
+
+        assert_eq!(
+            claude_statusline_gauge(&statusline_reading(None, None, observed), None),
+            None
+        );
+        // An out-of-range window (a hand-edited sidecar) counts as absent.
+        let out_of_range = statusline_reading(
+            Some(statusline_window(150.0, None)),
+            Some(statusline_window(-1.0, None)),
+            observed,
+        );
+        assert_eq!(claude_statusline_gauge(&out_of_range, None), None);
+    }
+
+    #[test]
+    fn an_older_statusline_reading_never_replaces_a_newer_stored_banner_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let banner = read_claude_gauge(
+            "You've used 91% of your weekly limit · resets Oct 25, 2026, 5:30 PM (PST)",
+        )
+        .unwrap();
+        record_gauge(
+            dir.path(),
+            "claude:seat",
+            &banner,
+            time::macros::datetime!(2026-10-20 12:00:00 UTC),
+        );
+        let before = mv_state::gauge::load(dir.path());
+        let stale = statusline_reading(
+            Some(statusline_window(10.0, None)),
+            Some(statusline_window(5.0, None)),
+            time::macros::datetime!(2026-10-20 05:00:00 UTC),
+        );
+        record_claude_statusline(dir.path(), "claude:seat", &stale);
+        assert_eq!(mv_state::gauge::load(dir.path()), before);
+    }
+
+    #[test]
+    fn a_newer_statusline_reading_without_a_clock_keeps_a_still_future_banner_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let banner = read_claude_gauge(
+            "You've used 91% of your weekly limit · resets Oct 25, 2026, 5:30 PM (PST)",
+        )
+        .unwrap();
+        record_gauge(
+            dir.path(),
+            "claude:seat",
+            &banner,
+            time::macros::datetime!(2026-10-20 12:00:00 UTC),
+        );
+        let _ = mv_state::gauge::with_locked(dir.path(), |map| {
+            record_probe(map.get_mut("claude:seat").unwrap(), "stamped");
+        });
+        let newer = statusline_reading(
+            Some(statusline_window(93.0, None)),
+            Some(statusline_window(40.0, None)),
+            time::macros::datetime!(2026-10-20 13:00:00 UTC),
+        );
+        record_claude_statusline(dir.path(), "claude:seat", &newer);
+        let entry = &mv_state::gauge::load(dir.path())["claude:seat"];
+        assert_eq!(entry.percent_left, Some(7.0));
+        assert_eq!(
+            entry.resets_at.as_deref(),
+            Some("2026-10-26T01:30:00+00:00")
+        );
+        assert_eq!(entry.percent_left_secondary, Some(60.0));
+        assert_eq!(
+            entry.resets_at_secondary, None,
+            "no session banner clock to keep"
+        );
+        assert_eq!(
+            entry.observed_at.as_deref(),
+            Some("2026-10-20T13:00:00+00:00")
+        );
+        assert_eq!(last_probe_at(entry), Some("stamped"));
+
+        // A reading taken after that clock has passed drops it.
+        let after_reset = statusline_reading(
+            Some(statusline_window(1.0, None)),
+            None,
+            time::macros::datetime!(2026-10-27 00:00:00 UTC),
+        );
+        record_claude_statusline(dir.path(), "claude:seat", &after_reset);
+        assert_eq!(
+            mv_state::gauge::load(dir.path())["claude:seat"].resets_at,
+            None
+        );
+
+        // The statusLine's own clock wins over any stored one.
+        let own_clock = statusline_reading(
+            Some(statusline_window(
+                2.0,
+                Some(time::macros::datetime!(2026-11-02 18:00 UTC)),
+            )),
+            None,
+            time::macros::datetime!(2026-10-27 01:00:00 UTC),
+        );
+        record_claude_statusline(dir.path(), "claude:seat", &own_clock);
+        assert_eq!(
+            mv_state::gauge::load(dir.path())["claude:seat"]
+                .resets_at
+                .as_deref(),
+            Some("2026-11-02T18:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn a_session_banner_clock_overlays_only_the_five_hour_window() {
+        let previous = mv_state::gauge::GaugeEntry {
+            percent_left: Some(58.0),
+            label: Some("session limit".into()),
+            resets_at: Some("2026-10-20T15:00:00+00:00".into()),
+            observed_at: Some("2026-10-20T12:00:00+00:00".into()),
+            ..Default::default()
+        };
+        let newer = statusline_reading(
+            Some(statusline_window(30.0, None)),
+            Some(statusline_window(45.0, None)),
+            time::macros::datetime!(2026-10-20 12:30:00 UTC),
+        );
+        let entry = claude_statusline_gauge(&newer, Some(&previous)).unwrap();
+        assert_eq!(entry.label.as_deref(), Some("weekly limit"));
+        assert_eq!(entry.resets_at, None);
+        assert_eq!(
+            entry.resets_at_secondary.as_deref(),
+            Some("2026-10-20T15:00:00+00:00")
         );
     }
 

@@ -3110,6 +3110,142 @@ fn accounts_usage_read_only_returns_codex_gauge_without_writing_it() {
     assert!(!sandbox.root.join("runtime/gauge-state.lock").exists());
 }
 
+/// Card `20261203-b-fb7134`, end to end with no pane (fake Herdr, nothing
+/// launched): `accounts statusline --install` writes the seat's
+/// `settings.json`; running the command it wrote, the way Claude Code does
+/// (statusLine JSON on stdin, none of the fleet's environment), writes the
+/// pool's sidecar and prints one line; `accounts usage` then shows the
+/// weekly `% used` from it and records it with the reset clock in UTC.
+#[test]
+fn a_claude_statusline_install_feeds_accounts_usage_without_a_pane() {
+    use std::io::Write;
+    let sandbox = Sandbox::new();
+    let claude_home = sandbox.root.join("claude-home");
+    fs::create_dir(&claude_home).unwrap();
+    let settings = claude_home.join("settings.json");
+    let original = "{\n  \"theme\": \"dark\",\n  \"model\": \"synthetic\"\n}\n";
+    fs::write(&settings, original).unwrap();
+    let config = format!(
+        r#"[accounts.claude-seat]
+kind = "claude"
+short = "cs"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = '{home}'
+pool = "claude:seat"
+
+[projects.sandbox]
+path = '{project}'
+"#,
+        home = claude_home.display(),
+        project = sandbox.project.display(),
+    );
+    fs::write(sandbox.root.join("config/config.toml"), config).unwrap();
+
+    let dry_run = sandbox.cli(&["accounts", "statusline", "--install", "cs", "--dry-run"]);
+    assert_code(&dry_run, 0);
+    assert!(
+        stdout(&dry_run).contains("+  \"statusLine\": {"),
+        "{}",
+        stdout(&dry_run)
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+
+    let install = sandbox.cli(&["accounts", "statusline", "--install", "cs"]);
+    assert_code(&install, 0);
+    let installed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(installed["theme"], "dark");
+    assert_eq!(installed["model"], "synthetic");
+    assert_eq!(installed["statusLine"]["type"], "command");
+    let command = installed["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        command.contains(" accounts statusline --emit 'claude:seat' --state-dir '"),
+        "{command}"
+    );
+
+    let resets_at = mv_core::time::now_utc() + time::Duration::days(2);
+    let run_statusline = |stdin: &str| {
+        let mut shell = sandbox.command("sh");
+        shell
+            .args(["-c", &command])
+            .env_remove("MULTIVERSE_STATE_DIR")
+            .env_remove("MULTIVERSE_CONFIG")
+            .env_remove("HERDR_PLUGIN_STATE_DIR")
+            .env_remove("HERDR_PLUGIN_CONFIG_DIR")
+            .env("TZ", "UTC")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = shell.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let payload = serde_json::json!({
+        "session_id": "synthetic-session",
+        "cwd": sandbox.project,
+        "rate_limits": {
+            "seven_day": {"used_percentage": 42, "resets_at": resets_at.unix_timestamp()},
+            "five_hour": {"used_percentage": 12.5, "resets_at": resets_at.unix_timestamp()},
+        },
+    });
+    let output = run_statusline(&payload.to_string());
+    assert_code(&output, 0);
+    let line = stdout(&output);
+    assert!(
+        line.starts_with("wk 42% · resets ") && line.ends_with(" · 5h 12%\n"),
+        "{line:?}"
+    );
+    let sidecar = sandbox.root.join("runtime/claude-usage/claude_seat.json");
+    assert!(!fs::read_to_string(&sidecar)
+        .unwrap()
+        .contains("synthetic-session"));
+
+    // Malformed stdin: a fallback line, exit 0, and the reading stays.
+    let before = fs::read(&sidecar).unwrap();
+    let malformed = run_statusline("{ not json");
+    assert_code(&malformed, 0);
+    assert_eq!(stdout(&malformed), "usage n/a\n");
+    assert_eq!(fs::read(&sidecar).unwrap(), before);
+
+    assert!(!sandbox.root.join("runtime/gauge-state.json").exists());
+    let usage = sandbox.cli(&["accounts", "usage"]);
+    assert_code(&usage, 0);
+    let text = stdout(&usage);
+    assert!(
+        text.lines().any(|line| line.starts_with("claude-seat")
+            && line.contains("42% used · resets ")
+            && line.ends_with(" · weekly limit")),
+        "{text}"
+    );
+    let stored = mv_state::gauge::load(&sandbox.root.join("runtime"));
+    assert_eq!(stored["claude:seat"].percent_left, Some(58.0));
+    assert_eq!(stored["claude:seat"].percent_left_secondary, Some(87.5));
+    assert_eq!(
+        stored["claude:seat"].resets_at.as_deref(),
+        Some(mv_core::time::format_seconds_utc(resets_at).as_str())
+    );
+
+    let listing = sandbox.cli(&["accounts"]);
+    assert_code(&listing, 0);
+    assert!(
+        stdout(&listing).contains("weekly limit: 58% left"),
+        "{}",
+        stdout(&listing)
+    );
+
+    let uninstall = sandbox.cli(&["accounts", "statusline", "--uninstall", "claude-seat"]);
+    assert_code(&uninstall, 0);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+}
+
 #[test]
 fn check_reports_oversized_logs_docker_context_and_idle_sleep_without_writes() {
     use std::os::unix::fs::PermissionsExt;

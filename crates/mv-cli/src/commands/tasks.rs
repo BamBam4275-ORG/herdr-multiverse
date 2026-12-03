@@ -3628,7 +3628,7 @@ mod tests {
                  ControlPersist=15m -- host docker system dial-stdio"
                     .to_string(),
             );
-            args.insert(proxy.id(), "ssh -W [10.0.0.5]:22 jump".to_string());
+            args.insert(proxy.id(), "ssh -W [192.0.2.5]:22 jump".to_string());
             args.insert(session.id(), "ssh build-host".to_string());
         });
         SSH_MUX_EXITS.with(|exits| exits.borrow_mut().clear());

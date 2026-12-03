@@ -515,6 +515,41 @@ fn accounts() -> Command {
                 .arg(positional("seat", false, "Seat name").required_unless_present("clear"))
                 .arg(flag("clear", "Clear the preferred seat")),
         )
+        .subcommand(
+            Command::new("statusline")
+                .about("Install or remove a claude seat's usage statusLine")
+                .arg(value(
+                    "install",
+                    "ACCOUNT",
+                    "Set statusLine in the seat's settings.json to report its usage",
+                ))
+                .arg(value(
+                    "uninstall",
+                    "ACCOUNT",
+                    "Remove the usage statusLine from the seat's settings.json",
+                ))
+                .arg(flag(
+                    "dry-run",
+                    "Print the settings.json diff; write nothing",
+                ))
+                .arg(flag(
+                    "force",
+                    "Replace or remove a statusLine Multiverse did not write",
+                ))
+                // The command the install writes: Claude Code runs it with
+                // statusLine JSON on stdin. Not for people to type.
+                .arg(value("emit", "POOL", "Read statusLine stdin for POOL").hide(true))
+                .arg(
+                    value("state-dir", "DIR", "Where --emit writes its sidecar")
+                        .hide(true)
+                        .requires("emit"),
+                )
+                .group(
+                    ArgGroup::new("statusline-mode")
+                        .args(["install", "uninstall", "emit"])
+                        .required(true),
+                ),
+        )
 }
 
 fn activity() -> Command {
@@ -940,6 +975,15 @@ mod tests {
         &["accounts", "lend", "seat", "on"],
         &["accounts", "prefer", "seat"],
         &["accounts", "prefer", "--clear"],
+        &[
+            "accounts",
+            "statusline",
+            "--install",
+            "seat",
+            "--dry-run",
+            "--force",
+        ],
+        &["accounts", "statusline", "--uninstall", "seat"],
         &["seat", "show", "seat", "--json"],
         &[
             "worktrees",

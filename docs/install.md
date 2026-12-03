@@ -200,6 +200,16 @@ seat the same way.
 
 ### Upgrade to the latest release
 
+`multiverse check` ends with a warning when a newer release exists
+(`warning: multiverse vX.Y.Z is available; this is X.Y.Z. ...`), pointing
+here. The warning never changes `check`'s exit code. It looks the tag up
+with a 3-second `git ls-remote` and prints nothing when offline or
+without `git`. The answer is cached in the fleet state directory's
+`release-check` file for 24 hours (1 hour after a failed lookup). The
+`check` plugin action never shows it, because the lookup is skipped under
+`MULTIVERSE_READ_ONLY=1`; see
+[Environment variables](configuration.md#environment-variables).
+
 Because `plugin update` re-fetches the tag you installed, it never moves
 you to a newer release. To upgrade, look up the latest tag and reinstall
 with it. With the GitHub CLI:

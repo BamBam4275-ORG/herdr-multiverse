@@ -2949,6 +2949,17 @@ impl Worktrees {
         branchless: bool,
     ) -> Result<()> {
         self.registered(lane)?;
+        // Card `20261130-b-6666c6`: without its own `.git` file every
+        // lane-side `git` call below walks up and judges the project
+        // repository instead, and `git worktree remove` then fails.
+        let git_file = lane.path.join(".git");
+        if !fs::symlink_metadata(&git_file).is_ok_and(|m| m.is_file()) {
+            return Err(WorktreeError::Refused(format!(
+                "lane has no .git file of its own at {}; refusing to judge it by the \
+                 parent repository",
+                git_file.display()
+            )));
+        }
         let dirty = if branchless {
             let last = self.branchless_last_commit(lane)?;
             branchless_changes(&lane.path, &last, false)?
@@ -3328,6 +3339,27 @@ impl Worktrees {
         let recorded_outcomes = recorded_task_outcomes_in(&task_records);
         let mut retirement_candidates = self.retirement_candidates()?;
         let mut outcomes = Vec::new();
+        let kept = |lane: Lane, pane_clear: bool, error: WorktreeError| {
+            let target_freed =
+                self.kept_target_bytes(&lane, pane_clear, measure_only, &task_records);
+            let build_dir = self.kept_build_dir_bytes(
+                &lane,
+                pane_clear,
+                measure_only,
+                build_scope.as_ref(),
+                &task_records,
+            );
+            let lane_dead = !force && self.lane_dead(&lane, pane_clear, &task_records);
+            PruneOutcome::Kept {
+                task: lane.task,
+                lane_dead,
+                reason: error.to_string(),
+                target_freed,
+                build_dir_freed: build_dir.freed,
+                build_dir_kept: build_dir.kept,
+                build_dir: build_dir.path,
+            }
+        };
         for lane in self.lanes()? {
             // Set the instant `observer.check` itself passes, before any
             // later step in this same closure can fail — recording that the
@@ -3401,25 +3433,7 @@ impl Worktrees {
             })();
             let archiving = match check {
                 Err(error) => {
-                    let target_freed =
-                        self.kept_target_bytes(&lane, pane_clear, measure_only, &task_records);
-                    let build_dir = self.kept_build_dir_bytes(
-                        &lane,
-                        pane_clear,
-                        measure_only,
-                        build_scope.as_ref(),
-                        &task_records,
-                    );
-                    let lane_dead = !force && self.lane_dead(&lane, pane_clear, &task_records);
-                    outcomes.push(PruneOutcome::Kept {
-                        task: lane.task,
-                        lane_dead,
-                        reason: error.to_string(),
-                        target_freed,
-                        build_dir_freed: build_dir.freed,
-                        build_dir_kept: build_dir.kept,
-                        build_dir: build_dir.path,
-                    });
+                    outcomes.push(kept(lane, pane_clear, error));
                     continue;
                 }
                 Ok(archiving) => archiving,
@@ -3457,33 +3471,47 @@ impl Worktrees {
                     }
                 });
             } else {
-                observer.check(&lane, force)?;
-                self.terminal_statuses(
-                    &lane,
-                    force,
-                    skip_never_dispatched,
-                    skip_never_dispatched,
-                    &task_records,
-                )?;
-                observer.record_prune(&lane, &task_records)?;
-                // Rescue *before* removing, never after — see `remove_lane`'s
-                // own doc comment. This is the one call whose copied-path
-                // list a caller can report; `remove_lane`'s own internal
-                // `rescue_state` (on the already-quarantined copy) exists
-                // only to catch a late write in the swap race, and is never
-                // itself surfaced as "rescued" — Python's own CLI reports
-                // only its single `rescue()` call the same way.
-                let mut report = self.rescue_state(&lane.path.join(".multiverse"))?;
-                report.copied.sort();
-                let rescued = report.copied;
-                let build_dir = build_scope.as_ref().map(|(root, main_dir)| {
-                    (
-                        root.clone(),
-                        scoped_lane_build_dir(root, main_dir.as_deref(), &lane.path),
-                    )
-                });
-                let retained_state =
-                    self.remove_lane(&lane, archiving, allow_ignored, branchless)?;
+                // Card `20261130-b-6666c6`: a lane that fails anywhere up to
+                // and including its own removal is kept with that reason,
+                // exactly like a refusal above; it never aborts the pass
+                // for every lane still to come.
+                let removal = (|| {
+                    observer.check(&lane, force)?;
+                    self.terminal_statuses(
+                        &lane,
+                        force,
+                        skip_never_dispatched,
+                        skip_never_dispatched,
+                        &task_records,
+                    )?;
+                    observer.record_prune(&lane, &task_records)?;
+                    // Rescue *before* removing, never after — see
+                    // `remove_lane`'s own doc comment. This is the one call
+                    // whose copied-path list a caller can report;
+                    // `remove_lane`'s own internal `rescue_state` (on the
+                    // already-quarantined copy) exists only to catch a late
+                    // write in the swap race, and is never itself surfaced
+                    // as "rescued" — Python's own CLI reports only its
+                    // single `rescue()` call the same way.
+                    let mut report = self.rescue_state(&lane.path.join(".multiverse"))?;
+                    report.copied.sort();
+                    let build_dir = build_scope.as_ref().map(|(root, main_dir)| {
+                        (
+                            root.clone(),
+                            scoped_lane_build_dir(root, main_dir.as_deref(), &lane.path),
+                        )
+                    });
+                    let retained_state =
+                        self.remove_lane(&lane, archiving, allow_ignored, branchless)?;
+                    Ok((report.copied, build_dir, retained_state))
+                })();
+                let (rescued, build_dir, retained_state) = match removal {
+                    Err(error) => {
+                        outcomes.push(kept(lane, pane_clear, error));
+                        continue;
+                    }
+                    Ok(removed) => removed,
+                };
                 // That lane's task dirs now live in the main checkout (the
                 // rescue above), not in the lane just removed, so the
                 // shared listing would point a later lane's authority check
@@ -6250,7 +6278,8 @@ thread_local! {
 
 /// [`host_lane_cwd_pids`] — under test, the holders this thread injected
 /// whose cwd is at or under `lane`, instead; with the `test-support`
-/// feature, whatever [`CWD_PROBE_OVERRIDE_ENV`] says, when it is set.
+/// feature, this thread's [`CwdProbeOverride`] when one is installed,
+/// else whatever [`CWD_PROBE_OVERRIDE_ENV`] says, when it is set.
 fn lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
     #[cfg(test)]
     return Ok(LANE_CWD_PIDS.with(|pids| {
@@ -6262,6 +6291,10 @@ fn lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
     }));
     #[cfg(not(test))]
     {
+        #[cfg(feature = "test-support")]
+        if let Some(pids) = CwdProbeOverride::holders_under(lane) {
+            return Ok(pids);
+        }
         #[cfg(feature = "test-support")]
         if let Some(pids) = cwd_probe_override(std::env::var_os(CWD_PROBE_OVERRIDE_ENV).as_deref())?
         {
@@ -6300,6 +6333,72 @@ fn cwd_probe_override(value: Option<&std::ffi::OsStr>) -> Result<Option<Vec<(u32
              {CWD_PROBE_OVERRIDE_ENV}={} is not `none`",
             value.to_string_lossy()
         ))),
+    }
+}
+
+/// What a [`CwdProbeOverride`] answers: every `(pid, cwd)` holding a lane
+/// right now, re-read on each probe.
+#[cfg(feature = "test-support")]
+type CwdHolders = Box<dyn Fn() -> Vec<(u32, PathBuf)>>;
+
+// Card `20261124-b-a1b918`: the installing thread's [`CwdProbeOverride`].
+// A thread-local, as the `#[cfg(test)]` `LANE_CWD_PIDS` is, so parallel
+// `#[test]` functions never see each other's holders.
+#[cfg(feature = "test-support")]
+thread_local! {
+    static CWD_PROBE: std::cell::RefCell<Option<CwdHolders>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Card `20261124-b-a1b918`: test-only, and like [`CWD_PROBE_OVERRIDE_ENV`]
+/// compiled only with the `test-support` feature, so a release build never
+/// contains it. While the guard lives, every cwd probe on the thread that
+/// installed it — `prune`/`merge`/`adopt`/`clean`'s live-process check —
+/// reads its holders instead of the host `lsof`/`ps`, which timed out
+/// under full-suite load and failed closed. For `mv-cli`'s own unit tests,
+/// which call [`Worktrees`] in-process: an environment variable would be
+/// process-wide, and the `#[cfg(test)]` injection never reaches another
+/// crate. Dropping the guard restores whatever was installed before it.
+#[cfg(feature = "test-support")]
+pub struct CwdProbeOverride {
+    previous: Option<CwdHolders>,
+}
+
+#[cfg(feature = "test-support")]
+impl CwdProbeOverride {
+    /// No process holds any lane.
+    pub fn none() -> Self {
+        Self::holders(Vec::new)
+    }
+
+    /// `holders` names every process holding a lane, as `(pid, cwd)`;
+    /// a probe of one lane sees those whose cwd is at or under it. Called
+    /// afresh on every probe, so a holder it stops naming once its process
+    /// has ended is gone, as the host probe stops listing an exited one.
+    pub fn holders(holders: impl Fn() -> Vec<(u32, PathBuf)> + 'static) -> Self {
+        let previous = CWD_PROBE.with(|probe| probe.borrow_mut().replace(Box::new(holders)));
+        Self { previous }
+    }
+
+    /// This thread's override's holders at or under `lane`, or `None`
+    /// when no override is installed.
+    fn holders_under(lane: &Path) -> Option<Vec<(u32, PathBuf)>> {
+        CWD_PROBE.with(|probe| {
+            probe.borrow().as_ref().map(|holders| {
+                holders()
+                    .into_iter()
+                    .filter(|(_, cwd)| cwd.starts_with(lane))
+                    .collect()
+            })
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for CwdProbeOverride {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CWD_PROBE.with(|probe| *probe.borrow_mut() = previous);
     }
 }
 
@@ -10555,6 +10654,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// Card `20261124-b-a1b918`: an installed [`CwdProbeOverride`] answers
+    /// for the lane under it (never a `<lane>-other` sibling), re-reads its
+    /// holders on every probe, and dropping it restores the one before it,
+    /// down to no override at all.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn cwd_probe_override_guard_scopes_its_holders_to_the_lane_and_restores_on_drop() {
+        let lane = Path::new("/lanes/task");
+        assert_eq!(CwdProbeOverride::holders_under(lane), None);
+        let outer = CwdProbeOverride::none();
+        assert_eq!(CwdProbeOverride::holders_under(lane), Some(Vec::new()));
+        {
+            let alive = std::rc::Rc::new(std::cell::Cell::new(true));
+            let _inner = {
+                let alive = std::rc::Rc::clone(&alive);
+                CwdProbeOverride::holders(move || {
+                    let mut holders = vec![(7, PathBuf::from("/lanes/task-other"))];
+                    if alive.get() {
+                        holders.push((42, PathBuf::from("/lanes/task/nested")));
+                    }
+                    holders
+                })
+            };
+            assert_eq!(
+                CwdProbeOverride::holders_under(lane),
+                Some(vec![(42, PathBuf::from("/lanes/task/nested"))])
+            );
+            alive.set(false);
+            assert_eq!(CwdProbeOverride::holders_under(lane), Some(Vec::new()));
+        }
+        assert_eq!(CwdProbeOverride::holders_under(lane), Some(Vec::new()));
+        drop(outer);
+        assert_eq!(CwdProbeOverride::holders_under(lane), None);
+    }
+
     /// Card `20261123-b-923b50`: a hung `lsof`/`ps` is unknown, never an
     /// empty holder list. Instant flags so these never wait in real time;
     /// the live-child kill is [`run_with_deadline_times_out_and_kills_the_child`].
@@ -14041,6 +14175,62 @@ pub(crate) mod tests {
         );
         assert!(dirty_lane.path.exists());
         assert!(bare_lane.path.exists());
+    }
+
+    #[test]
+    fn prune_keeps_a_lane_missing_its_git_file_and_still_removes_the_rest() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let broken = "20261201-builder-22d2a1";
+        let clean = "20261201-builder-22d2a2";
+        let broken_lane = store.create(broken, "HEAD").unwrap();
+        let clean_lane = store.create(clean, "HEAD").unwrap();
+        fs::write(
+            repo.0.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-01T00:00:00+00:00\tevent=result\ttask={broken}\tstatus=done\n\
+                 2026-12-01T00:00:00+00:00\tevent=result\ttask={clean}\tstatus=done\n"
+            ),
+        )
+        .unwrap();
+        let git_file = broken_lane.path.join(".git");
+        fs::remove_file(&git_file).unwrap();
+        // Sorted first, so a pass that aborts on it never reaches `clean`.
+        assert!(broken < clean);
+
+        // `allow_ignored` is the pass whose parent-repo judgement used to
+        // let the broken lane through to `git worktree remove`, whose
+        // failure then aborted the whole pass.
+        for (dry_run, allow_ignored) in [(true, false), (true, true), (false, true)] {
+            let outcomes = store
+                .prune_with_ignored(&mut Observer::idle(), true, dry_run, allow_ignored, true)
+                .unwrap_or_else(|error| panic!("dry_run={dry_run}: {error}"));
+            let Some(PruneOutcome::Kept { reason, .. }) =
+                outcomes.iter().find(|o| outcome_task(o) == broken)
+            else {
+                panic!("dry_run={dry_run}: {outcomes:?}");
+            };
+            assert!(
+                reason.contains(&git_file.display().to_string()),
+                "dry_run={dry_run}: {reason}"
+            );
+            let removed = outcomes.iter().find(|o| outcome_task(o) == clean);
+            if dry_run {
+                assert!(
+                    matches!(removed, Some(PruneOutcome::WouldRemove { .. })),
+                    "{outcomes:?}"
+                );
+            } else {
+                assert!(
+                    matches!(removed, Some(PruneOutcome::Removed { .. })),
+                    "{outcomes:?}"
+                );
+            }
+        }
+        assert!(broken_lane.path.exists());
+        assert!(!clean_lane.path.exists());
+        assert!(!store.branch_exists(clean).unwrap());
+        assert!(store.branch_exists(broken).unwrap());
     }
 
     fn registered_paths(store: &Worktrees) -> Vec<PathBuf> {

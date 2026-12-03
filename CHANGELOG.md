@@ -9,6 +9,49 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-03
+
+### Added
+
+- CLI: a `kind = "claude"` seat can now show a usage gauge in `accounts` and
+  `accounts usage` without a live pane. The data comes from Claude Code's
+  statusLine. `multiverse accounts statusline --install <account>` sets only
+  the `statusLine` key in that seat's `<config_dir>/settings.json` and keeps
+  every other key byte for byte. `--dry-run` prints the diff and writes
+  nothing, and `--uninstall` removes the key. Both refuse to replace or
+  remove a statusLine that Multiverse did not write unless you pass
+  `--force`. The installed command reads the statusLine stdin JSON
+  (`rate_limits.seven_day` and `rate_limits.five_hour`) and keeps only
+  those two windows in a per-pool sidecar under the state dir
+  (`claude-usage/<pool>.json`). It prints one short line such as
+  `wk 42% · resets Thu 17:00 · 5h 12%`, and on any error it prints
+  `usage n/a` and exits 0. `accounts` records the sidecar in the pool's
+  stored gauge (unless `MULTIVERSE_READ_ONLY=1`) with the weekly window as
+  the primary `% used` and its reset clock in UTC. A newer pane-banner
+  reading still wins, and the six-hour staleness rule ages the reading from
+  when the statusLine ran. Claude banner reset clocks now also resolve
+  `PT`/`PST`/`PDT` and `ET`/`EST`/`EDT`.
+
+### Changed
+
+- Docs: the newer-release warning `multiverse check` prints is documented
+  where operators look: `docs/install.md`'s "Upgrade to the latest
+  release" (what it says, the unchanged exit code, the 3-second
+  `git ls-remote` lookup that stays quiet offline or without `git`), the
+  `release-check` cache in `docs/configuration.md`'s state directory
+  description (24 hours; 1 hour after a failed lookup), the
+  `MULTIVERSE_READ_ONLY` and new `MULTIVERSE_ALLOW_TEMP_PROJECTS` rows of
+  its environment-variable table, and a row in `docs/ONBOARDING.md`'s
+  "Reading check output".
+
+### Fixed
+
+- `worktrees --prune`: a registered lane whose own `.git` file is missing is
+  now kept with a reason naming that path instead of being judged clean or
+  dirty by the parent project repository, and a lane whose removal fails is
+  kept with that failure as its reason instead of aborting the whole pass,
+  so every later lane is still pruned.
+
 ## [0.1.19] - 2026-12-01
 
 ### Added
@@ -1853,6 +1896,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.20]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.20
 [0.1.19]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.19
 [0.1.18]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.18
 [0.1.17]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.17

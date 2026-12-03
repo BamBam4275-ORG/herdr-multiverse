@@ -19,7 +19,12 @@ plugin checkout. Herdr provides two directories to every plugin action:
   roster surface that does exist.
 - `HERDR_PLUGIN_STATE_DIR` — runtime state: locks, caches, directives, and
   anything the binary needs to persist between invocations that isn't meant
-  to be hand-edited.
+  to be hand-edited. One such cache is `release-check`, written by
+  `multiverse check`: one `<unix seconds>\t<tag>` line for its
+  newer-release lookup (`-` when there is no release tag, `?` after a
+  failed lookup). `check` reuses it for 24 hours, or 1 hour after a failed
+  lookup; delete it to force a fresh lookup. See
+  [Upgrade to the latest release](install.md#upgrade-to-the-latest-release).
 
 The plugin wrapper (`scripts/plugin-action.sh`) requires those two
 directories to be absolute, points `MULTIVERSE_CONFIG` at
@@ -380,7 +385,8 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
 | `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python` | plugin wrapper |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. `check` skips its newer-release lookup when it is `1`, so the `check` plugin action never prints that warning | plugin wrapper; `check` |
+| `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |

@@ -526,6 +526,7 @@ A few `check` lines are easy to misread:
 | `advisory scans skipped` / `worktree pile check skipped` | A plain `check` skips the slower scans (lane pile, scratch size, stale seed, review policy). Run `check --verbose` for them |
 | ``scratch size is unknown (`du` timed out)`` | The verbose scratch scan could not finish in time. This is not the 10 GB warning ([Scratch copies in tmp](#scratch-copies-in-tmp)); look at the directory by hand if you care |
 | `unfilled placeholders` | `<<PLACEHOLDER: ...>>` values still in the config. Dry-runs work; real dispatch is blocked until they are set |
+| `warning: multiverse vX.Y.Z is available` | A newer release tag exists. Only a warning: the exit code is unchanged. Upgrade with [Upgrade to the latest release](install.md#upgrade-to-the-latest-release) |
 
 ### Stale Nexus seed
 

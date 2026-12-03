@@ -7693,6 +7693,7 @@ review_scope = "repo"
 
     #[test]
     fn into_adopts_the_existing_lanes_worktree_instead_of_creating_a_fresh_one() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
         let _herdr = HerdrEnvGuard::unreachable();
         let repo = tempfile::tempdir().unwrap();
         let project = std::fs::canonicalize(repo.path()).unwrap();
@@ -9823,6 +9824,7 @@ review_scope = "repo"
     /// no-new-calls assertion below.
     #[test]
     fn into_adopt_never_calls_herdr_while_prepares_project_lock_is_held() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
         let calls = tempfile::NamedTempFile::new().unwrap();
         let script = tempfile::Builder::new()
             .prefix("mv-cli-logging-herdr-")
