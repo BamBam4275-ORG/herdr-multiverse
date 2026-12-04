@@ -72,26 +72,50 @@ intended fleet-wide schema:
 - `[accounts.<name>]` — one seat per vendor login (`kind`,
   `config_dir_var`, `config_dir`, `pool`, `available`, optional `short`,
   `interactive`, `command`, `model`, `nexus_slots`). `kind` must be one of
-  `claude`, `codex`, `grok`, `local` — anything else, including a
+  `claude`, `codex`, `grok`, `antigravity`, `local` — anything else, including a
   mis-cased spelling, is a load-time config error (exit code 3) that
   names the bad value and suggests the closest accepted one. `command` is required
   for every `kind = "claude"` account, not only an `interactive` one — a
   chain that reaches a `claude` seat with no `command` set loads fine but
-  refuses at dispatch time ("no command wrapper configured"). Codex and
-  Grok don't use it. `nexus_slots` (default `0`) is how many Nexus panes
+  refuses at dispatch time ("no command wrapper configured"). Codex, Grok,
+  and Antigravity don't use it. `nexus_slots` (default `0`) is how many Nexus panes
   that seat hosts, one per started project whose `nexus` chain routes
   there; a seat's open-agent cap (set by `multiverse accounts limit`) now
   counts worker panes only, so a Nexus pane never eats a shared seat's
   worker capacity, and the fleet-wide `max_concurrent` check excludes
   Nexus panes entirely. `multiverse accounts` reports both counts on a
   capped seat: `workers N/cap, nexus M/nexus_slots`. An explicitly written
-  `vendor` must be one of `claude`, `codex`, `grok`, `chatgpt`, `local` —
+  `vendor` must be one of `claude`, `codex`, `grok`, `chatgpt`, `antigravity`, `local` —
   anything else, including a mis-cased spelling, is a load-time config
   error (exit code 3) that names the bad value and suggests the closest
   accepted one, the same check `kind` gets above. `vendor` defaults to the
   part of `pool` before its first `:` when left unset; that derived
   default is not checked against the list, since `pool` is free-form
-  grouping and need not resemble a vendor name.
+  grouping and need not resemble a vendor name. An Antigravity seat
+  (`kind = "antigravity"`) starts as Herdr `--kind agy` with
+  `--mode auto --dangerously-skip-permissions`, plus `--model` when the
+  role or account sets one and `--effort` from the role. `agy` has no
+  config-dir environment variable; login state lives in `~/.gemini` and
+  is shared by every antigravity seat. The schema still requires
+  `config_dir_var` / `config_dir` (a dummy `ANTIGRAVITY_HOME` pointing at
+  `~/.gemini` is the documented shape); they are injected into the pane
+  environment but do not select the login. Usage is written by Home every
+  few minutes to `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json`;
+  `accounts usage` and the board read the lowest model `left_pct` as
+  window label `"model quota"`. Override the path with
+  `MULTIVERSE_ANTIGRAVITY_USAGE`. A missing or stale file is no gauge,
+  never an error.
+
+  Example:
+
+  ```toml
+  [accounts.agy]
+  kind = "antigravity"
+  config_dir_var = "ANTIGRAVITY_HOME"
+  config_dir = "<<PLACEHOLDER: absolute path to ~/.gemini>>"
+  pool = "antigravity"
+  vendor = "antigravity"
+  ```
 - `[roles.<key>]` — write scope, effort, `on_exhausted`, skills, and a
   `[roles.<key>.models]` table keyed by agent kind. `write_scope` must be
   one of `none` or `declared` — anything else, including a mis-cased
@@ -276,36 +300,27 @@ A finished lane can leave processes behind whose cwd is still inside its
 worktree: a `tail -f` of its suite log, a `zsh -c`, a `ugrep`, an ssh
 ControlMaster, each reparented to pid 1. Such a process makes
 `worktrees --merge` refuse with "lane has a live process cwd". The refusal
-lists each holder's pid, command and cwd, and names the command that ends
-them, `worktrees <path> --prune --reap --yes`. `--prune` checks every
-*dead* lane for leftovers, whatever its reason for being kept. A dead lane
-is one whose pane Herdr no longer lists and that either has a recorded
-pane or a terminal outcome for every task in it. A plain `--prune` names
-each leftover. `--reap --dry-run` prints `would reap` for each one.
-`--reap` with `--yes`, or without `--dry-run`, ends them: an ssh master
-gets `ssh -O exit -S <socket>` first, then each process gets SIGTERM, a
-short wait, a re-check of its command and cwd, and SIGKILL only if it is
-still the same process. `tasks --reclaimable --yes` does the same for a
-lane right after it closes that lane's pane, `--reap` or not, printing
-what it ended. Without `--yes` it prints only `would reap`.
-`--reclaimable --reap` also covers a stale entry whose pane was already
-gone. In a dead lane, a shell is reaped like any other leftover. Pid 1,
-Herdr, the running command and every ancestor of it are never reaped,
-and nothing is reaped under `--force`.
+lists each holder's pid, command and cwd, and tells the operator to end
+them by hand, then retry the merge. `--prune` checks every *dead* lane
+for leftovers, whatever its reason for being kept. A dead lane is one
+whose pane Herdr no longer lists and that either has a recorded pane or
+a terminal outcome for every task in it. A plain `--prune` names each
+leftover (pid, command, cwd) and never signals it. `tasks --reclaimable`
+does the same for a lane whose pane it would close, or just closed, and
+for a stale entry whose pane was already gone. Pid 1, Herdr, the running
+command and every ancestor of it are named as protected, never as
+something to end, and `--force` skips the leftover listing.
 
-`worktrees --merge` ends known-benign leftovers itself, whether or not
-the lane's pane is gone. A holder is benign only when its command name
-and its parent agree, never because of its cwd alone: a `caffeinate` or
-an ssh ControlMaster that is orphaned (parent pid 1) or whose lane's pane
-is gone; a `tail`, `ugrep` or `grep` that is orphaned; a shell whose
-lane's pane is gone. When every holder is benign, `--merge` prints
-`ending leftover pid …` for each, ends it the way `--reap` does, and
-retries the merge once. A holder that is still there after that one pass
-refuses the merge again, named. Any other holder, such as a stopped
-pane's own shell or a running build, refuses the merge without ending
-anything. The refusal lists each holder's pid, full command, cwd and why
-it is not a known leftover. To keep ssh masters out of lanes, give lane
-ssh sessions a short `ControlPersist` or a `ControlPath` outside the lane.
+`worktrees --merge` names leftover holders and refuses. A holder is
+classified only when its command name and its parent agree, never because
+of its cwd alone: a `caffeinate` or an ssh ControlMaster that is orphaned
+(parent pid 1) or whose lane's pane is gone; a `tail`, `ugrep` or `grep`
+that is orphaned; a shell whose lane's pane is gone. Classification is
+for the operator's report: `--merge` never signals a leftover, never
+asks an ssh master to `-O exit`, and never retries. The refusal lists
+each holder's pid, full command, cwd and leftover class (or why it is
+not a known leftover). To keep ssh masters out of lanes, give lane ssh
+sessions a short `ControlPersist` or a `ControlPath` outside the lane.
 
 A `<<PLACEHOLDER: ...>>` marker is carried through, never guessed at, by
 any tool that loads the file (`mv_config::placeholder::MaybePlaceholder`)
@@ -463,6 +478,7 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |
 | `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner`'s `PreparedLaunch` does not set it in the launched process's environment — `dispatch --yes` and `start` do not export it today, so a lane must `export MULTIVERSE_TASK_ID` itself before relying on it |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
+| `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
 | `MV_FAKE_HERDR_STATE` | Disposable JSON path for `fake-herdr` mutations | `fake-herdr` |
 
 ## Shared cargo build-dir

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use mv_config::load::{self, Account, Config};
 use mv_engine::mv_herdr::envelope::AgentState;
-use mv_engine::{breaker, limits, seatstate, selector};
+use mv_engine::{breaker, limits, seatstate, selector, usage};
 use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::nudge_memory;
 use mv_state::tasks::{sweep_tasks, SUPERSEDED_MERGED, SUPERSEDED_REDISPATCHED};
@@ -289,7 +289,9 @@ impl LiveConfig {
             .map(|account| {
                 let read_only =
                     std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
-                let gauge = if matches!(account.vendor.as_str(), "grok" | "claude") {
+                let gauge = if account.kind == "antigravity" {
+                    usage::antigravity_gauge(&self.state_dir, mv_core::time::now_utc())
+                } else if matches!(account.vendor.as_str(), "grok" | "claude") {
                     let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
                     self.claude_statusline_gauge(account, stored, read_only)
                 } else if matches!(account.vendor.as_str(), "codex" | "chatgpt") {
@@ -506,12 +508,20 @@ impl AccountsSource for LiveConfig {
         // `MULTIVERSE_READ_ONLY` is the only gate, same as `usage` below.
         let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
         let mut gauges = mv_state::gauge::load(&self.state_dir);
+        let now = mv_core::time::now_utc();
         // Card `20261203-b-fb7134`: a claude seat's statusLine sidecar feeds
         // its pool's gauge here too, so the quota line and DRAINING state
-        // need no live pane.
+        // need no live pane. Card `20261204-b-3dbed8`: an antigravity seat
+        // reads Home's seat-usage file the same way — missing or stale is
+        // no gauge, never an error.
         for account in &accounts {
             let stored = gauges.remove(&account.pool);
-            if let Some(entry) = self.claude_statusline_gauge(account, stored, read_only) {
+            let entry = if account.kind == "antigravity" {
+                usage::antigravity_gauge(&self.state_dir, now)
+            } else {
+                self.claude_statusline_gauge(account, stored, read_only)
+            };
+            if let Some(entry) = entry {
                 gauges.insert(account.pool.clone(), entry);
             }
         }
@@ -526,7 +536,6 @@ impl AccountsSource for LiveConfig {
         // project — the same scope `nexus_agents` above already reads.
         let project_root_bufs = project_roots(&self.config);
         let evidence_roots: Vec<&Path> = project_root_bufs.iter().map(PathBuf::as_path).collect();
-        let now = mv_core::time::now_utc();
 
         for account in accounts {
             if !read_only {
@@ -2399,6 +2408,100 @@ pool = "codex:seat"
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ truncated").unwrap();
         unknown(&live);
+    }
+
+    fn antigravity_live_config(state_dir: &Path, payload: Option<&str>) -> LiveConfig {
+        if let Some(payload) = payload {
+            let path = usage::antigravity_usage_path(state_dir);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, payload).unwrap();
+        }
+        let content = r#"
+[accounts.agy]
+kind = "antigravity"
+config_dir_var = "ANTIGRAVITY_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "antigravity"
+vendor = "antigravity"
+"#;
+        LiveConfig {
+            config: load::load_config_str(content, Path::new("config.toml"))
+                .expect("valid fixture"),
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+
+    fn antigravity_payload(models: &str) -> String {
+        format!(
+            r#"{{"seat":"antigravity","plan":"Pro","prompt_credits":500,"flow_credits":100,"models":{models}}}"#
+        )
+    }
+
+    /// Card `20261204-b-3dbed8`: `accounts usage` reads Home's
+    /// antigravity.json as the gauge (lowest left_pct, that model's
+    /// reset, window label "model quota"). A missing file is `unknown`,
+    /// never an error.
+    #[test]
+    fn antigravity_usage_reads_the_seat_usage_file_as_model_quota() {
+        let state = tempfile::tempdir().unwrap();
+        let reset = mv_core::time::now_utc() + time::Duration::hours(2);
+        let reset_utc = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            reset.year(),
+            u8::from(reset.month()),
+            reset.day(),
+            reset.hour(),
+            reset.minute(),
+            reset.second()
+        );
+        let payload = antigravity_payload(&format!(
+            r#"[{{"model":"Gemini 4 Neon (High)","left_pct":89,"reset_utc":"{reset_utc}"}},{{"model":"Gemini 4 Flash","left_pct":12,"reset_utc":"{reset_utc}"}}]"#
+        ));
+        let live = antigravity_live_config(state.path(), Some(&payload));
+        let lines = live.usage(None, false).unwrap();
+        assert!(
+            lines.iter().any(|line| line.starts_with("agy")
+                && line.contains("12% left")
+                && line.contains("model quota")),
+            "{lines:?}"
+        );
+        let json = live.usage(None, true).unwrap();
+        assert!(
+            json.iter()
+                .any(|line| line.contains("12% left") && line.contains("model quota")),
+            "{json:?}"
+        );
+        let listing = live.list().unwrap();
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.contains("model quota") && line.contains("12% left")),
+            "{listing:?}"
+        );
+    }
+
+    #[test]
+    fn antigravity_usage_with_a_missing_or_stale_file_is_unknown_not_an_error() {
+        let state = tempfile::tempdir().unwrap();
+        let live = antigravity_live_config(state.path(), None);
+        let lines = live.usage(None, false).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("agy") && line.ends_with("unknown")),
+            "{lines:?}"
+        );
+        assert!(live.list().is_ok());
+        let path = usage::antigravity_usage_path(state.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ truncated").unwrap();
+        let lines = live.usage(None, false).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("agy") && line.ends_with("unknown")),
+            "{lines:?}"
+        );
     }
 
     /// The bare listing feeds the same reading into DRAINING, and the

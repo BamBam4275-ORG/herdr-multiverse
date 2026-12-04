@@ -332,12 +332,9 @@ the human's ruling, verbatim: "dont leave them open."
 
 If `sweep` still reports `lane processes still running` for this project
 after that close, the pane is gone but the lane's own host process is
-not — `tasks <project> --reclaimable --reap` ends it (SIGTERM, then
-SIGKILL on a re-confirmed identity) instead of only reporting it.
-Preview first: `--reap` without `--yes` prints what would be reaped and
-kills nothing. This answers that one report for that one project; it is
-not a routine addition to the every-cycle `--reclaimable --yes` line
-above, and never for another project's lanes on the strength of it.
+not. `tasks <project> --reclaimable` lists each leftover with its pid,
+command and cwd. End those processes by hand, then retry. Never signal
+another project's lanes on the strength of this project's report.
 
 ### Standing idle work
 
@@ -910,14 +907,11 @@ preview, exclude the per-section totals (`removed N of M`, `reclaimed N of
 M`) — the command's own `--help` text has the pattern.
 
 The same `lane processes still running` report from `sweep`, or a kept
-lane whose only refusal names a live process cwd, is what `--reap` on
-`worktrees <path> --prune` answers: it ends that lane's own lingering
-process (SIGTERM, then SIGKILL on a re-confirmed identity) instead of
-only reporting it, never under `--force`. Preview first, the same
-discipline as above: `worktrees <path> --prune --reap --dry-run` prints
-`would reap` and kills nothing. Reach for it only for the project whose
-report this is, and only in answer to that report — never as a routine
-addition to the plain `--prune` this section already covers.
+lane whose only refusal names a live process cwd, is what
+`worktrees <path> --prune` lists: each leftover with its pid, command
+and cwd, never signalled, and never under `--force`. End those
+processes by hand, then retry prune or merge. Reach for that listing
+only for the project whose report this is.
 
 **Land a finished lane with `multiverse worktrees <path> --merge <task>`,
 never with a raw `git merge`.** `--merge` is the secrets gate: it scans

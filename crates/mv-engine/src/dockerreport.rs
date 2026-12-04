@@ -935,10 +935,9 @@ mod host_tests {
 }
 
 /// Card `20261115-b-9815fe`: one host process observed by the shared,
-/// bounded cwd probe below — used both by `sweep`'s own closed-lane report
-/// and the lane-exit reaper (`worktrees --prune --reap` /
-/// `tasks --reclaimable --reap`). Finding a process here is read-only
-/// evidence; nothing in this module signals it except [`reap`] itself.
+/// bounded cwd probe below — used by `sweep`'s own closed-lane report
+/// and the leftover listing on `worktrees --prune` / `tasks --reclaimable`.
+/// Finding a process here is read-only evidence; this module never signals it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessCwd {
     pub pid: u32,
@@ -948,10 +947,11 @@ pub struct ProcessCwd {
 }
 
 /// Which host-cwd lookup a snapshot should use. Decided once, from `cfg!`,
-/// at the real entry points ([`process_cwds`], [`reap`]) — but carried as an
-/// explicit parameter through the `_with` functions below so `reap_tests`
-/// can select [`HostOs::Linux`] on any host, driving that branch's fakes
-/// (`linux_cwd`) without ever needing a real `/proc` entry or a Linux box.
+/// at the real entry point ([`process_cwds`]) — but carried as an
+/// explicit parameter through the `_with` functions below so
+/// `leftover_report_tests` can select [`HostOs::Linux`] on any host,
+/// driving that branch's fakes (`linux_cwd`) without ever needing a real
+/// `/proc` entry or a Linux box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostOs {
     Macos,
@@ -984,20 +984,19 @@ fn proc_cwd_link(pid: u32) -> Option<PathBuf> {
 /// subprocess seam already used for `sweep`'s own closed-lane report.
 /// `None` means the probe itself failed (unsupported OS, subprocess
 /// failure) — never read as "no processes". This process's own pid is
-/// always excluded: a reaper invoked with its cwd inside the very lane it
-/// is pruning must never find itself among the candidates.
+/// always excluded: leftover listing invoked with its cwd inside the very
+/// lane it is pruning must never find itself among the candidates.
 pub fn process_cwds() -> Option<Vec<ProcessCwd>> {
     process_cwds_with(&mut host_probe, &mut proc_cwd_link, HostOs::current())
 }
 
 /// Same as [`process_cwds`], with injectable `ps`/`lsof` and `/proc/<pid>/cwd`
-/// seams — the latter via `linux_cwd` — so [`reap`]'s own pid-identity
-/// recheck can share this one implementation instead of duplicating the
-/// parsing, and so a test can pick `os` independently of the host it runs
-/// on. `None` on any probe failure or an unsupported OS — the probe gives
-/// no further detail worth a dedicated error type here, and every caller
-/// already treats this the same way [`process_cwds`] does: unknown, never
-/// "no processes".
+/// seams — the latter via `linux_cwd` — so leftover listing can share this
+/// one implementation instead of duplicating the parsing, and so a test
+/// can pick `os` independently of the host it runs on. `None` on any probe
+/// failure or an unsupported OS — the probe gives no further detail worth
+/// a dedicated error type here, and every caller already treats this the
+/// same way [`process_cwds`] does: unknown, never "no processes".
 pub fn process_cwds_with(
     probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     linux_cwd: &mut impl FnMut(u32) -> Option<PathBuf>,
@@ -1087,12 +1086,12 @@ pub fn processes_under(lane_root: &Path, processes: &[ProcessCwd]) -> Vec<Proces
         .collect()
 }
 
-/// A pid-less label for one process, shared by every caller that prints a
-/// reap candidate: `sweep`'s own closed-lane report, and `--reap`'s own
-/// "kept"/"would reap"/"reaped" lines on `worktrees --prune` and
-/// `tasks --reclaimable`. Matches `sweep.rs`'s own pre-port formatting
-/// (command trimmed to 160 chars, whitespace collapsed) so none of those
-/// call sites changes its printed shape by switching to this one.
+/// A pid-and-command label for one process, shared by every caller that
+/// prints a leftover: `sweep`'s own closed-lane report, and the report-only
+/// leftover lines on `worktrees --prune` and `tasks --reclaimable`. Matches
+/// `sweep.rs`'s own pre-port formatting (command trimmed to 160 chars,
+/// whitespace collapsed) so none of those call sites changes its printed
+/// shape by switching to this one.
 pub fn process_label(process: &ProcessCwd) -> String {
     let command: String = process
         .command
@@ -1103,13 +1102,12 @@ pub fn process_label(process: &ProcessCwd) -> String {
     format!("pid {} {command}", process.pid)
 }
 
-/// Decision 6 (card `20261115-b-9815fe`): never a reap target even when its
-/// cwd matches a lane under prune/reclaim — a shell or Herdr itself by
-/// name, pid 1, or any ancestor of this very process. A leaked `cargo
-/// test` may share a shell's pgid with that shell; killing the shell by
-/// name takes down whatever else still runs under it, and this process's
-/// own ancestor chain is never a lane leftover no matter whose cwd it
-/// reports.
+/// Decision 6 (card `20261115-b-9815fe`): never presented as a leftover
+/// the operator is asked to end, even when its cwd matches a lane under
+/// prune/reclaim — a shell or Herdr itself by name, pid 1, or any ancestor
+/// of this very process. A leaked `cargo test` may share a shell's pgid
+/// with that shell; this process's own ancestor chain is never a lane
+/// leftover no matter whose cwd it reports.
 const PROTECTED_COMMANDS: &[&str] = &[
     "sh",
     "bash",
@@ -1196,96 +1194,17 @@ pub fn process_parent_with(
     })
 }
 
-/// Whether `process` must never be signaled — checked by every call site
-/// before it invokes [`reap`], not by `reap` itself: `own_ancestor_pids` is
-/// one `ps` walk a caller makes once per pass, not once per candidate.
+/// Whether `process` must never be presented as a leftover the operator
+/// is asked to end. `own_ancestor_pids` is one `ps` walk a caller makes
+/// once per pass, not once per candidate.
 pub fn protected(process: &ProcessCwd, ancestors: &[u32]) -> bool {
     process.pid == 1
         || PROTECTED_COMMANDS.contains(&command_name(&process.command))
         || ancestors.contains(&process.pid)
 }
 
-/// Default grace between a reaper's SIGTERM and its pid-identity recheck
-/// before SIGKILL. Short on purpose: a lingering lane process is almost
-/// always a leftover child (`sleep`, a background test run) with no
-/// cleanup of its own to do, so a short wait catches the common
-/// already-gone case without holding up `--prune`/`--reclaimable`
-/// noticeably.
-pub const DEFAULT_REAP_GRACE: Duration = Duration::from_secs(2);
-
-/// What [`reap`] found once its grace window ended. Never a reason on its
-/// own to assume a *lane* is now clean — a caller re-checks that lane's
-/// own lingering-process list before deciding anything else followed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReapOutcome {
-    /// Gone by the time the grace window ended — SIGTERM alone was enough,
-    /// or it had already exited before this call ran.
-    Reaped,
-    /// Still the same process (same command, same cwd) after the grace
-    /// window, so SIGKILL was sent and the pid is now gone.
-    Killed,
-    /// Still the same process after SIGKILL too — signaling it failed
-    /// (no permission, or the OS never delivered it).
-    StillAlive,
-    /// The pid answered after the grace window, but as a different
-    /// process (different command or cwd): something else reused it
-    /// during the wait. The original is already gone; left alone.
-    IdentityChanged,
-}
-
-/// SIGTERM, wait `grace`, re-check the pid still identifies the same
-/// process (command and cwd unchanged) before SIGKILL — the one function
-/// in this module that signals anything. Wired to the real `kill`
-/// subprocess and a real sleep; [`reap_with`] takes injectable seams for a
-/// test that exercises the state machine without a real target process.
-pub fn reap(target: &ProcessCwd, grace: Duration) -> ReapOutcome {
-    reap_with(
-        target,
-        grace,
-        &mut std::thread::sleep,
-        &mut host_probe,
-        &mut proc_cwd_link,
-        HostOs::current(),
-    )
-}
-
-/// Same as [`reap`], with injectable sleep, `ps`/`lsof`, and `/proc/<pid>/cwd`
-/// seams — the last via `linux_cwd`, mirroring [`process_cwds_with`] — plus
-/// an explicit `os`, so a test can drive the SIGTERM/grace/SIGKILL state
-/// machine against a fake process on either platform's cwd lookup without
-/// signaling anything real.
-pub fn reap_with(
-    target: &ProcessCwd,
-    grace: Duration,
-    sleep: &mut impl FnMut(Duration),
-    probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
-    linux_cwd: &mut impl FnMut(u32) -> Option<PathBuf>,
-    os: HostOs,
-) -> ReapOutcome {
-    let pid = target.pid.to_string();
-    if probe("kill", &["-TERM", &pid]).is_none() {
-        // No such process (ESRCH) or no permission to signal it at all —
-        // either way there is nothing left for this call to wait on.
-        return ReapOutcome::Reaped;
-    }
-    sleep(grace);
-    match process_cwds_with(probe, linux_cwd, os)
-        .and_then(|processes| processes.into_iter().find(|p| p.pid == target.pid))
-    {
-        None => ReapOutcome::Reaped,
-        Some(current) if current.command == target.command && current.cwd == target.cwd => {
-            if probe("kill", &["-KILL", &pid]).is_some() {
-                ReapOutcome::Killed
-            } else {
-                ReapOutcome::StillAlive
-            }
-        }
-        Some(_) => ReapOutcome::IdentityChanged,
-    }
-}
-
 #[cfg(test)]
-mod reap_tests {
+mod leftover_report_tests {
     use super::*;
 
     fn process(pid: u32) -> ProcessCwd {
@@ -1354,99 +1273,6 @@ mod reap_tests {
                 vec![4242],
                 "{os:?}"
             );
-        }
-    }
-
-    #[test]
-    fn reap_signals_term_only_once_when_the_process_is_already_gone() {
-        let mut calls = Vec::new();
-        let outcome = reap_with(
-            &process(99),
-            Duration::from_secs(0),
-            &mut |_| {},
-            &mut |program, args| {
-                calls.push((
-                    program.to_owned(),
-                    args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-                ));
-                None
-            },
-            &mut |_| None,
-            HostOs::current(),
-        );
-        assert_eq!(outcome, ReapOutcome::Reaped);
-        assert_eq!(
-            calls,
-            vec![("kill".to_owned(), vec!["-TERM".to_owned(), "99".to_owned()])]
-        );
-    }
-
-    #[test]
-    fn reap_waits_then_sigkills_a_process_still_alive_after_term() {
-        // Forced to both `os` values: see
-        // `process_cwds_never_includes_this_process_own_pid` above.
-        for os in [HostOs::Macos, HostOs::Linux] {
-            let target = process(99);
-            let mut slept = Vec::new();
-            let outcome = reap_with(
-                &target,
-                Duration::from_millis(5),
-                &mut |d| slept.push(d),
-                &mut |program, args| match (program, args) {
-                    ("kill", ["-TERM", "99"]) => Some(String::new()),
-                    ("kill", ["-KILL", "99"]) => Some(String::new()),
-                    ("ps", _) => Some("99 1.0 sleep 300\n".into()),
-                    ("lsof", _) => Some("p99\nn/lane\n".into()),
-                    _ => None,
-                },
-                &mut |pid| (pid == 99).then(|| PathBuf::from("/lane")),
-                os,
-            );
-            assert_eq!(outcome, ReapOutcome::Killed, "{os:?}");
-            assert_eq!(slept, vec![Duration::from_millis(5)], "{os:?}");
-        }
-    }
-
-    #[test]
-    fn reap_leaves_a_pid_alone_once_it_identifies_a_different_process() {
-        for os in [HostOs::Macos, HostOs::Linux] {
-            let target = process(99);
-            let outcome = reap_with(
-                &target,
-                Duration::from_millis(0),
-                &mut |_| {},
-                &mut |program, args| match (program, args) {
-                    ("kill", ["-TERM", "99"]) => Some(String::new()),
-                    ("ps", _) => Some("99 1.0 unrelated-daemon\n".into()),
-                    ("lsof", _) => Some("p99\nn/elsewhere\n".into()),
-                    _ => panic!("must never SIGKILL once identity no longer matches: {args:?}"),
-                },
-                &mut |pid| (pid == 99).then(|| PathBuf::from("/elsewhere")),
-                os,
-            );
-            assert_eq!(outcome, ReapOutcome::IdentityChanged, "{os:?}");
-        }
-    }
-
-    #[test]
-    fn reap_reports_still_alive_when_sigkill_itself_fails() {
-        for os in [HostOs::Macos, HostOs::Linux] {
-            let target = process(99);
-            let outcome = reap_with(
-                &target,
-                Duration::from_millis(0),
-                &mut |_| {},
-                &mut |program, args| match (program, args) {
-                    ("kill", ["-TERM", "99"]) => Some(String::new()),
-                    ("kill", ["-KILL", "99"]) => None,
-                    ("ps", _) => Some("99 1.0 sleep 300\n".into()),
-                    ("lsof", _) => Some("p99\nn/lane\n".into()),
-                    _ => None,
-                },
-                &mut |pid| (pid == 99).then(|| PathBuf::from("/lane")),
-                os,
-            );
-            assert_eq!(outcome, ReapOutcome::StillAlive, "{os:?}");
         }
     }
 

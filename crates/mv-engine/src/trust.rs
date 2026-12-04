@@ -172,7 +172,7 @@ pub const INTEGRATION_NAMES: &[&str] = &[
 /// integration.
 pub fn integration_name(kind: &str) -> &str {
     match kind {
-        "agy" => "antigravity-cli",
+        "agy" | "antigravity" => "antigravity-cli",
         other => other,
     }
 }
@@ -555,6 +555,7 @@ mod tests {
     #[test]
     fn integration_name_maps_agy_to_antigravity_cli_and_leaves_others_alone() {
         assert_eq!(integration_name("agy"), "antigravity-cli");
+        assert_eq!(integration_name("antigravity"), "antigravity-cli");
         assert_eq!(integration_name("claude"), "claude");
         assert_eq!(integration_name("grok"), "grok");
     }
@@ -563,6 +564,7 @@ mod tests {
     fn has_state_integration_follows_the_mapped_name() {
         assert!(has_state_integration("claude"));
         assert!(has_state_integration("agy"));
+        assert!(has_state_integration("antigravity"));
         // No `gemini` entry in INTEGRATION_NAMES under any mapped name.
         assert!(!has_state_integration("gemini"));
     }

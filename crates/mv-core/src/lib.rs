@@ -9,6 +9,7 @@ pub mod error;
 pub mod exit;
 pub mod id;
 pub mod lock;
+pub mod proc;
 pub mod redact;
 pub mod secure_open;
 pub mod time;

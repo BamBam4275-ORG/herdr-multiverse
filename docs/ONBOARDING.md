@@ -456,7 +456,7 @@ config.example.toml (Projects and account chains, roster overrides) -->
 ## Model choice
 
 A role's models are set per kind of seat, in `[roles.<key>.models]`. The
-key is the account's `kind` (`claude`, `codex`, `grok`). The value is the
+key is the account's `kind` (`claude`, `codex`, `grok`, `antigravity`). The value is the
 exact model id that vendor's CLI accepts:
 
 ```toml

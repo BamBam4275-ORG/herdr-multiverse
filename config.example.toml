@@ -105,6 +105,7 @@ max_concurrent = 3
 kind = "claude"
 # The environment variable that selects this account for its CLI.
 # Claude Code: CLAUDE_CONFIG_DIR · Codex: CODEX_HOME · Grok: GROK_HOME
+# Antigravity (`agy`) has no config-dir env var; ANTIGRAVITY_HOME is a dummy.
 config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "<<PLACEHOLDER: absolute path to the personal Claude config dir>>"
 # How to LAUNCH this seat. Every `claude` account needs one — dispatch
@@ -187,8 +188,9 @@ available = true
 # has the function defined; Multiverse appends the model and effort
 # arguments to whatever you put here.
 #
-# Leave it out for `grok` and `codex`: they use `agent start --kind`, which
-# lets Herdr name the agent up front without a launch wrapper.
+# Leave it out for `grok`, `codex`, and `antigravity`: they use
+# `agent start --kind`, which lets Herdr name the agent up front without a
+# launch wrapper. Antigravity maps to Herdr `--kind agy`.
 # command = "claude-interactive"
 # Two- or three-letter code shown in agent names, so a sidebar tells you
 # which ACCOUNT an agent is spending — `example-build-cl` rather than
@@ -242,10 +244,33 @@ available = true
 # balance to check directly. Defaults to 60; uncomment to change it.
 # usage_warn_sessions_per_day = 60
 
-# Gemini is deliberately absent: Workspace requires a Code Assist license, a
-# GCP project, API enablement and an IAM role, and `gemini` has no
-# installable state integration in Herdr, so it could only ever run on
-# screen-pattern heuristics rather than authoritative state.
+[accounts.agy]
+kind = "antigravity"
+pool = "antigravity"
+vendor = "antigravity"
+available = true
+# `agy` has no config-dir environment variable. Login state lives in
+# ~/.gemini and is shared by every antigravity seat. The schema still
+# requires these two fields; they are injected into the pane environment
+# but do not select the login. ANTIGRAVITY_HOME is a dummy name.
+config_dir_var = "ANTIGRAVITY_HOME"
+config_dir = "<<PLACEHOLDER: absolute path to ~/.gemini>>"
+# Launch is Herdr `--kind agy` with `--mode auto --dangerously-skip-permissions`,
+# plus `--model` when the role/account sets one and `--effort` from the role.
+# `agy` and Codex/Grok do not need a `command` wrapper.
+#
+# Usage is written by Home every few minutes to
+# `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json`.
+# `accounts usage` and the board read the lowest model `left_pct` as
+# "model quota". Override the path with MULTIVERSE_ANTIGRAVITY_USAGE.
+# A missing or stale file is no gauge, never an error.
+
+# The Gemini CLI itself is deliberately absent: Workspace requires a Code
+# Assist license, a GCP project, API enablement and an IAM role, and
+# `gemini` has no installable state integration in Herdr, so it could only
+# ever run on screen-pattern heuristics rather than authoritative state.
+# Antigravity (`kind = "antigravity"`, Herdr `--kind agy`) is the supported
+# Google seat; Herdr already reports pane state via `antigravity-cli`.
 #
 # The local floor seat: the correct terminal entry in a chain, because a
 # local model never rate-limits. It belongs at the end of Scout's chain —

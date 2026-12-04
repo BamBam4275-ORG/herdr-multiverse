@@ -197,9 +197,10 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
 
 /// One host process observed by the read-only cwd probe. Never killed from
 /// this file — the shared probe now lives in `mv_engine::dockerreport`
-/// (card `20261115-b-9815fe`) so `worktrees --prune --reap` and
-/// `tasks --reclaimable --reap` read the exact same snapshot shape this
-/// report does, instead of each parsing `ps`/`lsof` output on its own.
+/// (card `20261115-b-9815fe`) so `worktrees --prune` and
+/// `tasks --reclaimable` leftover listing read the exact same snapshot
+/// shape this report does, instead of each parsing `ps`/`lsof` output on
+/// its own.
 use mv_engine::dockerreport::ProcessCwd as LaneProcess;
 
 /// How this sweep pass learns about host processes. Tests inject a snapshot

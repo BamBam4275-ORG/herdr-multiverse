@@ -601,6 +601,129 @@ pub fn codex_session_tokens(log_jsonl: &str) -> Option<(u64, u64)> {
     None
 }
 
+// --- Antigravity seat-usage file (card `20261204-b-3dbed8`) -----------
+//
+// Home writes `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json`
+// every few minutes. A missing, unreadable, malformed, or stale file is
+// no gauge, never an error. The seat's headroom is the lowest `left_pct`
+// across `models`, with that model's `reset_utc`. File mtime is
+// `observed_at`. Stale means the reset has passed, or the file is older
+// than six hours — the same rule `accounts::gauge_is_stale` uses.
+
+/// Window label shown for an Antigravity gauge, the analogue of Claude's
+/// `"weekly limit"`.
+pub const ANTIGRAVITY_GAUGE_LABEL: &str = "model quota";
+
+/// Default location of Home's Antigravity usage file, relative to the
+/// fleet state dir. Override with [`ANTIGRAVITY_USAGE_PATH_ENV`].
+pub const ANTIGRAVITY_USAGE_RELATIVE: &str = "home/.multiverse/seat-usage/antigravity.json";
+
+/// Absolute-path override for [`antigravity_usage_path`]. Empty or unset
+/// keeps the default under the fleet state dir.
+pub const ANTIGRAVITY_USAGE_PATH_ENV: &str = "MULTIVERSE_ANTIGRAVITY_USAGE";
+
+const ANTIGRAVITY_MAX_AGE: time::Duration = time::Duration::hours(6);
+
+/// One fresh Antigravity usage reading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AntigravityUsage {
+    pub percent_left: f64,
+    pub resets_at: String,
+    pub observed_at: String,
+}
+
+impl AntigravityUsage {
+    /// The pool-keyed gauge entry `accounts`, the board, and the selector
+    /// consume. Label is always [`ANTIGRAVITY_GAUGE_LABEL`].
+    pub fn into_gauge_entry(self) -> mv_state::gauge::GaugeEntry {
+        mv_state::gauge::GaugeEntry {
+            vendor: Some("antigravity".to_owned()),
+            percent_left: Some(self.percent_left),
+            label: Some(ANTIGRAVITY_GAUGE_LABEL.to_owned()),
+            resets_at: Some(self.resets_at),
+            observed_at: Some(self.observed_at),
+            ..Default::default()
+        }
+    }
+}
+
+/// `<state_dir>/home/.multiverse/seat-usage/antigravity.json`, or the
+/// absolute path in [`ANTIGRAVITY_USAGE_PATH_ENV`] when that is set.
+pub fn antigravity_usage_path(state_dir: &Path) -> PathBuf {
+    match std::env::var(ANTIGRAVITY_USAGE_PATH_ENV) {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => state_dir.join(ANTIGRAVITY_USAGE_RELATIVE),
+    }
+}
+
+fn offset_from_mtime(mtime: std::time::SystemTime) -> Option<OffsetDateTime> {
+    let secs = mtime
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    OffsetDateTime::from_unix_timestamp(secs.try_into().ok()?).ok()
+}
+
+/// Parse Home's `antigravity.json` payload. `observed_at` is the file's
+/// mtime. `None` on any missing or malformed field, an empty `models`
+/// list, a past `reset_utc`, or an observation older than six hours.
+pub fn parse_antigravity_usage(
+    json: &str,
+    observed_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Option<AntigravityUsage> {
+    let payload: Value = serde_json::from_str(json).ok()?;
+    let models = payload.get("models")?.as_array()?;
+    let mut best: Option<(f64, OffsetDateTime)> = None;
+    for model in models {
+        let Some(left) = model.get("left_pct").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !(0.0..=100.0).contains(&left) {
+            continue;
+        }
+        let Some(raw_reset) = model.get("reset_utc").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(reset_at) = crate::breaker::parse_stored_timestamp(raw_reset) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_left, _)| left < *best_left) {
+            best = Some((left, reset_at));
+        }
+    }
+    let (percent_left, reset_at) = best?;
+    if reset_at <= now || now - observed_at >= ANTIGRAVITY_MAX_AGE {
+        return None;
+    }
+    Some(AntigravityUsage {
+        percent_left,
+        resets_at: mv_core::time::format_seconds_utc(reset_at),
+        observed_at: mv_core::time::format_seconds_utc(observed_at),
+    })
+}
+
+/// Read [`antigravity_usage_path`] (or `path`) as a gauge. Missing,
+/// unreadable, malformed, and stale files all return `None`.
+pub fn read_antigravity_usage(path: &Path, now: OffsetDateTime) -> Option<AntigravityUsage> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let observed_at = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(offset_from_mtime)?;
+    parse_antigravity_usage(&text, observed_at, now)
+}
+
+/// The Antigravity gauge for `state_dir`, or `None` when the usage file
+/// is missing or stale.
+pub fn antigravity_gauge(
+    state_dir: &Path,
+    now: OffsetDateTime,
+) -> Option<mv_state::gauge::GaugeEntry> {
+    read_antigravity_usage(&antigravity_usage_path(state_dir), now)
+        .map(AntigravityUsage::into_gauge_entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,5 +1195,127 @@ mod tests {
             None
         );
         assert_eq!(remove_claude_statusline(None, false).unwrap(), None);
+    }
+
+    // --- Antigravity seat-usage file (card `20261204-b-3dbed8`) -------
+
+    fn antigravity_payload(models: Value) -> String {
+        json!({
+            "seat": "antigravity",
+            "plan": "Pro",
+            "prompt_credits": 500,
+            "flow_credits": 100,
+            "models": models,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn antigravity_usage_picks_the_lowest_left_pct_and_that_models_reset() {
+        let now = time::macros::datetime!(2026-12-04 10:00:00 UTC);
+        let observed = time::macros::datetime!(2026-12-04 09:50:00 UTC);
+        let json = antigravity_payload(json!([
+            {"model": "Gemini 4 Neon (High)", "left_pct": 89, "reset_utc": "2026-12-04T12:37:25Z"},
+            {"model": "Gemini 4 Flash", "left_pct": 12.5, "reset_utc": "2026-12-05T01:00:00Z"},
+            {"model": "Gemini 4 Pro", "left_pct": 40, "reset_utc": "2026-12-04T18:00:00Z"},
+        ]));
+        let usage = parse_antigravity_usage(&json, observed, now).unwrap();
+        assert_eq!(usage.percent_left, 12.5);
+        assert_eq!(usage.resets_at, "2026-12-05T01:00:00+00:00");
+        assert_eq!(usage.observed_at, "2026-12-04T09:50:00+00:00");
+        let entry = usage.into_gauge_entry();
+        assert_eq!(entry.label.as_deref(), Some(ANTIGRAVITY_GAUGE_LABEL));
+        assert_eq!(entry.vendor.as_deref(), Some("antigravity"));
+        assert_eq!(entry.percent_left, Some(12.5));
+    }
+
+    #[test]
+    fn antigravity_usage_is_none_when_the_reset_has_passed() {
+        let now = time::macros::datetime!(2026-12-04 13:00:00 UTC);
+        let observed = time::macros::datetime!(2026-12-04 12:50:00 UTC);
+        let json = antigravity_payload(json!([
+            {"model": "Gemini 4 Neon (High)", "left_pct": 89, "reset_utc": "2026-12-04T12:37:25Z"},
+        ]));
+        assert_eq!(parse_antigravity_usage(&json, observed, now), None);
+    }
+
+    #[test]
+    fn antigravity_usage_is_none_when_the_file_is_older_than_six_hours() {
+        let now = time::macros::datetime!(2026-12-04 16:00:00 UTC);
+        let observed = time::macros::datetime!(2026-12-04 09:59:00 UTC);
+        let json = antigravity_payload(json!([
+            {"model": "Gemini 4 Neon (High)", "left_pct": 89, "reset_utc": "2026-12-05T12:00:00Z"},
+        ]));
+        assert_eq!(parse_antigravity_usage(&json, observed, now), None);
+        let fresh = time::macros::datetime!(2026-12-04 10:01:00 UTC);
+        assert!(parse_antigravity_usage(&json, fresh, now).is_some());
+    }
+
+    #[test]
+    fn antigravity_usage_is_none_on_missing_malformed_or_empty_models() {
+        let now = time::macros::datetime!(2026-12-04 10:00:00 UTC);
+        let observed = time::macros::datetime!(2026-12-04 09:50:00 UTC);
+        assert_eq!(parse_antigravity_usage("not json", observed, now), None);
+        assert_eq!(parse_antigravity_usage("{}", observed, now), None);
+        assert_eq!(
+            parse_antigravity_usage(&antigravity_payload(json!([])), observed, now),
+            None
+        );
+        assert_eq!(
+            parse_antigravity_usage(
+                &antigravity_payload(
+                    json!([{"model": "x", "left_pct": 101, "reset_utc": "2026-12-05T00:00:00Z"}])
+                ),
+                observed,
+                now
+            ),
+            None
+        );
+        let mixed = parse_antigravity_usage(
+            &antigravity_payload(json!([
+                {"model": "bad", "left_pct": "n/a"},
+                {"model": "ok", "left_pct": 33, "reset_utc": "2026-12-05T00:00:00Z"},
+            ])),
+            observed,
+            now,
+        )
+        .unwrap();
+        assert_eq!(mixed.percent_left, 33.0);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_antigravity_usage(&dir.path().join("missing.json"), now),
+            None
+        );
+        let path = antigravity_usage_path(dir.path());
+        assert!(path.ends_with(ANTIGRAVITY_USAGE_RELATIVE));
+        assert_eq!(antigravity_gauge(dir.path(), now), None);
+    }
+
+    #[test]
+    fn antigravity_usage_reads_the_file_mtime_as_observed_at() {
+        let now = time::macros::datetime!(2026-12-04 10:00:00 UTC);
+        let observed = time::macros::datetime!(2026-12-04 09:30:00 UTC);
+        let dir = tempfile::tempdir().unwrap();
+        let path = antigravity_usage_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            antigravity_payload(json!([
+                {"model": "Gemini 4 Neon (High)", "left_pct": 89, "reset_utc": "2026-12-04T12:37:25Z"},
+            ])),
+        )
+        .unwrap();
+        let stamp = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(observed.unix_timestamp() as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let usage = read_antigravity_usage(&path, now).unwrap();
+        assert_eq!(usage.percent_left, 89.0);
+        assert_eq!(usage.observed_at, "2026-12-04T09:30:00+00:00");
+        assert_eq!(usage.resets_at, "2026-12-04T12:37:25+00:00");
     }
 }

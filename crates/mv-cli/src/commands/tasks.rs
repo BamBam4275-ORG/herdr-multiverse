@@ -1307,16 +1307,16 @@ fn close_stranded_and_report(
 /// is still idle/done under the same agent; WORKING/BLOCKED/unknown fail
 /// closed (`cli.py:7583-7616` / `_reclaim_pane_confirmation`).
 ///
-/// Card `20261115-b-9815fe`: the reap is checked only after a candidate's
-/// own pane is actually confirmed `"closed"` this pass — never for `"NOT
-/// closed"`, where the pane safety check itself refused, and the process
-/// this lane still shows may belong to an occupant this run never
-/// confirmed gone. Without `--yes` nothing closes, so every candidate's
-/// own lingering process is previewed as "would reap" there, the same
-/// shape `--prune --reap --dry-run` already uses. Card
-/// `20261122-b-78bcf9`: `--yes` alone now reaps a just-closed lane's
-/// leftovers (closing the pane is what made them leftovers), and `--reap`
-/// also covers a stale entry whose pane was already gone.
+/// Card `20261115-b-9815fe` / Mike's kill rule: leftover listing is
+/// checked only after a candidate's own pane is actually confirmed
+/// `"closed"` this pass — never for `"NOT closed"`, where the pane safety
+/// check itself refused, and the process this lane still shows may belong
+/// to an occupant this run never confirmed gone. Lingering processes are
+/// reported with pid, command and cwd; the operator ends them by hand.
+/// Without `--yes` nothing closes, so every candidate's own lingering
+/// process is still listed there, the same shape `--prune` already uses.
+/// Card `20261122-b-78bcf9`: a just-closed lane and a stale entry whose
+/// pane was already gone both get the leftover listing.
 ///
 /// Card `20261122-b-4ad223`: a candidate on a Claude seat whose pane
 /// footer still shows a running background shell is printed `kept …
@@ -1338,14 +1338,14 @@ fn reclaimable_and_report(
         return;
     }
     let apply = args.get_flag("yes");
-    let reap = args.get_flag("reap");
     let mut observed = ObservedAgents::new(agents, live);
     let (candidates, stale) = mv_state::tasks::reclaimable_panes(root, &mut observed);
 
     // Card `20261122-b-78bcf9`: every candidate's lane is now checked for
     // leftovers once its pane closes (or, without `--yes`, previewed), so
-    // the task snapshot is needed whenever there is any candidate at all.
-    let lane_tasks = if reap || !candidates.is_empty() {
+    // the task snapshot is needed whenever there is any candidate or stale
+    // entry at all.
+    let lane_tasks = if !candidates.is_empty() || !stale.is_empty() {
         mv_state::tasks::sweep_tasks(root)
     } else {
         Vec::new()
@@ -1369,7 +1369,7 @@ fn reclaimable_and_report(
     } else {
         None
     };
-    let ancestors = if reap || !candidates.is_empty() {
+    let ancestors = if !candidates.is_empty() || !stale.is_empty() {
         mv_engine::dockerreport::own_ancestor_pids()
     } else {
         Vec::new()
@@ -1421,14 +1421,7 @@ fn reclaimable_and_report(
             );
         }
         if verb == "closed" || !apply {
-            for note in reap_lane_notes(
-                root,
-                &lane_tasks,
-                &candidate.task_id,
-                apply,
-                reap,
-                &ancestors,
-            ) {
+            for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, &ancestors) {
                 println!("{note}");
             }
         }
@@ -1455,51 +1448,33 @@ fn reclaimable_and_report(
                 );
             }
             // Card `20261122-b-78bcf9`: a pane already gone is the same dead
-            // lane a close just made — `--reap` lists (and with `--yes`
-            // ends) its leftovers too, where it used to skip the lane.
-            if reap {
-                for note in reap_lane_notes(
-                    root,
-                    &lane_tasks,
-                    &candidate.task_id,
-                    apply,
-                    true,
-                    &ancestors,
-                ) {
-                    println!("  {note}");
-                }
+            // lane a close just made — leftovers are listed so the operator
+            // can end them by hand.
+            for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, &ancestors) {
+                println!("  {note}");
             }
         }
     }
 }
 
-/// `candidate`'s own lane's lingering host processes: the
-/// `20261115-b-9815fe` reaper's one call site in this file. `tasks` is a
-/// snapshot already read once by the caller — `sweep_tasks` reads the
-/// whole routing log, so this stays one read per `--reclaimable` pass, not
-/// one per candidate. `apply` gates signaling exactly the way
-/// `verb == "closed"`/`!apply` already gate calling this at all: `true`
-/// reaps for real, `false` only previews "would reap".
+/// `candidate`'s own lane's lingering host processes: leftover listing
+/// for `--reclaimable`. `tasks` is a snapshot already read once by the
+/// caller — `sweep_tasks` reads the whole routing log, so this stays one
+/// read per `--reclaimable` pass, not one per candidate. Never signals.
 ///
 /// Card `20261122-b-78bcf9`: the caller only reaches this once the lane's
 /// pane is closed (or, previewing, would be) or already gone, so the lane
 /// is dead and [`super::worktrees::leftover_protected`]'s short list
-/// applies — a `zsh -c` left behind is ended like the `tail -f` beside it.
-/// Card `20261124-b-8b4bba`: an `ssh` there is ended only when `--merge`'s
-/// own classifier calls it a mux master or `-W` proxy
-/// ([`super::worktrees::ssh_never_reaped`]); an interactive session or a
-/// plain remote command is named and left alone.
-/// `--yes` reaps after its own close whether or not `--reap` was given;
-/// `explicit` (`--reap`) only decides whether a failed process probe is
-/// worth a warning line, so a plain `--reclaimable` prints nothing new
-/// unless the lane really holds a leftover. A lane with no worktree on disk
-/// is never probed at all.
+/// applies — a `zsh -c` left behind is listed like the `tail -f` beside
+/// it. Card `20261124-b-8b4bba`: an interactive session or a plain remote
+/// command is named as an ssh session
+/// ([`super::worktrees::ssh_never_reaped`]); mux masters and `-W` proxies
+/// are named as leftovers the operator ends by hand. A lane with no
+/// worktree on disk is never probed at all.
 fn reap_lane_notes(
     root: &Path,
     tasks: &[mv_state::tasks::SweepTask],
     task_id: &str,
-    apply: bool,
-    explicit: bool,
     ancestors: &[u32],
 ) -> Vec<String> {
     let Some(task) = tasks.iter().find(|task| task.task_id == task_id) else {
@@ -1512,29 +1487,20 @@ fn reap_lane_notes(
         return Vec::new();
     }
     let Some(snapshot) = lane_process_table() else {
-        return if explicit {
-            vec!["      warning: process-cwd probe unknown".to_string()]
-        } else {
-            Vec::new()
-        };
+        return vec!["      warning: process-cwd probe unknown".to_string()];
     };
-    let (notes, _) = super::worktrees::reap_lane_notes(
-        &lane_path,
-        Some(&snapshot),
-        true,
-        true,
-        !apply,
-        ancestors,
-    );
-    notes.into_iter().map(|note| format!("  {note}")).collect()
+    super::worktrees::reap_lane_notes(&lane_path, Some(&snapshot), true, ancestors)
+        .into_iter()
+        .map(|note| format!("  {note}"))
+        .collect()
 }
 
 // Card `20261123-b-c2b3f1`: the process table `reap_lane_notes` reads
 // under test — empty unless a test injects rows naming its own spawned
 // child. The real host-wide `ps`/`lsof` probe timed out on a loaded host
-// ("process-cwd probe unknown") and nothing was reaped, so no test here
-// runs it. A thread-local, like `board_data`'s probe counters, so parallel
-// `#[test]` functions never see each other's tables.
+// ("process-cwd probe unknown"), so no test here runs it. A thread-local,
+// like `board_data`'s probe counters, so parallel `#[test]` functions
+// never see each other's tables.
 #[cfg(test)]
 thread_local! {
     static LANE_PROCESS_TABLE: std::cell::RefCell<Vec<mv_engine::dockerreport::ProcessCwd>> =
@@ -3413,13 +3379,11 @@ mod tests {
         );
     }
 
-    /// Card `20261115-b-9815fe`: `--reclaimable --reap` without `--yes` is
-    /// "would-reap" only — the pane preview is "would close" (unchanged),
-    /// and the same candidate's lane process is only ever previewed, never
-    /// signaled.
+    /// `--reclaimable` without `--yes` previews the pane close and lists
+    /// leftovers; it never closes the pane and never signals the leftover.
     #[test]
-    fn reclaimable_reap_without_yes_previews_and_signals_nothing() {
-        let root = temp_dir("reclaimable-reap-dry");
+    fn reclaimable_without_yes_previews_and_signals_nothing() {
+        let root = temp_dir("reclaimable-leftover-dry");
         let task_id = "20261101-fixer-ffffff";
         mv_state::log::ProjectLog::new(&root)
             .append(&format!(
@@ -3447,7 +3411,7 @@ mod tests {
         let mut child = LaneChild::sleep_in(&lane);
         inject_lane_process(&lane, &child);
 
-        let args = matches(&["tasks", "--reclaimable", "--reap"]);
+        let args = matches(&["tasks", "--reclaimable"]);
         let mut agents = FakeAgents::new(&["w1:p1"]);
         assert!(list(&root, None, &args, &mut agents, None).is_ok());
         assert_eq!(
@@ -3455,19 +3419,20 @@ mod tests {
             vec![mv_state::tasks::LiveAgent {
                 pane_id: "w1:p1".to_string()
             }],
-            "--reap without --yes must never close the pane"
+            "without --yes must never close the pane"
         );
         assert!(
             child.not_signalled(),
-            "--reap without --yes must never signal the lane process"
+            "leftover listing must never signal the lane process"
         );
     }
 
-    /// Proof item: after a successful close, `--reap` ends that lane's own
-    /// lingering process (SIGTERM, re-checked identity, SIGKILL).
+    /// After a successful close, leftovers stay running. `--reclaimable
+    /// --yes` closes the pane and lists the leftover; the operator ends
+    /// it by hand.
     #[test]
-    fn reclaimable_reap_with_yes_ends_the_lane_process_once_the_pane_closes() {
-        let root = temp_dir("reclaimable-reap-yes");
+    fn reclaimable_yes_closes_the_pane_and_leaves_the_lane_process() {
+        let root = temp_dir("reclaimable-leftover-yes");
         let task_id = "20261101-fixer-gggggg";
         mv_state::log::ProjectLog::new(&root)
             .append(&format!(
@@ -3489,7 +3454,7 @@ mod tests {
         let mut child = LaneChild::sleep_in(&lane);
         inject_lane_process(&lane, &child);
 
-        let args = matches(&["tasks", "--reclaimable", "--yes", "--reap"]);
+        let args = matches(&["tasks", "--reclaimable", "--yes"]);
         let mut agents = FakeAgents::new(&["w1:p1"])
             .with_status("w1:p1", AgentState::Idle)
             .with_label("w1:p1", &format!("fixer · {task_id}"))
@@ -3500,8 +3465,8 @@ mod tests {
             "a live, recorded, clean-lane pane must still be closed"
         );
         assert!(
-            child.signalled_within(30).is_some(),
-            "--reap --yes must signal the lane process"
+            child.not_signalled(),
+            "--reclaimable --yes must never signal the lane process"
         );
     }
 
@@ -3533,12 +3498,11 @@ mod tests {
         init_clean_lane(&root.join(".multiverse/worktrees").join(task_id))
     }
 
-    /// Card `20261122-b-78bcf9`: `--reclaimable --yes` with no `--reap`
-    /// still ends the lane's leftover once it has closed that lane's pane
-    /// — the `tail -f` a Claude lane leaves behind used to outlive the
-    /// close and block `--merge`.
+    /// `--reclaimable --yes` closes the pane and leaves the leftover
+    /// running — the `tail -f` a Claude lane leaves behind used to outlive
+    /// the close and block `--merge`; the operator ends it by hand.
     #[test]
-    fn reclaimable_yes_without_reap_ends_the_lane_leftover_after_the_close() {
+    fn reclaimable_yes_closes_the_pane_and_leaves_the_lane_leftover() {
         let root = temp_dir("reclaimable-yes-leftover");
         let task_id = "20261101-fixer-hhhhhh";
         let lane = recorded_done_lane(&root, task_id);
@@ -3553,13 +3517,12 @@ mod tests {
         assert!(list(&root, None, &args, &mut agents, None).is_ok());
         assert!(agents.list().is_empty(), "the pane must still be closed");
         assert!(
-            child.signalled_within(30).is_some(),
-            "--reclaimable --yes must end the closed lane's leftover"
+            child.not_signalled(),
+            "--reclaimable --yes must never signal the closed lane's leftover"
         );
     }
 
-    /// Card `20261122-b-78bcf9`: without `--yes` nothing closes and the
-    /// leftover is only ever previewed, `--reap` or not.
+    /// Without `--yes` nothing closes and the leftover is only ever listed.
     #[test]
     fn reclaimable_without_yes_never_signals_a_leftover() {
         let root = temp_dir("reclaimable-no-yes-leftover");
@@ -3577,38 +3540,35 @@ mod tests {
         );
     }
 
-    /// Card `20261122-b-78bcf9`: a recorded lane whose pane is already gone
-    /// lands in "stale bookkeeping", which `--reap` used to skip entirely;
-    /// `--reap --yes` now ends its leftover there too.
+    /// A recorded lane whose pane is already gone lands in "stale
+    /// bookkeeping"; leftovers there are listed and never signalled.
     #[test]
-    fn reclaimable_reap_yes_ends_a_stale_lane_leftover() {
+    fn reclaimable_lists_a_stale_lane_leftover_and_signals_nothing() {
         let root = temp_dir("reclaimable-stale-leftover");
         let task_id = "20261101-fixer-jjjjjj";
         let lane = recorded_done_lane(&root, task_id);
         let mut child = LaneChild::sleep_in(&lane);
         inject_lane_process(&lane, &child);
 
-        let args = matches(&["tasks", "--reclaimable", "--reap", "--yes"]);
+        let args = matches(&["tasks", "--reclaimable", "--yes"]);
         let mut agents = FakeAgents::new(&["w9:p9"]);
         assert!(list(&root, None, &args, &mut agents, None).is_ok());
         assert!(
-            child.signalled_within(30).is_some(),
-            "--reap --yes must end a stale lane's leftover"
+            child.not_signalled(),
+            "a stale leftover must never be signalled"
         );
     }
 
-    /// Card `20261124-b-8b4bba` proof: `--reclaimable --reap --yes` on a
-    /// dead lane uses `--merge`'s own ssh classifier and ender. The
-    /// snapshot shows each of three ssh processes only as `ssh` (macOS's
-    /// `comm=`); their full command lines say a `docker --context`
-    /// ControlMaster, a `-W` proxy, and an interactive session. The master
-    /// is asked to `-O exit` (argv recorded, never run) and SIGTERMed, the
-    /// proxy SIGTERMed, and the interactive ssh is named and never
-    /// signaled.
+    /// Card `20261124-b-8b4bba` proof: `--reclaimable --yes` on a dead
+    /// lane uses `--merge`'s own ssh classifier for the leftover listing.
+    /// The snapshot shows each of three ssh processes only as `ssh`
+    /// (macOS's `comm=`); their full command lines say a `docker --context`
+    /// ControlMaster, a `-W` proxy, and an interactive session. None is
+    /// signalled, and nothing asks a master to `-O exit`.
     #[test]
-    fn reclaimable_reap_ends_ssh_mux_and_w_proxy_but_never_an_interactive_ssh() {
-        use crate::commands::worktrees::{LEFTOVER_ARGS, SSH_MUX_EXITS};
-        let root = temp_dir("reclaimable-reap-ssh");
+    fn reclaimable_lists_ssh_mux_and_w_proxy_and_never_signals() {
+        use crate::commands::worktrees::LEFTOVER_ARGS;
+        let root = temp_dir("reclaimable-leftover-ssh");
         let task_id = "20261101-fixer-kkkkkk";
         let lane = recorded_done_lane(&root, task_id);
         let mut master = LaneChild::sleep_in(&lane);
@@ -3631,39 +3591,15 @@ mod tests {
             args.insert(proxy.id(), "ssh -W [192.0.2.5]:22 jump".to_string());
             args.insert(session.id(), "ssh build-host".to_string());
         });
-        SSH_MUX_EXITS.with(|exits| exits.borrow_mut().clear());
 
-        let args = matches(&["tasks", "--reclaimable", "--reap", "--yes"]);
+        let args = matches(&["tasks", "--reclaimable", "--yes"]);
         let mut agents = FakeAgents::new(&["w9:p9"]);
         assert!(list(&root, None, &args, &mut agents, None).is_ok());
-        assert!(
-            master.signalled_within(30).is_some(),
-            "the mux master must be ended"
-        );
-        assert!(
-            proxy.signalled_within(30).is_some(),
-            "the -W proxy must be ended"
-        );
+        assert!(master.not_signalled(), "the mux master must survive");
+        assert!(proxy.not_signalled(), "the -W proxy must survive");
         assert!(
             session.not_signalled(),
             "an interactive ssh must never be signaled"
-        );
-        let exits = SSH_MUX_EXITS.with(|exits| exits.borrow().clone());
-        assert_eq!(
-            exits,
-            vec![[
-                "ssh",
-                "-F",
-                "/dev/null",
-                "-S",
-                "/tmp/cm-kkkkkk",
-                "-O",
-                "exit",
-                "mux"
-            ]
-            .map(str::to_string)
-            .to_vec()],
-            "only the master is asked to -O exit"
         );
     }
 

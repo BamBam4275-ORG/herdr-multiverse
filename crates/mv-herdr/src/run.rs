@@ -108,15 +108,10 @@ fn read_capped(pipe: &mut impl Read, max_bytes: usize) -> (Vec<u8>, bool) {
 /// only the direct child leaves a `sleep`/pager grandchild running after
 /// a timeout; waiting after the group kill is what prevents a zombie.
 fn kill_and_reap(child: &mut std::process::Child) {
-    let pid = child.id();
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+    if mv_core::proc::kill_own_group(child).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Whether `argv[1..3]` names a tailed read: `agent read` or `pane read`.

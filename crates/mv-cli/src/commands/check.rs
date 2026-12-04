@@ -1396,7 +1396,20 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         );
         blocks.push("chains:\n  (no projects configured)".into());
     }
-    let gauges = mv_state::gauge::load(&state_dir);
+    let mut gauges = mv_state::gauge::load(&state_dir);
+    let now = mv_core::time::now_utc();
+    for account in config.accounts.values() {
+        if account.kind == "antigravity" {
+            match mv_engine::usage::antigravity_gauge(&state_dir, now) {
+                Some(entry) => {
+                    gauges.insert(account.pool.clone(), entry);
+                }
+                None => {
+                    gauges.remove(&account.pool);
+                }
+            }
+        }
+    }
     // One `agent list` for seat caps, chain select, and per-project open
     // slots — Python's cmd_check uses AccountSelector's cached listing for
     // caps plus a second listing for project_open_agents when a log still

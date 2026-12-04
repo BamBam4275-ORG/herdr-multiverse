@@ -42,7 +42,7 @@ pub struct Seat {
     /// holding distinct pools, or share a pool across two account names
     /// (two codex-family account names on one `chatgpt` pool).
     pub pool: String,
-    /// Agent kind (`"claude" | "codex" | "grok" | "local" | ...`).
+    /// Agent kind (`"claude" | "codex" | "grok" | "antigravity" | "local" | ...`).
     pub kind: String,
     /// `account.available` — a static operator-set flag.
     pub available: bool,

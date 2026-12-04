@@ -300,14 +300,14 @@ of these need `multiverse config migrate` — each is a value you fix by
 hand in `config.toml`.
 
 **`kind` and `write_scope` must be in a fixed set (exit code 3).**
-`[accounts.<name>].kind` only accepts `claude`, `codex`, `grok`,
+`[accounts.<name>].kind` only accepts `claude`, `codex`, `grok`, `antigravity`,
 `local` (`crates/mv-config/src/load.rs:683,734`); `[roles.<key>].write_scope`
 only accepts `none`, `declared` (`load.rs:914,1024`). The refusal
 names the key, the bad value, the accepted set, and a "did you mean"
 suggestion when the value is a close typo or mis-casing:
 
 ```
-accounts.claude-personal: kind must be one of claude, codex, grok, local; got "Claude" (did you mean "claude"?)
+accounts.claude-personal: kind must be one of claude, codex, grok, antigravity, local; got "Claude" (did you mean "claude"?)
 roles.scout: write_scope must be one of none, declared; got "None" (did you mean "none"?)
 ```
 

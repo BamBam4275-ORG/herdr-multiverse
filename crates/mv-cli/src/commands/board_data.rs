@@ -953,11 +953,13 @@ impl LiveSource {
                     quota_windows.push(format!("secondary: {secondary:.0}% left"));
                 }
             }
-            None => quota_windows.push(if account.kind == "claude" {
-                "window: n/a (no usage gauge)".to_string()
-            } else {
-                "window: n/a (not reported)".to_string()
-            }),
+            None => quota_windows.push(
+                if matches!(account.kind.as_str(), "claude" | "antigravity") {
+                    "window: n/a (no usage gauge)".to_string()
+                } else {
+                    "window: n/a (not reported)".to_string()
+                },
+            ),
         }
 
         let model = account
@@ -996,7 +998,10 @@ impl LiveSource {
     /// window line(s) and the DRAINING check above. Codex refreshes the
     /// gauge live from its own session logs
     /// (`limits::read_and_record_codex_usage`, keeping its existing
-    /// behavior); every other kind — claude, grok, claude-work — has no
+    /// behavior); antigravity reads Home's
+    /// `home/.multiverse/seat-usage/antigravity.json` through
+    /// [`usage::antigravity_gauge`] (missing or stale is no gauge, never
+    /// an error). Every other kind — claude, grok, claude-work — has no
     /// equivalent live reader here, so it reads back whatever the shared
     /// `mv_state::gauge` store already holds for this pool (written by
     /// whichever process last recorded a reading for it). That store is a
@@ -1006,8 +1011,21 @@ impl LiveSource {
     /// renders the same `"window: n/a (not reported)"` line `board.py`'s
     /// `_window_lines` falls back to, rather than the API-billing-specific
     /// wording that needs an `account.kind`-aware flag this struct does
-    /// not carry.
+    /// not carry. An antigravity seat with no file falls back to
+    /// `"window: n/a (no usage gauge)"`, the same wording a claude seat
+    /// uses when its sidecar is missing.
     fn read_quota(&self, account: &Account) -> Option<QuotaReading> {
+        if account.kind == "antigravity" {
+            let entry = usage::antigravity_gauge(&self.state_dir, now_utc())?;
+            return entry.percent_left.map(|primary| {
+                QuotaReading {
+                    primary: Some(primary),
+                    secondary: entry.percent_left_secondary,
+                    ..Default::default()
+                }
+                .with_clocks(&entry)
+            });
+        }
         if account.kind == "codex" {
             if let Some(dir) = account.config_dir.value() {
                 if let Some(reading) = limits::read_and_record_codex_usage(
@@ -5440,6 +5458,51 @@ short = "cl"
             .clone();
         let snapshot = source.account_snapshot(&account, None, "12:00", now_utc());
         assert_eq!(snapshot.quota_windows, vec!["primary: 40% left"]);
+    }
+
+    /// Card `20261204-b-3dbed8`: an antigravity seat reads Home's
+    /// `antigravity.json` as the board gauge (lowest `left_pct`). A
+    /// missing file is `"window: n/a (no usage gauge)"`, never an error.
+    #[test]
+    fn account_snapshot_reads_antigravity_seat_usage_as_the_quota_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = r#"
+[accounts.agy]
+kind = "antigravity"
+config_dir_var = "ANTIGRAVITY_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "antigravity"
+vendor = "antigravity"
+"#;
+        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
+        let missing = live_source(config.clone(), dir.path());
+        let account = missing.config.accounts.get("agy").unwrap().clone();
+        let snapshot = missing.account_snapshot(&account, None, "12:00", now_utc());
+        assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
+
+        let reset = now_utc() + time::Duration::hours(2);
+        let reset_utc = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            reset.year(),
+            u8::from(reset.month()),
+            reset.day(),
+            reset.hour(),
+            reset.minute(),
+            reset.second()
+        );
+        let path = usage::antigravity_usage_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"seat":"antigravity","plan":"Pro","prompt_credits":500,"flow_credits":100,"models":[{{"model":"Gemini 4 Neon (High)","left_pct":89,"reset_utc":"{reset_utc}"}},{{"model":"Gemini 4 Flash","left_pct":12,"reset_utc":"{reset_utc}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let source = live_source(config, dir.path());
+        let snapshot = source.account_snapshot(&account, None, "12:00", now_utc());
+        assert_eq!(snapshot.quota_windows, vec!["primary: 12% left"]);
     }
 
     fn source_pool(config: &Config, name: &str) -> String {

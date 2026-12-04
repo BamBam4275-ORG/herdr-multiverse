@@ -233,7 +233,6 @@ pub fn command() -> Command {
                 .arg(flag("prune", "Prune eligible worktrees").conflicts_with("rescue"))
                 .arg(flag("rescue", "Rescue worktrees").conflicts_with("prune"))
                 .arg(flag("force", "Override permitted prune guards"))
-                .arg(flag("reap", "With --prune, end a kept lane's own lingering process (SIGTERM, then SIGKILL on re-confirmed identity) instead of only reporting it; never with --force"))
                 .arg(yes()).arg(dry_run()).arg(flag("deep", "Inspect deeper worktree history"))
                 .arg(value("restore", "TASK_ID", "Restore an archived lane branch"))
                 .arg(value("merge", "TASK_ID", "Scan a lane for secrets, then merge it into this checkout; refuses on a finding or a missing required scanner").conflicts_with("prune").conflicts_with("rescue")),
@@ -341,7 +340,6 @@ fn tasks() -> Command {
         .arg(value("task", "TASK_ID", "Select one task"))
         .arg(flag("close-stranded", "Close stranded tasks"))
         .arg(flag("reclaimable", "Show reclaimable tasks"))
-        .arg(flag("reap", "With --reclaimable, after a successful close end that lane's own lingering process (SIGTERM, then SIGKILL on re-confirmed identity) instead of only reporting it; without --yes, prints what would be reaped and kills nothing"))
         .arg(value("supersede", "TASK_ID", "Task to supersede"))
         .arg(
             value(

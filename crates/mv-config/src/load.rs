@@ -680,7 +680,7 @@ const ACCOUNT_KEYS: &[&str] = &[
 /// and `argv.rs` all gate vendor-specific behavior on an exact-lowercase
 /// match against one of these, so a typo'd or mis-cased `kind` that loaded
 /// unchecked would silently skip that handling instead of erroring.
-const ACCOUNT_KINDS: &[&str] = &["claude", "codex", "grok", "local"];
+const ACCOUNT_KINDS: &[&str] = &["claude", "codex", "grok", "antigravity", "local"];
 
 /// The vendor families Multiverse understands. Anything else is a config
 /// error at load time (Scout `342332` item 5, mirroring item 4's `kind`
@@ -692,7 +692,7 @@ const ACCOUNT_KINDS: &[&str] = &["claude", "codex", "grok", "local"];
 /// derived from `pool`'s prefix is the loader's own convention-following
 /// value, not user input, and `pool` is free-form grouping that need not
 /// resemble a vendor name (e.g. a shared quota pool named for its purpose).
-const KNOWN_VENDORS: &[&str] = &["claude", "codex", "grok", "chatgpt", "local"];
+const KNOWN_VENDORS: &[&str] = &["claude", "codex", "grok", "chatgpt", "antigravity", "local"];
 
 /// The reasoning-effort levels Multiverse has seen accepted; the vendor
 /// CLI is the authority. Rework of `8174085`, which validated
@@ -711,7 +711,11 @@ const KNOWN_VENDORS: &[&str] = &["claude", "codex", "grok", "chatgpt", "local"];
 const KNOWN_EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// The env var each known `kind` must select its account with
-/// (`config.py:328-332`).
+/// (`config.py:328-332`). `antigravity` (`agy`) has none: `agy --help`
+/// advertises no config-dir variable, and the CLI keeps login state in
+/// `~/.gemini`. The schema still requires `config_dir_var`/`config_dir`;
+/// they are injected into the pane environment but do not select the
+/// login.
 fn expected_config_dir_var(kind: &str) -> Option<&'static str> {
     match kind {
         "claude" => Some("CLAUDE_CONFIG_DIR"),
@@ -2403,10 +2407,11 @@ mod tests {
         let content = include_str!("../../../config.example.toml");
         let config = load_config_str(content, &config_path).unwrap();
 
-        assert_eq!(config.accounts.len(), 5);
+        assert_eq!(config.accounts.len(), 6);
         assert!(config.accounts["claude-personal"]
             .config_dir
             .is_placeholder());
+        assert_eq!(config.accounts["agy"].kind, "antigravity");
         assert_eq!(config.roles.len(), 1);
         assert!(config.roles.contains_key(&Role::Scout));
         assert_eq!(config.projects.len(), 2);
@@ -2835,6 +2840,7 @@ scout = ["claude-personal"]
             ("claude", "CLAUDE_CONFIG_DIR"),
             ("codex", "CODEX_HOME"),
             ("grok", "GROK_HOME"),
+            ("antigravity", "ANTIGRAVITY_HOME"),
             ("local", "LOCAL_HOME"),
         ];
         for (kind, config_dir_var) in cases {
@@ -2851,6 +2857,26 @@ config_dir = "<<PLACEHOLDER: x>>"
                 .unwrap_or_else(|e| panic!("kind {kind:?} should load: {}", e.message()));
             assert_eq!(config.accounts["a"].kind, kind);
         }
+    }
+
+    /// Card `20261204-b-3dbed8`: `kind = "antigravity"` is a real seat
+    /// kind (Herdr `--kind agy`). Removing it from `ACCOUNT_KINDS` must
+    /// fail this test.
+    #[test]
+    fn account_kind_accepts_antigravity() {
+        let content = r#"
+[accounts.a]
+kind = "antigravity"
+config_dir_var = "ANTIGRAVITY_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+pool = "antigravity"
+vendor = "antigravity"
+"#;
+        let config = load_config_str(content, Path::new("/tmp/does-not-matter/config.toml"))
+            .unwrap_or_else(|e| panic!("kind antigravity should load: {}", e.message()));
+        assert_eq!(config.accounts["a"].kind, "antigravity");
+        assert_eq!(config.accounts["a"].vendor, "antigravity");
+        assert_eq!(config.accounts["a"].pool, "antigravity");
     }
 
     /// Scout `342332` item 5: a mis-cased explicit `vendor` is refused,
@@ -2882,7 +2908,7 @@ vendor = "Grok"
     /// `sweep_nudges.rs`) still loads when written explicitly.
     #[test]
     fn account_vendor_accepts_every_known_value() {
-        for vendor in ["claude", "codex", "grok", "chatgpt", "local"] {
+        for vendor in ["claude", "codex", "grok", "chatgpt", "antigravity", "local"] {
             let content = format!(
                 r#"
 [accounts.a]

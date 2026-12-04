@@ -1796,7 +1796,12 @@ fn seat_from_account(
         has_command: !account.command.trim().is_empty(),
         cap,
         open_count,
-        quota_primary_percent: None,
+        quota_primary_percent: if account.kind == "antigravity" {
+            mv_engine::usage::antigravity_gauge(config_dir, mv_core::time::now_utc())
+                .and_then(|entry| entry.percent_left)
+        } else {
+            None
+        },
         quota_secondary_percent: None,
         local_alive: (account.vendor == "local")
             .then(|| selector::HttpLocalLivenessProbe.probe(&account.name, &account.health_url)),
@@ -1814,14 +1819,18 @@ fn model_for_account(
     if let Some(model) = &account.model {
         return Ok(model.clone());
     }
-    role_settings
-        .and_then(|settings| settings.models.get(&account.kind).cloned())
-        .ok_or_else(|| {
-            EngineError::NeedsConfig(format!(
-                "{role_display} has no model for kind {:?}",
-                account.kind
-            ))
-        })
+    if let Some(model) =
+        role_settings.and_then(|settings| settings.models.get(&account.kind).cloned())
+    {
+        return Ok(model);
+    }
+    if account.kind == "antigravity" {
+        return Ok(String::new());
+    }
+    Err(EngineError::NeedsConfig(format!(
+        "{role_display} has no model for kind {:?}",
+        account.kind
+    )))
 }
 
 fn render_chain_exhausted(

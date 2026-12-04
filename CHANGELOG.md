@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-04
+
+### Added
+
+- Accounts: Antigravity is a seat kind (`kind = "antigravity"`, Herdr
+  `--kind agy`) with `--mode auto --dangerously-skip-permissions`, optional
+  `--model`/`--effort`, and Home's `antigravity.json` as the "model quota"
+  gauge (lowest model `left_pct`; missing or stale is no gauge).
+
+### Removed
+
+- CLI: `--reap` on `worktrees --prune` and `tasks --reclaimable` is gone.
+  Lingering lane processes are reported (pid, command, cwd) and the
+  operator ends them by hand. `--merge` names leftover holders the same
+  way and never signals them.
+
+### Fixed
+
+- Kill only a process group this process created for a child it still
+  holds (`mv_core::proc::kill_own_group`). Tests no longer call `pkill`
+  or `/bin/kill` on a pid found by `ps` or a cwd scan.
+- CLI: `timer install --dry-run` on Linux without `systemd --user` is
+  accepted by the integration test against the crontab-fallback phrasing
+  (`nothing was written`).
+
 ## [0.1.21] - 2026-12-04
 
 ### Added
@@ -1958,6 +1983,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.22]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.22
 [0.1.21]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.21
 [0.1.20]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.20
 [0.1.19]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.19

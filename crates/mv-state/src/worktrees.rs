@@ -1019,7 +1019,7 @@ pub enum PruneOutcome {
         /// occupant, and either some occupant has a recorded pane (so it
         /// was dispatched and that pane is now closed) or every occupant
         /// has a terminal outcome. A process whose cwd is still inside a
-        /// dead lane is a leftover `worktrees --prune --reap` may end,
+        /// dead lane is a leftover `--prune` reports for the operator to end,
         /// whatever this lane's `reason` for being kept. Never set under
         /// `force`, which can bypass that pane check.
         lane_dead: bool,
@@ -6162,15 +6162,10 @@ fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<Dea
 /// only the direct child leaves a `sleep`/helper grandchild running after
 /// a timeout; waiting after the group kill is what prevents a zombie.
 fn kill_and_reap(child: &mut std::process::Child) {
-    let pid = child.id();
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+    if mv_core::proc::kill_own_group(child).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Map a probe subprocess's I/O error: a deadline is unknown (keep/refuse
@@ -6208,7 +6203,7 @@ struct CwdHolder {
 /// lists every holder's pid, command and cwd and names the reap verb; any
 /// other error, or a holder probe that now fails or finds nothing (the
 /// holder exited in between), passes the original error through.
-fn name_cwd_holders(project: &Path, lane: &Path, error: WorktreeError) -> WorktreeError {
+fn name_cwd_holders(_project: &Path, lane: &Path, error: WorktreeError) -> WorktreeError {
     if !matches!(&error, WorktreeError::Refused(message) if message == LIVE_CWD_REFUSAL) {
         return error;
     }
@@ -6243,9 +6238,7 @@ fn name_cwd_holders(project: &Path, lane: &Path, error: WorktreeError) -> Worktr
         .collect::<Vec<_>>()
         .join("; ");
     WorktreeError::Refused(format!(
-        "{LIVE_CWD_REFUSAL}: {named}; end them with `multiverse worktrees {} --prune --reap \
-         --yes` (preview first with --dry-run), then retry the merge",
-        project.display()
+        "{LIVE_CWD_REFUSAL}: {named}; end them by hand, then retry the merge"
     ))
 }
 
@@ -6850,14 +6843,17 @@ pub(crate) mod tests {
     /// a failed assertion never leaks it. Card `20261123-b-491c58`: a
     /// shorter sleep can exit on its own while a loaded host's prune or
     /// merge is still running, leaving no live process to keep or refuse
-    /// the lane for.
+    /// the lane for. Spawned with `process_group(0)` so Drop can use
+    /// [`mv_core::proc::kill_own_group`].
     struct LaneChild(std::process::Child);
     impl LaneChild {
         fn sleep_in(dir: &Path) -> Self {
+            use std::os::unix::process::CommandExt;
             Self(
                 Command::new("sleep")
                     .arg("3600")
                     .current_dir(dir)
+                    .process_group(0)
                     .spawn()
                     .unwrap(),
             )
@@ -6869,8 +6865,10 @@ pub(crate) mod tests {
     }
     impl Drop for LaneChild {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if mv_core::proc::kill_own_group(&mut self.0).is_err() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
         }
     }
 
@@ -10962,21 +10960,20 @@ pub(crate) mod tests {
     }
 
     fn process_alive(pid: u32) -> bool {
-        Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return false;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(pid_i32) else {
+            return false;
+        };
+        rustix::process::test_kill_process(pid).is_ok()
     }
 
     /// Card `20261122-b-78bcf9`: a lane kept for any reason — here an
     /// unmerged branch with no archive authority, the exact "holds work"
     /// shape a done, unmerged lane has — is `lane_dead` once its pane check
-    /// passes and its outcome is settled, so `--prune --reap` can offer to
-    /// end its leftovers; a still-live pane, or a never-dispatched lane
+    /// passes and its outcome is settled, so `--prune` can report its
+    /// leftovers; a still-live pane, or a never-dispatched lane
     /// with no recorded pane and no terminal status, never is.
     #[test]
     fn prune_marks_a_kept_lane_dead_only_once_its_pane_is_gone_and_it_settled() {
@@ -13194,7 +13191,7 @@ pub(crate) mod tests {
             "{message}"
         );
         assert!(message.contains("(cwd "), "{message}");
-        assert!(message.contains("--prune --reap --yes"), "{message}");
+        assert!(message.contains("end them by hand"), "{message}");
     }
 
     /// Proof item: gitleaks missing + `required = true` (the default)

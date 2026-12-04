@@ -214,16 +214,30 @@ fn resolve_herdr_binary(raw: Option<String>) -> String {
 /// How each kind takes a reasoning-effort setting. Every entry was read
 /// from the tool, none invented:
 ///
-/// * `claude` — `--effort <level>`
+/// * `claude` / `antigravity` (`agy`) — `--effort <level>`
 /// * `grok` — `--reasoning-effort <level>`
 /// * `codex` — `-c model_reasoning_effort=<level>`
 fn effort_args(kind: &str, level: &str) -> Option<Vec<String>> {
     match kind {
-        "claude" => Some(vec!["--effort".into(), level.into()]),
+        "claude" | "antigravity" | "agy" => Some(vec!["--effort".into(), level.into()]),
         "grok" => Some(vec!["--reasoning-effort".into(), level.into()]),
         "codex" => Some(vec!["-c".into(), format!("model_reasoning_effort={level}")]),
         _ => None,
     }
+}
+
+/// Map a config `kind` to the token `herdr agent start --kind` accepts.
+/// Antigravity is the one mismatch: config writes `antigravity`, Herdr
+/// starts `--kind agy`.
+pub fn herdr_kind(kind: &str) -> &str {
+    match kind {
+        "antigravity" => "agy",
+        other => other,
+    }
+}
+
+fn is_antigravity_kind(kind: &str) -> bool {
+    matches!(kind, "antigravity" | "agy")
 }
 
 /// Codex's documented `--config <key=value>` override is the launch-time
@@ -265,6 +279,23 @@ pub fn native_args(
     effort: Option<&str>,
     worktree: impl AsRef<Path>,
 ) -> Vec<String> {
+    if is_antigravity_kind(kind) {
+        let mut args = vec![
+            "--mode".to_string(),
+            "auto".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+        ];
+        if !model.is_empty() {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+        if let Some(level) = effort {
+            if let Some(extra) = effort_args(kind, level) {
+                args.extend(extra);
+            }
+        }
+        return args;
+    }
     let mut args = vec!["--model".to_string(), model.to_string()];
     if kind == "codex" {
         args.push("-C".to_string());
@@ -507,6 +538,7 @@ pub fn agent_start(
     // NAME can only be read back as the positional once option parsing
     // has ended, with any native args following in the same end-of-options
     // run.
+    let kind = herdr_kind(kind);
     if looks_like_flag(name) {
         argv.push("--kind".into());
         argv.push(kind.into());
@@ -1051,7 +1083,7 @@ mod tests {
                 "{args:?}"
             );
         }
-        for kind in ["claude", "grok", "mastracode"] {
+        for kind in ["claude", "grok", "antigravity", "mastracode"] {
             let args = native_args("m", kind, Some("high"), "/lane/x");
             assert!(
                 !args.iter().any(|a| a.starts_with("default_permissions")),
@@ -1071,6 +1103,18 @@ mod tests {
             vec!["--model", "grok-4", "--reasoning-effort", "low"]
         );
         assert_eq!(
+            native_args("gemini-3-flash", "antigravity", Some("high"), "/lane/x"),
+            vec![
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--model",
+                "gemini-3-flash",
+                "--effort",
+                "high",
+            ]
+        );
+        assert_eq!(
             native_args("gpt-5", "codex", Some("high"), "/lane/x"),
             vec![
                 "--model",
@@ -1085,6 +1129,55 @@ mod tests {
                 "default_permissions=\"fleet\"",
             ]
         );
+    }
+
+    #[test]
+    fn antigravity_native_args_omit_model_when_unset_and_still_set_mode() {
+        assert_eq!(
+            native_args("", "antigravity", None, "/lane/x"),
+            vec!["--mode", "auto", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            native_args("", "agy", Some("low"), "/lane/x"),
+            vec![
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--effort",
+                "low",
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_start_maps_antigravity_kind_to_agy() {
+        let _guard = HerdrBinPathGuard::unset();
+        let native = native_args("m", "antigravity", Some("high"), "/lane/x");
+        let command = agent_start("seat-a", "antigravity", "w1:p2", None, &native);
+        assert_eq!(
+            command.argv,
+            [
+                "herdr",
+                "agent",
+                "start",
+                "seat-a",
+                "--kind",
+                "agy",
+                "--pane",
+                "w1:p2",
+                "--",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--model",
+                "m",
+                "--effort",
+                "high",
+            ]
+        );
+        assert_eq!(herdr_kind("antigravity"), "agy");
+        assert_eq!(herdr_kind("agy"), "agy");
+        assert_eq!(herdr_kind("grok"), "grok");
     }
 
     #[test]

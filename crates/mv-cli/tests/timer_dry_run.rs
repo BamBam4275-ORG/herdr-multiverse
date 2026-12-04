@@ -34,9 +34,9 @@ fn dry_run_bakes_the_absolute_fleet_env_and_this_binary_and_writes_nothing() {
     let binary = Path::new(env!("CARGO_BIN_EXE_multiverse"));
     let config = sandbox.root.join("config/config.toml");
     let state = sandbox.root.join("runtime");
-    assert!(out.contains("nothing written"), "{out}");
     let home = sandbox.root.join("home");
     if cfg!(target_os = "macos") {
+        assert!(out.contains("nothing written"), "{out}");
         let plist = home.join("Library/LaunchAgents/multiverse.sweep-tick.plist");
         assert!(
             out.contains(&format!("would write {}:", plist.display())),
@@ -61,13 +61,23 @@ fn dry_run_bakes_the_absolute_fleet_env_and_this_binary_and_writes_nothing() {
         assert!(out.contains("<integer>1800</integer>"), "{out}");
         assert!(out.contains("would run: launchctl bootstrap gui/"), "{out}");
     } else if out.contains("systemd --user is not available") {
+        // `install_systemd` prints this and a crontab line when no user
+        // manager answers — including `--dry-run`. "nothing written" is
+        // `print_plan`'s phrasing, used only when systemd is available.
+        assert!(out.contains("nothing was written"), "{out}");
         assert!(out.contains("*/30 * * * *"), "{out}");
         assert!(
             out.contains(&format!("MULTIVERSE_CONFIG={}", config.display())),
             "{out}"
         );
+        assert!(
+            out.contains(&format!("MULTIVERSE_STATE_DIR={}", state.display())),
+            "{out}"
+        );
+        assert!(out.contains(&binary.display().to_string()), "{out}");
     } else {
         // `Sandbox` points XDG_CONFIG_HOME at `home/.config`.
+        assert!(out.contains("nothing written"), "{out}");
         let timer = home.join(".config/systemd/user/multiverse-sweep-tick.timer");
         assert!(
             out.contains(&format!("would write {}:", timer.display())),
