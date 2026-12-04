@@ -115,6 +115,25 @@ intended fleet-wide schema:
   passed or whose observation is six hours old are treated as stale in
   `accounts`, on the board, and by `sweep`'s weekly quota park.
 
+  A Claude seat (`kind = "claude"`) reads Home's seat-usage JSON at
+  `<fleet state dir>/home/.multiverse/seat-usage/claude.json` (or the
+  per-account `usage_file` override) before falling back to the pool's
+  statusLine sidecar and persisted gauge store. The file reports
+  `with_room`/`accounts` and `per_account` fractions (`weekly_used`,
+  `threshold`, `weekly_resets`, plus `next_capacity_at` and `checked_utc`);
+  Multiverse normalizes it into the existing weekly gauge using the worst
+  `weekly_used / threshold` ratio (`0%` left when `state = "exhausted"` or
+  `with_room = 0`), the earliest upcoming weekly reset (falling back to
+  `next_capacity_at`), and `observed_at = checked_utc`, with summary label
+  `"<with_room>/<accounts> with room · <used>%/<threshold>% weekly"`. The
+  `source` field is never printed or stored. A missing, malformed, or
+  `"unavailable"` file stays `unknown` with no error; readings whose reset
+  has passed or whose `checked_utc` is six hours old are omitted from human
+  `accounts`, `accounts usage`, and the board ACCOUNTS card, and marked
+  `stale: true` in `accounts usage --json`. Fresh readings persist into
+  `gauge-state.json` (obeying the newer-evidence rule) so quota-aware
+  selector pacing sees them through existing gauge plumbing.
+
   `multiverse accounts usage --json` prints a single-line JSON array (one
   object per configured account, sorted by account name, alphabetical
   keys) for consumers such as StatusWidget:
@@ -219,6 +238,46 @@ woken this way yet. A lane whose footer still shows a running background
 shell or monitor (below) is never stall-woken: the job it waits on has
 not finished, even when an earlier background command's completion line
 is on screen.
+
+**Dispatch quota pacing.** Dispatch reads passive per-pool gauges and orders
+seats in the configured role chain by headroom, highest pace first. Both
+5h and weekly windows constrain a seat: the lowest pace wins. Pace is
+`r = ((90 - used_percent) / 90) / fraction_of_window_left`; `r >= 1`
+is on pace, while `r < 1` is deprioritized. The target is 90% used.
+At 88% used a seat allows at most one concurrent lane; at 93% it is
+skipped and dispatch falls through, including under `warn` and `queue`.
+The cap is also checked under the fleet admission lock. This guards new
+dispatches; it does not interrupt running lanes or guarantee their future
+quota consumption.
+
+Configure these defaults in `config.toml`:
+
+```toml
+[dispatch_quota]
+enabled = true
+soft_ceiling_percent = 88
+hard_ceiling_percent = 93
+at_ceiling_limit = 1
+```
+
+Ceilings must satisfy `1 <= soft <= hard <= 100`; the lane limit must
+be a positive integer. `enabled = false` restores ordinary chain selection
+and seat caps. The existing `dispatch_min_quota_percent` floor remains
+independent. Unknown or stale gauges never add a quota restriction and
+retain their chain positions; eligible known pace entries are stably sorted among
+the remaining positions, after account preferences. Equal pace retains
+chain order. Legacy weekly/session labels supply seven-day/five-hour durations when
+explicit minutes were not persisted; Codex primary/secondary readings
+use five hours/seven days.
+A fresh percentage without a reset clock or known window length
+still enforces ceilings but retains its chain position. Freshness matches
+`accounts`: a reset at or before now is stale, as is an observation aged
+at least the shorter of six hours and its window length. Each window uses
+its own observation clock; readings at or before a manual pool reset are
+ignored. Missing observation clocks do not establish age. Selection
+reasons include percent used, pace, and ceiling decisions in the
+`ACCOUNT SELECTION` dry-run block and routing log. Run
+`multiverse accounts usage` before dispatching to inspect headroom.
 
 **Quota park.** `quota_wrap_percent_used` (top-level, 1-100, default
 `90`) is the weekly-window percent used at which `multiverse sweep
@@ -665,7 +724,9 @@ project root and the lane worktree (one entry when they are the same
 path), immediately before the seat starts:
 
 - Codex: `[projects."<path>"] trust_level = "trusted"` in
-  `$CODEX_HOME/config.toml` (`crates/mv-engine/src/codex_trust.rs`).
+  `$CODEX_HOME/config.toml` (`crates/mv-engine/src/codex_trust.rs`). Launches
+  pass `--no-daemon` so the Codex TUI reads these entries from disk instead
+  of using a shared app-server daemon's cached config.
 - Grok: `[folders."<path>"] trusted = true` (plus `decided_at`, the Unix
   time) in `$GROK_HOME/trusted_folders.toml`, under the
   `trusted_folders.toml.lock` lock Grok itself uses
@@ -681,6 +742,27 @@ the file is kept as it was. An explicit "not trusted" entry
 overwritten: the dispatch is refused and names the folder. Remove or
 change that entry to dispatch there. A Grok seat with no `GROK_HOME` in
 its launch environment is skipped rather than falling back to `~/.grok`.
+
+Antigravity (`antigravity` / `agy`) has a narrower rule: dispatch adds only
+its own task's canonical `<project>/.multiverse/worktrees/<task>` directory
+when the canonical project root already appears in `trustedWorkspaces`, a
+string array in `$HOME/.gemini/antigravity-cli/settings.json` (see the
+[Antigravity CLI reference](https://antigravity.google/docs/cli/reference.md)).
+It never adds the project root, a parent, a sibling lane, another project's
+lane, or a path whose symlink resolves outside that exact task directory.
+Reader launches at the project root add nothing. The dummy
+`ANTIGRAVITY_HOME` does not select this file; dispatch uses the launch's
+`HOME`, falling back to the dispatch process's resolved home. Custom launch
+commands are skipped because they can change HOME or settings themselves.
+
+The Antigravity edit is atomic and preserves existing trust entries and
+other settings. A dispatch lock beside `settings.json` serializes these
+pre-writes. Missing settings, an untrusted project, malformed settings, or
+linked settings files are left untouched; read/write errors produce a
+warning and launch continues with the usual trust-dialog handling. Entries
+already present are a byte-identical no-op. To undo a pre-trust decision,
+remove just that lane's string from `trustedWorkspaces`; it can be added
+again on dispatch while the project root remains trusted.
 
 If a trust dialog shows up anyway (a seat not configured as above, or a
 Claude "Do you trust the files in this folder?"), the dispatch never

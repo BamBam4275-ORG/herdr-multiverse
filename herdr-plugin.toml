@@ -6,15 +6,18 @@
 #   - `dispatch` and `council` as actions: both spend subscription quota and
 #     require `--yes` on the CLI precisely so a real run is never one click.
 #     A manifest action carrying `--yes` would erase that safety distinction.
-#   - [[events]] and [[startup]]: not needed yet; add only once a concrete,
-#     opt-in use case exists.
+#   - [[startup]]: not needed yet; add only once a concrete, opt-in use case
+#     exists.
+#   - [[events]]: limited to status-file-gated reconcile wakes on
+#     pane.agent_status_changed and pane.exited (never infers completion from
+#     the Herdr label).
 #   - `dispatch --dry-run`: it needs the caller's path and task, so a fixed
 #     one-click command would be a misleading preview rather than a useful
 #     action. Use the CLI directly.
 #   - [[link_handlers]]: there is no Multiverse link type to handle.
 id = "multiverse"
 name = "Multiverse"
-version = "0.1.25"
+version = "0.1.26"
 min_herdr_version = "0.9.0"
 description = "A Herdr-native multi-agent system: read-only reports, an explicit Start action that opens live agent sessions, and an Import Python action that copies config and state."
 platforms = ["linux", "macos"]
@@ -118,3 +121,15 @@ title = "Multiverse Dashboard"
 description = "Live card board, redrawing until the pane is closed. Read-only — writes nothing."
 placement = "tab"
 command = ["scripts/plugin-action.sh", "board", "--all", "--watch", "--read-only"]
+
+[[events]]
+# Herdr 0.9.5 has no interval event; wake a debounced, status-file-gated
+# `multiverse tasks --reconcile` sooner for the pane's project. Never infers
+# completion from Herdr's agent label — the task's status file stays the gate.
+on = "pane.agent_status_changed"
+command = ["scripts/reconcile-event.sh"]
+
+[[events]]
+# Wake the same status-file-gated reconcile when a task pane exits.
+on = "pane.exited"
+command = ["scripts/reconcile-event.sh"]

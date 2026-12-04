@@ -28,6 +28,7 @@ class PluginTests(unittest.TestCase):
         shutil.copy2(REPO / "scripts/open-dashboard.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/inspect-task.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reclaim-preview.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/reconcile-event.sh", self.root / "scripts")
         self.manifest = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
         self.config = Path(self.temp.name) / "plugin config"
         self.state = Path(self.temp.name) / "plugin state"
@@ -192,7 +193,10 @@ class PluginTests(unittest.TestCase):
         # clone gets.
         commands = {self.manifest["build"][0]["command"][0]}
         commands.update(
-            entry["command"][0] for entry in self.manifest["actions"] + self.manifest["panes"]
+            entry["command"][0]
+            for entry in self.manifest["actions"]
+            + self.manifest["panes"]
+            + self.manifest.get("events", [])
         )
         for relative in sorted(commands):
             path = REPO / relative
@@ -220,8 +224,15 @@ class PluginTests(unittest.TestCase):
         self.assertFalse((REPO / "LICENSE").exists())
         self.assertEqual(self.manifest["platforms"], ["linux", "macos"])
         self.assertEqual(self.manifest["panes"][0]["placement"], "tab")
-        for key in ("startup", "events", "link_handlers"):
+        for key in ("startup", "link_handlers"):
             self.assertNotIn(key, self.manifest)
+        self.assertEqual(
+            self.manifest.get("events"),
+            [
+                {"on": "pane.agent_status_changed", "command": ["scripts/reconcile-event.sh"]},
+                {"on": "pane.exited", "command": ["scripts/reconcile-event.sh"]},
+            ],
+        )
         for action in self.manifest["actions"]:
             expected_context = "pane" if action["id"] == "multiverse-inspect-task" else "global"
             self.assertEqual(action["contexts"], [expected_context])
@@ -229,6 +240,13 @@ class PluginTests(unittest.TestCase):
 
     def _action(self, action_id):
         return next(entry for entry in self.manifest["actions"] if entry["id"] == action_id)
+
+    def _event(self, event_name):
+        matches = [
+            entry for entry in self.manifest.get("events", []) if entry.get("on") == event_name
+        ]
+        self.assertEqual(len(matches), 1, f"expected one [[events]] hook for {event_name!r}")
+        return matches[0]
 
     def test_inspect_context_prefers_focused_pane_and_falls_back_to_agent(self):
         entry = self._action("multiverse-inspect-task")
@@ -579,6 +597,292 @@ class PluginTests(unittest.TestCase):
                 "plugin pane open --plugin multiverse --entrypoint dashboard",
             ],
         )
+
+    def test_reconcile_events_wake_status_file_gated_reconcile(self):
+        log = self.state / "event-argv.jsonl"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"log = Path({str(log)!r})\n"
+            "with log.open('a') as out:\n"
+            "    out.write(json.dumps({'argv': sys.argv[1:], 'env': {\n"
+            "        'MULTIVERSE_CONFIG': os.environ.get('MULTIVERSE_CONFIG'),\n"
+            "        'MULTIVERSE_STATE_DIR': os.environ.get('MULTIVERSE_STATE_DIR'),\n"
+            "        'MULTIVERSE_READ_ONLY': os.environ.get('MULTIVERSE_READ_ONLY'),\n"
+            "        'HERDR_BIN_PATH': os.environ.get('HERDR_BIN_PATH'),\n"
+            "    }}) + '\\n')\n"
+            "if sys.argv[1:4] == ['tasks', '--read-only', '--for-pane']:\n"
+            "    pane = sys.argv[4]\n"
+            "    fixtures = {\n"
+            "        'w1:p7': ('20261204-critic-aaaaaa', 'sandbox', 'done (unrecorded)'),\n"
+            "        'w1:p8': ('20261204-builder-bbbbbb', 'second project', 'done (unrecorded)'),\n"
+            "        'w1:p9': ('20261204-scout-cccccc', 'sandbox', 'stalled (stalled)'),\n"
+            "        'w1:p10': ('20261204-scout-dddddd', 'sandbox', 'done (recorded)'),\n"
+            "        'w1:p11': ('20261204-builder-eeeeee', 'sandbox', 'done (unrecorded)'),\n"
+            "    }\n"
+            "    if pane not in fixtures:\n"
+            "        sys.stderr.write(f'expected one task for pane {pane!r}; found 0\\n')\n"
+            "        sys.exit(3)\n"
+            "    task_id, project, status = fixtures[pane]\n"
+            "    print(f'task: {task_id}')\n"
+            "    print(f'project: {project}')\n"
+            "    print(f'status: {status}')\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1:4] == ['tasks', '--reconcile', '--']:\n"
+            "    assert 'MULTIVERSE_READ_ONLY' not in os.environ\n"
+            "    print('reconciled ' + sys.argv[4])\n"
+            "    sys.exit(0)\n"
+            "sys.exit(95)\n"
+        )
+        self.binary.chmod(0o755)
+
+        def read_calls():
+            if not log.exists():
+                return []
+            return [json.loads(line) for line in log.read_text().splitlines()]
+
+        def clear_calls():
+            if log.exists():
+                log.unlink()
+
+        def fire(event_name, payload, extra_env=None):
+            env = self.env.copy()
+            env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+            env["HERDR_PLUGIN_EVENT"] = event_name
+            env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
+            if extra_env:
+                env.update(extra_env)
+            return self.run_entry(self._event(event_name), env)
+
+        # 1. Both registered events wake reconcile for an unrecorded task's project.
+        for event_name, payload, expected_pane, expected_project in (
+            (
+                "pane.agent_status_changed",
+                {
+                    "event": "pane.agent_status_changed",
+                    "data": {"pane_id": "w1:p7", "agent_status": "idle"},
+                },
+                "w1:p7",
+                "sandbox",
+            ),
+            (
+                "pane.exited",
+                {"event": "pane.exited", "data": {"pane_id": "w1:p8"}},
+                "w1:p8",
+                "second project",
+            ),
+        ):
+            with self.subTest(event=event_name):
+                clear_calls()
+                result = fire(event_name, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = read_calls()
+                self.assertEqual(
+                    [c["argv"] for c in calls],
+                    [
+                        ["tasks", "--read-only", "--for-pane", expected_pane],
+                        ["tasks", "--reconcile", "--", expected_project],
+                    ],
+                )
+                self.assertEqual(calls[0]["env"]["MULTIVERSE_READ_ONLY"], "1")
+                self.assertIsNone(calls[1]["env"]["MULTIVERSE_READ_ONLY"])
+                for call in calls:
+                    self.assertEqual(
+                        call["env"]["MULTIVERSE_CONFIG"], str(self.config / "config.toml")
+                    )
+                    self.assertEqual(call["env"]["MULTIVERSE_STATE_DIR"], str(self.state))
+                    self.assertEqual(call["env"]["HERDR_BIN_PATH"], self.env["HERDR_BIN_PATH"])
+
+        # 2. Status-file gate: Herdr `done` label or pane exit without an
+        #    unrecorded status file must never trigger reconcile.
+        for event_name, payload in (
+            (
+                "pane.agent_status_changed",
+                {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p9", "agent_status": "done"}},
+            ),
+            ("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p9"}}),
+            (
+                "pane.agent_status_changed",
+                {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p10", "agent_status": "done"}},
+            ),
+            ("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w99:p99"}}),
+        ):
+            with self.subTest(gated=event_name, pane=payload["data"]["pane_id"]):
+                clear_calls()
+                result = fire(event_name, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = read_calls()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["argv"][:3], ["tasks", "--read-only", "--for-pane"])
+
+        # 3. Cheap short-circuits: `working` status change and unsafe pane_id
+        #    never even spawn the binary.
+        for event_name, payload in (
+            (
+                "pane.agent_status_changed",
+                {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p7", "agent_status": "working"}},
+            ),
+            (
+                "pane.exited",
+                {"event": "pane.exited", "data": {"pane_id": "$(touch surprise)"}},
+            ),
+        ):
+            with self.subTest(short_circuit=payload["data"]):
+                clear_calls()
+                result = fire(event_name, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(read_calls(), [])
+
+        # 4. Debounce suppresses rapid repeat reconciles for the same task,
+        #    while setting MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS=0 allows immediate re-run.
+        clear_calls()
+        r1 = fire(
+            "pane.agent_status_changed",
+            {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p11", "agent_status": "idle"}},
+        )
+        r2 = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p11"}})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        reconcile_calls = [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]]
+        self.assertEqual(reconcile_calls, [["tasks", "--reconcile", "--", "sandbox"]])
+
+        clear_calls()
+        r3 = fire(
+            "pane.exited",
+            {"event": "pane.exited", "data": {"pane_id": "w1:p11"}},
+            extra_env={"MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0"},
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(
+            [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+            [["tasks", "--reconcile", "--", "sandbox"]],
+        )
+
+        # 4b. Fallback selectors: HERDR_PANE_ID and HERDR_PLUGIN_CONTEXT_JSON
+        #     work when HERDR_PLUGIN_EVENT_JSON has no pane_id.
+        for label, extra in (
+            ("HERDR_PANE_ID", {"HERDR_PANE_ID": "w1:p7", "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0"}),
+            (
+                "HERDR_PLUGIN_CONTEXT_JSON",
+                {
+                    "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"pane_id": "w1:p8"}),
+                    "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0",
+                },
+            ),
+        ):
+            with self.subTest(fallback=label):
+                clear_calls()
+                result = fire("pane.exited", {}, extra_env=extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    len([c for c in read_calls() if "--reconcile" in c["argv"]]),
+                    1,
+                )
+
+        # 5. Missing config/binary is a quiet no-op (never bootstraps);
+        #    invalid plugin dir env exits 3; script never passes --yes.
+        self.assertNotIn("--yes", (REPO / "scripts/reconcile-event.sh").read_text())
+        for key in ("HERDR_PLUGIN_CONFIG_DIR", "HERDR_PLUGIN_STATE_DIR"):
+            env = self.env.copy()
+            env[key] = "relative/path"
+            result = self.run_entry(self._event("pane.exited"), env)
+            self.assertEqual(result.returncode, 3, result.stderr)
+        (self.config / "config.toml").unlink()
+        self.binary.unlink()
+        result = fire("pane.exited", {"pane_id": "w1:p7"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("unexpected bootstrap", result.stderr)
+
+    def test_reconcile_events_with_real_cli_and_isolated_herdr(self):
+        cli = REPO / "target/debug/multiverse"
+        if not cli.is_file():
+            self.skipTest("build mv-cli into target/debug to check real event reconcile")
+        project = Path(self.temp.name) / "project"
+        history = project / ".multiverse"
+        history.mkdir(parents=True)
+        (self.config / "config.toml").write_text(
+            f"[projects.sandbox]\npath = {json.dumps(str(project))}\n"
+        )
+        task_status_evt = "20261204-critic-111111"
+        task_no_status = "20261204-critic-333333"
+        lines = []
+        for task_id, pane, name, write_status in (
+            (task_status_evt, "w1:p7", "mv-critic-one", True),
+            (task_no_status, "w1:p9", "mv-critic-three", False),
+        ):
+            lines.extend([
+                f"2026-12-04T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=critic\tagent={name}",
+                f"2026-12-04T00:01:00Z\tevent=started\ttask={task_id}\tpane={pane}",
+            ])
+            task_dir = history / "tasks" / task_id
+            task_dir.mkdir(parents=True)
+            if write_status:
+                (task_dir / "result.md").write_text("# Result\nAll good.\n")
+                (task_dir / "status").write_text("done\n")
+        routing_log = history / "routing.log"
+        routing_log.write_text("\n".join(lines) + "\n")
+
+        self.binary.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"os.execv({str(cli)!r}, [{str(cli)!r}] + sys.argv[1:])\n"
+        )
+        self.binary.chmod(0o755)
+        fake = Path(self.env["HERDR_BIN_PATH"])
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"agents = [{{'agent': 'codex', 'agent_status': 'idle', 'name': 'mv-critic-one', 'pane_id': 'w1:p7', 'cwd': {str(project)!r}}},"
+            f"{{'agent': 'codex', 'agent_status': 'done', 'name': 'mv-critic-three', 'pane_id': 'w1:p9', 'cwd': {str(project)!r}}}]\n"
+            "if sys.argv[1:] == ['agent', 'list']: print(json.dumps({'result': {'agents': agents}}))\n"
+            "elif sys.argv[1:3] == ['pane', 'get']: print(json.dumps({'result': {'pane': {'pane_id': sys.argv[3], 'label': 'other'}}}))\n"
+            "elif sys.argv[1:3] == ['pane', 'close']: print(json.dumps({'result': {'closed': True}}))\n"
+            "else: sys.exit(98)\n"
+        )
+        fake.chmod(0o755)
+
+        def fire(event_name, payload):
+            env = self.env.copy()
+            env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+            env["HERDR_PLUGIN_EVENT"] = event_name
+            env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
+            return self.run_entry(self._event(event_name), env)
+
+        # Task with no status file must NOT be reconciled even when Herdr reports done or pane exits.
+        r_no_status = fire(
+            "pane.agent_status_changed",
+            {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p9", "agent_status": "done"}},
+        )
+        self.assertEqual(r_no_status.returncode, 0, r_no_status.stderr)
+        r_no_status_exit = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p9"}})
+        self.assertEqual(r_no_status_exit.returncode, 0, r_no_status_exit.stderr)
+        self.assertNotIn("event=result", routing_log.read_text())
+
+        # Firing pane.agent_status_changed reconciles task_status_evt (and any other ready task in project).
+        r_status = fire(
+            "pane.agent_status_changed",
+            {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p7", "agent_status": "idle"}},
+        )
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        log_text = routing_log.read_text()
+        self.assertIn(f"event=result\ttask={task_status_evt}\tstatus=done\tstate=reconciled", log_text)
+        self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
+
+        # Add a fresh unrecorded task and prove pane.exited reconciles it too.
+        task_exit_only = "20261204-critic-444444"
+        with routing_log.open("a") as out:
+            out.write(
+                f"2026-12-04T00:05:00Z\tevent=dispatch\ttask={task_exit_only}\trole=critic\tagent=mv-critic-four\n"
+                f"2026-12-04T00:06:00Z\tevent=started\ttask={task_exit_only}\tpane=w1:p12\n"
+            )
+        tdir = history / "tasks" / task_exit_only
+        tdir.mkdir(parents=True)
+        (tdir / "result.md").write_text("# Result\nDone on exit.\n")
+        (tdir / "status").write_text("done\n")
+        r_exit = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p12"}})
+        self.assertEqual(r_exit.returncode, 0, r_exit.stderr)
+        log_text = routing_log.read_text()
+        self.assertIn(f"event=result\ttask={task_exit_only}\tstatus=done\tstate=reconciled", log_text)
+        self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
 
 
 def load_tests(loader, tests, _pattern):

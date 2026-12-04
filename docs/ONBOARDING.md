@@ -77,7 +77,8 @@ real dispatch is refused until they are all filled in.
 
 `config.example.toml` ships a `[projects.multiverse]` table, and `onboard`
 keeps it. It is the home hub: the home workspace for cross-project chat,
-and what `multiverse start` opens with no project argument. It is not a
+opened by `multiverse start multiverse`, bare `multiverse start` from
+`<state dir>/home`, or the `Multiverse: Start` plugin action. It is not a
 repository you added. `check` marks it `(built-in home hub: cross-project
 chat; not a project you added)` in its `projects:` list, and `workers`
 marks it `(home hub)` on its `projects:` line. Leave its `path` unset so
@@ -506,7 +507,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 
 | Command | What it shows or does | Run it when |
 |---|---|---|
-| `multiverse start [<project>...] [--all]` | Opens the home workspace and each project's Nexus pane | After configuring, and after a reboot |
+| `multiverse start [<project>...] [--all]` | Starts or focuses the current project's Nexus (or lists projects with a hint if outside any registered project); names or `--all` open selected projects | Starting work in a project, after configuring, or after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards | Any time you want to see the state of the fleet |
 | `multiverse workers` | Every live worker pane: project, task, age, role, seat, STATUS, outcome; plus `workers N/CAP`. Records finished-but-unrecorded outcomes before printing; `--read-only` (or `MULTIVERSE_READ_ONLY=1`) skips that write | A card looks stuck, or the fleet looks full |
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | A card says `unrecorded`, or `workers --read-only` still shows `done-unrecorded` |
@@ -540,8 +541,9 @@ A project's Nexus reads its instructions from `.multiverse/nexus.md` when
 it starts. When the dispatch table or role prompt changes after that,
 `check --verbose` reports the seed as stale. Run `multiverse stop
 <project>` and then `multiverse start <project>` to regenerate it. `start`
-alone does not, because it skips a workspace that is already open. A seed
-`check` cannot read is reported as a warning naming the file.
+without `--reseed` does not regenerate a stale seed on an already-open
+workspace (bare `start` focuses the open Nexus pane; `start <project>` skips
+it). A seed `check` cannot read is reported as a warning naming the file.
 
 ### Prunable lanes
 

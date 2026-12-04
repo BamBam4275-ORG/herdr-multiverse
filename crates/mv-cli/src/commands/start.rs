@@ -80,6 +80,159 @@ fn config_load_error_message(message: String) -> String {
 
 const HERDR_TIMEOUT: Duration = Duration::from_secs(30);
 
+const UNKNOWN_CWD_HINT: &str = "hint: run `multiverse start` from inside a registered project \
+    to start or focus it, or register this directory with `multiverse add .`";
+
+/// `herdr agent focus <target>`: switch Herdr's focus to the live Nexus
+/// agent's pane (switching workspace/tab if needed). Built locally because
+/// `mv-herdr` is outside this task's write scope; matches `argv::agent_get`'s
+/// `--` guard for dash-leading targets.
+fn agent_focus_command(target: &str) -> argv::HerdrCommand {
+    let mut cmd_argv = vec![argv::herdr_binary(), "agent".into(), "focus".into()];
+    if target.starts_with('-') && target != "-" {
+        cmd_argv.push("--".into());
+    }
+    cmd_argv.push(target.into());
+    argv::HerdrCommand {
+        argv: cmd_argv,
+        purpose: format!("focus agent {target}"),
+        stdin: None,
+        expects_json: false,
+        is_herdr: true,
+    }
+}
+
+/// `herdr workspace focus <workspace_id>`: switch Herdr's focus to an open
+/// project workspace when no interactive Nexus agent is configured to focus
+/// by agent identity. Built locally because `mv-herdr` is outside this
+/// task's write scope.
+fn workspace_focus_command(workspace_id: &str) -> argv::HerdrCommand {
+    let mut cmd_argv = vec![argv::herdr_binary(), "workspace".into(), "focus".into()];
+    if workspace_id.starts_with('-') && workspace_id != "-" {
+        cmd_argv.push("--".into());
+    }
+    cmd_argv.push(workspace_id.into());
+    argv::HerdrCommand {
+        argv: cmd_argv,
+        purpose: format!("focus workspace {workspace_id}"),
+        stdin: None,
+        expects_json: false,
+        is_herdr: true,
+    }
+}
+
+/// Resolve `cwd` to the registered project that owns it, using longest-prefix
+/// canonical-path containment (`super::project_for_path`). When `cwd` is the
+/// hub project's home directory (which `mv-config` defaults to
+/// `<state dir>/home` when `[projects.multiverse]` omits `path`), this
+/// resolves to `"multiverse"`.
+fn resolve_cwd_project(config: &Config, cwd: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(cwd).ok()?;
+    super::project_for_path(config, &canonical).map(|(name, _)| name.to_owned())
+}
+
+/// Format today's configured-projects listing plus a one-line hint when bare
+/// `multiverse start` is run outside any registered project.
+fn format_project_listing(config: &Config, fleet: &FleetState) -> String {
+    let mut lines = vec!["Configured projects:".to_string()];
+    let mut names: Vec<&String> = config.projects.keys().collect();
+    names.sort();
+    for name in names {
+        let project = &config.projects[name];
+        let status = match project_path(project) {
+            Some(path) if fleet.is_open(name, path) => "open",
+            _ => "not open",
+        };
+        lines.push(format!("  {name:<20} {status}"));
+    }
+    lines.push("name the projects to start, or use --all".to_string());
+    lines.push(UNKNOWN_CWD_HINT.to_string());
+    lines.join("\n")
+}
+
+/// Card `20261204-b-ccb42c`: for a bare `multiverse start` that resolved
+/// `cwd` to `project`, if its Nexus pane (or workspace, when no interactive
+/// seat is configured) is already open, focus/switch to it instead of
+/// erroring, listing, or creating a duplicate pane. Returns `None` when the
+/// project is not open (or its interactive Nexus session is dead and needs
+/// `launch_project`'s refresh/re-point path), so the caller falls through to
+/// `launch_project` unchanged.
+#[allow(clippy::too_many_arguments)]
+fn focus_if_open<H: Herdr>(
+    herdr: &mut H,
+    config: &Config,
+    config_path: &Path,
+    project: &Project,
+    path: &Path,
+    seat_account: Option<&Account>,
+    fleet: &FleetState,
+    dashboard: bool,
+) -> Option<Outcome> {
+    let name = &project.name;
+    if !fleet.is_open(name, path) {
+        return None;
+    }
+    let workspace_id = fleet.workspace_id(name, path);
+    let (seat, short) = naming_parts(project, seat_account);
+    let live_nexus =
+        seat_account.and_then(|_| find_orchestrator_agent(fleet, name, path, seat, short));
+    // Mirror `launch_project`'s `orchestrator_dead` check: if an interactive
+    // seat is configured but no live Nexus agent is in the roster, let
+    // `launch_project` handle seed refresh / re-point rather than focusing a
+    // dead workspace.
+    if seat_account.is_some() && live_nexus.is_none() {
+        return None;
+    }
+    let focus_result = match (&live_nexus, workspace_id.as_deref()) {
+        (Some((agent_name, live)), _) => {
+            match herdr.call(&agent_focus_command(agent_name), HERDR_TIMEOUT) {
+                Ok(result) if result.ok() => Ok(format!(
+                    "  {name:<20} focused ({agent_name}, pane {})",
+                    live.pane_id
+                )),
+                Ok(result) => Err(format!(
+                    "  {name:<20} FAILED — could not focus {agent_name}: {}",
+                    result.message()
+                )),
+                Err(error) => Err(format!(
+                    "  {name:<20} FAILED — could not focus {agent_name}: {error}"
+                )),
+            }
+        }
+        (None, Some(ws_id)) => match herdr.call(&workspace_focus_command(ws_id), HERDR_TIMEOUT) {
+            Ok(result) if result.ok() => Ok(format!("  {name:<20} focused (workspace {ws_id})")),
+            Ok(result) => Err(format!(
+                "  {name:<20} FAILED — could not focus workspace {ws_id}: {}",
+                result.message()
+            )),
+            Err(error) => Err(format!(
+                "  {name:<20} FAILED — could not focus workspace {ws_id}: {error}"
+            )),
+        },
+        (None, None) => return None,
+    };
+    match focus_result {
+        Ok(base_message) => {
+            let message = if dashboard {
+                maybe_dashboard(
+                    herdr,
+                    config,
+                    config_path,
+                    project,
+                    path,
+                    workspace_id.as_deref(),
+                    true,
+                    base_message,
+                )
+            } else {
+                base_message
+            };
+            Some(Outcome::Idle { message })
+        }
+        Err(message) => Some(Outcome::Failed { message }),
+    }
+}
+
 /// Label Herdr copies from `[[panes]] title` onto the pane when the
 /// dashboard entrypoint opens. Same identity `scripts/open-dashboard.sh`
 /// uses to find an existing live board.
@@ -1618,10 +1771,14 @@ fn batch_summary(
 /// `multiverse start [projects...] [--all] [--reseed] [--dashboard]`: open
 /// each requested project's workspace (or every configured one) and, when
 /// an interactive seat exists, seed its Nexus pane. With no projects named
-/// and no `--all`, prints each configured project's open/not-open status
-/// instead of starting anything. `--all` skips a project whose
-/// `[projects.<name>].autostart` is `false`, printing one line naming it;
-/// naming that project explicitly (`start <name>`) still starts it.
+/// and no `--all`, resolves the registered project for `cwd` (including the
+/// `multiverse` hub when `cwd` is its home directory): focuses its open
+/// Nexus pane if already running, or starts it as `multiverse start <project>`
+/// otherwise; when `cwd` matches no registered project, prints each
+/// configured project's open/not-open status plus a one-line hint. `--all`
+/// skips a project whose `[projects.<name>].autostart` is `false`, printing
+/// one line naming it; naming that project explicitly (`start <name>`) still
+/// starts it.
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let (config_path, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
@@ -1671,33 +1828,36 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
     let mut herdr = ProcessHerdr;
 
-    if requested.is_empty() && !all {
-        let fleet = FleetState::fetch(&mut herdr, false).map_err(|message| {
-            eprintln!("{message}");
-            Failure::Reported(ERROR)
-        })?;
-        println!("Configured projects:");
-        let mut names: Vec<&String> = config.projects.keys().collect();
-        names.sort();
-        for name in names {
-            let project = &config.projects[name];
-            let status = match project_path(project) {
-                Some(path) if fleet.is_open(name, path) => "open",
-                _ => "not open",
-            };
-            println!("  {name:<20} {status}");
+    let bare_cwd_project = if requested.is_empty() && !all {
+        let cwd = std::env::current_dir().ok();
+        match cwd
+            .as_deref()
+            .and_then(|dir| resolve_cwd_project(&config, dir))
+        {
+            Some(project_name) => Some(project_name),
+            None => {
+                let fleet = FleetState::fetch(&mut herdr, false).map_err(|message| {
+                    eprintln!("{message}");
+                    Failure::Reported(ERROR)
+                })?;
+                println!("{}", format_project_listing(&config, &fleet));
+                return Err(Failure::Reported(ERROR));
+            }
         }
-        println!("name the projects to start, or use --all");
-        return Err(Failure::Reported(ERROR));
-    }
+    } else {
+        None
+    };
 
-    let wanted: Vec<String> = if all {
+    let (wanted, focus_existing): (Vec<String>, bool) = if let Some(project_name) = bare_cwd_project
+    {
+        (vec![project_name], true)
+    } else if all {
         let mut names: Vec<String> = config.projects.keys().cloned().collect();
         names.sort();
         // A project with `autostart = false` is skipped only here — naming
         // it on the command line still starts it, same as any other
         // project (the `else` branch below never consults this field).
-        names
+        let names = names
             .into_iter()
             .filter(|name| {
                 let keep = config.projects[name].autostart;
@@ -1706,7 +1866,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 }
                 keep
             })
-            .collect()
+            .collect();
+        (names, false)
     } else {
         // Dedupe, preserving the first occurrence's position: `fleet` below is
         // a single snapshot taken once, before the per-project loop, and
@@ -1715,10 +1876,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         // otherwise see that same stale "not open" snapshot twice and open
         // two competing workspaces for one project.
         let mut seen = std::collections::HashSet::new();
-        requested
+        let names = requested
             .into_iter()
             .filter(|name| seen.insert(name.clone()))
-            .collect()
+            .collect();
+        (names, false)
     };
     let unknown: Vec<&String> = wanted
         .iter()
@@ -1756,6 +1918,34 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         eprintln!("{message}");
         Failure::Reported(ERROR)
     })?;
+
+    if focus_existing {
+        let name = &wanted[0];
+        let project = &config.projects[name];
+        if let Some(path) = project_path(project) {
+            if let Some(outcome) = focus_if_open(
+                &mut herdr,
+                &config,
+                &config_path,
+                project,
+                path,
+                seat_account,
+                &fleet,
+                dashboard,
+            ) {
+                return match outcome {
+                    Outcome::Idle { message } | Outcome::Opened { message, .. } => {
+                        println!("{message}");
+                        Ok(())
+                    }
+                    Outcome::Failed { message } => {
+                        println!("{message}");
+                        Err(Failure::Reported(ERROR))
+                    }
+                };
+            }
+        }
+    }
 
     let timing = Timing::default();
     let mut opened = 0usize;
@@ -3543,5 +3733,142 @@ mod tests {
             "{:?}",
             herdr.calls
         );
+    }
+
+    #[test]
+    fn resolve_cwd_project_matches_registered_project_subdirectories_and_hub_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = dir.path().join("sandbox");
+        let sub = sandbox.join("src").join("nested");
+        let hub = dir.path().join("hub-home");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&hub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = \"{}\"\n\
+             [projects.{HUB_PROJECT_NAME}]\nshort = \"mv\"\npath = \"{}\"\n",
+            sandbox.display(),
+            hub.display(),
+        );
+        let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
+
+        assert_eq!(
+            resolve_cwd_project(&config, &sandbox).as_deref(),
+            Some("sandbox")
+        );
+        assert_eq!(
+            resolve_cwd_project(&config, &sub).as_deref(),
+            Some("sandbox")
+        );
+        assert_eq!(
+            resolve_cwd_project(&config, &hub).as_deref(),
+            Some(HUB_PROJECT_NAME)
+        );
+        assert_eq!(resolve_cwd_project(&config, &outside), None);
+    }
+
+    #[test]
+    fn focus_if_open_focuses_live_nexus_agent_without_creating_a_pane() {
+        let _state = StateDirEnvGuard::new();
+        let (dir, config) = chained_fixture(true);
+        let sandbox = dir.path().join("sandbox");
+        let config_path = sandbox.join("config.toml");
+        let project = &config.projects["sandbox"];
+        let seat = &config.accounts["nexus-seat"];
+        let fleet = stale_agent_fleet(&sandbox, "w1:p1", "idle", 1);
+        let mut herdr = Scripted::new(vec![("agent focus sandbox-nexu-ne", readable(""))]);
+        let outcome = focus_if_open(
+            &mut herdr,
+            &config,
+            &config_path,
+            project,
+            &sandbox,
+            Some(seat),
+            &fleet,
+            false,
+        )
+        .expect("open Nexus must be focused");
+        assert!(matches!(outcome, Outcome::Idle { .. }));
+        let message = outcome_message(outcome);
+        assert!(
+            message.contains("focused (sandbox-nexu-ne, pane w1:p1)"),
+            "{message}"
+        );
+        assert_eq!(herdr.calls, vec!["agent focus sandbox-nexu-ne".to_string()]);
+    }
+
+    #[test]
+    fn focus_if_open_focuses_workspace_when_no_interactive_seat_is_configured() {
+        let _state = StateDirEnvGuard::new();
+        let (_dir, sandbox, config, config_path) = sandbox_fixture("sandbox");
+        let project = &config.projects["sandbox"];
+        let fleet = open_fleet("sandbox", &sandbox);
+        let mut herdr = Scripted::new(vec![("workspace focus w1", readable(""))]);
+        let outcome = focus_if_open(
+            &mut herdr,
+            &config,
+            &config_path,
+            project,
+            &sandbox,
+            None,
+            &fleet,
+            false,
+        )
+        .expect("open workspace must be focused");
+        assert!(matches!(outcome, Outcome::Idle { .. }));
+        let message = outcome_message(outcome);
+        assert!(message.contains("focused (workspace w1)"), "{message}");
+        assert_eq!(herdr.calls, vec!["workspace focus w1".to_string()]);
+    }
+
+    #[test]
+    fn focus_if_open_returns_none_when_closed_or_orchestrator_is_dead() {
+        let _state = StateDirEnvGuard::new();
+        let (dir, config) = chained_fixture(true);
+        let sandbox = dir.path().join("sandbox");
+        let config_path = sandbox.join("config.toml");
+        let project = &config.projects["sandbox"];
+        let seat = &config.accounts["nexus-seat"];
+
+        let mut herdr = Scripted::new(vec![]);
+        assert!(focus_if_open(
+            &mut herdr,
+            &config,
+            &config_path,
+            project,
+            &sandbox,
+            Some(seat),
+            &empty_fleet(),
+            false,
+        )
+        .is_none());
+
+        // Workspace is open, but no live Nexus agent is in the roster.
+        let open_without_agent = open_fleet("sandbox", &sandbox);
+        assert!(focus_if_open(
+            &mut herdr,
+            &config,
+            &config_path,
+            project,
+            &sandbox,
+            Some(seat),
+            &open_without_agent,
+            false,
+        )
+        .is_none());
+        assert!(herdr.calls.is_empty());
+    }
+
+    #[test]
+    fn format_project_listing_preserves_listing_and_adds_one_line_hint() {
+        let (_dir, sandbox, config, _config_path) = sandbox_fixture("sandbox");
+        let listing = format_project_listing(&config, &open_fleet("sandbox", &sandbox));
+        let lines: Vec<&str> = listing.lines().collect();
+        assert_eq!(lines[0], "Configured projects:");
+        assert!(lines[1].contains("sandbox") && lines[1].contains("open"));
+        assert_eq!(lines[2], "name the projects to start, or use --all");
+        assert_eq!(lines[3], UNKNOWN_CWD_HINT);
+        assert_eq!(lines.len(), 4);
     }
 }

@@ -1722,6 +1722,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "max_concurrent",
     "awaiting_lease_minutes",
     "dispatch_min_quota_percent",
+    "dispatch_quota",
     "quota_wrap_percent_used",
     "quota_backup_accounts",
     "host_disk_warn_gb",
@@ -1732,6 +1733,82 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "activity",
     "mail",
 ];
+
+/// Quota pacing for dispatch; percentages are percent *used*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchQuota {
+    pub enabled: bool,
+    pub soft_ceiling_percent: u32,
+    pub hard_ceiling_percent: u32,
+    pub at_ceiling_limit: u32,
+}
+
+impl Default for DispatchQuota {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            soft_ceiling_percent: 88,
+            hard_ceiling_percent: 93,
+            at_ceiling_limit: 1,
+        }
+    }
+}
+
+fn parse_dispatch_quota(
+    root: &Table,
+    warnings: &mut Vec<String>,
+) -> Result<DispatchQuota, ConfigError> {
+    let defaults = DispatchQuota::default();
+    let Some(value) = root.get("dispatch_quota") else {
+        return Ok(defaults);
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| bad_type("<config>", "dispatch_quota", "table", value))?;
+    warn_unknown_keys(
+        table,
+        "dispatch_quota",
+        &[
+            "enabled",
+            "soft_ceiling_percent",
+            "hard_ceiling_percent",
+            "at_ceiling_limit",
+        ],
+        warnings,
+    );
+    let policy = DispatchQuota {
+        enabled: bool_with_default(table, "dispatch_quota", "enabled", defaults.enabled)?,
+        soft_ceiling_percent: u32_with_default(
+            table,
+            "dispatch_quota",
+            "soft_ceiling_percent",
+            1,
+            defaults.soft_ceiling_percent,
+        )?,
+        hard_ceiling_percent: u32_with_default(
+            table,
+            "dispatch_quota",
+            "hard_ceiling_percent",
+            1,
+            defaults.hard_ceiling_percent,
+        )?,
+        at_ceiling_limit: u32_with_default(
+            table,
+            "dispatch_quota",
+            "at_ceiling_limit",
+            1,
+            defaults.at_ceiling_limit,
+        )?,
+    };
+    if policy.soft_ceiling_percent > policy.hard_ceiling_percent
+        || policy.hard_ceiling_percent > 100
+    {
+        return Err(ConfigError::new(
+            "dispatch_quota requires 1 <= soft_ceiling_percent <= hard_ceiling_percent <= 100",
+        ));
+    }
+    Ok(policy)
+}
 
 /// The whole loaded, validated `config.toml` (spec-config.md §B).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1751,6 +1828,7 @@ pub struct Config {
     pub max_concurrent: u32,
     pub awaiting_lease_minutes: u32,
     pub dispatch_min_quota_percent: u32,
+    pub dispatch_quota: DispatchQuota,
     /// Weekly-window percent *used* at or above which `sweep --tick` parks
     /// every project whose Nexus runs on that pool (card
     /// `20261130-b-f39dae`). 1-100, default 90. Separate from
@@ -1878,6 +1956,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
             format!("dispatch_min_quota_percent must be 0-100, got {dispatch_min_quota_percent}"),
         ));
     }
+    let dispatch_quota = parse_dispatch_quota(&root, &mut warnings)
+        .map_err(|e| ConfigError::at(path, e.message()))?;
     let quota_wrap_percent_used =
         u32_with_default(&root, "<config>", "quota_wrap_percent_used", 1, 90)
             .map_err(|e| ConfigError::at(path, e.message()))?;
@@ -1959,6 +2039,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         max_concurrent,
         awaiting_lease_minutes,
         dispatch_min_quota_percent,
+        dispatch_quota,
         quota_wrap_percent_used,
         quota_backup_accounts,
         host_disk_warn_gb,
@@ -3717,6 +3798,39 @@ allowlist = "security/.gitleaks.toml"
             config.warnings
         );
         assert!(config.mail_pairs.is_empty());
+    }
+
+    #[test]
+    fn dispatch_quota_defaults_overrides_and_validation() {
+        let path = Path::new("config.toml");
+        assert_eq!(
+            load_config_str("", path).unwrap().dispatch_quota,
+            DispatchQuota::default()
+        );
+        let config = load_config_str("[dispatch_quota]\nenabled = false\nsoft_ceiling_percent = 85\nhard_ceiling_percent = 95\nat_ceiling_limit = 2\n", path).unwrap();
+        assert_eq!(
+            config.dispatch_quota,
+            DispatchQuota {
+                enabled: false,
+                soft_ceiling_percent: 85,
+                hard_ceiling_percent: 95,
+                at_ceiling_limit: 2
+            }
+        );
+        assert!(config.warnings.is_empty());
+        for bad in [
+            "enabled = 1",
+            "soft_ceiling_percent = 0",
+            "hard_ceiling_percent = 101",
+            "soft_ceiling_percent = 94",
+            "at_ceiling_limit = 0",
+            "at_ceiling_limit = \"1\"",
+        ] {
+            assert!(
+                load_config_str(&format!("[dispatch_quota]\n{bad}\n"), path).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -930,6 +930,36 @@ pub fn plan_dispatch(
     sleeper: &mut dyn selector::Sleeper,
     now: Instant,
 ) -> Result<Selection, DispatchError> {
+    plan_dispatch_with_quota(
+        req,
+        routing,
+        accounts,
+        budget,
+        capacity,
+        chain_source,
+        halt,
+        breaker,
+        sleeper,
+        now,
+        &|| None,
+    )
+}
+
+/// Dispatch account selection with fresh passive quota evidence on each attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_dispatch_with_quota(
+    req: &DispatchRequest,
+    routing: &dyn RoutingLookup,
+    accounts: &dyn AccountLookup,
+    budget: &dyn ReviewBudget,
+    capacity: &mut dyn FnMut() -> FleetCapacityInputs,
+    chain_source: &mut dyn FnMut() -> Vec<Seat>,
+    halt: &dyn HaltQuery,
+    breaker: &dyn BreakerQuery,
+    sleeper: &mut dyn selector::Sleeper,
+    now: Instant,
+    quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
+) -> Result<Selection, DispatchError> {
     check_halt(
         halt,
         HaltCheck {
@@ -1014,19 +1044,31 @@ pub fn plan_dispatch(
         // A timed-out seat wait reports the whole dispatch's wait (card
         // `20261123-b-853616`), not only the seat-level part of it — the
         // same budget [`DispatchError::CapacityWaitTimedOut`] counts.
-        selector::select_or_wait(&params, breaker, chain_source, opts, Instant::now).map_err(
-            |err| match err {
-                WaitError::TimedOut { error, waited_secs } => {
-                    DispatchError::Wait(WaitError::TimedOut {
-                        error,
-                        waited_secs: waited + waited_secs,
-                    })
-                }
-                other => DispatchError::Wait(other),
-            },
+        selector::select_or_wait_with_quota(
+            &params,
+            breaker,
+            chain_source,
+            opts,
+            Instant::now,
+            quota,
         )
+        .map_err(|err| match err {
+            WaitError::TimedOut { error, waited_secs } => {
+                DispatchError::Wait(WaitError::TimedOut {
+                    error,
+                    waited_secs: waited + waited_secs,
+                })
+            }
+            other => DispatchError::Wait(other),
+        })
     } else {
-        Ok(selector::select(req.chain, &params, breaker, now)?)
+        Ok(selector::select_with_quota(
+            req.chain,
+            &params,
+            breaker,
+            now,
+            quota().as_ref(),
+        )?)
     }
 }
 

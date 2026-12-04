@@ -512,7 +512,7 @@ fn dispatch_trips_breaker_writes_evidence_and_falls_back_to_the_next_seat() {
 }
 
 fn rate_limit_fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    support::manifest_dir()
         .join("../../tests/fixtures/rate-limit")
         .join(name)
         .canonicalize()

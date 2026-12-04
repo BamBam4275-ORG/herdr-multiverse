@@ -1810,6 +1810,24 @@ fn seat_from_account(
     }
 }
 
+/// Passive dispatch inputs, including Antigravity's Home-produced gauge.
+fn dispatch_quota_snapshot(config: &Config, state_dir: &Path) -> selector::QuotaSnapshot {
+    let mut quota = selector::QuotaSnapshot::load(config.dispatch_quota, state_dir);
+    for account in config.accounts.values() {
+        let stored = quota.gauges.get(&account.pool);
+        let reading = match account.kind.as_str() {
+            "antigravity" => mv_engine::usage::antigravity_gauge(state_dir, quota.now),
+            "claude" => mv_engine::usage::read_claude_usage_sidecar(state_dir, &account.pool)
+                .and_then(|reading| mv_engine::limits::claude_statusline_gauge(&reading, stored)),
+            _ => None,
+        };
+        if let Some(gauge) = reading {
+            quota.gauges.insert(account.pool.clone(), gauge);
+        }
+    }
+    quota
+}
+
 /// Account `model`, else `[roles.<role>.models.<kind>]`. `[roles.<role>]`
 /// is optional at load — `validate_chain_entry` only checks models when
 /// that table exists — so a miss is a config error, never a panic.
@@ -2577,9 +2595,17 @@ impl RealEngine {
         // when at least one chain entry is actually capped — see
         // `live_open_counts`/`seat_from_account`'s own doc comments.
         let read_chain = |pin: bool| -> Vec<Seat> {
+            let quota = dispatch_quota_snapshot(&config, &config_dir);
             let live_counts = chain_names
                 .iter()
-                .any(|name| mv_engine::seatstate::get_cap(&config_dir, name).is_some())
+                .any(|name| {
+                    quota
+                        .effective_cap(
+                            &config.accounts[name].pool,
+                            mv_engine::seatstate::get_cap(&config_dir, name),
+                        )
+                        .is_some()
+                })
                 .then(|| live_open_counts(&config))
                 .flatten();
             chain_names
@@ -2587,6 +2613,14 @@ impl RealEngine {
                 .map(|name| {
                     let mut seat =
                         seat_from_account(&config.accounts[name], &config_dir, &live_counts);
+                    if quota.effective_cap(&seat.pool, seat.cap).is_some() {
+                        seat.open_count = live_counts.as_ref().map(|counts| {
+                            counts
+                                .get(&config.accounts[name].short)
+                                .copied()
+                                .unwrap_or(0)
+                        });
+                    }
                     if let Some(full) = full_at_admission.iter().find(|f| pin && &f.seat == name) {
                         seat.cap = Some(full.cap);
                         seat.open_count = Some(full.open_now.max(full.cap));
@@ -2734,7 +2768,7 @@ impl RealEngine {
         let mut first_chain = Some(seats.clone());
         let mut chain_source = || first_chain.take().unwrap_or_else(|| read_chain(false));
         let mut sleeper = TallyingSleeper::default();
-        let selection = engine_dispatch::plan_dispatch(
+        let selection = engine_dispatch::plan_dispatch_with_quota(
             &req,
             &routing,
             &ConfigAccounts(&config),
@@ -2745,6 +2779,7 @@ impl RealEngine {
             &breaker,
             &mut sleeper,
             Instant::now(),
+            &|| Some(dispatch_quota_snapshot(&config, &config_dir)),
         )
         .map_err(|e| to_engine_error(e, &role_display, &project_name))?;
         // `breaker` is an opaque `impl Trait` (closures capturing
@@ -3220,7 +3255,9 @@ pub(super) fn dispatch_reason(
     role_display: &str,
     project_name: &str,
 ) -> String {
-    if selection.skipped.is_empty() {
+    let reason = if selection.skipped.is_empty() && !selection.quota_notes.is_empty() {
+        format!("selected by quota headroom in {role_display} chain for {project_name}")
+    } else if selection.skipped.is_empty() {
         format!("first entry in {role_display} chain for {project_name}")
     } else {
         let skipped = selection
@@ -3232,6 +3269,14 @@ pub(super) fn dispatch_reason(
         format!(
             "entry {} in {role_display} chain for {project_name}; skipped {skipped}",
             selection.skipped.len() + 1
+        )
+    };
+    if selection.quota_notes.is_empty() {
+        reason
+    } else {
+        format!(
+            "{reason}; quota headroom: {}",
+            selection.quota_notes.join("; ")
         )
     }
 }
@@ -4634,7 +4679,12 @@ impl DispatchStore for RealDispatchStore {
             return Err(RunnerError::Refused(text));
         }
 
-        if let Some(cap) = mv_engine::seatstate::get_cap(&self.config_dir, &self.account.name) {
+        let quota = dispatch_quota_snapshot(&self.config, &self.config_dir);
+        let cap = quota.effective_cap(
+            &self.account.pool,
+            mv_engine::seatstate::get_cap(&self.config_dir, &self.account.name),
+        );
+        if let Some(cap) = cap {
             let open_now = match listing
                 .as_ref()
                 .map(|result| open_counts_from_listing(&self.config, result))
@@ -6307,6 +6357,79 @@ review_scope = "repo"
         let _ = unanswered;
         mv_state::backlog::done(project_root, &item.item, "closed in review", None).unwrap();
         assert!(RealEngine.plan(&request).is_ok());
+    }
+
+    #[test]
+    fn quota_pacing_dry_run_explains_hard_ceiling_and_logs_reason_without_writes() {
+        let state = StateDirEnvGuard::new();
+        let (_dir, request) = parity_fixture("builder");
+        let now = mv_core::time::now_utc();
+        let mut gauges = mv_state::gauge::GaugeMap::new();
+        gauges.insert(
+            "codex:test".into(),
+            mv_state::gauge::GaugeEntry {
+                percent_left: Some(7.0),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                window_minutes: Some(300),
+                ..Default::default()
+            },
+        );
+        mv_state::gauge::save(state._dir.path(), &gauges).unwrap();
+        let before = std::fs::read(mv_state::gauge::store_path(state._dir.path())).unwrap();
+        let report = RealEngine.plan(&request).unwrap().dry_run_report;
+        assert!(report.contains("ACCOUNT SELECTION"));
+        assert!(report.contains("  selected    other"), "{report}");
+        assert!(report.contains("quota hard ceiling 93% used"), "{report}");
+        assert!(report.contains("r=-0."), "{report}");
+        assert!(report.contains("hard ceiling 93%: skipped"), "{report}");
+        assert!(report.contains("WOULD LOG"));
+        assert_eq!(
+            std::fs::read(mv_state::gauge::store_path(state._dir.path())).unwrap(),
+            before
+        );
+        assert!(!Path::new(&request.project_path)
+            .join(".multiverse")
+            .exists());
+    }
+
+    #[test]
+    fn quota_pacing_dry_run_orders_by_pace_and_can_be_disabled() {
+        let state = StateDirEnvGuard::new();
+        let (_dir, request) = parity_fixture("builder");
+        let now = mv_core::time::now_utc();
+        let gauges = [("codex:test", 55.0, 300), ("grok:test", 28.0, 30)]
+            .into_iter()
+            .map(|(pool, left, minutes)| {
+                (
+                    pool.to_owned(),
+                    mv_state::gauge::GaugeEntry {
+                        percent_left: Some(left),
+                        observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                        resets_at: Some(mv_core::time::format_seconds_utc(
+                            now + time::Duration::minutes(minutes),
+                        )),
+                        window_minutes: Some(300),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        mv_state::gauge::save(state._dir.path(), &gauges).unwrap();
+        let plan = RealEngine.plan(&request).unwrap();
+        assert_eq!(plan.seat, "other");
+        assert!(plan.dry_run_report.contains("selected by quota headroom"));
+        // The countdown advances during planning; exact ratios use the selector's fixed clock tests.
+        assert!(plan.dry_run_report.contains("author: quota 45.0% used; r="));
+        assert!(plan.dry_run_report.contains("(deprioritized)"));
+        assert!(plan.dry_run_report.contains("other: quota 72.0% used; r="));
+        assert!(plan.dry_run_report.contains("(on pace)"));
+        let path = Path::new(request.config_override.as_deref().unwrap());
+        let config = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, format!("[dispatch_quota]\nenabled = false\n{config}")).unwrap();
+        assert_eq!(RealEngine.plan(&request).unwrap().seat, "author");
     }
 
     #[test]

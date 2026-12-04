@@ -147,7 +147,7 @@ CLI driven interactively — do that only through your own
 `multiverse scratch open|read|close` pane, never a raw `herdr` command outside
 that wrapper.
 
-## Run the full suite once
+## Run targeted checks by default
 
 When cargo or a test suite will run on a shared build host, follow the
 granted `remote-builds` skill: caps as defaults (`CARGO_BUILD_JOBS` ≤ 4,
@@ -158,14 +158,18 @@ On 2026-10-11 two hub lanes spent 20-30 minutes re-running the full test
 suite, single-threaded, while waiting on monitors, and needed a prompt from
 the nexus to finish.
 
-- **Run the full suite once at the end**, in parallel where the project's
-  runner supports it. On this host that means `pytest -n 4` with
-  pytest-xdist — never `-n auto`, which oversubscribes CPU every lane on this
-  host shares — and Go's `go test -p=2 ./...` with `GOMAXPROCS=4` set; the
-  project's own test script otherwise.
-- **One full suite at a time.** The CPU is shared with every other project's
-  lane on this host; a second full run started before the first finishes
-  starves both.
+- **A lane runs TARGETED checks only** for what it touched, as the project's
+  `AGENTS.md` (or equivalent guidance) defines them. Examples by stack:
+  - Rust: `cargo fmt --all -- --check`, plus clippy and tests for touched
+    crates with `-p <crate>` and `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`.
+  - Python: `pytest -n 4 <touched-test-files>` with pytest-xdist, never
+    `-n auto`.
+  - Go: `GOMAXPROCS=4 go test -p=2 <touched-packages>`.
+- **Run the full suite only when your brief says so.** The project's Nexus
+  owns the one full-suite run per merge or release, using that project's
+  required checks and the same resource caps.
+- **One heavy job at a time, behind a lock.** The CPU is shared with every
+  other project's lane on this host; never overlap cargo builds or suites.
 - **A green run is final.** Do not re-run it to "confirm".
 - **Re-run only after a code change or a failure.**
 - **While it runs, wait on its own completion**, not by

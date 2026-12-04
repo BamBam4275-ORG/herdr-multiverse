@@ -1620,7 +1620,9 @@ mod tests {
                 "--locked",
                 "--message-format=json",
             ])
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .current_dir(
+                crate::runner::manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )
             .output()
             .expect("build fake-herdr with Cargo");
         assert!(

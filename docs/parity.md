@@ -796,7 +796,13 @@ Rust about: Show seat state
 
 ### `start`
 
-Rust about: Start Nexus for selected projects
+Rust about: Start or focus Nexus for the current or selected projects
+
+With no project arguments and no `--all`, Rust resolves the registered project
+for the current working directory (including `multiverse` when run from its
+home directory), focusing its open Nexus pane if already running or starting it
+as `multiverse start <project>` otherwise; outside any registered project, it
+keeps the configured-projects listing and adds a one-line hint.
 
 | Positional | Python | Rust |
 |---|---|---|

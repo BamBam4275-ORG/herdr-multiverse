@@ -155,9 +155,9 @@ chat, plus an unfocused live `dashboard` pane that runs
 `board --all --watch --read-only`. Add a `[projects.multiverse]` section to
 `config.toml` to use it; only a `short` (e.g. `short = "mv"`) is required,
 and `path` is optional — it defaults to `<state dir>/home`, created on first
-`start` if it does not exist. Open an individual project's own Nexus with
-`multiverse start <project>` from the CLI, or ask the home Nexus to open it
-for you.
+`start` if it does not exist. Open (or focus) an individual project's own
+Nexus with `multiverse start` from inside its directory, `multiverse start
+<project>` from anywhere, or ask the home Nexus to open it for you.
 The first `start` of a model CLI in a folder it has never opened before —
 including the home folder (`<state dir>/home`), the first time
 `start multiverse` creates it — may wait on that CLI's own one-time "do you
@@ -170,11 +170,35 @@ config and fleet state into the directories this plugin reads (see
 refuses to overwrite anything already at the destination unless run with
 `--force`.
 
-The manifest omits automatic startup/event/link hooks and quota-consuming
-`dispatch`/`council` shortcuts. Other CLI reports remain CLI-only to keep the
-action menu small. Opening the dashboard is an explicit operation (the
-`multiverse-dashboard` action, or `plugin pane open` on the `dashboard`
-entrypoint).
+### Event hooks
+
+`herdr-plugin.toml` registers two `[[events]]` hooks —
+`pane.agent_status_changed` and `pane.exited` — both running
+`scripts/reconcile-event.sh`. Herdr 0.9.5 has no interval event, so these
+hooks only wake `multiverse tasks --reconcile` sooner for the pane's project;
+they never infer completion from Herdr's agent status label.
+
+When either event fires, the hook:
+
+- exits quietly (0) if `config.toml` or `bin/multiverse` is absent (never
+  falling back to a global config or triggering a background build), or on
+  `pane.agent_status_changed` transitions to `working`;
+- reads the pane ID (or agent name) from `HERDR_PLUGIN_EVENT_JSON` (falling
+  back to `HERDR_PANE_ID`, then `HERDR_PLUGIN_CONTEXT_JSON`) and runs
+  `tasks --read-only --for-pane` to map the pane to its configured project
+  and check its status file;
+- wakes `multiverse tasks --reconcile -- <project>` (with
+  `MULTIVERSE_READ_ONLY` unset) only when the task has a terminal status file
+  that is still unrecorded — non-task panes, already-recorded tasks, and
+  panes with no terminal status file exit 0 without writing;
+- debounces rapid repeat wakes per task in `$HERDR_PLUGIN_STATE_DIR/reconcile-event/`
+  (default 5 seconds, overridable with `MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS`).
+
+The manifest omits automatic `[[startup]]` and `[[link_handlers]]` hooks and
+quota-consuming `dispatch`/`council` shortcuts. Other CLI reports remain
+CLI-only to keep the action menu small. Opening the dashboard is an explicit
+operation (the `multiverse-dashboard` action, or `plugin pane open` on the
+`dashboard` entrypoint).
 
 ## Local development
 

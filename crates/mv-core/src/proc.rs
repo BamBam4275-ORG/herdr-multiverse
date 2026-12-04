@@ -99,6 +99,10 @@ fn io_from_rustix(err: rustix::io::Errno) -> io::Error {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/manifest_dir.rs"]
+mod manifest_dir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
@@ -177,7 +181,7 @@ mod tests {
 
     #[test]
     fn crates_never_invoke_pkill_killall_or_raw_bin_kill_outside_this_module() {
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let crates = manifest_dir::resolve(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("crates");

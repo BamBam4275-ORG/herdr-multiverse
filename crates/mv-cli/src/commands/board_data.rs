@@ -100,7 +100,7 @@ use crate::exit::Failure;
 // crate (see the module doc above). ---
 
 #[derive(Debug, Clone, PartialEq)]
-enum Json {
+pub(super) enum Json {
     Null,
     Bool(bool),
     Number(f64),
@@ -110,28 +110,49 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(super) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[Json]> {
+    pub(super) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) if n.is_finite() => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+                let value = *n as u64;
+                ((value as f64) == *n).then_some(value)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_null(&self) -> bool {
+        matches!(self, Json::Null)
+    }
+
+    pub(super) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Array(items) => Some(items),
             _ => None,
         }
     }
 
-    fn as_object(&self) -> Option<&[(String, Json)]> {
+    pub(super) fn as_object(&self) -> Option<&[(String, Json)]> {
         match self {
             Json::Object(entries) => Some(entries),
             _ => None,
@@ -139,7 +160,7 @@ impl Json {
     }
 }
 
-struct JsonParser<'a> {
+pub(super) struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
@@ -171,7 +192,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse(text: &'a str) -> Option<Json> {
+    pub(super) fn parse(text: &'a str) -> Option<Json> {
         let mut parser = Self::new(text);
         let value = parser.parse_value()?;
         parser.skip_ws();
@@ -357,10 +378,11 @@ struct LiveAgent {
 /// window, and secondary (e.g. weekly) window if it has one, plus the
 /// per-window clocks `at_or_below` needs to reuse
 /// [`super::accounts::gauge_is_stale`]. See `LiveSource::read_quota`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct QuotaReading {
     primary: Option<f64>,
     secondary: Option<f64>,
+    summary: Option<String>,
     observed_at: Option<OffsetDateTime>,
     observed_at_secondary: Option<OffsetDateTime>,
     resets_at: Option<OffsetDateTime>,
@@ -884,7 +906,7 @@ impl LiveSource {
         // `HERDR_BIN_PATH`, where Python's board reads it as full.
         let at_cap = cap.is_some_and(|cap| open.is_none_or(|open| open >= cap));
 
-        let quota = self.read_quota(account);
+        let quota = self.read_quota(account, now);
         let floor = self.config.dispatch_min_quota_percent;
         let draining = floor > 0
             && quota
@@ -954,11 +976,15 @@ impl LiveSource {
         let mut quota_windows = Vec::new();
         match &quota {
             Some(reading) => {
-                if let Some(primary) = reading.primary {
-                    quota_windows.push(format!("primary: {primary:.0}% left"));
-                }
-                if let Some(secondary) = reading.secondary {
-                    quota_windows.push(format!("secondary: {secondary:.0}% left"));
+                if let Some(summary) = reading.summary.as_ref() {
+                    quota_windows.push(summary.clone());
+                } else {
+                    if let Some(primary) = reading.primary {
+                        quota_windows.push(format!("primary: {primary:.0}% left"));
+                    }
+                    if let Some(secondary) = reading.secondary {
+                        quota_windows.push(format!("secondary: {secondary:.0}% left"));
+                    }
                 }
             }
             None => quota_windows.push(
@@ -1022,9 +1048,9 @@ impl LiveSource {
     /// not carry. An antigravity seat with no file falls back to
     /// `"window: n/a (no usage gauge)"`, the same wording a claude seat
     /// uses when its sidecar is missing.
-    fn read_quota(&self, account: &Account) -> Option<QuotaReading> {
+    fn read_quota(&self, account: &Account, now: OffsetDateTime) -> Option<QuotaReading> {
         if account.kind == "antigravity" {
-            let entry = usage::antigravity_gauge(&self.state_dir, now_utc())?;
+            let entry = usage::antigravity_gauge(&self.state_dir, now)?;
             return entry.percent_left.map(|primary| {
                 QuotaReading {
                     primary: Some(primary),
@@ -1035,7 +1061,6 @@ impl LiveSource {
             });
         }
         if account.kind == "grok" || account.vendor == "grok" {
-            let now = now_utc();
             if let Some(entry) = usage::grok_gauge(
                 &self.state_dir,
                 account.usage_file.as_deref().map(Path::new),
@@ -1063,6 +1088,41 @@ impl LiveSource {
                 .with_clocks(entry)
             })?;
             return (!reading.primary_is_stale(now)).then_some(reading);
+        }
+        if account.kind == "claude" || account.vendor == "claude" {
+            if let Some(entry) = super::accounts::claude_seat_gauge(
+                &self.state_dir,
+                account.usage_file.as_deref().map(Path::new),
+                now,
+            ) {
+                return entry.percent_left.map(|primary| {
+                    QuotaReading {
+                        primary: Some(primary),
+                        secondary: entry.percent_left_secondary,
+                        summary: entry.label.clone(),
+                        ..Default::default()
+                    }
+                    .with_clocks(&entry)
+                });
+            }
+            let gauges = mv_state::gauge::load(&self.state_dir);
+            let entry = gauges.get(&account.pool)?;
+            let reading = entry.percent_left.map(|primary| {
+                QuotaReading {
+                    primary: Some(primary),
+                    secondary: entry.percent_left_secondary,
+                    ..Default::default()
+                }
+                .with_clocks(entry)
+            })?;
+            let secondary_fresh = reading.secondary.is_some()
+                && !super::accounts::gauge_is_stale(
+                    reading.resets_at_secondary,
+                    reading.observed_at_secondary,
+                    reading.window_minutes_secondary,
+                    now,
+                );
+            return (!reading.primary_is_stale(now) || secondary_fresh).then_some(reading);
         }
         if account.kind == "codex" {
             if let Some(dir) = account.config_dir.value() {
@@ -5675,6 +5735,108 @@ vendor = "grok"
         assert_eq!(snapshot.state, AccountState::Available);
     }
 
+    /// Card `20261204-b-f8e69e`: a claude seat reads Home's `claude.json` as
+    /// the board summary, never leaks `source`, falls back to `"window: n/a
+    /// (no usage gauge)"` when missing/malformed/stale, and marks DRAINING
+    /// only on fresh exhausted/low readings.
+    #[test]
+    fn account_snapshot_reads_claude_seat_usage_summary_and_honors_staleness() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = r#"
+dispatch_min_quota_percent = 10
+
+[accounts.claude-seat]
+kind = "claude"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "claude"
+vendor = "claude"
+"#;
+        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
+        let now = now_utc();
+
+        let missing = live_source(config.clone(), dir.path());
+        let account = missing.config.accounts.get("claude-seat").unwrap().clone();
+        let snapshot = missing.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
+        assert_eq!(snapshot.state, AccountState::Available);
+
+        let path = crate::commands::accounts::claude_seat_usage_path(dir.path(), None);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ truncated").unwrap();
+        let malformed = live_source(config.clone(), dir.path());
+        let snapshot = malformed.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
+        assert_eq!(snapshot.state, AccountState::Available);
+
+        let observed = now - time::Duration::minutes(5);
+        let observed_min = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+            observed.year(),
+            u8::from(observed.month()),
+            observed.day(),
+            observed.hour(),
+            observed.minute()
+        );
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(48));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/board-secret","state":"available","accounts":2,"with_room":2,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.33,"weekly_used":0.43,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{observed_min}"}}"#
+            ),
+        )
+        .unwrap();
+        let fresh = live_source(config.clone(), dir.path());
+        let snapshot = fresh.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(
+            snapshot.quota_windows,
+            vec!["2/2 with room · 43%/60% weekly"]
+        );
+        assert_eq!(snapshot.state, AccountState::Available);
+        assert!(snapshot.quota_windows.iter().all(|line| !line
+            .contains("internal.example.invalid")
+            && !line.contains("board-secret")));
+
+        // Exhausted fresh reading drains the seat on the board.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/board-secret","state":"exhausted","accounts":2,"with_room":0,"next_capacity_at":"{reset}","per_account":[{{"account":"account 1","five_hour_used":0.5,"weekly_used":0.62,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{observed_min}"}}"#
+            ),
+        )
+        .unwrap();
+        let exhausted = live_source(config.clone(), dir.path());
+        let snapshot = exhausted.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(
+            snapshot.quota_windows,
+            vec!["0/2 with room · 62%/60% weekly"]
+        );
+        assert_eq!(snapshot.state, AccountState::Draining);
+
+        // Stale reading (7h old, exhausted): ignored on the board and never DRAINING.
+        let stale_obs = now - time::Duration::hours(7);
+        let stale_min = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+            stale_obs.year(),
+            u8::from(stale_obs.month()),
+            stale_obs.day(),
+            stale_obs.hour(),
+            stale_obs.minute()
+        );
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/board-secret","state":"exhausted","accounts":2,"with_room":0,"next_capacity_at":"{reset}","per_account":[{{"account":"account 1","five_hour_used":0.5,"weekly_used":0.62,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{stale_min}"}}"#
+            ),
+        )
+        .unwrap();
+        let stale = live_source(config, dir.path());
+        let snapshot = stale.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
+        assert_eq!(snapshot.state, AccountState::Available);
+    }
+
     fn source_pool(config: &Config, name: &str) -> String {
         config.accounts.get(name).unwrap().pool.clone()
     }
@@ -5795,6 +5957,7 @@ vendor = "grok"
         let reading = QuotaReading {
             primary: Some(1.0),
             secondary: Some(5.0),
+            summary: None,
             observed_at: breaker::parse_stored_timestamp("2020-01-01T00:00:00Z"),
             observed_at_secondary: breaker::parse_stored_timestamp("2020-01-01T00:00:00Z"),
             resets_at: breaker::parse_stored_timestamp("2020-01-01T00:30:00Z"),

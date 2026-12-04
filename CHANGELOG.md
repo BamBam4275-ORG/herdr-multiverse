@@ -9,6 +9,58 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-04
+
+### Added
+
+- Dispatch quota pacing orders fresh seat gauges by window headroom,
+  limits seats at 88% used to one concurrent lane, and skips seats at 93%
+  with fallthrough. Configure `[dispatch_quota]`; dispatch selection
+  reasons explain pacing and ceilings. Nexus checks usage headroom before
+  dispatching.
+- State (`mv-state`): added the schema-versioned fleet lifecycle manifest
+  model and storage (`lifecycle/upgrade-resume.json`) under the fleet state
+  dir, with a sibling advisory lock (`upgrade-resume.lock`), atomic
+  owner-only (`0600`) persistence, explicit lifecycle states
+  (`preparing`/`ready`/`resuming`/`failed`/`consumed`), and fail-closed
+  validation for unknown schema versions, mismatched state-dir/project
+  paths, and project/ask/mail/queue references.
+- Accounts/Board: Claude seats now read Home's seat-usage JSON at
+  `<fleet state dir>/home/.multiverse/seat-usage/claude.json` (or per-account
+  `usage_file`), normalizing accounts with room/total, worst weekly usage
+  relative to threshold, next weekly reset, and `checked_utc` staleness into
+  `multiverse accounts`, `multiverse accounts usage` (text and `--json`), the
+  board ACCOUNTS card, and `gauge-state.json` while never exposing `source`.
+- Plugin: added `[[events]]` hooks in `herdr-plugin.toml` for
+  `pane.agent_status_changed` and `pane.exited` (`scripts/reconcile-event.sh`)
+  to wake a debounced, status-file-gated `multiverse tasks --reconcile` for
+  the pane's project without inferring completion from Herdr's agent label.
+
+### Changed
+
+- CLI: bare `multiverse start` now resolves the registered project for the
+  current working directory (including the `multiverse` hub when run from its
+  home directory), focusing its open Nexus pane if already running or starting
+  it as `multiverse start <project>` otherwise; outside any registered project,
+  it keeps the configured-projects listing and adds a one-line hint.
+- Agent prompts: Builder lanes run targeted checks defined by each project's
+  guidance, with capped Rust, Python, and Go commands as examples; the project's
+  Nexus owns the single full-suite run per merge or release, with shared-host
+  caps and one-heavy-job rules preserved.
+
+### Fixed
+
+- Dispatch pre-trusts only its own Antigravity task worktree when its project
+  root is already trusted, preserving existing settings with an atomic write.
+  Other cases retain the unanswered `needs-attention:trust-dialog` behavior.
+- Configuration docs explain Antigravity's conditional folder trust and the
+  Codex `--no-daemon` flag that makes pre-written trust visible at launch.
+- Tests: resolve `CARGO_MANIFEST_DIR` at runtime through a shared test helper
+  (`tests/support/manifest_dir.rs`, falling back to `env!("CARGO_MANIFEST_DIR")`
+  when unset) across all Rust test sites so test binaries reused across
+  worktrees through a shared Cargo build-dir read the active checkout rather
+  than a stale or pruned compile-time path.
+
 ## [0.1.25] - 2026-12-04
 
 ### Added

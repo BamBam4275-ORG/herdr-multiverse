@@ -10,6 +10,7 @@ pub mod gauge;
 pub mod halt;
 pub mod hostsleep_store;
 pub mod index;
+pub mod lifecycle;
 pub mod log;
 pub mod mail;
 pub mod notify;

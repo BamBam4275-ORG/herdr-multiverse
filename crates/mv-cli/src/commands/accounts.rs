@@ -289,6 +289,52 @@ impl LiveConfig {
         limits::claude_statusline_gauge(&reading, stored.as_ref()).or(stored)
     }
 
+    /// A `kind = "claude"` / `vendor = "claude"` seat's gauge from Home's
+    /// `seat-usage/claude.json` (or per-account `usage_file`), falling back
+    /// to the pool's statusLine sidecar / stored gauge when the file is
+    /// missing, malformed, or `"unavailable"`. Returns `(fresh_for_display,
+    /// raw_for_json)` with the same staleness semantics as
+    /// [`Self::grok_seat_gauges`]: stale file readings are omitted from
+    /// human `accounts` / `accounts usage` lines and DRAINING while staying
+    /// visible to `accounts usage --json` with `stale: true`. Fresh readings
+    /// are persisted into `mv_state::gauge` unless `read_only`, obeying the
+    /// newer-evidence rule so `selector::QuotaSnapshot::load` sees them too.
+    fn claude_seat_gauges(
+        &self,
+        account: &Account,
+        stored: Option<GaugeEntry>,
+        now: time::OffsetDateTime,
+        read_only: bool,
+    ) -> (Option<GaugeEntry>, Option<GaugeEntry>) {
+        let reading = read_claude_seat_usage_raw(
+            &self.state_dir,
+            account.usage_file.as_deref().map(Path::new),
+        );
+        if let Some(reading) = reading {
+            if !entry_is_stale(&reading, now) {
+                if !read_only {
+                    record_claude_seat_usage(&self.state_dir, &account.pool, &reading);
+                }
+                let merged = merge_claude_seat_gauge(&reading, stored.as_ref()).or(stored);
+                let display = merged
+                    .as_ref()
+                    .filter(|entry| !entry_is_stale(entry, now))
+                    .cloned();
+                return (display, merged);
+            }
+            let fallback = self.claude_statusline_gauge(account, stored, read_only);
+            if let Some(entry) = fallback
+                .as_ref()
+                .filter(|entry| !entry_is_stale(entry, now))
+            {
+                return (Some(entry.clone()), Some(entry.clone()));
+            }
+            return (None, Some(reading));
+        }
+        let g = self.claude_statusline_gauge(account, stored, read_only);
+        (g.clone(), g)
+    }
+
     /// A `kind = "grok"` / `vendor = "grok"` seat's gauge from `grok usage
     /// --json` (preferred) or Home's `seat-usage/grok.json` (or `usage_file`),
     /// returning `(fresh_for_display, raw_for_json)`. Stale readings are
@@ -353,10 +399,9 @@ impl LiveConfig {
                 } else if account.kind == "grok" || account.vendor == "grok" {
                     let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
                     self.grok_seat_gauges(account, stored, now, read_only)
-                } else if account.vendor == "claude" {
+                } else if account.kind == "claude" || account.vendor == "claude" {
                     let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
-                    let g = self.claude_statusline_gauge(account, stored, read_only);
-                    (g.clone(), g)
+                    self.claude_seat_gauges(account, stored, now, read_only)
                 } else if matches!(account.vendor.as_str(), "codex" | "chatgpt") {
                     let g = account.config_dir.value().and_then(|dir| {
                         let (reading, observed_at) = if read_only {
@@ -636,8 +681,10 @@ impl AccountsSource for LiveConfig {
                 usage::antigravity_gauge(&self.state_dir, now)
             } else if account.kind == "grok" || account.vendor == "grok" {
                 self.grok_seat_gauges(account, stored, now, read_only).0
+            } else if account.kind == "claude" || account.vendor == "claude" {
+                self.claude_seat_gauges(account, stored, now, read_only).0
             } else {
-                self.claude_statusline_gauge(account, stored, read_only)
+                stored
             };
             if let Some(entry) = entry {
                 gauges.insert(account.pool.clone(), entry);
@@ -968,6 +1015,215 @@ impl AccountsSource for LiveConfig {
         });
         Ok(lines)
     }
+}
+
+// --- Claude Home seat-usage file (card `20261204-b-f8e69e`) -----------
+
+/// Default location of Home's Claude seat-usage file, relative to the fleet
+/// state dir. Overridden by `[accounts.<name>].usage_file`.
+const CLAUDE_SEAT_USAGE_RELATIVE: &str = "home/.multiverse/seat-usage/claude.json";
+
+/// Weekly window duration in minutes (7 days), matching `quota_lines` and
+/// `selector::QuotaSnapshot::headroom` pacing.
+const WEEKLY_WINDOW_MINUTES: u32 = 10_080;
+
+/// Resolve the Claude seat-usage file path: explicit per-account
+/// `usage_file` first, else `<state_dir>/home/.multiverse/seat-usage/claude.json`.
+pub(crate) fn claude_seat_usage_path(state_dir: &Path, configured: Option<&Path>) -> PathBuf {
+    match configured {
+        Some(path) => path.to_path_buf(),
+        None => state_dir.join(CLAUDE_SEAT_USAGE_RELATIVE),
+    }
+}
+
+fn parse_iso_utc(raw: &str) -> Option<time::OffsetDateTime> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(parsed) = breaker::parse_stored_timestamp(trimmed) {
+        return Some(parsed.to_offset(time::UtcOffset::UTC));
+    }
+    let utc_min = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]Z");
+    if let Ok(naive) = time::PrimitiveDateTime::parse(trimmed, &utc_min) {
+        return Some(naive.assume_utc());
+    }
+    let offset_min = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute][offset_hour sign:mandatory]:[offset_minute]"
+    );
+    time::OffsetDateTime::parse(trimmed, &offset_min)
+        .ok()
+        .map(|instant| instant.to_offset(time::UtcOffset::UTC))
+}
+
+/// Defensively parse Home's `seat-usage/claude.json` into a normalized
+/// [`GaugeEntry`] without filtering on staleness (callers apply
+/// [`entry_is_stale`] so `accounts usage --json` can still report
+/// `stale: true`). The `source` field is intentionally ignored and never
+/// copied into the returned gauge.
+fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
+    use super::board_data::{Json, JsonParser};
+
+    let root = JsonParser::parse(text)?;
+    let _ = root.as_object()?;
+    if let Some(seat) = root.get("seat") {
+        if seat.as_str() != Some("claude") {
+            return None;
+        }
+    }
+    let state = root.get("state")?.as_str()?;
+    let exhausted = match state {
+        "available" => false,
+        "exhausted" => true,
+        "unavailable" => return None,
+        _ => return None,
+    };
+    let checked_at = root
+        .get("checked_utc")
+        .and_then(Json::as_str)
+        .and_then(parse_iso_utc)?;
+    let accounts = root.get("accounts").and_then(Json::as_u64)?;
+    let with_room = root.get("with_room").and_then(Json::as_u64)?;
+    if accounts == 0 || with_room > accounts {
+        return None;
+    }
+    let next_capacity_at = match root.get("next_capacity_at") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(parse_iso_utc(value.as_str()?)?),
+    };
+    let per_account = root.get("per_account")?.as_array()?;
+
+    let mut worst: Option<(f64, f64, f64)> = None;
+    let mut weekly_resets = Vec::new();
+    for entry in per_account {
+        let _ = entry.as_object()?;
+        let weekly_used = entry.get("weekly_used").and_then(Json::as_f64)?;
+        let threshold = entry.get("threshold").and_then(Json::as_f64)?;
+        if !(0.0..=1.0).contains(&weekly_used) || !(threshold > 0.0 && threshold <= 1.0) {
+            return None;
+        }
+        if let Some(five_hour) = entry.get("five_hour_used") {
+            if !five_hour.is_null() {
+                let value = five_hour.as_f64()?;
+                if !(0.0..=1.0).contains(&value) {
+                    return None;
+                }
+            }
+        }
+        if let Some(raw_reset) = entry.get("weekly_resets") {
+            if !raw_reset.is_null() {
+                weekly_resets.push(parse_iso_utc(raw_reset.as_str()?)?);
+            }
+        }
+        let ratio = weekly_used / threshold;
+        let is_worse = worst.is_none_or(|(best_ratio, best_used, _)| {
+            ratio > best_ratio || (ratio == best_ratio && weekly_used > best_used)
+        });
+        if is_worse {
+            worst = Some((ratio, weekly_used, threshold));
+        }
+    }
+
+    let (percent_left, label) = match worst {
+        Some((ratio, weekly_used, threshold)) => {
+            let used_of_threshold = (ratio * 100.0).clamp(0.0, 100.0).round();
+            let left = if exhausted || with_room == 0 {
+                0.0
+            } else {
+                100.0 - used_of_threshold
+            };
+            let used_pct = (weekly_used * 100.0).round() as u64;
+            let threshold_pct = (threshold * 100.0).round() as u64;
+            (
+                left,
+                format!("{with_room}/{accounts} with room · {used_pct}%/{threshold_pct}% weekly"),
+            )
+        }
+        None if exhausted && with_room == 0 => (
+            0.0,
+            format!("{with_room}/{accounts} with room · weekly limit"),
+        ),
+        None => return None,
+    };
+
+    let reset_at = weekly_resets
+        .iter()
+        .copied()
+        .filter(|instant| *instant > checked_at)
+        .min()
+        .or_else(|| weekly_resets.into_iter().min())
+        .or(next_capacity_at);
+
+    Some(GaugeEntry {
+        vendor: Some("claude".to_owned()),
+        percent_left: Some(percent_left),
+        label: Some(label),
+        resets_at: reset_at.map(mv_core::time::format_seconds_utc),
+        observed_at: Some(mv_core::time::format_seconds_utc(checked_at)),
+        window_minutes: Some(WEEKLY_WINDOW_MINUTES),
+        ..Default::default()
+    })
+}
+
+fn read_claude_seat_usage_raw(state_dir: &Path, configured: Option<&Path>) -> Option<GaugeEntry> {
+    let path = claude_seat_usage_path(state_dir, configured);
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_claude_seat_usage(&text)
+}
+
+/// The fresh Claude seat-usage gauge for `state_dir` (and optional
+/// per-account `usage_file`), or `None` when missing, malformed,
+/// `"unavailable"`, or stale under [`entry_is_stale`].
+pub(crate) fn claude_seat_gauge(
+    state_dir: &Path,
+    configured: Option<&Path>,
+    now: time::OffsetDateTime,
+) -> Option<GaugeEntry> {
+    let entry = read_claude_seat_usage_raw(state_dir, configured)?;
+    (!entry_is_stale(&entry, now)).then_some(entry)
+}
+
+fn merge_claude_seat_gauge(
+    reading: &GaugeEntry,
+    previous: Option<&GaugeEntry>,
+) -> Option<GaugeEntry> {
+    let observed_at = reading
+        .observed_at
+        .as_deref()
+        .and_then(breaker::parse_stored_timestamp)?;
+    if previous.is_some_and(|entry| {
+        entry
+            .observed_at
+            .as_deref()
+            .into_iter()
+            .chain(limits::secondary_observed_at(entry))
+            .filter_map(breaker::parse_stored_timestamp)
+            .any(|stored_at| stored_at > observed_at)
+    }) {
+        return None;
+    }
+    let mut entry = previous.cloned().unwrap_or_default();
+    entry.vendor = Some("claude".to_owned());
+    entry.percent_left = reading.percent_left;
+    entry.label = reading.label.clone();
+    entry.resets_at = reading.resets_at.clone();
+    entry.window_minutes = reading.window_minutes;
+    entry.percent_left_secondary = None;
+    entry.label_secondary = None;
+    entry.resets_at_secondary = None;
+    entry.window_minutes_secondary = None;
+    entry.extra.remove("observed_at_secondary");
+    entry.observed_at = reading.observed_at.clone();
+    Some(entry)
+}
+
+fn record_claude_seat_usage(state_dir: &Path, pool: &str, reading: &GaugeEntry) {
+    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+        if let Some(entry) = merge_claude_seat_gauge(reading, map.get(pool)) {
+            map.insert(pool.to_owned(), entry);
+        }
+    });
 }
 
 // --- Claude usage statusLine (card `20261203-b-fb7134`) -----------------
@@ -2801,6 +3057,279 @@ vendor = "grok"
         assert_eq!(row["gauge"]["percent_left"], 1);
         assert_eq!(row["gauge"]["label"], "weekly limit");
         assert_eq!(row["gauge"]["stale"], true);
+    }
+
+    fn claude_seat_usage_live_config(state_dir: &Path, payload: Option<&str>) -> LiveConfig {
+        if let Some(payload) = payload {
+            let path = claude_seat_usage_path(state_dir, None);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, payload).unwrap();
+        }
+        let content = r#"
+dispatch_min_quota_percent = 10
+
+[accounts.claude-seat]
+kind = "claude"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "claude:seat"
+vendor = "claude"
+"#;
+        LiveConfig {
+            config: load::load_config_str(content, Path::new("config.toml"))
+                .expect("valid fixture"),
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+
+    fn utc_minute_stamp(instant: time::OffsetDateTime) -> String {
+        let utc = instant.to_offset(time::UtcOffset::UTC);
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+            utc.year(),
+            u8::from(utc.month()),
+            utc.day(),
+            utc.hour(),
+            utc.minute()
+        )
+    }
+
+    /// Card `20261204-b-f8e69e`: Home's `seat-usage/claude.json` feeds
+    /// `accounts`, `accounts usage` (text and `--json`), persists into
+    /// `gauge-state.json` for selector pacing, and never leaks `source`.
+    #[test]
+    fn claude_seat_usage_reads_fixture_for_accounts_usage_json_and_selector() {
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let checked = now - time::Duration::minutes(5);
+        let checked_min = utc_minute_stamp(checked);
+        let checked_rfc3339 = mv_core::time::format_seconds_utc(
+            parse_iso_utc(&checked_min).expect("minute stamp parses"),
+        );
+        let reset_early = now + time::Duration::hours(36);
+        let reset_late = now + time::Duration::hours(72);
+        let reset_early_rfc3339 = mv_core::time::format_seconds_utc(reset_early);
+        let reset_early_short = utc_minute_stamp(reset_early);
+        let reset_late_rfc3339 = mv_core::time::format_seconds_utc(reset_late);
+        let secret_source = "https://internal.example.invalid/claude-probe";
+        let payload = format!(
+            r#"{{"seat":"claude","source":"{secret_source}","state":"available","accounts":2,"with_room":2,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.33,"weekly_used":0.43,"threshold":0.6,"weekly_resets":"{reset_early_rfc3339}"}},{{"account":"account 2","five_hour_used":0.10,"weekly_used":0.20,"threshold":0.6,"weekly_resets":"{reset_late_rfc3339}"}}],"checked_utc":"{checked_min}"}}"#
+        );
+        let live = claude_seat_usage_live_config(state.path(), Some(&payload));
+
+        let expected_label = "2/2 with room · 43%/60% weekly";
+        let expected_usage = format!("72% used · resets {reset_early_short} · {expected_label}");
+        let listing_piece =
+            format!("weekly: 28% left · resets {reset_early_short} · {expected_label}");
+
+        let listing = live.list().unwrap();
+        let quota = listing
+            .iter()
+            .find(|line| line.contains("⛁ quota:"))
+            .cloned()
+            .expect("quota line");
+        assert!(quota.contains(&listing_piece), "{listing:?}");
+
+        let usage_lines = live.usage(None, false).unwrap();
+        assert!(
+            usage_lines
+                .iter()
+                .any(|line| line.starts_with("claude-seat") && line.contains(&expected_usage)),
+            "{usage_lines:?}"
+        );
+
+        let json_lines = live.usage(None, true).unwrap();
+        assert_eq!(json_lines.len(), 1, "{json_lines:?}");
+        assert!(!json_lines[0].contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["account"], "claude-seat");
+        assert_eq!(row["pool"], "claude:seat");
+        assert_eq!(row["usage"], expected_usage);
+        assert_eq!(row["gauge"]["percent_left"], 28);
+        assert_eq!(row["gauge"]["label"], expected_label);
+        assert_eq!(row["gauge"]["resets_at"], reset_early_rfc3339);
+        assert_eq!(row["gauge"]["observed_at"], checked_rfc3339);
+        assert_eq!(row["gauge"]["stale"], false);
+
+        // `source` must never leak into any output or persisted gauge file.
+        let stored_text =
+            std::fs::read_to_string(mv_state::gauge::store_path(state.path())).unwrap();
+        for text in listing
+            .iter()
+            .chain(usage_lines.iter())
+            .chain(json_lines.iter())
+            .chain(std::iter::once(&stored_text))
+        {
+            assert!(
+                !text.contains("internal.example.invalid") && !text.contains("claude-probe"),
+                "source leaked into output: {text}"
+            );
+        }
+
+        // Persisted gauge feeds quota-aware selector pacing through existing plumbing.
+        let policy = mv_config::load::DispatchQuota {
+            enabled: true,
+            ..Default::default()
+        };
+        let snapshot = selector::QuotaSnapshot::load(policy, state.path());
+        let headroom = snapshot
+            .headroom("claude:seat")
+            .expect("selector pacing sees persisted claude gauge");
+        assert_eq!(headroom.used_percent, 72.0);
+        assert!(headroom.pace.is_some(), "weekly window enables pacing");
+    }
+
+    #[test]
+    fn claude_seat_usage_picks_worst_ratio_relative_to_threshold_and_handles_exhausted() {
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let checked = utc_minute_stamp(now - time::Duration::minutes(2));
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
+        // Account 1 is 48%/60% (ratio 0.80 -> 20% left); Account 2 is 50%/80%
+        // (ratio 0.625 -> 37.5% left). Worst relative to threshold is Account 1.
+        let mixed = format!(
+            r#"{{"seat":"claude","source":"https://internal.example.invalid/mixed","state":"available","accounts":2,"with_room":2,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.1,"weekly_used":0.48,"threshold":0.6,"weekly_resets":"{reset}"}},{{"account":"account 2","five_hour_used":0.2,"weekly_used":0.50,"threshold":0.8,"weekly_resets":"{reset}"}}],"checked_utc":"{checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(state.path(), Some(&mixed));
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["gauge"]["percent_left"], 20);
+        assert_eq!(row["gauge"]["label"], "2/2 with room · 48%/60% weekly");
+
+        // Exhausted seat with `with_room: 0` uses `next_capacity_at` fallback
+        // and trips the pool's gauge-exhausted fence (`0% left`).
+        let exhausted_state = tempfile::tempdir().unwrap();
+        let next_cap = mv_core::time::format_seconds_utc(now + time::Duration::hours(12));
+        let exhausted = format!(
+            r#"{{"seat":"claude","source":"https://internal.example.invalid/exh","state":"exhausted","accounts":2,"with_room":0,"next_capacity_at":"{next_cap}","per_account":[{{"account":"account 1","five_hour_used":0.5,"weekly_used":0.62,"threshold":0.6,"weekly_resets":null}}],"checked_utc":"{checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(exhausted_state.path(), Some(&exhausted));
+        let listing = live.list().unwrap();
+        assert!(
+            listing.iter().any(|line| line.starts_with("claude-seat")
+                && line.contains("FENCED")
+                && line.contains("tripped by gauge exhausted")),
+            "exhausted seat should fence via gauge-exhausted: {listing:?}"
+        );
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["gauge"]["percent_left"], 0);
+        assert_eq!(row["gauge"]["resets_at"], next_cap);
+        assert_eq!(row["gauge"]["label"], "0/2 with room · 62%/60% weekly");
+
+        // Low non-zero headroom (57%/60% = 95% used -> 5% left <= 10% floor)
+        // marks the seat DRAINING.
+        let draining_state = tempfile::tempdir().unwrap();
+        let draining = format!(
+            r#"{{"seat":"claude","source":"https://internal.example.invalid/low","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.2,"weekly_used":0.57,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(draining_state.path(), Some(&draining));
+        let listing = live.list().unwrap();
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.starts_with("claude-seat") && line.contains("DRAINING")),
+            "low-headroom seat should drain: {listing:?}"
+        );
+    }
+
+    #[test]
+    fn claude_seat_usage_missing_malformed_or_unavailable_is_unknown_with_no_error() {
+        let assert_unknown = |state_dir: &Path, payload: Option<&str>| {
+            let live = claude_seat_usage_live_config(state_dir, payload);
+            let usage_lines = live.usage(None, false).unwrap();
+            assert!(
+                usage_lines
+                    .iter()
+                    .any(|line| line.starts_with("claude-seat") && line.ends_with("unknown")),
+                "{usage_lines:?}"
+            );
+            let json_lines = live.usage(None, true).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+            let row = &parsed.as_array().unwrap()[0];
+            assert_eq!(row["usage"], serde_json::Value::Null);
+            assert_eq!(row["gauge"], serde_json::Value::Null);
+            assert!(!json_lines[0].contains("internal.example.invalid"));
+            assert!(live.list().is_ok());
+        };
+
+        let missing = tempfile::tempdir().unwrap();
+        assert_unknown(missing.path(), None);
+
+        let now = mv_core::time::now_utc();
+        let checked = utc_minute_stamp(now - time::Duration::minutes(3));
+        for bad in [
+            "{ truncated".to_owned(),
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/unavail","state":"unavailable","accounts":1,"with_room":0,"next_capacity_at":null,"per_account":[],"checked_utc":"{checked}"}}"#
+            ),
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/bad-range","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":1.5,"threshold":0.6}}],"checked_utc":"{checked}"}}"#
+            ),
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/zero-thresh","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.4,"threshold":0}}],"checked_utc":"{checked}"}}"#
+            ),
+            format!(
+                r#"{{"seat":"claude","source":"https://internal.example.invalid/bad-count","state":"available","accounts":1,"with_room":2,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.4,"threshold":0.6}}],"checked_utc":"{checked}"}}"#
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            assert_unknown(dir.path(), Some(&bad));
+        }
+    }
+
+    #[test]
+    fn claude_seat_usage_stale_checked_utc_is_marked_stale_and_never_leaks_source() {
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let stale_checked = utc_minute_stamp(now - time::Duration::hours(7));
+        let future_reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
+        let payload = format!(
+            r#"{{"seat":"claude","source":"https://internal.example.invalid/stale-secret","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.2,"weekly_used":0.59,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"checked_utc":"{stale_checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(state.path(), Some(&payload));
+
+        let listing = live.list().unwrap();
+        assert!(
+            !listing.iter().any(|line| line.contains("⛁ quota:")),
+            "stale claude reading must not print a quota line: {listing:?}"
+        );
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.starts_with("claude-seat") && line.contains("available")),
+            "stale claude reading must not drain the seat: {listing:?}"
+        );
+
+        let usage_lines = live.usage(None, false).unwrap();
+        assert!(
+            usage_lines
+                .iter()
+                .any(|line| line.starts_with("claude-seat") && line.ends_with("unknown")),
+            "{usage_lines:?}"
+        );
+
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["usage"], serde_json::Value::Null);
+        assert_eq!(row["gauge"]["percent_left"], 2);
+        assert_eq!(row["gauge"]["label"], "1/1 with room · 59%/60% weekly");
+        assert_eq!(row["gauge"]["stale"], true);
+
+        for text in listing
+            .iter()
+            .chain(usage_lines.iter())
+            .chain(json_lines.iter())
+        {
+            assert!(
+                !text.contains("internal.example.invalid") && !text.contains("stale-secret"),
+                "source leaked into stale output: {text}"
+            );
+        }
     }
 
     /// The bare listing feeds the same reading into DRAINING, and the

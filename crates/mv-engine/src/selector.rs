@@ -12,7 +12,7 @@
 //! [`BreakerQuery`] trait rather than importing types that do not exist in
 //! this checkout. A caller assembles a `Seat` per chain entry from
 //! `mv-config`'s account config plus a live breaker/seatstate/quota read
-//! once those land; this module never reads a store itself.
+//! once those land; quota-aware dispatch also supplies a passive snapshot.
 //!
 //! Role names are taken as plain `&str` (the wire name a caller already
 //! has from `mv-config`) rather than a role enum, for the same reason:
@@ -83,6 +83,170 @@ pub struct Seat {
     /// once per seat read and fills this field; this module itself never
     /// performs the GET (see the module doc).
     pub local_alive: Option<Result<(), String>>,
+}
+
+/// Passive gauge snapshot for a dispatch attempt. Re-read on every wait poll.
+#[derive(Debug, Clone)]
+pub struct QuotaSnapshot {
+    pub policy: mv_config::load::DispatchQuota,
+    pub gauges: mv_state::gauge::GaugeMap,
+    pub breakers: mv_state::breaker_store::BreakerMap,
+    pub now: time::OffsetDateTime,
+}
+
+impl QuotaSnapshot {
+    pub fn load(policy: mv_config::load::DispatchQuota, state_dir: &std::path::Path) -> Self {
+        Self {
+            policy,
+            gauges: mv_state::gauge::load(state_dir),
+            breakers: mv_state::breaker_store::load(state_dir),
+            now: mv_core::time::now_utc(),
+        }
+    }
+
+    /// Both windows constrain the seat: worst pace and highest used percentage win.
+    pub fn headroom(&self, pool: &str) -> Option<QuotaHeadroom> {
+        if !self.policy.enabled {
+            return None;
+        }
+        let entry = self.gauges.get(pool)?;
+        let manual_reset = self
+            .breakers
+            .get(pool)
+            .filter(|entry| entry.close_reason.as_deref() == Some("manual reset"))
+            .and_then(|entry| entry.closed_at.as_deref())
+            .and_then(crate::breaker::parse_stored_timestamp);
+        let windows = [
+            (
+                entry.percent_left,
+                entry.resets_at.as_deref(),
+                entry.observed_at.as_deref(),
+                entry.window_minutes,
+                entry.label.as_deref(),
+                false,
+            ),
+            (
+                entry.percent_left_secondary,
+                entry.resets_at_secondary.as_deref(),
+                crate::limits::secondary_observed_at(entry),
+                entry.window_minutes_secondary,
+                entry.label_secondary.as_deref(),
+                true,
+            ),
+        ];
+        let mut result: Option<QuotaHeadroom> = None;
+        for (left, reset, observed, minutes, label, secondary) in windows {
+            let Some(left) = left.filter(|p| p.is_finite() && (0.0..=100.0).contains(p)) else {
+                continue;
+            };
+            let reset = reset.and_then(crate::breaker::parse_stored_timestamp);
+            let observed = observed.and_then(crate::breaker::parse_stored_timestamp);
+            // Same freshness rule as accounts: elapsed reset, or age >= min(6h, window).
+            let max_age = minutes
+                .filter(|m| *m > 0)
+                .map_or(time::Duration::hours(6), |m| {
+                    time::Duration::minutes(m.into()).min(time::Duration::hours(6))
+                });
+            if reset.is_some_and(|r| r <= self.now)
+                || observed.is_some_and(|o| self.now - o >= max_age)
+                || matches!((observed, manual_reset), (Some(o), Some(r)) if o <= r)
+            {
+                continue;
+            }
+            let used = 100.0 - left;
+            // Older gauge writers omit duration but retain the known window label.
+            let pace_minutes = minutes.filter(|m| *m > 0).or(match label {
+                Some("weekly limit" | "weekly") => Some(10080),
+                Some("session limit" | "5h") => Some(300),
+                _ if entry.vendor.as_deref() == Some("codex") => {
+                    Some(if secondary { 10080 } else { 300 })
+                }
+                _ => None,
+            });
+            let pace = reset.zip(pace_minutes).map(|(reset, minutes)| {
+                let fraction_left =
+                    (reset - self.now).as_seconds_f64() / (f64::from(minutes) * 60.0);
+                ((90.0 - used) / 90.0) / fraction_left
+            });
+            match &mut result {
+                None => {
+                    result = Some(QuotaHeadroom {
+                        used_percent: used,
+                        pace,
+                    })
+                }
+                Some(current) => {
+                    current.used_percent = current.used_percent.max(used);
+                    current.pace = match (current.pace, pace) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+        }
+        result
+    }
+
+    pub fn effective_cap(&self, pool: &str, cap: Option<u32>) -> Option<u32> {
+        if self
+            .headroom(pool)
+            .is_some_and(|h| h.used_percent >= f64::from(self.policy.hard_ceiling_percent))
+        {
+            Some(0)
+        } else if self
+            .headroom(pool)
+            .is_some_and(|h| h.used_percent >= f64::from(self.policy.soft_ceiling_percent))
+        {
+            Some(cap.map_or(self.policy.at_ceiling_limit, |cap| {
+                cap.min(self.policy.at_ceiling_limit)
+            }))
+        } else {
+            cap
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QuotaHeadroom {
+    pub used_percent: f64,
+    pub pace: Option<f64>,
+}
+
+fn quota_notes(chain: &[Seat], quota: &QuotaSnapshot) -> Vec<String> {
+    chain
+        .iter()
+        .map(|seat| match quota.headroom(&seat.pool) {
+            None => format!("{}: quota unknown/stale; chain order retained", seat.name),
+            Some(h) => {
+                let pace = h.pace.map_or_else(
+                    || "pace unknown; chain position retained".to_owned(),
+                    |r| {
+                        format!(
+                            "r={r:.3} ({})",
+                            if r >= 1.0 { "on pace" } else { "deprioritized" }
+                        )
+                    },
+                );
+                let action = if h.used_percent >= f64::from(quota.policy.hard_ceiling_percent) {
+                    format!(
+                        "; hard ceiling {}%: skipped",
+                        quota.policy.hard_ceiling_percent
+                    )
+                } else if h.used_percent >= f64::from(quota.policy.soft_ceiling_percent) {
+                    format!(
+                        "; soft ceiling {}%: at most {} concurrent lanes",
+                        quota.policy.soft_ceiling_percent, quota.policy.at_ceiling_limit
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}: quota {:.1}% used; {pace}{action}",
+                    seat.name, h.used_percent
+                )
+            }
+        })
+        .collect()
 }
 
 /// `_LOCAL_LIVENESS_TIMEOUT` (`accounts.py:518`): how long the HTTP
@@ -713,6 +877,8 @@ pub struct Selection {
     pub seat: Seat,
     pub skipped: Vec<Skip>,
     pub trial_token: Option<String>,
+    /// Pacing decisions included in dispatch output and the routing reason.
+    pub quota_notes: Vec<String>,
 }
 
 impl Selection {
@@ -982,7 +1148,7 @@ pub struct SelectParams<'a> {
 /// "lend off beats prefer" is therefore a property of availability,
 /// not of reordering.
 ///
-/// This module stays deliberately store-agnostic (see the module
+/// The preference walk stays deliberately store-agnostic (see the module
 /// doc) — `preferred` is a plain closure rather than a live
 /// `mv_engine::seatstate` read, so a caller supplies
 /// `|name| seatstate::is_preferred(state_dir, name)` (or an
@@ -1013,10 +1179,85 @@ pub fn select(
     breaker: &dyn BreakerQuery,
     now: Instant,
 ) -> Result<Selection, ChainExhaustedError> {
+    select_with_quota(chain, params, breaker, now, None)
+}
+
+/// Dispatch selection with optional quota pacing, preserving unknown entries' positions.
+pub fn select_with_quota(
+    chain: &[Seat],
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
+    now: Instant,
+    quota: Option<&QuotaSnapshot>,
+) -> Result<Selection, ChainExhaustedError> {
+    let quota = quota.filter(|q| q.policy.enabled);
+    let notes = quota
+        .filter(|q| chain.iter().any(|s| q.headroom(&s.pool).is_some()))
+        .map_or_else(Vec::new, |q| quota_notes(chain, q));
+    let mut ordered: Vec<Seat> = chain.to_vec();
+    if let Some(q) = quota {
+        // Sort only eligible slots with a known pace. All other slots stay in place.
+        let mut positions = Vec::new();
+        let mut paced = Vec::new();
+        for (index, seat) in chain.iter().enumerate() {
+            let Some(headroom) = q.headroom(&seat.pool) else {
+                continue;
+            };
+            let Some(pace) = headroom.pace else { continue };
+            if headroom.used_percent >= f64::from(q.policy.hard_ceiling_percent) {
+                continue;
+            }
+            let mut capped = seat.clone();
+            capped.cap = q.effective_cap(&seat.pool, seat.cap);
+            if evaluate_candidate(
+                &capped,
+                params.role,
+                params.reviewer_role,
+                params.nexus_role,
+                params.exclude_vendors,
+                params.task_len_chars,
+                params.floors,
+                breaker,
+                params.task_id,
+                params.trial_token,
+                now,
+            )
+            .is_ok()
+            {
+                positions.push(index);
+                paced.push((seat.clone(), pace));
+            }
+        }
+        paced.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (index, (seat, _)) in positions.into_iter().zip(paced) {
+            ordered[index] = seat;
+        }
+    }
     let mut skipped = Vec::new();
     let mut degrade_once_spent = false;
 
-    for seat in chain {
+    for seat in &ordered {
+        if let Some(q) = quota {
+            if q.headroom(&seat.pool)
+                .is_some_and(|h| h.used_percent >= f64::from(q.policy.hard_ceiling_percent))
+            {
+                skipped.push(Skip {
+                    seat: seat.name.clone(),
+                    cause: Cause::Draining,
+                    reason: format!(
+                        "quota hard ceiling {}% used: skipped until window resets",
+                        q.policy.hard_ceiling_percent
+                    ),
+                    returns_soon: false,
+                });
+                continue;
+            }
+        }
+        let mut capped = seat.clone();
+        if let Some(q) = quota {
+            capped.cap = q.effective_cap(&seat.pool, seat.cap);
+        }
+        let seat = &capped;
         let candidate = evaluate_candidate(
             seat,
             params.role,
@@ -1038,6 +1279,7 @@ pub fn select(
                         seat: seat.clone(),
                         skipped,
                         trial_token: None,
+                        quota_notes: notes,
                     });
                 }
                 match breaker.claim_trial(&seat.pool, params.task_id, params.trial_token) {
@@ -1046,6 +1288,7 @@ pub fn select(
                             seat: seat.clone(),
                             skipped,
                             trial_token: Some(token),
+                            quota_notes: notes,
                         })
                     }
                     None => Skip {
@@ -1194,9 +1437,21 @@ fn wait_message(err: &ChainExhaustedError, poll_interval: f64, waited: f64) -> S
 pub fn select_or_wait(
     params: &SelectParams,
     breaker: &dyn BreakerQuery,
+    chain: impl FnMut() -> Vec<Seat>,
+    opts: WaitOptions,
+    now: impl FnMut() -> Instant,
+) -> Result<Selection, WaitError> {
+    select_or_wait_with_quota(params, breaker, chain, opts, now, &|| None)
+}
+
+/// Re-read quota evidence with each live chain poll.
+pub fn select_or_wait_with_quota(
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
     mut chain: impl FnMut() -> Vec<Seat>,
     opts: WaitOptions,
     mut now: impl FnMut() -> Instant,
+    quota: &dyn Fn() -> Option<QuotaSnapshot>,
 ) -> Result<Selection, WaitError> {
     if let Some(timeout) = opts.timeout {
         if !timeout.is_finite() || timeout < 0.0 {
@@ -1207,7 +1462,7 @@ pub fn select_or_wait(
     let mut waited = 0.0_f64;
     loop {
         let current_chain = chain();
-        match select(&current_chain, params, breaker, now()) {
+        match select_with_quota(&current_chain, params, breaker, now(), quota().as_ref()) {
             Ok(selection) => return Ok(selection),
             Err(err) => {
                 if !should_keep_waiting(&err) {
@@ -1258,6 +1513,323 @@ mod tests {
             quota_secondary_percent: None,
             local_alive: None,
         }
+    }
+
+    fn quota_snapshot() -> QuotaSnapshot {
+        QuotaSnapshot {
+            policy: mv_config::load::DispatchQuota::default(),
+            gauges: Default::default(),
+            breakers: Default::default(),
+            now: crate::breaker::parse_stored_timestamp("2026-12-04T12:00:00Z").unwrap(),
+        }
+    }
+
+    fn quota_gauge(
+        q: &QuotaSnapshot,
+        used: f64,
+        minutes: u32,
+        left_minutes: i64,
+    ) -> mv_state::gauge::GaugeEntry {
+        mv_state::gauge::GaugeEntry {
+            percent_left: Some(100.0 - used),
+            window_minutes: Some(minutes),
+            observed_at: Some(mv_core::time::format_seconds_utc(q.now)),
+            resets_at: Some(mv_core::time::format_seconds_utc(
+                q.now + time::Duration::minutes(left_minutes),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn paced_select(
+        chain: &[Seat],
+        q: &QuotaSnapshot,
+        policy: FallbackPolicy,
+    ) -> Result<Selection, ChainExhaustedError> {
+        select_with_quota(
+            chain,
+            &params(&[], policy),
+            &FakeBreaker::new(),
+            Instant::now(),
+            Some(q),
+        )
+    }
+
+    #[test]
+    fn quota_pacing_orders_by_window_headroom_not_raw_percentage() {
+        let mut q = quota_snapshot();
+        q.gauges.insert("a".into(), quota_gauge(&q, 45.0, 300, 300)); // r = .5
+        q.gauges.insert("b".into(), quota_gauge(&q, 72.0, 300, 30)); // r = 2
+        let chain = [seat("a", "a"), seat("b", "b")];
+        let selected = paced_select(&chain, &q, FallbackPolicy::Degrade).unwrap();
+        assert_eq!(selected.seat.name, "b");
+        assert!(selected
+            .quota_notes
+            .iter()
+            .any(|s| s.contains("a: quota 45.0% used; r=0.500 (deprioritized)")));
+        assert!(selected
+            .quota_notes
+            .iter()
+            .any(|s| s.contains("b: quota 72.0% used; r=2.000 (on pace)")));
+        // Weekly headroom can be tighter than the healthy session.
+        let weekly = quota_gauge(&q, 81.0, 10080, 10080);
+        let b = q.gauges.get_mut("b").unwrap();
+        b.percent_left_secondary = weekly.percent_left;
+        b.resets_at_secondary = weekly.resets_at;
+        b.window_minutes_secondary = weekly.window_minutes;
+        assert_eq!(
+            paced_select(&chain, &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .name,
+            "a"
+        );
+    }
+
+    #[test]
+    fn quota_pacing_soft_ceiling_limits_concurrent_lanes_at_88_percent() {
+        let mut q = quota_snapshot();
+        q.gauges.insert("a".into(), quota_gauge(&q, 88.0, 300, 150));
+        let mut a = seat("a", "a");
+        a.open_count = Some(0);
+        let chain = [a.clone(), seat("b", "b")];
+        let selected = paced_select(&chain, &q, FallbackPolicy::Degrade).unwrap();
+        assert_eq!(selected.seat.name, "a");
+        assert_eq!(selected.seat.cap, Some(1));
+        a.open_count = Some(1);
+        assert_eq!(
+            paced_select(&[a.clone(), seat("b", "b")], &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .name,
+            "b"
+        );
+        assert_eq!(
+            paced_select(&[a.clone()], &q, FallbackPolicy::Degrade)
+                .unwrap_err()
+                .skipped[0]
+                .cause,
+            Cause::AtCapacity
+        );
+        a.open_count = None;
+        assert!(paced_select(&[a.clone()], &q, FallbackPolicy::Degrade).is_err());
+        q.gauges.get_mut("a").unwrap().percent_left = Some(12.1);
+        assert_eq!(
+            paced_select(&[a], &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .cap,
+            None
+        );
+    }
+
+    #[test]
+    fn quota_pacing_hard_ceiling_skips_at_93_percent_under_every_policy() {
+        let mut q = quota_snapshot();
+        q.gauges.insert("a".into(), quota_gauge(&q, 93.0, 300, 150));
+        for policy in [
+            FallbackPolicy::Degrade,
+            FallbackPolicy::Warn,
+            FallbackPolicy::Queue,
+            FallbackPolicy::DegradeOnce,
+        ] {
+            let selected = paced_select(&[seat("a", "a"), seat("b", "b")], &q, policy).unwrap();
+            assert_eq!(selected.seat.name, "b");
+            assert_eq!(selected.skipped[0].cause, Cause::Draining);
+            assert!(selected.skipped[0]
+                .reason
+                .contains("quota hard ceiling 93%"));
+        }
+        assert_eq!(q.effective_cap("a", None), Some(0));
+        assert!(paced_select(&[seat("a", "a")], &q, FallbackPolicy::Degrade)
+            .unwrap_err()
+            .message
+            .contains("quota hard ceiling"));
+    }
+
+    #[test]
+    fn quota_pacing_stale_unknown_and_equal_gauges_keep_chain_order() {
+        let mut q = quota_snapshot();
+        let mut expired = quota_gauge(&q, 99.0, 300, 0);
+        q.gauges.insert("a".into(), expired.clone());
+        let chain = [seat("a", "a"), seat("b", "b")];
+        assert_eq!(
+            paced_select(&chain, &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .name,
+            "a"
+        );
+        // Observation age expires at the shorter of six hours and the window.
+        expired.resets_at = Some(mv_core::time::format_seconds_utc(
+            q.now + time::Duration::hours(1),
+        ));
+        for (minutes, age) in [(300, 300), (10080, 360)] {
+            expired.window_minutes = Some(minutes);
+            expired.observed_at = Some(mv_core::time::format_seconds_utc(
+                q.now - time::Duration::minutes(age),
+            ));
+            q.gauges.insert("a".into(), expired.clone());
+            assert_eq!(
+                paced_select(&chain, &q, FallbackPolicy::Degrade)
+                    .unwrap()
+                    .seat
+                    .name,
+                "a"
+            );
+        }
+        q.gauges.clear();
+        q.gauges.insert("a".into(), quota_gauge(&q, 45.0, 300, 150));
+        q.gauges.insert("b".into(), quota_gauge(&q, 45.0, 300, 150));
+        assert_eq!(
+            paced_select(&chain, &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .name,
+            "a"
+        );
+        // An unknown slot stays fixed even between two reordered, known slots.
+        q.gauges.insert("b".into(), quota_gauge(&q, 10.0, 300, 30));
+        let mixed = [seat("a", "a"), seat("unknown", "unknown"), seat("b", "b")];
+        assert_eq!(
+            paced_select(&mixed, &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .name,
+            "b"
+        );
+        let mut a = seat("a", "a");
+        a.available = false;
+        assert_eq!(
+            paced_select(
+                &[a, seat("unknown", "unknown"), seat("b", "b")],
+                &q,
+                FallbackPolicy::Degrade
+            )
+            .unwrap()
+            .seat
+            .name,
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn quota_pacing_windows_expire_independently_and_manual_reset_wins() {
+        let mut q = quota_snapshot();
+        let mut gauge = quota_gauge(&q, 99.0, 300, 0);
+        gauge.percent_left_secondary = Some(7.0);
+        gauge.window_minutes_secondary = Some(10080);
+        gauge.resets_at_secondary = Some(mv_core::time::format_seconds_utc(
+            q.now + time::Duration::days(2),
+        ));
+        q.gauges.insert("a".into(), gauge);
+        assert_eq!(
+            paced_select(
+                &[seat("a", "a"), seat("b", "b")],
+                &q,
+                FallbackPolicy::Degrade
+            )
+            .unwrap()
+            .seat
+            .name,
+            "b"
+        );
+        q.breakers.insert(
+            "a".into(),
+            mv_state::breaker_store::BreakerEntry {
+                close_reason: Some("manual reset".into()),
+                closed_at: Some(mv_core::time::format_seconds_utc(q.now)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            paced_select(
+                &[seat("a", "a"), seat("b", "b")],
+                &q,
+                FallbackPolicy::Degrade
+            )
+            .unwrap()
+            .seat
+            .name,
+            "a"
+        );
+    }
+
+    #[test]
+    fn quota_pacing_legacy_windows_and_missing_clocks() {
+        let mut q = quota_snapshot();
+        let mut gauge = quota_gauge(&q, 45.0, 10080, 5040);
+        gauge.window_minutes = None;
+        gauge.label = Some("weekly limit".into());
+        q.gauges.insert("a".into(), gauge.clone());
+        assert_eq!(q.headroom("a").unwrap().pace, Some(1.0));
+        gauge.label = Some("session limit".into());
+        gauge.resets_at = Some(mv_core::time::format_seconds_utc(
+            q.now + time::Duration::minutes(150),
+        ));
+        q.gauges.insert("a".into(), gauge.clone());
+        assert_eq!(q.headroom("a").unwrap().pace, Some(1.0));
+        gauge.label = None;
+        gauge.vendor = Some("codex".into());
+        q.gauges.insert("a".into(), gauge.clone());
+        assert_eq!(q.headroom("a").unwrap().pace, Some(1.0));
+        gauge.resets_at = None;
+        gauge.percent_left = Some(7.0);
+        q.gauges.insert("a".into(), gauge);
+        assert_eq!(q.headroom("a").unwrap().pace, None);
+        assert_eq!(
+            paced_select(
+                &[seat("a", "a"), seat("b", "b")],
+                &q,
+                FallbackPolicy::Degrade
+            )
+            .unwrap()
+            .seat
+            .name,
+            "b"
+        );
+    }
+
+    #[test]
+    fn quota_pacing_honors_custom_limits_and_secondary_observation_age() {
+        let mut q = quota_snapshot();
+        q.policy.soft_ceiling_percent = 80;
+        q.policy.hard_ceiling_percent = 95;
+        q.policy.at_ceiling_limit = 2;
+        q.gauges.insert("a".into(), quota_gauge(&q, 90.0, 300, 150));
+        assert_eq!(q.effective_cap("a", None), Some(2));
+        assert_eq!(q.effective_cap("a", Some(1)), Some(1));
+        let mut gauge = quota_gauge(&q, 10.0, 300, 150);
+        gauge.percent_left_secondary = Some(1.0);
+        gauge.window_minutes_secondary = Some(10080);
+        gauge.resets_at_secondary = Some(mv_core::time::format_seconds_utc(
+            q.now + time::Duration::days(1),
+        ));
+        gauge.extra.insert(
+            "observed_at_secondary".into(),
+            serde_json::json!(mv_core::time::format_seconds_utc(
+                q.now - time::Duration::hours(6)
+            )),
+        );
+        q.gauges.insert("a".into(), gauge);
+        assert_eq!(q.effective_cap("a", None), None);
+        assert_eq!(q.headroom("a").unwrap().used_percent, 10.0);
+    }
+
+    #[test]
+    fn quota_pacing_disabled_restores_chain_and_configured_caps() {
+        let mut q = quota_snapshot();
+        q.gauges.insert("a".into(), quota_gauge(&q, 99.0, 300, 150));
+        q.policy.enabled = false;
+        let selected = paced_select(
+            &[seat("a", "a"), seat("b", "b")],
+            &q,
+            FallbackPolicy::Degrade,
+        )
+        .unwrap();
+        assert_eq!(selected.seat.name, "a");
+        assert_eq!(selected.seat.cap, None);
+        assert!(selected.quota_notes.is_empty());
     }
 
     struct FakeBreaker {

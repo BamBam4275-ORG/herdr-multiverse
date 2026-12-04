@@ -9,7 +9,7 @@ list is printed at the end of `multiverse onboard`
 
 | Command | What it shows or does | Run it when |
 |---|---|---|
-| `multiverse start [<project>...] [--all]` | Opens the home workspace and each project's Nexus pane | After configuring, and after a reboot |
+| `multiverse start [<project>...] [--all]` | Starts or focuses the current project's Nexus (or lists projects with a hint if outside any registered project); names or `--all` open selected projects | Starting work in a project, after configuring, or after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the live watching board if it is already open; otherwise open it | You want the dashboard tab, not a one-shot print |
 | Pane action `multiverse-inspect-task` (keybinding: `multiverse.multiverse-inspect-task`) | Focused pane's task ID, role, status, card, worktree, and reclaim preview; read the output in `herdr plugin log list --plugin multiverse` | You want to identify a task pane; reads only, closes nothing |
@@ -64,8 +64,9 @@ and state paths on its first two lines.
 ## The built-in `multiverse` hub
 
 `config.example.toml` ships `[projects.multiverse]` (`short = "mv"`).
-`onboard` keeps it. It is the home workspace: a cross-project chat and
-the place `start` with no project argument opens, not a repository you
+`onboard` keeps it. It is the home workspace: a cross-project chat opened by
+`multiverse start multiverse`, bare `multiverse start` from the hub home
+directory, or the `Multiverse: Start` plugin action — not a repository you
 added. `check` labels it `(built-in home hub: cross-project chat; not a
 project you added)` on the `projects:` list
 (`crates/mv-cli/src/commands/check.rs`, `hub_project_note`). `workers`

@@ -1648,6 +1648,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/support/manifest_dir.rs"]
+mod manifest_dir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mv_config::load::load_config_str;
@@ -1806,7 +1810,8 @@ mod tests {
     }
 
     fn onboarding_anchors() -> BTreeSet<String> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ONBOARDING.md");
+        let path =
+            manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../../docs/ONBOARDING.md");
         let text = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
         heading_anchors(&text)
@@ -2778,7 +2783,7 @@ mod tests {
     /// The warning's link must land on a real `docs/install.md` heading.
     #[test]
     fn the_upgrade_link_names_a_real_install_heading() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/install.md");
+        let path = manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../../docs/install.md");
         let anchors = heading_anchors(&fs::read_to_string(&path).unwrap());
         let (file, anchor) = UPGRADE_DOCS.split_once('#').unwrap();
         assert_eq!(file, "docs/install.md");

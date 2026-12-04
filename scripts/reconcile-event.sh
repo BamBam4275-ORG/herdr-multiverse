@@ -1,0 +1,147 @@
+#!/bin/sh
+# Event hook for `pane.agent_status_changed` and `pane.exited` (herdr-plugin.toml).
+# Herdr 0.9.5 has no interval event; this only wakes `multiverse tasks --reconcile`
+# sooner for the pane's project and never infers completion from Herdr's agent
+# status label. The task's status file stays the gate.
+# Herdr 0.9.5 contract: https://herdr.dev/tui/docs/plugins/#commands-and-environment
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+PLUGIN_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+BIN="$PLUGIN_ROOT/bin/multiverse"
+
+# Managed hooks always use Herdr's config/state, never standalone ambient overrides.
+case "${HERDR_PLUGIN_CONFIG_DIR:-}" in
+    /*) ;;
+    *) echo "reconcile-event: HERDR_PLUGIN_CONFIG_DIR must be an absolute directory" >&2; exit 3 ;;
+esac
+case "${HERDR_PLUGIN_STATE_DIR:-}" in
+    /*) ;;
+    *) echo "reconcile-event: HERDR_PLUGIN_STATE_DIR must be an absolute directory" >&2; exit 3 ;;
+esac
+
+MULTIVERSE_CONFIG="$HERDR_PLUGIN_CONFIG_DIR/config.toml"
+MULTIVERSE_STATE_DIR="$HERDR_PLUGIN_STATE_DIR"
+# Quiet no-op before first configuration or binary build; never fall back to
+# a global config or trigger a background bootstrap on pane events.
+if [ ! -r "$MULTIVERSE_CONFIG" ] || [ ! -f "$MULTIVERSE_CONFIG" ]; then
+    exit 0
+fi
+if [ ! -x "$BIN" ]; then
+    exit 0
+fi
+
+event_name=${HERDR_PLUGIN_EVENT:-}
+case "$event_name" in
+    ""|pane.agent_status_changed|pane.exited) ;;
+    *) exit 0 ;;
+esac
+
+# Extract the pane selector and optional Herdr agent status label from the
+# event payload (falling back to HERDR_PANE_ID, then context JSON). Refuse
+# values outside ASCII identifiers rather than interpreting escapes or shell syntax.
+parsed=$(awk '
+    function field(src, key,    pat, rest) {
+        if (src == "") return ""
+        pat = "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\"[^\"]*\""
+        if (!match(src, pat)) return ""
+        rest = substr(src, RSTART, RLENGTH)
+        sub(/^[^:]*:[ \t\r\n]*"/, "", rest)
+        sub(/"$/, "", rest)
+        if (rest !~ /^[A-Za-z0-9_:.-]+$/) return ""
+        return rest
+    }
+    function valid(val) {
+        return (val ~ /^[A-Za-z0-9_:.-]+$/) ? val : ""
+    }
+    BEGIN {
+        ev = ENVIRON["HERDR_PLUGIN_EVENT_JSON"]
+        ctx = ENVIRON["HERDR_PLUGIN_CONTEXT_JSON"]
+        status = field(ev, "agent_status")
+        if (status == "") status = field(ev, "status")
+        pane = field(ev, "pane_id")
+        if (pane == "") pane = field(ev, "agent_name")
+        if (pane == "") pane = valid(ENVIRON["HERDR_PANE_ID"])
+        if (pane == "") pane = field(ctx, "pane_id")
+        if (pane == "") pane = field(ctx, "focused_pane_id")
+        if (pane == "") pane = field(ctx, "agent_name")
+        printf "%s\t%s\n", pane, status
+        exit 0
+    }
+')
+tab=$(printf '\t')
+selector=${parsed%%"$tab"*}
+agent_status=${parsed#*"$tab"}
+
+if [ -z "$selector" ]; then
+    exit 0
+fi
+
+# `tasks --reconcile` always skips live `working` panes; short-circuit early
+# before spawning the binary. Any other label (idle, done, blocked, unknown,
+# absent) still checks the status file below — never infer completion from it.
+if [ "$event_name" = "pane.agent_status_changed" ] && [ "$agent_status" = "working" ]; then
+    exit 0
+fi
+
+export MULTIVERSE_CONFIG MULTIVERSE_STATE_DIR
+# shellcheck disable=SC2089
+MULTIVERSE_INVOCATION="'$(printf '%s' "$BIN" | sed "s/'/'\\\\''/g")'"
+# shellcheck disable=SC2090
+export MULTIVERSE_INVOCATION
+
+# Read-only lookup maps the pane to its project and checks whether a terminal
+# status file is present and still unrecorded. Non-task panes exit 3 here and
+# never reach Herdr or reconcile.
+inspect_out=$(MULTIVERSE_READ_ONLY=1 "$BIN" tasks --read-only --for-pane "$selector" 2>/dev/null) || exit 0
+
+meta=$(printf '%s\n' "$inspect_out" | awk '
+    /^task: / && task == "" { task = substr($0, 7) }
+    /^project: / && proj == "" { proj = substr($0, 10) }
+    /^status: / && st == "" { st = substr($0, 9) }
+    END { printf "%s\t%s\t%s\n", task, proj, st }
+')
+task_id=${meta%%"$tab"*}
+rest=${meta#*"$tab"}
+project=${rest%%"$tab"*}
+status_line=${rest#*"$tab"}
+
+if [ -z "$project" ]; then
+    exit 0
+fi
+
+# Status-file gate: only wake reconcile when the task has a terminal status
+# file that is not yet recorded in routing.log.
+case "$status_line" in
+    *" (unrecorded)") ;;
+    *) exit 0 ;;
+esac
+
+# Debounce rapid repeat wakes for the same task (e.g. status change immediately
+# followed by pane exit, or a dirty lane that reconcile keeps unrecorded).
+debounce_secs=${MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS:-5}
+case "$debounce_secs" in
+    ''|*[!0-9]*) debounce_secs=5 ;;
+esac
+if [ "$debounce_secs" -gt 0 ]; then
+    stamp_dir="$HERDR_PLUGIN_STATE_DIR/reconcile-event"
+    mkdir -p "$stamp_dir"
+    key=$(printf '%s' "${task_id:-$selector}" | LC_ALL=C tr -c 'A-Za-z0-9_.-' '_')
+    stamp_file="$stamp_dir/task-$key.stamp"
+    now=$(date +%s)
+    if [ -r "$stamp_file" ]; then
+        last=$(sed -n '1p' "$stamp_file" 2>/dev/null || printf '')
+        case "$last" in
+            ''|*[!0-9]*) last=0 ;;
+        esac
+        if [ "$now" -ge "$last" ] && [ $((now - last)) -lt "$debounce_secs" ]; then
+            exit 0
+        fi
+    fi
+    tmp_stamp="$stamp_file.tmp.$$"
+    printf '%s\n' "$now" >"$tmp_stamp"
+    mv "$tmp_stamp" "$stamp_file"
+fi
+
+unset MULTIVERSE_READ_ONLY
+exec "$BIN" tasks --reconcile -- "$project"

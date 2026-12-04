@@ -160,7 +160,8 @@ pub fn command() -> Command {
                 .subcommand(Command::new("close").about("Close a scratch pane").arg(positional("pane", false, "Scratch pane ID"))),
         )
         .subcommand(
-            Command::new("start").about("Start Nexus for selected projects")
+            Command::new("start")
+                .about("Start or focus Nexus for the current or selected projects")
                 .arg(projects()).arg(flag("all", "Start all configured projects"))
                 .arg(flag("reseed", "Reseed existing Nexus sessions"))
                 .arg(flag("dashboard", "Open a dashboard watch pane")),

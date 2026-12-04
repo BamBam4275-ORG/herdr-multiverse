@@ -117,10 +117,22 @@ predict PASS on restore, get FAIL, and that mismatch is the tell. Set
 `PYTHONDONTWRITEBYTECODE=1` (or run `python -B`) for any revert-restore
 cycle to make the failure impossible rather than merely visible.
 
-On this host, run the Python suite with `.venv/bin/python -m pytest -n 4`; do not
-use `-n auto`, which previously spawned excessive workers and starved the fleet.
-Run at most one full suite per project at a time and check host load before
-starting another.
+The project's Nexus owns the one full-suite run per merge or release, using
+checks defined by the project's `AGENTS.md` (or equivalent guidance). Lanes
+run targeted checks for what they touched; they run the full suite only when
+their brief explicitly says so.
+
+Stack-specific examples of targeted checks:
+
+- Rust: `cargo fmt --all -- --check`, plus clippy and tests for touched
+  crates with `-p <crate>` and `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`.
+- Python: `pytest -n 4 <touched-test-files>` with pytest-xdist; never use
+  `-n auto`, which previously spawned excessive workers and starved the fleet.
+- Go: `GOMAXPROCS=4 go test -p=2 <touched-packages>`.
+
+Apply the same resource caps to the full run. Keep one heavy job behind a
+lock; never overlap cargo builds or suites on a shared host. Run at most one
+full suite per project at a time and check host load before starting another.
 
 ## Every cycle
 
@@ -1083,3 +1095,5 @@ replace `.multiverse/passdown.state` with the single line `up` before
 dispatching anything. A fleet `down` during a park takes over by rewriting
 the sidecar to `pending`; an operator's `up` is an early wake and resumes
 the same way.
+
+Before dispatching, check `multiverse accounts usage` headroom and pace work across seats until their 5h and weekly windows reset.

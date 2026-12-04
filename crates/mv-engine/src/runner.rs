@@ -25,6 +25,8 @@ use crate::codex_worktree_permissions;
 use crate::grok_trust;
 use crate::limits;
 
+mod agy_trust;
+
 /// Errors produced while preparing, starting, or driving a dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
@@ -697,6 +699,34 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
             launch.cwd.display()
         ))
     })
+}
+
+/// Antigravity shares HOME rather than the account's dummy config-dir variable.
+/// Custom commands can select a different HOME/settings file; leave those to
+/// the normal trust-dialog path. Pre-write failures must never answer a dialog
+/// or stop the existing needs-attention behavior.
+fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
+    if !is_antigravity_kind(&launch.kind) || launch.command.is_some() {
+        return;
+    }
+    let home = launch
+        .environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .or_else(mv_config::load::resolve_home_dir);
+    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        return;
+    };
+    if let Err(error) =
+        agy_trust::ensure_trusted(&home, &launch.cwd, &launch.project_root, &launch.task_id)
+    {
+        store.warn(&format!(
+            "could not pre-trust Antigravity lane {}: {error}; leaving any trust dialog for a human",
+            launch.cwd.display()
+        ));
+    }
 }
 
 /// Port of Python's `_launch_commands` applying `herdr.
@@ -2420,6 +2450,7 @@ pub fn start_dispatch(
         )?;
         ensure_codex_trust(&launch)?;
         ensure_grok_trust(&launch)?;
+        ensure_agy_trust(store, &launch);
         apply_codex_worktree_permissions(&mut launch)?;
         match start_agent_in_pane(store, herdr, &launch, &pane, timing, &mut fleet) {
             Ok(()) => drop(fleet),
@@ -3202,6 +3233,10 @@ fn usable_wait_status(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/manifest_dir.rs"]
+pub(crate) mod manifest_dir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mv_herdr::shapes::{pre_rename_agent, Shape};
@@ -3413,7 +3448,7 @@ mod tests {
                     "--locked",
                     "--message-format=json",
                 ])
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .current_dir(manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../.."))
                 .output()
                 .expect("build fake-herdr with Cargo");
             assert!(
@@ -6541,10 +6576,102 @@ mod tests {
     fn agy_fixture() -> (Sandbox, Store, Fake) {
         let (sandbox, mut store, mut fake) = fixture();
         store.launch.kind = "antigravity".into();
+        store.launch.environment = vec![(
+            "HOME".into(),
+            sandbox.0.join("home").to_string_lossy().into(),
+        )];
+        store.launch.cwd = store
+            .launch
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&store.launch.task_id);
         store.launch.native_args =
             argv::native_args("test-model", "antigravity", Some("high"), &store.launch.cwd);
         fake.banner = Some(AGY_IDLE);
         (sandbox, store, fake)
+    }
+
+    fn seed_agy_settings(sandbox: &Sandbox, folders: Value) -> (PathBuf, Vec<u8>) {
+        let path = sandbox.0.join("home/.gemini/antigravity-cli/settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "trustedWorkspaces": folders, "model": "preserve-me",
+            "permissions": {"deny": ["write_file(.env)"]}
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn an_agy_dispatch_pre_trusts_only_its_task_lane_in_the_launch_home() {
+        for kind in ["antigravity", "agy"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let root = fs::canonicalize(&store.launch.project_root).unwrap();
+            let (path, before) = seed_agy_settings(&sandbox, json!([root, "/existing/project"]));
+            dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            let after: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let mut expected: Value = serde_json::from_slice(&before).unwrap();
+            expected["trustedWorkspaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(fs::canonicalize(&store.launch.cwd).unwrap()));
+            assert_eq!(after, expected);
+            assert_eq!(fake.called("agent", "start").len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_untrusted_agy_project_keeps_its_settings_and_trust_dialog_behavior() {
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        let (path, before) = seed_agy_settings(&sandbox, json!(["/another/project"]));
+        fake.banner = Some(AGY_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(
+            failed_to_start_reason(&error),
+            "needs-attention:trust-dialog"
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_settings_error_warns_and_still_leaves_the_dialog_unanswered() {
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        let (path, _) = seed_agy_settings(&sandbox, json!([]));
+        fs::write(&path, b"{broken json").unwrap();
+        fake.banner = Some(AGY_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error));
+        assert_eq!(fs::read(path).unwrap(), b"{broken json");
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not pre-trust Antigravity")));
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn agy_pre_trust_skips_custom_commands_other_kinds_and_outside_paths() {
+        for variant in ["custom", "codex", "outside"] {
+            let (sandbox, mut store, _fake) = agy_fixture();
+            let root = fs::canonicalize(&store.launch.project_root).unwrap();
+            let (path, before) = seed_agy_settings(&sandbox, json!([root]));
+            match variant {
+                "custom" => store.launch.command = Some("wrapped-agy".into()),
+                "codex" => store.launch.kind = "codex".into(),
+                "outside" => store.launch.cwd = sandbox.0.join("outside"),
+                _ => unreachable!(),
+            }
+            fs::create_dir_all(&store.launch.cwd).unwrap();
+            let launch = store.launch.clone();
+            ensure_agy_trust(&mut store, &launch);
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
     }
 
     fn start_native_args(fake: &Fake) -> Vec<String> {
@@ -6641,7 +6768,9 @@ mod tests {
 
     #[test]
     fn an_agy_trust_dialog_sends_no_keys_and_does_not_deliver() {
-        let (_sandbox, mut store, mut fake) = agy_fixture();
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        let root = fs::canonicalize(&store.launch.project_root).unwrap();
+        seed_agy_settings(&sandbox, json!([root]));
         fake.banner = Some(AGY_TRUST);
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(is_trust_dialog(&error), "{error}");

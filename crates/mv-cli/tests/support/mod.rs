@@ -7,6 +7,13 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+#[path = "../../../../tests/support/manifest_dir.rs"]
+mod manifest_dir_helper;
+
+pub fn manifest_dir() -> PathBuf {
+    manifest_dir_helper::resolve(env!("CARGO_MANIFEST_DIR"))
+}
+
 // Cargo does not refresh another package's executable for `cargo test -p
 // mv-cli`. Build the repository's fake once, using Cargo's artifact path rather
 // than assuming target/debug (custom target directories are supported).
@@ -23,7 +30,7 @@ fn fake_binary() -> &'static Path {
                 "--locked",
                 "--message-format=json",
             ])
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .current_dir(manifest_dir().join("../.."))
             .output()
             .expect("build repository fake-herdr");
         assert_code(&output, 0);

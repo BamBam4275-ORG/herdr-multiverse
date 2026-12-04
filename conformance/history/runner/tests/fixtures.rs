@@ -7,12 +7,14 @@
 //! envelope era, unsanctioned task files, a non-terminal status), fails
 //! this test.
 
-use std::path::PathBuf;
+#[path = "../../../../tests/support/manifest_dir.rs"]
+mod manifest_dir;
+
 use std::process::Command;
 
 #[test]
 fn fixtures_produce_exactly_their_planted_findings() {
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+    let fixtures = manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let output = Command::new(env!("CARGO_BIN_EXE_mv-history-runner"))
         .arg(&fixtures)
         .arg(fixtures.join("fleet-tolerant"))
@@ -99,7 +101,8 @@ fn fixtures_produce_exactly_their_planted_findings() {
 
 #[test]
 fn optional_fleet_fields_produce_zero_findings() {
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/fleet-tolerant");
+    let fixtures =
+        manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../fixtures/fleet-tolerant");
     let output = Command::new(env!("CARGO_BIN_EXE_mv-history-runner"))
         .arg(&fixtures)
         .output()
