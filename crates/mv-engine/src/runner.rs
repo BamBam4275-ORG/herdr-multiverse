@@ -708,9 +708,12 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
 /// resolved, so the override is computed here rather than at `prepare`
 /// time, when the worktree the override describes may not exist yet.
 /// `launch.task_id` is passed so a reader dispatch can write
-/// `.multiverse/tasks/<task-id>` without a whole-root `write`. Appended
-/// after whatever `prepare` already put in `native_args`, the same order
-/// Python's `[*agent_args, "-c", permissions]` uses.
+/// `.multiverse/tasks/<task-id>` without a whole-root `write`. The
+/// writable gitdir and branch ref come from the target worktree (`git
+/// rev-parse --git-dir` / `git symbolic-ref HEAD`), not from that id, so
+/// a `dispatch --into` round can still commit (card `20261204-b-50ab0a`).
+/// Appended after whatever `prepare` already put in `native_args`, the
+/// same order Python's `[*agent_args, "-c", permissions]` uses.
 ///
 /// Card `20261122-b-4971ad` plus card `20261122-b-a8b112`: `native_args`
 /// always selects `-c default_permissions="fleet"`. Codex refuses an
@@ -4566,6 +4569,103 @@ mod tests {
         // override too — unlike the earlier `record_dispatch` snapshot,
         // taken before this override is computed and so never sees it.
         assert_eq!(tail, task.launch.native_args.as_slice());
+    }
+
+    /// Card `20261204-b-50ab0a`: an `--into` dispatch's new task id is
+    /// not the target lane's worktree or branch. The rendered fleet
+    /// profile still grants that lane's gitdir and checked-out branch
+    /// ref, and denies a sibling lane's gitdir. Fake Herdr only.
+    #[test]
+    fn into_dispatch_codex_profile_grants_the_target_lane_git_paths() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let project_root = store.launch.project_root.clone();
+        let owner = "20261102-builder-owner01";
+        let sibling = "20261102-builder-other01";
+        let worktrees = project_root.join(".multiverse").join("worktrees");
+        let lane = worktrees.join(owner);
+        store.launch.cwd = lane.clone();
+        store.launch.native_args = argv::native_args("test-model", "codex", Some("high"), &lane);
+        assert_ne!(store.launch.task_id, owner);
+
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&project_root, &["init", "-q"]);
+        git(
+            &project_root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        for (name, dest) in [(owner, &lane), (sibling, &worktrees.join(sibling))] {
+            git(
+                &project_root,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("multiverse/{name}"),
+                    dest.to_str().unwrap(),
+                ],
+            );
+        }
+
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+
+        let start = &fake.called("agent", "start")[0].argv;
+        let boundary = start.iter().position(|s| s == "--").unwrap();
+        let tail = &start[boundary + 1..];
+        let table = tail
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("permissions.fleet.filesystem="))
+            .map(|w| w[1].as_str())
+            .unwrap_or_else(|| panic!("missing filesystem table in {tail:?}"));
+
+        let common = project_root.canonicalize().unwrap().join(".git");
+        let own_gitdir = common.join("worktrees").join(owner);
+        let other_gitdir = common.join("worktrees").join(sibling);
+        let own_ref = common.join("refs/heads/multiverse").join(owner);
+        let other_ref = common.join("refs/heads/multiverse").join(sibling);
+        let new_id_ref = common
+            .join("refs/heads/multiverse")
+            .join(&store.launch.task_id);
+        assert!(
+            table.contains(&format!("\"{}\"=\"write\"", own_gitdir.display())),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("\"{}\"=\"write\"", own_ref.display())),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("\"{}\"=\"deny\"", other_gitdir.display())),
+            "{table}"
+        );
+        assert!(
+            !table.contains(&format!("\"{}\"=\"write\"", other_ref.display())),
+            "{table}"
+        );
+        assert!(
+            !table.contains(&format!("\"{}\"=\"write\"", new_id_ref.display())),
+            "{table}"
+        );
     }
 
     /// Card `20261122-b-a8b112`: `native_args` always selects

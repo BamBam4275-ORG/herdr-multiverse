@@ -27,13 +27,13 @@ in sync with the release matrix and `herdr-plugin.toml`'s supported platforms.
 Replace `vX.Y.Z` with a published tag:
 
 ```sh
-herdr plugin install BamBam4275/herdr-multiverse --ref vX.Y.Z --yes
+herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes
 ```
 
 The build hook, `scripts/bootstrap-plugin.sh`, derives the checkout from
 its own script path. It reuses a matching `bin/multiverse`, otherwise
 fetches `multiverse-<target-triple>.tar.gz` and `SHA256SUMS` from that tag's
-[GitHub Release](https://github.com/BamBam4275/herdr-multiverse/releases).
+[GitHub Release](https://github.com/BamBam4275-ORG/herdr-multiverse/releases).
 It verifies SHA-256 before extracting. When `gh` is on PATH and the
 download is the default GitHub Release (no `MULTIVERSE_RELEASE_BASE_URL`),
 the hook then runs `gh attestation verify`. Checksums already passed, so
@@ -103,8 +103,27 @@ this lane verifies the documented 0.9.5 contract, not every earlier release.
 herdr plugin list --plugin multiverse --json
 herdr plugin action list --plugin multiverse
 herdr plugin action invoke multiverse-doctor --plugin multiverse
+herdr plugin action invoke multiverse-dashboard --plugin multiverse
 herdr plugin pane open --plugin multiverse --entrypoint dashboard
 ```
+
+`multiverse-dashboard` ("Multiverse: Open live board") focuses a live
+dashboard pane already open in the current workspace, or elsewhere in this
+session, and opens the `dashboard` pane if none is open. It never closes or
+kills a pane. Bind it in your own Herdr config (`~/.config/herdr/config.toml`
+or wherever you keep it) — do not put this in a project repo:
+
+```toml
+[[keys.command]]
+key = "prefix+d"
+type = "plugin_action"
+command = "multiverse.multiverse-dashboard"
+description = "open live Multiverse board"
+```
+
+The `type = "plugin_action"` / `command = "<plugin-id>.<action-id>"` shape is
+the one in [Herdr's plugin keybindings docs](https://herdr.dev/docs/plugins/).
+Reload with `herdr server reload-config` after pasting.
 
 The report actions (`doctor`, `check`, `accounts`, `tasks`, `board`,
 `workers`) and dashboard set `MULTIVERSE_READ_ONLY=1`. Once built, reports
@@ -136,7 +155,9 @@ refuses to overwrite anything already at the destination unless run with
 
 The manifest omits automatic startup/event/link hooks and quota-consuming
 `dispatch`/`council` shortcuts. Other CLI reports remain CLI-only to keep the
-action menu small. Opening the dashboard is an explicit operation.
+action menu small. Opening the dashboard is an explicit operation (the
+`multiverse-dashboard` action, or `plugin pane open` on the `dashboard`
+entrypoint).
 
 ## Local development
 
@@ -215,16 +236,16 @@ you to a newer release. To upgrade, look up the latest tag and reinstall
 with it. With the GitHub CLI:
 
 ```sh
-TAG=$(gh release view -R BamBam4275/herdr-multiverse --json tagName -q .tagName)
+TAG=$(gh release view -R BamBam4275-ORG/herdr-multiverse --json tagName -q .tagName)
 echo "$TAG"
 ```
 
 Without `gh`, read the newest tag from the
-[releases page](https://github.com/BamBam4275/herdr-multiverse/releases),
+[releases page](https://github.com/BamBam4275-ORG/herdr-multiverse/releases),
 or list the repository's release tags and keep the highest one:
 
 ```sh
-TAG=$(git ls-remote --tags --refs https://github.com/BamBam4275/herdr-multiverse.git 'v*' |
+TAG=$(git ls-remote --tags --refs https://github.com/BamBam4275-ORG/herdr-multiverse.git 'v*' |
   sed -n 's|.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' |
   sort -t . -k 1.2,1n -k 2,2n -k 3,3n | tail -n 1)
 echo "$TAG"
@@ -236,7 +257,7 @@ the release archive, wait for that tag to appear on the releases page
 before retrying. Reinstall from that tag, then check the version:
 
 ```sh
-herdr plugin install BamBam4275/herdr-multiverse --ref "$TAG" --yes
+herdr plugin install BamBam4275-ORG/herdr-multiverse --ref "$TAG" --yes
 multiverse --version
 ```
 

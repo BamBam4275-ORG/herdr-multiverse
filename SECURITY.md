@@ -18,14 +18,14 @@ Please **do not** open a public issue for a security vulnerability.
 Report it privately through GitHub's
 [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability):
 
-1. Go to the [Security tab](https://github.com/BamBam4275/herdr-multiverse/security)
+1. Go to the [Security tab](https://github.com/BamBam4275-ORG/herdr-multiverse/security)
    of this repository.
 2. Select **Report a vulnerability**.
 3. Fill in as much detail as you can: affected version, the action or
    command involved, reproduction steps, and the observed impact.
 
 If private vulnerability reporting is unavailable to you, open a
-[GitHub Security Advisory](https://github.com/BamBam4275/herdr-multiverse/security/advisories/new)
+[GitHub Security Advisory](https://github.com/BamBam4275-ORG/herdr-multiverse/security/advisories/new)
 draft instead, or contact the maintainer, [@BamBam4275](https://github.com/BamBam4275),
 through their GitHub profile.
 

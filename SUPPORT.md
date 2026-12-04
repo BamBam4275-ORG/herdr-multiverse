@@ -5,10 +5,10 @@ implementation to Rust. Here's where to get help.
 
 ## Questions and usage help
 
-- Search [existing issues](https://github.com/BamBam4275/herdr-multiverse/issues)
+- Search [existing issues](https://github.com/BamBam4275-ORG/herdr-multiverse/issues)
   first — your question may already be answered.
 - If this repository has
-  [Discussions](https://github.com/BamBam4275/herdr-multiverse/discussions)
+  [Discussions](https://github.com/BamBam4275-ORG/herdr-multiverse/discussions)
   enabled, ask there for general usage questions.
 - Otherwise, open an issue using the
   [feature request](.github/ISSUE_TEMPLATE/feature_request.yml) or

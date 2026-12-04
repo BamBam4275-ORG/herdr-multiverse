@@ -16,7 +16,7 @@ body:
         data from other tools.
 
         For a security vulnerability, do not use this form — follow the
-        process in [SECURITY.md](https://github.com/BamBam4275/herdr-multiverse/blob/main/SECURITY.md)
+        process in [SECURITY.md](https://github.com/BamBam4275-ORG/herdr-multiverse/blob/main/SECURITY.md)
         instead.
 
   - type: textarea

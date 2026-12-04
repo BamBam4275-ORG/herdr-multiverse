@@ -127,7 +127,7 @@ platform support, and troubleshooting. In outline, install the plugin
 through Herdr — replace `vX.Y.Z` with a published tag:
 
 ```sh
-herdr plugin install BamBam4275/herdr-multiverse --ref vX.Y.Z --yes
+herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes
 ```
 
 or link a local checkout for development:

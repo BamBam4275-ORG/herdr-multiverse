@@ -149,6 +149,11 @@ that wrapper.
 
 ## Run the full suite once
 
+When cargo or a test suite will run on a shared build host, follow the
+granted `remote-builds` skill: caps as defaults (`CARGO_BUILD_JOBS` ≤ 4,
+`RUST_TEST_THREADS` ≤ 4, `systemd-run --user --scope -p MemoryMax=4G`), one
+heavy job behind a lock, no detach, no broad kill.
+
 On 2026-10-11 two hub lanes spent 20-30 minutes re-running the full test
 suite, single-threaded, while waiting on monitors, and needed a prompt from
 the nexus to finish.

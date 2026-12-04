@@ -7,7 +7,7 @@ in the right place.
 
 ## Before you start
 
-- Check [open issues](https://github.com/BamBam4275/herdr-multiverse/issues)
+- Check [open issues](https://github.com/BamBam4275-ORG/herdr-multiverse/issues)
   and pull requests for related work.
 - For anything larger than a small fix, open an issue first using the
   [feature request template](.github/ISSUE_TEMPLATE/feature_request.yml) so
@@ -23,7 +23,7 @@ in the right place.
 2. Clone the repository and build it:
 
    ```sh
-   git clone https://github.com/BamBam4275/herdr-multiverse.git
+   git clone https://github.com/BamBam4275-ORG/herdr-multiverse.git
    cd herdr-multiverse
    cargo build
    ```

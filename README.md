@@ -1,7 +1,7 @@
 # Herdr Multiverse
 
-[![CI](https://github.com/BamBam4275/herdr-multiverse/actions/workflows/ci.yml/badge.svg)](https://github.com/BamBam4275/herdr-multiverse/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/BamBam4275/herdr-multiverse?include_prereleases&sort=semver)](https://github.com/BamBam4275/herdr-multiverse/releases)
+[![CI](https://github.com/BamBam4275-ORG/herdr-multiverse/actions/workflows/ci.yml/badge.svg)](https://github.com/BamBam4275-ORG/herdr-multiverse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/BamBam4275-ORG/herdr-multiverse?include_prereleases&sort=semver)](https://github.com/BamBam4275-ORG/herdr-multiverse/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![MSRV: stable, see Cargo.toml](https://img.shields.io/badge/MSRV-stable-blue.svg)](CONTRIBUTING.md#msrv-policy)
 
@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.22`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.23`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -158,7 +158,7 @@ prebuilt, checksummed release binary — no Rust toolchain required. Replace
 need:
 
 ```sh
-herdr plugin install BamBam4275/herdr-multiverse --ref vX.Y.Z --yes
+herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes
 ```
 
 `herdr plugin update` keeps re-fetching the tag you installed. To move to

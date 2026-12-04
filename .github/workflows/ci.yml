@@ -18,6 +18,7 @@ env:
 jobs:
   fmt:
     name: fmt (${{ matrix.os }})
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +34,7 @@ jobs:
 
   clippy:
     name: clippy (${{ matrix.os }})
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +51,7 @@ jobs:
 
   rustdoc:
     name: rustdoc
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,6 +63,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +79,7 @@ jobs:
 
   release-build:
     name: release build (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +99,7 @@ jobs:
 
   msrv:
     name: MSRV
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,6 +115,7 @@ jobs:
 
   deny:
     name: cargo-deny
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,6 +125,7 @@ jobs:
 
   private-names:
     name: private names
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,6 +133,7 @@ jobs:
 
   secrets:
     name: secrets scan
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

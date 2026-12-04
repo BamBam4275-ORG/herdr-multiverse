@@ -32,7 +32,7 @@ impl Skill {
     }
 }
 
-/// The nine skills, ported from `skills.py:87-124`.
+/// The ten skills, ported from `skills.py:87-124` plus later grants.
 pub const SKILLS: &[Skill] = &[
     Skill {
         name: "codemap",
@@ -69,6 +69,10 @@ pub const SKILLS: &[Skill] = &[
     Skill {
         name: "docker",
         purpose: "Start and clean up temporary Docker containers without touching production.",
+    },
+    Skill {
+        name: "remote-builds",
+        purpose: "Run cargo and test suites on a shared build host under caps, a lock, and kill-discipline.",
     },
 ];
 
@@ -272,6 +276,7 @@ mod tests {
                 "deepwork",
                 "docker",
                 "multiverse",
+                "remote-builds",
                 "simplify",
                 "verification-planning",
                 "worktrees",
@@ -499,5 +504,26 @@ mod tests {
         let body = playbook_from("worktrees", &Source::Embedded).unwrap();
         assert!(body.contains("--prune --dry-run"));
         assert!(body.contains("PREDICT THE SPLIT"));
+    }
+
+    #[test]
+    fn remote_builds_skill_caps_lock_and_kill_discipline() {
+        let body = playbook_from("remote-builds", &Source::Embedded).unwrap();
+        assert!(body.contains("CARGO_BUILD_JOBS"));
+        assert!(body.contains("RUST_TEST_THREADS"));
+        assert!(body.contains("systemd-run --user --scope -p MemoryMax=4G"));
+        assert!(body.contains("multiverse-heavy.lock"));
+        assert!(body.contains("kill -u"));
+        assert!(body.contains("pkill -u"));
+        assert!(body.contains("pkill -f"));
+        assert!(body.contains("loginctl"));
+        assert!(body.contains("wsl"));
+        assert!(body.contains("sudo"));
+        assert!(body.contains("sleep infinity"));
+        assert!(body.contains("nohup"));
+        assert!(body.contains("kill only your own tracked child or its own process"));
+        assert!(body.contains("never by name, pattern or user"));
+        assert!(body.contains("docker run --rm --memory 4g --pids-limit 4096"));
+        assert!(body.contains("Never name the host in the repo"));
     }
 }

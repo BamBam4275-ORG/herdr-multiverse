@@ -11,22 +11,22 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.22"
+version = "0.1.23"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/BamBam4275/herdr-multiverse"
+repository = "https://github.com/BamBam4275-ORG/herdr-multiverse"
 description = "A single Rust binary that coordinates Claude, Codex, and Grok through isolated Herdr worktrees."
 keywords = ["herdr-plugin", "cli", "agent-orchestration", "git-worktree", "multi-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-mv-core = { path = "crates/mv-core", version = "0.1.22" }
-mv-config = { path = "crates/mv-config", version = "0.1.22" }
-mv-herdr = { path = "crates/mv-herdr", version = "0.1.22" }
-mv-state = { path = "crates/mv-state", version = "0.1.22" }
-mv-engine = { path = "crates/mv-engine", version = "0.1.22" }
-mv-board = { path = "crates/mv-board", version = "0.1.22" }
+mv-core = { path = "crates/mv-core", version = "0.1.23" }
+mv-config = { path = "crates/mv-config", version = "0.1.23" }
+mv-herdr = { path = "crates/mv-herdr", version = "0.1.23" }
+mv-state = { path = "crates/mv-state", version = "0.1.23" }
+mv-engine = { path = "crates/mv-engine", version = "0.1.23" }
+mv-board = { path = "crates/mv-board", version = "0.1.23" }
 
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

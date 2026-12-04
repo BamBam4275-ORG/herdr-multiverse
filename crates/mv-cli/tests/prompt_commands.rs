@@ -102,27 +102,27 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-scout.md:138, prompts/role-builder.md:200",
+            source: "prompts/role-scout.md:138, prompts/role-builder.md:205",
             expect: "multiverse notify",
             args: s(&["notify"]),
         },
         Case {
-            source: "prompts/role-critic.md:41,106; prompts/role-nexus.md:253,445",
+            source: "prompts/role-critic.md:41,106; prompts/role-nexus.md:262,454",
             expect: "multiverse sweep",
             args: s(&["sweep"]),
         },
         Case {
-            source: "prompts/role-nexus.md:126,252",
+            source: "prompts/role-nexus.md:135,261",
             expect: "multiverse board",
             args: s(&["board"]),
         },
         Case {
-            source: "prompts/role-nexus.md:209",
+            source: "prompts/role-nexus.md:218",
             expect: "multiverse board --limit 200",
             args: s(&["board", "--limit", "200"]),
         },
         Case {
-            source: "prompts/role-nexus.md:140",
+            source: "prompts/role-nexus.md:149",
             expect: "multiverse workers",
             args: s(&["workers"]),
         },
@@ -130,12 +130,12 @@ fn cases(project: &str) -> Vec<Case> {
             // Prose names the flag mid-sentence ("correct the record with
             // `multiverse tasks --supersede`, naming the duplicate"); the
             // value it elides is filled in here.
-            source: "prompts/role-nexus.md:186",
+            source: "prompts/role-nexus.md:195",
             expect: "multiverse tasks --supersede",
             args: s(&["tasks", "--supersede", "20261101-fixer-aaaaaa"]),
         },
         Case {
-            source: "prompts/role-nexus.md:192",
+            source: "prompts/role-nexus.md:201",
             expect: "multiverse tasks --acknowledge",
             args: s(&["tasks", "--acknowledge", "20261101-fixer-bbbbbb"]),
         },
@@ -143,12 +143,12 @@ fn cases(project: &str) -> Vec<Case> {
             // `--help` is clap's own flag, not one this crate defines;
             // the expected outcome is `DisplayHelp` (exit 0), asserted
             // specially below rather than via `USAGE_ERROR_MARKER`.
-            source: "prompts/role-nexus.md:246",
+            source: "prompts/role-nexus.md:255",
             expect: "multiverse activity inbox --help",
             args: s(&["activity", "inbox", "--help"]),
         },
         Case {
-            source: "prompts/role-nexus.md:234-235,257",
+            source: "prompts/role-nexus.md:243-244,266",
             expect: "multiverse activity inbox",
             args: s(&["activity", "inbox"]),
         },
@@ -159,7 +159,7 @@ fn cases(project: &str) -> Vec<Case> {
             // pair plus `--recommend` index the surrounding prose (same
             // file, lines 359-373) teaches every menu needs, are filled
             // in here.
-            source: "prompts/role-nexus.md:404",
+            source: "prompts/role-nexus.md:413",
             expect: "multiverse backlog ask",
             args: s(&[
                 "backlog",
@@ -174,12 +174,12 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-nexus.md:438",
+            source: "prompts/role-nexus.md:447",
             expect: "multiverse activity reply SEQ",
             args: s(&["activity", "reply", "42", "Placeholder reply text"]),
         },
         Case {
-            source: "prompts/role-nexus.md:449",
+            source: "prompts/role-nexus.md:458",
             expect: "PROJECT#SEQ",
             args: s(&[
                 "activity",
@@ -189,22 +189,22 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-nexus.md:458",
+            source: "prompts/role-nexus.md:467",
             expect: "multiverse activity show SEQ",
             args: s(&["activity", "show", "42"]),
         },
         Case {
-            source: "prompts/role-nexus.md:458",
+            source: "prompts/role-nexus.md:467",
             expect: "multiverse activity show SEQ",
             args: s(&["activity", "show", "multiverse#42"]),
         },
         Case {
-            source: "prompts/role-nexus.md:517",
+            source: "prompts/role-nexus.md:526",
             expect: "multiverse presence",
             args: s(&["presence"]),
         },
         Case {
-            source: "prompts/role-nexus.md:418-419,523",
+            source: "prompts/role-nexus.md:427-428,532",
             expect: "multiverse activity send multiverse",
             args: s(&["activity", "send", "multiverse", "Placeholder message text"]),
         },
@@ -213,7 +213,7 @@ fn cases(project: &str) -> Vec<Case> {
             // the flag this task's notify-hook warning now hangs off of
             // (card `20261115-b-51cb75`); `PROJECT`/`"..."` are filled in
             // the same way the plain-send case above fills them.
-            source: "prompts/role-nexus.md:425-426",
+            source: "prompts/role-nexus.md:434-435",
             expect: "multiverse activity send PROJECT",
             args: s(&[
                 "activity",
@@ -224,17 +224,17 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-nexus.md:713,744",
+            source: "prompts/role-nexus.md:730,761",
             expect: "multiverse review-policy",
             args: s(&["review-policy"]),
         },
         Case {
-            source: "prompts/role-nexus.md:749",
+            source: "prompts/role-nexus.md:766",
             expect: "multiverse review-policy --lane",
             args: s(&["review-policy", "--lane", "20261101-fixer-cccccc"]),
         },
         Case {
-            source: "prompts/role-nexus.md:847",
+            source: "prompts/role-nexus.md:864",
             expect: "multiverse stop",
             args: s(&["stop"]),
         },
@@ -242,22 +242,22 @@ fn cases(project: &str) -> Vec<Case> {
             // "Reclaim a finished lane with `multiverse worktrees
             // --prune`" names the flag, not the path argument every real
             // invocation needs; filled in with this sandbox's own project.
-            source: "prompts/role-nexus.md:852, prompts/skills/worktrees.md:37",
+            source: "prompts/role-nexus.md:869, prompts/skills/worktrees.md:37",
             expect: "multiverse worktrees <path> --prune",
             args: s(&["worktrees", project, "--prune"]),
         },
         Case {
-            source: "prompts/role-nexus.md:889, prompts/skills/worktrees.md:74",
+            source: "prompts/role-nexus.md:906, prompts/skills/worktrees.md:74",
             expect: "multiverse worktrees <path>",
             args: s(&["worktrees", project]),
         },
         Case {
-            source: "prompts/role-nexus.md:891",
+            source: "prompts/role-nexus.md:908",
             expect: "multiverse worktrees <path> --restore",
             args: s(&["worktrees", project, "--restore", "20261101-fixer-dddddd"]),
         },
         Case {
-            source: "prompts/role-nexus.md:899",
+            source: "prompts/role-nexus.md:916",
             expect: "multiverse worktrees <path> --prune --dry-run",
             args: s(&["worktrees", project, "--prune", "--dry-run"]),
         },
@@ -266,7 +266,7 @@ fn cases(project: &str) -> Vec<Case> {
             // --merge <task>`" (and the merge-step parenthetical at 799)
             // names the flag and the task; the path is filled in with
             // this sandbox's own project, matching the --prune case.
-            source: "prompts/role-nexus.md:862,916",
+            source: "prompts/role-nexus.md:879,933",
             expect: "worktrees <path> --merge <task>",
             args: s(&["worktrees", project, "--merge", "20261101-fixer-eeeeee"]),
         },
@@ -317,12 +317,12 @@ fn cases(project: &str) -> Vec<Case> {
             // mention is itself a dry-run instruction, so this fills in
             // the one flag needed to make the fragment safe to execute,
             // the same way other cases above fill in an elided value.
-            source: "prompts/role-nexus.md:1014, prompts/role-nexus-home.md:102",
+            source: "prompts/role-nexus.md:1031, prompts/role-nexus-home.md:102",
             expect: "multiverse down",
             args: s(&["down", "--dry-run"]),
         },
         Case {
-            source: "prompts/role-nexus.md:1032, prompts/role-nexus-home.md:113",
+            source: "prompts/role-nexus.md:1049, prompts/role-nexus-home.md:113",
             expect: "multiverse up",
             args: s(&["up", "--dry-run"]),
         },

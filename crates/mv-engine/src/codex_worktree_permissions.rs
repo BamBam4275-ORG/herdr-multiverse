@@ -94,8 +94,11 @@
 //! cannot by itself permit a commit from a writer lane. The common dir
 //! is `read` (card `20261124-b-8e8bb8`): only `objects`, the lane's
 //! private gitdir, and its task branch's loose ref/reflog and lock files
-//! get `write`. The branch must be `refs/heads/multiverse/<task_id>` at
-//! launch; a reader or a mismatched/detached branch gets no shared ref
+//! get `write`. The branch is the worktree's checked-out
+//! `refs/heads/multiverse/*` ref (`git symbolic-ref HEAD`), so a
+//! `dispatch --into` round whose new task id is not the lane name still
+//! gets that lane's ref (card `20261204-b-50ab0a`). A reader, a detached
+//! HEAD, or a branch outside `refs/heads/multiverse/` gets no shared ref
 //! writes. Other refs, the main checkout's HEAD/index/reflog, and
 //! `packed-refs` stay readable but cannot be rewritten. Complement globs
 //! deny descendants of each granted ref/reflog file, preventing a lane
@@ -297,6 +300,27 @@ fn git_rev_parse(worktree: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The worktree's checked-out `refs/heads/multiverse/*` branch, or `None`
+/// when HEAD is detached, missing, or names any other ref. Never derived
+/// from the dispatch's task id: a `dispatch --into` round keeps the
+/// target lane's branch.
+fn git_head_branch(worktree: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .arg("symbolic-ref")
+        .arg("--quiet")
+        .arg("HEAD")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    const PREFIX: &str = "refs/heads/multiverse/";
+    (name.starts_with(PREFIX) && name.len() > PREFIX.len()).then_some(name)
 }
 
 /// The worktree's common and private gitdirs, or `None` outside a repo.
@@ -649,13 +673,10 @@ fn permissions_table(
             // gitdirs. Only this worktree's private metadata is writable.
             granted.push(lane_gitdir.clone());
             granted.push(common_dir.join("objects"));
-            let expected_ref = format!("refs/heads/multiverse/{task_id}");
-            if git_rev_parse(worktree, &["--symbolic-full-name", "HEAD"]).as_deref()
-                == Some(expected_ref.as_str())
-            {
+            if let Some(head_ref) = git_head_branch(worktree) {
                 for prefix in ["", "logs/"] {
                     for suffix in ["", ".lock"] {
-                        let file = common_dir.join(format!("{prefix}{expected_ref}{suffix}"));
+                        let file = common_dir.join(format!("{prefix}{head_ref}{suffix}"));
                         git_file_denies.extend(git_file_descendant_denies(&file));
                         granted.push(file);
                     }
@@ -1496,8 +1517,16 @@ mod tests {
             .unwrap();
         let entries = parse(&permissions);
 
+        // Sibling denies at a `{` level are listed exactly. The only
+        // remaining globs are descendant denies under the checked-out
+        // branch ref, which this table now grants even when the task
+        // id is not the lane name (card `20261204-b-50ab0a`).
         assert!(
-            entries.iter().all(|(key, _)| !is_glob(key)),
+            entries
+                .iter()
+                .filter(|(key, _)| is_glob(key))
+                .all(|(key, _)| key.contains("/refs/heads/multiverse/")
+                    || key.contains("/logs/refs/heads/multiverse/")),
             "{permissions}"
         );
         for listed in [code_root.join("sibling"), worktrees.join("other")] {
@@ -1701,6 +1730,69 @@ mod tests {
             .iter()
             .filter(|(_, access)| access != "deny")
             .all(|(key, _)| !has_codex_glob_metachar(key)));
+    }
+
+    /// Card `20261204-b-50ab0a`: a `dispatch --into` round's new task id
+    /// is not the target lane's worktree name or branch. The profile
+    /// grants that lane's private gitdir, its HEAD, and its checked-out
+    /// `refs/heads/multiverse/<lane>` ref, and still denies a sibling
+    /// lane's gitdir and refs. Deriving the writable ref from
+    /// `refs/heads/multiverse/{task_id}` instead of `git symbolic-ref
+    /// HEAD` fails this test.
+    #[test]
+    fn into_round_grants_the_target_lanes_gitdir_and_branch() {
+        let code = tempfile::tempdir().unwrap();
+        let project = code.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        let owner = "20261102-builder-owner01";
+        add_worktrees(&project, &worktrees, &[owner, "other"]);
+        let lane = worktrees.join(owner);
+        assert_ne!(owner, TASK);
+
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+        let common = project.canonicalize().unwrap().join(".git");
+        let own_gitdir = common.join("worktrees").join(owner);
+        let other_gitdir = common.join("worktrees").join("other");
+
+        assert_eq!(
+            effective(&entries, &own_gitdir).as_deref(),
+            Some("write"),
+            "{permissions}"
+        );
+        assert_eq!(
+            effective(&entries, &own_gitdir.join("HEAD")).as_deref(),
+            Some("write"),
+            "{permissions}"
+        );
+        assert_eq!(
+            access(&entries, &other_gitdir).as_deref(),
+            Some("deny"),
+            "{permissions}"
+        );
+
+        for prefix in ["refs/heads", "logs/refs/heads"] {
+            let own = common.join(prefix).join("multiverse").join(owner);
+            for writable in [own.clone(), own.with_extension("lock")] {
+                assert_eq!(
+                    effective(&entries, &writable).as_deref(),
+                    Some("write"),
+                    "{writable:?} in {permissions}"
+                );
+            }
+            for name in ["other", TASK] {
+                let other = common.join(prefix).join("multiverse").join(name);
+                assert_eq!(
+                    effective(&entries, &other).as_deref(),
+                    Some("read"),
+                    "{other:?} in {permissions}"
+                );
+            }
+        }
     }
 
     #[test]

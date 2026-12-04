@@ -9,6 +9,34 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-04
+
+### Added
+
+- Plugin: `multiverse-dashboard` action ("Multiverse: Open live board")
+  focuses an already-open live board pane in the current workspace or
+  session, or opens the `dashboard` pane if none is open. Example
+  keybinding is in `docs/install.md`.
+
+### Changed
+
+- CI and packaging: added explicit `timeout-minutes` to every job in
+  `.github/workflows/ci.yml`, `conformance.yml`, and `release.yml`, and
+  repointed tracked repository references to
+  `BamBam4275-ORG/herdr-multiverse` (including `Cargo.toml`'s `repository`
+  field and `scripts/bootstrap-plugin.sh`).
+- Prompts: new `remote-builds` skill for capped cargo/test runs on a
+  shared build host; Builder points at it from the suite section. Nexus
+  reads every live lane before answering an incident, and names producer
+  plus consumer (or files plus direct call sites) on a data-path brief.
+
+### Fixed
+
+- Codex: a `dispatch --into` round's fleet permission profile grants the
+  target lane's private gitdir and checked-out `refs/heads/multiverse/<lane>`
+  ref, rather than a ref named after the new task id, so Codex can commit
+  on a fix round.
+
 ## [0.1.22] - 2026-12-04
 
 ### Added
@@ -1983,6 +2011,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.23]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.23
 [0.1.22]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.22
 [0.1.21]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.21
 [0.1.20]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.20

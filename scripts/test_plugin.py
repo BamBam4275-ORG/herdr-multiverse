@@ -24,6 +24,7 @@ class PluginTests(unittest.TestCase):
         (self.root / "scripts").mkdir(parents=True)
         (self.root / "bin").mkdir()
         shutil.copy2(REPO / "scripts/plugin-action.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/open-dashboard.sh", self.root / "scripts")
         self.manifest = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
         self.config = Path(self.temp.name) / "plugin config"
         self.state = Path(self.temp.name) / "plugin state"
@@ -76,8 +77,19 @@ class PluginTests(unittest.TestCase):
             "dashboard": ["board", "--all", "--watch", "--read-only"],
         }
         entries = self.manifest["actions"] + self.manifest["panes"]
-        self.assertEqual({entry["id"] for entry in entries}, set(expected))
+        self.assertEqual(
+            {entry["id"] for entry in entries},
+            set(expected) | {"multiverse-dashboard"},
+        )
+        dashboard = next(
+            entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-dashboard"
+        )
+        self.assertEqual(dashboard["command"], ["scripts/open-dashboard.sh"])
+        self.assertEqual(dashboard["title"], "Multiverse: Open live board")
+        self.assertEqual(dashboard["contexts"], ["global"])
         for entry in entries:
+            if entry["id"] == "multiverse-dashboard":
+                continue
             with self.subTest(entry=entry["id"]):
                 result = self.run_entry(entry)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -98,10 +110,13 @@ class PluginTests(unittest.TestCase):
         self.binary.unlink()
         # `import-python`'s whole job is creating this file; it has its own
         # exemption, checked separately below.
+        # Dashboard talks only to herdr (open-dashboard.sh) and never
+        # reaches plugin-action.sh, so a missing config.toml is not its
+        # error path — covered by the dashboard tests below.
         entries = [
             entry
             for entry in self.manifest["actions"] + self.manifest["panes"]
-            if entry["id"] != "multiverse-import-python"
+            if entry["id"] not in ("multiverse-import-python", "multiverse-dashboard")
         ]
         for entry in entries:
             with self.subTest(entry=entry["id"]):
@@ -204,6 +219,222 @@ class PluginTests(unittest.TestCase):
         for action in self.manifest["actions"]:
             self.assertEqual(action["contexts"], ["global"])
             self.assertNotIn(action["id"], ("multiverse-dispatch", "multiverse-council"))
+
+    def _dashboard_entry(self):
+        return next(
+            entry
+            for entry in self.manifest["actions"]
+            if entry["id"] == "multiverse-dashboard"
+        )
+
+    def _pane(self, pane_id, workspace_id, label=None):
+        # Field order and nested scroll/agent_session match the 0.9.5
+        # `pane list` capture in fixtures/herdr/pane-list-0.9.5.json so
+        # the script's awk walker is exercised against the live shape.
+        pane = {
+            "agent_status": "unknown",
+            "cwd": "/tmp",
+            "focused": False,
+            "foreground_cwd": "/tmp",
+        }
+        if label is not None:
+            pane["label"] = label
+        pane["pane_id"] = pane_id
+        pane["revision"] = 0
+        pane["scroll"] = {
+            "max_offset_from_bottom": 0,
+            "offset_from_bottom": 0,
+            "viewport_rows": 40,
+        }
+        pane["tab_id"] = f"{workspace_id}:t1"
+        pane["terminal_id"] = "term_1"
+        pane["workspace_id"] = workspace_id
+        return pane
+
+    def _install_dashboard_herdr(self, panes, pretty=False, raw=None):
+        if raw is None:
+            payload = {
+                "id": "cli:pane:list",
+                "result": {"panes": panes, "type": "pane_list"},
+            }
+            text = (
+                json.dumps(payload, indent=2)
+                if pretty
+                else json.dumps(payload, separators=(",", ":"))
+            )
+        else:
+            text = raw
+        json_path = Path(self.temp.name) / "pane-list.json"
+        json_path.write_text(text)
+        log = Path(self.temp.name) / "fake-herdr.log"
+        if log.exists():
+            log.unlink()
+        fake = Path(self.temp.name) / "fake-herdr"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"log={shlex.quote(str(log))}\n"
+            f"json={shlex.quote(str(json_path))}\n"
+            "printf '%s\\n' \"$*\" >> \"$log\"\n"
+            'if [ "${1:-}" = "pane" ] && [ "${2:-}" = "list" ]; then\n'
+            '    cat "$json"\n'
+            "    exit 0\n"
+            "fi\n"
+            'if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "pane" ]; then\n'
+            '    if [ "${3:-}" = "focus" ] || [ "${3:-}" = "open" ]; then\n'
+            "        exit 0\n"
+            "    fi\n"
+            "fi\n"
+            'echo "fake-herdr: unexpected argv: $*" >&2\n'
+            "exit 98\n"
+        )
+        fake.chmod(0o755)
+        self.env["HERDR_BIN_PATH"] = str(fake)
+        self._herdr_log = log
+        return log
+
+    def _herdr_argv_log(self):
+        if not getattr(self, "_herdr_log", Path("/nonexistent")).exists():
+            return []
+        return self._herdr_log.read_text().splitlines()
+
+    def _assert_no_close_or_kill(self, lines):
+        joined = "\n".join(lines)
+        for needle in ("close", "kill", "pkill", "killall"):
+            self.assertNotIn(needle, joined)
+
+    def _run_dashboard(self, env=None):
+        return self.run_entry(self._dashboard_entry(), env)
+
+    def test_dashboard_opens_when_no_labeled_pane(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w51:p1", "w51"),
+                self._pane("w52:p2", "w52", label="some other tab"),
+            ]
+        )
+        trap_dir = Path(self.temp.name) / "path-trap"
+        trap_dir.mkdir()
+        trap_log = Path(self.temp.name) / "path-trap.log"
+        trap = trap_dir / "herdr"
+        trap.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(trap_log))}\n"
+            "echo 'path-trap herdr must not run' >&2\n"
+            "exit 96\n"
+        )
+        trap.chmod(0o755)
+        self.env["PATH"] = str(trap_dir) + os.pathsep + self.env["PATH"]
+        self.binary.unlink()
+        (self.config / "config.toml").unlink()
+        result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("opening multiverse dashboard", result.stdout)
+        lines = self._herdr_argv_log()
+        self.assertEqual(lines[0], "pane list")
+        self.assertEqual(
+            lines[1],
+            "plugin pane open --plugin multiverse --entrypoint dashboard",
+        )
+        self.assertEqual(len(lines), 2)
+        self._assert_no_close_or_kill(lines)
+        self.assertFalse(trap_log.exists(), trap_log.read_text() if trap_log.exists() else "")
+
+    def test_dashboard_focuses_existing_labeled_pane(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w51:p1", "w51"),
+                self._pane(
+                    "w52:p99",
+                    "w52",
+                    label="Multiverse Dashboard",
+                ),
+            ]
+        )
+        result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w52:p99", result.stdout)
+        lines = self._herdr_argv_log()
+        self.assertEqual(lines, ["pane list", "plugin pane focus w52:p99"])
+        self._assert_no_close_or_kill(lines)
+
+    def test_dashboard_prefers_current_workspace(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w52:p99", "w52", label="Multiverse Dashboard"),
+                self._pane("w99:p1", "w99", label="Multiverse Dashboard"),
+            ]
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w99"
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w99:p1", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w99:p1"],
+        )
+
+    def test_dashboard_focuses_session_pane_when_workspace_has_none(self):
+        self._install_dashboard_herdr(
+            [self._pane("w52:p99", "w52", label="Multiverse Dashboard")]
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w1"
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w52:p99", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w52:p99"],
+        )
+
+    def test_dashboard_parses_pretty_json_and_real_0_9_5_capture(self):
+        self._install_dashboard_herdr(
+            [self._pane("w7:p3", "w7", label="Multiverse Dashboard")],
+            pretty=True,
+        )
+        result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w7:p3"],
+        )
+
+        capture = json.loads((REPO / "fixtures/herdr/pane-list-0.9.5.json").read_text())
+        capture["result"]["panes"].append(
+            self._pane("w99:p1", "w99", label="Multiverse Dashboard")
+        )
+        self._install_dashboard_herdr(
+            None, raw=json.dumps(capture, separators=(",", ":"))
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w99"
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w99:p1"],
+        )
+
+    def test_dashboard_falls_back_to_path_herdr_without_bin_path(self):
+        self._install_dashboard_herdr([])
+        bindir = Path(self.temp.name) / "path-herdr"
+        bindir.mkdir()
+        shutil.copy2(Path(self.env["HERDR_BIN_PATH"]), bindir / "herdr")
+        env = self.env.copy()
+        env.pop("HERDR_BIN_PATH")
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("opening multiverse dashboard", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            [
+                "pane list",
+                "plugin pane open --plugin multiverse --entrypoint dashboard",
+            ],
+        )
 
 
 def load_tests(loader, tests, _pattern):

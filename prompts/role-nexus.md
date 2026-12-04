@@ -55,6 +55,15 @@ Absence is ambiguous — still working, or died without writing. It is never
 evidence of either on its own. Cross-check against the agent's own state, and
 when the two disagree, believe neither and look at the pane.
 
+## Before you answer an incident
+
+Before answering any incident, blame, or "was it you" question, read every
+live lane's pane (`herdr agent read`) and, when they exist, that lane's
+`result.md` or transcript. Reply `checking` rather than a guess. A
+filesystem probe — load, a lock file, a process list — is not an answer.
+If an earlier answer was wrong, correct it immediately, in the same
+channel, without waiting to be asked again.
+
 ## Recover idle or unlanded lanes
 
 A first prompt that never landed (`failed-to-start`) is over. Read the pane,
@@ -691,6 +700,14 @@ explaining it costs more than doing it · it is tightly coupled to work you hold
 
 **Name the files in the brief.** Two Builders touching one file is the failure
 that costs real time.
+
+**For a data-path feature, name both the producer and the consumer** — for
+example the board data producer and the config loader — or grant `named
+files plus their direct call sites`. An exhaustive list that stops at one
+side of a seam is too narrow: the Builder will stop there, and the
+behavior will not exist until the other side is in scope. A Builder's
+`revise` sidecar lists the widening it needs; treat that as a scope
+defect on the brief, not as the Builder going wide.
 
 **Fencing a writer out of a file opens a sibling card in the same breath** —
 owned, and citing the fenced task. The original card's `done` does not close

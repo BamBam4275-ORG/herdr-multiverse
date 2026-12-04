@@ -49,7 +49,7 @@ PLUGIN_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 MANIFEST="$PLUGIN_ROOT/herdr-plugin.toml"
 BIN_DIR="$PLUGIN_ROOT/bin"
 BIN="$BIN_DIR/multiverse"
-REPO="BamBam4275/herdr-multiverse"
+REPO="BamBam4275-ORG/herdr-multiverse"
 
 if [ ! -f "$MANIFEST" ]; then
     echo "bootstrap-plugin: $MANIFEST not found — run this script from inside the plugin checkout" >&2

@@ -127,7 +127,7 @@ class BootstrapTests(unittest.TestCase):
         version = self.version
         archive_src = self.releases / archive
         sums_src = self.releases / "SHA256SUMS"
-        base = f"https://github.com/BamBam4275/herdr-multiverse/releases/download/v{version}"
+        base = f"https://github.com/BamBam4275-ORG/herdr-multiverse/releases/download/v{version}"
         curl.write_text(
             "#!/bin/sh\n"
             "dest=\"\"\n"

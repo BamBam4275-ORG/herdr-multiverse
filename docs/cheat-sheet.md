@@ -11,6 +11,7 @@ list is printed at the end of `multiverse onboard`
 |---|---|---|
 | `multiverse start [<project>...] [--all]` | Opens the home workspace and each project's Nexus pane | After configuring, and after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards | Any time you want to see the state of the fleet |
+| `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the live watching board if it is already open; otherwise open it | You want the dashboard tab, not a one-shot print |
 | `multiverse workers` | Every live worker pane (project, task, age, role, seat, STATUS, outcome) plus occupancy totals. Auto-reconciles finished-but-unrecorded outcomes before printing; `--read-only` skips that write | A card looks stuck, or the fleet looks full |
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | `workers --read-only` still shows `done-unrecorded`, or you want to reconcile without listing workers |
 | `multiverse backlog list` | Open and asked cards for the project | Deciding what to do next |

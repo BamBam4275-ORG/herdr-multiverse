@@ -59,6 +59,7 @@ rendered into a brief only when granted. `*` grants all, `!name` denies one,
 | `skills/docker.md` | `docker` | Starting a short-lived, owned, auto-cleaned Docker workload |
 | `skills/multiverse.md` | `multiverse` | Inspecting or proposing changes to this Multiverse setup itself |
 | `skills/reflect.md` | `reflect` | Turning a recurring friction into a durable fix |
+| `skills/remote-builds.md` | `remote-builds` | Capped cargo/test runs on a shared build host |
 | `skills/simplify.md` | `simplify` | Behavior-preserving simplification during review |
 | `skills/verification-planning.md` | `verification-planning` | Deciding evidence before making a non-trivial change |
 | `skills/worktrees.md` | `worktrees` | Working inside, or reasoning about, a dispatched git worktree |
