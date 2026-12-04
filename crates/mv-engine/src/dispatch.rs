@@ -8,8 +8,10 @@
 //! (checked both before planning and again right before pane creation),
 //! and queue/`--wait-for-seat`. Building the brief, predicting a worktree,
 //! naming the agent, and writing the routing log are a different lane's
-//! files (`brief.rs`, `runner.rs`) — this module only decides, it never
-//! touches disk or Herdr.
+//! files (`brief.rs`, `runner.rs`) — this module only decides. The one
+//! extra disk read is [`read_quota_park`], which looks at the project's
+//! sidecar / park record / PASSDOWN the same way
+//! [`unclosed_answered_items`] already reads the backlog.
 //!
 //! [`AccountLookup`] stands in for the fleet's account/vendor/kind config
 //! (`mv-config::load::Account`/`Config`, landed) and [`RoutingLookup`] for
@@ -20,6 +22,7 @@
 //! [`HaltQuery`] are the same seam for a project's rolling 24h
 //! reviewer-dispatch count and the fleet halt file.
 
+use std::path::Path;
 use std::time::Instant;
 
 use crate::selector::{
@@ -326,6 +329,132 @@ pub fn check_halt_before_pane_creation(
     )
 }
 
+/// Per-project park record `sweep --tick` writes next to the passdown
+/// sidecar (card `20261130-b-f39dae` slice 4). Dispatch reads `resets_at`
+/// from here when the sidecar itself is only the one-line state.
+const QUOTA_PARK_FILE: &str = ".multiverse/quota-park.state";
+
+/// A project whose `.multiverse/passdown.state` is `quota-pending` or
+/// `quota-wrapped`. Fleet `pending`/`wrapped`/`up` never produce this
+/// value: those keep their current dispatch behaviour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaPark {
+    pub project: String,
+    pub state: String,
+    pub resets_at: Option<String>,
+}
+
+/// Named reason a quota-parked dispatch refusal (and its `--force`
+/// override) share: the project is quota-parked, the reset clock when
+/// the sidecar or PASSDOWN has one, and how to resume.
+fn quota_park_reason(project: &str, state: &str, resets_at: Option<&str>) -> String {
+    let (clock, resume) = match resets_at {
+        Some(at) => (
+            format!("; weekly quota resets at {at}"),
+            "Resume immediately on a backup seat (`quota_backup_accounts`) or on this seat at that reset",
+        ),
+        None => (
+            String::new(),
+            "Resume immediately on a backup seat (`quota_backup_accounts`) or on this seat once the weekly quota resets",
+        ),
+    };
+    format!(
+        "project {project} is quota-parked ({state}){clock}. {resume}; \
+         `multiverse sweep --tick` drives the resume (`multiverse timer` is the host clock)"
+    )
+}
+
+/// `--force` override line: the same named reason, printed rather than
+/// used as a refusal.
+pub fn quota_park_override_line(park: &QuotaPark) -> String {
+    format!(
+        "dispatch override: {}. Dispatching anyway because --force was given.",
+        quota_park_reason(&park.project, &park.state, park.resets_at.as_deref())
+    )
+}
+
+/// Refuse dispatch into a quota-parked project. Unlike [`check_halt`], a
+/// dry run is not exempt — `--dry-run` must report the same named
+/// refusal. `--force` overrides and returns the overridden reason for
+/// the caller to print. `Ok(None)` when the project is not parked.
+pub fn check_quota_park(
+    park: Option<&QuotaPark>,
+    force: bool,
+) -> Result<Option<String>, DispatchError> {
+    let Some(park) = park else {
+        return Ok(None);
+    };
+    if force {
+        return Ok(Some(quota_park_override_line(park)));
+    }
+    Err(DispatchError::QuotaParked {
+        project: park.project.clone(),
+        state: park.state.clone(),
+        resets_at: park.resets_at.clone(),
+    })
+}
+
+/// Read `.multiverse/passdown.state` and, when it is `quota-pending` or
+/// `quota-wrapped`, the reset clock from `.multiverse/quota-park.state`
+/// (`resets_at=`) or `.multiverse/PASSDOWN.md` (`resets_at:`). Fleet
+/// `pending`/`wrapped`/`up` (and a missing sidecar) return `Ok(None)`
+/// so they never refuse. An existing sidecar that cannot be read fails
+/// closed as [`DispatchError::QuotaParkUnreadable`].
+pub fn read_quota_park(
+    repository: &Path,
+    project: &str,
+) -> Result<Option<QuotaPark>, DispatchError> {
+    let path = repository.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(DispatchError::QuotaParkUnreadable {
+                detail: error.to_string(),
+            })
+        }
+    };
+    let state = text.trim();
+    match state {
+        "quota-pending" | "quota-wrapped" => Ok(Some(QuotaPark {
+            project: project.to_string(),
+            state: state.to_string(),
+            resets_at: read_resets_at(repository),
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// Prefer the park record's `resets_at=`, then a PASSDOWN `resets_at:`
+/// line. An empty value or the stub's `unknown` is no clock.
+fn read_resets_at(repository: &Path) -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string(repository.join(QUOTA_PARK_FILE)) {
+        for line in text.lines() {
+            if let Some(value) = line.trim().strip_prefix("resets_at=") {
+                let value = value.trim();
+                if !value.is_empty() && value != "unknown" {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(repository.join(crate::nexus_seed::PASSDOWN_FILE)).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(value) = line
+            .strip_prefix("resets_at:")
+            .or_else(|| line.strip_prefix("resets_at="))
+        else {
+            continue;
+        };
+        let value = value.trim();
+        if !value.is_empty() && value != "unknown" {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 /// Fleet/project concurrency state a capacity check needs, already
 /// resolved by the caller. The live-Herdr-listing and Herdr-lag grace
 /// counting behind `open_here`/`fleet_open`/`other_floor_gaps`
@@ -442,6 +571,11 @@ pub struct DispatchRequest<'a> {
     pub already_waited: f64,
     pub force: bool,
     pub dry_run: bool,
+    /// A quota-parked sidecar (`quota-pending`/`quota-wrapped`) already
+    /// read by the caller via [`read_quota_park`]. `None` when the
+    /// project is not quota-parked: missing sidecar, or a fleet
+    /// `pending`/`wrapped`/`up` value, none of which refuse dispatch.
+    pub quota_park: Option<QuotaPark>,
 }
 
 /// Every typed refusal [`plan_dispatch`] and its helpers can raise.
@@ -513,6 +647,24 @@ pub enum DispatchError {
     /// than guessing whether a halt is active.
     #[error("dispatch refused: could not verify fleet halt ({detail})")]
     FleetHaltUnreadable { detail: String },
+
+    /// The project is quota-parked (`quota-pending` or `quota-wrapped`)
+    /// and `--force` was not given. Unlike [`Self::FleetHaltActive`], a dry
+    /// run is not exempt: `--dry-run` must report the same named refusal.
+    #[error(
+        "dispatch refused: {}; use --force to override.",
+        quota_park_reason(.project, .state, .resets_at.as_deref())
+    )]
+    QuotaParked {
+        project: String,
+        state: String,
+        resets_at: Option<String>,
+    },
+
+    /// The project's passdown sidecar exists but could not be read, so
+    /// dispatch refuses rather than guessing whether it is quota-parked.
+    #[error("dispatch refused: could not verify quota park ({detail})")]
+    QuotaParkUnreadable { detail: String },
 
     /// Starting this batch would exceed `max_concurrent`. Led by the same
     /// `workers N/CAP` count `multiverse workers` prints (cards
@@ -667,6 +819,10 @@ pub fn plan_dispatch(
             dry_run: req.dry_run,
         },
     )?;
+    // Quota park is not exempted by dry_run: a preview must report the
+    // same named refusal a real dispatch would. `--force` overrides, and
+    // the caller (mv-cli) prints the overridden reason.
+    let _ = check_quota_park(req.quota_park.as_ref(), req.force)?;
 
     // A dry run never waits on fleet capacity, matching the seat-level
     // exemption below (`dispatch.py`'s `plan`: `False` is passed for
@@ -1284,6 +1440,227 @@ mod tests {
         assert!(matches!(err, DispatchError::FleetHaltActive { .. }));
     }
 
+    // --- quota park (card 20261130-b-f39dae slice 6) ---
+
+    fn parked(state: &str, resets_at: Option<&str>) -> QuotaPark {
+        QuotaPark {
+            project: "example".to_string(),
+            state: state.to_string(),
+            resets_at: resets_at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn quota_wrapped_refuses_with_the_named_reason_and_reset_clock() {
+        let err = check_quota_park(
+            Some(&parked("quota-wrapped", Some("2026-12-08T00:00:00Z"))),
+            false,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message
+                .starts_with("dispatch refused: project example is quota-parked (quota-wrapped)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("weekly quota resets at 2026-12-08T00:00:00Z"),
+            "{message}"
+        );
+        assert!(message.contains("quota_backup_accounts"), "{message}");
+        assert!(message.contains("sweep --tick"), "{message}");
+        assert!(message.contains("multiverse timer"), "{message}");
+        assert!(message.contains("use --force to override"), "{message}");
+        assert!(matches!(err, DispatchError::QuotaParked { .. }));
+    }
+
+    #[test]
+    fn quota_pending_refuses_the_same_way_without_a_reset_clock() {
+        let err = check_quota_park(Some(&parked("quota-pending", None)), false).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("project example is quota-parked (quota-pending)"),
+            "{message}"
+        );
+        assert!(!message.contains("resets at"), "{message}");
+        assert!(
+            message.contains("once the weekly quota resets"),
+            "{message}"
+        );
+        assert!(matches!(
+            err,
+            DispatchError::QuotaParked {
+                state, ..
+            } if state == "quota-pending"
+        ));
+    }
+
+    #[test]
+    fn force_overrides_a_quota_park_and_returns_the_reason() {
+        let note = check_quota_park(Some(&parked("quota-wrapped", Some("soon"))), true)
+            .unwrap()
+            .expect("overridden reason");
+        assert!(note.starts_with("dispatch override:"), "{note}");
+        assert!(note.contains("quota-parked (quota-wrapped)"), "{note}");
+        assert!(note.contains("resets at soon"), "{note}");
+        assert!(
+            note.contains("Dispatching anyway because --force was given"),
+            "{note}"
+        );
+        assert!(!note.contains("use --force to override"), "{note}");
+    }
+
+    #[test]
+    fn a_missing_quota_park_never_refuses() {
+        assert_eq!(check_quota_park(None, false).unwrap(), None);
+        assert_eq!(check_quota_park(None, true).unwrap(), None);
+    }
+
+    fn write_sidecar(dir: &Path, value: &str) {
+        std::fs::create_dir_all(dir.join(".multiverse")).unwrap();
+        std::fs::write(dir.join(crate::nexus_seed::PASSDOWN_STATE_FILE), value).unwrap();
+    }
+
+    #[test]
+    fn read_quota_park_only_refuses_quota_pending_and_quota_wrapped() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_quota_park(dir.path(), "example").unwrap(), None);
+
+        for fleet in ["pending", "wrapped", "up", ""] {
+            write_sidecar(dir.path(), fleet);
+            assert_eq!(
+                read_quota_park(dir.path(), "example").unwrap(),
+                None,
+                "fleet sidecar {fleet:?} must not refuse"
+            );
+        }
+
+        write_sidecar(dir.path(), "quota-wrapped\n");
+        let park = read_quota_park(dir.path(), "example")
+            .unwrap()
+            .expect("quota-wrapped");
+        assert_eq!(park.state, "quota-wrapped");
+        assert_eq!(park.project, "example");
+        assert_eq!(park.resets_at, None);
+
+        write_sidecar(dir.path(), "quota-pending");
+        let park = read_quota_park(dir.path(), "example")
+            .unwrap()
+            .expect("quota-pending");
+        assert_eq!(park.state, "quota-pending");
+    }
+
+    #[test]
+    fn read_quota_park_prefers_the_park_record_clock_then_passdown() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sidecar(dir.path(), "quota-wrapped");
+        std::fs::write(
+            dir.path().join(crate::nexus_seed::PASSDOWN_FILE),
+            "## STATE\n\nWeekly quota park.\n\nresets_at: from-passdown\n",
+        )
+        .unwrap();
+        let park = read_quota_park(dir.path(), "example").unwrap().unwrap();
+        assert_eq!(park.resets_at.as_deref(), Some("from-passdown"));
+
+        std::fs::write(
+            dir.path().join(QUOTA_PARK_FILE),
+            "pool=claude:nexus\nseat=nexus-seat\nresets_at=from-sidecar\nparked_at=2026-12-01T00:00:00Z\n",
+        )
+        .unwrap();
+        let park = read_quota_park(dir.path(), "example").unwrap().unwrap();
+        assert_eq!(park.resets_at.as_deref(), Some("from-sidecar"));
+    }
+
+    #[test]
+    fn read_quota_park_ignores_an_unknown_stub_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sidecar(dir.path(), "quota-pending");
+        std::fs::write(
+            dir.path().join(crate::nexus_seed::PASSDOWN_FILE),
+            "resets_at: unknown\n",
+        )
+        .unwrap();
+        let park = read_quota_park(dir.path(), "example").unwrap().unwrap();
+        assert_eq!(park.resets_at, None);
+    }
+
+    fn plan_with_park(
+        park: Option<QuotaPark>,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<Selection, DispatchError> {
+        let chain = [plain_seat("a")];
+        let accounts = fake_accounts();
+        let routing = FakeRouting {
+            entries: HashMap::new(),
+        };
+        let budget = FakeBudget(0);
+        let halt = FakeHalt(Ok(None));
+        let req = DispatchRequest {
+            role: "builder",
+            reviewer_role: "critic",
+            nexus_role: "nexus",
+            project: "example",
+            task_id: "20261102-builder-abcdef",
+            task_len_chars: 10,
+            reviewing: &[],
+            explicit_exclude_vendor: &[],
+            chain: &chain,
+            policy: FallbackPolicy::Degrade,
+            review_policy: ReviewPolicy::default(),
+            fleet_min_quota_percent: None,
+            wait_for_capacity: false,
+            capacity_timeout: None,
+            already_waited: 0.0,
+            force,
+            dry_run,
+            quota_park: park,
+        };
+        plan_dispatch(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut || capacity(),
+            &mut || chain.to_vec(),
+            &halt,
+            &AlwaysOpenBreaker,
+            &mut selector::RealSleeper,
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn plan_dispatch_refuses_a_quota_wrapped_project_even_on_dry_run() {
+        let err =
+            plan_with_park(Some(parked("quota-wrapped", Some("soon"))), false, true).unwrap_err();
+        assert!(matches!(err, DispatchError::QuotaParked { .. }));
+        assert!(err.to_string().contains("quota-parked (quota-wrapped)"));
+    }
+
+    #[test]
+    fn plan_dispatch_refuses_a_quota_pending_project() {
+        let err = plan_with_park(Some(parked("quota-pending", None)), false, false).unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::QuotaParked { ref state, .. } if state == "quota-pending"
+        ));
+    }
+
+    #[test]
+    fn plan_dispatch_force_overrides_a_quota_park() {
+        let selection = plan_with_park(Some(parked("quota-wrapped", None)), true, false).unwrap();
+        assert_eq!(selection.seat.name, "a");
+    }
+
+    #[test]
+    fn plan_dispatch_does_not_treat_a_fleet_wrapped_sidecar_as_parked() {
+        // The reader returns None for fleet values; plan_dispatch must
+        // still select when that None is what the caller passes.
+        let selection = plan_with_park(None, false, false).unwrap();
+        assert_eq!(selection.seat.name, "a");
+    }
+
     // --- fleet/project capacity ---
 
     fn capacity() -> FleetCapacityInputs {
@@ -1438,6 +1815,7 @@ mod tests {
             already_waited: 0.0,
             force: false,
             dry_run: false,
+            quota_park: None,
         };
         let err = plan_dispatch(
             &req,
@@ -1482,6 +1860,7 @@ mod tests {
             already_waited: 0.0,
             force: false,
             dry_run: false,
+            quota_park: None,
         };
         let selection = plan_dispatch(
             &req,
@@ -1529,6 +1908,7 @@ mod tests {
             already_waited: 0.0,
             force: false,
             dry_run: true, // ...dry-run must still return immediately, never wait.
+            quota_park: None,
         };
         // A capped, fully-occupied seat with wait_for_capacity=true would
         // otherwise poll; dry_run must force the no-wait path so this
@@ -1708,6 +2088,7 @@ mod tests {
             already_waited: 0.0,
             force: false,
             dry_run,
+            quota_park: None,
         }
     }
 

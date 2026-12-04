@@ -318,6 +318,111 @@ force-closes a pane; the Nexus does the project-specific work — writing
 `-v`) after a verified backup on the way down, and running `BRING-UP`'s
 checks on the way back up.
 
+### Quota park
+
+A spent weekly quota parks the projects whose Nexus runs on that pool,
+Home included — one project at a time, not a fleet down. The trigger is
+`quota_wrap_percent_used` (top-level, default `90`): only a fresh
+`weekly limit` window at or above that percent used parks anything. A
+`session limit` window at the same threshold sends one ordinary notify
+(`quota-session:<pool>`) and parks nothing.
+
+`multiverse sweep --tick` (not halted, not `MULTIVERSE_READ_ONLY=1`)
+does the work. For each live Nexus whose `.multiverse/passdown.state` is
+not already a fleet `pending`/`wrapped` or a quota park, the tick writes
+`quota-pending` and delivers the quota wrap prompt. Later ticks close a
+`quota-wrapped` project once every agent in it is idle or done. After 30
+minutes still `quota-pending`, the tick writes a stub `PASSDOWN.md` (all
+six sections, `resets_at`, `BRING-UP: nothing to restart`) unless the
+Nexus already wrote a newer one, then writes `quota-wrapped` and tries
+the close.
+
+`.multiverse/passdown.state` values `quota-pending` and `quota-wrapped`
+are the quota park; they are not the fleet sidecar. Fleet `pending`,
+`wrapped`, and `up` keep their current `down`/`up` behaviour.
+
+Resume is driven only by `sweep --tick`. A `quota-wrapped` project whose
+workspace is closed starts through `start`'s launch path: immediately on
+the first healthy seat in `quota_backup_accounts` (default: the other
+accounts of the interactive seat's `kind`; `[]` disables backups), else
+on the same seat once `resets_at` has passed.
+
+`multiverse dispatch` refuses a project whose sidecar is `quota-pending`
+or `quota-wrapped` (exit 1), naming that the project is quota-parked, the
+reset clock when the park record or `PASSDOWN.md` has one, and how to
+resume. `--dry-run` reports the same refusal. `--force` overrides and
+prints the overridden reason. A fleet `wrapped`, `pending`, or `up`
+sidecar does not refuse.
+
+A fully parked fleet has no Nexus left to run the tick. `multiverse
+timer install|status|uninstall` is the opt-in host clock that runs
+`sweep --tick` outside any Nexus; nothing installs it automatically.
+`timer status` ends with a `backup tick: needed|not needed` verdict —
+the home Nexus seed runs its backup `sweep --tick` only on `needed`, so
+a healthy timer is never doubled. See [Host timer for the quota park](#host-timer-for-the-quota-park)
+for install paths, `--dry-run`, and the job's environment.
+
+### Host timer for the quota park
+
+The [quota park](configuration.md#configtoml) (`quota_wrap_percent_used`)
+parks and resumes project Nexus sessions from `multiverse sweep --tick`. Something has to run that tick:
+the home Nexus runs it once per cycle (it is the last line of the home
+seed's checking list), but a fully parked fleet has no Nexus left to do
+so. `multiverse timer` installs an opt-in host timer that runs
+`sweep --tick` outside any Nexus, so the fleet still wakes at a reset.
+Nothing installs it automatically.
+
+```sh
+CONFIG="$(herdr plugin config-dir multiverse)/config.toml"
+export MULTIVERSE_STATE_DIR=/absolute/plugin/state/dir   # printed by `doctor`
+multiverse timer install --config "$CONFIG" --dry-run    # print, write nothing
+multiverse timer install --config "$CONFIG"              # every 60 minutes
+multiverse timer install --config "$CONFIG" --interval-minutes 30
+multiverse timer status --config "$CONFIG"
+multiverse timer uninstall --config "$CONFIG"
+```
+
+- **macOS:** writes the user LaunchAgent
+  `~/Library/LaunchAgents/multiverse.sweep-tick.plist` and loads it with
+  `launchctl bootstrap gui/<uid>`. `StartInterval` is the interval;
+  `RunAtLoad` is off, so the first tick is one interval after install or
+  login.
+- **Linux:** writes `multiverse-sweep-tick.service` (oneshot) and
+  `multiverse-sweep-tick.timer` (`OnActiveSec`/`OnUnitActiveSec`) under
+  `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`), then
+  runs `systemctl --user daemon-reload`, `enable` and `restart` on the
+  timer. If `systemctl --user` does not answer, it writes nothing and
+  prints a crontab line to add with `crontab -e` instead. Cron can only
+  express an interval that divides an hour, or whole hours that divide a
+  day.
+
+The job runs the absolute path of the `multiverse` binary that ran
+`install`. Run `install` from the plugin's own `bin/multiverse` (or a
+symlink to it, which is resolved) so the job uses the plugin install. Its
+environment is what the plugin wrapper sets for every managed action:
+absolute `MULTIVERSE_CONFIG` and `MULTIVERSE_STATE_DIR`, resolved the same
+way every command resolves them. Export the plugin's state directory first,
+as above. Otherwise the state directory falls back to the config file's
+directory, and the tick reads the wrong halt, gauges and park records.
+The job also gets your shell's `PATH` and, when set, `HERDR_BIN_PATH`,
+because launchd and systemd do not give a job your login `PATH` and the
+tick must find `herdr`. `MULTIVERSE_READ_ONLY` is never set, because a
+read-only tick parks and resumes nothing. Output appends to
+`<state dir>/sweep-tick.log`.
+
+`--dry-run` prints every file and command and writes nothing. `install`
+and `uninstall` refuse under `MULTIVERSE_READ_ONLY=1`, so the plugin's
+report actions can never install a timer. The manifest has no timer action.
+Reinstalling replaces the files and reloads the job, which is how to change
+the interval. `uninstall` unloads the job and removes exactly the files
+`install` wrote. Each one carries a "Written by `multiverse timer install`"
+marker; a same-named file without it is refused and never deleted.
+`uninstall` keeps the log and any directory it created. `status` reports
+whether the files are installed, whether launchd or systemd has the job
+loaded, and the last run (the log's modification time, or `never`).
+After a plugin reinstall moves `bin/multiverse`, run `install` again from
+the new install.
+
 Disable new plugin invocations before removal:
 
 ```sh

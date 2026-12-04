@@ -18,6 +18,7 @@ list is printed at the end of `multiverse onboard`
 | `multiverse activity inbox` | Unread messages between projects | The MAIL card shows unread messages |
 | `multiverse check [--verbose]` | Read-only readiness report; exit 0 ready, 3 needs config | After any config edit, and when something will not dispatch |
 | `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
+| `multiverse timer install/status/uninstall` | Host clock for `sweep --tick` after a quota park. `status` ends with `backup tick: needed` or `not needed`. Dispatch refuses a `quota-pending`/`quota-wrapped` project until a backup seat or the reset; `--force` overrides | After a weekly-quota park, so a parked fleet still wakes |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
 

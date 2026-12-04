@@ -1216,7 +1216,19 @@ fn parse_project(
 /// own order, so every key in `projects` still appears here exactly
 /// once.
 fn project_declaration_order(content: &str, projects: &BTreeMap<String, Project>) -> Vec<String> {
-    let mut order = Vec::with_capacity(projects.len());
+    table_declaration_order(content, "projects", projects)
+}
+
+/// `[<head>.<name>]` keys of `tables` in the order `content` declares
+/// them, then any key never spelled as a header (an inline table)
+/// in `tables`' own order — [`project_declaration_order`]'s scan, for any
+/// top-level table of named tables.
+fn table_declaration_order<T>(
+    content: &str,
+    head_key: &str,
+    tables: &BTreeMap<String, T>,
+) -> Vec<String> {
+    let mut order = Vec::with_capacity(tables.len());
     let mut seen = BTreeMap::new();
     for line in content.lines() {
         let line = line.trim();
@@ -1232,18 +1244,18 @@ fn project_declaration_order(content: &str, projects: &BTreeMap<String, Project>
         let (Some(head), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if head.trim() != "projects" || parts.next().is_some() {
+        if head.trim() != head_key || parts.next().is_some() {
             continue;
         }
         // TOML allows a quoted table-header segment; strip matching quotes
         // so `[projects."my-project"]` and `[projects.my-project]` name
-        // the same key this scan compares against `projects`.
+        // the same key this scan compares against `tables`.
         let name = name.trim().trim_matches(['"', '\'']).to_string();
-        if projects.contains_key(&name) && seen.insert(name.clone(), ()).is_none() {
+        if tables.contains_key(&name) && seen.insert(name.clone(), ()).is_none() {
             order.push(name);
         }
     }
-    for name in projects.keys() {
+    for name in tables.keys() {
         if seen.insert(name.clone(), ()).is_none() {
             order.push(name.clone());
         }
@@ -1696,6 +1708,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "max_concurrent",
     "awaiting_lease_minutes",
     "dispatch_min_quota_percent",
+    "quota_wrap_percent_used",
+    "quota_backup_accounts",
     "host_disk_warn_gb",
     "host_disk_critical_gb",
     "board",
@@ -1723,6 +1737,19 @@ pub struct Config {
     pub max_concurrent: u32,
     pub awaiting_lease_minutes: u32,
     pub dispatch_min_quota_percent: u32,
+    /// Weekly-window percent *used* at or above which `sweep --tick` parks
+    /// every project whose Nexus runs on that pool (card
+    /// `20261130-b-f39dae`). 1-100, default 90. Separate from
+    /// [`Config::dispatch_min_quota_percent`], which is a percent-*left*
+    /// floor for new dispatch, not a wrap.
+    pub quota_wrap_percent_used: u32,
+    /// Accounts a quota-parked Nexus may resume on immediately, in the
+    /// order `sweep --tick` tries them (card `20261130-b-f39dae`, slice 4).
+    /// Resolved at load: an unset `quota_backup_accounts` defaults to every
+    /// other account of the interactive seat's `kind`, in `config.toml`
+    /// declaration order; an explicit empty list disables backups. Never
+    /// names the interactive seat itself.
+    pub quota_backup_accounts: Vec<String>,
     pub host_disk_warn_gb: u32,
     pub host_disk_critical_gb: u32,
     pub board: Board,
@@ -1837,6 +1864,20 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
             format!("dispatch_min_quota_percent must be 0-100, got {dispatch_min_quota_percent}"),
         ));
     }
+    let quota_wrap_percent_used =
+        u32_with_default(&root, "<config>", "quota_wrap_percent_used", 1, 90)
+            .map_err(|e| ConfigError::at(path, e.message()))?;
+    if quota_wrap_percent_used > 100 {
+        return Err(ConfigError::at(
+            path,
+            format!("quota_wrap_percent_used must be 1-100, got {quota_wrap_percent_used}"),
+        ));
+    }
+    let quota_backup_accounts = optional_str_list(&root, "<config>", "quota_backup_accounts")
+        .map_err(|e| ConfigError::at(path, e.message()))?;
+    let quota_backup_accounts =
+        resolve_quota_backup_accounts(content, &accounts, quota_backup_accounts)
+            .map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_warn_gb = u32_with_default(&root, "<config>", "host_disk_warn_gb", 1, 30)
         .map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_critical_gb = u32_with_default(&root, "<config>", "host_disk_critical_gb", 1, 15)
@@ -1904,6 +1945,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         max_concurrent,
         awaiting_lease_minutes,
         dispatch_min_quota_percent,
+        quota_wrap_percent_used,
+        quota_backup_accounts,
         host_disk_warn_gb,
         host_disk_critical_gb,
         board,
@@ -2035,6 +2078,45 @@ fn validate_pool_config_dir_collapse(config: &Config) -> Result<(), ConfigError>
         }
     }
     Ok(())
+}
+
+/// `quota_backup_accounts`, resolved: `configured` minus the interactive
+/// seat and any repeat, or — when unset — every other account of the
+/// interactive seat's `kind` in declaration order. An unknown name is a
+/// load error, so a typo cannot silently disable a backup.
+fn resolve_quota_backup_accounts(
+    content: &str,
+    accounts: &BTreeMap<String, Account>,
+    configured: Option<Vec<String>>,
+) -> Result<Vec<String>, ConfigError> {
+    let seat = accounts.values().find(|account| account.interactive);
+    let names = match configured {
+        Some(names) => {
+            if let Some(unknown) = names.iter().find(|name| !accounts.contains_key(*name)) {
+                return Err(ConfigError::new(format!(
+                    "quota_backup_accounts: {unknown:?} is not a configured account"
+                )));
+            }
+            names
+        }
+        None => {
+            let Some(seat) = seat else {
+                return Ok(Vec::new());
+            };
+            table_declaration_order(content, "accounts", accounts)
+                .into_iter()
+                .filter(|name| accounts[name].kind == seat.kind)
+                .collect()
+        }
+    };
+    let mut resolved: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let is_seat = seat.is_some_and(|seat| seat.name == name);
+        if !is_seat && !resolved.contains(&name) {
+            resolved.push(name);
+        }
+    }
+    Ok(resolved)
 }
 
 fn validate_interactive_seats(config: &Config) -> Result<(), ConfigError> {
@@ -3557,6 +3639,58 @@ allowlist = "security/.gitleaks.toml"
     }
 
     #[test]
+    fn quota_wrap_percent_used_accepts_one_to_one_hundred_only() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let config = load_config_str("quota_wrap_percent_used = 75\n", &config_path).unwrap();
+        assert_eq!(config.quota_wrap_percent_used, 75);
+        for bad in ["0", "101", "\"90\""] {
+            let error =
+                load_config_str(&format!("quota_wrap_percent_used = {bad}\n"), &config_path)
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("quota_wrap_percent_used"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn quota_backup_accounts_defaults_to_the_seats_kind_in_declaration_order() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let account = |name: &str, kind: &str, var: &str, extra: &str| {
+            format!(
+                "[accounts.{name}]\nkind = \"{kind}\"\nconfig_dir_var = \"{var}\"\n\
+                 config_dir = \"/tmp/{name}\"\npool = \"{kind}:{name}\"\n\
+                 command = \"{name}\"\n{extra}\n"
+            )
+        };
+        let accounts = [
+            account("zulu", "claude", "CLAUDE_CONFIG_DIR", ""),
+            account("seat", "claude", "CLAUDE_CONFIG_DIR", "interactive = true"),
+            account("cx", "codex", "CODEX_HOME", ""),
+            account("alpha", "claude", "CLAUDE_CONFIG_DIR", ""),
+        ]
+        .concat();
+        let config = load_config_str(&accounts, &config_path).unwrap();
+        assert_eq!(config.quota_backup_accounts, ["zulu", "alpha"]);
+
+        let explicit = format!("quota_backup_accounts = [\"cx\", \"seat\", \"cx\"]\n{accounts}");
+        let config = load_config_str(&explicit, &config_path).unwrap();
+        assert_eq!(config.quota_backup_accounts, ["cx"]);
+
+        let disabled = format!("quota_backup_accounts = []\n{accounts}");
+        let config = load_config_str(&disabled, &config_path).unwrap();
+        assert!(config.quota_backup_accounts.is_empty());
+
+        let typo = format!("quota_backup_accounts = [\"alpah\"]\n{accounts}");
+        let error = load_config_str(&typo, &config_path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("quota_backup_accounts"), "{error}");
+        assert!(error.contains("alpah"), "{error}");
+    }
+
+    #[test]
     fn an_empty_config_loads_with_every_default() {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
@@ -3564,6 +3698,8 @@ allowlist = "security/.gitleaks.toml"
         assert_eq!(config.max_concurrent, 3);
         assert_eq!(config.awaiting_lease_minutes, 60);
         assert_eq!(config.dispatch_min_quota_percent, 5);
+        assert_eq!(config.quota_wrap_percent_used, 90);
+        assert!(config.quota_backup_accounts.is_empty());
         assert_eq!(config.host_disk_warn_gb, 30);
         assert_eq!(config.host_disk_critical_gb, 15);
         assert!(!config.lend_interactive_to_workers);

@@ -115,3 +115,24 @@ When this seed names a pending PASSDOWN above, read it now and run its
 BRING-UP checks before anything else. When they pass, replace
 `.multiverse/passdown.state` with the single line `up`. Do not assume the
 human is present either way.
+
+## Quota park
+
+The hub parks too, under its own `[projects.multiverse].path`, when its
+seat's weekly quota is nearly spent. A quota park is not a fleet down: no
+halt is set, and `down`'s own `wrapped` check never matches it. When the
+quota-wrap prompt lands here — naming the reset clock when it is known —
+let any live lane finish, or commit its work to its own lane branch —
+never main, never a merge — then write `.multiverse/PASSDOWN.md` with the
+same six sections, `## STATE` naming the reason (weekly quota park) and
+`resets_at` (the clock the prompt gave, or `unknown`). After a verified
+backup stop any stack of your own with `compose down` — never `-v`. Then
+replace `.multiverse/passdown.state` with the single line `quota-wrapped`
+and go idle. Do not close your own pane, and route nothing new.
+
+If you never confirm, a stub PASSDOWN is written for you and marked
+`quota-wrapped`, so write the real one first. You resume immediately on a
+healthy backup seat when one exists, otherwise on this seat once the quota
+resets. A resumed home Nexus sees the pending PASSDOWN named above: run its
+BRING-UP checks, then replace `.multiverse/passdown.state` with the single
+line `up` before routing anything.

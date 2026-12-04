@@ -1776,6 +1776,42 @@ pub(crate) fn start_one_by_path(name: &str, path: &Path, reseed: bool) -> Result
     }
 }
 
+/// Card `20261130-b-f39dae` slice 4: start one already-loaded project's
+/// Nexus on `seat` rather than the interactive account — `sweep --tick`'s
+/// quota resume onto a backup seat (or back onto the interactive one).
+/// The same [`launch_project`] every `start` uses, so the seed's resume
+/// hook renders a pending PASSDOWN exactly as `up` would; the same
+/// all-temporary-projects refusal as `run`. Never a reseed: a resume only
+/// ever opens a closed workspace. `Err` carries the launch's own message.
+pub(crate) fn start_on_seat<H: Herdr>(
+    herdr: &mut H,
+    config: &Config,
+    project: &Project,
+    path: &Path,
+    seat: &Account,
+) -> Result<String, String> {
+    let configured_paths = config.projects.values().filter_map(|p| project_path(p));
+    if let Some(refusal) = temporary_projects_refusal(configured_paths) {
+        return Err(refusal);
+    }
+    let fleet = FleetState::fetch(herdr, true)?;
+    match launch_project(
+        herdr,
+        config,
+        &config.source_path,
+        project,
+        path,
+        Some(seat),
+        &fleet,
+        false,
+        false,
+        &Timing::default(),
+    ) {
+        Outcome::Failed { message } => Err(message),
+        Outcome::Opened { message, .. } | Outcome::Idle { message } => Ok(message),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

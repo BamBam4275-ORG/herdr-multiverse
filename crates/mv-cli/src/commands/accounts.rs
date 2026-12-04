@@ -882,20 +882,57 @@ fn emit_statusline(pool: &str, state_dir: Option<&Path>) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
+/// How a command run later, outside the fleet's environment — the Claude
+/// Code status line, the `timer` job — re-invokes this binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelfInvocation {
+    /// `MULTIVERSE_INVOCATION`, trimmed: a shell command, which the plugin
+    /// wrapper sets to its single-quoted script-derived `bin/multiverse`.
+    Shell(String),
+    /// This binary's path as the OS reports it, never canonicalized. Run
+    /// through a `PATH` symlink, it stays that symlink, so a job written
+    /// today follows the link when it is relinked to a newer release
+    /// instead of pinning today's versioned plugin checkout (which an
+    /// upgrade replaces). Linux's `current_exe` reads `/proc/self/exe`,
+    /// which the kernel has already resolved.
+    Exe(PathBuf),
+}
+
+impl SelfInvocation {
+    /// `MULTIVERSE_INVOCATION` first, then `current_exe()`.
+    pub(crate) fn from_process() -> Option<Self> {
+        Self::resolve(
+            std::env::var("MULTIVERSE_INVOCATION").ok().as_deref(),
+            std::env::current_exe().ok(),
+        )
+    }
+
+    /// [`Self::from_process`] over explicit inputs. A blank invocation is
+    /// unset.
+    pub(crate) fn resolve(invocation: Option<&str>, current_exe: Option<PathBuf>) -> Option<Self> {
+        invocation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Self::Shell(value.to_owned()))
+            .or_else(|| current_exe.map(Self::Exe))
+    }
+
+    /// As one shell command: the invocation verbatim, or the quoted path.
+    pub(crate) fn shell_command(&self) -> String {
+        match self {
+            Self::Shell(command) => command.clone(),
+            Self::Exe(exe) => shell_word(&exe.to_string_lossy()),
+        }
+    }
+}
+
 /// The shell command the install writes: the plugin wrapper's
 /// script-derived `MULTIVERSE_INVOCATION` when set, else this binary's own
 /// path, then `--emit` for `pool` with the absolute state dir baked in,
 /// because Claude Code runs the command without the fleet's environment.
 fn statusline_command(pool: &str, state_dir: &Path) -> String {
-    let invocation = std::env::var("MULTIVERSE_INVOCATION")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|exe| shell_word(&exe.to_string_lossy()))
-        })
+    let invocation = SelfInvocation::from_process()
+        .map(|invocation| invocation.shell_command())
         .unwrap_or_else(|| "multiverse".to_owned());
     format!(
         "{invocation}{}{} --state-dir {}",
@@ -1632,6 +1669,24 @@ mod tests {
     use std::cell::RefCell;
 
     type TripCall = (String, Option<String>, Option<String>);
+
+    /// The status line and the `timer` job share one resolution:
+    /// `MULTIVERSE_INVOCATION` verbatim first, then this binary's path as
+    /// reported (quoted), never canonicalized.
+    #[test]
+    fn self_invocation_prefers_the_wrapper_invocation_then_this_binary() {
+        let exe = PathBuf::from("/home/me/.local/bin/multi verse");
+        let wrapper = SelfInvocation::resolve(Some(" '/plug/bin/multiverse' "), Some(exe.clone()));
+        assert_eq!(
+            wrapper,
+            Some(SelfInvocation::Shell("'/plug/bin/multiverse'".into()))
+        );
+        assert_eq!(wrapper.unwrap().shell_command(), "'/plug/bin/multiverse'");
+        let own = SelfInvocation::resolve(Some(""), Some(exe.clone())).unwrap();
+        assert_eq!(own, SelfInvocation::Exe(exe));
+        assert_eq!(own.shell_command(), "'/home/me/.local/bin/multi verse'");
+        assert_eq!(SelfInvocation::resolve(None, None), None);
+    }
 
     #[derive(Default)]
     struct Fake {

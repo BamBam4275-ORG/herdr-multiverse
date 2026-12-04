@@ -153,7 +153,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
 use clap::ArgMatches;
-use mv_config::load::{Config, Project};
+use mv_config::load::{Account, Config, Project};
 use mv_engine::fleet_start::FleetState;
 use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::AgentState;
@@ -162,6 +162,7 @@ use mv_engine::runner::{
     Herdr, ProcessHerdr, RunnerError, Timing,
 };
 use mv_state::activity::HUB_PROJECT_NAME;
+use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::tasks::{
     close_merged_backlog_links, lane_task_id, AgentPanes, HerdrAgents, LiveAgentStatus, SweepTask,
 };
@@ -472,11 +473,20 @@ fn tick_outcome(
         Ok(fleet) => fleet,
         Err(_) => return "skipped (herdr unreachable)".to_string(),
     };
-    let account = config.accounts.values().find(|account| account.interactive);
-    let seat = account.map(|a| a.short.as_str()).unwrap_or("");
+    // Card `20261130-b-f39dae` slice 4: a quota resume may seat this
+    // Nexus on a backup account, so look on every seat, interactive first.
     let short = project.short.as_deref().unwrap_or("");
-    let Some((agent_name, live)) =
-        mv_engine::fleet_start::find_orchestrator_agent(&fleet, &project.name, path, seat, short)
+    let Some((account, agent_name, live)) =
+        nexus_seat_order(config).into_iter().find_map(|account| {
+            mv_engine::fleet_start::find_orchestrator_agent(
+                &fleet,
+                &project.name,
+                path,
+                &account.short,
+                short,
+            )
+            .map(|(agent_name, live)| (account, agent_name, live))
+        })
     else {
         return "skipped (no Nexus)".to_string();
     };
@@ -499,7 +509,7 @@ fn tick_outcome(
     if !read.ok() || read.stdout.trim().is_empty() {
         return "skipped (unreadable)".to_string();
     }
-    let kind = account.map(|account| account.kind.as_str()).unwrap_or("");
+    let kind = account.kind.as_str();
     if let Some(reason) = dialog_or_menu_reason(&read.stdout, kind) {
         if reason == "menu" {
             report_picker_text(project, config, &read.stdout, now, !dry_run);
@@ -1025,22 +1035,27 @@ fn tick_gauge(
     config: &Config,
     herdr: &mut impl Herdr,
 ) -> Option<(String, mv_engine::limits::Gauge)> {
-    let account = config
-        .accounts
-        .values()
-        .find(|account| account.interactive)?;
-    if !mv_engine::limits::has_gauge_reader(&account.kind) {
+    // Card `20261130-b-f39dae` slice 4: the Nexus may sit on a backup
+    // seat after a quota resume; read whichever seat holds it.
+    let seats: Vec<&Account> = nexus_seat_order(config)
+        .into_iter()
+        .filter(|account| mv_engine::limits::has_gauge_reader(&account.kind))
+        .collect();
+    if seats.is_empty() {
         return None;
     }
     let fleet = FleetState::fetch(herdr, true).ok()?;
     let short = project.short.as_deref().unwrap_or("");
-    let (agent_name, _) = mv_engine::fleet_start::find_orchestrator_agent(
-        &fleet,
-        &project.name,
-        path,
-        &account.short,
-        short,
-    )?;
+    let (account, agent_name) = seats.into_iter().find_map(|account| {
+        mv_engine::fleet_start::find_orchestrator_agent(
+            &fleet,
+            &project.name,
+            path,
+            &account.short,
+            short,
+        )
+        .map(|(agent_name, _)| (account, agent_name))
+    })?;
     let gauge = mv_engine::limits::sweep_tick_gauge(herdr, &agent_name, &account.kind)?;
     Some((account.pool.clone(), gauge))
 }
@@ -1147,24 +1162,7 @@ fn orchestrator_listed(
     config: &Config,
     live: &[mv_state::tasks::LiveAgentStatus],
 ) -> bool {
-    let Some(account) = config.accounts.values().find(|account| account.interactive) else {
-        return false;
-    };
-    let short = project.short.as_deref().unwrap_or("");
-    for name in [
-        mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
-        mv_engine::fleet_start::nexus_legacy_agent_name(&project.name, &account.short, short),
-    ] {
-        let Ok(name) = name else { continue };
-        let matches = live
-            .iter()
-            .filter(|agent| agent.name.as_deref() == Some(name.as_str()))
-            .count();
-        if matches > 0 {
-            return matches == 1;
-        }
-    }
-    false
+    listed_nexus_seat(project, config, live).is_some()
 }
 
 /// Whether `tasks_snapshot` (below) must re-read the log rather than reuse
@@ -1434,6 +1432,1027 @@ fn read_pane_visible(herdr: &mut impl Herdr, pane: &str) -> Option<String> {
         .ok()?;
     let text = result.stdout;
     (!text.trim().is_empty()).then_some(text)
+}
+
+// --- quota park (card `20261130-b-f39dae`, slices 3 and 4) ----------------
+//
+// The Nexus quota park. Every `--tick` that is not halted, not
+// `MULTIVERSE_READ_ONLY`, folds each `kind = "claude"` pool's statusLine
+// sidecar into the gauge store (card `20261203-b-dca169`), then reads the
+// pool each live Nexus runs on — the interactive seat `start` uses, or the
+// seat a quota resume put it on — and, when that pool's weekly window is
+// fresh and at or above `quota_wrap_percent_used`, asks the project to
+// wrap: sidecar `quota-pending` plus
+// [`mv_engine::nexus_seed::quota_wrap_prompt`] through `down`'s own
+// delivery path, and a [`QuotaPark`] record of the pool, seat and reset
+// clock. Later ticks close a `quota-wrapped` project once its agents
+// settle, and write a stub `PASSDOWN.md` for one still `quota-pending`
+// after [`QUOTA_PENDING_TIMEOUT`]. A `quota-wrapped` project whose
+// workspace is closed is resumed (slice 4) through `start`'s own launch
+// path ([`super::start::start_on_seat`]), so the seed's resume hook runs:
+// back on its own seat once the park's reset clock has passed (or a fresh
+// reading taken after the park is below the threshold), otherwise
+// immediately on the first healthy `quota_backup_accounts` seat. The
+// resume is tracked across ticks until the Nexus writes `up`, and a
+// resumed pool is not parked again until a reading taken after the park's
+// reset clock (or, with no clock, [`QUOTA_REARM_COOLDOWN`] after the
+// resume) is over the threshold. No halt, no dispatch refusal, no host
+// timer: those are other slices. A missing or stale gauge never parks
+// anything.
+
+/// How long a project may stay `quota-pending` (measured from the
+/// sidecar's own mtime, which this pass never rewrites while pending)
+/// before the tick writes a stub `PASSDOWN.md` and `quota-wrapped` for it.
+const QUOTA_PENDING_TIMEOUT: StdDuration = StdDuration::from_secs(30 * 60);
+
+/// After a resume whose park had no reset clock, how long the resumed pool
+/// is exempt from a fresh park (design "Failure modes": resume loop).
+const QUOTA_REARM_COOLDOWN: time::Duration = time::Duration::minutes(60);
+
+/// The label a Claude gauge's weekly window carries, from either the pane
+/// banner ([`mv_engine::limits::read_gauge`]) or the statusLine sidecar
+/// ([`mv_engine::limits::claude_statusline_gauge`]). The weekly window is
+/// the only one that parks a project.
+const QUOTA_WEEKLY_LABEL: &str = "weekly limit";
+
+/// The five-hour window's label. At or above the threshold it notifies,
+/// never parks (Mike's decision 3 on card `20261130-b-f39dae`).
+const QUOTA_SESSION_LABEL: &str = "session limit";
+
+/// One fresh gauge window, as percent used.
+struct QuotaWindow {
+    percent_used: f64,
+    resets_at: Option<String>,
+    observed_at: OffsetDateTime,
+}
+
+/// `entry`'s window labelled `label` (primary or secondary), when it is
+/// fresh by the same rule `accounts` uses
+/// ([`super::accounts::gauge_is_stale`]: a passed `resets_at`, or an
+/// `observed_at` six hours old). An entry with no `observed_at` is never
+/// fresh here: a quota park must not act on a reading it cannot date.
+fn quota_window(entry: &GaugeEntry, label: &str, now: OffsetDateTime) -> Option<QuotaWindow> {
+    let parse = mv_engine::breaker::parse_stored_timestamp;
+    let observed_at = entry.observed_at.as_deref().and_then(parse)?;
+    let (left, resets_at, minutes) = [
+        (
+            &entry.label,
+            entry.percent_left,
+            &entry.resets_at,
+            entry.window_minutes,
+        ),
+        (
+            &entry.label_secondary,
+            entry.percent_left_secondary,
+            &entry.resets_at_secondary,
+            entry.window_minutes_secondary,
+        ),
+    ]
+    .into_iter()
+    .find(|(window, ..)| window.as_deref() == Some(label))
+    .map(|(_, left, resets_at, minutes)| (left, resets_at, minutes))?;
+    let left = left?;
+    let reset_at = resets_at.as_deref().and_then(parse);
+    if super::accounts::gauge_is_stale(reset_at, Some(observed_at), minutes, now) {
+        return None;
+    }
+    Some(QuotaWindow {
+        percent_used: (100.0 - left).clamp(0.0, 100.0),
+        resets_at: resets_at.clone(),
+        observed_at,
+    })
+}
+
+/// `entry`'s stored weekly reset clock, past or future, fresh or not.
+fn weekly_clock(entry: Option<&GaugeEntry>) -> Option<String> {
+    let entry = entry?;
+    [
+        (&entry.label, &entry.resets_at),
+        (&entry.label_secondary, &entry.resets_at_secondary),
+    ]
+    .into_iter()
+    .find(|(window, _)| window.as_deref() == Some(QUOTA_WEEKLY_LABEL))
+    .and_then(|(_, clock)| clock.clone())
+}
+
+/// `entry`'s weekly reset clock when it is still ahead of `now`, fresh or
+/// not — the stub `PASSDOWN.md`'s `resets_at`, which outlives the six-hour
+/// freshness window a park decision needs.
+fn weekly_reset_clock(entry: Option<&GaugeEntry>, now: OffsetDateTime) -> Option<String> {
+    weekly_clock(entry).filter(|clock| {
+        mv_engine::breaker::parse_stored_timestamp(clock).is_some_and(|at| at > now)
+    })
+}
+
+/// Card `20261203-b-dca169`: fold every `kind = "claude"` pool's statusLine
+/// sidecar into `gauges` (the store as this pass sees it) and, when
+/// `apply`, into the store itself through
+/// [`mv_engine::limits::record_claude_statusline`] — the same reading
+/// `accounts` records, so DRAINING and dispatch selection stop depending on
+/// someone running `accounts`.
+fn fold_claude_sidecars(config: &Config, state_dir: &Path, gauges: &mut GaugeMap, apply: bool) {
+    let mut pools: Vec<&str> = config
+        .accounts
+        .values()
+        .filter(|account| account.kind == "claude")
+        .map(|account| account.pool.as_str())
+        .collect();
+    pools.sort_unstable();
+    pools.dedup();
+    for pool in pools {
+        let Some(reading) = mv_engine::usage::read_claude_usage_sidecar(state_dir, pool) else {
+            continue;
+        };
+        if apply {
+            mv_engine::limits::record_claude_statusline(state_dir, pool, &reading);
+        }
+        if let Some(entry) = mv_engine::limits::claude_statusline_gauge(&reading, gauges.get(pool))
+        {
+            gauges.insert(pool.to_owned(), entry);
+        }
+    }
+}
+
+/// `85%`, or `85.5%` for a fractional reading.
+fn format_percent(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}%")
+    } else {
+        format!("{value:.1}%")
+    }
+}
+
+/// The stub `PASSDOWN.md` the tick writes for a project whose Nexus never
+/// confirmed its quota park (design "Failure modes": "Nexus dies before it
+/// writes"). Same six sections the wrap prompts ask for, so the seed's
+/// resume hook has something to run.
+fn quota_stub_passdown(pool: &str, resets_at: Option<&str>) -> String {
+    let clock = resets_at.unwrap_or("unknown");
+    format!(
+        "# PASSDOWN\n\n\
+         ## STATE\n\n\
+         Weekly quota park on pool `{pool}`. The quota wrap was unconfirmed: this project's \
+         Nexus did not write PASSDOWN.md within 30 minutes, so `multiverse sweep --tick` wrote \
+         this stub.\n\n\
+         resets_at: {clock}\n\n\
+         ## IN FLIGHT\n\n\
+         Not recorded. See `.multiverse/routing.log` and `multiverse tasks` before dispatching.\n\n\
+         ## DECISIONS\n\n\
+         None recorded.\n\n\
+         ## NEXT UP\n\n\
+         Reconcile any lane that was running at the park, then continue Every cycle.\n\n\
+         ## BRING-UP\n\n\
+         nothing to restart\n\n\
+         ## GOTCHAS\n\n\
+         The Nexus did not wrap, so no remote stack was stopped and no lane was asked to \
+         commit.\n"
+    )
+}
+
+/// Every account a project's Nexus may sit on, the interactive seat first
+/// (`start` puts it there; a quota resume may put it on any other). Empty
+/// without an interactive seat: then `start` launches no Nexus at all.
+fn nexus_seat_order(config: &Config) -> Vec<&Account> {
+    let mut seats: Vec<&Account> = config
+        .accounts
+        .values()
+        .filter(|account| account.interactive)
+        .collect();
+    if !seats.is_empty() {
+        seats.extend(
+            config
+                .accounts
+                .values()
+                .filter(|account| !account.interactive),
+        );
+    }
+    seats
+}
+
+/// `project`'s Nexus agent names on `account`: current, then legacy.
+fn nexus_names(project: &Project, account: &Account) -> Vec<String> {
+    let short = project.short.as_deref().unwrap_or("");
+    [
+        mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
+        mv_engine::fleet_start::nexus_legacy_agent_name(&project.name, &account.short, short),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The seat whose Nexus name for `project` the sweep's roster lists
+/// exactly once — the pool a quota park judges this project by. Like
+/// Python's `_orchestrator_agent_of`, the first name with any match
+/// decides: two matches is ambiguous, not listed.
+fn listed_nexus_seat<'a>(
+    project: &Project,
+    config: &'a Config,
+    live: &[LiveAgentStatus],
+) -> Option<&'a Account> {
+    for account in nexus_seat_order(config) {
+        for name in nexus_names(project, account) {
+            let matches = live
+                .iter()
+                .filter(|agent| agent.name.as_deref() == Some(name.as_str()))
+                .count();
+            if matches > 0 {
+                return (matches == 1).then_some(account);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `path`'s Nexus is idle or done in the sweep's own listing — the
+/// only state a pending park re-delivers its wrap prompt into.
+fn nexus_ready(project: &Project, config: &Config, live: &[LiveAgentStatus]) -> bool {
+    nexus_seat_order(config)
+        .into_iter()
+        .flat_map(|account| nexus_names(project, account))
+        .find_map(|name| {
+            live.iter()
+                .find(|agent| agent.name.as_deref() == Some(name.as_str()))
+        })
+        .is_some_and(|agent| matches!(agent.status, Some(AgentState::Idle | AgentState::Done)))
+}
+
+/// How many configured projects have a live Nexus on `account` in the
+/// sweep's listing — measured against the seat's `nexus_slots`.
+fn live_nexus_count(account: &Account, config: &Config, live: &[LiveAgentStatus]) -> u32 {
+    let count = config
+        .projects
+        .values()
+        .filter(|project| {
+            nexus_names(project, account).iter().any(|name| {
+                live.iter()
+                    .any(|agent| agent.name.as_deref() == Some(name.as_str()))
+            })
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// One project's quota park record ([`super::lifecycle::QUOTA_PARK_FILE`]):
+/// the pool and seat that parked it, the park's weekly reset clock, and —
+/// once slice 4 resumed it — where and when. `key=value` lines, unknown
+/// keys ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct QuotaPark {
+    pool: String,
+    seat: String,
+    resets_at: Option<String>,
+    parked_at: String,
+    resumed_on: Option<String>,
+    resumed_at: Option<String>,
+    fallback_low_notified: bool,
+}
+
+impl QuotaPark {
+    fn read(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path.join(super::lifecycle::QUOTA_PARK_FILE)).ok()?;
+        let mut park = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim().to_string();
+            match key.trim() {
+                "pool" => park.pool = value,
+                "seat" => park.seat = value,
+                "resets_at" => park.resets_at = Some(value),
+                "parked_at" => park.parked_at = value,
+                "resumed_on" => park.resumed_on = Some(value),
+                "resumed_at" => park.resumed_at = Some(value),
+                "fallback_low_notified" => park.fallback_low_notified = value == "1",
+                _ => {}
+            }
+        }
+        (!park.pool.is_empty()).then_some(park)
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!("pool={}\nseat={}\n", self.pool, self.seat);
+        if let Some(clock) = &self.resets_at {
+            text.push_str(&format!("resets_at={clock}\n"));
+        }
+        text.push_str(&format!("parked_at={}\n", self.parked_at));
+        if let Some(seat) = &self.resumed_on {
+            text.push_str(&format!("resumed_on={seat}\n"));
+        }
+        if let Some(at) = &self.resumed_at {
+            text.push_str(&format!("resumed_at={at}\n"));
+        }
+        if self.fallback_low_notified {
+            text.push_str("fallback_low_notified=1\n");
+        }
+        text
+    }
+
+    /// A park written before slice 4 kept no record: every such park was
+    /// on the interactive seat, with the stored weekly clock and the
+    /// sidecar's mtime standing in for the reset and park times.
+    fn legacy(path: &Path, seat: &Account, gauges: &GaugeMap, now: OffsetDateTime) -> Self {
+        let parked_at = std::fs::metadata(path.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE))
+            .and_then(|metadata| metadata.modified())
+            .map(OffsetDateTime::from)
+            .unwrap_or(now);
+        Self {
+            pool: seat.pool.clone(),
+            seat: seat.name.clone(),
+            resets_at: weekly_clock(gauges.get(&seat.pool)),
+            parked_at: mv_core::time::format_seconds_utc(parked_at),
+            ..Self::default()
+        }
+    }
+}
+
+/// Why a just-resumed project is held off a fresh park on `pool`, or
+/// `None` when nothing holds it (design "Failure modes": resume loop).
+/// Only the pool the record parked on is held: a project resumed on a
+/// backup is judged by that seat's own pool, unheld.
+fn rearm_hold(
+    park: Option<&QuotaPark>,
+    pool: &str,
+    window: &QuotaWindow,
+    now: OffsetDateTime,
+) -> Option<String> {
+    let parse = mv_engine::breaker::parse_stored_timestamp;
+    let park = park.filter(|park| park.pool == pool)?;
+    let resumed_at = park.resumed_at.as_deref().and_then(parse)?;
+    match park.resets_at.as_deref().and_then(parse) {
+        Some(reset) => (window.observed_at <= reset).then(|| {
+            format!(
+                "reading predates the park's reset {}",
+                mv_core::time::format_seconds_utc(reset)
+            )
+        }),
+        None => (now < resumed_at + QUOTA_REARM_COOLDOWN)
+            .then(|| "within 60 minutes of a resume with no reset clock".to_string()),
+    }
+}
+
+/// Why `account` cannot take a resumed Nexus now, or `None` when it can:
+/// unavailable, a FENCED or half-open pool breaker, no free `nexus_slots`
+/// (the interactive seat hosts every Nexus by design, so it has no slot
+/// count), or — with `gauge` — a fresh weekly reading at the threshold. A
+/// missing or stale gauge does not disqualify a seat.
+#[allow(clippy::too_many_arguments)]
+fn seat_unfit(
+    account: &Account,
+    config: &Config,
+    state_dir: &Path,
+    gauges: &GaugeMap,
+    live: &[LiveAgentStatus],
+    taken: &HashMap<String, u32>,
+    gauge: bool,
+    now: OffsetDateTime,
+) -> Option<String> {
+    if !account.available {
+        return Some("unavailable".to_string());
+    }
+    if let Some(until) = account
+        .unavailable_until
+        .as_deref()
+        .and_then(mv_engine::breaker::parse_stored_timestamp)
+        .filter(|until| *until > now)
+    {
+        return Some(format!(
+            "unavailable until {}",
+            mv_core::time::format_seconds_utc(until)
+        ));
+    }
+    let status = mv_engine::breaker::pool_status(state_dir, &account.pool);
+    if status.half_open {
+        return Some("HALF-OPEN".to_string());
+    }
+    if status.open {
+        return Some("FENCED".to_string());
+    }
+    if !account.interactive {
+        let open = live_nexus_count(account, config, live)
+            + taken.get(&account.name).copied().unwrap_or(0);
+        if open >= account.nexus_slots {
+            return Some(format!(
+                "no free nexus slot ({open}/{})",
+                account.nexus_slots
+            ));
+        }
+    }
+    if gauge {
+        let threshold = f64::from(config.quota_wrap_percent_used);
+        if let Some(window) = gauges
+            .get(&account.pool)
+            .and_then(|entry| quota_window(entry, QUOTA_WEEKLY_LABEL, now))
+            .filter(|window| window.percent_used >= threshold)
+        {
+            return Some(format!("{} used", format_percent(window.percent_used)));
+        }
+    }
+    None
+}
+
+/// Whether the pool `park` parked on is free again: its reset clock has
+/// passed, or a fresh weekly reading taken after the park is below the
+/// threshold (weekly usage only falls at a reset). `Some(reason)` when so.
+fn park_pool_ready(
+    park: &QuotaPark,
+    gauges: &GaugeMap,
+    threshold: f64,
+    now: OffsetDateTime,
+) -> Option<String> {
+    let parse = mv_engine::breaker::parse_stored_timestamp;
+    if let Some(reset) = park
+        .resets_at
+        .as_deref()
+        .and_then(parse)
+        .filter(|reset| *reset <= now)
+    {
+        return Some(format!(
+            "reset {} passed",
+            mv_core::time::format_seconds_utc(reset)
+        ));
+    }
+    let parked_at = parse(&park.parked_at);
+    gauges
+        .get(&park.pool)
+        .and_then(|entry| quota_window(entry, QUOTA_WEEKLY_LABEL, now))
+        .filter(|window| window.percent_used < threshold)
+        .filter(|window| parked_at.is_none_or(|at| window.observed_at > at))
+        .map(|window| {
+            format!(
+                "{} used since the reset",
+                format_percent(window.percent_used)
+            )
+        })
+}
+
+/// Queue one `multiverse notify` for a quota park, through the same
+/// rate-limited sender `multiverse notify` uses. `urgent` bypasses the
+/// per-project cap (never the fleet cap), as the design asks for a park.
+fn push_quota_notify(config: &Config, key: &str, title: &str, body: &str, urgent: bool) {
+    let state_dir = state_dir_from_config(&config.source_path);
+    let topic = super::notify::resolve_topic(&config.source_path);
+    let token = super::notify::resolve_token(&config.source_path);
+    let priority = if urgent { "urgent" } else { "default" };
+    let record = mv_state::notify::QueuedNotification {
+        project: HUB_PROJECT_NAME.to_string(),
+        title: title.to_string(),
+        message: body.to_string(),
+        priority: priority.to_string(),
+        dedup_key: Some(key.to_string()),
+        queued_at: mv_core::time::now_stamp(),
+        kind: None,
+        subject: None,
+        tags: Vec::new(),
+        episode_key: None,
+        episode_state: None,
+    };
+    let _ = mv_state::notify::send(
+        &state_dir,
+        &record,
+        if urgent {
+            mv_state::notify::Priority::Urgent
+        } else {
+            mv_state::notify::Priority::Normal
+        },
+        &mut |record| {
+            super::notify::push_with_token(
+                topic.as_deref(),
+                token.as_deref(),
+                record,
+                priority,
+                &[],
+            )
+        },
+    );
+}
+
+/// What one quota pass decided: the pool-level lines printed ahead of the
+/// tick lines, and the outcome that replaces each affected project's
+/// heartbeat. A project absent from `outcomes` is ticked as usual.
+#[derive(Default)]
+struct QuotaPass {
+    lines: Vec<String>,
+    outcomes: HashMap<String, String>,
+}
+
+/// One pass's running state for the resume half: park records as read
+/// (and as changed), seats this pass already filled, and the per-pool
+/// resume and fallback-low reports.
+#[derive(Default)]
+struct ResumeState {
+    /// project name → (project root, record as read, record now).
+    parks: BTreeMap<String, (PathBuf, Option<QuotaPark>, QuotaPark)>,
+    taken: HashMap<String, u32>,
+    /// parked pool → `project on seat` entries.
+    resumed: BTreeMap<String, Vec<String>>,
+    /// parked pool → (projects waiting, why each backup was skipped).
+    waiting: BTreeMap<String, (Vec<String>, Vec<String>)>,
+}
+
+/// Close a `quota-wrapped` project once [`super::lifecycle::close_if_wrapped`]
+/// allows it — never in-process waiting, only whatever this tick sees. The
+/// flag is whether the workspace is (or, dry-run, would be) closed after.
+fn quota_close(
+    herdr: &mut impl Herdr,
+    project: &Project,
+    path: &Path,
+    dry_run: bool,
+) -> (String, bool) {
+    let fleet = match FleetState::fetch(herdr, true) {
+        Ok(fleet) => fleet,
+        Err(_) => return ("quota parked (herdr unreachable)".to_string(), false),
+    };
+    if !fleet.is_open(&project.name, path) {
+        return ("quota parked (closed)".to_string(), true);
+    }
+    if dry_run {
+        return ("quota parked: would close".to_string(), true);
+    }
+    match super::lifecycle::close_if_wrapped(herdr, &fleet, project, path) {
+        Ok(true) => ("quota parked: closed".to_string(), true),
+        Ok(false) => ("quota parked (closed)".to_string(), true),
+        Err(message) => (format!("quota parked: kept \u{2014} {message}"), false),
+    }
+}
+
+/// One `--tick`'s quota park: see this section's header. `gauges` is the
+/// store as this pass sees it (sidecars and banners already folded in),
+/// `live` the sweep's one Herdr listing.
+#[allow(clippy::too_many_arguments)]
+fn quota_pass(
+    projects: &[&Project],
+    config: &Config,
+    gauges: &GaugeMap,
+    live: &[LiveAgentStatus],
+    herdr: &mut impl Herdr,
+    dry_run: bool,
+    timing: &Timing,
+    now: OffsetDateTime,
+) -> QuotaPass {
+    let mut pass = QuotaPass::default();
+    let Some(interactive) = config.accounts.values().find(|account| account.interactive) else {
+        return pass;
+    };
+    let threshold = f64::from(config.quota_wrap_percent_used);
+    let over = |pool: &str, label: &str| {
+        gauges
+            .get(pool)
+            .and_then(|entry| quota_window(entry, label, now))
+            .filter(|window| window.percent_used >= threshold)
+    };
+
+    // The interactive pool is always reported; any other pool only once a
+    // live Nexus sits on it.
+    let mut pools: Vec<String> = vec![interactive.pool.clone()];
+    let mut parked: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut resume = ResumeState::default();
+    for project in projects {
+        let Some(path) = project_path(project) else {
+            continue;
+        };
+        let seat = listed_nexus_seat(project, config, live);
+        if let Some(seat) = seat {
+            if !pools.contains(&seat.pool) {
+                pools.push(seat.pool.clone());
+            }
+        }
+        let record = QuotaPark::read(path);
+        let outcome = match super::lifecycle::sidecar_value(path).as_deref() {
+            // A fleet down owns this project; a quota park never rewinds it.
+            Some("pending" | "wrapped") => continue,
+            Some("quota-wrapped") => {
+                let park = record
+                    .clone()
+                    .unwrap_or_else(|| QuotaPark::legacy(path, interactive, gauges, now));
+                resume
+                    .parks
+                    .insert(project.name.clone(), (path.to_path_buf(), record, park));
+                quota_wrapped(
+                    project,
+                    path,
+                    config,
+                    gauges,
+                    live,
+                    herdr,
+                    dry_run,
+                    now,
+                    &mut resume,
+                )
+            }
+            Some("quota-pending") => {
+                let pool = record
+                    .as_ref()
+                    .map_or(interactive.pool.as_str(), |park| park.pool.as_str());
+                let wrap_seat = seat.unwrap_or(interactive);
+                quota_pending(
+                    project,
+                    path,
+                    config,
+                    pool,
+                    wrap_seat,
+                    gauges.get(pool),
+                    live,
+                    herdr,
+                    dry_run,
+                    timing,
+                    now,
+                )
+            }
+            _ => {
+                let Some(seat) = seat else { continue };
+                let Some(window) = over(&seat.pool, QUOTA_WEEKLY_LABEL) else {
+                    continue;
+                };
+                if let Some(reason) = rearm_hold(record.as_ref(), &seat.pool, &window, now) {
+                    held.entry(seat.pool.clone())
+                        .or_default()
+                        .push(format!("{} ({reason})", project.name));
+                    continue;
+                }
+                parked
+                    .entry(seat.pool.clone())
+                    .or_default()
+                    .push(project.name.as_str());
+                if dry_run {
+                    "would quota park".to_string()
+                } else if let Err(error) = super::lifecycle::write_sidecar(path, "quota-pending") {
+                    if let Some(names) = parked.get_mut(&seat.pool) {
+                        names.pop();
+                    }
+                    format!("quota park failed: could not write passdown.state: {error}")
+                } else {
+                    let park = QuotaPark {
+                        pool: seat.pool.clone(),
+                        seat: seat.name.clone(),
+                        resets_at: window.resets_at.clone(),
+                        parked_at: mv_core::time::format_seconds_utc(now),
+                        ..QuotaPark::default()
+                    };
+                    let recorded = match super::lifecycle::write_quota_park(path, &park.render()) {
+                        Ok(()) => String::new(),
+                        Err(error) => format!("; could not write quota-park.state: {error}"),
+                    };
+                    let prompt =
+                        mv_engine::nexus_seed::quota_wrap_prompt(window.resets_at.as_deref());
+                    match FleetState::fetch(herdr, true).and_then(|fleet| {
+                        super::lifecycle::deliver_wrap_text(
+                            herdr,
+                            &fleet,
+                            project,
+                            path,
+                            Some(seat),
+                            &prompt,
+                            timing,
+                        )
+                    }) {
+                        Ok(()) => format!("quota park requested (wrap prompt delivered){recorded}"),
+                        Err(message) => {
+                            format!("quota park requested (not delivered: {message}){recorded}")
+                        }
+                    }
+                }
+            }
+        };
+        pass.outcomes.insert(project.name.clone(), outcome);
+    }
+
+    for pool in &pools {
+        if let Some(window) = over(pool, QUOTA_WEEKLY_LABEL) {
+            let clock = window.resets_at.as_deref().unwrap_or("reset clock unknown");
+            pass.lines.push(format!(
+                "quota: {pool} weekly {} used (resets {clock}), park at {}",
+                format_percent(window.percent_used),
+                format_percent(threshold)
+            ));
+            if let Some(names) = held.get(pool) {
+                pass.lines
+                    .push(format!("quota: re-park held for {}", names.join(", ")));
+            }
+            let Some(names) = parked.get(pool).filter(|names| !names.is_empty()) else {
+                continue;
+            };
+            let label = if dry_run { "would park" } else { "parked" };
+            pass.lines
+                .push(format!("quota: {label} {}", names.join(", ")));
+            if !dry_run {
+                push_quota_notify(
+                    config,
+                    &format!("quota-wrap:{pool}"),
+                    &format!("multiverse: quota park on {pool}"),
+                    &format!(
+                        "Weekly quota on {pool} is {} used (resets {clock}). Parked: {}.",
+                        format_percent(window.percent_used),
+                        names.join(", ")
+                    ),
+                    true,
+                );
+            }
+        } else if let Some(window) = over(pool, QUOTA_SESSION_LABEL) {
+            let clock = window.resets_at.as_deref().unwrap_or("reset clock unknown");
+            pass.lines.push(format!(
+                "quota: {pool} session {} used (resets {clock}), notify only",
+                format_percent(window.percent_used)
+            ));
+            if !dry_run {
+                push_quota_notify(
+                    config,
+                    &format!("quota-session:{pool}"),
+                    &format!("multiverse: session quota on {pool}"),
+                    &format!(
+                        "Session quota on {pool} is {} used (resets {clock}). Nothing parked: only \
+                         the weekly window parks.",
+                        format_percent(window.percent_used)
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    for (pool, entries) in &resume.resumed {
+        let label = if dry_run { "would resume" } else { "resumed" };
+        pass.lines.push(format!(
+            "quota: {label} {} (parked on {pool})",
+            entries.join(", ")
+        ));
+        if !dry_run {
+            push_quota_notify(
+                config,
+                &format!("quota-resume:{pool}"),
+                &format!("multiverse: quota resume from {pool}"),
+                &format!(
+                    "Resumed after the quota park on {pool}: {}.",
+                    entries.join(", ")
+                ),
+                false,
+            );
+        }
+    }
+    for (pool, (names, reasons)) in &resume.waiting {
+        if reasons.is_empty() {
+            continue;
+        }
+        pass.lines.push(format!(
+            "quota: no backup seat fit for {} (parked on {pool}): {}",
+            names.join(", "),
+            reasons.join("; ")
+        ));
+        let unsent: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                resume
+                    .parks
+                    .get(*name)
+                    .is_some_and(|(_, _, park)| !park.fallback_low_notified)
+            })
+            .collect();
+        if dry_run || unsent.is_empty() {
+            continue;
+        }
+        push_quota_notify(
+            config,
+            &format!("quota-fallback-low:{pool}"),
+            &format!("multiverse: no backup seat for {pool}"),
+            &format!(
+                "Quota-parked on {pool}: {}. No backup seat fit ({}); waiting for the reset.",
+                names.join(", "),
+                reasons.join("; ")
+            ),
+            false,
+        );
+        for name in names {
+            if let Some((_, _, park)) = resume.parks.get_mut(name) {
+                park.fallback_low_notified = true;
+            }
+        }
+    }
+    if !dry_run {
+        for (name, (path, before, park)) in &resume.parks {
+            if before.as_ref() == Some(park) {
+                continue;
+            }
+            if let Err(error) = super::lifecycle::write_quota_park(path, &park.render()) {
+                pass.lines.push(format!(
+                    "quota: {name}: could not write quota-park.state: {error}"
+                ));
+            }
+        }
+    }
+    pass
+}
+
+/// A `quota-wrapped` project on this tick. Open and already resumed: wait
+/// for the Nexus to write `up`. Open otherwise: close it once its agents
+/// settle. Closed (or closed just now): resume it on the first fit seat —
+/// the park's own pool once [`park_pool_ready`], any other only when
+/// [`seat_unfit`] finds nothing against it — through `start`'s launch path.
+#[allow(clippy::too_many_arguments)]
+fn quota_wrapped(
+    project: &Project,
+    path: &Path,
+    config: &Config,
+    gauges: &GaugeMap,
+    live: &[LiveAgentStatus],
+    herdr: &mut impl Herdr,
+    dry_run: bool,
+    now: OffsetDateTime,
+    resume: &mut ResumeState,
+) -> String {
+    let Some(park) = resume
+        .parks
+        .get(&project.name)
+        .map(|(_, _, park)| park.clone())
+    else {
+        return "quota parked".to_string();
+    };
+    if !super::lifecycle::passdown_nonempty(path) {
+        return "quota parked: waiting for PASSDOWN.md".to_string();
+    }
+    let open = match FleetState::fetch(herdr, true) {
+        Ok(fleet) => fleet.is_open(&project.name, path),
+        Err(_) => return "quota parked (herdr unreachable)".to_string(),
+    };
+    let mut prefix = String::new();
+    if open {
+        if let Some(seat) = &park.resumed_on {
+            return format!("quota resumed on {seat}: waiting for passdown.state `up`");
+        }
+        let (message, closed) = quota_close(herdr, project, path, dry_run);
+        if !closed {
+            return message;
+        }
+        prefix = format!("{message}; ");
+    }
+
+    let state_dir = state_dir_from_config(&config.source_path);
+    let threshold = f64::from(config.quota_wrap_percent_used);
+    let mut candidates: Vec<&Account> = config
+        .accounts
+        .values()
+        .filter(|account| account.interactive)
+        .collect();
+    for name in &config.quota_backup_accounts {
+        if let Some(account) = config.accounts.get(name) {
+            if !candidates.iter().any(|seen| seen.name == account.name) {
+                candidates.push(account);
+            }
+        }
+    }
+    let mut chosen: Option<(&Account, String)> = None;
+    let mut skipped: Vec<String> = Vec::new();
+    for account in candidates {
+        let parked_pool = account.pool == park.pool;
+        if let Some(why) = seat_unfit(
+            account,
+            config,
+            &state_dir,
+            gauges,
+            live,
+            &resume.taken,
+            !parked_pool,
+            now,
+        ) {
+            if !parked_pool {
+                skipped.push(format!("{} \u{2014} {why}", account.name));
+            }
+            continue;
+        }
+        if parked_pool {
+            if let Some(reason) = park_pool_ready(&park, gauges, threshold, now) {
+                chosen = Some((account, reason));
+                break;
+            }
+            continue;
+        }
+        chosen = Some((account, "backup seat".to_string()));
+        break;
+    }
+
+    let clock = park.resets_at.as_deref().unwrap_or("reset clock unknown");
+    let Some((seat, reason)) = chosen else {
+        let (names, reasons) = resume.waiting.entry(park.pool.clone()).or_default();
+        names.push(project.name.clone());
+        for line in &skipped {
+            if !reasons.contains(line) {
+                reasons.push(line.clone());
+            }
+        }
+        return format!("{prefix}quota parked: waiting for the reset ({clock})");
+    };
+    if dry_run {
+        resume
+            .resumed
+            .entry(park.pool.clone())
+            .or_default()
+            .push(format!("{} on {}", project.name, seat.name));
+        return format!(
+            "{prefix}quota parked: would resume on {} ({reason})",
+            seat.name
+        );
+    }
+    match super::start::start_on_seat(herdr, config, project, path, seat) {
+        Ok(_) => {
+            *resume.taken.entry(seat.name.clone()).or_insert(0) += 1;
+            resume
+                .resumed
+                .entry(park.pool.clone())
+                .or_default()
+                .push(format!("{} on {}", project.name, seat.name));
+            if let Some((_, _, record)) = resume.parks.get_mut(&project.name) {
+                record.resumed_on = Some(seat.name.clone());
+                record.resumed_at = Some(mv_core::time::format_seconds_utc(now));
+            }
+            format!("{prefix}quota resumed on {} ({reason})", seat.name)
+        }
+        Err(message) => format!(
+            "{prefix}quota resume on {} failed: {}",
+            seat.name,
+            message.trim()
+        ),
+    }
+}
+
+/// A `quota-pending` project on a later tick: past
+/// [`QUOTA_PENDING_TIMEOUT`], write the stub `PASSDOWN.md` (unless the Nexus
+/// already wrote a newer, non-empty one) and `quota-wrapped`, then try the
+/// close; otherwise re-deliver the wrap prompt to a Nexus sitting idle on
+/// `seat`, and leave a working or blocked one alone.
+#[allow(clippy::too_many_arguments)]
+fn quota_pending(
+    project: &Project,
+    path: &Path,
+    config: &Config,
+    pool: &str,
+    seat: &Account,
+    entry: Option<&GaugeEntry>,
+    live: &[LiveAgentStatus],
+    herdr: &mut impl Herdr,
+    dry_run: bool,
+    timing: &Timing,
+    now: OffsetDateTime,
+) -> String {
+    let modified = |relative: &str| {
+        std::fs::metadata(path.join(relative))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    };
+    let pending_since = modified(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
+    let pending_for = pending_since
+        .and_then(|since| std::time::SystemTime::now().duration_since(since).ok())
+        .unwrap_or_default();
+    let minutes = pending_for.as_secs() / 60;
+    if pending_for >= QUOTA_PENDING_TIMEOUT {
+        if dry_run {
+            return format!("quota pending {minutes}m: would write a stub PASSDOWN.md");
+        }
+        let nexus_wrote = super::lifecycle::passdown_nonempty(path)
+            && modified(mv_engine::nexus_seed::PASSDOWN_FILE)
+                .zip(pending_since)
+                .is_some_and(|(written, since)| written >= since);
+        if !nexus_wrote {
+            let stub = quota_stub_passdown(pool, weekly_reset_clock(entry, now).as_deref());
+            if let Err(error) = super::lifecycle::write_passdown(path, &stub) {
+                return format!("quota pending {minutes}m: could not write PASSDOWN.md: {error}");
+            }
+        }
+        if let Err(error) = super::lifecycle::write_sidecar(path, "quota-wrapped") {
+            return format!("quota pending {minutes}m: could not write passdown.state: {error}");
+        }
+        let written = if nexus_wrote {
+            "quota-wrapped written"
+        } else {
+            "stub PASSDOWN.md written"
+        };
+        return format!(
+            "quota pending {minutes}m: {written}; {}",
+            quota_close(herdr, project, path, dry_run).0
+        );
+    }
+    if !nexus_ready(project, config, live) {
+        return format!("quota pending {minutes}m (waiting)");
+    }
+    if dry_run {
+        return format!("quota pending {minutes}m: would re-deliver the wrap prompt");
+    }
+    let prompt =
+        mv_engine::nexus_seed::quota_wrap_prompt(weekly_reset_clock(entry, now).as_deref());
+    match FleetState::fetch(herdr, true).and_then(|fleet| {
+        super::lifecycle::deliver_wrap_text(
+            herdr,
+            &fleet,
+            project,
+            path,
+            Some(seat),
+            &prompt,
+            timing,
+        )
+    }) {
+        Ok(()) => format!("quota pending {minutes}m: wrap prompt re-delivered"),
+        Err(message) => format!("quota pending {minutes}m (not re-delivered: {message})"),
+    }
 }
 
 fn run_with(
@@ -1928,7 +2947,32 @@ fn run_with(
         }
     }
 
-    for project in projects {
+    // Card `20261130-b-f39dae` slice 3: the quota park runs only on a real
+    // maintenance tick — not halted (a halt already skips the heartbeat
+    // and must not park anything), and never under `MULTIVERSE_READ_ONLY`.
+    // `gauges` is the store as this pass sees it: every claude pool's
+    // statusLine sidecar folded in first (card `20261203-b-dca169`), then
+    // each pane banner below, so `--dry-run` plans from the same reading a
+    // real tick would have stored.
+    let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
+    let quota_tick = tick && !halted && !read_only;
+    let mut gauges = if quota_tick {
+        mv_state::gauge::load(&state_dir)
+    } else {
+        GaugeMap::new()
+    };
+    if quota_tick {
+        fold_claude_sidecars(&config, &state_dir, &mut gauges, !dry_run);
+    }
+
+    let listed: Vec<bool> = projects
+        .iter()
+        .map(|project| {
+            live.as_deref()
+                .is_some_and(|live| orchestrator_listed(project, &config, live))
+        })
+        .collect();
+    for (project, &listed) in projects.iter().zip(&listed) {
         let Some(path) = project_path(project) else {
             continue;
         };
@@ -1945,23 +2989,45 @@ fn run_with(
         // store at most once per pass; writing immediately here reaches
         // the same final on-disk state without holding that map, since a
         // later project's reading for the same pool would simply overwrite
-        // an earlier one's either way.
-        let listed = live
-            .as_deref()
-            .is_some_and(|live| orchestrator_listed(project, &config, live));
+        // an earlier one's either way. Every reading lands before any
+        // project ticks, so the quota park below decides on the whole
+        // pool, not on whichever project happened to be read first.
         if tick && !halted && listed {
             if let Some((pool, gauge)) = tick_gauge(project, path, &config, herdr) {
                 if !dry_run {
                     mv_engine::limits::record_gauge(&state_dir, &pool, &gauge, now);
                 }
+                if quota_tick {
+                    mv_engine::limits::apply_gauge(&mut gauges, &pool, &gauge, now);
+                }
             }
         }
+    }
+
+    let quota = match live.as_deref() {
+        Some(live) if quota_tick => quota_pass(
+            &projects, &config, &gauges, live, herdr, dry_run, &timing, now,
+        ),
+        _ => QuotaPass::default(),
+    };
+    for line in &quota.lines {
+        println!("{line}");
+    }
+
+    for (project, &listed) in projects.iter().zip(&listed) {
+        let Some(path) = project_path(project) else {
+            continue;
+        };
         if tick {
             let fresh_skip = stale_only.then(|| stale_only_skip(path, now)).flatten();
             let outcome = if halted {
                 "skipped (fleet halted)".to_string()
             } else if live.is_none() {
                 "skipped (herdr unreachable)".to_string()
+            } else if let Some(outcome) = quota.outcomes.get(&project.name) {
+                // A quota-pending or quota-wrapped project never gets the
+                // heartbeat: it is wrapping, or parked.
+                outcome.clone()
             } else if let Some(skip) = fresh_skip {
                 skip
             } else if !listed {
@@ -4042,6 +5108,66 @@ mod tests {
         assert_eq!(entry.vendor.as_deref(), Some("claude"));
 
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    // --- quota park (card 20261130-b-f39dae) ---------------------------------
+
+    fn quota_entry(observed_at: Option<&str>) -> GaugeEntry {
+        GaugeEntry {
+            percent_left: Some(9.0),
+            label: Some(QUOTA_WEEKLY_LABEL.to_string()),
+            resets_at: Some("2026-12-10T00:00:00Z".to_string()),
+            observed_at: observed_at.map(str::to_string),
+            percent_left_secondary: Some(40.0),
+            label_secondary: Some(QUOTA_SESSION_LABEL.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quota_window_reads_a_fresh_window_by_label_as_percent_used() {
+        let now = time::macros::datetime!(2026-12-03 12:00 UTC);
+        let entry = quota_entry(Some("2026-12-03T11:00:00Z"));
+        let weekly = quota_window(&entry, QUOTA_WEEKLY_LABEL, now).unwrap();
+        assert_eq!(weekly.percent_used, 91.0);
+        assert_eq!(weekly.resets_at.as_deref(), Some("2026-12-10T00:00:00Z"));
+        let session = quota_window(&entry, QUOTA_SESSION_LABEL, now).unwrap();
+        assert_eq!(session.percent_used, 60.0);
+    }
+
+    #[test]
+    fn quota_window_never_trusts_a_stale_or_undated_reading() {
+        let now = time::macros::datetime!(2026-12-03 12:00 UTC);
+        let old = quota_entry(Some("2026-12-03T05:00:00Z"));
+        assert!(quota_window(&old, QUOTA_WEEKLY_LABEL, now).is_none());
+        let undated = quota_entry(None);
+        assert!(quota_window(&undated, QUOTA_WEEKLY_LABEL, now).is_none());
+        let after_reset = time::macros::datetime!(2026-12-10 00:30 UTC);
+        let fresh = quota_entry(Some("2026-12-10T00:10:00Z"));
+        assert!(quota_window(&fresh, QUOTA_WEEKLY_LABEL, after_reset).is_none());
+        // A codex-style entry has no weekly label, so it never parks.
+        let codex = GaugeEntry {
+            label: Some("primary window".to_string()),
+            ..quota_entry(Some("2026-12-03T11:00:00Z"))
+        };
+        assert!(quota_window(&codex, QUOTA_WEEKLY_LABEL, now).is_none());
+    }
+
+    #[test]
+    fn quota_stub_passdown_has_all_six_sections_and_the_clock() {
+        let stub = quota_stub_passdown("claude:nexus", Some("2026-12-10T00:00:00Z"));
+        for section in [
+            "## STATE",
+            "## IN FLIGHT",
+            "## DECISIONS",
+            "## NEXT UP",
+            "## BRING-UP",
+            "## GOTCHAS",
+        ] {
+            assert!(stub.contains(section), "{section}");
+        }
+        assert!(stub.contains("resets_at: 2026-12-10T00:00:00Z"));
+        assert!(quota_stub_passdown("p", None).contains("resets_at: unknown"));
     }
 
     // --- stale_only_skip ----------------------------------------------------

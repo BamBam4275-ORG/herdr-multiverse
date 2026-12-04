@@ -1041,3 +1041,32 @@ BRING-UP section before dispatching anything. When its checks pass, replace
 `.multiverse/passdown.state` with the single line `up`, then continue
 directly into one pass of Every cycle. Do not assume the human is present
 either way.
+
+## Quota park
+
+When this seat's weekly quota is nearly spent, the hub parks every project
+on it, this one included, until it resets. A quota park is not a fleet
+down: no halt is set, and `down`'s own `wrapped` check never matches it.
+The quota-wrap prompt lands directly in this pane and names the reset clock
+when the hub knows it; do not dispatch anything once it does. Let any live
+lane finish, or commit its work to its own lane branch — never main, never
+a merge — then:
+
+1. Write `.multiverse/PASSDOWN.md` with the same six sections as a fleet
+   wrap. `## STATE` names the reason (weekly quota park) and `resets_at`:
+   the clock the prompt gave, or `unknown` when it gave none.
+2. After a verified backup, stop this project's own remote stack with
+   `compose down` — never `-v`.
+3. Replace `.multiverse/passdown.state` with the single line
+   `quota-wrapped`, then go idle. Do not close your own pane — the hub
+   closes the workspace once every agent in it is idle.
+
+If you never confirm, the hub writes a stub PASSDOWN itself and marks it
+`quota-wrapped`, so write the real one first. The hub resumes this project
+immediately on a healthy backup seat when one exists, otherwise on this
+seat once the quota resets. A resumed Nexus sees the pending PASSDOWN named
+above, exactly as after a fleet down: execute its BRING-UP section, then
+replace `.multiverse/passdown.state` with the single line `up` before
+dispatching anything. A fleet `down` during a park takes over by rewriting
+the sidecar to `pending`; an operator's `up` is an early wake and resumes
+the same way.

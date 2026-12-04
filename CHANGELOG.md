@@ -9,6 +9,68 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-04
+
+### Added
+
+- CLI: `dispatch` refuses a project whose `.multiverse/passdown.state` is
+  `quota-pending` or `quota-wrapped` (card `20261130-b-f39dae`, slice 6).
+  Exit 1 names that the project is quota-parked, the weekly reset clock
+  when the park record or `PASSDOWN.md` has one, and how to resume (a
+  backup seat from `quota_backup_accounts` immediately, else the same
+  seat at that reset; `sweep --tick` / `multiverse timer` drive it).
+  `--dry-run` reports the same refusal. `--force` overrides and prints
+  the overridden reason. Fleet `pending`/`wrapped`/`up` do not refuse.
+- CLI: `multiverse timer install|uninstall|status` installs an opt-in host
+  clock for the Nexus quota park. It runs `sweep --tick` every
+  `--interval-minutes` (default 60) outside any Nexus, through a macOS user
+  LaunchAgent (`multiverse.sweep-tick`) or a Linux `systemd --user` timer,
+  or prints a crontab line when systemd is absent. The job runs
+  `MULTIVERSE_INVOCATION` when set, else the binary's path as invoked,
+  never resolved, so a relinked `PATH` symlink carries it across upgrades.
+  It gets absolute `MULTIVERSE_CONFIG`/`MULTIVERSE_STATE_DIR`, a minimal
+  `PATH` (the binary's and `herdr`'s directories, then the system ones), and
+  logs to `<state dir>/sweep-tick.log`. `--dry-run` writes nothing, and
+  `uninstall` removes only the files `install` wrote. `status` ends with a
+  `backup tick: needed|not needed` verdict, and the home Nexus seed runs its
+  backup `sweep --tick` once per cycle unless that verdict is `not needed`.
+- `sweep --tick` parks Nexus projects on a nearly spent weekly quota
+  (slice 3 of card `20261130-b-f39dae`). New top-level knob
+  `quota_wrap_percent_used` (default 90). When the interactive seat's
+  pool has a fresh weekly reading at or above it, every project with a
+  live Nexus on that pool, Home included, gets `quota-pending` and the
+  quota wrap prompt with the reset clock, plus one urgent notify per pool
+  (`quota-wrap:<pool>`). A session window at the threshold only notifies.
+  Later ticks close a `quota-wrapped` project once its agents are idle,
+  and write a stub `PASSDOWN.md` plus `quota-wrapped` for a project still
+  pending after 30 minutes. A halted fleet, `MULTIVERSE_READ_ONLY=1`, or a
+  missing or stale gauge parks nothing; `--dry-run` writes nothing.
+  Resume is not automatic yet.
+- `sweep --tick` folds each `kind = "claude"` pool's statusLine sidecar
+  into the gauge store every tick, so DRAINING and dispatch selection no
+  longer wait for someone to run `accounts` (card `20261203-b-dca169`).
+- Nexus seeds: project and home Nexus prompts gained a "Quota park"
+  section next to "Fleet down / Fleet up", and `passdown.state` now
+  recognizes `quota-pending`/`quota-wrapped` alongside `pending`/`wrapped`/`up`
+  (groundwork for the hub's weekly-quota park; the hub side lands in a later
+  release). `down`/`up` still treat only `wrapped` as a finished fleet wrap.
+  Existing seeds read as a stale role prompt in `check` until reseeded.
+- `sweep --tick` resumes a quota-parked Nexus (card `20261130-b-f39dae`,
+  slice 4): a `quota-wrapped` project whose workspace is closed starts
+  through `start`'s launch path on its own seat once the park's reset has
+  passed, or immediately on the first healthy seat in the new
+  `quota_backup_accounts` config list (default: the interactive seat's
+  other same-kind accounts). A resumed pool is not re-parked on a reading
+  taken before the park's reset (60 minutes when the clock was unknown),
+  a Nexus on a backup seat is judged by that seat's pool, and the tick
+  sends `quota-resume:<pool>` and `quota-fallback-low:<pool>` notifies.
+
+### Fixed
+
+- `down` reports a closed, quota-parked project (`quota-wrapped` with a
+  non-empty `PASSDOWN.md`) as `already parked (quota)` instead of
+  `SKIPPED` with a non-zero exit.
+
 ## [0.1.20] - 2026-12-03
 
 ### Added
@@ -1896,6 +1958,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.21]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.21
 [0.1.20]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.20
 [0.1.19]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.19
 [0.1.18]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.18

@@ -262,6 +262,20 @@ pub fn command() -> Command {
                 .arg(flag("verbose", "Include detailed diagnostics")),
         )
         .subcommand(
+            group("timer", "Opt-in host timer (launchd or systemd --user) that runs `sweep --tick` outside any Nexus")
+                .subcommand(
+                    Command::new("install").about("Write and load the host timer; --dry-run prints the files and commands and writes nothing")
+                        .arg(
+                            value("interval-minutes", "N", "Minutes between ticks, 1-1440")
+                                .value_parser(clap::value_parser!(u32).range(1..=1440))
+                                .default_value("60"),
+                        )
+                        .arg(dry_run()),
+                )
+                .subcommand(Command::new("uninstall").about("Unload the host timer and remove exactly the files install wrote").arg(dry_run()))
+                .subcommand(Command::new("status").about("Report whether the host timer is installed and loaded, and its last run")),
+        )
+        .subcommand(
             Command::new("notify").about("Queue or flush operator notifications")
                 .arg(value("project", "PROJECT", "Source project"))
                 .arg(value("title", "TITLE", "Notification title"))
@@ -1016,6 +1030,9 @@ mod tests {
         &["health", "--json"],
         &["review-policy", "--lane", "lane"],
         &["sweep", "--dry-run", "--tick", "--stale-only", "--verbose"],
+        &["timer", "install", "--interval-minutes", "30", "--dry-run"],
+        &["timer", "uninstall", "--dry-run"],
+        &["timer", "status"],
         &[
             "notify",
             "--project",
@@ -1146,6 +1163,9 @@ mod tests {
         ("health", 3),
         ("review-policy", 3),
         ("sweep", 3),
+        // Refuses on the missing scratch config before resolving HOME,
+        // the binary, or any launchctl/systemctl call.
+        ("timer", 3),
     ];
 
     /// Commands whose outcome (and so exit code) genuinely depends on
@@ -1346,7 +1366,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 32);
+        assert_eq!(expected.len(), 33);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

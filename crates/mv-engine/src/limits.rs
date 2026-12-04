@@ -850,21 +850,33 @@ pub fn sweep_tick_gauge(
 /// hiding a valid reading from the operator.
 pub fn record_gauge(state_dir: &Path, pool: &str, gauge: &Gauge, observed_at: OffsetDateTime) {
     let _ = mv_state::gauge::with_locked(state_dir, |map| {
-        let carried_resets_at = if gauge.resets_at.is_none() && gauge.percent_left <= 0.0 {
-            map.get(pool).and_then(|entry| entry.resets_at.clone())
-        } else {
-            None
-        };
-        let entry = map.entry(pool.to_string()).or_default();
-        entry.vendor = Some(gauge.vendor.clone());
-        entry.percent_left = Some(gauge.percent_left);
-        entry.label = gauge.label.clone();
-        entry.resets_at = gauge
-            .resets_at
-            .map(mv_core::time::format_seconds_utc)
-            .or(carried_resets_at);
-        entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
+        apply_gauge(map, pool, gauge, observed_at);
     });
+}
+
+/// [`record_gauge`]'s in-memory half: the same update applied to `map`
+/// without touching disk, so `sweep --tick --dry-run` can plan from the
+/// reading a real tick would have stored (card `20261130-b-f39dae`).
+pub fn apply_gauge(
+    map: &mut mv_state::gauge::GaugeMap,
+    pool: &str,
+    gauge: &Gauge,
+    observed_at: OffsetDateTime,
+) {
+    let carried_resets_at = if gauge.resets_at.is_none() && gauge.percent_left <= 0.0 {
+        map.get(pool).and_then(|entry| entry.resets_at.clone())
+    } else {
+        None
+    };
+    let entry = map.entry(pool.to_string()).or_default();
+    entry.vendor = Some(gauge.vendor.clone());
+    entry.percent_left = Some(gauge.percent_left);
+    entry.label = gauge.label.clone();
+    entry.resets_at = gauge
+        .resets_at
+        .map(mv_core::time::format_seconds_utc)
+        .or(carried_resets_at);
+    entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
 }
 
 // --- Claude statusLine gauge (card `20261203-b-fb7134`) -----------------

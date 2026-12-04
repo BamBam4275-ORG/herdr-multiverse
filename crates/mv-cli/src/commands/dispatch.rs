@@ -293,6 +293,10 @@ pub enum EngineError {
     /// Python never reaches once it has already exited on the halt check
     /// (`cli.py:3277-3283`, before `planner.plan` or either warning print).
     FleetHalted(String),
+    /// The project is quota-parked (`quota-pending`/`quota-wrapped`) and
+    /// `--force` was not given. Same short-circuit as [`Self::FleetHalted`]:
+    /// skip the commits/critic warnings and exit 1 with the named reason.
+    QuotaParked(String),
     /// Project/config could not be resolved — `EXIT_NEEDS_CONFIG`, prefixed
     /// with "config error:" (a malformed/missing `config.toml`, not a
     /// refusal whose wording already stands on its own).
@@ -316,7 +320,9 @@ pub enum EngineError {
 
 fn to_failure(error: EngineError) -> Failure {
     match error {
-        EngineError::FleetHalted(message) => Failure::Operation(message),
+        EngineError::FleetHalted(message) | EngineError::QuotaParked(message) => {
+            Failure::Operation(message)
+        }
         EngineError::ProjectResolution(message) => Failure::Config(message),
         EngineError::NeedsConfig(message) => Failure::AccountSelection(message),
         EngineError::Refused(message) => Failure::Operation(message),
@@ -670,7 +676,7 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
     // refusal, so a halted fleet short-circuits here too, with neither
     // warning printed first (conformance seeds 50017/50021/50022/60026
     // caught the warning leaking ahead of the refusal).
-    if let Err(EngineError::FleetHalted(_)) = &planned {
+    if let Err(EngineError::FleetHalted(_) | EngineError::QuotaParked(_)) = &planned {
         return Err(to_failure(planned.unwrap_err()));
     }
     if let Some(message) = commits_warning(&request.commits, &request.reviewing) {
@@ -1874,6 +1880,10 @@ fn to_engine_error(
         | engine_dispatch::DispatchError::FleetHaltUnreadable { .. }) => {
             EngineError::FleetHalted(halt.to_string())
         }
+        park @ (engine_dispatch::DispatchError::QuotaParked { .. }
+        | engine_dispatch::DispatchError::QuotaParkUnreadable { .. }) => {
+            EngineError::QuotaParked(park.to_string())
+        }
         // A fleet-cap refusal already leads with the `workers N/CAP` count
         // in `DispatchError`'s own `Display` (card `20261122-b-8a6be8`).
         other => EngineError::NeedsConfig(other.to_string()),
@@ -2425,6 +2435,7 @@ fn no_seat_admitted(
     if let Some(error) = reselection {
         let text = match error {
             EngineError::FleetHalted(text)
+            | EngineError::QuotaParked(text)
             | EngineError::ProjectResolution(text)
             | EngineError::NeedsConfig(text)
             | EngineError::Refused(text)
@@ -2622,6 +2633,20 @@ impl RealEngine {
         // bare flag or an explicit `--wait-for-seat-seconds`.
         let wait_for_capacity =
             !request.dry_run && (request.wait_for_seat || request.wait_for_seat_seconds.is_some());
+        // Card `20261130-b-f39dae` slice 6: refuse a quota-parked project
+        // (sidecar `quota-pending`/`quota-wrapped`) next to the fleet halt
+        // check. `--dry-run` is not exempt; `--force` overrides and we
+        // print the overridden reason. Fleet `pending`/`wrapped`/`up`
+        // read as `None` and keep their current behaviour.
+        let quota_park = engine_dispatch::read_quota_park(&project_root, &project_name)
+            .map_err(|e| to_engine_error(e, &role_display, &project_name))?;
+        if let Some(note) = engine_dispatch::check_quota_park(quota_park.as_ref(), request.force)
+            .map_err(|e| to_engine_error(e, &role_display, &project_name))?
+        {
+            if already_waited == 0.0 {
+                eprintln!("{note}");
+            }
+        }
         let req = engine_dispatch::DispatchRequest {
             role: minted_role_key,
             reviewer_role: Role::Critic.config_key(),
@@ -2644,6 +2669,7 @@ impl RealEngine {
             already_waited,
             force: request.force,
             dry_run: request.dry_run,
+            quota_park,
         };
 
         let breaker = real_breaker(&config_dir);
@@ -2937,7 +2963,9 @@ impl Engine for RealEngine {
             }
             let next = match self.resolve_with(request, &full_at_admission, waited) {
                 Ok(next) => next,
-                Err(halt @ EngineError::FleetHalted(_)) => return Err(halt),
+                Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
+                    return Err(halt)
+                }
                 Err(other) => {
                     return Err(no_seat_admitted(
                         &role_display,
@@ -6748,6 +6776,28 @@ review_scope = "repo"
             "dispatch refused: fleet halt is active; use --force"
         );
         assert_eq!(error.code(), 1);
+    }
+
+    #[test]
+    fn a_quota_park_refuses_with_the_named_reason_and_exit_one() {
+        let fake = Fake {
+            plan: Err(EngineError::QuotaParked(
+                "dispatch refused: project sandbox is quota-parked (quota-wrapped); \
+                 use --force to override."
+                    .into(),
+            )),
+            dispatch: Err(EngineError::Refused("must not be called".into())),
+        };
+        let args = matches(&["dispatch", "proj", "task", "--yes"]);
+        let mut out = Vec::new();
+        let error = run(&args, &fake, &mut out).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(
+            error.to_string().contains("quota-parked (quota-wrapped)"),
+            "{}",
+            error
+        );
+        assert!(String::from_utf8(out).unwrap().is_empty());
     }
 
     #[test]

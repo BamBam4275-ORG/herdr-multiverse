@@ -39,7 +39,7 @@ use std::{fs, thread};
 use clap::ArgMatches;
 use mv_config::load::{Account, Config, Project};
 use mv_engine::fleet_start::{close_workspace, FleetState};
-use mv_engine::nexus_seed::{resolve_passdown, PASSDOWN_FILE, WRAP_PROMPT};
+use mv_engine::nexus_seed::{resolve_passdown, PASSDOWN_FILE, PASSDOWN_STATE_FILE, WRAP_PROMPT};
 use mv_engine::runner::{deliver_prompt_to, Herdr, ProcessHerdr, Timing};
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::halt::{
@@ -50,13 +50,6 @@ use super::doctor::{project_path, resolve_config_path, state_dir_from_config, ut
 use super::start::find_reseed_target;
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
 use crate::exit::{Failure, ERROR, NEEDS_CONFIG};
-
-/// Must read exactly like `mv_engine::nexus_seed`'s own private
-/// `PASSDOWN_STATE_FILE` — a cross-module file contract (the design's §2
-/// sidecar table), not an internal of that module duplicated by accident.
-/// Lane B's write scope does not include `nexus_seed.rs`, so this constant
-/// cannot be imported and is restated here instead of guessed.
-const PASSDOWN_STATE_FILE: &str = ".multiverse/passdown.state";
 
 /// Design §6 Q1's recommended default: 30 minutes, `0` meaning forever.
 const DEFAULT_WRAP_TIMEOUT_SECS: u64 = 1800;
@@ -192,7 +185,7 @@ fn sidecar_path(repository: &Path) -> PathBuf {
     repository.join(PASSDOWN_STATE_FILE)
 }
 
-fn sidecar_value(repository: &Path) -> Option<String> {
+pub(crate) fn sidecar_value(repository: &Path) -> Option<String> {
     fs::read_to_string(sidecar_path(repository))
         .ok()
         .map(|text| text.trim().to_string())
@@ -235,8 +228,30 @@ fn refuse_symlink(path: &Path) -> io::Result<()> {
 /// `O_NOFOLLOW` on the final file open closes the same gap for the write
 /// itself, since the lexical check and the `open()` call are otherwise
 /// two separate syscalls a swapped-in symlink could land between.
-fn write_sidecar(repository: &Path, value: &str) -> io::Result<()> {
-    let path = sidecar_path(repository);
+pub(crate) fn write_sidecar(repository: &Path, value: &str) -> io::Result<()> {
+    write_private_file(&sidecar_path(repository), value)
+}
+
+/// Write the stub `PASSDOWN.md` `sweep --tick` leaves for a quota park
+/// whose Nexus never confirmed (card `20261130-b-f39dae`), with the same
+/// symlink refusal and 0600/0700 posture as [`write_sidecar`].
+pub(crate) fn write_passdown(repository: &Path, text: &str) -> io::Result<()> {
+    write_private_file(&repository.join(PASSDOWN_FILE), text)
+}
+
+/// The quota park record `sweep --tick` keeps next to the sidecar (card
+/// `20261130-b-f39dae`, slice 4: which pool and seat parked, its reset
+/// clock, and where it resumed), relative to the project root.
+pub(crate) const QUOTA_PARK_FILE: &str = ".multiverse/quota-park.state";
+
+/// Write [`QUOTA_PARK_FILE`] with the same symlink refusal and 0600/0700
+/// posture as [`write_sidecar`].
+pub(crate) fn write_quota_park(repository: &Path, text: &str) -> io::Result<()> {
+    write_private_file(&repository.join(QUOTA_PARK_FILE), text)
+}
+
+/// [`write_sidecar`]'s body, for any file directly inside `.multiverse/`.
+fn write_private_file(path: &Path, value: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         refuse_symlink(parent)?;
         fs::create_dir_all(parent)?;
@@ -247,7 +262,7 @@ fn write_sidecar(repository: &Path, value: &str) -> io::Result<()> {
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
     }
-    refuse_symlink(&path)?;
+    refuse_symlink(path)?;
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -256,7 +271,7 @@ fn write_sidecar(repository: &Path, value: &str) -> io::Result<()> {
         options.mode(0o600);
         options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    let mut file = options.open(&path)?;
+    let mut file = options.open(path)?;
     file.write_all(value.as_bytes())?;
     file.sync_all()
 }
@@ -272,7 +287,7 @@ fn ensure_pending_sidecar(repository: &Path) -> io::Result<()> {
     write_sidecar(repository, "pending")
 }
 
-fn passdown_nonempty(repository: &Path) -> bool {
+pub(crate) fn passdown_nonempty(repository: &Path) -> bool {
     fs::metadata(repository.join(PASSDOWN_FILE))
         .map(|metadata| metadata.len() > 0)
         .unwrap_or(false)
@@ -282,6 +297,14 @@ fn passdown_nonempty(repository: &Path) -> bool {
 /// document behind it must exist and be non-empty.
 fn wrap_confirmed(repository: &Path) -> bool {
     sidecar_value(repository).as_deref() == Some("wrapped") && passdown_nonempty(repository)
+}
+
+/// The quota-park twin of [`wrap_confirmed`] (card `20261130-b-f39dae`):
+/// `quota-wrapped` with a non-empty `PASSDOWN.md` behind it. `sweep
+/// --tick` closes such a project once its agents settle, and `down` reports
+/// a closed one as already parked rather than skipped.
+pub(crate) fn quota_wrap_confirmed(repository: &Path) -> bool {
+    sidecar_value(repository).as_deref() == Some("quota-wrapped") && passdown_nonempty(repository)
 }
 
 /// `up`'s own "has this project's bring-up finished" check, built on
@@ -357,6 +380,30 @@ fn deliver_wrap_prompt<H: Herdr>(
     seat_account: Option<&Account>,
     timing: &Timing,
 ) -> Result<(), String> {
+    deliver_wrap_text(
+        herdr,
+        fleet,
+        project,
+        path,
+        seat_account,
+        WRAP_PROMPT,
+        timing,
+    )
+}
+
+/// [`deliver_wrap_prompt`] with the prompt text supplied by the caller —
+/// `sweep --tick`'s quota park delivers
+/// [`mv_engine::nexus_seed::quota_wrap_prompt`] through this same lookup
+/// and blocked-pane refusal (card `20261130-b-f39dae`).
+pub(crate) fn deliver_wrap_text<H: Herdr>(
+    herdr: &mut H,
+    fleet: &FleetState,
+    project: &Project,
+    path: &Path,
+    seat_account: Option<&Account>,
+    prompt: &str,
+    timing: &Timing,
+) -> Result<(), String> {
     let account = seat_account.ok_or_else(|| "no interactive seat is configured".to_string())?;
     let (seat, short) = naming_parts(project, account);
     let (agent_name, live) = find_reseed_target(herdr, fleet, &project.name, path, seat, short)
@@ -370,7 +417,7 @@ fn deliver_wrap_prompt<H: Herdr>(
         herdr,
         &agent_name,
         &live.pane_id,
-        WRAP_PROMPT,
+        prompt,
         account.kind.as_str(),
         live.state_change_seq,
         timing,
@@ -393,7 +440,7 @@ fn deliver_wrap_prompt<H: Herdr>(
 /// the wrap wait, not the pre-prompt one: a project's workspace can close
 /// or change id while this command is polling the sidecar, and a stale
 /// snapshot would miss that here.
-fn close_if_wrapped<H: Herdr>(
+pub(crate) fn close_if_wrapped<H: Herdr>(
     herdr: &mut H,
     fleet: &FleetState,
     project: &Project,
@@ -465,6 +512,15 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
         } else if wrap_confirmed(path) {
             println!(
                 "  {:<width$}already down",
+                project.name,
+                width = LABEL_WIDTH
+            );
+        } else if quota_wrap_confirmed(path) {
+            // A quota park `sweep --tick` already closed (card
+            // `20261130-b-f39dae`): nothing for `down` to wrap or close,
+            // and not a problem. Its sidecar is left as `quota-wrapped`.
+            println!(
+                "  {:<width$}already parked (quota)",
                 project.name,
                 width = LABEL_WIDTH
             );
@@ -881,6 +937,23 @@ mod tests {
         assert!(!wrap_confirmed(dir.path()), "PASSDOWN.md is empty");
         fs::write(dir.path().join(PASSDOWN_FILE), "## STATE\n").unwrap();
         assert!(wrap_confirmed(dir.path()));
+        // A quota park is never a fleet wrap: `down` must not close it and
+        // `up` must not read it as already wrapped (card `20261130-b-f39dae`).
+        write_sidecar(dir.path(), "quota-wrapped").unwrap();
+        assert!(!wrap_confirmed(dir.path()), "quota-wrapped is not wrapped");
+    }
+
+    #[test]
+    fn quota_wrap_confirmed_requires_quota_wrapped_and_a_non_empty_passdown() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sidecar(dir.path(), "quota-wrapped").unwrap();
+        assert!(!quota_wrap_confirmed(dir.path()), "no PASSDOWN.md yet");
+        write_passdown(dir.path(), "## STATE\n").unwrap();
+        assert!(quota_wrap_confirmed(dir.path()));
+        for other in ["quota-pending", "wrapped", "up"] {
+            write_sidecar(dir.path(), other).unwrap();
+            assert!(!quota_wrap_confirmed(dir.path()), "{other}");
+        }
     }
 
     /// Proves the polling mechanism itself — design §4's "Poll 5s", at a

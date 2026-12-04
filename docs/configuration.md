@@ -156,6 +156,77 @@ shell or monitor (below) is never stall-woken: the job it waits on has
 not finished, even when an earlier background command's completion line
 is on screen.
 
+**Quota park.** `quota_wrap_percent_used` (top-level, 1-100, default
+`90`) is the weekly-window percent used at which `multiverse sweep
+--tick` parks every project whose Nexus runs on that pool, Home included.
+Each project is judged by the pool of the seat its live Nexus sits on:
+the one `interactive = true` seat, unless a quota resume moved it to a
+backup. It is separate from `dispatch_min_quota_percent`, which is a
+percent-left floor for new dispatch, not a wrap. Each tick that
+is not halted and not `MULTIVERSE_READ_ONLY=1` first folds every
+`kind = "claude"` pool's statusLine sidecar
+(`<state dir>/claude-usage/<pool>.json`) into the gauge store, then reads
+the pool's gauge. Only a fresh weekly reading (the `weekly limit` window,
+observed under six hours ago, reset clock still ahead) parks anything; a
+missing, stale, or codex/grok gauge never does. For each project with a
+live Nexus whose `.multiverse/passdown.state` is not already a fleet
+`pending`/`wrapped` or a quota park, the tick writes `quota-pending` and
+delivers the quota wrap prompt (with the reset clock) through `down`'s
+own delivery path, never typing into a blocked pane. It sends one urgent
+`multiverse notify` per pool (`dedup_key` `quota-wrap:<pool>`) naming
+the parked projects, the percent used and `resets_at`. A session window
+(`session limit`) at or above the same threshold sends one ordinary
+notify (`quota-session:<pool>`) and parks nothing. A `quota-pending` or
+`quota-wrapped` project never gets the tick heartbeat. On later ticks a
+`quota-wrapped` project with a non-empty `PASSDOWN.md` is closed once
+every agent in it is idle or done (the same rule `down` uses), and an
+idle Nexus still `quota-pending` is re-sent the prompt. After 30 minutes
+pending (the sidecar's mtime), the tick writes a stub `PASSDOWN.md` (all
+six sections, `resets_at`, `BRING-UP: nothing to restart`) unless the
+Nexus already wrote a newer one, writes `quota-wrapped`, and tries the
+close. `--dry-run` prints the plan (`would quota park`) and writes
+nothing. `multiverse down` reports a closed, `quota-wrapped` project as
+`already parked (quota)` rather than skipping it. `multiverse dispatch`
+refuses a `quota-pending` or `quota-wrapped` project (exit 1) with a
+named reason: the project is quota-parked, `resets_at` when the park
+record or `PASSDOWN.md` has one, and how to resume (a backup seat from
+`quota_backup_accounts` immediately, else the same seat at that reset;
+`sweep --tick` / `multiverse timer` drive it). `--dry-run` reports the
+same refusal. `--force` overrides and prints the overridden reason.
+Fleet `pending`/`wrapped`/`up` do not refuse.
+
+**Quota resume.** `quota_backup_accounts` (top-level, a list of account
+names) is the ordered list of seats a quota-parked Nexus may resume on
+straight away. Left unset it defaults to every other account of the
+interactive seat's `kind`, in the order `config.toml` declares them; `[]`
+disables backups; a name that is not a configured account is a load-time
+config error. Each park records its pool, seat and reset clock in the
+project's `.multiverse/quota-park.state`. On a later `sweep --tick` (not
+halted, not `MULTIVERSE_READ_ONLY=1`), a `quota-wrapped` project with a
+non-empty `PASSDOWN.md` whose workspace is closed (or that the same tick
+just closed) is started through `start`'s own launch path, so the seed's
+PASSDOWN resume hook runs. Its own seat comes first, once the park's
+`resets_at` has passed or a fresh weekly reading taken after the park is
+below `quota_wrap_percent_used`. Otherwise the first backup that is fit:
+available, its pool breaker not FENCED or half-open, a free Nexus slot
+(`nexus_slots` above the Nexus panes already on it — so a backup must set
+`nexus_slots`; the default `0` hosts none), and either no usable gauge or a
+fresh weekly reading below the threshold. When nothing fits, the project
+waits for the reset and the tick sends one `multiverse notify` for the
+pool (`quota-fallback-low:<pool>`) naming why each backup was skipped,
+once per park. A resume sends one ordinary notify per pool
+(`quota-resume:<pool>`) naming the seat used. While `passdown.state`
+still reads `quota-wrapped` after a resume, the tick only reports that it
+is waiting for `up`; it neither closes nor relaunches the workspace.
+After a resume the parked pool is not parked again until a weekly
+reading observed after the park's `resets_at` is over the threshold, or,
+when the park had no reset clock, until 60 minutes after
+the resume. A Nexus resumed on a backup is judged by that backup's pool,
+and still gets the tick heartbeat. `--dry-run` prints `would resume on
+<seat>` and writes nothing. The resume is driven only by `sweep --tick`;
+`multiverse timer` is the opt-in host clock that runs that tick when no
+Nexus is left to.
+
 **Stuck resume.** A lane past the stuck threshold with a matching pane
 banner is not resumed on the first observation. `sweep` records that
 read in `.multiverse/stuck-signal-memory.json` and only confirms stuck

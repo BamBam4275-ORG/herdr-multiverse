@@ -38,6 +38,7 @@ mod start;
 mod stop;
 mod sweep;
 mod tasks;
+mod timer;
 /// `pub(crate)`, not private: `args.rs`'s own blanket-invocation test reaches
 /// this module's `herdr_env` lock across the `commands`/`args` module
 /// boundary (task `20261105-fixer-e1b6cc`).
@@ -463,6 +464,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "health" => health::run(args),
         "review-policy" => review_policy::run(args),
         "sweep" => sweep::run(args),
+        "timer" => timer::run(args),
         "result" => result::run(args),
         "activity" => activity::run(args),
         "backlog" => backlog::run(args),

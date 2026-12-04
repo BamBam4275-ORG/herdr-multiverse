@@ -226,21 +226,28 @@ pub const PASSDOWN_FILE: &str = ".multiverse/PASSDOWN.md";
 /// gates the resume hook below, never [`PASSDOWN_FILE`]'s mere existence —
 /// this project's own hand-written `PASSDOWN.md` is a standing archive with
 /// no sidecar, and keying on existence alone would re-run BRING-UP on every
-/// `start`.
-const PASSDOWN_STATE_FILE: &str = ".multiverse/passdown.state";
+/// `start`. Public so `down`/`up` (`mv-cli`'s `lifecycle.rs`) and the
+/// quota park read and write the same file this module resolves.
+pub const PASSDOWN_STATE_FILE: &str = ".multiverse/passdown.state";
 
 /// Resolve whether `repository` (or the home root, for the hub) is sitting
-/// on a pending fleet-down wrap. `None` only when the sidecar is absent —
-/// an ordinary project with a stale or archival `PASSDOWN.md` and no
-/// sidecar resumes exactly as it did before this hook existed. An existing
-/// sidecar that cannot be read, or whose content is neither `pending` nor
-/// `wrapped` nor `up`, fails closed as pending (the sidecar contract's own
-/// fail-closed row); `up` means BRING-UP already ran and is not pending.
+/// on a pending wrap — a fleet down (`pending`/`wrapped`) or a quota park
+/// (`quota-pending`/`quota-wrapped`, card `20261130-b-f39dae`). `None` when
+/// the sidecar is absent — an ordinary project with a stale or archival
+/// `PASSDOWN.md` and no sidecar resumes exactly as it did before this hook
+/// existed — or reads `up`, meaning BRING-UP already ran. An existing
+/// sidecar that cannot be read, or whose content is none of those values,
+/// fails closed as pending (the sidecar contract's own fail-closed row).
 /// Either way, `Some` additionally requires [`PASSDOWN_FILE`] to exist as a
 /// file, so a sidecar with no document behind it resolves to `None` too.
 pub fn resolve_passdown(repository: &Path) -> Option<PathBuf> {
     let pending = match fs::read_to_string(repository.join(PASSDOWN_STATE_FILE)) {
-        Ok(text) => text.trim() != "up",
+        Ok(text) => match text.trim() {
+            "up" => false,
+            "pending" | "wrapped" | "quota-pending" | "quota-wrapped" => true,
+            // Unrecognized (a typo, a torn write): fail closed as pending.
+            _ => true,
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(_) => true,
     };
@@ -277,6 +284,44 @@ pub const WRAP_PROMPT: &str = "The fleet is going down. Let any live lane finish
     to restart\" when there is none. After a verified backup, stop this project's own remote \
     stack with `compose down`, never `-v`. Then replace `.multiverse/passdown.state` with the \
     single line `wrapped` and go idle. Do not close your own pane.";
+
+/// The quota-park twin of [`WRAP_PROMPT`] (card `20261130-b-f39dae`): the
+/// same six [`PASSDOWN_FILE`] sections and the same compose-down rule, but
+/// it parks one project for a spent weekly quota rather than taking the
+/// fleet down, and it writes `quota-wrapped` so `down`/`up`'s own
+/// `wrapped` check never mistakes it for a fleet wrap. Delivered through
+/// [`quota_wrap_prompt`], which adds the reset clock when the caller knows
+/// it.
+pub const QUOTA_WRAP_PROMPT: &str = "This is a quota park, not a fleet down: this seat's \
+    weekly quota is nearly spent, so this project parks until it resets. Do not dispatch \
+    anything. Let any live lane finish, or commit its work to its own lane branch — never \
+    main, never a merge. Write `.multiverse/PASSDOWN.md` with `## STATE`, `## IN FLIGHT`, \
+    `## DECISIONS`, `## NEXT UP`, `## BRING-UP`, and `## GOTCHAS` sections; `STATE` names the \
+    reason (weekly quota park) and `resets_at`, and `BRING-UP` names exact commands for this \
+    project, or says \"nothing to restart\" when there is none. After a verified backup, stop \
+    this project's own remote stack with `compose down`, never `-v`. Then replace \
+    `.multiverse/passdown.state` with the single line `quota-wrapped` and go idle. Do not close \
+    your own pane.";
+
+/// [`QUOTA_WRAP_PROMPT`] plus the reset clock: `resets_at` as the gauge
+/// recorded it when the caller knows it, else an instruction to record the
+/// clock as unknown. A blank `resets_at` counts as unknown, and line breaks
+/// are flattened so the prompt stays one line in the pane.
+pub fn quota_wrap_prompt(resets_at: Option<&str>) -> String {
+    let clock = resets_at
+        .map(|value| value.replace(['\r', '\n'], " ").trim().to_string())
+        .filter(|value| !value.is_empty());
+    match clock {
+        Some(clock) => format!(
+            "{QUOTA_WRAP_PROMPT} The quota resets at `{clock}`; write that as `resets_at` in \
+             `## STATE`."
+        ),
+        None => format!(
+            "{QUOTA_WRAP_PROMPT} The reset clock is unknown; write `resets_at: unknown` in \
+             `## STATE`."
+        ),
+    }
+}
 
 /// Everything `seed_body`/`render_seed` needs to render a project's Nexus
 /// seed: resolved config, resolved handoff, and the roles currently
@@ -883,9 +928,16 @@ fn home_seed_body(context: &HomeSeedContext<'_>, command: &str) -> String {
         }
         text.push('\n');
     }
-    text.push_str(
-        "## Checking on projects\n\nRead-only forms; nothing here dispatches or writes.\n\n```sh\n",
-    );
+    text.push_str(&format!(
+        "## Checking on projects\n\n\
+         Nothing here dispatches. Every form is read-only except the last, which runs \
+         `sweep --tick` once per cycle as the backup clock for the quota park, so a parked \
+         project still resumes at its reset. The host timer (`{command} timer install`, \
+         opt-in) is the primary clock: the line ticks only when `timer status` does not \
+         report `backup tick: not needed` — the timer is not installed, not loaded, or has \
+         not run within its interval plus a margin — so a healthy timer's tick is never \
+         doubled. Run it exactly as written.\n\n```sh\n",
+    ));
     for action in [
         "tasks <project>".to_string(),
         "board --all --limit 200".into(),
@@ -893,6 +945,10 @@ fn home_seed_body(context: &HomeSeedContext<'_>, command: &str) -> String {
         "check".into(),
         "accounts".into(),
         "backlog list <project>".into(),
+        // Ticks unless the host timer positively reports itself healthy:
+        // a failed `timer status` still ticks, because a missed tick
+        // strands a parked fleet while a doubled one only spends a turn.
+        format!("timer status | grep -q '^backup tick: not needed' || {command} sweep --tick"),
     ] {
         text.push_str(&format!("{command} {action}\n"));
     }
@@ -1406,6 +1462,44 @@ mod tests {
         assert!(!seed.contains("assigned to repository"));
     }
 
+    /// Backlog `20261203-b-57df22` (quota park slice 5): the home Nexus
+    /// runs `sweep --tick` every cycle as the backup clock behind the
+    /// opt-in host timer, inside the checking block, never as a read-only
+    /// form. Card `20261204-b-3e130d`: only when `timer status` does not
+    /// confirm a healthy timer, so the timer's tick is never doubled.
+    #[test]
+    fn home_seed_checking_list_runs_sweep_tick_as_the_backup_clock() {
+        let dir = TempDir::new();
+        let none: [(String, PathBuf); 0] = [];
+        let seed = render_home_seed(&home_context(&dir.0, &none));
+        let command = multiverse_invocation();
+        let block = seed
+            .split_once("## Checking on projects")
+            .and_then(|(_, rest)| rest.split_once("## Routing work to a project"))
+            .map(|(block, _)| block)
+            .expect("home seed has a checking section");
+        assert!(
+            block.contains(&format!(
+                "\n{command} timer status | grep -q '^backup tick: not needed' || \
+                 {command} sweep --tick\n```"
+            )),
+            "{block}"
+        );
+        assert!(
+            !block.contains(&format!("\n{command} sweep --tick")),
+            "an unconditional backup tick doubles the host timer's: {block}"
+        );
+        assert!(block.contains("backup clock"), "{block}");
+        assert!(
+            block.contains(&format!("{command} timer install")),
+            "{block}"
+        );
+        assert!(
+            !block.contains("nothing here dispatches or writes"),
+            "{block}"
+        );
+    }
+
     #[test]
     fn home_seed_digest_changes_with_the_project_list() {
         let dir = TempDir::new();
@@ -1523,6 +1617,93 @@ mod tests {
         let dir = TempDir::new();
         write_sidecar(&dir.0, "pending");
         assert_eq!(resolve_passdown(&dir.0), None);
+    }
+
+    // --- the quota park (card `20261130-b-f39dae`, slice 2) ---------------
+
+    #[test]
+    fn resolve_passdown_matches_the_explicit_sidecar_set() {
+        let dir = TempDir::new();
+        let passdown = Some(dir.0.join(".multiverse").join("PASSDOWN.md"));
+        assert_eq!(resolve_passdown(&dir.0), None, "no sidecar, no PASSDOWN");
+        write_passdown(&dir.0);
+        assert_eq!(resolve_passdown(&dir.0), None, "missing sidecar");
+        for value in ["pending", "wrapped", "quota-pending", "quota-wrapped"] {
+            write_sidecar(&dir.0, &format!("{value}\n"));
+            assert_eq!(resolve_passdown(&dir.0), passdown, "{value} is pending");
+        }
+        write_sidecar(&dir.0, "up\n");
+        assert_eq!(resolve_passdown(&dir.0), None, "up is not pending");
+        // A typo of a quota value still fails closed as pending.
+        write_sidecar(&dir.0, "quota-wraped");
+        assert_eq!(resolve_passdown(&dir.0), passdown, "unknown fails closed");
+    }
+
+    #[test]
+    fn quota_wrap_prompt_is_a_quota_park_that_writes_quota_wrapped() {
+        for prompt in [QUOTA_WRAP_PROMPT, &quota_wrap_prompt(None)] {
+            assert!(prompt.contains("quota park, not a fleet down"));
+            for section in [
+                "## STATE",
+                "## IN FLIGHT",
+                "## DECISIONS",
+                "## NEXT UP",
+                "## BRING-UP",
+                "## GOTCHAS",
+            ] {
+                assert!(prompt.contains(section), "missing {section}");
+            }
+            assert!(prompt.contains("`resets_at`"));
+            assert!(prompt.contains("single line `quota-wrapped`"));
+            assert!(!prompt.contains("single line `wrapped`"));
+            assert!(prompt.contains("`compose down`, never `-v`"));
+            assert!(prompt.contains("Do not close your own pane."));
+            assert!(prompt.contains("Do not dispatch anything."));
+        }
+        assert_ne!(QUOTA_WRAP_PROMPT, WRAP_PROMPT);
+    }
+
+    #[test]
+    fn quota_wrap_prompt_names_the_reset_clock_only_when_known() {
+        let known = quota_wrap_prompt(Some("2026-12-07T12:00:00Z"));
+        assert!(known.starts_with(QUOTA_WRAP_PROMPT));
+        assert!(known.contains("The quota resets at `2026-12-07T12:00:00Z`"));
+        assert!(!known.contains("unknown"));
+
+        for unknown in [None, Some(""), Some("  \n")] {
+            let prompt = quota_wrap_prompt(unknown);
+            assert!(prompt.starts_with(QUOTA_WRAP_PROMPT));
+            assert!(prompt.contains("`resets_at: unknown`"), "{unknown:?}");
+            assert!(!prompt.contains("The quota resets at"));
+        }
+
+        // A clock with a line break stays one line in the pane.
+        let flattened = quota_wrap_prompt(Some("2026-12-07\n12:00Z"));
+        assert!(!flattened.contains('\n'));
+        assert!(flattened.contains("`2026-12-07 12:00Z`"));
+    }
+
+    #[test]
+    fn rendered_seeds_carry_the_quota_park_subsection() {
+        let directives = TempDir::new();
+        let mut project = context(&directives.0);
+        project.role_prompt = None; // the shipped `role-nexus.md` body
+        let seed = render_seed(&project);
+        let fleet = seed
+            .find("## Fleet down / Fleet up")
+            .expect("fleet section");
+        let quota = seed.find("## Quota park").expect("quota park section");
+        assert!(fleet < quota, "Quota park sits after Fleet down / Fleet up");
+        assert!(seed.contains("single line\n   `quota-wrapped`"));
+        assert!(seed.contains("single line `up` before\ndispatching anything"));
+
+        let none: [(String, PathBuf); 0] = [];
+        let home = render_home_seed(&home_context(&directives.0, &none));
+        let fleet = home.find("## Fleet down / Fleet up").expect("home fleet");
+        let quota = home.find("## Quota park").expect("home quota park");
+        assert!(fleet < quota);
+        assert!(home.contains("`quota-wrapped`"));
+        assert!(home.contains("line `up` before routing anything"));
     }
 
     #[test]
