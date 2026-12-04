@@ -695,6 +695,9 @@ fn resolve_requested_projects<'a>(
 /// a test can hand this a scripted [`AgentPanes`] instead of `HerdrAgents`,
 /// so `cargo test` never spawns a real Herdr.
 fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failure> {
+    if let Some(selector) = args.get_one::<String>("for-pane") {
+        return inspect_pane(args, selector, agents);
+    }
     if args.get_one::<String>("supersede").is_some() {
         return supersede(args);
     }
@@ -820,6 +823,87 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
     // above promises "the whole fleet" for exactly this case; fall back
     // to it instead of failing (card 20261102-b-2691da).
     list_fleet(args, agents)
+}
+
+/// Plugin pane inspection is always a reader, independent of cwd and of
+/// the automatic reconciliation performed by the ordinary task listing.
+fn inspect_pane(
+    args: &ArgMatches,
+    selector: &str,
+    agents: &mut impl AgentPanes,
+) -> Result<(), Failure> {
+    if selector.is_empty() {
+        return Err(Failure::Config(
+            "pane or agent name must not be empty".into(),
+        ));
+    }
+    let config = super::load_config(args)?;
+    let mut matches = Vec::new();
+    for project in config.projects.values() {
+        let Some(root) = project_path(project) else {
+            continue;
+        };
+        for task in mv_state::tasks::sweep_tasks(root) {
+            if task.pane.as_deref() == Some(selector) || task.agent.as_deref() == Some(selector) {
+                matches.push((project.name.clone(), root.to_path_buf(), task));
+            }
+        }
+    }
+    if matches.len() != 1 {
+        return Err(Failure::Config(format!(
+            "expected one task for pane or agent {selector:?}; found {}",
+            matches.len()
+        )));
+    }
+    let (project, root, task) = matches.pop().expect("one match");
+    let live = agents.list_checked();
+    let (events, _) = gather_task_events(&root);
+    let (state, _, _, _) = classify(
+        events.get(&task.task_id),
+        task.file_status,
+        task.unrecognized_status.as_deref(),
+        live.as_deref(),
+    );
+    let status = task
+        .status
+        .or(task.file_status)
+        .map_or(state, TaskStatus::as_str);
+    let cards: Vec<_> = mv_state::backlog::read_items(&root, false)
+        .into_iter()
+        .filter(|item| item.task_id == task.task_id)
+        .map(|item| item.item)
+        .collect();
+    let lane = mv_state::tasks::lane_task_id(&task);
+    let worktree = if !task.branch.starts_with("multiverse/") {
+        root.clone()
+    } else {
+        mv_state::tasks::safe_lane_root(&root, lane).unwrap_or_else(|| root.clone())
+    };
+    println!("task: {}", task.task_id);
+    println!("project: {project}");
+    println!("role: {}", display_role(&task.role));
+    println!("status: {status} ({state})");
+    println!(
+        "card: {}",
+        if cards.is_empty() {
+            DASH.into()
+        } else {
+            cards.join(", ")
+        }
+    );
+    println!("worktree: {}", worktree.display());
+    println!("pane: {}", task.pane.as_deref().unwrap_or(DASH));
+    println!("agent: {}", task.agent.as_deref().unwrap_or(DASH));
+    println!("reclaim preview (snapshot; nothing is closed):");
+    reclaimable_and_report(
+        &root,
+        args,
+        agents,
+        Some(&config),
+        live.as_deref(),
+        Some(&task.task_id),
+    );
+    Ok(())
 }
 
 /// Every configured project's task list, one after another — the fleet
@@ -1077,6 +1161,65 @@ fn build_rows(
     (rows, needs_look)
 }
 
+/// Card `20261204-b-967102`: an Antigravity (`agy`) lane Herdr reports
+/// idle/done with no status file whose visible pane still shows a
+/// background task running (`N task(s)` in the footer, or a
+/// `● [HH:MM:SS] … running` line) is working, not stalled. Uses the same
+/// `read_visible` path `probe_blocking_prompt` already pays; display
+/// only, like the board's `waiting-on-shell` override. A missing config,
+/// failed read, or non-agy seat leaves the stalled / possibly-frozen
+/// note `build_rows` already wrote.
+fn apply_agy_busy_overrides(
+    rows: &mut [Row],
+    root: &Path,
+    live: Option<&[LiveAgentStatus]>,
+    config: Option<&mv_config::load::Config>,
+    agents: &mut impl AgentPanes,
+) {
+    let Some(config) = config else {
+        return;
+    };
+    let Some(live) = live else {
+        return;
+    };
+    let (events, _) = gather_task_events(root);
+    for row in rows.iter_mut() {
+        if row.state != "stalled" {
+            continue;
+        }
+        let Some(events) = events.get(&row.task_id) else {
+            continue;
+        };
+        let Some(account) = config.accounts.get(&events.account) else {
+            continue;
+        };
+        if account.kind != "antigravity" {
+            continue;
+        }
+        let Some(pane) = events.effective_pane() else {
+            continue;
+        };
+        let Some(current) = live.iter().find(|agent| agent.pane_id == pane) else {
+            continue;
+        };
+        if !current.status.is_some_and(AgentState::is_ready_for_input) {
+            continue;
+        }
+        let Some(text) = agents.read_visible(pane) else {
+            continue;
+        };
+        if !mv_engine::sweep_nudges::waiting_on_agy_task(&text) {
+            continue;
+        }
+        row.state = "running";
+        row.note = Some(
+            "waiting-on-task: a background task is still running \u{2014} not finished, \
+             do not reclaim"
+                .to_string(),
+        );
+    }
+}
+
 // Python `cmd_tasks` (`cli.py:7668-7669`) sorts on `(priority, created_at)`
 // only, with no id tie-break; `sorted()` is stable, so two items sharing a
 // priority and a second-granularity `created_at` keep `read_items`'s own
@@ -1177,7 +1320,8 @@ fn list(
         Vec::new()
     };
 
-    let (rows, needs_look) = build_rows(root, args, live.as_deref(), outcome_lines.as_ref());
+    let (mut rows, needs_look) = build_rows(root, args, live.as_deref(), outcome_lines.as_ref());
+    apply_agy_busy_overrides(&mut rows, root, live.as_deref(), config, agents);
     // Python `cmd_tasks` (`cli.py:7368-7381`) is silent when a project has
     // no dispatched tasks *and* no open backlog — it never prints
     // "no tasks found". Open backlog is a section of this listing, not a
@@ -1219,13 +1363,11 @@ fn list(
         }
         redeliver_trust_dialogs_and_report(root, args, config, live.as_deref(), !read_only);
     }
-    if !read_only {
-        if args.get_flag("close-stranded") {
-            close_stranded_and_report(root, &rows, args, agents, live.as_deref());
-        }
-        if args.get_flag("reclaimable") {
-            reclaimable_and_report(root, args, agents, config, live.as_deref());
-        }
+    if !read_only && args.get_flag("close-stranded") {
+        close_stranded_and_report(root, &rows, args, agents, live.as_deref());
+    }
+    if args.get_flag("reclaimable") {
+        reclaimable_and_report(root, args, agents, config, live.as_deref(), None);
     }
     // Python `cmd_tasks` (`cli.py:7662-7663`) prints `open backlog:` after
     // the `--reconcile`/`--close-stranded`/`--reclaimable` write-leg
@@ -1321,9 +1463,10 @@ fn close_stranded_and_report(
 /// Card `20261122-b-4ad223`: a candidate on a Claude seat whose pane
 /// footer still shows a running background shell is printed `kept …
 /// waiting-on-shell` and never closed, `--yes` or not — a recorded lane
-/// can still have its own suite running. A Claude pane whose text cannot
-/// be read is kept too. `mv_state::tasks::reclaimable_panes` cannot apply
-/// this itself (mv-state sits below the mv-engine classifier), so the
+/// can still have its own suite running. Antigravity seats receive the same
+/// protection when their pane shows a running background task. An unreadable
+/// Claude or Antigravity pane is kept too. `mv_state::tasks::reclaimable_panes`
+/// cannot apply this itself (mv-state sits below the mv-engine classifier), so the
 /// candidates are filtered here, by the same
 /// [`super::dispatch::reclaim_shell_check`] the pre-dispatch reclaim uses.
 /// `config` of `None` (no loadable config) skips the check.
@@ -1333,13 +1476,22 @@ fn reclaimable_and_report(
     agents: &mut impl AgentPanes,
     config: Option<&mv_config::load::Config>,
     live: Option<&[LiveAgentStatus]>,
+    task_filter: Option<&str>,
 ) {
     if live.is_none() {
+        println!("  reclaimable: unknown (Herdr agent listing unavailable)");
         return;
     }
-    let apply = args.get_flag("yes");
+    let apply = args.get_flag("yes") && !read_only_mode(args) && task_filter.is_none();
     let mut observed = ObservedAgents::new(agents, live);
-    let (candidates, stale) = mv_state::tasks::reclaimable_panes(root, &mut observed);
+    let (mut candidates, mut stale) = mv_state::tasks::reclaimable_panes(root, &mut observed);
+    if let Some(task_id) = task_filter {
+        candidates.retain(|task| task.task_id == task_id);
+        stale.retain(|task| task.task_id == task_id);
+        if candidates.is_empty() {
+            println!("  reclaimable: no (not a close candidate)");
+        }
+    }
 
     // Card `20261122-b-78bcf9`: every candidate's lane is now checked for
     // leftovers once its pane closes (or, without `--yes`, previewed), so
@@ -1380,8 +1532,11 @@ fn reclaimable_and_report(
             ReclaimShellCheck::WaitingOnShell => {
                 Some("waiting-on-shell: a background shell is still running")
             }
+            ReclaimShellCheck::WaitingOnTask => {
+                Some("waiting-on-task: a background task is still running")
+            }
             ReclaimShellCheck::Unreadable => {
-                Some("pane could not be read to rule out a running background shell")
+                Some("pane could not be read to rule out running background work")
             }
         };
         if let Some(reason) = kept_because {
@@ -3379,6 +3534,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reclaimable_read_only_with_yes_still_closes_and_writes_nothing() {
+        let root = temp_dir("reclaimable-read-only");
+        let log = mv_state::log::ProjectLog::new(&root);
+        log.append(
+            "2026-12-04T00:00:00Z\tevent=dispatch\ttask=20261204-critic-aaaaaa\trole=critic",
+        )
+        .unwrap();
+        log.append("2026-12-04T00:01:00Z\tevent=result\ttask=20261204-critic-aaaaaa\tstatus=done\tstate=done\tpane=w1:p1").unwrap();
+        let before = std::fs::read(log.path()).unwrap();
+        let args = matches(&["tasks", "--read-only", "--reclaimable", "--yes"]);
+        let mut agents = FakeAgents::new(&["w1:p1"]).with_status("w1:p1", AgentState::Idle);
+        assert!(list(&root, None, &args, &mut agents, None).is_ok());
+        assert_eq!(agents.list().len(), 1);
+        assert_eq!(std::fs::read(log.path()).unwrap(), before);
+    }
+
     /// `--reclaimable` without `--yes` previews the pane close and lists
     /// leftovers; it never closes the pane and never signals the leftover.
     #[test]
@@ -4030,6 +4202,68 @@ mod tests {
                  not still spending — go look at the pane."
             )
         );
+    }
+
+    /// Card `20261204-b-967102`: a four-hour-old Antigravity pane Herdr
+    /// reports `done` with no status file whose screen still shows a
+    /// running background task is `running` (`waiting-on-task`), not
+    /// possibly frozen. Without that screen, the existing frozen warning
+    /// stays. Revert check: drop `apply_agy_busy_overrides` from `list`
+    /// and both cases stay `stalled` with the possibly-frozen note.
+    #[test]
+    fn an_agy_row_with_a_running_background_task_is_running_not_possibly_frozen() {
+        let running =
+            include_str!("../../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+        let idle = include_str!("../../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+        let (state, note) = agy_stalled_row_after_override("agy-busy-running", running);
+        assert_eq!(state, "running");
+        assert!(
+            note.as_deref()
+                .is_some_and(|note| note.starts_with("waiting-on-task")),
+            "{note:?}"
+        );
+        let (state, note) = agy_stalled_row_after_override("agy-busy-idle", idle);
+        assert_eq!(state, "stalled");
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "possibly frozen: agent reports done with no status file for 4 hr \u{2014} not \
+                 acted on; try `herdr agent prompt sb-buil-ag` or `dispatch --into \
+                 20250101-fixer-aaaaaa`."
+            )
+        );
+    }
+
+    fn agy_stalled_row_after_override(tag: &str, pane_text: &str) -> (String, Option<String>) {
+        let root = temp_dir(tag);
+        let stamp =
+            mv_core::time::format_seconds_utc(mv_core::time::now_utc() - time::Duration::hours(4));
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "{stamp}\tevent=dispatch\ttask=20250101-fixer-aaaaaa\trole=builder\taccount=seat\tagent=sb-buil-ag\n\
+                 {stamp}\tevent=started\ttask=20250101-fixer-aaaaaa\tpane=w1:p1\n"
+            ),
+        );
+        let args = matches(&["tasks"]);
+        let live = [LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: None,
+            status: Some(AgentState::Done),
+        }];
+        let (mut rows, _) = build_rows(&root, &args, Some(&live), None);
+        let toml = format!(
+            "[accounts.seat]\nkind = \"antigravity\"\nshort = \"ag\"\nconfig_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = \"/tmp\"\npool = \"antigravity\"\n\
+             [projects.x]\npath = \"{}\"\n",
+            root.display()
+        );
+        let config = mv_config::load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let mut agents = FakeAgents::new(&["w1:p1"])
+            .with_status("w1:p1", AgentState::Done)
+            .with_visible("w1:p1", pane_text);
+        apply_agy_busy_overrides(&mut rows, &root, Some(&live), Some(&config), &mut agents);
+        let row = &rows[0];
+        (row.state.to_string(), row.note.clone())
     }
 
     #[test]

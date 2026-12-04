@@ -36,10 +36,14 @@ cargo deny check
 Packaging, plugin-action, or lifecycle changes also need
 `python3 scripts/test_plugin.py`.
 
-Run `cargo fmt --all` only when its writes remain within your scope. Run the
-full suite once after implementation, wait for that run, and rerun only for
-a failure or further code change. Report unavailable tools or failed checks
-honestly. Keep test/build artifacts out of commits; `target/` and `bin/` are
+Run `cargo fmt --all` only when its writes remain within your scope. A lane
+runs TARGETED checks only: `cargo fmt --all -- --check`, clippy and tests for
+the crates it touched (`-p <crate>`), and `scripts/test_plugin.py` when the
+change needs it, all with `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`. The
+Nexus runs the full suite above once per merge or release, one cargo build at
+a time on a shared host. Run a lane's full suite only when its brief says
+so. Rerun only for a failure or further code change. Report unavailable
+tools or failed checks honestly. Keep test/build artifacts out of commits; `target/` and `bin/` are
 already ignored. Do not force-add task audit files under `.multiverse/`.
 
 ## Behavior and verification

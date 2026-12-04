@@ -1112,6 +1112,11 @@ fn menu_reason(text: &str) -> bool {
 /// [`is_trust_dialog`] keys off it.
 const TRUST_DIALOG: &str = "trust dialog";
 
+/// [`RunnerError::NeedsAttention`] reason when an Antigravity pane never
+/// accepted the dispatch brief after one retry (card `20261204-b-5c4414`).
+/// [`is_brief_not_delivered`] and [`failed_to_start_reason`] key off it.
+const BRIEF_NOT_DELIVERED: &str = "brief-not-delivered";
+
 const TRUST_NEEDLES: &[&str] = &[
     "do you trust",
     // Grok Build 1.0.92's first-run dialog (card `20261122-b-1961a6`,
@@ -1248,6 +1253,35 @@ fn is_trust_dialog(error: &RunnerError) -> bool {
         RunnerError::NeedsAttention { reason, .. }
             if reason == TRUST_DIALOG || reason == &format!("dialog ({TRUST_DIALOG})")
     )
+}
+
+fn is_brief_not_delivered(error: &RunnerError) -> bool {
+    matches!(
+        error,
+        RunnerError::NeedsAttention { reason, .. } if reason == BRIEF_NOT_DELIVERED
+    )
+}
+
+fn is_antigravity_kind(kind: &str) -> bool {
+    matches!(kind, "antigravity" | "agy")
+}
+
+/// Antigravity's idle composer is a line that is only `>` — confirmed
+/// against `tests/fixtures/stall-cause/agy-idle-done-no-task.txt`. A
+/// trust-dialog option line (`> Yes, I trust this folder`) is longer
+/// and must not count: [`visible`] refuses that dialog first.
+fn agy_idle_prompt_visible(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == ">")
+}
+
+/// Whether `prompt` actually reached the pane — wrapping and box-drawing
+/// stripped, same as [`prompt_still_in_composer`], but over the whole
+/// screen: an accepted brief may sit in the composer *or* have already
+/// scrolled into the turn.
+fn agy_prompt_accepted(text: &str, prompt: &str) -> bool {
+    let haystack = strip_composer_noise(text);
+    haystack.contains(&strip_composer_noise(prompt))
+        || haystack.contains(&strip_composer_noise(distinctive_tail(prompt)))
 }
 
 fn update_screen(text: &str) -> bool {
@@ -1738,6 +1772,9 @@ fn deliver_prompt(
 ) -> Result<(), RunnerError> {
     let prompt = format!("Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
         brief.display(), brief.with_file_name("result.md").display(), brief.with_file_name("status").display());
+    if is_antigravity_kind(&task.launch.kind) {
+        return deliver_agy_brief(herdr, task, &prompt, timing);
+    }
     deliver_prompt_to(
         herdr,
         &task.launch.agent_name,
@@ -1747,6 +1784,82 @@ fn deliver_prompt(
         task.baseline_seq,
         timing,
     )
+}
+
+/// First-dispatch brief for Antigravity (card `20261204-b-5c4414`): send
+/// via `agent prompt`, confirm the pane left idle for working *or* the
+/// screen shows the brief, and retry that send once if it did not land.
+/// Never presses a key — a trust dialog is reported, not answered. Two
+/// failed sends become [`BRIEF_NOT_DELIVERED`].
+fn deliver_agy_brief(
+    herdr: &mut impl Herdr,
+    task: &Dispatched,
+    prompt: &str,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let name = task.launch.agent_name.as_str();
+    let pane = task.pane.as_str();
+    for _ in 0..2 {
+        visible(herdr, name, pane)?;
+        match herdr.call(
+            &argv::agent_prompt(name, prompt, false, None),
+            Duration::from_secs(120),
+        ) {
+            Ok(result)
+                if matches!(
+                    result.error_code(),
+                    Some(HerdrErrorCode::AgentBlocked | HerdrErrorCode::AgentNotReady)
+                ) =>
+            {
+                return Err(attention(name, pane, result.message()));
+            }
+            Ok(_) | Err(_) => {}
+        }
+        match confirm_agy_delivered(herdr, name, pane, prompt, task.baseline_seq, timing) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(attention(name, pane, BRIEF_NOT_DELIVERED))
+}
+
+/// Whether the Antigravity pane picked up `prompt`: `Working`, a sequence
+/// move into idle/done, or the brief visible on the screen. `Ok(false)`
+/// means the budget observed no such evidence — retry, do not press Enter.
+fn confirm_agy_delivered(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<bool, RunnerError> {
+    let start = Instant::now();
+    loop {
+        if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
+            if let Some((state, seq)) = result
+                .payload
+                .as_ref()
+                .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            {
+                if state == AgentState::Working {
+                    return Ok(true);
+                }
+                if seq > baseline_seq && matches!(state, AgentState::Idle | AgentState::Done) {
+                    return Ok(true);
+                }
+            }
+        }
+        match visible(herdr, name, pane) {
+            Err(error @ RunnerError::NeedsAttention { .. }) => return Err(error),
+            Ok(text) if agy_prompt_accepted(&text, prompt) => return Ok(true),
+            Ok(_) | Err(_) => {}
+        }
+        if !pause(start, timing.prompt, timing.poll) {
+            return Ok(false);
+        }
+    }
 }
 
 /// Whether `prompt` has actually landed with `name`/`pane`: the agent is
@@ -2526,17 +2639,58 @@ fn start_agent_in_pane<S: DispatchStore>(
 /// It is never answered here. If it does not clear in time,
 /// `finalize_dispatch_attempt` keeps the pane and does not record it
 /// failed.
+///
+/// Card `20261204-b-5c4414`: an Antigravity pane is not ready for the
+/// brief just because Herdr lists it idle — its TUI has to show the idle
+/// prompt first. A trust dialog during that wait is still never answered.
 fn wait_ready_or_trust_cleared(
     herdr: &mut impl Herdr,
     agent: &str,
     pane: &str,
     timing: &Timing,
+    kind: &str,
 ) -> Result<u64, RunnerError> {
-    match wait_ready(herdr, agent, pane, timing) {
+    let seq = match wait_ready(herdr, agent, pane, timing) {
         Err(dialog) if is_trust_dialog(&dialog) => {
-            wait_for_trust_dialog_to_clear(herdr, agent, pane, timing, dialog)
+            wait_for_trust_dialog_to_clear(herdr, agent, pane, timing, dialog)?
         }
-        other => other,
+        other => other?,
+    };
+    if is_antigravity_kind(kind) {
+        match wait_agy_interactive_ready(herdr, agent, pane, timing) {
+            Err(dialog) if is_trust_dialog(&dialog) => {
+                wait_for_trust_dialog_to_clear(herdr, agent, pane, timing, dialog)?;
+                wait_agy_interactive_ready(herdr, agent, pane, timing)?;
+            }
+            other => other?,
+        }
+    }
+    Ok(seq)
+}
+
+/// Poll until Antigravity's idle prompt is on the pane, bounded by
+/// `timing.readiness`. Herdr can list the agent idle before the TUI is
+/// actually ready to accept a brief (card `20261204-b-5c4414`). A dialog
+/// or menu is returned at once; a blank or failed read keeps polling (a
+/// TUI redraw). Never sends a key.
+fn wait_agy_interactive_ready(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let start = Instant::now();
+    loop {
+        match visible(herdr, agent, pane) {
+            Err(error @ RunnerError::NeedsAttention { .. }) => return Err(error),
+            Ok(text) if agy_idle_prompt_visible(&text) => return Ok(()),
+            Ok(_) | Err(_) => {}
+        }
+        if !pause(start, timing.readiness, timing.poll) {
+            return Err(RunnerError::Refused(format!(
+                "agent {agent} in pane {pane} did not become readable and ready"
+            )));
+        }
     }
 }
 
@@ -2641,25 +2795,30 @@ pub fn prompt_dispatch(
     let attempt = (|| {
         store.setup_lane(&launch)?;
         let mut pane = pane;
-        let baseline_seq =
-            match wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing) {
-                Err(first) if is_never_started(&first) => {
-                    pane = restart_never_started(
-                        store,
-                        herdr,
-                        &launch,
-                        &pane,
-                        &current_pane,
-                        timing,
-                        first,
-                        &mut owned_pane,
-                        None,
-                        FleetLock::Acquire,
-                    )?;
-                    wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing)?
-                }
-                other => other?,
-            };
+        let baseline_seq = match wait_ready_or_trust_cleared(
+            herdr,
+            &launch.agent_name,
+            &pane,
+            timing,
+            &launch.kind,
+        ) {
+            Err(first) if is_never_started(&first) => {
+                pane = restart_never_started(
+                    store,
+                    herdr,
+                    &launch,
+                    &pane,
+                    &current_pane,
+                    timing,
+                    first,
+                    &mut owned_pane,
+                    None,
+                    FleetLock::Acquire,
+                )?;
+                wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing, &launch.kind)?
+            }
+            other => other?,
+        };
         refuse_if_parked_on_dialog(herdr, &launch.agent_name, &pane, &launch.kind)?;
         let mut task = Dispatched {
             launch,
@@ -2691,6 +2850,9 @@ fn failed_to_start_reason(error: &RunnerError) -> &'static str {
         // other needs-attention pane — it is the one shape that is not
         // recorded `failed-to-start` while it is still up.
         error if is_trust_dialog(error) => "needs-attention:trust-dialog",
+        // Card `20261204-b-5c4414`: the brief was sent twice and never
+        // landed in an Antigravity pane.
+        error if is_brief_not_delivered(error) => "needs-attention:brief-not-delivered",
         RunnerError::NeedsAttention { .. } => "needs-attention",
         // Cards `20261122-b-b8c4b7` / `20261124-b-976ac1`: no agent entry
         // or no pane text in the whole readiness budget, or a command-route
@@ -2918,15 +3080,24 @@ fn finalize_dispatch_attempt<T>(
             if let Some(launch) = &dispatched {
                 let pane = owned_pane.as_deref().unwrap_or("");
                 store.warn(&format!(
-                    "task {:?}: pane {pane} is waiting on a trust dialog \
+                    "task {:?}: pane {pane} worktree {} is waiting on a trust dialog \
                      (reason={reason}); not recorded failed-to-start and the brief \
                      was not delivered — answer the dialog in that pane, then \
                      re-deliver the brief",
-                    launch.task_id
+                    launch.task_id,
+                    launch.cwd.display()
                 ));
             }
         } else if let Some(launch) = &dispatched {
             let pane = owned_pane.as_deref().unwrap_or("");
+            if is_brief_not_delivered(error) {
+                store.warn(&format!(
+                    "task {:?}: pane {pane} worktree {} never accepted the brief \
+                     (reason={reason})",
+                    launch.task_id,
+                    launch.cwd.display()
+                ));
+            }
             if let Err(cleanup) = store.record_failed_to_start_reason(launch, pane, reason) {
                 store.warn(&format!(
                     "could not record failed-to-start for task {:?}: {cleanup}",
@@ -3397,6 +3568,15 @@ mod tests {
         /// send of either kind, used to find the "second" read
         /// `second_get_override` targets.
         gets_since_prompt: usize,
+        /// Card `20261204-b-5c4414`: how many `pane read`s still show a
+        /// starting-up Antigravity screen (no idle `>` prompt) before the
+        /// next one finds the idle composer. `None` leaves the start-time
+        /// banner as-is.
+        agy_ready_after_reads: Option<usize>,
+        /// How many leading `agent prompt` sends return success without
+        /// changing pane text or agent state — the brief never reached
+        /// Antigravity's TUI (card `20261204-b-5c4414`).
+        drop_prompts: usize,
     }
     impl Fake {
         fn edit(&self, change: impl FnOnce(&mut Value)) {
@@ -3639,6 +3819,17 @@ mod tests {
                 // `second_get_override` off "the second `get` read after a
                 // prompt send"; start counting fresh from every send.
                 self.gets_since_prompt = 0;
+                if self.drop_prompts > 0 {
+                    self.drop_prompts -= 1;
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
                 let name = &command.argv[3];
                 let text = &command.argv[4];
                 if !text.is_empty() && self.stuck_pastes > 0 {
@@ -3698,6 +3889,17 @@ mod tests {
                 }
             }
             if command.argv[1] == "pane" && action == "read" {
+                if let Some(left) = self.agy_ready_after_reads {
+                    let pane = command.argv[3].clone();
+                    if left > 0 {
+                        self.agy_ready_after_reads = Some(left - 1);
+                    } else {
+                        self.agy_ready_after_reads = None;
+                        self.edit(|state| {
+                            state["text"][&pane] = json!(AGY_IDLE);
+                        });
+                    }
+                }
                 if let Some(left) = self.trust_clears_after_reads {
                     let pane = command.argv[3].clone();
                     let state: Value =
@@ -3783,6 +3985,7 @@ mod tests {
                 let unreadable = self.unreadable || blank;
                 let banner = self.banner;
                 let never_ready = self.never_ready;
+                let agy_starting = self.agy_ready_after_reads.is_some();
                 self.edit(|state| {
                     let agent = state["agents"].as_array_mut().unwrap().last_mut().unwrap();
                     let pane = agent["pane_id"].as_str().unwrap().to_owned();
@@ -3793,6 +3996,8 @@ mod tests {
                         "Do you trust the files in this folder?"
                     } else if unreadable {
                         ""
+                    } else if agy_starting {
+                        "Starting Antigravity..."
                     } else {
                         banner.unwrap_or("Ready >")
                     });
@@ -4366,6 +4571,8 @@ mod tests {
             trust_clear_repeats: 0,
             second_get_override: None,
             gets_since_prompt: 0,
+            agy_ready_after_reads: None,
+            drop_prompts: 0,
         };
         (sandbox, store, fake)
     }
@@ -6184,10 +6391,16 @@ mod tests {
             "{evidence}"
         );
         assert!(evidence.contains("Do you trust the contents of this directory?"));
-        assert!(store
-            .warnings
-            .iter()
-            .any(|w| w.contains("trust dialog") && w.contains("not recorded failed-to-start")));
+        let worktree = store.launch.cwd.display().to_string();
+        assert!(
+            store.warnings.iter().any(|w| {
+                w.contains("trust dialog")
+                    && w.contains("not recorded failed-to-start")
+                    && w.contains(&worktree)
+            }),
+            "trust-dialog warning must name the worktree {worktree:?}: {:?}",
+            store.warnings
+        );
     }
 
     #[test]
@@ -6313,6 +6526,204 @@ mod tests {
         let (sandbox, mut store, mut fake) = fixture();
         dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         assert!(!sandbox.0.join("config/trusted_folders.toml").exists());
+    }
+
+    // --- Card `20261204-b-5c4414`: wait for Antigravity's idle prompt
+    // before the first brief, verify delivery, retry once, and never
+    // answer a trust dialog. Codex/claude/grok argv is unchanged. ---
+
+    const AGY_IDLE: &str =
+        include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+
+    const AGY_TRUST: &str = "Do you trust the contents of this project?\n\n\
+         > Yes, I trust this folder\n  No, I don't trust this folder\n";
+
+    fn agy_fixture() -> (Sandbox, Store, Fake) {
+        let (sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "antigravity".into();
+        store.launch.native_args =
+            argv::native_args("test-model", "antigravity", Some("high"), &store.launch.cwd);
+        fake.banner = Some(AGY_IDLE);
+        (sandbox, store, fake)
+    }
+
+    fn start_native_args(fake: &Fake) -> Vec<String> {
+        let start = fake.called("agent", "start")[0];
+        let boundary = start.argv.iter().position(|s| s == "--").unwrap();
+        start.argv[boundary + 1..].to_vec()
+    }
+
+    #[test]
+    fn agy_idle_prompt_is_a_lone_gt_and_not_a_trust_option_line() {
+        assert!(agy_idle_prompt_visible(AGY_IDLE));
+        assert!(!agy_idle_prompt_visible("Starting Antigravity..."));
+        assert!(!agy_idle_prompt_visible(AGY_TRUST));
+        assert!(!agy_idle_prompt_visible("Ready >"));
+        assert_eq!(attention_reason(AGY_TRUST), Some(TRUST_DIALOG));
+    }
+
+    #[test]
+    fn an_agy_brief_is_delivered_on_the_first_try() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+        let start = &fake.called("agent", "start")[0].argv;
+        assert_eq!(
+            start[start.iter().position(|s| s == "--kind").unwrap() + 1],
+            "agy"
+        );
+        assert_eq!(start_native_args(&fake), task.launch.native_args);
+    }
+
+    #[test]
+    fn an_agy_brief_is_delivered_on_the_retry() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.drop_prompts = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            2,
+            "the dropped send plus exactly one retry"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_brief_that_never_lands_is_needs_attention_and_is_not_sent_a_third_time() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.drop_prompts = usize::MAX;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_brief_not_delivered(&error), "{error}");
+        assert_eq!(
+            failed_to_start_reason(&error),
+            "needs-attention:brief-not-delivered"
+        );
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            2,
+            "one retry, never a third send"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(
+            store.failed_to_start[0].2,
+            "needs-attention:brief-not-delivered"
+        );
+        let worktree = store.launch.cwd.display().to_string();
+        assert!(
+            store.warnings.iter().any(|w| {
+                w.contains("never accepted the brief")
+                    && w.contains("brief-not-delivered")
+                    && w.contains(&worktree)
+            }),
+            "brief-not-delivered warning must name the worktree {worktree:?}: {:?}",
+            store.warnings
+        );
+        let evidence = fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-failed-to-start.txt", store.launch.task_id)),
+        )
+        .expect("brief-not-delivered must leave an evidence file behind");
+        assert!(
+            evidence.starts_with("reason: needs-attention:brief-not-delivered\n"),
+            "{evidence}"
+        );
+    }
+
+    #[test]
+    fn an_agy_trust_dialog_sends_no_keys_and_does_not_deliver() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.banner = Some(AGY_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.started.is_empty());
+        assert!(store.failed_to_start.is_empty());
+        let worktree = store.launch.cwd.display().to_string();
+        assert!(
+            store.warnings.iter().any(|w| {
+                w.contains("trust dialog")
+                    && w.contains("not recorded failed-to-start")
+                    && w.contains(&worktree)
+            }),
+            "trust-dialog warning must name the worktree {worktree:?}: {:?}",
+            store.warnings
+        );
+    }
+
+    #[test]
+    fn an_agy_dispatch_waits_for_the_idle_prompt_before_the_first_brief() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_ready_after_reads = Some(1);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &trust_clear_timing()).unwrap();
+        let prompt_at = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "agent" && c.argv[2] == "prompt")
+            .expect("the brief is delivered once the idle prompt appears");
+        let reads_before = fake.calls[..prompt_at]
+            .iter()
+            .filter(|c| c.argv[1] == "pane" && c.argv[2] == "read")
+            .count();
+        assert!(
+            reads_before >= 2,
+            "must poll past the starting-up screen before sending: {reads_before} reads"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+    }
+
+    #[test]
+    fn codex_claude_and_grok_dispatch_argv_logs_are_unchanged() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let start = &fake.called("agent", "start")[0].argv;
+        assert_eq!(
+            start[start.iter().position(|s| s == "--kind").unwrap() + 1],
+            "codex"
+        );
+        assert_eq!(start_native_args(&fake), task.launch.native_args);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert!(fake.called("agent", "start").is_empty());
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert!(
+            script.contains("CACHE='1' 'test-wrapper' '--model' 'test-model' '--effort' 'high'")
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+
+        let (_sandbox, mut store, mut fake) = grok_fixture();
+        store.launch.native_args =
+            argv::native_args("test-model", "grok", Some("low"), &store.launch.cwd);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let start = &fake.called("agent", "start")[0].argv;
+        assert_eq!(
+            start[start.iter().position(|s| s == "--kind").unwrap() + 1],
+            "grok"
+        );
+        assert_eq!(start_native_args(&fake), task.launch.native_args);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
     }
 
     #[test]

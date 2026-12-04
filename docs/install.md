@@ -104,6 +104,7 @@ herdr plugin list --plugin multiverse --json
 herdr plugin action list --plugin multiverse
 herdr plugin action invoke multiverse-doctor --plugin multiverse
 herdr plugin action invoke multiverse-dashboard --plugin multiverse
+herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse
 herdr plugin pane open --plugin multiverse --entrypoint dashboard
 ```
 
@@ -125,8 +126,24 @@ The `type = "plugin_action"` / `command = "<plugin-id>.<action-id>"` shape is
 the one in [Herdr's plugin keybindings docs](https://herdr.dev/docs/plugins/).
 Reload with `herdr server reload-config` after pasting.
 
+`multiverse-inspect-task` ("Multiverse: Inspect pane task") is a pane-context
+action. It reads `HERDR_PLUGIN_CONTEXT_JSON` for the focused pane ID (or
+agent name), then uses `tasks --for-pane` to show its task ID, role, status,
+linked card, worktree, and reclaim verdict. No match or an ambiguous match
+exits 3. Bind `multiverse.multiverse-inspect-task` to a key the same way as
+the dashboard action above, with the task pane focused.
+
+`multiverse-reclaim-preview` ("Multiverse: Preview reclaimable panes") is a
+global action. It enumerates configured projects and runs
+`tasks --read-only --reclaimable` for each. Both actions only preview:
+they never close panes, reconcile outcomes, or apply changes. A failed
+Herdr listing reports an unknown reclaim verdict. Results reflect the
+snapshot at invocation time. Read stdout/stderr for either action with
+`herdr plugin log list --plugin multiverse`; action invocation is asynchronous.
+
 The report actions (`doctor`, `check`, `accounts`, `tasks`, `board`,
-`workers`) and dashboard set `MULTIVERSE_READ_ONLY=1`. Once built, reports
+`workers`, `inspect-task`, `reclaim-preview`) and dashboard set
+`MULTIVERSE_READ_ONLY=1`. Once built, reports
 should not persist fleet/project changes. A linked checkout's first action
 can still bootstrap a missing binary; Herdr also records command logs.
 `start` deliberately clears the read-only marker: it opens project

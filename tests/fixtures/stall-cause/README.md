@@ -61,3 +61,24 @@ field capture when a waiting lane's pane is read.
 `multiverse workers` and the board show the lane `waiting-on-shell` and
 the stall wake never wakes it, even though its completed-command line on
 its own reads as a finished-but-unwoken job.
+
+## `agy-background-task-running.txt`
+
+An Antigravity (`agy`) lane back at its idle prompt while a background
+task it started is still running: Herdr reports the pane `done`, the
+footer reads `1 task(s) · /tasks`, and a `● [04:22:15] … running` line
+sits above the composer. Written for card `20261204-b-967102` (task
+`20261204-builder-1dc386`) from the footer and running-command line the
+card quotes — not a verbatim pane capture: the transcript and composer
+are synthesized around those two shapes. Replace it with a field capture
+when a waiting lane's pane is read.
+`mv_engine::sweep_nudges::waiting_on_agy_task` must recognise it, so
+`multiverse tasks` and the board treat the lane as running
+(`waiting-on-task`) rather than stalled / possibly frozen.
+
+## `agy-idle-done-no-task.txt`
+
+The same idle Antigravity composer with no `N task(s)` footer and no
+running-command line. Pair of `agy-background-task-running.txt`: a pane
+Herdr reports `done` with no status file and no background-task marker
+must still get the existing stalled / possibly-frozen warning.

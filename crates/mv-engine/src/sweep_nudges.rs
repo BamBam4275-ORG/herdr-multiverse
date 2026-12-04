@@ -385,6 +385,58 @@ pub fn waiting_on_shell(text: &str) -> bool {
         .any(|line| running_shell_footer_re().is_match(line.trim()))
 }
 
+/// How many trailing non-blank lines [`waiting_on_agy_task`] scans for a
+/// footer `N task(s)` segment. The footer sits at the bottom of the
+/// visible pane; a quoted `1 task(s)` in the transcript above it must not
+/// count.
+const AGY_TASK_FOOTER_TAIL_LINES: usize = 8;
+
+/// Antigravity (`agy`) footer segment while a background task it started
+/// is still running: `1 task(s)`, `2 task(s)`, set off by the footer's
+/// own ` · ` separators (`1 task(s) · /tasks`). Zero is idle, not busy.
+fn running_agy_task_footer_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|·|\s)[1-9]\d*\s+task\(s\)(?:\s*·|\s|$)").expect("static pattern")
+    })
+}
+
+/// Antigravity (`agy`) running-command line: `● [04:22:15] cargo test …
+/// running` (card `20261204-b-967102`).
+fn running_agy_command_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*●\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s+\S.*\brunning\s*$")
+            .expect("static pattern")
+    })
+}
+
+/// Whether an Antigravity (`agy`) pane shows a background task still
+/// running — `waiting-on-task` (card `20261204-b-967102`). Herdr reports
+/// such a pane idle/done exactly like a finished one, but the lane is
+/// waiting on its own job. The caller supplies the ready-for-input check
+/// (Herdr's own `agent_status`); this reads pane text only.
+///
+/// Either signal is sufficient, matching the card:
+/// * a footer `N task(s)` with N ≥ 1 in the last few non-blank lines
+/// * a `● [HH:MM:SS] … running` status line on the visible screen
+///
+/// Shared by `multiverse tasks` / the board's stall classification.
+pub fn waiting_on_agy_task(text: &str) -> bool {
+    text.lines()
+        .any(|line| running_agy_command_re().is_match(line))
+        || {
+            let tail: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            let start = tail.len().saturating_sub(AGY_TASK_FOOTER_TAIL_LINES);
+            tail[start..]
+                .iter()
+                .any(|line| running_agy_task_footer_re().is_match(line.trim()))
+        }
+}
+
 /// Python's `_DIALOG_MENU_MARKERS`, verbatim: the fixed vocabulary an open
 /// `AskUserQuestion` picker's own footer shows, however Herdr classifies the
 /// pane's `agent_status` (card `20261102-b-5b1325` — such a pane reads
@@ -4863,5 +4915,44 @@ mod tests {
             "t1",
             &BTreeSet::new()
         ));
+    }
+
+    // --- waiting-on-task (card 20261204-b-967102) ---------------------------
+
+    const AGY_BACKGROUND_TASK_RUNNING: &str =
+        include_str!("../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+    const AGY_IDLE_DONE_NO_TASK: &str =
+        include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+
+    #[test]
+    fn the_agy_background_task_fixture_reads_as_waiting_on_agy_task() {
+        assert!(waiting_on_agy_task(AGY_BACKGROUND_TASK_RUNNING));
+        // Footer-only and running-command-only are each sufficient.
+        let footer_only = AGY_BACKGROUND_TASK_RUNNING.replace(
+            "  ● [04:22:15] cargo test --workspace --all-features --locked --no-fail-fast running\n",
+            "",
+        );
+        assert_ne!(footer_only, AGY_BACKGROUND_TASK_RUNNING);
+        assert!(waiting_on_agy_task(&footer_only));
+        let command_only = AGY_BACKGROUND_TASK_RUNNING.replace("1 task(s) · /tasks", "");
+        assert_ne!(command_only, AGY_BACKGROUND_TASK_RUNNING);
+        assert!(waiting_on_agy_task(&command_only));
+        for footer in ["2 task(s) · /tasks", "10 task(s) · /tasks"] {
+            let text = AGY_BACKGROUND_TASK_RUNNING.replace("1 task(s) · /tasks", footer);
+            assert!(waiting_on_agy_task(&text), "{footer}");
+        }
+        // No background-task marker: not waiting.
+        assert!(!waiting_on_agy_task(AGY_IDLE_DONE_NO_TASK));
+        let zero = AGY_IDLE_DONE_NO_TASK.replace(
+            "────────────────────────────────────────────────────────────────────────────────",
+            "────────────────────────────────────────────────────────────────────────────────\n0 task(s) · /tasks",
+        );
+        assert!(!waiting_on_agy_task(&zero));
+        // The same words in the transcript above the footer never count.
+        let quoted = format!(
+            "The footer said 1 task(s) · /tasks earlier.\n{}\n{AGY_IDLE_DONE_NO_TASK}",
+            "filler\n".repeat(10)
+        );
+        assert!(!waiting_on_agy_task(&quoted));
     }
 }

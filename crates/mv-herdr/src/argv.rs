@@ -257,6 +257,14 @@ const CODEX_DISABLE_UPDATE_ON_STARTUP: [&str; 2] = ["-c", "check_for_update_on_s
 /// overrides, and the legacy sandbox cannot deny a read.
 const CODEX_FLEET_PERMISSION_PROFILE: [&str; 2] = ["-c", "default_permissions=\"fleet\""];
 
+/// Interactive Codex TUI otherwise talks to the shared app-server daemon
+/// (`config/read`), which does not reload an out-of-band `config.toml`
+/// write. `--no-daemon` (official flag; takes no argument; we pass
+/// neither `--remote` nor `queue`) makes the TUI read the seat's file
+/// itself so the pre-written trust entry is visible. Card
+/// `20261204-b-4c3a49`.
+const CODEX_NO_DAEMON: &str = "--no-daemon";
+
 /// Native CLI arguments for `agent start ... -- <args>`.
 ///
 /// Native arguments go only after `--`; this is the one place that
@@ -313,6 +321,7 @@ pub fn native_args(
                 .chain(CODEX_FLEET_PERMISSION_PROFILE.iter())
                 .map(|s| s.to_string()),
         );
+        args.push(CODEX_NO_DAEMON.to_string());
     }
     args
 }
@@ -1099,8 +1108,29 @@ mod tests {
                 "check_for_update_on_startup=false",
                 "-c",
                 "default_permissions=\"fleet\"",
+                "--no-daemon",
             ]
         );
+    }
+
+    /// Card `20261204-b-4c3a49`: interactive Codex launches pass
+    /// `--no-daemon` exactly once so the TUI reads the seat's pre-written
+    /// trust entry from disk rather than a shared app-server daemon that
+    /// would not reload it. No other kind gets the flag.
+    #[test]
+    fn codex_native_args_include_no_daemon_exactly_once() {
+        for effort in [None, Some("high")] {
+            let args = native_args("gpt-5", "codex", effort, "/lane/x");
+            assert_eq!(
+                args.iter().filter(|a| *a == "--no-daemon").count(),
+                1,
+                "{args:?}"
+            );
+        }
+        for kind in ["claude", "grok", "antigravity", "agy", "mastracode"] {
+            let args = native_args("m", kind, Some("high"), "/lane/x");
+            assert!(!args.iter().any(|a| a == "--no-daemon"), "{kind}: {args:?}");
+        }
     }
 
     /// Card `20261122-b-4971ad`: every Codex seat selects the `fleet`
@@ -1164,6 +1194,7 @@ mod tests {
                 "check_for_update_on_startup=false",
                 "-c",
                 "default_permissions=\"fleet\"",
+                "--no-daemon",
             ]
         );
     }
@@ -1238,6 +1269,7 @@ mod tests {
                 "check_for_update_on_startup=false",
                 "-c",
                 "default_permissions=\"fleet\"",
+                "--no-daemon",
             ]
         );
         assert_eq!(
@@ -1251,6 +1283,7 @@ mod tests {
                 "check_for_update_on_startup=false",
                 "-c",
                 "default_permissions=\"fleet\"",
+                "--no-daemon",
             ]
         );
     }

@@ -25,7 +25,8 @@
 //! footer below the prompt still shows `N shell(s)`/`N monitor` running
 //! ([`mv_engine::sweep_nudges::waiting_on_shell`]). The lane is waiting on
 //! its own background job, not finished; display only, like `stalled`, and
-//! shown in preference to it.
+//! shown in preference to it. Antigravity panes showing their own running
+//! background task similarly display `working` even when Herdr says idle/done.
 //!
 //! Before printing, `workers` records settled-but-unrecorded outcomes
 //! through [`mv_state::tasks::reconcile_project`] (same pass `tasks` uses
@@ -576,8 +577,8 @@ const DASH: &str = "\u{2014}";
 const STALL_THRESHOLD: time::Duration = time::Duration::minutes(30);
 
 /// One `herdr pane read` per live agent with a pane id — the one read both
-/// [`pane_hashes`] (for [`stalled_panes`]) and [`shell_waiting_panes`]
-/// consume, so the waiting-on-shell check costs no second Herdr call.
+/// [`pane_hashes`] (for [`stalled_panes`]) and [`build_report`] consume, so
+/// background-work checks cost no second Herdr call.
 /// `None` (a failed read) is kept as `None` rather than dropped, so that
 /// pane still fails open to "just changed" instead of silently vanishing
 /// from this cycle's observation.
@@ -595,23 +596,6 @@ fn pane_hashes(pane_texts: &HashMap<String, Option<String>>) -> HashMap<String, 
     pane_texts
         .iter()
         .map(|(pane, text)| (pane.clone(), text.as_deref().map(content_hash)))
-        .collect()
-}
-
-/// The `pane_id` of every pane whose read shows Claude's footer still
-/// running a background shell or monitor below its prompt
-/// ([`mv_engine::sweep_nudges::waiting_on_shell`], the same test the stall
-/// wake applies). [`build_report`] shows such a pane `waiting-on-shell`
-/// only when Herdr also reports it idle/done and its seat is a Claude one.
-/// A failed read is never waiting.
-fn shell_waiting_panes(pane_texts: &HashMap<String, Option<String>>) -> HashSet<String> {
-    pane_texts
-        .iter()
-        .filter(|(_, text)| {
-            text.as_deref()
-                .is_some_and(mv_engine::sweep_nudges::waiting_on_shell)
-        })
-        .map(|(pane, _)| pane.clone())
         .collect()
 }
 
@@ -868,30 +852,33 @@ struct WorkersReport {
 /// still reads `agent.status` exactly as Herdr reported it, so a pane
 /// shown `stalled` here still occupies its seat precisely as before.
 ///
-/// `shell_waiting_panes` (from [`shell_waiting_panes`]) does the same for
-/// `waiting-on-shell` (card `20261122-b-e98304`): a Claude seat's pane
-/// Herdr reports idle/done whose footer still shows a running background
-/// shell or monitor. It takes precedence over `stalled` — a long quiet
-/// suite is the lane legitimately waiting, not frozen. Display only, like
-/// `stalled`: the `workers N/CAP` count already holds every unrecorded
-/// row's slot whatever its STATUS reads.
+/// `pane_texts` supplies the same cached reads used by the stall check.
+/// Idle/done Claude panes with running shells display `waiting-on-shell`;
+/// Antigravity panes with running tasks display `working`. Both take
+/// precedence over `stalled`. These overrides only change the displayed status.
 fn build_report(
     config: &Config,
     agents: Option<&[LiveAgent]>,
     stalled_panes: &HashSet<String>,
-    shell_waiting_panes: &HashSet<String>,
+    pane_texts: &HashMap<String, Option<String>>,
 ) -> WorkersReport {
     let display_status = |agent: &LiveAgent, seat: &str| {
-        let claude_seat = config
+        let kind = config
             .accounts
             .get(seat)
-            .is_some_and(|account| account.kind == "claude");
-        if claude_seat
-            && matches!(agent.status.as_str(), "idle" | "done")
-            && !agent.pane.is_empty()
-            && shell_waiting_panes.contains(&agent.pane)
-        {
-            "waiting-on-shell".to_string()
+            .map(|account| account.kind.as_str());
+        let busy = kind.is_some_and(|kind| {
+            pane_texts
+                .get(&agent.pane)
+                .and_then(|text| text.as_deref())
+                .is_some_and(|text| mv_engine::dispatch::pane_busy_with_background_work(kind, text))
+        });
+        if busy && matches!(agent.status.as_str(), "idle" | "done") {
+            if kind == Some("antigravity") {
+                "working".to_string()
+            } else {
+                "waiting-on-shell".to_string()
+            }
         } else if !agent.pane.is_empty() && stalled_panes.contains(&agent.pane) {
             "stalled".to_string()
         } else {
@@ -1118,7 +1105,7 @@ fn render_with_stalled(
         config,
         agents,
         stalled_panes,
-        &HashSet::new(),
+        &HashMap::new(),
     ))
 }
 
@@ -1382,7 +1369,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
     let binary = herdr_binary();
     let agents = fetch_live_agents(&binary);
-    let (stalled, shell_waiting) = agents
+    let (stalled, pane_texts) = agents
         .as_deref()
         .map(|agents| {
             let pane_texts = fetch_pane_texts(&binary, agents);
@@ -1392,14 +1379,14 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                     &pane_hashes(&pane_texts),
                     mv_core::time::now_utc(),
                 ),
-                shell_waiting_panes(&pane_texts),
+                pane_texts,
             )
         })
         .unwrap_or_default();
     if !read_only_mode(args) {
         auto_reconcile_unrecorded(&config, agents.as_deref());
     }
-    let report = build_report(&config, agents.as_deref(), &stalled, &shell_waiting);
+    let report = build_report(&config, agents.as_deref(), &stalled, &pane_texts);
     if args.get_flag("json") {
         println!("{}", render_json(&report, &halt_state));
     } else {
@@ -2086,17 +2073,11 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
                 (format!("w1:p{n}"), Some(text))
             })
             .collect();
-        let shell_waiting = shell_waiting_panes(&pane_texts);
-        assert_eq!(
-            shell_waiting,
-            HashSet::from(["w1:p4".to_string(), "w1:p5".to_string()])
-        );
-
         let text = render_text(&build_report(
             &config,
             Some(&agents),
             &HashSet::new(),
-            &shell_waiting,
+            &pane_texts,
         ));
         let status_of = |id: &str| {
             text.lines()
@@ -2129,7 +2110,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
             &config,
             Some(&working),
             &HashSet::new(),
-            &shell_waiting,
+            &pane_texts,
         ));
         assert_eq!(
             text.matches("waiting-on-shell").count(),
@@ -2490,7 +2471,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             pane_hashes(&pane_texts),
             HashMap::from([("w1:p1".to_string(), None)])
         );
-        assert!(shell_waiting_panes(&pane_texts).is_empty());
+        assert_eq!(pane_texts.get("w1:p1"), Some(&None));
     }
 
     #[test]
@@ -2562,7 +2543,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             status: "working".to_string(),
             ..Default::default()
         }];
-        let report = build_report(&config, Some(&agents), &HashSet::new(), &HashSet::new());
+        let report = build_report(&config, Some(&agents), &HashSet::new(), &HashMap::new());
         let halt = mv_state::halt::HaltState {
             halted: false,
             reason: None,
@@ -2627,7 +2608,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     #[test]
     fn render_json_fails_open_to_null_when_herdr_is_unreachable() {
         let config = config();
-        let report = build_report(&config, None, &HashSet::new(), &HashSet::new());
+        let report = build_report(&config, None, &HashSet::new(), &HashMap::new());
         let halt = mv_state::halt::HaltState {
             halted: false,
             reason: None,
@@ -2648,7 +2629,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     #[test]
     fn render_json_embeds_the_halt_state_instead_of_a_banner_line() {
         let config = config();
-        let report = build_report(&config, Some(&[]), &HashSet::new(), &HashSet::new());
+        let report = build_report(&config, Some(&[]), &HashSet::new(), &HashMap::new());
         let halt = mv_state::halt::HaltState {
             halted: true,
             reason: Some("fuzz maintenance".into()),

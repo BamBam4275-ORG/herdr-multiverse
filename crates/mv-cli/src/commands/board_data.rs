@@ -2622,6 +2622,21 @@ fn probe_task_prompt(
              do not reclaim"
                 .to_string(),
         );
+    } else if account.kind == "antigravity"
+        && matches!(current.status.as_str(), "idle" | "done")
+        && mv_engine::sweep_nudges::waiting_on_agy_task(&text)
+    {
+        // Card `20261204-b-967102`: Herdr reads this pane idle/done, but
+        // the screen still shows an agy background task running (`N
+        // task(s)` in the footer, or a `● [HH:MM:SS] … running` line) —
+        // the lane is waiting on its own job, not stalled. Same pane
+        // read as the prompt probe above.
+        task.live_status = Some(LiveAgentStatus::Running);
+        task.state_note = Some(
+            "waiting-on-task: a background task is still running \u{2014} not finished, \
+             do not reclaim"
+                .to_string(),
+        );
     }
 }
 
@@ -4937,6 +4952,67 @@ esac"#,
 
         // The same pane with no running shell in its footer stays stalled.
         let (status, note) = note_for(&fixture.replace(" · 1 shell", ""));
+        assert_eq!(status, Some(LiveAgentStatus::Stalled));
+        assert_eq!(
+            note.as_deref(),
+            Some("stalled, agent is live but not working")
+        );
+    }
+
+    /// Card `20261204-b-967102`: an Antigravity lane Herdr reports `done`
+    /// whose screen still shows a running background task reads as
+    /// `waiting-on-task`, from the same `agent read` the prompt probe
+    /// already makes, not as stalled. Without that screen, plus a done
+    /// state and no status, the existing stalled note stays. Revert
+    /// check: drop the `waiting_on_agy_task` arm of `probe_task_prompt`
+    /// and the card keeps the plain "stalled, agent is live but not
+    /// working" note.
+    #[test]
+    fn an_agy_pane_with_a_running_background_task_reads_as_waiting_on_task() {
+        let root = temp_project("board-waiting-on-agy-task");
+        let task = "20000101-scout-aaaaaa";
+        task_dir(&root, task);
+        let stamp = mv_core::time::now_stamp();
+        let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-ag\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n");
+        std::fs::write(root.join(".multiverse/routing.log"), &history).unwrap();
+        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'antigravity'\nconfig_dir_var = 'ANTIGRAVITY_HOME'\nconfig_dir = {:?}\nshort = 'ag'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let source = live_source(config, &root.join("state"));
+        let running =
+            include_str!("../../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+        let idle = include_str!("../../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+        let fake = fake_board_herdr(
+            &root,
+            r#"cd "$(dirname "$0")" || exit 1
+case "$1 $2" in
+'agent list') printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"mv-scout-ag","agent_status":"done"}]}}' ;;
+'agent read') cat pane-text ;;
+*) exit 1 ;;
+esac"#,
+        );
+        let note_for = |text: &str| {
+            std::fs::write(root.join("pane-text"), text).unwrap();
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("one project")
+            };
+            let (blocked, progress) = mv_board::card::split_dispatched(&snapshot.project.tasks);
+            assert!(blocked.is_empty());
+            assert_eq!(progress.len(), 1);
+            let task = &snapshot.project.tasks[0];
+            (task.live_status, task.state_note.clone())
+        };
+
+        let (status, note) = note_for(running);
+        assert_eq!(status, Some(LiveAgentStatus::Running));
+        assert!(
+            note.as_deref()
+                .is_some_and(|note| note.starts_with("waiting-on-task")),
+            "{note:?}"
+        );
+
+        let (status, note) = note_for(idle);
         assert_eq!(status, Some(LiveAgentStatus::Stalled));
         assert_eq!(
             note.as_deref(),

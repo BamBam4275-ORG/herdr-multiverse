@@ -11,6 +11,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import zlib
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -25,6 +26,8 @@ class PluginTests(unittest.TestCase):
         (self.root / "bin").mkdir()
         shutil.copy2(REPO / "scripts/plugin-action.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/open-dashboard.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/inspect-task.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/reclaim-preview.sh", self.root / "scripts")
         self.manifest = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
         self.config = Path(self.temp.name) / "plugin config"
         self.state = Path(self.temp.name) / "plugin state"
@@ -40,6 +43,7 @@ class PluginTests(unittest.TestCase):
             "HERDR_BIN_PATH": str(fake_herdr),
             "HERDR_PLUGIN_CONFIG_DIR": str(self.config),
             "HERDR_PLUGIN_STATE_DIR": str(self.state),
+            "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"focused_pane_id": "w1:p1"}),
             # Stale ambient overrides must not retarget managed actions.
             "MULTIVERSE_CONFIG": "/unrelated/config.toml",
             "MULTIVERSE_STATE_DIR": "/unrelated/state",
@@ -74,12 +78,13 @@ class PluginTests(unittest.TestCase):
             "multiverse-start": ["start", "multiverse"],
             "multiverse-workers": ["workers"],
             "multiverse-import-python": ["import-python"],
+            "multiverse-inspect-task": ["tasks", "--read-only", "--for-pane", "w1:p1"],
             "dashboard": ["board", "--all", "--watch", "--read-only"],
         }
         entries = self.manifest["actions"] + self.manifest["panes"]
         self.assertEqual(
             {entry["id"] for entry in entries},
-            set(expected) | {"multiverse-dashboard"},
+            set(expected) | {"multiverse-dashboard", "multiverse-reclaim-preview"},
         )
         dashboard = next(
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-dashboard"
@@ -88,7 +93,7 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(dashboard["title"], "Multiverse: Open live board")
         self.assertEqual(dashboard["contexts"], ["global"])
         for entry in entries:
-            if entry["id"] == "multiverse-dashboard":
+            if entry["id"] in ("multiverse-dashboard", "multiverse-reclaim-preview"):
                 continue
             with self.subTest(entry=entry["id"]):
                 result = self.run_entry(entry)
@@ -218,8 +223,146 @@ class PluginTests(unittest.TestCase):
         for key in ("startup", "events", "link_handlers"):
             self.assertNotIn(key, self.manifest)
         for action in self.manifest["actions"]:
-            self.assertEqual(action["contexts"], ["global"])
+            expected_context = "pane" if action["id"] == "multiverse-inspect-task" else "global"
+            self.assertEqual(action["contexts"], [expected_context])
             self.assertNotIn(action["id"], ("multiverse-dispatch", "multiverse-council"))
+
+    def _action(self, action_id):
+        return next(entry for entry in self.manifest["actions"] if entry["id"] == action_id)
+
+    def test_inspect_context_prefers_focused_pane_and_falls_back_to_agent(self):
+        entry = self._action("multiverse-inspect-task")
+        for context, selector in (
+            ({"focused_pane_id": "w2:p7", "agent_name": "mv-builder-other"}, "w2:p7"),
+            ({"pane_id": "w3:p9"}, "w3:p9"),
+            ({"agent_name": "mv-builder-target"}, "mv-builder-target"),
+        ):
+            with self.subTest(context=context):
+                self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps(context, indent=2)
+                self.env["HERDR_PANE_ID"] = "w99:p99"
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["argv"],
+                                 ["tasks", "--read-only", "--for-pane", selector])
+        for context in ("", "{}", '{"focused_pane_id":"$(touch surprise)"}'):
+            self.env["HERDR_PLUGIN_CONTEXT_JSON"] = context
+            result = self.run_entry(entry)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_reclaim_preview_enumerates_projects_and_never_applies(self):
+        log = self.state / "argv.jsonl"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "assert os.environ['MULTIVERSE_READ_ONLY'] == '1'\n"
+            f"with Path({str(log)!r}).open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:] == ['projects', '--names']: print('first\\nsecond project')\n"
+            "else: print('preview ' + sys.argv[-1])\n"
+        )
+        result = self.run_entry(self._action("multiverse-reclaim-preview"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(calls, [
+            ["projects", "--names"],
+            ["tasks", "--read-only", "--reclaimable", "--", "first"],
+            ["tasks", "--read-only", "--reclaimable", "--", "second project"],
+        ])
+        self.assertTrue(all("--yes" not in call for call in calls))
+        self.assertIn("preview first", result.stdout)
+        self.assertIn("preview second project", result.stdout)
+        for script in ("inspect-task.sh", "reclaim-preview.sh"):
+            self.assertNotIn("--yes", (REPO / "scripts" / script).read_text())
+
+    def test_task_actions_with_real_reader_and_isolated_herdr(self):
+        reader = REPO / "target/debug/multiverse"
+        if not reader.is_file():
+            self.skipTest("build mv-cli into target/debug to check the real task reader")
+        project = Path(self.temp.name) / "project"
+        history = project / ".multiverse"
+        history.mkdir(parents=True)
+        (self.config / "config.toml").write_text(
+            f"[projects.sandbox]\npath = {json.dumps(str(project))}\n"
+        )
+        task = "20261204-critic-aaaaaa"
+        other = "20261204-critic-bbbbbb"
+        lines = []
+        for task_id, pane, name in ((task, "w1:p7", "mv-critic-target"),
+                                    (other, "w1:p8", "mv-critic-other")):
+            lines.extend([
+                f"2026-12-04T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=critic\tagent={name}",
+                f"2026-12-04T00:01:00Z\tevent=started\ttask={task_id}\tpane={pane}",
+            ])
+            task_dir = history / "tasks" / task_id
+            task_dir.mkdir(parents=True)
+            (task_dir / "status").write_text("done")
+        lines.append(f"2026-12-04T00:02:00Z\tevent=result\ttask={task}\tstatus=done\tstate=done\tpane=w1:p7")
+        lines.extend([
+            '2026-12-04T00:00:00Z\tv=1\tseq=6\tevent=backlog\titem=20261204-b-aaaaaa\ttitle="Inspect me"\tpriority=P2\tstate=open',
+            f"2026-12-04T00:03:00Z\tv=1\tseq=7\tevent=backlog\titem=20261204-b-aaaaaa\ttask={task}",
+        ])
+        lines[-2:] = [f"{line}\tcrc32={zlib.crc32(line.encode()):08x}" for line in lines[-2:]]
+        (history / "routing.log").write_text("\n".join(lines) + "\n")
+        argv_log = Path(self.temp.name) / "reader-argv.jsonl"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(argv_log)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"os.execv({str(reader)!r}, [{str(reader)!r}] + sys.argv[1:])\n"
+        )
+        herdr_log = Path(self.temp.name) / "herdr-argv.jsonl"
+        fake = Path(self.env["HERDR_BIN_PATH"])
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(herdr_log)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if os.environ.get('FAIL_HERDR'): sys.exit(99)\n"
+            f"agents = [{{'agent': 'codex', 'agent_status': 'idle', 'name': 'mv-critic-target', 'pane_id': 'w1:p7', 'cwd': {str(project)!r}}},"
+            f"{{'agent': 'codex', 'agent_status': 'idle', 'name': 'mv-critic-other', 'pane_id': 'w1:p8', 'cwd': {str(project)!r}}}]\n"
+            "if sys.argv[1:] == ['agent', 'list']: result = {'agents': agents}\n"
+            f"elif sys.argv[1:] == ['pane', 'get', 'w1:p7']: result = {{'pane': {{'pane_id': 'w1:p7', 'label': {task!r}}}}}\n"
+            "else: sys.exit(98)\n"
+            "print(json.dumps({'result': result}))\n"
+        )
+        def snapshot(path):
+            return {str(p.relative_to(path)): p.read_bytes()
+                    for p in path.rglob("*") if p.is_file()}
+
+        before_project, before_state = snapshot(project), snapshot(self.state)
+        entry = self._action("multiverse-inspect-task")
+        for context in ({"focused_pane_id": "w1:p7"}, {"agent_name": "mv-critic-target"}):
+            self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps(context)
+            result = self.run_entry(entry)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for text in (f"task: {task}", "role: critic", "status: done (recorded)",
+                         "card: 20261204-b-aaaaaa", f"worktree: {project}", f"would close {task}"):
+                self.assertIn(text, result.stdout)
+            self.assertNotIn(other, result.stdout)
+        self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps({"focused_pane_id": "w1:p8"})
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status: done (unrecorded)", result.stdout)
+        self.assertIn("reclaimable: no", result.stdout)
+        self.env["FAIL_HERDR"] = "1"
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reclaimable: unknown", result.stdout)
+        self.env.pop("FAIL_HERDR")
+        self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps({"focused_pane_id": "w9:p99"})
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("found 0", result.stderr)
+        result = self.run_entry(self._action("multiverse-reclaim-preview"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"would close {task}", result.stdout)
+        self.assertEqual(snapshot(project), before_project)
+        self.assertEqual(snapshot(self.state), before_state)
+        calls = [json.loads(line) for line in argv_log.read_text().splitlines()]
+        self.assertTrue(all("--yes" not in call for call in calls))
+        self.assertIn(["tasks", "--read-only", "--reclaimable", "--", "sandbox"], calls)
+        herdr_calls = [json.loads(line) for line in herdr_log.read_text().splitlines()]
+        self.assertTrue(herdr_calls)
+        self.assertTrue(all(call[:2] in (["agent", "list"], ["pane", "get"])
+                            for call in herdr_calls), herdr_calls)
 
     def _dashboard_entry(self):
         return next(

@@ -166,9 +166,15 @@ short = "gp"
 `CODEX_HOME` is where the Codex CLI keeps its `auth.json`, its
 `config.toml`, and its session logs. Sign in once with
 `CODEX_HOME=/home/you/.codex-personal codex login`. Codex seats need no
-`command`, because Herdr starts them directly. Just before each launch,
-Multiverse adds the project's directory to that seat's
-`$CODEX_HOME/config.toml` as trusted, so Codex does not stop to ask.
+`command`, because Herdr starts them directly. Codex still asks, the
+first time it opens a folder, whether to trust it, and parks there until
+someone answers. Just before each launch, Multiverse records the project
+root and the lane worktree as trusted in that seat's
+`$CODEX_HOME/config.toml` (`[projects."<path>"] trust_level = "trusted"`)
+and starts the interactive TUI with `--no-daemon` so it reads that file
+itself rather than a shared app-server daemon that would not reload an
+out-of-band write. If a trust dialog appears anyway, the dispatch never
+answers it — see [Vendor folder trust](configuration.md#vendor-folder-trust).
 
 ### Grok seats
 

@@ -141,7 +141,23 @@ intended fleet-wide schema:
   vendor = "antigravity"
   ```
 - `[roles.<key>]` — write scope, effort, `on_exhausted`, skills, and a
-  `[roles.<key>.models]` table keyed by agent kind. `write_scope` must be
+  `[roles.<key>.models]` table keyed by agent kind. Every role whose
+  chain names an antigravity account must set `antigravity = "<model
+  id>"` in that table; a missing line fails the whole config at load
+  (exit code 3), the same eligibility rule as any other kind:
+  `roles.<key>: account "<name>" is kind "antigravity", which role
+  <key> has no model for`. The ids `agy models` lists are
+  `gemini-4-neon-{low,medium,high,xhigh}`,
+  `gemini-4-carbon-{low,medium,high,xhigh}`, and
+  `gemini-4-hydrogen-{low,medium,high,xhigh}`:
+
+  ```toml
+  [roles.scout.models]
+  claude = "<<PLACEHOLDER: model id for the fast/cheap tier>>"
+  antigravity = "gemini-4-neon-low"
+  ```
+
+  `write_scope` must be
   one of `none` or `declared` — anything else, including a mis-cased
   spelling, is a load-time config error (exit code 3) that names the bad
   value and suggests the closest accepted one. An explicitly written

@@ -9,6 +9,52 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-04
+
+### Added
+
+- Plugin: add a pane-context task inspector and a global reclaim preview.
+  Both report through Herdr's plugin command log and never close panes or
+  reconcile outcomes. `tasks --for-pane` reads task details by pane ID or
+  exact agent name; `tasks --read-only --reclaimable` now prints the preview.
+
+### Changed
+
+- Docs: `config.example.toml` and `docs/configuration.md` now show that
+  every role whose chain names an antigravity account needs
+  `antigravity = "<model id>"` under `[roles.<key>.models]`, list the
+  `agy models` ids (`gemini-4-neon|carbon|hydrogen-{low,medium,high,xhigh}`),
+  and say a missing line fails the whole config at load.
+
+### Fixed
+
+- Dispatch: an Antigravity (`agy`) pane is not prompted until its idle
+  `>` composer is on screen, and the brief is confirmed delivered (the
+  pane leaves idle for working, or the screen shows the prompt). One
+  retry; a second miss is `needs-attention:brief-not-delivered` naming
+  the pane and worktree. A trust dialog is still reported and never
+  answered.
+- Protect Antigravity panes with running background tasks from dispatch and
+  `tasks --reclaimable` cleanup, and show them as working in `workers` even
+  when Herdr reports idle/done. Unreadable Antigravity panes stay open.
+- Codex: interactive launches now pass `--no-daemon` so the TUI reads the
+  seat's pre-written folder-trust entry from `$CODEX_HOME/config.toml`
+  instead of a shared app-server daemon that would not reload it. A
+  still-parked trust dialog warning also names the worktree next to the
+  task and pane.
+- CLI: `tasks` and the board treat an Antigravity (`agy`) pane whose
+  screen shows a running background task (`N task(s)` in the footer, or a
+  `● [HH:MM:SS] … running` line) as running (`waiting-on-task`) rather
+  than stalled / possibly frozen, even when Herdr reports the agent
+  idle/done with no status file.
+- CLI: `multiverse accounts` quota lines show each window label once
+  (`weekly limit: 45% left · resets …`) instead of repeating the same
+  string after the reset clock. A Claude seat still lists session and
+  weekly as two lines.
+- CI is green again: the `--from-revise` live-dispatch test supplies its own
+  `HERDR_PANE_ID` instead of inheriting the developer's Herdr pane, and the
+  Linux-only unused `timed_out` helper no longer fails `clippy -D warnings`.
+
 ## [0.1.24] - 2026-12-04
 
 ### Added
@@ -2048,6 +2094,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.25]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.25
 [0.1.24]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.24
 [0.1.23]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.23
 [0.1.22]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.22

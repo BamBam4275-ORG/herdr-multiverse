@@ -1499,9 +1499,12 @@ fn draining_detail(
 /// `_gauge_quota_lines` labels them — `5h`/`weekly` for the two
 /// `window_minutes` values this fleet actually uses, else the gauge's own
 /// `label`, else a bare `quota`/`secondary` fallback — one line per window.
-/// No staleness marker: this is the raw last-read number, unlike
-/// [`draining_detail`]'s own DRAINING comparison, which gates on
-/// [`gauge_is_stale`] before trusting it as current evidence.
+/// The window label is shown once: when it already is the prefix, it is
+/// not repeated after the reset clock. A genuinely different secondary
+/// window (Claude session + weekly) stays on its own line. No staleness
+/// marker: this is the raw last-read number, unlike [`draining_detail`]'s
+/// own DRAINING comparison, which gates on [`gauge_is_stale`] before
+/// trusting it as current evidence.
 fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
     fn window_label(minutes: Option<u32>, label: Option<&str>, secondary: bool) -> String {
         match minutes {
@@ -1512,6 +1515,14 @@ fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
                 .unwrap_or_else(|| if secondary { "secondary" } else { "quota" }.to_owned()),
         }
     }
+    // Trailing ` · <gauge label>` only when it adds something the prefix
+    // did not already say (card `20261204-b-059b35`).
+    fn trailing_label(prefix: &str, gauge_label: Option<&str>) -> String {
+        match gauge_label.filter(|label| !label.is_empty() && *label != prefix) {
+            Some(gauge_label) => format!(" · {gauge_label}"),
+            None => String::new(),
+        }
+    }
     let mut lines = Vec::new();
     if let Some(percent) = entry.percent_left {
         let label = window_label(entry.window_minutes, entry.label.as_deref(), false);
@@ -1519,9 +1530,7 @@ fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
         if let Some(resets) = entry.resets_at.as_deref().and_then(format_resets_utc) {
             detail.push_str(&format!(" · resets {resets}"));
         }
-        if let Some(gauge_label) = entry.label.as_ref().filter(|l| !l.is_empty()) {
-            detail.push_str(&format!(" · {gauge_label}"));
-        }
+        detail.push_str(&trailing_label(&label, entry.label.as_deref()));
         lines.push(format!("{label}: {detail}"));
     }
     if let Some(percent) = entry.percent_left_secondary {
@@ -1538,9 +1547,7 @@ fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
         {
             detail.push_str(&format!(" · resets {resets}"));
         }
-        if let Some(gauge_label) = entry.label_secondary.as_ref().filter(|l| !l.is_empty()) {
-            detail.push_str(&format!(" · {gauge_label}"));
-        }
+        detail.push_str(&trailing_label(&label, entry.label_secondary.as_deref()));
         lines.push(format!("{label}: {detail}"));
     }
     lines
@@ -2613,11 +2620,16 @@ vendor = "antigravity"
             "{json:?}"
         );
         let listing = live.list().unwrap();
-        assert!(
-            listing
-                .iter()
-                .any(|line| line.contains("model quota") && line.contains("12% left")),
-            "{listing:?}"
+        let quota = listing
+            .iter()
+            .find(|line| line.contains("⛁ quota:"))
+            .cloned()
+            .expect("quota line");
+        assert!(quota.contains("model quota: 12% left"), "{listing:?}");
+        assert_eq!(
+            quota.matches("model quota").count(),
+            1,
+            "window label must appear once: {quota}"
         );
     }
 
@@ -2708,12 +2720,18 @@ vendor = "grok"
         let live = grok_live_config(state.path(), None, Some(&payload));
 
         let expected_piece = format!("86% left · resets {reset_short} · weekly limit");
+        let listing_piece = format!("weekly limit: 86% left · resets {reset_short}");
         let listing = live.list().unwrap();
-        assert!(
-            listing
-                .iter()
-                .any(|line| line.contains("⛁ quota:") && line.contains(&expected_piece)),
-            "{listing:?}"
+        let quota = listing
+            .iter()
+            .find(|line| line.contains("⛁ quota:"))
+            .cloned()
+            .expect("quota line");
+        assert!(quota.contains(&listing_piece), "{listing:?}");
+        assert_eq!(
+            quota.matches("weekly limit").count(),
+            1,
+            "window label must appear once: {quota}"
         );
 
         let usage_lines = live.usage(None, false).unwrap();
@@ -3229,6 +3247,57 @@ short = "cb"
         assert!(lines
             .iter()
             .any(|l| l.trim_start() == "⛁ quota: 5h: 42% left"));
+    }
+
+    /// Card `20261204-b-059b35`: the listing prefix already names the
+    /// window, so Grok/Antigravity/Claude must not repeat that same
+    /// string after the reset clock. A Claude session + weekly pair is
+    /// two lines. A derived `5h`/`weekly` prefix still appends a
+    /// genuinely different gauge label.
+    #[test]
+    fn quota_lines_show_each_window_label_once() {
+        assert_eq!(
+            quota_lines(&GaugeEntry {
+                percent_left: Some(45.0),
+                label: Some("weekly limit".into()),
+                resets_at: Some("2026-12-06T22:03:00Z".into()),
+                ..Default::default()
+            }),
+            vec!["weekly limit: 45% left · resets 2026-12-06T22:03Z".to_owned()]
+        );
+        assert_eq!(
+            quota_lines(&GaugeEntry {
+                percent_left: Some(87.0),
+                label: Some("model quota".into()),
+                resets_at: Some("2026-12-05T12:00:00Z".into()),
+                ..Default::default()
+            }),
+            vec!["model quota: 87% left · resets 2026-12-05T12:00Z".to_owned()]
+        );
+        assert_eq!(
+            quota_lines(&GaugeEntry {
+                percent_left: Some(58.0),
+                label: Some("weekly limit".into()),
+                resets_at: Some("2026-12-05T09:00:00Z".into()),
+                percent_left_secondary: Some(80.0),
+                label_secondary: Some("session limit".into()),
+                resets_at_secondary: Some("2026-12-03T11:00:00Z".into()),
+                ..Default::default()
+            }),
+            vec![
+                "weekly limit: 58% left · resets 2026-12-05T09:00Z".to_owned(),
+                "session limit: 80% left · resets 2026-12-03T11:00Z".to_owned(),
+            ]
+        );
+        assert_eq!(
+            quota_lines(&GaugeEntry {
+                percent_left: Some(42.0),
+                window_minutes: Some(300),
+                label: Some("session limit".into()),
+                ..Default::default()
+            }),
+            vec!["5h: 42% left · session limit".to_owned()]
+        );
     }
 
     #[test]

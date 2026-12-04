@@ -349,6 +349,23 @@ fn tasks() -> Command {
         .arg(flag("reconcile", "Reconcile task state").conflicts_with("no-reconcile"))
         .arg(no_reconcile())
         .arg(read_only())
+        .arg(
+            value(
+                "for-pane",
+                "PANE_OR_AGENT",
+                "Read-only task details for an exact pane ID or agent name",
+            )
+            .conflicts_with_all([
+                "projects",
+                "reconcile",
+                "close-stranded",
+                "reclaimable",
+                "supersede",
+                "acknowledge",
+                "task",
+                "yes",
+            ]),
+        )
         .arg(value("task", "TASK_ID", "Select one task"))
         .arg(flag("close-stranded", "Close stranded tasks"))
         .arg(flag("reclaimable", "Show reclaimable tasks"))

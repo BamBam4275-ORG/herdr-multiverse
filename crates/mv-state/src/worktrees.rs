@@ -6182,6 +6182,7 @@ fn probe_deadline<T>(result: io::Result<T>, what: &str) -> Result<T> {
     })
 }
 
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn timed_out(program: &str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out"))
 }

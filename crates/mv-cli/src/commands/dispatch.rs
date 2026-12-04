@@ -3889,7 +3889,7 @@ fn reclaim_stale_panes(
         }
         match reclaim_shell_check(config, &tasks, candidate, agents) {
             ReclaimShellCheck::Clear => {}
-            ReclaimShellCheck::WaitingOnShell => {
+            ReclaimShellCheck::WaitingOnShell | ReclaimShellCheck::WaitingOnTask => {
                 kept_waiting += 1;
                 continue;
             }
@@ -3906,43 +3906,45 @@ fn reclaim_stale_panes(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReclaimShellCheck {
     /// Nothing in the pane says a background job is still running (or the
-    /// seat is not Claude, whose footer is the only one read).
+    /// seat is neither Claude nor Antigravity).
     Clear,
     /// The pane's footer still shows a running shell or monitor
     /// ([`mv_engine::sweep_nudges::waiting_on_shell`]): keep it open.
     WaitingOnShell,
-    /// A Claude pane whose text could not be read, so a running shell
-    /// cannot be ruled out: keep it open too.
+    /// An Antigravity pane still shows a running background task: keep it open.
+    WaitingOnTask,
+    /// A Claude or Antigravity pane whose text could not be read, so running
+    /// background work cannot be ruled out: keep it open too.
     Unreadable,
 }
 
-/// Whether a recorded reclaim candidate's Claude pane is still waiting on
-/// a background shell it started (card `20261122-b-4ad223`). A recorded
-/// lane can have finished its result while a suite it launched is still
-/// running, and Herdr reports that pane idle/done like a finished one.
-/// Only a candidate whose task's own seat is a configured `claude`
-/// account is read, the same Claude-only scope `workers` and the stall
-/// wake give the footer; every other candidate is [`ReclaimShellCheck::
-/// Clear`] with no Herdr call made. Shared by [`reclaim_stale_panes`] and
-/// `commands::tasks`'s `--reclaimable`.
+/// Whether a recorded reclaim candidate's pane is still waiting on work it
+/// started. A recorded lane can have finished its result while its suite is
+/// still running, and Herdr reports that pane idle/done like a finished one.
+/// Claude and Antigravity panes are read; other kinds are clear without a
+/// Herdr call. Shared by pre-dispatch reclaim and `tasks --reclaimable`.
 pub(super) fn reclaim_shell_check(
     config: &Config,
     tasks: &[mv_state::tasks::SweepTask],
     candidate: &mv_state::tasks::ReclaimCandidate,
     agents: &mut impl mv_state::tasks::AgentPanes,
 ) -> ReclaimShellCheck {
-    let claude_seat = tasks
+    let kind = tasks
         .iter()
         .find(|task| task.task_id == candidate.task_id)
         .and_then(|task| task.account.as_deref())
         .and_then(|account| config.accounts.get(account))
-        .is_some_and(|account| account.kind == "claude");
-    if !claude_seat {
+        .map(|account| account.kind.as_str());
+    let Some(kind @ ("claude" | "antigravity")) = kind else {
         return ReclaimShellCheck::Clear;
-    }
+    };
     match agents.read_visible(&candidate.pane) {
-        Some(text) if mv_engine::sweep_nudges::waiting_on_shell(&text) => {
-            ReclaimShellCheck::WaitingOnShell
+        Some(text) if engine_dispatch::pane_busy_with_background_work(kind, &text) => {
+            if kind == "antigravity" {
+                ReclaimShellCheck::WaitingOnTask
+            } else {
+                ReclaimShellCheck::WaitingOnShell
+            }
         }
         Some(_) => ReclaimShellCheck::Clear,
         None => ReclaimShellCheck::Unreadable,
@@ -5910,69 +5912,86 @@ mod tests {
     }
 
     /// Card `20261122-b-4ad223`: a recorded, otherwise reclaimable Claude
-    /// lane whose pane footer still shows a running background shell is
-    /// kept open by the pre-dispatch reclaim and reported as kept
+    /// lane whose pane footer still shows a running background shell, or an
+    /// Antigravity lane with a running task, is kept open by pre-dispatch reclaim
+    /// and reported as kept
     /// waiting-on-shell; the same pane with the footer gone is closed, and
     /// a Claude pane whose text cannot be read is kept (fail closed).
     /// Revert check: drop the [`reclaim_shell_check`] match in
     /// [`reclaim_stale_panes`] and the first case closes `w1:p1`.
     #[test]
-    fn reclaim_stale_panes_keeps_a_claude_pane_still_waiting_on_its_shell() {
+    fn reclaim_stale_panes_keeps_panes_still_waiting_on_background_work() {
         let shell_footer = include_str!(
             "../../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt"
         );
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("a");
-        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
-        std::fs::write(
+        for (kind, running, finished) in [
+            (
+                "claude",
+                shell_footer,
+                shell_footer.replace(" · 1 shell", ""),
+            ),
+            (
+                "antigravity",
+                include_str!(
+                    "../../../../tests/fixtures/stall-cause/agy-background-task-running.txt"
+                ),
+                include_str!("../../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt")
+                    .to_string(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("a");
+            std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+            std::fs::write(
             root.join(".multiverse/routing.log"),
             "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=a-buil-cl\taccount=claude-a\tbranch=main\trole=builder\n\
              2026-01-01T00:01:00+00:00\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
         )
         .unwrap();
-        let toml = format!(
+            let toml = format!(
             "[accounts.claude-a]\nkind = \"claude\"\nshort = \"cl\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"/tmp\"\npool = \"claude:a\"\n\
              [projects.a]\npath = \"{}\"\n",
             root.display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
-        let agents_with = |text: Option<&str>| {
-            let mut agents = FakeFleetAgents {
-                live: vec![FakeFleetAgents::idle("w1:p1", "a-buil-cl")],
-                closed: Vec::new(),
-                labels: HashMap::new(),
-                visible: HashMap::new(),
-            }
-            .with_label("w1:p1", "builder · 20260101-builder-aaaaaa");
-            if let Some(text) = text {
-                agents.visible.insert("w1:p1".into(), text.into());
-            }
-            agents
-        };
+            let toml = toml.replace("kind = \"claude\"", &format!("kind = {kind:?}"));
+            let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+            let agents_with = |text: Option<&str>| {
+                let mut agents = FakeFleetAgents {
+                    live: vec![FakeFleetAgents::idle("w1:p1", "a-buil-cl")],
+                    closed: Vec::new(),
+                    labels: HashMap::new(),
+                    visible: HashMap::new(),
+                }
+                .with_label("w1:p1", "builder · 20260101-builder-aaaaaa");
+                if let Some(text) = text {
+                    agents.visible.insert("w1:p1".into(), text.into());
+                }
+                agents
+            };
 
-        let mut agents = agents_with(Some(shell_footer));
-        assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 1));
-        assert!(agents.closed.is_empty(), "{:?}", agents.closed);
-        let notes = reconcile_and_reclaim_fleet(&config, "a", &root, &mut agents);
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.contains("kept 1 waiting-on-shell pane(s) in a")),
-            "{notes:?}"
-        );
-        assert!(agents.closed.is_empty(), "{:?}", agents.closed);
+            let mut agents = agents_with(Some(running));
+            assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 1));
+            assert!(agents.closed.is_empty(), "{:?}", agents.closed);
+            let notes = reconcile_and_reclaim_fleet(&config, "a", &root, &mut agents);
+            assert!(
+                notes
+                    .iter()
+                    .any(|note| note.contains("kept 1 waiting-on-shell pane(s) in a")),
+                "{notes:?}"
+            );
+            assert!(agents.closed.is_empty(), "{:?}", agents.closed);
 
-        let mut agents = agents_with(None);
-        assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 0));
-        assert!(
-            agents.closed.is_empty(),
-            "an unreadable Claude pane stays open"
-        );
+            let mut agents = agents_with(None);
+            assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 0));
+            assert!(
+                agents.closed.is_empty(),
+                "an unreadable {kind} pane stays open"
+            );
 
-        let finished = shell_footer.replace(" · 1 shell", "");
-        let mut agents = agents_with(Some(&finished));
-        assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (1, 0));
-        assert_eq!(agents.closed, vec!["w1:p1".to_string()]);
+            let mut agents = agents_with(Some(&finished));
+            assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (1, 0));
+            assert_eq!(agents.closed, vec!["w1:p1".to_string()]);
+        }
     }
 
     /// Card `20261105-b-6c2b34` / fuzz seed 40003: Python's own pre-dispatch
@@ -7952,6 +7971,35 @@ review_scope = "repo"
         // "none"`.
         assert!(rules.iter().any(|r| r == "Bash(rm *)"));
         assert!(rules.iter().any(|r| r.contains(".multiverse/worktrees")));
+    }
+
+    /// Sets `HERDR_PANE_ID` for one test and restores it on drop. A live
+    /// dispatch refuses without a current pane; CI runs outside Herdr.
+    struct PaneIdEnvGuard {
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PaneIdEnvGuard {
+        fn set(pane: &str) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = std::env::var_os("HERDR_PANE_ID");
+            std::env::set_var("HERDR_PANE_ID", pane);
+            Self {
+                previous,
+                _lock: held,
+            }
+        }
+    }
+
+    impl Drop for PaneIdEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("HERDR_PANE_ID", value),
+                None => std::env::remove_var("HERDR_PANE_ID"),
+            }
+        }
     }
 
     /// Guards `HOME` the same way `worktrees::herdr_env::HerdrEnvGuard`
@@ -10395,6 +10443,9 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let fake_herdr = write_live_fake_herdr(dir.path());
         let _state_dir = StateDirEnvGuard::with_herdr(&fake_herdr);
+        // A live dispatch refuses without a current pane. CI runs outside
+        // Herdr, so supply one here instead of inheriting the developer's.
+        let _pane = PaneIdEnvGuard::set("w1:p1");
 
         let project = dir.path().join("project");
         init_git_project(&project);

@@ -30,6 +30,17 @@ use crate::selector::{
     WaitError,
 };
 
+/// Whether a pane is still busy with background work its own agent started.
+/// Callers supply the seat's configured kind and gate on live idle/done state;
+/// a ready prompt alone does not prove that its shell or task has finished.
+pub fn pane_busy_with_background_work(kind: &str, text: &str) -> bool {
+    match kind {
+        "claude" => crate::sweep_nudges::waiting_on_shell(text),
+        "antigravity" => crate::sweep_nudges::waiting_on_agy_task(text),
+        _ => false,
+    }
+}
+
 /// Reclaim only recorded occupants of an adopted lane, through the same
 /// candidate discovery used by `tasks --reclaimable --yes`. A terminal
 /// status file is required even when the routing log already has an outcome.
@@ -1091,6 +1102,28 @@ pub fn answered_items_unclosed_message(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn background_work_uses_the_seat_kinds_own_classifier() {
+        let claude =
+            include_str!("../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+        let agy =
+            include_str!("../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+        let agy_idle =
+            include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+        assert!(super::pane_busy_with_background_work("claude", claude));
+        assert!(super::pane_busy_with_background_work("antigravity", agy));
+        assert!(!super::pane_busy_with_background_work("claude", agy));
+        assert!(!super::pane_busy_with_background_work(
+            "antigravity",
+            claude
+        ));
+        assert!(!super::pane_busy_with_background_work(
+            "antigravity",
+            agy_idle
+        ));
+        assert!(!super::pane_busy_with_background_work("codex", agy));
+    }
 
     struct FakeAccounts {
         vendor_by_name: HashMap<String, String>,

@@ -437,10 +437,22 @@ skills = ["codemap"]
 #
 # One entry is a complete answer — it means "this role runs on claude seats."
 #
+# An antigravity seat in the chain is the same rule: every role whose chain
+# names an antigravity account MUST set `antigravity = "<model id>"` here.
+# A missing line fails the whole config at load:
+#   roles.<key>: account "<name>" is kind "antigravity", which role <key>
+#   has no model for
+# The ids are the same `agy models` prints (do not invent one):
+#   gemini-4-neon-{low,medium,high,xhigh}
+#   gemini-4-carbon-{low,medium,high,xhigh}
+#   gemini-4-hydrogen-{low,medium,high,xhigh}
+#
 # Never invent a model identifier: leave the placeholder until you have the
 # real string.
 [roles.scout.models]
 claude = "<<PLACEHOLDER: model id for the fast/cheap tier>>"
+# Example: Scout also runs on the `agy` seat.
+# antigravity = "gemini-4-neon-low"
 
 # Commented out for brevity, not because they are unavailable — builder,
 # critic, and archivist all dispatch in a working fleet. Uncomment whichever
