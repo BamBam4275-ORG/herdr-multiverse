@@ -141,7 +141,7 @@ pub trait Engine {
 }
 
 /// The caller-facing request, built from the flags this lane owns:
-/// `--role`, `--into`, `--input`, `--scope`, `--exclude-vendor`, `--force`,
+/// `--role`, `--into`, `--from-revise`, `--input`, `--scope`, `--exclude-vendor`, `--force`,
 /// `--title`, `--reviewing`, `--full`, `--column`, `--timeout`,
 /// `--wait-for-seat`, `--wait-for-seat-seconds`, `--dry-run`, `--commits`.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +150,7 @@ pub struct Request {
     pub task: String,
     pub role: Option<String>,
     pub into: Option<String>,
+    pub from_revise: Option<String>,
     pub inputs: Vec<String>,
     pub scope: Vec<String>,
     pub exclude_vendor: Vec<String>,
@@ -641,6 +642,7 @@ fn request_from(args: &ArgMatches) -> Request {
         task: one(args, "task").unwrap_or_default(),
         role: one(args, "role"),
         into: one(args, "into"),
+        from_revise: one(args, "from-revise"),
         inputs: many(args, "input"),
         scope: many(args, "scope"),
         exclude_vendor: many(args, "exclude-vendor"),
@@ -1985,7 +1987,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
     let refused = |e: RunnerError| EngineError::Refused(e.to_string());
     let mut store = RealDispatchStore::new(resolved.clone(), request);
     store.isolated = store.write_scope != "none";
-    let cwd = if let Some(into) = &request.into {
+    let cwd = if let Some(into) = &resolved.into {
         if !store.isolated {
             return Err(EngineError::Refused(format!(
                 "--into requires a writing role; {} has write scope \"none\"",
@@ -2052,7 +2054,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
     .map_err(refused)?;
     let paths = cwd.join(".multiverse/tasks").join(&resolved.task_id);
     let prompt = task_prompt(&paths);
-    let title = resolved_title(request)?;
+    let title = resolved_title(request.title.as_deref(), &resolved.task_text)?;
     let mut out = format!("DRY RUN — nothing was created. No pane, no agent, no files, no log entry.\n\nCARD  {}\n{CARD_RULE}\n", resolved.task_id);
     out.push_str(&format!("  role        {}\n  column      {}  (stage, not a role — spec §12)\n  harness     {}{}\n  model       {}\n  account     {}   (pool: {})\n  cwd         {}\n  agent       {}\n  write scope {}\n", resolved.role_display, capitalize(&store.column), account.kind,
         if account.kind == "grok" { "   ⚠ no state integration available — heuristic detection only" } else { "" },
@@ -2062,7 +2064,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
             out.push_str(&format!("  scope       {path}\n"));
         }
     }
-    if let Some(into) = &request.into {
+    if let Some(into) = &resolved.into {
         out.push_str(&format!("  into        {into}  (adopts that task's existing lane — `git worktree add` is not run)\n"));
     }
     section(
@@ -2284,10 +2286,9 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn resolved_title(request: &Request) -> Result<String, EngineError> {
-    let title = request.title.clone().unwrap_or_else(|| {
-        request
-            .task
+fn resolved_title(title_override: Option<&str>, task_text: &str) -> Result<String, EngineError> {
+    let title = title_override.map(str::to_owned).unwrap_or_else(|| {
+        task_text
             .trim()
             .lines()
             .next()
@@ -2376,6 +2377,8 @@ struct Resolved {
     minted_role_key: &'static str,
     chain_names: Vec<String>,
     task_id: String,
+    task_text: String,
+    into: Option<String>,
     selection: selector::Selection,
     model: String,
     exclusion_notes: Vec<String>,
@@ -2501,6 +2504,12 @@ impl RealEngine {
         full_at_admission: &[FullAtAdmission],
         already_waited: f64,
     ) -> Result<Resolved, EngineError> {
+        if request.from_revise.is_some() && !request.task.trim().is_empty() {
+            return Err(EngineError::Refused(
+                "--from-revise cannot be combined with a positional task description".into(),
+            ));
+        }
+
         // Resolved before `config.toml` is ever read: a path that does not
         // exist refuses on that fact alone, with no dependency on — or
         // need to load — whatever config happens to be on this machine.
@@ -2520,6 +2529,14 @@ impl RealEngine {
         };
         let project_name = project_name.to_string();
 
+        let from_revise = match &request.from_revise {
+            Some(source_task_id) => Some(
+                mv_engine::brief::load_from_revise(&project_root, source_task_id)
+                    .map_err(|e| EngineError::Refused(e.to_string()))?,
+            ),
+            None => None,
+        };
+
         // `--role` is new input, not a history read: `commands::mod::
         // validate`'s `WORKER_ROLES` check already refuses a retired name
         // before this ever runs in production, but `Role::from_config_key`
@@ -2532,7 +2549,10 @@ impl RealEngine {
             Some(raw) => {
                 Role::from_config_key(raw).map_err(|e| EngineError::NeedsConfig(e.to_string()))?
             }
-            None => Role::Scout,
+            None => from_revise
+                .as_ref()
+                .and_then(|r| r.original_role)
+                .unwrap_or(Role::Scout),
         };
         let minted_role_key = role.config_key();
         let role_display = role.display_name().to_string();
@@ -2585,16 +2605,25 @@ impl RealEngine {
             .map(|r| r.write_scope.as_str())
             .unwrap_or("none");
 
+        let effective_into = request.into.clone().or_else(|| {
+            (write_scope != "none")
+                .then(|| from_revise.as_ref().and_then(|r| r.existing_lane.clone()))
+                .flatten()
+        });
+        let effective_task = from_revise
+            .map(|r| r.goal)
+            .unwrap_or_else(|| request.task.clone());
+
         let scope_warning = check_read_only_flags(request, &role_display, write_scope)?;
         check_cited_inputs(
-            &request.task,
+            &effective_task,
             &role_display,
             &project_root,
             write_scope,
             &request.inputs,
         )?;
 
-        let task_id = task_id_for(&project_root, minted_role_key, &request.task);
+        let task_id = task_id_for(&project_root, minted_role_key, &effective_task);
 
         let review_policy = engine_dispatch::ReviewPolicy {
             batch_max_lanes: config.review_policy.batch_max_lanes as usize,
@@ -2662,7 +2691,7 @@ impl RealEngine {
             nexus_role: Role::Nexus.config_key(),
             project: &project_name,
             task_id: &task_id,
-            task_len_chars: request.task.chars().count(),
+            task_len_chars: effective_task.chars().count(),
             reviewing: &request.reviewing,
             explicit_exclude_vendor: &request.exclude_vendor,
             chain: &seats,
@@ -2753,6 +2782,8 @@ impl RealEngine {
             minted_role_key,
             chain_names,
             task_id,
+            task_text: effective_task,
+            into: effective_into,
             selection,
             model,
             exclusion_notes: exclusions.notes,
@@ -2833,7 +2864,7 @@ impl Engine for RealEngine {
         // `--into` outright for a non-writer (`LaneAdoptionNotWritingError`)
         // rather than silently proceeding in the shared checkout a reader
         // would otherwise use — there is no lane for a reader to adopt.
-        if request.into.is_some() {
+        if resolved.into.is_some() {
             let write_scope = resolved
                 .config
                 .roles
@@ -3001,7 +3032,7 @@ impl Engine for RealEngine {
                 let branch = store.isolated.then(|| store.branch.clone());
                 let (linked_backlog, backlog_link_failures) = record_dispatch_backlog_links(
                     &store.project_root,
-                    &request.task,
+                    &store.task_text,
                     &dispatched.launch.task_id,
                 );
                 // Scout-gaps #27, card `20261105-b-5e4d10`: Python's own
@@ -3344,6 +3375,9 @@ impl RealDispatchStore {
             &resolved.project_name,
         );
         let account = resolved.config.accounts[&resolved.selection.seat.name].clone();
+        let title = resolved_title(request.title.as_deref(), &resolved.task_text)
+            .ok()
+            .filter(|s| !s.is_empty());
 
         Self {
             config: resolved.config,
@@ -3355,7 +3389,7 @@ impl RealDispatchStore {
             model: resolved.model,
             task_id_base: resolved.task_id.clone(),
             task_id: resolved.task_id,
-            task_text: request.task.clone(),
+            task_text: resolved.task_text,
             reviewing: request.reviewing.clone(),
             commits: request.commits.clone(),
             column: request
@@ -3371,8 +3405,8 @@ impl RealDispatchStore {
             force: request.force,
             outcome,
             reason,
-            title: resolved_title(request).ok().filter(|s| !s.is_empty()),
-            into: request.into.clone(),
+            title,
+            into: resolved.into,
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
@@ -4407,6 +4441,45 @@ fn supersede_collision_predecessor(
     Ok(())
 }
 
+/// Adoption first verifies the lane's registration, then asks this observer
+/// to reclaim its own terminal idle panes before the ordinary live-pane
+/// refusal. Local status and process-cwd checks still follow the close.
+struct ReclaimingLaneObserver<'a> {
+    project: &'a Path,
+    config: &'a Config,
+}
+
+impl mv_state::worktrees::LaneObserver for ReclaimingLaneObserver<'_> {
+    fn check(
+        &mut self,
+        lane: &mv_state::worktrees::Lane,
+        force: bool,
+    ) -> Result<(), mv_state::worktrees::WorktreeError> {
+        let mut agents = mv_state::tasks::HerdrAgents;
+        let tasks = mv_state::tasks::sweep_tasks(self.project);
+        engine_dispatch::reclaim_into_lane(
+            self.project,
+            &lane.task,
+            &mut agents,
+            |candidate, agents| {
+                reclaim_shell_check(self.config, &tasks, candidate, agents)
+                    == ReclaimShellCheck::Clear
+            },
+        )
+        .map_err(mv_state::worktrees::WorktreeError::Refused)?;
+        let mut observer = mv_state::worktrees::HerdrLaneObserver::new(self.project);
+        mv_state::worktrees::LaneObserver::check(&mut observer, lane, force)
+    }
+
+    fn record_prune(
+        &mut self,
+        _lane: &mv_state::worktrees::Lane,
+        _task_records: &[mv_state::index::IndexedRecord],
+    ) -> Result<(), mv_state::worktrees::WorktreeError> {
+        Ok(())
+    }
+}
+
 /// Stands in for [`mv_state::worktrees::HerdrLaneObserver`] on
 /// [`RealDispatchStore::prepare`]'s own `adopt` call — the one that runs
 /// under `runner::start_dispatch`'s project lock. That call's job is to
@@ -4515,7 +4588,10 @@ impl DispatchStore for RealDispatchStore {
             Some(into) => {
                 let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
                     .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))?;
-                let mut observer = mv_state::worktrees::HerdrLaneObserver::new(worktrees.project());
+                let mut observer = ReclaimingLaneObserver {
+                    project: worktrees.project(),
+                    config: &self.config,
+                };
                 worktrees
                     .adopt(into, &mut observer)
                     .map_err(|e| RunnerError::Refused(format!("--into {into:?}: {e}")))?;
@@ -5176,7 +5252,14 @@ mod tests {
 
     impl StateDirEnvGuard {
         fn new() -> Self {
-            let herdr = HerdrEnvGuard::unreachable();
+            Self::from_herdr(HerdrEnvGuard::unreachable())
+        }
+
+        fn with_herdr(path: &Path) -> Self {
+            Self::from_herdr(HerdrEnvGuard::set(path))
+        }
+
+        fn from_herdr(herdr: HerdrEnvGuard) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let previous_state_dir = std::env::var_os("MULTIVERSE_STATE_DIR");
             let previous_plugin_state_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR");
@@ -5332,6 +5415,7 @@ mod tests {
             task: String::new(),
             role: None,
             into: None,
+            from_revise: None,
             inputs: vec!["a.md".into()],
             scope: vec![],
             exclude_vendor: vec![],
@@ -6856,6 +6940,7 @@ review_scope = "repo"
                 task: "task".into(),
                 role: None,
                 into: None,
+                from_revise: None,
                 inputs: Vec::new(),
                 scope: Vec::new(),
                 exclude_vendor: Vec::new(),
@@ -7639,6 +7724,7 @@ review_scope = "repo"
             task: "task text".into(),
             role: Some("fixer".into()),
             into: None,
+            from_revise: None,
             inputs: Vec::new(),
             scope: Vec::new(),
             exclude_vendor: Vec::new(),
@@ -8786,6 +8872,7 @@ review_scope = "repo"
             task: "task".into(),
             role: Some("scout".into()),
             into: Some("20261101-scout-aaaaaa".into()),
+            from_revise: None,
             inputs: Vec::new(),
             scope: Vec::new(),
             exclude_vendor: Vec::new(),
@@ -8900,6 +8987,7 @@ review_scope = "repo"
             task: "task".into(),
             role: Some("scout".into()),
             into: None,
+            from_revise: None,
             inputs: Vec::new(),
             scope: Vec::new(),
             exclude_vendor: Vec::new(),
@@ -9975,6 +10063,421 @@ review_scope = "repo"
             "prepare() made Herdr call(s) {calls_while_locked:?} while routing.log.lock was \
              held — prepare's own --into adopt call must not ask Herdr again while that lock \
              is held"
+        );
+    }
+
+    // --- card 20261204-b-e4cdd6: dispatch --from-revise <task-id> --------
+
+    fn init_git_project(project: &Path) {
+        std::fs::create_dir_all(project).unwrap();
+        std::fs::write(project.join(".gitignore"), ".multiverse/\n").unwrap();
+        git(project, &["init", "-q", "-b", "main"]);
+        git(project, &["add", ".gitignore"]);
+        git(
+            project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+    }
+
+    fn write_revise_fixture_config(dir: &Path, project: &Path) -> PathBuf {
+        let account_dir = dir.path_or_self().join("codex-home");
+        std::fs::create_dir_all(&account_dir).unwrap();
+        let config_path = dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[accounts.author]\nkind = \"codex\"\nshort = \"cx\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n\n\
+                 [projects.sandbox]\npath = \"{}\"\nshort = \"sb\"\n\
+                 [projects.sandbox.chains]\nscout = [\"author\"]\nbuilder = [\"author\"]\n\n\
+                 [roles.scout]\nwrite_scope = \"none\"\nskills = []\n\
+                 [roles.scout.models]\ncodex = \"gpt-test\"\n\n\
+                 [roles.builder]\nwrite_scope = \"declared\"\nskills = []\n\
+                 [roles.builder.models]\ncodex = \"gpt-test\"\n",
+                account_dir.display(),
+                project.display(),
+            ),
+        )
+        .unwrap();
+        config_path
+    }
+
+    trait PathSelfExt {
+        fn path_or_self(&self) -> &Path;
+    }
+    impl PathSelfExt for Path {
+        fn path_or_self(&self) -> &Path {
+            self
+        }
+    }
+
+    fn write_live_fake_herdr(state_dir: &Path) -> tempfile::TempPath {
+        let started_marker = state_dir.join("herdr-started");
+        let prompted_marker = state_dir.join("herdr-prompted");
+        let script = tempfile::Builder::new()
+            .prefix("mv-cli-from-revise-herdr-")
+            .suffix(".sh")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 STARTED={started}\n\
+                 PROMPTED={prompted}\n\
+                 case \"$1 $2\" in\n\
+                   \"agent list\")\n\
+                     if [ -f \"$STARTED\" ]; then\n\
+                       NAME=$(cat \"$STARTED\")\n\
+                       STATE=idle\n\
+                       SEQ=1\n\
+                       if [ -f \"$PROMPTED\" ]; then STATE=working; SEQ=2; fi\n\
+                       printf '{{\"ok\":true,\"result\":{{\"agents\":[{{\"name\":\"%s\",\"pane_id\":\"w1:p2\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}]}}}}' \"$NAME\" \"$STATE\" \"$SEQ\"\n\
+                     else\n\
+                       printf '%s' '{{\"ok\":true,\"result\":{{\"agents\":[]}}}}'\n\
+                     fi\n\
+                     ;;\n\
+                   \"pane layout\") printf '%s' '{{\"ok\":true,\"result\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rows\":40,\"cols\":160,\"row\":0,\"col\":0}}]}}}}' ;;\n\
+                   \"pane split\") printf '%s' '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"w1:p2\"}}}}}}' ;;\n\
+                   \"pane get\") printf '%s' '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"w1:p2\",\"workspace_id\":\"w1\"}}}}}}' ;;\n\
+                   \"pane read\") printf '%s\\n' 'ready >' ;;\n\
+                   \"agent start\")\n\
+                     printf '%s' \"$3\" > \"$STARTED\"\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{\"pane_id\":\"w1:p2\",\"agent_status\":\"idle\"}}}}'\n\
+                     ;;\n\
+                   \"agent prompt\")\n\
+                     touch \"$PROMPTED\"\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{\"state_change_seq\":1}}}}'\n\
+                     ;;\n\
+                   \"agent get\")\n\
+                     if [ -f \"$PROMPTED\" ]; then\n\
+                       printf '{{\"ok\":true,\"result\":{{\"agent\":{{\"name\":\"%s\",\"pane_id\":\"w1:p2\",\"agent_status\":\"working\",\"state_change_seq\":2}}}}}}' \"$3\"\n\
+                     else\n\
+                       printf '{{\"ok\":true,\"result\":{{\"agent\":{{\"name\":\"%s\",\"pane_id\":\"w1:p2\",\"agent_status\":\"idle\",\"state_change_seq\":1}}}}}}' \"$3\"\n\
+                     fi\n\
+                     ;;\n\
+                   *) printf '%s' '{{\"ok\":true,\"result\":{{}}}}' ;;\n\
+                 esac\n",
+                started = shell_quote(&started_marker.to_string_lossy()),
+                prompted = shell_quote(&prompted_marker.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn from_revise_dry_run_includes_sidecar_and_target_lane_and_writes_nothing() {
+        let _state_dir = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        init_git_project(&project);
+        let project = std::fs::canonicalize(&project).unwrap();
+        let config_path = write_revise_fixture_config(dir.path(), &project);
+
+        let source_task = "20261204-builder-3bb0f7";
+        let worktrees = mv_state::worktrees::Worktrees::new(&project).unwrap();
+        let lane = worktrees.create(source_task, "HEAD").unwrap();
+        let source_dir = lane.path.join(".multiverse/tasks").join(source_task);
+        std::fs::create_dir_all(&source_dir).unwrap();
+
+        let mut original = mv_engine::brief::Brief::new(
+            source_task,
+            "Builder",
+            "author",
+            &lane.path,
+            "Implement the parser helper in crates/mv-engine/src/brief.rs.",
+        );
+        original.write_scope = "declared".into();
+        original.result_path = format!(".multiverse/tasks/{source_task}/result.md");
+        original.status_path = format!(".multiverse/tasks/{source_task}/status");
+        std::fs::write(source_dir.join("brief.md"), original.render()).unwrap();
+        std::fs::write(
+            source_dir.join("revise"),
+            "crates/mv-cli/src/args.rs: add --from-revise flag\n\
+             crates/mv-cli/src/commands/dispatch.rs: wire --from-revise into RealEngine\n",
+        )
+        .unwrap();
+
+        let args = matches(&[
+            "dispatch",
+            project.to_str().unwrap(),
+            "--from-revise",
+            source_task,
+            "--dry-run",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut out = Vec::new();
+        run(&args, &RealEngine, &mut out).unwrap();
+        let report = String::from_utf8(out).unwrap();
+
+        assert!(
+            report.contains("DRY RUN — nothing was created."),
+            "{report}"
+        );
+        assert!(report.contains("role        Builder"), "{report}");
+        assert!(
+            report.contains(&format!("into        {source_task}")),
+            "expected existing lane reuse via --into:\n{report}"
+        );
+        assert!(
+            report.contains(&format!("cwd         {}", lane.path.display())),
+            "expected target lane cwd:\n{report}"
+        );
+        assert!(
+            report.contains("Implement the parser helper in crates/mv-engine/src/brief.rs."),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!(
+                "Scope widened from the revise sidecar of {source_task}:"
+            )),
+            "{report}"
+        );
+        assert!(
+            report.contains("crates/mv-cli/src/args.rs: add --from-revise flag"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "crates/mv-cli/src/commands/dispatch.rs: wire --from-revise into RealEngine"
+            ),
+            "{report}"
+        );
+
+        // Dry-run writes nothing: no routing.log and no second task directory.
+        assert!(!project.join(".multiverse/routing.log").exists());
+        let task_dirs: Vec<_> = std::fs::read_dir(lane.path.join(".multiverse/tasks"))
+            .unwrap()
+            .collect();
+        assert_eq!(task_dirs.len(), 1);
+    }
+
+    #[test]
+    fn from_revise_refuses_missing_task_or_missing_or_empty_sidecar_with_exit_one() {
+        let _state_dir = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        init_git_project(&project);
+        let project = std::fs::canonicalize(&project).unwrap();
+        let config_path = write_revise_fixture_config(dir.path(), &project);
+
+        // 1. Missing task altogether.
+        let args = matches(&[
+            "dispatch",
+            project.to_str().unwrap(),
+            "--from-revise",
+            "20261204-builder-nosuch",
+            "--dry-run",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut out = Vec::new();
+        let err = run(&args, &RealEngine, &mut out).unwrap_err();
+        assert_eq!(err.code(), 1, "{err}");
+        assert!(err.to_string().contains("20261204-builder-nosuch"), "{err}");
+        assert!(err.to_string().contains("brief.md"), "{err}");
+
+        // 2. Task exists with brief.md, but no revise sidecar.
+        let no_sidecar = "20261204-builder-noside";
+        let no_sidecar_dir = project.join(".multiverse/tasks").join(no_sidecar);
+        std::fs::create_dir_all(&no_sidecar_dir).unwrap();
+        std::fs::write(no_sidecar_dir.join("brief.md"), "Original goal\n").unwrap();
+        let args = matches(&[
+            "dispatch",
+            project.to_str().unwrap(),
+            "--from-revise",
+            no_sidecar,
+            "--dry-run",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let err = run(&args, &RealEngine, &mut out).unwrap_err();
+        assert_eq!(err.code(), 1, "{err}");
+        assert!(
+            err.to_string().contains("revise sidecar is missing"),
+            "{err}"
+        );
+
+        // 3. Task exists with brief.md, but revise sidecar is empty.
+        let empty_sidecar = "20261204-builder-empty1";
+        let empty_sidecar_dir = project.join(".multiverse/tasks").join(empty_sidecar);
+        std::fs::create_dir_all(&empty_sidecar_dir).unwrap();
+        std::fs::write(empty_sidecar_dir.join("brief.md"), "Original goal\n").unwrap();
+        std::fs::write(empty_sidecar_dir.join("revise"), "   \n\t\n").unwrap();
+        let args = matches(&[
+            "dispatch",
+            project.to_str().unwrap(),
+            "--from-revise",
+            empty_sidecar,
+            "--dry-run",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let err = run(&args, &RealEngine, &mut out).unwrap_err();
+        assert_eq!(err.code(), 1, "{err}");
+        assert!(err.to_string().contains("revise sidecar is empty"), "{err}");
+    }
+
+    #[test]
+    fn from_revise_falls_back_to_fresh_lane_when_original_worktree_is_gone() {
+        let _state_dir = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        init_git_project(&project);
+        let project = std::fs::canonicalize(&project).unwrap();
+        let config_path = write_revise_fixture_config(dir.path(), &project);
+
+        let source_task = "20261204-builder-836fa5";
+        let rescued_dir = project.join(".multiverse/tasks").join(source_task);
+        std::fs::create_dir_all(&rescued_dir).unwrap();
+        let mut original = mv_engine::brief::Brief::new(
+            source_task,
+            "Builder",
+            "author",
+            &project,
+            "Add the helper and tests.",
+        );
+        original.write_scope = "declared".into();
+        std::fs::write(rescued_dir.join("brief.md"), original.render()).unwrap();
+        std::fs::write(
+            rescued_dir.join("revise"),
+            "docs/cheat-sheet.md: document the new flag\n",
+        )
+        .unwrap();
+
+        let args = matches(&[
+            "dispatch",
+            project.to_str().unwrap(),
+            "--from-revise",
+            source_task,
+            "--dry-run",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut out = Vec::new();
+        run(&args, &RealEngine, &mut out).unwrap();
+        let report = String::from_utf8(out).unwrap();
+
+        assert!(
+            !report.contains("  into        "),
+            "pruned lane must dispatch into a fresh lane, not --into:\n{report}"
+        );
+        assert!(report.contains("role        Builder"), "{report}");
+        assert!(
+            report.contains("docs/cheat-sheet.md: document the new flag"),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!(
+                "Scope widened from the revise sidecar of {source_task}:"
+            )),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn from_revise_live_dispatch_chooses_into_when_lane_exists_under_fake_herdr() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let dir = tempfile::tempdir().unwrap();
+        let fake_herdr = write_live_fake_herdr(dir.path());
+        let _state_dir = StateDirEnvGuard::with_herdr(&fake_herdr);
+
+        let project = dir.path().join("project");
+        init_git_project(&project);
+        let project = std::fs::canonicalize(&project).unwrap();
+        let config_path = write_revise_fixture_config(dir.path(), &project);
+
+        let source_task = "20261204-builder-3bb0f7";
+        let worktrees = mv_state::worktrees::Worktrees::new(&project).unwrap();
+        let lane = worktrees.create(source_task, "HEAD").unwrap();
+        let source_dir = lane.path.join(".multiverse/tasks").join(source_task);
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let mut original = mv_engine::brief::Brief::new(
+            source_task,
+            "Builder",
+            "author",
+            &lane.path,
+            "Finish the brief loader.",
+        );
+        original.write_scope = "declared".into();
+        std::fs::write(source_dir.join("brief.md"), original.render()).unwrap();
+        std::fs::write(source_dir.join("status"), "blocked\n").unwrap();
+        std::fs::write(
+            source_dir.join("revise"),
+            "crates/mv-cli/src/args.rs: add --from-revise\n",
+        )
+        .unwrap();
+
+        let args = matches(&[
+            "dispatch",
+            project.to_str().unwrap(),
+            "--from-revise",
+            source_task,
+            "--yes",
+            "--no-reconcile",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut out = Vec::new();
+        run(&args, &RealEngine, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+
+        assert!(
+            printed.contains(&format!("  worktree {}", lane.path.display())),
+            "expected live dispatch to reuse the existing lane:\n{printed}"
+        );
+        assert!(
+            printed.contains(&format!("  branch   multiverse/{source_task}")),
+            "expected live dispatch to reuse the existing lane branch:\n{printed}"
+        );
+        let worktree_entries: Vec<_> = std::fs::read_dir(project.join(".multiverse/worktrees"))
+            .unwrap()
+            .collect();
+        assert_eq!(
+            worktree_entries.len(),
+            1,
+            "must not carve a fresh worktree when the original lane still exists"
+        );
+
+        let new_task_id = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("  task "))
+            .expect("printed new task id");
+        assert_ne!(new_task_id, source_task);
+        let new_brief = std::fs::read_to_string(
+            lane.path
+                .join(".multiverse/tasks")
+                .join(new_task_id)
+                .join("brief.md"),
+        )
+        .unwrap();
+        assert!(
+            new_brief.contains("Finish the brief loader."),
+            "{new_brief}"
+        );
+        assert!(
+            new_brief.contains(&format!(
+                "Scope widened from the revise sidecar of {source_task}:"
+            )),
+            "{new_brief}"
+        );
+        assert!(
+            new_brief.contains("crates/mv-cli/src/args.rs: add --from-revise"),
+            "{new_brief}"
         );
     }
 }

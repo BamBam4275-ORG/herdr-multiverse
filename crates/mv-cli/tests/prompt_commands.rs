@@ -224,17 +224,28 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-nexus.md:730,761",
+            source: "prompts/role-nexus.md:711",
+            expect: "multiverse dispatch <path> --from-revise <task-id>",
+            args: s(&[
+                "dispatch",
+                project,
+                "--from-revise",
+                "20261204-builder-3bb0f7",
+                "--dry-run",
+            ]),
+        },
+        Case {
+            source: "prompts/role-nexus.md:732,763",
             expect: "multiverse review-policy",
             args: s(&["review-policy"]),
         },
         Case {
-            source: "prompts/role-nexus.md:766",
+            source: "prompts/role-nexus.md:768",
             expect: "multiverse review-policy --lane",
             args: s(&["review-policy", "--lane", "20261101-fixer-cccccc"]),
         },
         Case {
-            source: "prompts/role-nexus.md:864",
+            source: "prompts/role-nexus.md:866",
             expect: "multiverse stop",
             args: s(&["stop"]),
         },
@@ -242,22 +253,22 @@ fn cases(project: &str) -> Vec<Case> {
             // "Reclaim a finished lane with `multiverse worktrees
             // --prune`" names the flag, not the path argument every real
             // invocation needs; filled in with this sandbox's own project.
-            source: "prompts/role-nexus.md:869, prompts/skills/worktrees.md:37",
+            source: "prompts/role-nexus.md:871, prompts/skills/worktrees.md:37",
             expect: "multiverse worktrees <path> --prune",
             args: s(&["worktrees", project, "--prune"]),
         },
         Case {
-            source: "prompts/role-nexus.md:906, prompts/skills/worktrees.md:74",
+            source: "prompts/role-nexus.md:908, prompts/skills/worktrees.md:74",
             expect: "multiverse worktrees <path>",
             args: s(&["worktrees", project]),
         },
         Case {
-            source: "prompts/role-nexus.md:908",
+            source: "prompts/role-nexus.md:910",
             expect: "multiverse worktrees <path> --restore",
             args: s(&["worktrees", project, "--restore", "20261101-fixer-dddddd"]),
         },
         Case {
-            source: "prompts/role-nexus.md:916",
+            source: "prompts/role-nexus.md:918",
             expect: "multiverse worktrees <path> --prune --dry-run",
             args: s(&["worktrees", project, "--prune", "--dry-run"]),
         },
@@ -266,7 +277,7 @@ fn cases(project: &str) -> Vec<Case> {
             // --merge <task>`" (and the merge-step parenthetical at 799)
             // names the flag and the task; the path is filled in with
             // this sandbox's own project, matching the --prune case.
-            source: "prompts/role-nexus.md:879,933",
+            source: "prompts/role-nexus.md:881,935",
             expect: "worktrees <path> --merge <task>",
             args: s(&["worktrees", project, "--merge", "20261101-fixer-eeeeee"]),
         },
@@ -317,12 +328,12 @@ fn cases(project: &str) -> Vec<Case> {
             // mention is itself a dry-run instruction, so this fills in
             // the one flag needed to make the fragment safe to execute,
             // the same way other cases above fill in an elided value.
-            source: "prompts/role-nexus.md:1031, prompts/role-nexus-home.md:102",
+            source: "prompts/role-nexus.md:1033, prompts/role-nexus-home.md:102",
             expect: "multiverse down",
             args: s(&["down", "--dry-run"]),
         },
         Case {
-            source: "prompts/role-nexus.md:1049, prompts/role-nexus-home.md:113",
+            source: "prompts/role-nexus.md:1051, prompts/role-nexus-home.md:113",
             expect: "multiverse up",
             args: s(&["up", "--dry-run"]),
         },

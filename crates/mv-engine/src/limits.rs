@@ -379,6 +379,7 @@ pub fn read_and_record_codex_usage(
             .map(|_| "secondary window".into());
         entry.resets_at = usage.resets_at.clone();
         entry.resets_at_secondary = usage.resets_at_secondary.clone();
+        entry.extra.remove(SECONDARY_OBSERVED_AT);
         entry.observed_at = observed_at;
     });
     Some(usage)
@@ -387,6 +388,14 @@ pub fn read_and_record_codex_usage(
 /// Read Codex's passive session-log gauge without writing fleet state.
 pub fn read_codex_usage(codex_home: &std::path::Path) -> Option<CodexUsage> {
     latest_codex_usage(codex_home).map(|(usage, _)| usage)
+}
+
+/// Read Codex's passive session-log gauge together with the rollout's
+/// `observed_at` mtime string, without writing fleet state.
+pub fn read_codex_usage_with_observed(
+    codex_home: &std::path::Path,
+) -> Option<(CodexUsage, Option<String>)> {
+    latest_codex_usage(codex_home)
 }
 
 fn latest_codex_usage(codex_home: &std::path::Path) -> Option<(CodexUsage, Option<String>)> {
@@ -848,10 +857,26 @@ pub fn sweep_tick_gauge(
 /// misreport it, not merely omit it. Best-effort, like [`record_probe`]'s
 /// own caller: a lock/write failure here is silently swallowed rather than
 /// hiding a valid reading from the operator.
+///
+/// A banner refreshes only its own window's observation time. A Claude
+/// session banner updates the secondary when the primary is weekly,
+/// preserving the weekly headline and its wrap clock.
 pub fn record_gauge(state_dir: &Path, pool: &str, gauge: &Gauge, observed_at: OffsetDateTime) {
     let _ = mv_state::gauge::with_locked(state_dir, |map| {
         apply_gauge(map, pool, gauge, observed_at);
     });
+}
+
+const SECONDARY_OBSERVED_AT: &str = "observed_at_secondary";
+
+/// When the secondary window was observed. Old files share `observed_at`;
+/// a single-window banner pins the untouched window's original time in the
+/// store's extension fields. An explicit null preserves an unknown time.
+pub fn secondary_observed_at(entry: &mv_state::gauge::GaugeEntry) -> Option<&str> {
+    match entry.extra.get(SECONDARY_OBSERVED_AT) {
+        Some(value) => value.as_str(),
+        None => entry.observed_at.as_deref(),
+    }
 }
 
 /// [`record_gauge`]'s in-memory half: the same update applied to `map`
@@ -863,12 +888,42 @@ pub fn apply_gauge(
     gauge: &Gauge,
     observed_at: OffsetDateTime,
 ) {
+    let entry = map.entry(pool.to_string()).or_default();
+    let observed_at = mv_core::time::format_seconds_utc(observed_at);
+    // Keep the weekly headline (and wrap clock) when a Claude session
+    // banner is the only new evidence. It describes the secondary window.
+    if gauge.vendor == "claude"
+        && gauge.label.as_deref() == Some(CLAUDE_SESSION_LABEL)
+        && entry.label.as_deref() == Some(CLAUDE_WEEKLY_LABEL)
+    {
+        entry.percent_left_secondary = Some(gauge.percent_left);
+        entry.label_secondary = gauge.label.clone();
+        entry.resets_at_secondary = gauge
+            .resets_at
+            .map(mv_core::time::format_seconds_utc)
+            .or_else(|| {
+                (gauge.percent_left <= 0.0)
+                    .then(|| entry.resets_at_secondary.clone())
+                    .flatten()
+            });
+        entry
+            .extra
+            .insert(SECONDARY_OBSERVED_AT.into(), Value::String(observed_at));
+        return;
+    }
+    // Freeze the secondary's inherited clock before changing the primary.
+    // Do not replace an already independent clock on subsequent banners.
+    if entry.percent_left_secondary.is_some() && !entry.extra.contains_key(SECONDARY_OBSERVED_AT) {
+        entry.extra.insert(
+            SECONDARY_OBSERVED_AT.into(),
+            entry.observed_at.clone().map_or(Value::Null, Value::String),
+        );
+    }
     let carried_resets_at = if gauge.resets_at.is_none() && gauge.percent_left <= 0.0 {
-        map.get(pool).and_then(|entry| entry.resets_at.clone())
+        entry.resets_at.clone()
     } else {
         None
     };
-    let entry = map.entry(pool.to_string()).or_default();
     entry.vendor = Some(gauge.vendor.clone());
     entry.percent_left = Some(gauge.percent_left);
     entry.label = gauge.label.clone();
@@ -876,7 +931,7 @@ pub fn apply_gauge(
         .resets_at
         .map(mv_core::time::format_seconds_utc)
         .or(carried_resets_at);
-    entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
+    entry.observed_at = Some(observed_at);
 }
 
 // --- Claude statusLine gauge (card `20261203-b-fb7134`) -----------------
@@ -911,19 +966,24 @@ const CLAUDE_SESSION_LABEL: &str = "session limit";
 /// - The sidecar's `observed_at` is the entry's `observed_at`, so the
 ///   accounts listing's six-hour staleness rule ages the reading from when
 ///   the statusLine command ran.
-/// - Newer stored evidence wins: a `previous` observed after the reading
-///   (a pane banner the tick just read) is never replaced by an older one.
+/// - Newer stored evidence in either window wins: a pane banner the tick
+///   just read is never replaced by an older statusLine. Both windows share
+///   the sidecar's time again after a full statusLine refresh.
 pub fn claude_statusline_gauge(
     reading: &crate::usage::ClaudeStatusLineUsage,
     previous: Option<&mv_state::gauge::GaugeEntry>,
 ) -> Option<mv_state::gauge::GaugeEntry> {
     let parse = crate::breaker::parse_stored_timestamp;
     let observed_at = parse(&reading.observed_at)?;
-    if previous
-        .and_then(|entry| entry.observed_at.as_deref())
-        .and_then(parse)
-        .is_some_and(|stored_at| stored_at > observed_at)
-    {
+    if previous.is_some_and(|entry| {
+        entry
+            .observed_at
+            .as_deref()
+            .into_iter()
+            .chain(secondary_observed_at(entry))
+            .filter_map(parse)
+            .any(|stored_at| stored_at > observed_at)
+    }) {
         return None;
     }
     let left = |window: Option<crate::usage::ClaudeRateWindow>| {
@@ -966,6 +1026,7 @@ pub fn claude_statusline_gauge(
     entry.resets_at_secondary =
         secondary.and_then(|(_, window)| clock(window, CLAUDE_SESSION_LABEL));
     entry.window_minutes_secondary = None;
+    entry.extra.remove(SECONDARY_OBSERVED_AT);
     entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
     Some(entry)
 }
@@ -982,6 +1043,50 @@ pub fn record_claude_statusline(
 ) {
     let _ = mv_state::gauge::with_locked(state_dir, |map| {
         if let Some(entry) = claude_statusline_gauge(reading, map.get(pool)) {
+            map.insert(pool.to_owned(), entry);
+        }
+    });
+}
+
+/// The gauge entry a Grok seat-usage reading makes of `previous` (the
+/// pool's stored entry, if any), or `None` to leave the store as it is.
+///
+/// Newer stored evidence wins: a `previous` observed strictly after
+/// `reading.observed_at` is never replaced by an older reading.
+pub fn grok_seat_gauge(
+    reading: &crate::usage::GrokUsage,
+    previous: Option<&mv_state::gauge::GaugeEntry>,
+) -> Option<mv_state::gauge::GaugeEntry> {
+    let parse = crate::breaker::parse_stored_timestamp;
+    let observed_at = parse(&reading.observed_at)?;
+    if previous
+        .and_then(|entry| entry.observed_at.as_deref())
+        .and_then(parse)
+        .is_some_and(|stored_at| stored_at > observed_at)
+    {
+        return None;
+    }
+    let mut entry = previous.cloned().unwrap_or_default();
+    entry.vendor = Some("grok".to_owned());
+    entry.percent_left = Some(reading.percent_left);
+    entry.label = Some(reading.label.clone());
+    entry.resets_at = reading.resets_at.clone();
+    entry.window_minutes = None;
+    entry.percent_left_secondary = None;
+    entry.label_secondary = None;
+    entry.resets_at_secondary = None;
+    entry.window_minutes_secondary = None;
+    entry.extra.remove(SECONDARY_OBSERVED_AT);
+    entry.observed_at = Some(mv_core::time::format_seconds_utc(observed_at));
+    Some(entry)
+}
+
+/// Persist a Grok seat-usage reading as `pool`'s gauge through
+/// [`grok_seat_gauge`], read-modify-write under the store's own lock.
+/// Best-effort: a lock or write failure is swallowed.
+pub fn record_grok_usage(state_dir: &Path, pool: &str, reading: &crate::usage::GrokUsage) {
+    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+        if let Some(entry) = grok_seat_gauge(reading, map.get(pool)) {
             map.insert(pool.to_owned(), entry);
         }
     });
@@ -1697,6 +1802,131 @@ mod tests {
     }
 
     #[test]
+    fn a_weekly_banner_keeps_the_secondary_observation_time_across_repeated_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = time::macros::datetime!(2026-12-04 00:00:00 UTC);
+        let reading = statusline_reading(
+            Some(statusline_window(20.0, None)),
+            Some(statusline_window(
+                99.0,
+                Some(old + time::Duration::hours(10)),
+            )),
+            old,
+        );
+        record_claude_statusline(dir.path(), "claude:seat", &reading);
+        let banner = read_gauge("You've used 42% of your weekly limit", "claude").unwrap();
+        for hours in [7, 8] {
+            let now = old + time::Duration::hours(hours);
+            record_gauge(dir.path(), "claude:seat", &banner, now);
+            let entry = &mv_state::gauge::load(dir.path())["claude:seat"];
+            assert_eq!(entry.percent_left, Some(58.0));
+            assert_eq!(
+                entry.observed_at,
+                Some(mv_core::time::format_seconds_utc(now))
+            );
+            assert_eq!(
+                secondary_observed_at(entry),
+                Some(reading.observed_at.as_str())
+            );
+            assert_eq!(entry.percent_left_secondary, Some(1.0));
+            assert_eq!(entry.label_secondary.as_deref(), Some(CLAUDE_SESSION_LABEL));
+            assert_eq!(
+                entry.resets_at_secondary.as_deref(),
+                Some("2026-12-04T10:00:00+00:00")
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_banner_preserves_weekly_primary_and_its_wrap_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = time::macros::datetime!(2026-12-04 00:00:00 UTC);
+        let now = old + time::Duration::hours(7);
+        let reading = statusline_reading(
+            Some(statusline_window(99.0, Some(old + time::Duration::days(6)))),
+            Some(statusline_window(
+                20.0,
+                Some(old + time::Duration::hours(10)),
+            )),
+            old,
+        );
+        record_claude_statusline(dir.path(), "claude:seat", &reading);
+        let before = mv_state::gauge::load(dir.path())["claude:seat"].clone();
+        let banner = read_gauge("You've used 100% of your session limit", "claude").unwrap();
+        record_gauge(dir.path(), "claude:seat", &banner, now);
+        let entry = &mv_state::gauge::load(dir.path())["claude:seat"];
+        assert_eq!(entry.label, before.label);
+        assert_eq!(entry.percent_left, before.percent_left);
+        assert_eq!(entry.resets_at, before.resets_at);
+        assert_eq!(entry.observed_at, before.observed_at);
+        assert_eq!(entry.percent_left_secondary, Some(0.0));
+        assert_eq!(entry.label_secondary.as_deref(), Some(CLAUDE_SESSION_LABEL));
+        assert_eq!(entry.resets_at_secondary, before.resets_at_secondary);
+        assert_eq!(
+            secondary_observed_at(entry),
+            Some("2026-12-04T07:00:00+00:00")
+        );
+
+        let mut refresh = reading.clone();
+        refresh.observed_at = mv_core::time::format_seconds_utc(now - time::Duration::hours(1));
+        assert_eq!(
+            claude_statusline_gauge(&refresh, Some(entry)),
+            None,
+            "an older sidecar cannot replace a newer secondary banner"
+        );
+        refresh.observed_at = mv_core::time::format_seconds_utc(now + time::Duration::hours(1));
+        let refreshed = claude_statusline_gauge(&refresh, Some(entry)).unwrap();
+        assert_eq!(
+            secondary_observed_at(&refreshed),
+            Some(refresh.observed_at.as_str())
+        );
+        assert!(!refreshed.extra.contains_key(SECONDARY_OBSERVED_AT));
+    }
+
+    #[test]
+    fn old_gauge_format_uses_the_shared_time_and_round_trips_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = r#"{
+  "claude:seat": {
+    "vendor": "claude",
+    "percent_left": 42,
+    "label": "weekly limit",
+    "observed_at": "2026-12-04T00:00:00+00:00",
+    "secondary_percent_left": 1.0,
+    "secondary_label": "session limit",
+    "last_probe_at": "probe",
+    "future_field": "preserved"
+  }
+}"#;
+        let path = mv_state::gauge::store_path(dir.path());
+        std::fs::write(&path, legacy).unwrap();
+        let map = mv_state::gauge::load(dir.path());
+        let entry = &map["claude:seat"];
+        assert_eq!(entry.percent_left_secondary, Some(1.0));
+        assert_eq!(secondary_observed_at(entry), entry.observed_at.as_deref());
+        assert_eq!(last_probe_at(entry), Some("probe"));
+        mv_state::gauge::save(dir.path(), &map).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), legacy);
+
+        let mut map = map;
+        map.get_mut("claude:seat").unwrap().observed_at = None;
+        let banner = read_gauge("You've used 42% of your weekly limit", "claude").unwrap();
+        apply_gauge(
+            &mut map,
+            "claude:seat",
+            &banner,
+            time::macros::datetime!(2026-12-04 07:00:00 UTC),
+        );
+        mv_state::gauge::save(dir.path(), &map).unwrap();
+        let reloaded = mv_state::gauge::load(dir.path());
+        assert_eq!(
+            secondary_observed_at(&reloaded["claude:seat"]),
+            None,
+            "an unknown legacy secondary time cannot inherit the fresh banner time"
+        );
+    }
+
+    #[test]
     fn statusline_gauge_takes_weekly_as_primary_and_five_hour_as_secondary_with_utc_clocks() {
         use time::macros::datetime;
         let reading = statusline_reading(
@@ -2249,6 +2479,39 @@ mod tests {
                 mv_core::time::now_utc()
             ));
             assert_eq!(probe_calls(&config_dir), 0);
+        }
+
+        #[test]
+        fn grok_seat_gauge_respects_newer_evidence_and_preserves_last_probe_at() {
+            let reading = crate::usage::GrokUsage {
+                percent_left: 86.0,
+                label: crate::usage::GROK_GAUGE_LABEL.to_owned(),
+                plan: Some("SuperGrok Plus".to_owned()),
+                resets_at: Some("2026-12-06T22:03:00+00:00".to_owned()),
+                observed_at: "2026-12-04T08:35:00+00:00".to_owned(),
+            };
+            let older = mv_state::gauge::GaugeEntry {
+                observed_at: Some("2026-12-04T08:00:00+00:00".to_owned()),
+                last_probe_at: Some("2026-12-04T07:00:00+00:00".to_owned()),
+                ..Default::default()
+            };
+            let merged = grok_seat_gauge(&reading, Some(&older)).unwrap();
+            assert_eq!(merged.percent_left, Some(86.0));
+            assert_eq!(merged.label.as_deref(), Some("weekly limit"));
+            assert_eq!(
+                merged.resets_at.as_deref(),
+                Some("2026-12-06T22:03:00+00:00")
+            );
+            assert_eq!(
+                merged.last_probe_at.as_deref(),
+                Some("2026-12-04T07:00:00+00:00")
+            );
+
+            let newer = mv_state::gauge::GaugeEntry {
+                observed_at: Some("2026-12-04T09:00:00+00:00".to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(grok_seat_gauge(&reading, Some(&newer)), None);
         }
     }
 }

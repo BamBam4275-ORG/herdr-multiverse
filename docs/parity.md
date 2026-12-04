@@ -184,14 +184,18 @@ Rust about: Show account usage
 | `--json` | — | flag | Rust-only (task `20261117-builder-0cbb48`, Scout finding `20261117-scout-c950ad`#4). Emits one line of JSON instead of the text table/tables; never changes the plain-text output. |
 
 **`--json` shape (stable script surface).** Bare `accounts usage --json`
-prints one JSON array, one flat object per configured account, sorted by
+prints one JSON array, one object per configured account, sorted by
 account name, alphabetical keys:
 
 ```json
-[{"account": "scout-1", "status": null, "usage": "42% left · daily window", "warn": null}]
+[{"account": "scout-1", "gauge": {"label": "daily window", "observed_at": null, "percent_left": 42, "resets_at": null, "stale": false}, "pool": "grok:test", "status": null, "usage": "42% left · daily window", "warn": null}]
 ```
 
 - `account` — the configured account name.
+- `pool` — the pool the account belongs to.
+- `gauge` — structured gauge object (`percent_left`, `label`, `resets_at`,
+  `observed_at`, `stale`), or `null` when no gauge reading exists for the
+  pool.
 - `usage` — the same gauge/grok-summary text the plain line shows after the
   account name, or `null` for "unknown" (no usage source produced
   anything).

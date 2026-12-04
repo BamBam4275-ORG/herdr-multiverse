@@ -1574,6 +1574,46 @@ fn fold_claude_sidecars(config: &Config, state_dir: &Path, gauges: &mut GaugeMap
     }
 }
 
+/// Card `20261204-b-0fe31d`: fold every `kind = "grok"` / `vendor = "grok"`
+/// pool's fresh seat-usage reading into `gauges` (and into the store when
+/// `apply`) so [`quota_window`] sees grok weekly readings without waiting on
+/// `accounts`.
+fn fold_grok_gauges(
+    config: &Config,
+    state_dir: &Path,
+    gauges: &mut GaugeMap,
+    apply: bool,
+    now: OffsetDateTime,
+) {
+    let mut grok_accounts: Vec<&Account> = config
+        .accounts
+        .values()
+        .filter(|account| account.kind == "grok" || account.vendor == "grok")
+        .collect();
+    grok_accounts.sort_by(|a, b| a.name.cmp(&b.name));
+    for account in grok_accounts {
+        let Some(reading) = mv_engine::usage::read_grok_usage_raw(
+            state_dir,
+            account.usage_file.as_deref().map(Path::new),
+            Some(&account.config_dir_var),
+            account.config_dir.value(),
+            now,
+        ) else {
+            continue;
+        };
+        if reading.is_stale(now) {
+            continue;
+        }
+        if apply {
+            mv_engine::limits::record_grok_usage(state_dir, &account.pool, &reading);
+        }
+        if let Some(entry) = mv_engine::limits::grok_seat_gauge(&reading, gauges.get(&account.pool))
+        {
+            gauges.insert(account.pool.clone(), entry);
+        }
+    }
+}
+
 /// `85%`, or `85.5%` for a fractional reading.
 fn format_percent(value: f64) -> String {
     if value.fract() == 0.0 {
@@ -2964,6 +3004,7 @@ fn run_with(
     };
     if quota_tick {
         fold_claude_sidecars(&config, &state_dir, &mut gauges, !dry_run);
+        fold_grok_gauges(&config, &state_dir, &mut gauges, !dry_run, now);
     }
 
     let listed: Vec<bool> = projects
@@ -5152,6 +5193,44 @@ mod tests {
             ..quota_entry(Some("2026-12-03T11:00:00Z"))
         };
         assert!(quota_window(&codex, QUOTA_WEEKLY_LABEL, now).is_none());
+    }
+
+    #[test]
+    fn quota_window_and_fold_grok_gauges_see_fresh_grok_weekly_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = time::macros::datetime!(2026-12-04 09:00 UTC);
+        let path = mv_engine::usage::grok_usage_path(dir.path(), None);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"seat":"grok","plan":"SuperGrok Plus","used_pct":92,"left_pct":8,"resets_at":"2026-12-06T22:03:00Z","checked_utc":"2026-12-04T08:35Z"}"#,
+        )
+        .unwrap();
+
+        let content = r#"
+[accounts.grok-seat]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "grok"
+vendor = "grok"
+"#;
+        let config =
+            mv_config::load::load_config_str(content, &dir.path().join("config.toml")).unwrap();
+        let mut gauges = GaugeMap::new();
+        fold_grok_gauges(&config, dir.path(), &mut gauges, true, now);
+
+        let entry = gauges.get("grok").expect("grok gauge folded");
+        let weekly = quota_window(entry, QUOTA_WEEKLY_LABEL, now).expect("weekly window visible");
+        assert_eq!(weekly.percent_used, 92.0);
+        assert_eq!(
+            weekly.resets_at.as_deref(),
+            Some("2026-12-06T22:03:00+00:00")
+        );
+
+        // Seven hours later, the same reading is stale and ignored by quota_window.
+        let later = now + time::Duration::hours(7);
+        assert!(quota_window(entry, QUOTA_WEEKLY_LABEL, later).is_none());
     }
 
     #[test]

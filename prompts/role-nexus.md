@@ -707,7 +707,9 @@ files plus their direct call sites`. An exhaustive list that stops at one
 side of a seam is too narrow: the Builder will stop there, and the
 behavior will not exist until the other side is in scope. A Builder's
 `revise` sidecar lists the widening it needs; treat that as a scope
-defect on the brief, not as the Builder going wide.
+defect on the brief, not as the Builder going wide. Re-dispatch it with
+`multiverse dispatch <path> --from-revise <task-id> [--dry-run|--yes]` instead
+of copying the sidecar into a new brief by hand.
 
 **Fencing a writer out of a file opens a sibling card in the same breath** —
 owned, and citing the fenced task. The original card's `done` does not close

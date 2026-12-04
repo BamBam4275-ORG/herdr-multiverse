@@ -519,6 +519,39 @@ pub fn ensure_dashboard_tab(
     Some(tab_create(workspace, cwd, label, &[], false))
 }
 
+/// Open a plugin-owned pane from a `[[panes]]` entrypoint.
+///
+/// `--workspace` targets a named workspace; omit it to use Herdr's
+/// current workspace. `focus` is `false` at the call site so a launcher
+/// can open a dashboard without stealing the cursor — the same default
+/// [`tab_create`] and [`pane_split`] use. `--plugin` / `--entrypoint` /
+/// `--workspace` ride on `push_valued_flag` so a dash-leading id cannot
+/// be parsed as a new option.
+pub fn plugin_pane_open(
+    plugin: &str,
+    entrypoint: &str,
+    workspace: Option<&str>,
+    focus: bool,
+) -> HerdrCommand {
+    let mut argv = vec![
+        herdr_binary(),
+        "plugin".into(),
+        "pane".into(),
+        "open".into(),
+    ];
+    push_valued_flag(&mut argv, "--plugin", plugin);
+    push_valued_flag(&mut argv, "--entrypoint", entrypoint);
+    if let Some(workspace) = workspace {
+        push_valued_flag(&mut argv, "--workspace", workspace);
+    }
+    argv.push(if focus {
+        "--focus".into()
+    } else {
+        "--no-focus".into()
+    });
+    json_command(argv, format!("open the {plugin} plugin pane {entrypoint}"))
+}
+
 /// Start a named agent in an existing pane.
 ///
 /// `agent start` never creates layout — it requires a pane already at an
@@ -948,6 +981,10 @@ mod tests {
         assert_eq!(pane_run("p1", "script").argv[0], "/custom/herdr");
         assert_eq!(pane_close("p1").argv[0], "/custom/herdr");
         assert_eq!(pane_resize("p1", "right", 0.1).argv[0], "/custom/herdr");
+        assert_eq!(
+            plugin_pane_open("multiverse", "dashboard", Some("w1"), false).argv[0],
+            "/custom/herdr"
+        );
     }
 
     // --- pane split -------------------------------------------------
@@ -1496,6 +1533,67 @@ mod tests {
                 "--no-focus"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_pane_open_targets_the_workspace_without_stealing_focus() {
+        let _guard = HerdrBinPathGuard::unset();
+        let command = plugin_pane_open("multiverse", "dashboard", Some("w1"), false);
+        assert_eq!(
+            command.argv,
+            [
+                "herdr",
+                "plugin",
+                "pane",
+                "open",
+                "--plugin",
+                "multiverse",
+                "--entrypoint",
+                "dashboard",
+                "--workspace",
+                "w1",
+                "--no-focus"
+            ]
+        );
+        assert!(command.expects_json);
+        assert!(command.is_herdr);
+    }
+
+    #[test]
+    fn plugin_pane_open_omits_workspace_and_can_focus() {
+        let _guard = HerdrBinPathGuard::unset();
+        let command = plugin_pane_open("multiverse", "dashboard", None, true);
+        assert_eq!(
+            command.argv,
+            [
+                "herdr",
+                "plugin",
+                "pane",
+                "open",
+                "--plugin",
+                "multiverse",
+                "--entrypoint",
+                "dashboard",
+                "--focus"
+            ]
+        );
+        assert!(!command.argv.iter().any(|part| part.contains("workspace")));
+    }
+
+    #[test]
+    fn a_dash_leading_plugin_pane_open_id_is_an_option_value_not_a_flag() {
+        let _guard = HerdrBinPathGuard::unset();
+        let command = plugin_pane_open("--help", "--focus", Some("--workspace"), false);
+        assert!(command.argv.iter().any(|part| part == "--plugin=--help"));
+        assert!(command
+            .argv
+            .iter()
+            .any(|part| part == "--entrypoint=--focus"));
+        assert!(command
+            .argv
+            .iter()
+            .any(|part| part == "--workspace=--workspace"));
+        assert!(!command.argv.iter().any(|part| part == "--help"));
     }
 
     // --- pane resize ----------------------------------------------------

@@ -112,7 +112,11 @@ pub fn command() -> Command {
             Command::new("dispatch")
                 .about("Dispatch a scoped task to a worker; execution requires --yes")
                 .arg(positional("path", true, "Project path"))
-                .arg(positional("task", true, "Task description"))
+                .arg(
+                    positional("task", false, "Task description")
+                        .conflicts_with("from-revise")
+                        .required_unless_present("from-revise"),
+                )
                 .arg(dry_run()).arg(yes())
                 .arg(flag("force", "Override dispatch safeguards where permitted"))
                 .arg(timeout())
@@ -133,6 +137,14 @@ pub fn command() -> Command {
                 .arg(repeat("input", "PATH", "Input file to attach to the brief; repeatable"))
                 .arg(repeat("scope", "PATH", "Allowed write scope; repeatable"))
                 .arg(value("into", "TASK_ID", "Adopt an existing lane"))
+                .arg(
+                    value(
+                        "from-revise",
+                        "TASK_ID",
+                        "Re-dispatch a task from its original brief and revise sidecar",
+                    )
+                    .conflicts_with("task"),
+                )
                 .arg(no_reconcile()),
         )
         .subcommand(
@@ -2010,5 +2022,44 @@ mod tests {
                 .map(String::as_str),
             Some("episodes.json")
         );
+    }
+
+    #[test]
+    fn dispatch_from_revise_is_mutually_exclusive_with_task_description() {
+        let m = parse(&[
+            "dispatch",
+            "project",
+            "--from-revise",
+            "20261204-builder-3bb0f7",
+            "--dry-run",
+        ]);
+        let d = m.subcommand_matches("dispatch").unwrap();
+        assert_eq!(
+            d.get_one::<String>("path").map(String::as_str),
+            Some("project")
+        );
+        assert_eq!(d.get_one::<String>("task"), None);
+        assert_eq!(
+            d.get_one::<String>("from-revise").map(String::as_str),
+            Some("20261204-builder-3bb0f7")
+        );
+
+        let conflict = parse_err(&[
+            "dispatch",
+            "project",
+            "positional task",
+            "--from-revise",
+            "20261204-builder-3bb0f7",
+            "--dry-run",
+        ]);
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(conflict.exit_code(), 2);
+
+        let missing = parse_err(&["dispatch", "project", "--dry-run"]);
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(missing.exit_code(), 2);
     }
 }

@@ -232,11 +232,23 @@ impl LiveConfig {
     }
 }
 
+/// Structured per-pool gauge attached to each `accounts usage --json` row
+/// (consumed by StatusWidget).
+struct UsageGaugeJson {
+    percent_left: f64,
+    label: Option<String>,
+    resets_at: Option<String>,
+    observed_at: Option<String>,
+    stale: bool,
+}
+
 /// One account's row in the bare `accounts usage` listing (no `--detail`)
 /// — computed once, rendered as text or `--json`, mirroring
 /// `mv_engine::health::PaneProblem`'s shared-compute, dual-render split.
 struct UsageRow {
     account: String,
+    pool: String,
+    gauge: Option<UsageGaugeJson>,
     /// The joined gauge/grok pieces shown after the account name, or
     /// `None` for "unknown" (no usage source produced anything).
     usage: Option<String>,
@@ -277,6 +289,51 @@ impl LiveConfig {
         limits::claude_statusline_gauge(&reading, stored.as_ref()).or(stored)
     }
 
+    /// A `kind = "grok"` / `vendor = "grok"` seat's gauge from `grok usage
+    /// --json` (preferred) or Home's `seat-usage/grok.json` (or `usage_file`),
+    /// returning `(fresh_for_display, raw_for_json)`. Stale readings are
+    /// omitted from human `accounts` / `accounts usage` lines and DRAINING,
+    /// while remaining visible to `accounts usage --json` with `stale: true`.
+    /// Fresh readings are persisted into `mv_state::gauge` unless `read_only`,
+    /// obeying the newer-evidence rule so `sweep.rs` `quota_window` sees them.
+    fn grok_seat_gauges(
+        &self,
+        account: &Account,
+        stored: Option<GaugeEntry>,
+        now: time::OffsetDateTime,
+        read_only: bool,
+    ) -> (Option<GaugeEntry>, Option<GaugeEntry>) {
+        let reading = usage::read_grok_usage_raw(
+            &self.state_dir,
+            account.usage_file.as_deref().map(Path::new),
+            Some(&account.config_dir_var),
+            account.config_dir.value(),
+            now,
+        );
+        if let Some(reading) = reading {
+            if !reading.is_stale(now) {
+                if !read_only {
+                    limits::record_grok_usage(&self.state_dir, &account.pool, &reading);
+                }
+                let merged = limits::grok_seat_gauge(&reading, stored.as_ref()).or(stored);
+                let display = merged
+                    .as_ref()
+                    .filter(|entry| !entry_is_stale(entry, now))
+                    .cloned();
+                return (display, merged);
+            }
+            if let Some(entry) = stored.as_ref().filter(|entry| !entry_is_stale(entry, now)) {
+                return (Some(entry.clone()), Some(entry.clone()));
+            }
+            return (None, Some(reading.into_gauge_entry()));
+        }
+        let display = stored
+            .as_ref()
+            .filter(|entry| !entry_is_stale(entry, now))
+            .cloned();
+        (display, stored)
+    }
+
     /// The structured form of [`AccountsSource::usage`]'s bare (no
     /// `--detail`) listing — the same gauge/grok-summary/breaker-suffix
     /// computation the text table has always used, kept exactly once so
@@ -284,35 +341,48 @@ impl LiveConfig {
     fn usage_rows(&self) -> Vec<UsageRow> {
         let mut accounts: Vec<_> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
+        let now = mv_core::time::now_utc();
         accounts
             .into_iter()
             .map(|account| {
                 let read_only =
                     std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
-                let gauge = if account.kind == "antigravity" {
-                    usage::antigravity_gauge(&self.state_dir, mv_core::time::now_utc())
-                } else if matches!(account.vendor.as_str(), "grok" | "claude") {
+                let (gauge, json_gauge) = if account.kind == "antigravity" {
+                    let g = usage::antigravity_gauge(&self.state_dir, now);
+                    (g.clone(), g)
+                } else if account.kind == "grok" || account.vendor == "grok" {
                     let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
-                    self.claude_statusline_gauge(account, stored, read_only)
+                    self.grok_seat_gauges(account, stored, now, read_only)
+                } else if account.vendor == "claude" {
+                    let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
+                    let g = self.claude_statusline_gauge(account, stored, read_only);
+                    (g.clone(), g)
                 } else if matches!(account.vendor.as_str(), "codex" | "chatgpt") {
-                    account.config_dir.value().and_then(|dir| {
-                        let reading = if read_only {
-                            limits::read_codex_usage(Path::new(dir))
+                    let g = account.config_dir.value().and_then(|dir| {
+                        let (reading, observed_at) = if read_only {
+                            limits::read_codex_usage_with_observed(Path::new(dir))?
                         } else {
-                            limits::read_and_record_codex_usage(
+                            let reading = limits::read_and_record_codex_usage(
                                 Path::new(dir),
                                 &self.state_dir,
                                 &account.pool,
-                            )
-                        }?;
+                            )?;
+                            let observed_at = mv_state::gauge::load(&self.state_dir)
+                                .remove(&account.pool)
+                                .and_then(|entry| entry.observed_at);
+                            (reading, observed_at)
+                        };
                         Some(GaugeEntry {
                             percent_left: Some(reading.primary_percent_left),
                             label: Some("primary window".into()),
+                            resets_at: reading.resets_at,
+                            observed_at,
                             ..Default::default()
                         })
-                    })
+                    });
+                    (g.clone(), g)
                 } else {
-                    None
+                    (None, None)
                 };
                 let grok_summary = (account.vendor == "grok")
                     .then(|| account.config_dir.value())
@@ -334,6 +404,10 @@ impl LiveConfig {
                         }
                     } else if let Some(left) = gauge.percent_left {
                         let mut piece = format!("{}% left", display_percent(left));
+                        if let Some(resets) = gauge.resets_at.as_deref().and_then(format_resets_utc)
+                        {
+                            piece.push_str(&format!(" · resets {resets}"));
+                        }
                         if let Some(label) = gauge.label.as_ref().filter(|label| !label.is_empty())
                         {
                             piece.push_str(&format!(" · {label}"));
@@ -355,9 +429,21 @@ impl LiveConfig {
                             )
                         })
                 });
+                let gauge_json = json_gauge.as_ref().and_then(|entry| {
+                    let percent_left = entry.percent_left?;
+                    Some(UsageGaugeJson {
+                        percent_left,
+                        label: entry.label.clone(),
+                        resets_at: entry.resets_at.clone(),
+                        observed_at: entry.observed_at.clone(),
+                        stale: entry_is_stale(entry, now),
+                    })
+                });
 
                 UsageRow {
                     account: account.name.clone(),
+                    pool: account.pool.clone(),
+                    gauge: gauge_json,
                     usage,
                     status,
                     warn,
@@ -388,16 +474,46 @@ fn render_usage_text(rows: &[UsageRow]) -> Vec<String> {
     lines
 }
 
-/// [`UsageRow`] rendered as one line of JSON: an array of flat objects,
+fn render_usage_gauge_json(gauge: &UsageGaugeJson) -> String {
+    let pct = if gauge.percent_left.is_finite() {
+        display_percent(gauge.percent_left)
+    } else {
+        "null".to_owned()
+    };
+    format!(
+        "{{\"label\": {}, \"observed_at\": {}, \"percent_left\": {}, \"resets_at\": {}, \"stale\": {}}}",
+        gauge
+            .label
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), super::workers::json_escape),
+        gauge
+            .observed_at
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), super::workers::json_escape),
+        pct,
+        gauge
+            .resets_at
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), super::workers::json_escape),
+        gauge.stale,
+    )
+}
+
+/// [`UsageRow`] rendered as one line of JSON: an array of objects,
 /// alphabetical keys, matching `mv_engine::health::problems_json`'s own
-/// shape convention (one object per listed row, `null` for "no data").
+/// shape convention (one object per listed row, `null` for "no data", and
+/// a structured `gauge` object per pool for StatusWidget).
 fn render_usage_json(rows: &[UsageRow]) -> String {
     let items: Vec<String> = rows
         .iter()
         .map(|row| {
             format!(
-                "{{\"account\": {}, \"status\": {}, \"usage\": {}, \"warn\": {}}}",
+                "{{\"account\": {}, \"gauge\": {}, \"pool\": {}, \"status\": {}, \"usage\": {}, \"warn\": {}}}",
                 super::workers::json_escape(&row.account),
+                row.gauge
+                    .as_ref()
+                    .map_or_else(|| "null".to_owned(), render_usage_gauge_json),
+                super::workers::json_escape(&row.pool),
                 row.status
                     .as_deref()
                     .map_or_else(|| "null".to_owned(), super::workers::json_escape),
@@ -518,6 +634,8 @@ impl AccountsSource for LiveConfig {
             let stored = gauges.remove(&account.pool);
             let entry = if account.kind == "antigravity" {
                 usage::antigravity_gauge(&self.state_dir, now)
+            } else if account.kind == "grok" || account.vendor == "grok" {
+                self.grok_seat_gauges(account, stored, now, read_only).0
             } else {
                 self.claude_statusline_gauge(account, stored, read_only)
             };
@@ -1187,6 +1305,18 @@ pub(crate) fn gauge_is_stale(
     now - observed_at >= max_age
 }
 
+fn entry_is_stale(entry: &GaugeEntry, now: time::OffsetDateTime) -> bool {
+    let resets_at = entry
+        .resets_at
+        .as_deref()
+        .and_then(breaker::parse_stored_timestamp);
+    let observed_at = entry
+        .observed_at
+        .as_deref()
+        .and_then(breaker::parse_stored_timestamp);
+    gauge_is_stale(resets_at, observed_at, entry.window_minutes, now)
+}
+
 fn display_percent(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 {
         format!("{}", value as i64)
@@ -1313,9 +1443,9 @@ pub(super) fn with_commas(n: u64) -> String {
 /// primary one. `None` when neither window is known or drained.
 ///
 /// Card `20261105-fixer-9d070c`: a reading from before `manual_reset_at`
-/// (the pool's own last manual-reset tombstone) is discarded outright —
+/// (the pool's own last manual-reset tombstone) is discarded per window —
 /// `gauge_reading_is_before_reset` — and each window is then checked
-/// against [`gauge_is_stale`] on its own reset clock before its percentage
+/// against [`gauge_is_stale`] on its own observation/reset clocks before its percentage
 /// is trusted, mirroring `accounts.py`'s `is_draining`: a primary window
 /// stale from its own reset must not hide a still-live, still-critical
 /// secondary one, and vice versa.
@@ -1330,9 +1460,8 @@ fn draining_detail(
         .observed_at
         .as_deref()
         .and_then(breaker::parse_stored_timestamp);
-    if gauge_reading_is_before_reset(observed_at, manual_reset_at) {
-        return None;
-    }
+    let observed_at_secondary =
+        limits::secondary_observed_at(entry).and_then(breaker::parse_stored_timestamp);
     let resets_at = entry
         .resets_at
         .as_deref()
@@ -1341,16 +1470,18 @@ fn draining_detail(
         .resets_at_secondary
         .as_deref()
         .and_then(breaker::parse_stored_timestamp);
-    let primary = (!gauge_is_stale(resets_at, observed_at, entry.window_minutes, now))
-        .then_some(entry.percent_left)
-        .flatten()
-        .filter(|p| *p <= floor_percent);
-    let secondary = (!gauge_is_stale(
-        resets_at_secondary,
-        observed_at,
-        entry.window_minutes_secondary,
-        now,
-    ))
+    let primary = (!gauge_reading_is_before_reset(observed_at, manual_reset_at)
+        && !gauge_is_stale(resets_at, observed_at, entry.window_minutes, now))
+    .then_some(entry.percent_left)
+    .flatten()
+    .filter(|p| *p <= floor_percent);
+    let secondary = (!gauge_reading_is_before_reset(observed_at_secondary, manual_reset_at)
+        && !gauge_is_stale(
+            resets_at_secondary,
+            observed_at_secondary,
+            entry.window_minutes_secondary,
+            now,
+        ))
     .then_some(entry.percent_left_secondary)
     .flatten()
     .filter(|p| *p <= floor_percent);
@@ -1384,8 +1515,11 @@ fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(percent) = entry.percent_left {
         let label = window_label(entry.window_minutes, entry.label.as_deref(), false);
-        let mut detail = format!("{percent}% left");
-        if let Some(gauge_label) = &entry.label {
+        let mut detail = format!("{}% left", display_percent(percent));
+        if let Some(resets) = entry.resets_at.as_deref().and_then(format_resets_utc) {
+            detail.push_str(&format!(" · resets {resets}"));
+        }
+        if let Some(gauge_label) = entry.label.as_ref().filter(|l| !l.is_empty()) {
             detail.push_str(&format!(" · {gauge_label}"));
         }
         lines.push(format!("{label}: {detail}"));
@@ -1396,8 +1530,15 @@ fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
             entry.label_secondary.as_deref(),
             true,
         );
-        let mut detail = format!("{percent}% left");
-        if let Some(gauge_label) = &entry.label_secondary {
+        let mut detail = format!("{}% left", display_percent(percent));
+        if let Some(resets) = entry
+            .resets_at_secondary
+            .as_deref()
+            .and_then(format_resets_utc)
+        {
+            detail.push_str(&format!(" · resets {resets}"));
+        }
+        if let Some(gauge_label) = entry.label_secondary.as_ref().filter(|l| !l.is_empty()) {
             detail.push_str(&format!(" · {gauge_label}"));
         }
         lines.push(format!("{label}: {detail}"));
@@ -2504,6 +2645,146 @@ vendor = "antigravity"
         );
     }
 
+    fn grok_live_config(
+        state_dir: &Path,
+        usage_file: Option<&Path>,
+        payload: Option<&str>,
+    ) -> LiveConfig {
+        if let Some(payload) = payload {
+            let path = usage_file
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| usage::grok_usage_path(state_dir, None));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, payload).unwrap();
+        }
+        let extra = usage_file
+            .map(|path| format!("usage_file = {:?}\n", path.display().to_string()))
+            .unwrap_or_default();
+        let content = format!(
+            r#"
+dispatch_min_quota_percent = 10
+
+[accounts.grok-seat]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "grok:seat"
+vendor = "grok"
+{extra}"#
+        );
+        LiveConfig {
+            config: load::load_config_str(&content, Path::new("config.toml"))
+                .expect("valid fixture"),
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn grok_usage_reads_seat_usage_file_for_accounts_and_json() {
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let observed = now - time::Duration::minutes(5);
+        let reset = now + time::Duration::hours(26);
+        let observed_utc = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+            observed.year(),
+            u8::from(observed.month()),
+            observed.day(),
+            observed.hour(),
+            observed.minute()
+        );
+        let reset_utc = mv_core::time::format_seconds_utc(reset);
+        let reset_short = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+            reset.year(),
+            u8::from(reset.month()),
+            reset.day(),
+            reset.hour(),
+            reset.minute()
+        );
+        let payload = format!(
+            r#"{{"seat":"grok","plan":"SuperGrok Plus","used_pct":14,"left_pct":86,"resets_at":"{reset_utc}","checked_utc":"{observed_utc}"}}"#
+        );
+        let live = grok_live_config(state.path(), None, Some(&payload));
+
+        let expected_piece = format!("86% left · resets {reset_short} · weekly limit");
+        let listing = live.list().unwrap();
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.contains("⛁ quota:") && line.contains(&expected_piece)),
+            "{listing:?}"
+        );
+
+        let usage_lines = live.usage(None, false).unwrap();
+        assert!(
+            usage_lines
+                .iter()
+                .any(|line| line.starts_with("grok-seat") && line.contains(&expected_piece)),
+            "{usage_lines:?}"
+        );
+
+        let json_lines = live.usage(None, true).unwrap();
+        assert_eq!(json_lines.len(), 1, "{json_lines:?}");
+        assert!(!json_lines[0].contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["account"], "grok-seat");
+        assert_eq!(row["pool"], "grok:seat");
+        assert_eq!(row["usage"], expected_piece);
+        assert_eq!(row["gauge"]["percent_left"], 86);
+        assert_eq!(row["gauge"]["label"], "weekly limit");
+        assert_eq!(row["gauge"]["resets_at"], reset_utc);
+        assert_eq!(row["gauge"]["stale"], false);
+        assert!(row["gauge"]["observed_at"].is_string());
+
+        let stored = &mv_state::gauge::load(state.path())["grok:seat"];
+        assert_eq!(stored.percent_left, Some(86.0));
+        assert_eq!(stored.label.as_deref(), Some("weekly limit"));
+        assert_eq!(stored.resets_at.as_deref(), Some(reset_utc.as_str()));
+    }
+
+    #[test]
+    fn grok_usage_honors_usage_file_knob_and_staleness() {
+        let state = tempfile::tempdir().unwrap();
+        let custom = state.path().join("custom-grok.json");
+        let now = mv_core::time::now_utc();
+        let stale_obs = mv_core::time::format_seconds_utc(now - time::Duration::hours(7));
+        let future_reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
+        let stale_payload = format!(
+            r#"{{"seat":"grok","left_pct":1,"resets_at":"{future_reset}","checked_utc":"{stale_obs}"}}"#
+        );
+        let live = grok_live_config(state.path(), Some(&custom), Some(&stale_payload));
+
+        let listing = live.list().unwrap();
+        assert!(
+            !listing.iter().any(|line| line.contains("⛁ quota:")),
+            "stale grok reading must not print a quota line: {listing:?}"
+        );
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.starts_with("grok-seat") && line.contains("available")),
+            "stale grok reading must not drain the seat: {listing:?}"
+        );
+
+        let usage_lines = live.usage(None, false).unwrap();
+        assert!(
+            usage_lines
+                .iter()
+                .any(|line| line.starts_with("grok-seat") && line.ends_with("unknown")),
+            "{usage_lines:?}"
+        );
+
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["usage"], serde_json::Value::Null);
+        assert_eq!(row["gauge"]["percent_left"], 1);
+        assert_eq!(row["gauge"]["label"], "weekly limit");
+        assert_eq!(row["gauge"]["stale"], true);
+    }
+
     /// The bare listing feeds the same reading into DRAINING, and the
     /// sidecar's `observed_at` is the gauge's: a 99%-used reading from
     /// minutes ago drains the seat; the same reading from seven hours ago
@@ -2948,6 +3229,52 @@ short = "cb"
         assert!(lines
             .iter()
             .any(|l| l.trim_start() == "⛁ quota: 5h: 42% left"));
+    }
+
+    #[test]
+    fn banners_age_each_window_independently_for_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = time::macros::datetime!(2026-12-04 00:00:00 UTC);
+        let now = old + time::Duration::hours(7);
+        let reading = mv_engine::usage::ClaudeStatusLineUsage {
+            pool: "claude:seat".into(),
+            observed_at: mv_core::time::format_seconds_utc(old),
+            seven_day: Some(mv_engine::usage::ClaudeRateWindow {
+                used_percentage: 20.0,
+                resets_at: None,
+            }),
+            five_hour: Some(mv_engine::usage::ClaudeRateWindow {
+                used_percentage: 99.0,
+                resets_at: None,
+            }),
+        };
+        limits::record_claude_statusline(dir.path(), "claude:seat", &reading);
+        let weekly = limits::read_gauge("You've used 42% of your weekly limit", "claude").unwrap();
+        limits::record_gauge(dir.path(), "claude:seat", &weekly, now);
+        let gauges = mv_state::gauge::load(dir.path());
+        let entry = gauges.get("claude:seat");
+        assert_eq!(draining_detail(entry, 10.0, now, None), None);
+        assert_eq!(
+            draining_detail(entry, 10.0, now, Some(now - time::Duration::hours(1))),
+            None,
+            "a banner cannot revive a secondary reading from before a manual reset"
+        );
+
+        let later = now + time::Duration::hours(7);
+        let session =
+            limits::read_gauge("You've used 99% of your session limit", "claude").unwrap();
+        limits::record_gauge(dir.path(), "claude:seat", &session, later);
+        let gauges = mv_state::gauge::load(dir.path());
+        let entry = gauges.get("claude:seat");
+        assert!(
+            entry_is_stale(entry.unwrap(), later),
+            "the weekly window stays old"
+        );
+        assert_eq!(
+            draining_detail(entry, 10.0, later, Some(now + time::Duration::hours(1))),
+            Some("1% left (floor 10%)".to_owned()),
+            "a fresh session still drains when the weekly window predates a manual reset"
+        );
     }
 
     /// Card `20261105-fixer-9d070c`: before this task, `draining_detail`

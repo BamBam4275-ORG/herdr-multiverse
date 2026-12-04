@@ -195,15 +195,16 @@ class PluginTests(unittest.TestCase):
                 self.assertTrue(path.is_file(), f"{relative} is missing")
                 self.assertTrue(os.access(path, os.X_OK), f"{relative} is not executable")
 
-    def test_start_description_matches_the_one_shot_board_tab(self):
-        # The hub's board is a create-if-absent, unfocused `board` tab
-        # running the one-shot `board --all --read-only` (fleet_start.rs's
-        # `ensure_home_board_tab`), not a live pane — card 20261109-b-ac06d2.
+    def test_start_description_matches_the_live_dashboard_pane(self):
+        # The hub's board is the live plugin dashboard pane
+        # (`ensure_home_dashboard_pane` in start.rs), not the one-shot
+        # `board` tab — card 20261204-b-56afa4.
         start = next(
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-start"
         )
-        self.assertNotIn("live board pane", start["description"])
-        self.assertIn("unfocused `board` tab", start["description"])
+        self.assertIn("live `dashboard` pane", start["description"])
+        self.assertIn("board --all --watch --read-only", start["description"])
+        self.assertNotIn("unfocused `board` tab", start["description"])
 
     def test_manifest_contract_and_license(self):
         workspace = tomllib.loads((REPO / "Cargo.toml").read_text())

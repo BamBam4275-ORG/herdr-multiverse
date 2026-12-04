@@ -25,8 +25,13 @@
 //! caching layer is left for whichever file ends up owning it — see this
 //! task's `result.md`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -724,6 +729,496 @@ pub fn antigravity_gauge(
         .map(AntigravityUsage::into_gauge_entry)
 }
 
+// --- Grok seat-usage source (card `20261204-b-0fe31d`) ------------------
+//
+// Preferred source: `grok usage --json` (run with a short timeout; fails
+// outside a running grok service today). Fallback: Home's
+// `<fleet state dir>/home/.multiverse/seat-usage/grok.json` (or an explicit
+// per-account `usage_file` / `MULTIVERSE_GROK_USAGE` override). Missing,
+// unreadable, malformed, or stale readings return `None` from the fresh
+// gauge entry points — never an error.
+
+/// Window label shown for a Grok weekly gauge, matching `sweep.rs`'s
+/// `QUOTA_WEEKLY_LABEL` (`"weekly limit"`).
+pub const GROK_GAUGE_LABEL: &str = "weekly limit";
+
+/// Default location of Home's Grok usage file, relative to the fleet state
+/// dir. Overridden by `[accounts.<name>].usage_file` or
+/// [`GROK_USAGE_PATH_ENV`].
+pub const GROK_USAGE_RELATIVE: &str = "home/.multiverse/seat-usage/grok.json";
+
+/// Absolute-path override for [`grok_usage_path`] when the account does not
+/// set `usage_file`. Empty or unset keeps the default under the fleet state
+/// dir.
+pub const GROK_USAGE_PATH_ENV: &str = "MULTIVERSE_GROK_USAGE";
+
+/// Binary override for the preferred `grok usage --json` probe. Unset or
+/// empty uses the bare `grok` token in production (never invoked under tests).
+pub const GROK_BIN_ENV: &str = "MULTIVERSE_GROK_BIN";
+
+const GROK_MAX_AGE: time::Duration = time::Duration::hours(6);
+const GROK_USAGE_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const GROK_USAGE_STDOUT_LIMIT: u64 = 1 << 20;
+
+/// One parsed Grok seat-usage reading (before or after staleness filtering).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrokUsage {
+    pub percent_left: f64,
+    pub label: String,
+    pub plan: Option<String>,
+    pub resets_at: Option<String>,
+    pub observed_at: String,
+}
+
+impl GrokUsage {
+    /// Whether this reading is stale by the same rule `accounts::gauge_is_stale`
+    /// uses: `resets_at` has passed (`<= now`), or `observed_at` is at least
+    /// six hours old (`now - observed_at >= 6h`).
+    pub fn is_stale(&self, now: OffsetDateTime) -> bool {
+        if self
+            .resets_at
+            .as_deref()
+            .and_then(crate::breaker::parse_stored_timestamp)
+            .is_some_and(|reset_at| reset_at <= now)
+        {
+            return true;
+        }
+        crate::breaker::parse_stored_timestamp(&self.observed_at)
+            .is_some_and(|observed_at| now - observed_at >= GROK_MAX_AGE)
+    }
+
+    /// The pool-keyed gauge entry `accounts`, the board, and `sweep` consume.
+    pub fn into_gauge_entry(self) -> mv_state::gauge::GaugeEntry {
+        mv_state::gauge::GaugeEntry {
+            vendor: Some("grok".to_owned()),
+            percent_left: Some(self.percent_left),
+            label: Some(self.label),
+            resets_at: self.resets_at,
+            observed_at: Some(self.observed_at),
+            ..Default::default()
+        }
+    }
+}
+
+/// Resolve the Grok seat-usage file path: explicit per-account `usage_file`
+/// first, then [`GROK_USAGE_PATH_ENV`] when non-blank, else
+/// `<state_dir>/home/.multiverse/seat-usage/grok.json`.
+pub fn grok_usage_path(state_dir: &Path, configured: Option<&Path>) -> PathBuf {
+    if let Some(path) = configured {
+        return path.to_path_buf();
+    }
+    match std::env::var(GROK_USAGE_PATH_ENV) {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => state_dir.join(GROK_USAGE_RELATIVE),
+    }
+}
+
+fn parse_grok_utc_timestamp(raw: &str) -> Option<OffsetDateTime> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(parsed) = crate::breaker::parse_stored_timestamp(trimmed) {
+        return Some(parsed.to_offset(time::UtcOffset::UTC));
+    }
+    let utc_min = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]Z");
+    if let Ok(naive) = time::PrimitiveDateTime::parse(trimmed, &utc_min) {
+        return Some(naive.assume_utc());
+    }
+    let offset_min = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute][offset_hour sign:mandatory]:[offset_minute]"
+    );
+    OffsetDateTime::parse(trimmed, &offset_min)
+        .ok()
+        .map(|instant| instant.to_offset(time::UtcOffset::UTC))
+}
+
+fn parse_timestamp_value(value: &Value) -> Option<OffsetDateTime> {
+    if let Some(text) = value.as_str() {
+        return parse_grok_utc_timestamp(text);
+    }
+    value
+        .as_i64()
+        .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
+}
+
+fn grok_reset_month(name: &str) -> Option<time::Month> {
+    use time::Month::*;
+    Some(match name.to_ascii_lowercase().as_str() {
+        "jan" | "january" => January,
+        "feb" | "february" => February,
+        "mar" | "march" => March,
+        "apr" | "april" => April,
+        "may" => May,
+        "jun" | "june" => June,
+        "jul" | "july" => July,
+        "aug" | "august" => August,
+        "sep" | "sept" | "september" => September,
+        "oct" | "october" => October,
+        "nov" | "november" => November,
+        "dec" | "december" => December,
+        _ => return None,
+    })
+}
+
+fn grok_local_reset_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:resets\s*:?\s*)?([a-z]+)\s+(\d{1,2})(?:,\s*(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$",
+        )
+        .expect("static regex compiles")
+    })
+}
+
+fn grok_weekly_plan_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)weekly\s+limit\s*\(([^)]+)\)").expect("static regex compiles")
+    })
+}
+
+/// Invert a `utc -> local` mapping (`mv_core::time::local_datetime` in
+/// production, or an injected timezone in tests) to convert a local wall
+/// clock into UTC, handling DST offset changes across the lookup.
+fn local_to_utc(
+    target_local: time::PrimitiveDateTime,
+    to_local: &impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> Option<OffsetDateTime> {
+    let guess = target_local.assume_utc();
+    let local_at_guess = to_local(guess)?;
+    let offset1 = local_at_guess.assume_utc() - guess;
+    let utc1 = target_local.assume_utc() - offset1;
+    let local_at_utc1 = to_local(utc1)?;
+    if local_at_utc1 == target_local {
+        return Some(utc1);
+    }
+    let offset2 = local_at_utc1.assume_utc() - utc1;
+    Some(target_local.assume_utc() - offset2)
+}
+
+/// Parse a local-time Grok reset clock — e.g. `"December 6, 15:03"`,
+/// `"Resets: Dec 6, 15:03"`, or `"Dec 6, 2026, 3:03 PM"` — and convert it to
+/// UTC via `to_local`. When the year is omitted, it is inferred relative to
+/// `reference_utc` (typically the reading's `observed_at`) using a ±180-day
+/// wrap so year boundaries roll forward while already-passed clocks stay in
+/// the past for staleness detection.
+pub fn parse_grok_local_reset(
+    raw: &str,
+    reference_utc: OffsetDateTime,
+    to_local: impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> Option<OffsetDateTime> {
+    let caught = grok_local_reset_re().captures(raw.trim())?;
+    let month = grok_reset_month(&caught[1])?;
+    let day: u8 = caught[2].parse().ok()?;
+    let explicit_year: Option<i32> = caught.get(3).and_then(|m| m.as_str().parse().ok());
+    let mut hour: u8 = caught[4].parse().ok()?;
+    let minute: u8 = caught[5].parse().ok()?;
+    if let Some(meridiem) = caught.get(6) {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        let is_pm = meridiem.as_str().eq_ignore_ascii_case("PM");
+        hour %= 12;
+        if is_pm {
+            hour += 12;
+        }
+    } else if hour > 23 {
+        return None;
+    }
+    let time_of_day = time::Time::from_hms(hour, minute, 0).ok()?;
+
+    let resolve_year = |year: i32| -> Option<OffsetDateTime> {
+        let date = time::Date::from_calendar_date(year, month, day).ok()?;
+        local_to_utc(date.with_time(time_of_day), &to_local)
+    };
+
+    if let Some(year) = explicit_year {
+        return resolve_year(year);
+    }
+
+    let ref_local = to_local(reference_utc)?;
+    let base_year = ref_local.year();
+    let half_year = time::Duration::days(180);
+    if let Some(candidate) = resolve_year(base_year) {
+        if candidate < reference_utc - half_year {
+            if let Some(next) = resolve_year(base_year + 1) {
+                return Some(next);
+            }
+        } else if candidate > reference_utc + half_year {
+            if let Some(prev) = resolve_year(base_year - 1) {
+                return Some(prev);
+            }
+        }
+        return Some(candidate);
+    }
+    // E.g. Feb 29 when `base_year` is not a leap year: check adjacent years.
+    resolve_year(base_year + 1).or_else(|| resolve_year(base_year - 1))
+}
+
+fn grok_percent_left_from_object(node: &Value) -> Option<f64> {
+    for key in [
+        "left_pct",
+        "percent_left",
+        "remaining_pct",
+        "remaining_percent",
+        "remaining",
+    ] {
+        if let Some(left) = node.get(key).and_then(Value::as_f64) {
+            if (0.0..=100.0).contains(&left) {
+                return Some(left);
+            }
+            return None;
+        }
+    }
+    for key in ["used_pct", "used_percentage", "percent_used", "used"] {
+        if let Some(used) = node.get(key).and_then(Value::as_f64) {
+            if (0.0..=100.0).contains(&used) {
+                return Some(100.0 - used);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Defensively parse a Grok usage JSON payload (either Home's `grok.json` or
+/// `grok usage --json`) without discarding stale readings. Returns `None`
+/// only when the payload is malformed, lacks a valid 0-100 percentage, or
+/// has no observation timestamp (neither in the payload nor via
+/// `fallback_observed_at`).
+pub fn parse_grok_usage_raw(
+    json: &str,
+    fallback_observed_at: Option<OffsetDateTime>,
+    to_local: impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> Option<GrokUsage> {
+    let payload: Value = serde_json::from_str(json).ok()?;
+    let (node, percent_left) = if let Some(left) = grok_percent_left_from_object(&payload) {
+        (&payload, left)
+    } else {
+        let nested = payload
+            .get("weekly")
+            .or_else(|| payload.get("weekly_limit"))
+            .or_else(|| payload.get("rate_limits").and_then(|r| r.get("weekly")))?;
+        (nested, grok_percent_left_from_object(nested)?)
+    };
+
+    let observed_at = [
+        "checked_utc",
+        "observed_at",
+        "updated_at",
+        "fetched_at",
+        "timestamp",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        node.get(key)
+            .or_else(|| payload.get(key))
+            .and_then(parse_timestamp_value)
+    })
+    .or(fallback_observed_at)?;
+
+    let resets_at = ["resets_at", "reset_at", "resets_utc", "reset_utc"]
+        .into_iter()
+        .find_map(|key| {
+            node.get(key)
+                .or_else(|| payload.get(key))
+                .and_then(parse_timestamp_value)
+        })
+        .or_else(|| {
+            ["resets_local", "resets", "reset_local", "reset"]
+                .into_iter()
+                .find_map(|key| {
+                    node.get(key)
+                        .or_else(|| payload.get(key))
+                        .and_then(Value::as_str)
+                        .and_then(|raw| parse_grok_local_reset(raw, observed_at, &to_local))
+                })
+        })
+        .map(mv_core::time::format_seconds_utc);
+
+    let raw_label = node
+        .get("label")
+        .or_else(|| payload.get("label"))
+        .or_else(|| node.get("window"))
+        .or_else(|| payload.get("window"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let plan = node
+        .get("plan")
+        .or_else(|| payload.get("plan"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            raw_label.and_then(|text| {
+                grok_weekly_plan_re()
+                    .captures(text)
+                    .and_then(|caps| caps.get(1))
+                    .map(|m| m.as_str().trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+        });
+
+    let label = match raw_label {
+        Some(text) if !text.to_ascii_lowercase().starts_with("weekly limit") => text.to_owned(),
+        _ => GROK_GAUGE_LABEL.to_owned(),
+    };
+
+    Some(GrokUsage {
+        percent_left,
+        label,
+        plan,
+        resets_at,
+        observed_at: mv_core::time::format_seconds_utc(observed_at),
+    })
+}
+
+/// Parse a Grok usage JSON payload and enforce staleness (past `resets_at`,
+/// or `observed_at` at least six hours before `now`).
+pub fn parse_grok_usage(
+    json: &str,
+    fallback_observed_at: OffsetDateTime,
+    now: OffsetDateTime,
+    to_local: impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> Option<GrokUsage> {
+    let usage = parse_grok_usage_raw(json, Some(fallback_observed_at), to_local)?;
+    (!usage.is_stale(now)).then_some(usage)
+}
+
+/// Run `<binary> usage --json` with a bounded timeout, killing only our own
+/// spawned child process if it exceeds `timeout`. Returns `Some(stdout)`
+/// only on exit 0 with non-empty output.
+pub fn run_grok_usage_command(
+    binary: &Path,
+    config_dir_var: Option<&str>,
+    config_dir: Option<&str>,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = Command::new(binary);
+    cmd.args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let (Some(var), Some(dir)) = (config_dir_var, config_dir) {
+        if !var.trim().is_empty() && !dir.trim().is_empty() {
+            cmd.env(var, dir);
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout = String::new();
+    if let Some(pipe) = child.stdout.take() {
+        let _ = pipe
+            .take(GROK_USAGE_STDOUT_LIMIT)
+            .read_to_string(&mut stdout);
+    }
+    (!stdout.trim().is_empty()).then_some(stdout)
+}
+
+fn default_grok_command_output(
+    config_dir_var: Option<&str>,
+    config_dir: Option<&str>,
+) -> Option<String> {
+    let explicit_bin = std::env::var(GROK_BIN_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let forbid_ambient =
+        cfg!(test) || std::env::var("MV_TEST_FORBID_REAL_HERDR").is_ok_and(|value| value == "1");
+    let binary = match explicit_bin {
+        Some(path) => path,
+        None if forbid_ambient => return None,
+        None => "grok".to_owned(),
+    };
+    run_grok_usage_command(
+        Path::new(&binary),
+        config_dir_var,
+        config_dir,
+        GROK_USAGE_CMD_TIMEOUT,
+    )
+}
+
+/// Read Grok seat usage from an injected preferred command (`grok usage
+/// --json`), falling back to the seat-usage file at `path` when the command
+/// returns `None` or unparseable output. Returns the parsed reading even if
+/// stale so callers such as `accounts usage --json` can report `stale: true`.
+pub fn read_grok_usage_raw_with(
+    command_output: impl FnOnce() -> Option<String>,
+    path: &Path,
+    now: OffsetDateTime,
+    to_local: impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime>,
+) -> Option<GrokUsage> {
+    if let Some(stdout) = command_output() {
+        if let Some(usage) = parse_grok_usage_raw(&stdout, Some(now), &to_local) {
+            return Some(usage);
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let mtime = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(offset_from_mtime);
+    parse_grok_usage_raw(&text, mtime, to_local)
+}
+
+/// Read Grok seat usage (preferred `grok usage --json` with fallback to
+/// [`grok_usage_path`]) without discarding stale readings. Never spawns an
+/// ambient `grok` binary during tests.
+pub fn read_grok_usage_raw(
+    state_dir: &Path,
+    configured_path: Option<&Path>,
+    config_dir_var: Option<&str>,
+    config_dir: Option<&str>,
+    now: OffsetDateTime,
+) -> Option<GrokUsage> {
+    let path = grok_usage_path(state_dir, configured_path);
+    read_grok_usage_raw_with(
+        || default_grok_command_output(config_dir_var, config_dir),
+        &path,
+        now,
+        mv_core::time::local_datetime,
+    )
+}
+
+/// The fresh Grok gauge for `state_dir` (and optional per-account
+/// `usage_file`), or `None` when no source is available or the reading is
+/// stale.
+pub fn grok_gauge(
+    state_dir: &Path,
+    configured_path: Option<&Path>,
+    config_dir_var: Option<&str>,
+    config_dir: Option<&str>,
+    now: OffsetDateTime,
+) -> Option<mv_state::gauge::GaugeEntry> {
+    let usage = read_grok_usage_raw(state_dir, configured_path, config_dir_var, config_dir, now)?;
+    (!usage.is_stale(now)).then(|| usage.into_gauge_entry())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,5 +1812,211 @@ mod tests {
         assert_eq!(usage.percent_left, 89.0);
         assert_eq!(usage.observed_at, "2026-12-04T09:30:00+00:00");
         assert_eq!(usage.resets_at, "2026-12-04T12:37:25+00:00");
+    }
+
+    fn fixed_offset_local(hours: i8) -> impl Fn(OffsetDateTime) -> Option<time::PrimitiveDateTime> {
+        let offset = time::UtcOffset::from_hms(hours, 0, 0).unwrap();
+        move |utc| {
+            let shifted = utc.to_offset(offset);
+            Some(time::PrimitiveDateTime::new(shifted.date(), shifted.time()))
+        }
+    }
+
+    #[test]
+    fn grok_usage_parses_home_json_and_converts_local_reset_to_utc() {
+        let now = time::macros::datetime!(2026-12-04 09:00:00 UTC);
+        let fallback = time::macros::datetime!(2026-12-04 08:00:00 UTC);
+        let json = r#"{"seat":"grok","plan":"SuperGrok Plus","used_pct":14,"left_pct":86,"resets_local":"December 6, 15:03","days_to_reset":2.6,"use_it_or_lose_it":true,"checked_utc":"2026-12-04T08:35Z"}"#;
+        let usage = parse_grok_usage(json, fallback, now, fixed_offset_local(-7)).unwrap();
+        assert_eq!(usage.percent_left, 86.0);
+        assert_eq!(usage.label, GROK_GAUGE_LABEL);
+        assert_eq!(usage.plan.as_deref(), Some("SuperGrok Plus"));
+        assert_eq!(
+            usage.resets_at.as_deref(),
+            Some("2026-12-06T22:03:00+00:00")
+        );
+        assert_eq!(usage.observed_at, "2026-12-04T08:35:00+00:00");
+        assert!(!usage.is_stale(now));
+        let entry = usage.into_gauge_entry();
+        assert_eq!(entry.vendor.as_deref(), Some("grok"));
+        assert_eq!(entry.label.as_deref(), Some("weekly limit"));
+        assert_eq!(entry.percent_left, Some(86.0));
+        assert_eq!(
+            entry.resets_at.as_deref(),
+            Some("2026-12-06T22:03:00+00:00")
+        );
+    }
+
+    #[test]
+    fn grok_local_reset_parses_abbreviated_resets_prefix_and_year_rollover() {
+        let obs = time::macros::datetime!(2026-12-04 08:35:00 UTC);
+        let reset =
+            parse_grok_local_reset("Resets: Dec 6, 15:03", obs, fixed_offset_local(-7)).unwrap();
+        assert_eq!(reset, time::macros::datetime!(2026-12-06 22:03:00 UTC));
+
+        // Year boundary: late December observing a reset in early January.
+        let dec_obs = time::macros::datetime!(2026-12-30 20:00:00 UTC);
+        let jan_reset =
+            parse_grok_local_reset("Resets: Jan 2, 15:03", dec_obs, fixed_offset_local(-7))
+                .unwrap();
+        assert_eq!(jan_reset, time::macros::datetime!(2027-01-02 22:03:00 UTC));
+    }
+
+    #[test]
+    fn grok_usage_parses_defensively_from_used_percent_and_nested_weekly() {
+        let now = time::macros::datetime!(2026-12-04 09:00:00 UTC);
+        let fallback = time::macros::datetime!(2026-12-04 08:50:00 UTC);
+        let used_only = json!({
+            "used_pct": 27.5,
+            "label": "Weekly limit (Pro Plan)",
+            "resets": "Resets: Dec 6, 15:03"
+        })
+        .to_string();
+        let parsed = parse_grok_usage(&used_only, fallback, now, fixed_offset_local(-5)).unwrap();
+        assert_eq!(parsed.percent_left, 72.5);
+        assert_eq!(parsed.label, GROK_GAUGE_LABEL);
+        assert_eq!(parsed.plan.as_deref(), Some("Pro Plan"));
+        assert_eq!(
+            parsed.resets_at.as_deref(),
+            Some("2026-12-06T20:03:00+00:00")
+        );
+        assert_eq!(parsed.observed_at, "2026-12-04T08:50:00+00:00");
+
+        let nested = json!({
+            "plan": "Team",
+            "weekly": {
+                "percent_used": 30,
+                "resets_at": "2026-12-06T22:03:00Z"
+            }
+        })
+        .to_string();
+        let parsed = parse_grok_usage(&nested, fallback, now, fixed_offset_local(0)).unwrap();
+        assert_eq!(parsed.percent_left, 70.0);
+        assert_eq!(parsed.plan.as_deref(), Some("Team"));
+        assert_eq!(
+            parsed.resets_at.as_deref(),
+            Some("2026-12-06T22:03:00+00:00")
+        );
+
+        // Out-of-range, boolean, and malformed inputs return None.
+        assert_eq!(
+            parse_grok_usage(r#"{"left_pct": 105}"#, fallback, now, fixed_offset_local(0)),
+            None
+        );
+        assert_eq!(
+            parse_grok_usage(
+                r#"{"left_pct": true}"#,
+                fallback,
+                now,
+                fixed_offset_local(0)
+            ),
+            None
+        );
+        assert_eq!(
+            parse_grok_usage("not json", fallback, now, fixed_offset_local(0)),
+            None
+        );
+    }
+
+    #[test]
+    fn grok_usage_enforces_staleness_on_passed_reset_and_six_hour_age() {
+        let payload = r#"{"left_pct": 80, "resets_local": "Dec 6, 15:03", "checked_utc": "2026-12-04T08:00Z"}"#;
+        let fallback = time::macros::datetime!(2026-12-04 08:00:00 UTC);
+
+        // Fresh: 5h59m after observed_at, reset in the future.
+        let fresh_now = time::macros::datetime!(2026-12-04 13:59:00 UTC);
+        let raw = parse_grok_usage_raw(payload, Some(fallback), fixed_offset_local(-7)).unwrap();
+        assert!(!raw.is_stale(fresh_now));
+        assert!(parse_grok_usage(payload, fallback, fresh_now, fixed_offset_local(-7)).is_some());
+
+        // Stale by 6h age.
+        let old_now = time::macros::datetime!(2026-12-04 14:00:00 UTC);
+        assert!(raw.is_stale(old_now));
+        assert_eq!(
+            parse_grok_usage(payload, fallback, old_now, fixed_offset_local(-7)),
+            None
+        );
+
+        // Stale by passed reset clock, even when observed minutes ago.
+        let near_reset = r#"{"left_pct": 80, "resets_at": "2026-12-04T08:10:00Z", "checked_utc": "2026-12-04T08:00Z"}"#;
+        let after_reset = time::macros::datetime!(2026-12-04 08:11:00 UTC);
+        let raw_reset =
+            parse_grok_usage_raw(near_reset, Some(fallback), fixed_offset_local(0)).unwrap();
+        assert!(raw_reset.is_stale(after_reset));
+        assert_eq!(
+            parse_grok_usage(near_reset, fallback, after_reset, fixed_offset_local(0)),
+            None
+        );
+    }
+
+    #[test]
+    fn grok_usage_prefers_injected_command_and_falls_back_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = grok_usage_path(dir.path(), None);
+        assert!(path.ends_with(GROK_USAGE_RELATIVE));
+        let custom = dir.path().join("custom-grok.json");
+        assert_eq!(grok_usage_path(dir.path(), Some(&custom)), custom);
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"left_pct": 55, "resets_at": "2026-12-06T22:03:00Z", "checked_utc": "2026-12-04T08:30Z"}"#,
+        )
+        .unwrap();
+
+        let now = time::macros::datetime!(2026-12-04 09:00:00 UTC);
+        // Preferred command succeeds -> command wins over file.
+        let from_cmd = read_grok_usage_raw_with(
+            || Some(r#"{"left_pct": 91, "resets_at": "2026-12-07T00:00:00Z"}"#.to_owned()),
+            &path,
+            now,
+            fixed_offset_local(0),
+        )
+        .unwrap();
+        assert_eq!(from_cmd.percent_left, 91.0);
+        assert_eq!(from_cmd.observed_at, "2026-12-04T09:00:00+00:00");
+
+        // Command fails (None) -> falls back to file.
+        let from_file =
+            read_grok_usage_raw_with(|| None, &path, now, fixed_offset_local(0)).unwrap();
+        assert_eq!(from_file.percent_left, 55.0);
+        assert_eq!(from_file.observed_at, "2026-12-04T08:30:00+00:00");
+
+        // Command returns non-JSON error -> falls back to file.
+        let from_file_after_garbage = read_grok_usage_raw_with(
+            || Some("error: grok service not running".to_owned()),
+            &path,
+            now,
+            fixed_offset_local(0),
+        )
+        .unwrap();
+        assert_eq!(from_file_after_garbage.percent_left, 55.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_grok_usage_command_succeeds_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_script = dir.path().join("fake-grok-ok");
+        std::fs::write(
+            &ok_script,
+            "#!/bin/sh\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then echo '{\"left_pct\": 77}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = run_grok_usage_command(&ok_script, None, None, Duration::from_secs(2)).unwrap();
+        assert!(out.contains("77"), "{out}");
+
+        let slow_script = dir.path().join("fake-grok-slow");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let timed_out = run_grok_usage_command(&slow_script, None, None, Duration::from_millis(80));
+        assert_eq!(timed_out, None);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

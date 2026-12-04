@@ -71,7 +71,7 @@ intended fleet-wide schema:
   confirmed — see [Board colour](#board-colour).
 - `[accounts.<name>]` — one seat per vendor login (`kind`,
   `config_dir_var`, `config_dir`, `pool`, `available`, optional `short`,
-  `interactive`, `command`, `model`, `nexus_slots`). `kind` must be one of
+  `interactive`, `command`, `model`, `nexus_slots`, `usage_file`). `kind` must be one of
   `claude`, `codex`, `grok`, `antigravity`, `local` — anything else, including a
   mis-cased spelling, is a load-time config error (exit code 3) that
   names the bad value and suggests the closest accepted one. `command` is required
@@ -105,6 +105,30 @@ intended fleet-wide schema:
   window label `"model quota"`. Override the path with
   `MULTIVERSE_ANTIGRAVITY_USAGE`. A missing or stale file is no gauge,
   never an error.
+
+  A Grok seat (`kind = "grok"`) reads live usage from `grok usage --json`
+  first (with a short timeout) and falls back to Home's seat-usage JSON at
+  `<fleet state dir>/home/.multiverse/seat-usage/grok.json`, or the
+  per-account `usage_file` (absolute path) / `MULTIVERSE_GROK_USAGE`
+  override. Local reset clocks (e.g. `"December 6, 15:03"` or
+  `"Resets: Dec 6, 15:03"`) are converted to UTC. Readings whose reset has
+  passed or whose observation is six hours old are treated as stale in
+  `accounts`, on the board, and by `sweep`'s weekly quota park.
+
+  `multiverse accounts usage --json` prints a single-line JSON array (one
+  object per configured account, sorted by account name, alphabetical
+  keys) for consumers such as StatusWidget:
+
+  ```json
+  [{"account": "grok", "gauge": {"label": "weekly limit", "observed_at": "2026-12-04T08:35:00+00:00", "percent_left": 86, "resets_at": "2026-12-06T22:03:00+00:00", "stale": false}, "pool": "grok", "status": null, "usage": "86% left · resets 2026-12-06T22:03Z · weekly limit", "warn": null}]
+  ```
+
+  Each row carries `account`, `pool`, `usage` (formatted text or `null`),
+  `status` (breaker suffix or `null`), `warn` (session-volume warning or
+  `null`), and `gauge` (`null` when no gauge exists, or an object with
+  `percent_left` number, `label` string-or-`null`, `resets_at` RFC 3339
+  UTC string-or-`null`, `observed_at` RFC 3339 UTC string-or-`null`, and
+  `stale` boolean).
 
   Example:
 
@@ -479,6 +503,8 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner`'s `PreparedLaunch` does not set it in the launched process's environment — `dispatch --yes` and `start` do not export it today, so a lane must `export MULTIVERSE_TASK_ID` itself before relying on it |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
+| `MULTIVERSE_GROK_USAGE` | Absolute path to Home's Grok usage file when the account does not set `usage_file`. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/grok.json` | `mv-engine::usage::grok_usage_path`; `accounts` / `accounts usage` / board / `sweep` |
+| `MULTIVERSE_GROK_BIN` | Override the `grok` binary used for the preferred `grok usage --json` probe | `mv-engine::usage::read_grok_usage_raw` |
 | `MV_FAKE_HERDR_STATE` | Disposable JSON path for `fake-herdr` mutations | `fake-herdr` |
 
 ## Shared cargo build-dir

@@ -30,6 +30,113 @@ use crate::selector::{
     WaitError,
 };
 
+/// Reclaim only recorded occupants of an adopted lane, through the same
+/// candidate discovery used by `tasks --reclaimable --yes`. A terminal
+/// status file is required even when the routing log already has an outcome.
+/// `before_close` applies the caller's background-shell guard. Call outside
+/// the project lock: every live check and close can make a Herdr round trip.
+pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
+    root: &Path,
+    lane: &str,
+    agents: &mut A,
+    mut before_close: impl FnMut(&mv_state::tasks::ReclaimCandidate, &mut A) -> bool,
+) -> Result<usize, String> {
+    use mv_state::tasks::{self, TaskRef};
+
+    let refused = |reason: String| format!("cannot reclaim lane {lane:?}: {reason}");
+    let live = agents.list_checked().ok_or_else(|| {
+        refused("Herdr could not confirm the lane's recorded panes; nothing was closed".into())
+    })?;
+    let tasks = tasks::sweep_tasks(root);
+    let mut reclaimed = 0;
+    for task in tasks
+        .iter()
+        .filter(|task| tasks::lane_task_id(task) == lane)
+    {
+        let Some(current) = live
+            .iter()
+            .find(|agent| Some(&agent.pane_id) == task.pane.as_ref())
+        else {
+            continue;
+        };
+        let terminal_status = || {
+            tasks::read_writer_status(
+                root,
+                TaskRef {
+                    task_id: &task.task_id,
+                    lane_task_id: lane,
+                },
+                task.started_at.or(task.dispatched_at),
+            )
+            .is_some()
+        };
+        if !terminal_status() {
+            return Err(refused(format!(
+                "{} has no terminal status; its pane was left open",
+                task.task_id
+            )));
+        }
+        if !task
+            .agent
+            .as_deref()
+            .is_some_and(|name| !name.is_empty() && current.name.as_deref() == Some(name))
+        {
+            return Err(refused(format!(
+                "{}'s recorded pane now belongs to a different agent; left open",
+                task.task_id
+            )));
+        }
+        if !current
+            .status
+            .is_some_and(mv_herdr::envelope::AgentState::is_ready_for_input)
+        {
+            return Err(refused(format!(
+                "{} still has a live agent pane ({}); only idle/done panes can be reclaimed",
+                task.task_id,
+                current
+                    .status
+                    .map(|status| status.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            )));
+        }
+        // Record this task alone so a terminal but unrecorded predecessor
+        // can enter the existing reclaim predicate, even with --no-reconcile.
+        tasks::reconcile_settled(root, Some(&task.task_id), agents);
+        let (candidates, _) = tasks::reclaimable_panes(root, agents);
+        let candidate = candidates.iter().find(|candidate| {
+            candidate.task_id == task.task_id
+                && candidate.pane == current.pane_id
+                && candidate.agent == task.agent
+        }).ok_or_else(|| refused(format!("{}'s pane could not be safely reclaimed (lane or pane identity check failed); left open", task.task_id)))?;
+        if !before_close(candidate, agents) {
+            return Err(refused(format!(
+                "{}'s pane may still have a running background shell; left open",
+                task.task_id
+            )));
+        }
+        // Reconfirm readiness and identity after the slower lane/shell
+        // checks, immediately before closing this one candidate's pane.
+        let fresh = agents.list_checked();
+        let safe = fresh
+            .as_ref()
+            .and_then(|live| live.iter().find(|agent| agent.pane_id == candidate.pane))
+            .is_some_and(|agent| {
+                agent.name == candidate.agent
+                    && agent
+                        .status
+                        .is_some_and(mv_herdr::envelope::AgentState::is_ready_for_input)
+            });
+        if !terminal_status() || !safe || !agents.close(&candidate.pane) {
+            return Err(refused(format!(
+                "{}'s pane could not be confirmed idle and closed; dispatch refused",
+                task.task_id
+            )));
+        }
+        reclaimed += 1;
+    }
+    Ok(reclaimed)
+}
+
 /// Every distinct vendor/account-name/account-kind the fleet knows about,
 /// narrowed to exactly what `--exclude-vendor` resolution and the
 /// cross-vendor rule need (`accounts.py`'s `Account`/`Config`, ported to

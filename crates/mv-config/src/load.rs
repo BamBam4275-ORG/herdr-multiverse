@@ -617,6 +617,10 @@ pub struct Account {
     /// independently, so a seat's Nexus pane never eats a worker slot.
     /// `0` (the default) means this seat hosts no Nexus pane.
     pub nexus_slots: u32,
+    /// Optional absolute path to a seat-usage JSON file (e.g. Home's
+    /// `grok.json`). When unset, falls back to the vendor's environment
+    /// override and default path under `<fleet state dir>/home/.multiverse/seat-usage/`.
+    pub usage_file: Option<String>,
 }
 
 /// The provider selected in a Codex seat's own `config.toml`.
@@ -673,6 +677,7 @@ const ACCOUNT_KEYS: &[&str] = &[
     "max_runtime_minutes",
     "awaiting_lease_minutes_override",
     "nexus_slots",
+    "usage_file",
 ];
 
 /// The agent kinds Multiverse understands. Anything else is a config
@@ -796,6 +801,10 @@ fn parse_account(
     let awaiting_lease_minutes_override =
         optional_u32(table, &scope, "awaiting_lease_minutes_override", 1)?;
     let nexus_slots = u32_with_default(table, &scope, "nexus_slots", 0, 0)?;
+    let usage_file = optional_str(table, &scope, "usage_file")?;
+    if let Some(ref path) = usage_file {
+        validate_absolute_usable_string(&scope, "usage_file", path)?;
+    }
 
     if interactive && kind == "claude" && command.trim().is_empty() {
         return Err(ConfigError::new(format!(
@@ -825,6 +834,7 @@ fn parse_account(
         max_runtime_minutes,
         awaiting_lease_minutes_override,
         nexus_slots,
+        usage_file,
     })
 }
 
@@ -2779,6 +2789,51 @@ scout = ["claude-personal"]
         assert_eq!(config.warnings.len(), 1);
         assert!(config.warnings[0].contains("nexus_slot"));
         assert!(config.warnings[0].contains("nexus_slots"));
+    }
+
+    #[test]
+    fn account_usage_file_defaults_to_none_and_accepts_absolute_path() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("example-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        let default_cfg = load_config_str(&minimal_config(&project_root), &config_path).unwrap();
+        assert_eq!(default_cfg.accounts["claude-personal"].usage_file, None);
+
+        let usage_path = dir.path().join("grok.json");
+        let content = minimal_config(&project_root).replacen(
+            "[accounts.claude-personal]\nkind = \"claude\"",
+            &format!(
+                "[accounts.claude-personal]\nusage_file = {:?}\nkind = \"claude\"",
+                usage_path.display().to_string()
+            ),
+            1,
+        );
+        let configured = load_config_str(&content, &config_path).unwrap();
+        assert!(configured.warnings.is_empty(), "{:?}", configured.warnings);
+        assert_eq!(
+            configured.accounts["claude-personal"].usage_file.as_deref(),
+            Some(usage_path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn account_usage_file_rejects_relative_or_empty_paths() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("example-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        for bad in ["relative/grok.json", "~/grok.json", ""] {
+            let content = minimal_config(&project_root).replacen(
+                "[accounts.claude-personal]\nkind = \"claude\"",
+                &format!("[accounts.claude-personal]\nusage_file = {bad:?}\nkind = \"claude\""),
+                1,
+            );
+            let err = load_config_str(&content, &config_path).unwrap_err();
+            assert!(err.message().contains("usage_file"), "{}", err.message());
+        }
     }
 
     /// Scout `e9af11` item 4: a mis-cased `kind` is refused, naming the

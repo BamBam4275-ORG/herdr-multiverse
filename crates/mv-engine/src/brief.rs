@@ -17,7 +17,7 @@
 //! Credential redaction is provided by `mv_core::redact`.
 
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -565,6 +565,214 @@ pub fn render_reviewer_result_template(
     )
 }
 
+/// Failure loading or assembling a brief from a prior task's `revise` sidecar.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FromReviseError {
+    /// The supplied `--from-revise` task id failed identifier validation.
+    #[error("--from-revise {0:?}: invalid task id")]
+    InvalidTaskId(String),
+    /// Neither the lane nor the rescued task directory held a `brief.md` for this task.
+    #[error("--from-revise {task_id:?}: task or its brief.md was not found")]
+    MissingBrief { task_id: String },
+    /// The original `brief.md` was empty or had an empty `## Goal` section.
+    #[error("--from-revise {task_id:?}: original brief.md is empty or has no goal")]
+    EmptyBrief { task_id: String },
+    /// The task had no `revise` sidecar file.
+    #[error("--from-revise {task_id:?}: revise sidecar is missing")]
+    MissingRevise { task_id: String },
+    /// The task's `revise` sidecar existed but contained only whitespace.
+    #[error("--from-revise {task_id:?}: revise sidecar is empty")]
+    EmptyRevise { task_id: String },
+    /// Reading `brief.md` or `revise` failed (including symlink/hardlink refusals).
+    #[error("--from-revise {task_id:?}: could not read {}: {detail}", path.display())]
+    ReadFailed {
+        task_id: String,
+        path: PathBuf,
+        detail: String,
+    },
+}
+
+/// Assembled inputs for `dispatch --from-revise <task-id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromRevise {
+    /// Merged goal text: the original brief's goal plus the
+    /// `"Scope widened from the revise sidecar of <task-id>:"` section
+    /// quoting the sidecar.
+    pub goal: String,
+    /// Original task's role from `brief.md`'s `Role:` header or `routing.log`
+    /// (accepting retired on-disk spellings), when present.
+    pub original_role: Option<mv_config::roles::Role>,
+    /// Lane id to reuse via `--into` when the original lane worktree still
+    /// exists (`<project_root>/.multiverse/worktrees/<lane>/.git` is a file);
+    /// `None` when the lane was pruned or never existed.
+    pub existing_lane: Option<String>,
+}
+
+/// Extract the `## Goal` body from a rendered `brief.md`, falling back to the
+/// trimmed whole document when no `## Goal` heading is present. Returns `None`
+/// when the brief or its `## Goal` section is empty/whitespace-only.
+pub fn extract_brief_goal(brief_markdown: &str) -> Option<String> {
+    let lines = python_splitlines(brief_markdown);
+    if let Some(goal_idx) = lines.iter().position(|line| line.trim() == "## Goal") {
+        let mut body = Vec::new();
+        for line in &lines[goal_idx + 1..] {
+            if line.starts_with("## ") || line.trim() == "---" {
+                break;
+            }
+            body.push(*line);
+        }
+        let joined = body.join("\n");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        let trimmed = brief_markdown.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+/// Extract the `Role:` header from a rendered `brief.md`, accepting both
+/// current and retired role names (history-reader rule).
+pub fn extract_brief_role(brief_markdown: &str) -> Option<mv_config::roles::Role> {
+    for line in python_splitlines(brief_markdown) {
+        if line.starts_with("## ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("Role:") {
+            let key = rest.trim().to_ascii_lowercase();
+            if let Ok(role) = mv_config::roles::Role::from_any_config_key(&key) {
+                return Some(role);
+            }
+        }
+    }
+    None
+}
+
+/// Combine an original brief goal with the widened-scope `revise` sidecar text.
+pub fn merge_revise_goal(original_goal: &str, task_id: &str, revise_sidecar: &str) -> String {
+    format!(
+        "{}\n\nScope widened from the revise sidecar of {task_id}:\n{}",
+        original_goal.trim(),
+        revise_sidecar.trim()
+    )
+}
+
+fn read_secure_if_present(
+    root: &Path,
+    relative: &Path,
+    task_id: &str,
+    label: &str,
+) -> Result<Option<String>, FromReviseError> {
+    match mv_core::secure_open::open_regular(root, relative, label) {
+        Ok(mut reader) => {
+            let mut text = String::new();
+            reader
+                .read_to_string(&mut text)
+                .map_err(|e| FromReviseError::ReadFailed {
+                    task_id: task_id.to_string(),
+                    path: root.join(relative),
+                    detail: e.to_string(),
+                })?;
+            Ok(Some(text))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(FromReviseError::ReadFailed {
+            task_id: task_id.to_string(),
+            path: root.join(relative),
+            detail: e.to_string(),
+        }),
+    }
+}
+
+/// Load `task_id`'s original `brief.md` and `revise` sidecar under
+/// `project_root` (checking its live lane worktree first when present, then
+/// `.multiverse/tasks/<task_id>/`) and assemble the widened brief inputs.
+pub fn load_from_revise(project_root: &Path, task_id: &str) -> Result<FromRevise, FromReviseError> {
+    if !mv_state::paths::is_valid_task_id(task_id) {
+        return Err(FromReviseError::InvalidTaskId(task_id.to_string()));
+    }
+
+    let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+
+    let recorded_task = mv_state::tasks::sweep_tasks(&root)
+        .into_iter()
+        .find(|t| t.task_id == task_id);
+
+    let lane_id = recorded_task
+        .as_ref()
+        .map(|t| mv_state::tasks::lane_task_id(t).to_string())
+        .unwrap_or_else(|| task_id.to_string());
+
+    let existing_lane = mv_state::tasks::safe_lane_root(&root, &lane_id)
+        .filter(|lane_root| lane_root.join(".git").is_file())
+        .map(|_| lane_id.clone());
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref lane) = existing_lane {
+        candidate_dirs.push(
+            PathBuf::from(".multiverse")
+                .join("worktrees")
+                .join(lane)
+                .join(".multiverse")
+                .join("tasks")
+                .join(task_id),
+        );
+    }
+    candidate_dirs.push(PathBuf::from(".multiverse").join("tasks").join(task_id));
+
+    let mut brief_text = None;
+    let mut revise_text = None;
+    for rel_dir in &candidate_dirs {
+        if brief_text.is_none() {
+            brief_text =
+                read_secure_if_present(&root, &rel_dir.join("brief.md"), task_id, "brief.md")?;
+        }
+        if revise_text.is_none() {
+            revise_text =
+                read_secure_if_present(&root, &rel_dir.join("revise"), task_id, "revise")?;
+        }
+        if brief_text.is_some() && revise_text.is_some() {
+            break;
+        }
+    }
+
+    let brief_text = brief_text.ok_or_else(|| FromReviseError::MissingBrief {
+        task_id: task_id.to_string(),
+    })?;
+    let original_goal =
+        extract_brief_goal(&brief_text).ok_or_else(|| FromReviseError::EmptyBrief {
+            task_id: task_id.to_string(),
+        })?;
+
+    let revise_text = revise_text.ok_or_else(|| FromReviseError::MissingRevise {
+        task_id: task_id.to_string(),
+    })?;
+    let revise_trimmed = revise_text.trim();
+    if revise_trimmed.is_empty() {
+        return Err(FromReviseError::EmptyRevise {
+            task_id: task_id.to_string(),
+        });
+    }
+
+    let logged_role = recorded_task
+        .as_ref()
+        .and_then(|t| mv_config::roles::Role::from_any_config_key(&t.role).ok());
+    let original_role = extract_brief_role(&brief_text).or(logged_role);
+
+    Ok(FromRevise {
+        goal: merge_revise_goal(&original_goal, task_id, revise_trimmed),
+        original_role,
+        existing_lane,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,5 +1110,197 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn extract_brief_goal_returns_goal_section_without_later_sections() {
+        let mut brief = a_brief();
+        brief.role = "Builder".to_string();
+        brief.goal = "Implement feature X.\nKeep changes small.".to_string();
+        let rendered = brief.render();
+        assert_eq!(
+            extract_brief_goal(&rendered).as_deref(),
+            Some("Implement feature X.\nKeep changes small.")
+        );
+    }
+
+    #[test]
+    fn extract_brief_goal_falls_back_without_heading_and_rejects_empty() {
+        assert_eq!(
+            extract_brief_goal("  plain goal text  \n").as_deref(),
+            Some("plain goal text")
+        );
+        assert_eq!(extract_brief_goal("   \n\t\n"), None);
+        assert_eq!(
+            extract_brief_goal("# Task t1\n\n## Goal\n   \n\n## Context already established\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_brief_role_accepts_current_and_retired_names() {
+        let mut brief = a_brief();
+        brief.role = "Builder".to_string();
+        assert_eq!(
+            extract_brief_role(&brief.render()),
+            Some(mv_config::roles::Role::Builder)
+        );
+        brief.role = "Fixer".to_string();
+        assert_eq!(
+            extract_brief_role(&brief.render()),
+            Some(mv_config::roles::Role::Builder)
+        );
+        assert_eq!(extract_brief_role("## Goal\nRole: Builder\n"), None);
+    }
+
+    #[test]
+    fn load_from_revise_merges_goal_and_sidecar_and_detects_existing_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let task_id = "20261204-builder-3bb0f7";
+        let lane = root.join(".multiverse/worktrees").join(task_id);
+        let task_dir = lane.join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(lane.join(".git"), "gitdir: ../../../.git/worktrees/lane\n").unwrap();
+
+        let mut brief = a_brief();
+        brief.task_id = task_id.to_string();
+        brief.role = "Builder".to_string();
+        brief.goal = "Wire the new flag into the CLI.".to_string();
+        std::fs::write(task_dir.join("brief.md"), brief.render()).unwrap();
+        std::fs::write(
+            task_dir.join("revise"),
+            "crates/mv-cli/src/args.rs: add --from-revise\ncrates/mv-cli/src/commands/dispatch.rs: wire handler\n",
+        )
+        .unwrap();
+
+        let loaded = load_from_revise(&root, task_id).unwrap();
+        assert_eq!(loaded.existing_lane.as_deref(), Some(task_id));
+        assert_eq!(loaded.original_role, Some(mv_config::roles::Role::Builder));
+        assert_eq!(
+            loaded.goal,
+            "Wire the new flag into the CLI.\n\n\
+             Scope widened from the revise sidecar of 20261204-builder-3bb0f7:\n\
+             crates/mv-cli/src/args.rs: add --from-revise\n\
+             crates/mv-cli/src/commands/dispatch.rs: wire handler"
+        );
+    }
+
+    #[test]
+    fn load_from_revise_uses_rescued_dir_with_no_lane_when_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let task_id = "20261204-builder-836fa5";
+        let task_dir = root.join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+
+        let mut brief = a_brief();
+        brief.task_id = task_id.to_string();
+        brief.role = "Artisan".to_string();
+        brief.goal = "Polish the status header.".to_string();
+        std::fs::write(task_dir.join("brief.md"), brief.render()).unwrap();
+        std::fs::write(task_dir.join("revise"), "crates/mv-board/src/layout.rs\n").unwrap();
+
+        let loaded = load_from_revise(&root, task_id).unwrap();
+        assert_eq!(loaded.existing_lane, None);
+        assert_eq!(loaded.original_role, Some(mv_config::roles::Role::Artisan));
+        assert!(loaded.goal.contains("Polish the status header."));
+        assert!(loaded
+            .goal
+            .contains("Scope widened from the revise sidecar of 20261204-builder-836fa5:"));
+        assert!(loaded.goal.contains("crates/mv-board/src/layout.rs"));
+    }
+
+    #[test]
+    fn load_from_revise_resolves_adopted_owner_lane_from_routing_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let owner_lane = "20261204-builder-111111";
+        let task_id = "20261204-builder-222222";
+
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-04T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=builder\tbranch=multiverse/{owner_lane}\n"
+            ),
+        )
+        .unwrap();
+
+        let lane = root.join(".multiverse/worktrees").join(owner_lane);
+        let task_dir = lane.join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(lane.join(".git"), "gitdir: ../../../.git/worktrees/lane\n").unwrap();
+        std::fs::write(
+            task_dir.join("brief.md"),
+            "Continue work in adopted lane.\n",
+        )
+        .unwrap();
+        std::fs::write(task_dir.join("revise"), "src/extra.rs\n").unwrap();
+
+        let loaded = load_from_revise(&root, task_id).unwrap();
+        assert_eq!(loaded.existing_lane.as_deref(), Some(owner_lane));
+        assert_eq!(loaded.original_role, Some(mv_config::roles::Role::Builder));
+        assert!(loaded.goal.contains("src/extra.rs"));
+    }
+
+    #[test]
+    fn load_from_revise_refuses_invalid_missing_and_empty_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        assert!(matches!(
+            load_from_revise(&root, "../escape"),
+            Err(FromReviseError::InvalidTaskId(_))
+        ));
+        assert!(matches!(
+            load_from_revise(&root, "20261204-builder-missing"),
+            Err(FromReviseError::MissingBrief { .. })
+        ));
+
+        let empty_brief_id = "20261204-builder-emptyb";
+        let empty_brief_dir = root.join(".multiverse/tasks").join(empty_brief_id);
+        std::fs::create_dir_all(&empty_brief_dir).unwrap();
+        std::fs::write(empty_brief_dir.join("brief.md"), "   \n").unwrap();
+        std::fs::write(empty_brief_dir.join("revise"), "src/a.rs\n").unwrap();
+        assert!(matches!(
+            load_from_revise(&root, empty_brief_id),
+            Err(FromReviseError::EmptyBrief { .. })
+        ));
+
+        let no_revise_id = "20261204-builder-norev1";
+        let no_revise_dir = root.join(".multiverse/tasks").join(no_revise_id);
+        std::fs::create_dir_all(&no_revise_dir).unwrap();
+        std::fs::write(no_revise_dir.join("brief.md"), "Goal text\n").unwrap();
+        assert!(matches!(
+            load_from_revise(&root, no_revise_id),
+            Err(FromReviseError::MissingRevise { .. })
+        ));
+
+        let empty_revise_id = "20261204-builder-emprev";
+        let empty_revise_dir = root.join(".multiverse/tasks").join(empty_revise_id);
+        std::fs::create_dir_all(&empty_revise_dir).unwrap();
+        std::fs::write(empty_revise_dir.join("brief.md"), "Goal text\n").unwrap();
+        std::fs::write(empty_revise_dir.join("revise"), " \n\t\n").unwrap();
+        assert!(matches!(
+            load_from_revise(&root, empty_revise_id),
+            Err(FromReviseError::EmptyRevise { .. })
+        ));
+    }
+
+    #[test]
+    fn load_from_revise_refuses_symlinked_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let task_id = "20261204-builder-symlnk";
+        let task_dir = root.join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("brief.md"), "Goal text\n").unwrap();
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "leaked\n").unwrap();
+        std::os::unix::fs::symlink(&outside, task_dir.join("revise")).unwrap();
+
+        let err = load_from_revise(&root, task_id).unwrap_err();
+        assert!(matches!(err, FromReviseError::ReadFailed { .. }), "{err:?}");
     }
 }

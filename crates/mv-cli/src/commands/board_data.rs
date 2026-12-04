@@ -362,6 +362,7 @@ struct QuotaReading {
     primary: Option<f64>,
     secondary: Option<f64>,
     observed_at: Option<OffsetDateTime>,
+    observed_at_secondary: Option<OffsetDateTime>,
     resets_at: Option<OffsetDateTime>,
     resets_at_secondary: Option<OffsetDateTime>,
     window_minutes: Option<u32>,
@@ -377,6 +378,8 @@ impl QuotaReading {
             .observed_at
             .as_deref()
             .and_then(breaker::parse_stored_timestamp);
+        self.observed_at_secondary =
+            limits::secondary_observed_at(entry).and_then(breaker::parse_stored_timestamp);
         self.resets_at = entry
             .resets_at
             .as_deref()
@@ -388,6 +391,11 @@ impl QuotaReading {
         self.window_minutes = entry.window_minutes;
         self.window_minutes_secondary = entry.window_minutes_secondary;
         self
+    }
+
+    /// Whether the primary window is stale under [`super::accounts::gauge_is_stale`].
+    fn primary_is_stale(&self, now: OffsetDateTime) -> bool {
+        super::accounts::gauge_is_stale(self.resets_at, self.observed_at, self.window_minutes, now)
     }
 
     /// Whether either *fresh* window is at or below `floor` — `board.py`'s
@@ -409,7 +417,7 @@ impl QuotaReading {
         .is_some_and(|p| p <= floor);
         let secondary = (!super::accounts::gauge_is_stale(
             self.resets_at_secondary,
-            self.observed_at,
+            self.observed_at_secondary,
             self.window_minutes_secondary,
             now,
         ))
@@ -954,7 +962,7 @@ impl LiveSource {
                 }
             }
             None => quota_windows.push(
-                if matches!(account.kind.as_str(), "claude" | "antigravity") {
+                if matches!(account.kind.as_str(), "claude" | "antigravity" | "grok") {
                     "window: n/a (no usage gauge)".to_string()
                 } else {
                     "window: n/a (not reported)".to_string()
@@ -1025,6 +1033,36 @@ impl LiveSource {
                 }
                 .with_clocks(&entry)
             });
+        }
+        if account.kind == "grok" || account.vendor == "grok" {
+            let now = now_utc();
+            if let Some(entry) = usage::grok_gauge(
+                &self.state_dir,
+                account.usage_file.as_deref().map(Path::new),
+                Some(&account.config_dir_var),
+                account.config_dir.value(),
+                now,
+            ) {
+                return entry.percent_left.map(|primary| {
+                    QuotaReading {
+                        primary: Some(primary),
+                        secondary: entry.percent_left_secondary,
+                        ..Default::default()
+                    }
+                    .with_clocks(&entry)
+                });
+            }
+            let gauges = mv_state::gauge::load(&self.state_dir);
+            let entry = gauges.get(&account.pool)?;
+            let reading = entry.percent_left.map(|primary| {
+                QuotaReading {
+                    primary: Some(primary),
+                    secondary: entry.percent_left_secondary,
+                    ..Default::default()
+                }
+                .with_clocks(entry)
+            })?;
+            return (!reading.primary_is_stale(now)).then_some(reading);
         }
         if account.kind == "codex" {
             if let Some(dir) = account.config_dir.value() {
@@ -5505,6 +5543,62 @@ vendor = "antigravity"
         assert_eq!(snapshot.quota_windows, vec!["primary: 12% left"]);
     }
 
+    /// Card `20261204-b-0fe31d`: a grok seat reads Home's `grok.json` (or
+    /// configured `usage_file`) as the board gauge, and honours staleness
+    /// (past reset or >= 6h old returns `"window: n/a (no usage gauge)"` and
+    /// does not mark DRAINING).
+    #[test]
+    fn account_snapshot_reads_grok_seat_usage_and_honors_staleness() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = r#"
+dispatch_min_quota_percent = 10
+
+[accounts.grok-seat]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "grok"
+vendor = "grok"
+"#;
+        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
+        let missing = live_source(config.clone(), dir.path());
+        let account = missing.config.accounts.get("grok-seat").unwrap().clone();
+        let snapshot = missing.account_snapshot(&account, None, "12:00", now_utc());
+        assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
+
+        let now = now_utc();
+        let observed = mv_core::time::format_seconds_utc(now - time::Duration::minutes(10));
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
+        let path = usage::grok_usage_path(dir.path(), None);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"seat":"grok","plan":"SuperGrok Plus","used_pct":14,"left_pct":86,"resets_at":"{reset}","checked_utc":"{observed}"}}"#
+            ),
+        )
+        .unwrap();
+        let fresh = live_source(config.clone(), dir.path());
+        let snapshot = fresh.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(snapshot.quota_windows, vec!["primary: 86% left"]);
+        assert_eq!(snapshot.state, AccountState::Available);
+
+        // Stale reading (7h old, 1% left): ignored on the board and never DRAINING.
+        let stale_obs = mv_core::time::format_seconds_utc(now - time::Duration::hours(7));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"seat":"grok","left_pct":1,"resets_at":"{reset}","checked_utc":"{stale_obs}"}}"#
+            ),
+        )
+        .unwrap();
+        let stale = live_source(config, dir.path());
+        let snapshot = stale.account_snapshot(&account, None, "12:00", now);
+        assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
+        assert_eq!(snapshot.state, AccountState::Available);
+    }
+
     fn source_pool(config: &Config, name: &str) -> String {
         config.accounts.get(name).unwrap().pool.clone()
     }
@@ -5574,6 +5668,50 @@ vendor = "antigravity"
     /// secondary — the same per-window split `accounts::draining_detail`
     /// already applies through `gauge_is_stale`.
     #[test]
+    fn at_or_below_uses_each_window_observation_time() {
+        let now = time::macros::datetime!(2026-12-04 07:00:00 UTC);
+        let mut entry: mv_state::gauge::GaugeEntry = serde_json::from_value(serde_json::json!({
+            "percent_left": 58,
+            "observed_at": "2026-12-04T07:00:00+00:00",
+            "secondary_percent_left": 1,
+            "observed_at_secondary": "2026-12-04T00:00:00+00:00"
+        }))
+        .unwrap();
+        let reading = |entry: &mv_state::gauge::GaugeEntry| {
+            QuotaReading {
+                primary: entry.percent_left,
+                secondary: entry.percent_left_secondary,
+                ..Default::default()
+            }
+            .with_clocks(entry)
+        };
+        assert!(
+            !reading(&entry).at_or_below(10.0, now),
+            "a fresh primary must not revive a stale, low secondary"
+        );
+        entry.extra.remove("observed_at_secondary");
+        assert!(
+            reading(&entry).at_or_below(10.0, now),
+            "legacy entries share the primary observation time"
+        );
+        entry.observed_at = Some("2026-12-04T00:00:00+00:00".into());
+        entry.extra.insert(
+            "observed_at_secondary".into(),
+            serde_json::json!("2026-12-04T07:00:00+00:00"),
+        );
+        assert!(
+            reading(&entry).at_or_below(10.0, now),
+            "a stale primary must not hide a fresh, low secondary"
+        );
+        entry.percent_left = Some(1.0);
+        entry.percent_left_secondary = Some(58.0);
+        assert!(
+            !reading(&entry).at_or_below(10.0, now),
+            "a fresh secondary must not revive a stale, low primary"
+        );
+    }
+
+    #[test]
     fn at_or_below_ignores_a_stale_primary_but_still_sees_a_live_secondary() {
         // One hour after observation, well inside GAUGE_MAX_AGE, so only
         // a window whose own reset clock is already past is stale.
@@ -5582,6 +5720,7 @@ vendor = "antigravity"
             primary: Some(1.0),
             secondary: Some(5.0),
             observed_at: breaker::parse_stored_timestamp("2020-01-01T00:00:00Z"),
+            observed_at_secondary: breaker::parse_stored_timestamp("2020-01-01T00:00:00Z"),
             resets_at: breaker::parse_stored_timestamp("2020-01-01T00:30:00Z"),
             resets_at_secondary: breaker::parse_stored_timestamp("2020-01-08T00:00:00Z"),
             window_minutes: Some(300),

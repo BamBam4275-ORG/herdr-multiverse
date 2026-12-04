@@ -9,6 +9,43 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-04
+
+### Added
+
+- CLI: `dispatch <path> --from-revise <task-id>` re-dispatches a
+  scope-blocked task from its original `brief.md` plus a
+  `"Scope widened from the revise sidecar of <task-id>:"` section quoting
+  its `revise` sidecar, reusing the existing lane via `--into` when the
+  worktree still exists or carving a fresh lane otherwise (`--dry-run`
+  previews the merged brief and target lane without writing).
+- Accounts/Board/Sweep: Grok seats now read weekly quota usage from
+  `grok usage --json` (preferred, bounded timeout) with fallback to
+  `<fleet state dir>/home/.multiverse/seat-usage/grok.json` (overridable
+  via `[accounts.<name>].usage_file` or `MULTIVERSE_GROK_USAGE`), convert
+  local reset clocks to UTC, honor six-hour and past-reset staleness, and
+  feed `multiverse accounts`, the board, and `sweep`'s weekly quota park.
+- CLI: `multiverse accounts usage --json` now includes each account's
+  `pool` and structured `gauge` (`percent_left`, `label`, `resets_at`,
+  `observed_at`, `stale`) on a single JSON line for StatusWidget.
+
+### Changed
+
+- CLI: `start multiverse` opens the live plugin dashboard pane
+  (`board --all --watch --read-only`) on the hub without stealing focus,
+  and leaves an existing `Multiverse Dashboard` pane in that workspace
+  alone. The one-shot `board` tab is only a fallback when that open fails.
+
+### Fixed
+
+- CLI: `dispatch --into <lane>` now reclaims the lane's own idle/done pane
+  when its task has a terminal status, without requiring `--force`. It uses
+  the existing reclaim identity and lane checks and refuses working panes.
+- Quota gauges age each window independently after a Claude banner update,
+  so old session readings cannot become fresh DRAINING evidence. Session
+  banners preserve a stored weekly headline and reset clock; legacy gauge
+  files continue to use their shared observation time.
+
 ## [0.1.23] - 2026-12-04
 
 ### Added
@@ -2011,6 +2048,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.24]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.24
 [0.1.23]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.23
 [0.1.22]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.22
 [0.1.21]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.21

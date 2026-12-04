@@ -134,8 +134,8 @@ workspaces, starts interactive Nexus sessions, and writes project seeds.
 Subsequent dispatches can spend vendor quota and write assigned worktrees.
 The `Multiverse: Start` action itself runs `start multiverse`: it opens only
 the home `multiverse` workspace — a Nexus pane seeded as your cross-project
-chat, plus an unfocused `board` tab that runs the read-only
-`board --all --read-only` once. Add a `[projects.multiverse]` section to
+chat, plus an unfocused live `dashboard` pane that runs
+`board --all --watch --read-only`. Add a `[projects.multiverse]` section to
 `config.toml` to use it; only a `short` (e.g. `short = "mv"`) is required,
 and `path` is optional — it defaults to `<state dir>/home`, created on first
 `start` if it does not exist. Open an individual project's own Nexus with
