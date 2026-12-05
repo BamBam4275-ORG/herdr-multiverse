@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Plugin boundary regressions, run with python3 scripts/test_plugin.py."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import tomllib
 import unittest
 import zlib
@@ -204,16 +209,19 @@ class PluginTests(unittest.TestCase):
                 self.assertTrue(path.is_file(), f"{relative} is missing")
                 self.assertTrue(os.access(path, os.X_OK), f"{relative} is not executable")
 
-    def test_start_description_matches_the_live_dashboard_pane(self):
-        # The hub's board is the live plugin dashboard pane
-        # (`ensure_home_dashboard_pane` in start.rs), not the one-shot
-        # `board` tab — card 20261204-b-56afa4.
+    def test_start_description_matches_one_shot_board_tab(self):
+        # Hub `start` defaults to an unfocused `board` tab and pane running
+        # one-shot `board --all --read-only`; `--watch` is opt-in via
+        # `--dashboard` or `[board].dashboard_tab` (card 20261204-b-cf3d98).
         start = next(
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-start"
         )
-        self.assertIn("live `dashboard` pane", start["description"])
-        self.assertIn("board --all --watch --read-only", start["description"])
-        self.assertNotIn("unfocused `board` tab", start["description"])
+        self.assertIn("unfocused `board` tab and pane", start["description"])
+        self.assertIn("board --all --read-only", start["description"])
+        self.assertIn("--dashboard", start["description"])
+        self.assertIn("[board].dashboard_tab", start["description"])
+        self.assertNotIn("live `dashboard` pane", start["description"])
+        self.assertNotIn("board --all --watch --read-only", start["description"])
 
     def test_manifest_contract_and_license(self):
         workspace = tomllib.loads((REPO / "Cargo.toml").read_text())
@@ -883,6 +891,276 @@ class PluginTests(unittest.TestCase):
         log_text = routing_log.read_text()
         self.assertIn(f"event=result\ttask={task_exit_only}\tstatus=done\tstate=reconciled", log_text)
         self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
+
+    def test_hub_start_board_tab_defaults_watch_opt_in_and_stale_reopen(self):
+        cli = REPO / "target/debug/multiverse"
+        if not cli.is_file():
+            self.skipTest("build mv-cli into target/debug to check hub start board tab")
+        state_file = Path(self.temp.name) / "fake-herdr-hub-state.json"
+        calls_file = Path(self.temp.name) / "fake-herdr-hub-calls.jsonl"
+        state_file.write_text(json.dumps({
+            "workspaces": [], "tabs": [], "panes": [], "next_id": 1,
+        }))
+        fake = Path(self.temp.name) / "fake-herdr-hub"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"state_path = Path({str(state_file)!r})\n"
+            f"calls_path = Path({str(calls_file)!r})\n"
+            "argv = sys.argv[1:]\n"
+            "with calls_path.open('a') as out: out.write(json.dumps(argv) + '\\n')\n"
+            "state = json.loads(state_path.read_text())\n"
+            "def save(): state_path.write_text(json.dumps(state))\n"
+            "def opt(name):\n"
+            "    if name in argv: return argv[argv.index(name) + 1]\n"
+            "    return None\n"
+            "if argv[:2] == ['workspace', 'list']:\n"
+            "    print(json.dumps({'result': {'workspaces': state['workspaces']}}))\n"
+            "elif argv[:2] == ['pane', 'list']:\n"
+            "    ws = opt('--workspace')\n"
+            "    panes = [p for p in state['panes'] if ws is None or p.get('workspace_id') == ws]\n"
+            "    print(json.dumps({'result': {'panes': panes}}))\n"
+            "elif argv[:2] == ['tab', 'list']:\n"
+            "    ws = opt('--workspace')\n"
+            "    tabs = [t for t in state['tabs'] if ws is None or t.get('workspace_id') == ws]\n"
+            "    print(json.dumps({'result': {'tabs': tabs}}))\n"
+            "elif argv[:2] == ['workspace', 'create']:\n"
+            "    n = state['next_id']; state['next_id'] += 1\n"
+            "    ws_id = f'w{n}'; tab_id = f'{ws_id}:t1'; pane_id = f'{ws_id}:p1'\n"
+            "    ws = {'workspace_id': ws_id, 'label': opt('--label')}\n"
+            "    tab = {'tab_id': tab_id, 'workspace_id': ws_id, 'label': '1', 'pane_count': 1}\n"
+            "    pane = {'pane_id': pane_id, 'tab_id': tab_id, 'workspace_id': ws_id, 'foreground_cwd': opt('--cwd')}\n"
+            "    state['workspaces'].append(ws); state['tabs'].append(tab); state['panes'].append(pane); save()\n"
+            "    print(json.dumps({'result': {'workspace': ws, 'root_pane': pane}}))\n"
+            "elif argv[:2] == ['tab', 'create']:\n"
+            "    n = state['next_id']; state['next_id'] += 1\n"
+            "    ws_id = opt('--workspace'); tab_id = f'{ws_id}:t{n}'; pane_id = f'{ws_id}:p{n}'\n"
+            "    tab = {'tab_id': tab_id, 'workspace_id': ws_id, 'label': opt('--label'), 'pane_count': 1}\n"
+            "    pane = {'pane_id': pane_id, 'tab_id': tab_id, 'workspace_id': ws_id, 'foreground_cwd': opt('--cwd')}\n"
+            "    state['tabs'].append(tab); state['panes'].append(pane); save()\n"
+            "    print(json.dumps({'result': {'tab': tab, 'root_pane': pane}}))\n"
+            "elif argv[:2] == ['pane', 'rename']:\n"
+            "    rest = [a for a in argv[2:] if a != '--']\n"
+            "    for p in state['panes']:\n"
+            "        if p['pane_id'] == rest[0]: p['label'] = rest[1]\n"
+            "    save(); print(json.dumps({'result': {}}))\n"
+            "elif argv[:2] == ['pane', 'run']:\n"
+            "    print(json.dumps({'result': {}}))\n"
+            "else:\n"
+            "    sys.stderr.write(f'unexpected herdr argv: {argv}\\n'); sys.exit(98)\n"
+        )
+        fake.chmod(0o755)
+        self.binary.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"os.execv({str(cli)!r}, [{str(cli)!r}] + sys.argv[1:])\n"
+        )
+        self.binary.chmod(0o755)
+
+        config_path = self.config / "config.toml"
+        config_path.write_text("[projects.multiverse]\nshort = \"mv\"\n")
+
+        def run_cli(*args):
+            env = self.env.copy()
+            env["HERDR_BIN_PATH"] = str(fake)
+            env["MULTIVERSE_ALLOW_TEMP_PROJECTS"] = "1"
+            env["MULTIVERSE_CONFIG"] = str(config_path)
+            env["MULTIVERSE_STATE_DIR"] = str(self.state)
+            env.pop("MULTIVERSE_READ_ONLY", None)
+            return subprocess.run(
+                [str(cli), *args],
+                cwd=self.temp.name,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        def read_calls():
+            if not calls_file.exists():
+                return []
+            return [json.loads(line) for line in calls_file.read_text().splitlines()]
+
+        # 1. Default hub start creates a 'board' tab & 'board' pane running board once (no --watch).
+        r1 = run_cli("start", "multiverse")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn("board tab running", r1.stdout)
+        calls1 = read_calls()
+        self.assertTrue(all(c[:2] != ["plugin", "pane"] for c in calls1), calls1)
+        tab_creates = [c for c in calls1 if c[:2] == ["tab", "create"]]
+        self.assertEqual(len(tab_creates), 1, calls1)
+        self.assertIn("board", tab_creates[0])
+        pane_renames = [c for c in calls1 if c[:2] == ["pane", "rename"]]
+        self.assertEqual(len(pane_renames), 1, calls1)
+        self.assertEqual(pane_renames[0][-1], "board")
+        pane_runs = [c for c in calls1 if c[:2] == ["pane", "run"]]
+        self.assertEqual(len(pane_runs), 1, calls1)
+        self.assertIn("board --all --read-only", pane_runs[0][-1])
+        self.assertNotIn("--watch", pane_runs[0][-1])
+        state = json.loads(state_file.read_text())
+        board_panes = [p for p in state["panes"] if p.get("label") == "board"]
+        self.assertEqual(len(board_panes), 1, state)
+
+        # 2. Second start with live board pane leaves it alone.
+        calls_file.unlink()
+        r2 = run_cli("start", "multiverse")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("board tab already open", r2.stdout)
+        self.assertEqual([c for c in read_calls() if c[:2] == ["tab", "create"]], [])
+
+        # 3. Stale record (pane gone, tab record still present) -> start --dashboard reopens with --watch.
+        state = json.loads(state_file.read_text())
+        state["panes"] = [p for p in state["panes"] if p.get("label") != "board"]
+        state_file.write_text(json.dumps(state))
+        calls_file.unlink()
+        r3 = run_cli("start", "multiverse", "--dashboard")
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertIn("board tab running", r3.stdout)
+        calls3 = read_calls()
+        pane_runs3 = [c for c in calls3 if c[:2] == ["pane", "run"]]
+        self.assertEqual(len(pane_runs3), 1, calls3)
+        self.assertIn("board --all --watch --read-only", pane_runs3[0][-1])
+        pane_renames3 = [c for c in calls3 if c[:2] == ["pane", "rename"]]
+        self.assertEqual(pane_renames3[-1][-1], "board")
+
+        # 4. Config `[board].dashboard_tab = ["multiverse"]` adds --watch without the flag.
+        state = json.loads(state_file.read_text())
+        state["panes"] = [p for p in state["panes"] if p.get("label") != "board"]
+        state_file.write_text(json.dumps(state))
+        config_path.write_text(
+            '[board]\ndashboard_tab = ["multiverse"]\n\n[projects.multiverse]\nshort = "mv"\n'
+        )
+        calls_file.unlink()
+        r4 = run_cli("start", "multiverse")
+        self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+        self.assertIn("board tab running", r4.stdout)
+        pane_runs4 = [c for c in read_calls() if c[:2] == ["pane", "run"]]
+        self.assertEqual(len(pane_runs4), 1)
+        self.assertIn("board --all --watch --read-only", pane_runs4[0][-1])
+
+    def test_one_shot_board_clears_screen_and_fits_real_tty_height(self):
+        cli = REPO / "target/debug/multiverse"
+        if not cli.is_file():
+            self.skipTest("build mv-cli into target/debug to check real tty board height/clear")
+        project = Path(self.temp.name) / "board-proj"
+        history = project / ".multiverse"
+        history.mkdir(parents=True)
+        config_path = self.config / "config.toml"
+        config_path.write_text(f"[projects.sandbox]\npath = {json.dumps(str(project))}\n")
+        seed_env = self.env.copy()
+        seed_env["MULTIVERSE_CONFIG"] = str(config_path)
+        seed_env["MULTIVERSE_STATE_DIR"] = str(self.state)
+        seed_env.pop("MULTIVERSE_READ_ONLY", None)
+        for idx in range(1, 16):
+            added = subprocess.run(
+                [str(cli), "backlog", "add", f"Backlog card {idx:02d}", "--why", "pty height test"],
+                cwd=str(project),
+                env=seed_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(added.returncode, 0, added.stderr)
+
+        fake = Path(self.temp.name) / "fake-herdr-board"
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['agent', 'list']: print(json.dumps({'result': {'agents': []}}))\n"
+            "else: sys.exit(98)\n"
+        )
+        fake.chmod(0o755)
+
+        def run_in_pty(rows, cols, stale_lines):
+            master, slave = pty.openpty()
+            try:
+                fcntl.ioctl(
+                    slave,
+                    termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0),
+                )
+                env = self.env.copy()
+                env["HERDR_BIN_PATH"] = str(fake)
+                env["MULTIVERSE_CONFIG"] = str(config_path)
+                env["MULTIVERSE_STATE_DIR"] = str(self.state)
+                env["TERM"] = "xterm-256color"
+                env["LINES"] = str(stale_lines)
+                env["COLUMNS"] = "180"
+                def attach_tty():
+                    os.setsid()
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+                with subprocess.Popen(
+                    [str(cli), "board", "--all", "--read-only", "--no-reconcile", "--no-color"],
+                    cwd=str(project),
+                    env=env,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=subprocess.PIPE,
+                    preexec_fn=attach_tty,
+                    close_fds=True,
+                ) as proc:
+                    os.close(slave)
+                    slave = -1
+                    chunks = []
+                    while True:
+                        ready, _, _ = select.select([master], [], [], 5.0)
+                        if not ready:
+                            break
+                        try:
+                            data = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                    stderr = proc.stderr.read().decode("utf-8", "replace")
+                    rc = proc.wait(timeout=10)
+                    self.assertEqual(rc, 0, stderr)
+                    return b"".join(chunks).decode("utf-8", "replace")
+            finally:
+                if slave >= 0:
+                    os.close(slave)
+                os.close(master)
+
+        clear_seq = "\x1b[2J\x1b[H"
+        small_out = run_in_pty(rows=26, cols=100, stale_lines=99)
+        self.assertTrue(
+            small_out.startswith(clear_seq),
+            f"expected clear sequence at start, got {small_out[:40]!r}",
+        )
+        small_lines = small_out[len(clear_seq):].replace("\r\n", "\n").splitlines()
+        self.assertLessEqual(len(small_lines) + 1, 26, f"overflowed 26 rows: {len(small_lines)}")
+        self.assertIn("more", small_out, "26-row window should truncate 15 cards")
+
+        large_out = run_in_pty(rows=54, cols=100, stale_lines=20)
+        self.assertTrue(
+            large_out.startswith(clear_seq),
+            f"expected clear sequence at start, got {large_out[:40]!r}",
+        )
+        large_lines = large_out[len(clear_seq):].replace("\r\n", "\n").splitlines()
+        self.assertLessEqual(len(large_lines) + 1, 54, f"overflowed 54 rows: {len(large_lines)}")
+        self.assertGreater(
+            len(large_lines),
+            len(small_lines),
+            f"expected larger window to show more rows ({len(large_lines)} vs {len(small_lines)})",
+        )
+
+        # Piped (non-tty) output stays free of the clear sequence.
+        env = self.env.copy()
+        env["HERDR_BIN_PATH"] = str(fake)
+        env["MULTIVERSE_CONFIG"] = str(config_path)
+        env["MULTIVERSE_STATE_DIR"] = str(self.state)
+        env["TERM"] = "xterm-256color"
+        piped = subprocess.run(
+            [str(cli), "board", "--all", "--read-only", "--no-reconcile", "--no-color"],
+            cwd=str(project),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(piped.returncode, 0, piped.stderr)
+        self.assertFalse(piped.stdout.startswith(clear_seq))
 
 
 def load_tests(loader, tests, _pattern):

@@ -165,6 +165,48 @@ pub trait AccountLookup {
     fn vendor_of_account(&self, raw: &str) -> Option<String>;
     /// `raw` as an account kind: every distinct vendor of that kind.
     fn vendors_of_kind(&self, raw: &str) -> Vec<String>;
+    /// Resolve an account name or short code to its canonical configured
+    /// account name. Defaults to exact account-name matching.
+    fn resolve_account_name(&self, raw: &str) -> Option<String> {
+        self.all_account_names()
+            .into_iter()
+            .find(|name| name == raw)
+    }
+}
+
+/// Resolve explicit `--prefer <seat>` values against configured accounts
+/// (canonical name or short code), refusing unknown seats rather than silently
+/// ignoring a typo.
+pub fn resolve_preferred_seats(
+    raw_seats: &[String],
+    accounts: &dyn AccountLookup,
+) -> Result<Vec<String>, DispatchError> {
+    let mut resolved = Vec::with_capacity(raw_seats.len());
+    for raw in raw_seats {
+        let Some(name) = accounts.resolve_account_name(raw) else {
+            let mut names = accounts.all_account_names();
+            names.sort();
+            names.dedup();
+            return Err(DispatchError::UnknownPreferredSeat {
+                raw: raw.clone(),
+                accounts: names,
+            });
+        };
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+/// Resolve fleet-wide default preferred seats from runtime state, failing open
+/// on stale/removed seats so an old state file never breaks dispatch.
+fn resolve_fleet_preferred_seats(
+    raw_seats: &[String],
+    accounts: &dyn AccountLookup,
+) -> Vec<String> {
+    raw_seats
+        .iter()
+        .filter_map(|raw| accounts.resolve_account_name(raw))
+        .collect()
 }
 
 /// `_resolve_exclude_vendor` (`dispatch.py:1356`): literal vendor, then
@@ -201,27 +243,167 @@ pub fn resolve_exclude_vendor(
     })
 }
 
-/// One project's own routing-log dispatch record, narrowed to the one
-/// field the cross-vendor rule needs.
-#[derive(Debug, Clone)]
+/// One project's own routing-log dispatch record, narrowed to the fields
+/// `--reviewing` resolution and the cross-vendor rule need.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoggedDispatch {
     pub account: Option<String>,
+    /// Recorded `branch=` field (e.g. `multiverse/<owner>` for a writer or
+    /// `--into` / `--from-revise` fix round; `main` or empty for a reader).
+    pub branch: Option<String>,
+    /// Explicit `into=` target field, if present in the routing log.
+    pub into: Option<String>,
+}
+
+impl LoggedDispatch {
+    /// The lane task id this dispatch record adopted, if any and valid:
+    /// `branch=multiverse/<id>` first, falling back to `into=<id>`.
+    /// Non-lane branches (`main`, empty) and invalid task ids return `None`.
+    pub fn adopted_lane_target(&self) -> Option<&str> {
+        let from_branch = self
+            .branch
+            .as_deref()
+            .and_then(|branch| branch.strip_prefix("multiverse/"))
+            .filter(|id| mv_state::paths::is_valid_task_id(id));
+        if from_branch.is_some() {
+            return from_branch;
+        }
+        self.into
+            .as_deref()
+            .filter(|id| mv_state::paths::is_valid_task_id(id))
+    }
 }
 
 /// A project's own routing log, read-only, narrowed to the one lookup the
-/// cross-vendor rule needs (`tasks.read_log`, ported — `mv-state::log`
-/// parses the file, and `mv-state::tasks`'s own `read_log` port joins it
-/// per task). A reviewed task is always looked up in *its own* project's
-/// log, never another project's.
+/// cross-vendor rule and `--reviewing` lane resolution need (`tasks.read_log`,
+/// ported — `mv-state::log` parses the file). A reviewed task is always looked
+/// up in *its own* project's log, never another project's.
 pub trait RoutingLookup {
     /// `project`'s own routing-log entry for `task_id`, or `None` if it
     /// was never dispatched there.
     fn dispatch_for_task(&self, project: &str, task_id: &str) -> Option<LoggedDispatch>;
 }
 
+/// Read-only [`RoutingLookup`] backed directly by one project's
+/// `.multiverse/routing.log` (never creates an index or writes to disk).
+pub struct ProjectLogRouting<'a> {
+    pub project: &'a str,
+    pub root: &'a Path,
+}
+
+impl RoutingLookup for ProjectLogRouting<'_> {
+    fn dispatch_for_task(&self, project: &str, task_id: &str) -> Option<LoggedDispatch> {
+        if project != self.project {
+            return None;
+        }
+        let record = mv_state::log::latest_dispatch_record(self.root, task_id)?;
+        Some(LoggedDispatch {
+            account: record.fields.get("account").cloned(),
+            branch: record.fields.get("branch").cloned(),
+            into: record.fields.get("into").cloned(),
+        })
+    }
+}
+
+/// Result of resolving a `--reviewing <task>` argument through a project's
+/// routing log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedReviewTarget {
+    /// The task id passed to `--reviewing`.
+    pub requested_task_id: String,
+    /// The owning lane task id whose branch (`multiverse/<lane_task_id>`)
+    /// carries the diff and review markers. Equals `requested_task_id` when
+    /// the task owns its own lane or did not adopt another lane.
+    pub lane_task_id: String,
+    /// Every task id visited from `requested_task_id` to `lane_task_id`, in
+    /// order (always begins with `requested_task_id`).
+    pub chain: Vec<String>,
+}
+
+impl ResolvedReviewTarget {
+    /// `true` when `requested_task_id` resolved to a different owning lane
+    /// task id (a fix round dispatched with `--into` / `--from-revise`).
+    pub fn is_adopted(&self) -> bool {
+        self.lane_task_id != self.requested_task_id
+    }
+}
+
+/// Follow a task's routing-log dispatch record (`branch=multiverse/<id>` or
+/// `into=<id>`) to its owning lane task id, resolving multi-round fix chains
+/// while guarding against cycles.
+pub fn resolve_reviewing_lane(
+    project: &str,
+    task_id: &str,
+    routing: &dyn RoutingLookup,
+) -> ResolvedReviewTarget {
+    let mut current = task_id.to_string();
+    let mut chain = vec![current.clone()];
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(current.clone());
+
+    while let Some(logged) = routing.dispatch_for_task(project, &current) {
+        let Some(next) = logged.adopted_lane_target() else {
+            break;
+        };
+        if next == current || !visited.insert(next.to_string()) {
+            break;
+        }
+        current = next.to_string();
+        chain.push(current.clone());
+    }
+
+    ResolvedReviewTarget {
+        requested_task_id: task_id.to_string(),
+        lane_task_id: current,
+        chain,
+    }
+}
+
+/// Resolve `task_id` directly against `project_root/.multiverse/routing.log`.
+pub fn resolve_reviewing_lane_in_root(project_root: &Path, task_id: &str) -> ResolvedReviewTarget {
+    let routing = ProjectLogRouting {
+        project: "",
+        root: project_root,
+    };
+    resolve_reviewing_lane("", task_id, &routing)
+}
+
+/// Format a [`crate::lane_diff::LaneDiffError`] for `--reviewing <task>`.
+/// When `<task>` adopted another lane whose branch is also missing, name both
+/// the requested task and the owning lane task id.
+pub fn format_reviewing_lane_error(
+    target: &ResolvedReviewTarget,
+    err: &crate::lane_diff::LaneDiffError,
+) -> String {
+    if target.is_adopted() {
+        format!(
+            "--reviewing {:?} (owning lane {:?}): {err}",
+            target.requested_task_id, target.lane_task_id
+        )
+    } else {
+        format!("--reviewing {:?}: {err}", target.requested_task_id)
+    }
+}
+
+/// Resolve `--reviewing <task_id>` to its owning lane via
+/// `project_root/.multiverse/routing.log` and diff that lane against its
+/// recorded base or merge base.
+pub fn reviewing_lane_diff(
+    project_root: &Path,
+    task_id: &str,
+    max_lines: u32,
+) -> Result<(ResolvedReviewTarget, crate::lane_diff::LaneDiff), String> {
+    let target = resolve_reviewing_lane_in_root(project_root, task_id);
+    let diff = crate::lane_diff::lane_diff(project_root, &target.lane_task_id, max_lines)
+        .map_err(|err| format_reviewing_lane_error(&target, &err))?;
+    Ok((target, diff))
+}
+
 /// `_author_vendor` (`dispatch.py:1393`): resolve the vendor that produced
 /// `task_id`, by reading `project`'s own routing log for its recorded
-/// account, then resolving that account's current vendor.
+/// account, then resolving that account's current vendor. When `task_id` is a
+/// fix round whose own dispatch record lacks an account, falls back along its
+/// resolved lane adoption chain to the owning lane's author account.
 pub fn author_vendor(
     project: &str,
     task_id: &str,
@@ -234,17 +416,31 @@ pub fn author_vendor(
             project: project.to_string(),
         }
     })?;
-    let account = logged.account.filter(|a| !a.is_empty()).ok_or_else(|| {
-        DispatchError::ReviewedTaskMissingAccount {
-            task_id: task_id.to_string(),
+    if let Some(account) = logged.account.filter(|a| !a.is_empty()) {
+        return accounts.vendor_of_account(&account).ok_or_else(|| {
+            DispatchError::ReviewedTaskAccountGone {
+                task_id: task_id.to_string(),
+                account,
+            }
+        });
+    }
+    let target = resolve_reviewing_lane(project, task_id, routing);
+    for hop in target.chain.iter().skip(1) {
+        let Some(hop_logged) = routing.dispatch_for_task(project, hop) else {
+            continue;
+        };
+        if let Some(account) = hop_logged.account.filter(|a| !a.is_empty()) {
+            return accounts.vendor_of_account(&account).ok_or_else(|| {
+                DispatchError::ReviewedTaskAccountGone {
+                    task_id: hop.clone(),
+                    account,
+                }
+            });
         }
-    })?;
-    accounts
-        .vendor_of_account(&account)
-        .ok_or_else(|| DispatchError::ReviewedTaskAccountGone {
-            task_id: task_id.to_string(),
-            account,
-        })
+    }
+    Err(DispatchError::ReviewedTaskMissingAccount {
+        task_id: task_id.to_string(),
+    })
 }
 
 /// Every vendor excluded for this dispatch, with a human-readable note
@@ -258,7 +454,10 @@ pub struct ExclusionTrail {
     pub notes: Vec<String>,
 }
 
-/// `_author_exclusions` (`dispatch.py:1307-1355`).
+/// `_author_exclusions` (`dispatch.py:1307-1355`). For a fix-round task
+/// dispatched into an existing lane, walks the resolved adoption chain so
+/// every author vendor on that lane is excluded (deduplicated to a single
+/// vendor when the fix round and owning writer used the same vendor).
 pub fn author_exclusions(
     project: &str,
     reviewing: &[String],
@@ -270,12 +469,44 @@ pub fn author_exclusions(
     let mut seen = std::collections::HashSet::new();
 
     for task_id in reviewing {
-        let vendor = author_vendor(project, task_id, routing, accounts)?;
-        if seen.insert(vendor.clone()) {
-            trail.notes.push(format!(
-                "{vendor:?} — author of task {task_id:?} (--reviewing)"
-            ));
-            trail.vendors.push(vendor);
+        if routing.dispatch_for_task(project, task_id).is_none() {
+            return Err(DispatchError::UnknownReviewedTask {
+                task_id: task_id.to_string(),
+                project: project.to_string(),
+            });
+        }
+        let target = resolve_reviewing_lane(project, task_id, routing);
+        let mut found_any = false;
+        for hop in &target.chain {
+            let Some(logged) = routing.dispatch_for_task(project, hop) else {
+                continue;
+            };
+            let Some(account) = logged.account.filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            let vendor = accounts.vendor_of_account(&account).ok_or_else(|| {
+                DispatchError::ReviewedTaskAccountGone {
+                    task_id: hop.clone(),
+                    account,
+                }
+            })?;
+            found_any = true;
+            if seen.insert(vendor.clone()) {
+                let note = if hop == task_id {
+                    format!("{vendor:?} — author of task {task_id:?} (--reviewing)")
+                } else {
+                    format!(
+                        "{vendor:?} — author of lane {hop:?} (adopted by {task_id:?}, --reviewing)"
+                    )
+                };
+                trail.notes.push(note);
+                trail.vendors.push(vendor);
+            }
+        }
+        if !found_any {
+            return Err(DispatchError::ReviewedTaskMissingAccount {
+                task_id: task_id.to_string(),
+            });
         }
     }
     for raw in explicit_exclude_vendor {
@@ -670,6 +901,11 @@ pub struct DispatchRequest<'a> {
     pub reviewing: &'a [String],
     /// Raw `--exclude-vendor` values, unresolved.
     pub explicit_exclude_vendor: &'a [String],
+    /// Raw `--prefer <seat>` values from this dispatch invocation, ordered.
+    /// Overrides `fleet_prefer` when non-empty.
+    pub dispatch_prefer: &'a [String],
+    /// Fleet-wide default preferred seats from runtime state (`accounts prefer`).
+    pub fleet_prefer: &'a [String],
     pub chain: &'a [Seat],
     pub policy: FallbackPolicy,
     pub review_policy: ReviewPolicy,
@@ -715,6 +951,11 @@ pub enum DispatchError {
         accounts: Vec<String>,
         kinds: Vec<String>,
     },
+
+    /// `raw` (from `--prefer`) resolves to no configured account name or short
+    /// code.
+    #[error("{raw:?} is not a known account. Accounts: {accounts:?}.")]
+    UnknownPreferredSeat { raw: String, accounts: Vec<String> },
 
     /// `--reviewing` named a task id with no dispatch recorded in the
     /// given project's routing log.
@@ -1008,6 +1249,12 @@ pub fn plan_dispatch_with_quota(
         accounts,
     )?;
 
+    let resolved_dispatch_prefer = resolve_preferred_seats(req.dispatch_prefer, accounts)?;
+    let resolved_fleet_prefer = resolve_fleet_preferred_seats(req.fleet_prefer, accounts);
+    let preference =
+        selector::resolve_preference(&resolved_dispatch_prefer, &resolved_fleet_prefer);
+    let active_preference = (!preference.is_empty()).then_some(&preference);
+
     let floors = QuotaFloors {
         reviewer_min_quota_percent: if req.role == req.reviewer_role {
             req.review_policy.min_quota_percent
@@ -1044,13 +1291,14 @@ pub fn plan_dispatch_with_quota(
         // A timed-out seat wait reports the whole dispatch's wait (card
         // `20261123-b-853616`), not only the seat-level part of it — the
         // same budget [`DispatchError::CapacityWaitTimedOut`] counts.
-        selector::select_or_wait_with_quota(
+        selector::select_or_wait_with_quota_and_preference(
             &params,
             breaker,
             chain_source,
             opts,
             Instant::now,
             quota,
+            active_preference,
         )
         .map_err(|err| match err {
             WaitError::TimedOut { error, waited_secs } => {
@@ -1062,12 +1310,13 @@ pub fn plan_dispatch_with_quota(
             other => DispatchError::Wait(other),
         })
     } else {
-        Ok(selector::select_with_quota(
+        Ok(selector::select_with_quota_and_preference(
             req.chain,
             &params,
             breaker,
             now,
             quota().as_ref(),
+            active_preference,
         )?)
     }
 }
@@ -1308,7 +1557,10 @@ mod tests {
         let routing = FakeRouting {
             entries: HashMap::from([(
                 ("example".to_string(), "t1".to_string()),
-                LoggedDispatch { account: None },
+                LoggedDispatch {
+                    account: None,
+                    ..Default::default()
+                },
             )]),
         };
         let err = author_vendor("example", "t1", &routing, &accounts).unwrap_err();
@@ -1326,6 +1578,7 @@ mod tests {
                 ("example".to_string(), "t1".to_string()),
                 LoggedDispatch {
                     account: Some("deleted-account".to_string()),
+                    ..Default::default()
                 },
             )]),
         };
@@ -1341,6 +1594,7 @@ mod tests {
                 ("other-project".to_string(), "t1".to_string()),
                 LoggedDispatch {
                     account: Some("claude-personal".to_string()),
+                    ..Default::default()
                 },
             )]),
         };
@@ -1356,6 +1610,7 @@ mod tests {
                 ("example".to_string(), "t1".to_string()),
                 LoggedDispatch {
                     account: Some("claude-personal".to_string()),
+                    ..Default::default()
                 },
             )]),
         };
@@ -1374,6 +1629,7 @@ mod tests {
                 ("example".to_string(), "t1".to_string()),
                 LoggedDispatch {
                     account: Some("claude-personal".to_string()),
+                    ..Default::default()
                 },
             )]),
         };
@@ -1787,6 +2043,8 @@ mod tests {
             task_len_chars: 10,
             reviewing: &[],
             explicit_exclude_vendor: &[],
+            dispatch_prefer: &[],
+            fleet_prefer: &[],
             chain: &chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -1988,6 +2246,8 @@ mod tests {
             task_len_chars: 10,
             reviewing: &[],
             explicit_exclude_vendor: &[],
+            dispatch_prefer: &[],
+            fleet_prefer: &[],
             chain: &chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -2033,6 +2293,8 @@ mod tests {
             task_len_chars: 10,
             reviewing: &[],
             explicit_exclude_vendor: &[],
+            dispatch_prefer: &[],
+            fleet_prefer: &[],
             chain: &chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -2081,6 +2343,8 @@ mod tests {
             task_len_chars: 10,
             reviewing: &[],
             explicit_exclude_vendor: &[],
+            dispatch_prefer: &[],
+            fleet_prefer: &[],
             chain: &chain,
             policy: FallbackPolicy::Queue,
             review_policy: ReviewPolicy::default(),
@@ -2261,6 +2525,8 @@ mod tests {
             task_len_chars: 10,
             reviewing: &[],
             explicit_exclude_vendor: &[],
+            dispatch_prefer: &[],
+            fleet_prefer: &[],
             chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -2585,5 +2851,381 @@ mod tests {
                 .ends_with(" (gave up after waiting 40s with --wait-for-seat)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn plan_dispatch_applies_fleet_prefer_and_lets_dispatch_prefer_override_it() {
+        let chain = [plain_seat("claude-personal"), plain_seat("codex-work")];
+        let accounts = fake_accounts();
+        let routing = FakeRouting {
+            entries: HashMap::new(),
+        };
+        let budget = FakeBudget(0);
+        let halt = FakeHalt(Ok(None));
+
+        let fleet = vec!["codex-work".to_string()];
+        let mut req = base_wait_req(&chain, false, true);
+        req.fleet_prefer = &fleet;
+        let sel_fleet = plan_dispatch(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut || capacity(),
+            &mut || chain.to_vec(),
+            &halt,
+            &AlwaysOpenBreaker,
+            &mut selector::RealSleeper,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(sel_fleet.seat.name, "codex-work");
+        assert_eq!(sel_fleet.outcome(), "preferred");
+
+        let flag = vec!["claude-personal".to_string()];
+        req.dispatch_prefer = &flag;
+        let sel_flag = plan_dispatch(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut || capacity(),
+            &mut || chain.to_vec(),
+            &halt,
+            &AlwaysOpenBreaker,
+            &mut selector::RealSleeper,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(sel_flag.seat.name, "claude-personal");
+        assert_eq!(sel_flag.outcome(), "preferred");
+        assert_eq!(
+            sel_flag.preference.as_ref().and_then(|p| p.source),
+            Some(selector::PreferenceSource::DispatchFlag)
+        );
+    }
+
+    #[test]
+    fn plan_dispatch_refuses_unknown_explicit_prefer_but_fails_open_on_stale_fleet_prefer() {
+        let chain = [plain_seat("claude-personal"), plain_seat("codex-work")];
+        let accounts = fake_accounts();
+        let routing = FakeRouting {
+            entries: HashMap::new(),
+        };
+        let budget = FakeBudget(0);
+        let halt = FakeHalt(Ok(None));
+
+        let stale_fleet = vec!["deleted-seat".to_string()];
+        let mut req = base_wait_req(&chain, false, true);
+        req.fleet_prefer = &stale_fleet;
+        let sel = plan_dispatch(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut || capacity(),
+            &mut || chain.to_vec(),
+            &halt,
+            &AlwaysOpenBreaker,
+            &mut selector::RealSleeper,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(sel.seat.name, "claude-personal");
+        assert_eq!(sel.outcome(), "chain-primary");
+
+        let bad_flag = vec!["no-such-seat".to_string()];
+        req.dispatch_prefer = &bad_flag;
+        let err = plan_dispatch(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut || capacity(),
+            &mut || chain.to_vec(),
+            &halt,
+            &AlwaysOpenBreaker,
+            &mut selector::RealSleeper,
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DispatchError::UnknownPreferredSeat { .. }));
+    }
+
+    // --- card 20261204-b-8ac789: --reviewing fix-round lane resolution ---
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed in {dir:?}");
+    }
+
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q", "-b", "main"]);
+        git_ok(dir.path(), &["config", "user.email", "t@example.invalid"]);
+        git_ok(dir.path(), &["config", "user.name", "Test"]);
+        git_ok(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "initial"]);
+        dir
+    }
+
+    /// Card `20261204-b-8ac789`: `--reviewing` resolves a fix-round task
+    /// (single `--into` / `--from-revise` hop or a two-round chain) through
+    /// the project's routing log to the owning lane, producing the exact same
+    /// lane diff against the merge base and the same excluded author vendor.
+    ///
+    /// Revert check: reverting [`resolve_reviewing_lane`] so it returns
+    /// `task_id` unchanged makes `reviewing_lane_diff` for `fix1` and `fix2`
+    /// fail with `has no branch to diff against` (explicitly confirmed by the
+    /// raw `crate::lane_diff::lane_diff` assertion below).
+    #[test]
+    fn reviewing_fix_round_and_chain_resolve_to_owning_lane_diff_and_same_author_vendor() {
+        let repo = init_temp_repo();
+        let orig = "20261204-builder-aaa111";
+        let fix1 = "20261204-builder-bbb222";
+        let fix2_branch = "20261204-builder-ccc333";
+        let fix2_into = "20261204-builder-ddd444";
+        let unknown = "20261204-builder-ffffff";
+
+        // Branch the original writer's lane without recording refs/multiverse/base
+        // so diffing exercises merge-base resolution even after `main` advances.
+        let branch = format!("multiverse/{orig}");
+        git_ok(repo.path(), &["checkout", "-q", "-b", &branch]);
+        std::fs::write(repo.path().join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        git_ok(repo.path(), &["add", "."]);
+        git_ok(repo.path(), &["commit", "-q", "-m", "orig work"]);
+        std::fs::write(
+            repo.path().join("lib.rs"),
+            "pub fn v1() {}\npub fn fix1() {}\n",
+        )
+        .unwrap();
+        git_ok(repo.path(), &["add", "."]);
+        git_ok(repo.path(), &["commit", "-q", "-m", "fix round 1"]);
+        git_ok(repo.path(), &["checkout", "-q", "main"]);
+        std::fs::write(repo.path().join("main_only.txt"), "later\n").unwrap();
+        git_ok(repo.path(), &["add", "."]);
+        git_ok(repo.path(), &["commit", "-q", "-m", "advance main"]);
+
+        std::fs::create_dir_all(repo.path().join(".multiverse")).unwrap();
+        std::fs::write(
+            repo.path().join(".multiverse/routing.log"),
+            format!(
+                "2026-12-04T00:00:00Z\tevent=dispatch\ttask={orig}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
+                 2026-12-04T01:00:00Z\tevent=dispatch\ttask={fix1}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
+                 2026-12-04T02:00:00Z\tevent=dispatch\ttask={fix2_branch}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{fix1}\n\
+                 2026-12-04T03:00:00Z\tevent=dispatch\ttask={fix2_into}\tproject=example\trole=builder\taccount=claude-personal\tbranch=\tinto={fix1}\n"
+            ),
+        )
+        .unwrap();
+
+        let accounts = fake_accounts();
+        let routing = ProjectLogRouting {
+            project: "example",
+            root: repo.path(),
+        };
+
+        // 1. Original writer: unchanged lane diff and author vendor.
+        let (orig_target, orig_diff) = reviewing_lane_diff(repo.path(), orig, 1500).unwrap();
+        assert_eq!(orig_target.lane_task_id, orig);
+        assert!(!orig_target.is_adopted());
+        assert_eq!(orig_diff.touched_files, vec!["lib.rs".to_string()]);
+        assert!(orig_diff.body_text.contains("+pub fn fix1() {}"));
+        assert!(!orig_diff.body_text.contains("main_only"));
+        let orig_exclusions =
+            author_exclusions("example", &[orig.to_string()], &[], &routing, &accounts).unwrap();
+        assert_eq!(orig_exclusions.vendors, vec!["claude".to_string()]);
+
+        // 2. Fix round (--into / --from-revise): same lane diff and same excluded author vendor.
+        let (fix1_target, fix1_diff) = reviewing_lane_diff(repo.path(), fix1, 1500).unwrap();
+        assert_eq!(fix1_target.lane_task_id, orig);
+        assert!(fix1_target.is_adopted());
+        assert_eq!(fix1_diff, orig_diff);
+        let fix1_exclusions =
+            author_exclusions("example", &[fix1.to_string()], &[], &routing, &accounts).unwrap();
+        assert_eq!(fix1_exclusions.vendors, orig_exclusions.vendors);
+
+        // 3. Chain of two fix rounds (via `branch=` and via `into=`): resolves to `orig`.
+        let (fix2_target, fix2_diff) = reviewing_lane_diff(repo.path(), fix2_branch, 1500).unwrap();
+        assert_eq!(
+            fix2_target.chain,
+            vec![fix2_branch.to_string(), fix1.to_string(), orig.to_string()]
+        );
+        assert_eq!(fix2_target.lane_task_id, orig);
+        assert_eq!(fix2_diff, orig_diff);
+        let fix2_exclusions = author_exclusions(
+            "example",
+            &[fix2_branch.to_string()],
+            &[],
+            &routing,
+            &accounts,
+        )
+        .unwrap();
+        assert_eq!(fix2_exclusions.vendors, orig_exclusions.vendors);
+
+        let (fix2_into_target, fix2_into_diff) =
+            reviewing_lane_diff(repo.path(), fix2_into, 1500).unwrap();
+        assert_eq!(
+            fix2_into_target.chain,
+            vec![fix2_into.to_string(), fix1.to_string(), orig.to_string()]
+        );
+        assert_eq!(fix2_into_target.lane_task_id, orig);
+        assert_eq!(fix2_into_diff, orig_diff);
+
+        // 4. Unknown task: clear error from both author lookup and lane diff.
+        let unknown_vendor_err =
+            author_exclusions("example", &[unknown.to_string()], &[], &routing, &accounts)
+                .unwrap_err();
+        assert!(matches!(
+            unknown_vendor_err,
+            DispatchError::UnknownReviewedTask { ref task_id, .. } if task_id == unknown
+        ));
+        let unknown_diff_err = reviewing_lane_diff(repo.path(), unknown, 1500).unwrap_err();
+        assert!(
+            unknown_diff_err.contains(unknown)
+                && unknown_diff_err.contains("has no branch to diff against"),
+            "{unknown_diff_err}"
+        );
+
+        // 5. Revert check: without fix-round resolution, raw `lane_diff` on `fix1`
+        //    refuses with `NoLaneDiff` ("has no branch to diff against").
+        let raw_err = crate::lane_diff::lane_diff(repo.path(), fix1, 1500).unwrap_err();
+        assert_eq!(
+            raw_err,
+            crate::lane_diff::LaneDiffError::NoLaneDiff {
+                task_id: fix1.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn reviewing_fix_round_with_no_lane_names_owning_task_in_error() {
+        let repo = init_temp_repo();
+        let orig = "20261204-builder-aaa111";
+        let fix1 = "20261204-builder-bbb222";
+        let scout = "20261204-scout-ccc333";
+
+        std::fs::create_dir_all(repo.path().join(".multiverse")).unwrap();
+        std::fs::write(
+            repo.path().join(".multiverse/routing.log"),
+            format!(
+                "2026-12-04T00:00:00Z\tevent=dispatch\ttask={orig}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
+                 2026-12-04T01:00:00Z\tevent=dispatch\ttask={fix1}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
+                 2026-12-04T02:00:00Z\tevent=dispatch\ttask={scout}\tproject=example\trole=scout\taccount=claude-personal\tbranch=main\n"
+            ),
+        )
+        .unwrap();
+
+        let err = reviewing_lane_diff(repo.path(), fix1, 1500).unwrap_err();
+        assert!(
+            err.contains(fix1)
+                && err.contains(&format!("owning lane {orig:?}"))
+                && err.contains("has no branch to diff against"),
+            "{err}"
+        );
+
+        let scout_err = reviewing_lane_diff(repo.path(), scout, 1500).unwrap_err();
+        assert!(
+            scout_err.contains(scout)
+                && !scout_err.contains("owning lane")
+                && scout_err.contains("has no branch to diff against"),
+            "{scout_err}"
+        );
+    }
+
+    #[test]
+    fn reviewing_fix_round_handles_cycles_cross_vendor_chains_and_missing_fix_account() {
+        let accounts = fake_accounts();
+        let orig = "20261204-builder-aaa111";
+        let fix_cross = "20261204-builder-bbb222";
+        let fix_no_acct = "20261204-builder-ccc333";
+        let cyc_a = "20261204-builder-ddd444";
+        let cyc_b = "20261204-builder-eee555";
+
+        let routing = FakeRouting {
+            entries: HashMap::from([
+                (
+                    ("example".to_string(), orig.to_string()),
+                    LoggedDispatch {
+                        account: Some("claude-personal".to_string()),
+                        branch: Some(format!("multiverse/{orig}")),
+                        into: None,
+                    },
+                ),
+                (
+                    ("example".to_string(), fix_cross.to_string()),
+                    LoggedDispatch {
+                        account: Some("codex-work".to_string()),
+                        branch: Some(format!("multiverse/{orig}")),
+                        into: None,
+                    },
+                ),
+                (
+                    ("example".to_string(), fix_no_acct.to_string()),
+                    LoggedDispatch {
+                        account: None,
+                        branch: Some(format!("multiverse/{orig}")),
+                        into: None,
+                    },
+                ),
+                (
+                    ("example".to_string(), cyc_a.to_string()),
+                    LoggedDispatch {
+                        account: Some("claude-personal".to_string()),
+                        branch: Some(format!("multiverse/{cyc_b}")),
+                        into: None,
+                    },
+                ),
+                (
+                    ("example".to_string(), cyc_b.to_string()),
+                    LoggedDispatch {
+                        account: Some("claude-personal".to_string()),
+                        branch: Some(format!("multiverse/{cyc_a}")),
+                        into: None,
+                    },
+                ),
+            ]),
+        };
+
+        // Cross-vendor fix round excludes both the fix-round vendor and the owning lane vendor.
+        let mut cross_vendors = author_exclusions(
+            "example",
+            &[fix_cross.to_string()],
+            &[],
+            &routing,
+            &accounts,
+        )
+        .unwrap()
+        .vendors;
+        cross_vendors.sort();
+        assert_eq!(
+            cross_vendors,
+            vec!["chatgpt".to_string(), "claude".to_string()]
+        );
+
+        // Fix round without an account falls back to its owning lane's author vendor.
+        let fallback = author_exclusions(
+            "example",
+            &[fix_no_acct.to_string()],
+            &[],
+            &routing,
+            &accounts,
+        )
+        .unwrap();
+        assert_eq!(fallback.vendors, vec!["claude".to_string()]);
+        assert_eq!(
+            author_vendor("example", fix_no_acct, &routing, &accounts).unwrap(),
+            "claude"
+        );
+
+        // Cycles terminate safely.
+        let cyc = resolve_reviewing_lane("example", cyc_a, &routing);
+        assert_eq!(cyc.chain, vec![cyc_a.to_string(), cyc_b.to_string()]);
     }
 }

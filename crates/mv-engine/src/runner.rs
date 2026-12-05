@@ -3001,6 +3001,53 @@ fn capture_failed_to_start_evidence(
     }
 }
 
+const FAILED_START_PANE_FILE: &str = "failed-start-pane.txt";
+
+/// Save the pane's visible text into `<task_dir>/failed-start-pane.txt`
+/// before failure teardown can close the pane (card `20261204-b-693616`).
+/// Best effort like [`capture_failed_to_start_evidence`]: failures warn via
+/// `store.warn` and never replace the dispatch error. Checks each directory
+/// component with `symlink_metadata`, writes atomically (`0600`), and scrubs
+/// secrets via [`mv_core::redact::redact_text`].
+fn write_failed_start_pane(
+    store: &mut impl DispatchStore,
+    launch: &PreparedLaunch,
+    visible_text: &str,
+) {
+    let state = launch.cwd.join(".multiverse");
+    let tasks = state.join("tasks");
+    let directory = task_dir(launch);
+    for path in [&state, &tasks, &directory] {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => {
+                        store.warn(&format!("{} is not a real directory", path.display()));
+                        return;
+                    }
+                    Err(error) => {
+                        store.warn(&format!("could not stat {}: {error}", path.display()));
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                store.warn(&format!("could not create {}: {error}", path.display()));
+                return;
+            }
+        }
+    }
+    let path = directory.join(FAILED_START_PANE_FILE);
+    let redacted = mv_core::redact::redact_text(visible_text);
+    if let Err(error) = mv_core::atomic::write_atomic(&path, redacted.as_bytes()) {
+        store.warn(&format!(
+            "could not write failed-start pane capture: {error}"
+        ));
+    }
+}
+
 fn finalize_dispatch_attempt<T>(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -3041,12 +3088,35 @@ fn finalize_dispatch_attempt<T>(
         // failed — see the `record_failed_to_start_reason` call below.
         let mut parked_on_trust_dialog = false;
         if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
-            if let Some(text) = read_for_classification(herdr, pane) {
+            let visible_read = checked(
+                herdr,
+                argv::pane_read(pane, Some("visible"), None),
+                COMMAND_TIMEOUT,
+            );
+            let visible_text = match &visible_read {
+                Ok(result) if !result.stdout.trim().is_empty() => Some(result.stdout.as_str()),
+                _ => None,
+            };
+            if let Some(text) = visible_text {
                 parked_on_trust_dialog =
-                    is_trust_dialog(error) && attention_reason(&text) == Some(TRUST_DIALOG);
+                    is_trust_dialog(error) && attention_reason(text) == Some(TRUST_DIALOG);
+            }
+            // Card `20261204-b-693616`: save the pane's visible text into the
+            // task directory before any failure teardown (including a breaker
+            // trip or `keep_pane_on_failure == false`) can close the pane.
+            if !parked_on_trust_dialog {
+                match &visible_read {
+                    Ok(result) => write_failed_start_pane(store, launch, &result.stdout),
+                    Err(read_error) => store.warn(&format!(
+                        "could not read pane {pane} before close for task {:?}: {read_error}",
+                        launch.task_id
+                    )),
+                }
+            }
+            if let Some(text) = visible_text {
                 let now = OffsetDateTime::now_utc();
-                if let Some(verdict) = limits::classify(&text, &launch.kind, Some(now)) {
-                    match store.trip_breaker(launch, &verdict, &text, now) {
+                if let Some(verdict) = limits::classify(text, &launch.kind, Some(now)) {
+                    match store.trip_breaker(launch, &verdict, text, now) {
                         Ok(tripped) => breaker_tripped = tripped,
                         Err(cleanup) => store.warn(&format!(
                             "could not trip breaker for task {:?}: {cleanup}",
@@ -3612,6 +3682,12 @@ mod tests {
         /// changing pane text or agent state — the brief never reached
         /// Antigravity's TUI (card `20261204-b-5c4414`).
         drop_prompts: usize,
+        /// Optional path to read at the exact moment `pane close` is called
+        /// (card `20261204-b-693616`), proving a capture exists on disk
+        /// before the pane is closed.
+        observe_on_pane_close: Option<PathBuf>,
+        /// Contents of `observe_on_pane_close` observed on each `pane close`.
+        seen_at_pane_close: Vec<Option<String>>,
     }
     impl Fake {
         fn edit(&self, change: impl FnOnce(&mut Value)) {
@@ -3752,6 +3828,11 @@ mod tests {
                 );
             }
             self.calls.push(command.clone());
+            if command.argv[1] == "pane" && action == "close" {
+                if let Some(path) = &self.observe_on_pane_close {
+                    self.seen_at_pane_close.push(fs::read_to_string(path).ok());
+                }
+            }
             if command.argv[1] == "agent"
                 && action == "list"
                 && self.command_route
@@ -4608,6 +4689,8 @@ mod tests {
             gets_since_prompt: 0,
             agy_ready_after_reads: None,
             drop_prompts: 0,
+            observe_on_pane_close: None,
+            seen_at_pane_close: Vec::new(),
         };
         (sandbox, store, fake)
     }
@@ -6788,6 +6871,179 @@ mod tests {
             "trust-dialog warning must name the worktree {worktree:?}: {:?}",
             store.warnings
         );
+    }
+
+    #[test]
+    fn not_ready_timeout_saves_visible_pane_text_to_task_dir_before_close_for_every_vendor() {
+        // Card `20261204-b-693616`: on any failed-to-start (not-ready-timeout),
+        // the pane's visible text is written to `<task_dir>/failed-start-pane.txt`
+        // BEFORE `pane close`, for every vendor — including the Antigravity
+        // shared-checkout read-only (Seer) case where `wait_agy_interactive_ready`
+        // times out on an unrecognized startup screen.
+        let secret_banner = "Starting workspace...\nAuthorization: Bearer sk-1234567890abcdef1234567890abcdef\nstill loading\n";
+        for vendor in ["codex", "claude", "grok", "antigravity"] {
+            let (_sandbox, mut store, mut fake) = match vendor {
+                "grok" => grok_fixture(),
+                "antigravity" => {
+                    let (sandbox, mut store, fake) = agy_fixture();
+                    // Read-only Seer runs in the shared project checkout, not a lane worktree.
+                    store.launch.role = "seer".into();
+                    store.launch.cwd = store.launch.project_root.clone();
+                    (sandbox, store, fake)
+                }
+                _ => fixture(),
+            };
+            if vendor == "claude" {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("CACHE=1 test-wrapper".into());
+                store.launch.native_args =
+                    argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+                fake.command_route = true;
+            }
+            store.keep_on_failure = false;
+            fake.banner = Some(secret_banner);
+            if vendor != "antigravity" {
+                // Non-agy kinds time out in `wait_ready` when Herdr stays `working`.
+                fake.never_ready = true;
+            }
+            // For `antigravity`, leave Herdr `idle` so `wait_ready` passes and
+            // `wait_agy_interactive_ready` times out on the unrecognized screen.
+            let capture_path = task_dir(&store.launch).join(FAILED_START_PANE_FILE);
+            fake.observe_on_pane_close = Some(capture_path.clone());
+
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("did not become readable and ready"),
+                "{vendor}: {error}"
+            );
+            assert_eq!(store.failed_to_start.len(), 1, "{vendor}");
+            assert_eq!(store.failed_to_start[0].2, "not-ready-timeout", "{vendor}");
+            assert_eq!(fake.called("pane", "close").len(), 1, "{vendor}");
+            assert_eq!(
+                fake.panes(),
+                mv_herdr::shapes::Shape::Pane.records().len(),
+                "{vendor}: pane must be closed after capture"
+            );
+            assert_eq!(
+                fake.seen_at_pane_close.len(),
+                1,
+                "{vendor}: must observe capture file at pane close"
+            );
+            let seen_before_close = fake.seen_at_pane_close[0]
+                .as_deref()
+                .unwrap_or_else(|| panic!("{vendor}: failed-start-pane.txt missing before close"));
+            assert!(
+                seen_before_close.contains("Starting workspace..."),
+                "{vendor}: {seen_before_close}"
+            );
+            assert!(
+                seen_before_close.contains("still loading"),
+                "{vendor}: {seen_before_close}"
+            );
+            assert!(
+                !seen_before_close.contains("sk-1234567890abcdef1234567890abcdef"),
+                "{vendor}: secrets must be redacted before writing to disk"
+            );
+
+            let mode = fs::symlink_metadata(&capture_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{vendor}: failed-start-pane.txt must be 0600");
+            assert_eq!(
+                fs::read_to_string(&capture_path).unwrap(),
+                seen_before_close,
+                "{vendor}: on-disk capture must match what existed before close"
+            );
+        }
+    }
+
+    #[test]
+    fn not_ready_timeout_saves_failed_start_pane_before_breaker_closes_pane() {
+        // Even when a non-interactive exhaustion verdict trips the breaker and
+        // closes the pane unconditionally (`keep_on_failure == true`), the task
+        // dir capture must be written before `pane close`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        fake.banner = Some(CODEX_ROLLING);
+        let capture_path = task_dir(&store.launch).join(FAILED_START_PANE_FILE);
+        fake.observe_on_pane_close = Some(capture_path.clone());
+
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("did not become readable and ready"));
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        let seen = fake.seen_at_pane_close[0]
+            .as_deref()
+            .expect("failed-start-pane.txt must exist before breaker closes the pane");
+        assert!(
+            seen.contains("429") || seen.contains("Too Many Requests"),
+            "{seen}"
+        );
+    }
+
+    #[test]
+    fn failed_start_pane_does_not_follow_symlinks() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let outside = Sandbox::new();
+        let sentinel = outside.0.join("sentinel.txt");
+        fs::write(&sentinel, "untouched").unwrap();
+
+        let dir = task_dir(&store.launch);
+        fs::create_dir_all(&dir).unwrap();
+        let capture_path = dir.join(FAILED_START_PANE_FILE);
+        std::os::unix::fs::symlink(&sentinel, &capture_path).unwrap();
+
+        let launch = store.launch.clone();
+        write_failed_start_pane(&mut store, &launch, "pane output\n");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert!(!fs::symlink_metadata(&capture_path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&capture_path).unwrap(), "pane output\n");
+        let mode = fs::symlink_metadata(&capture_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // A symlinked task directory is refused with a warning and nothing written outside.
+        let (_sandbox2, mut store2, _fake2) = fixture();
+        let outside2 = Sandbox::new();
+        let tasks = store2.launch.cwd.join(".multiverse/tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        std::os::unix::fs::symlink(&outside2.0, tasks.join(&store2.launch.task_id)).unwrap();
+        let launch2 = store2.launch.clone();
+        write_failed_start_pane(&mut store2, &launch2, "pane output\n");
+        assert!(fs::read_dir(&outside2.0).unwrap().next().is_none());
+        assert!(store2
+            .warnings
+            .iter()
+            .any(|w| w.contains("not a real directory")));
+        let _ = &mut fake;
+    }
+
+    #[test]
+    fn an_agy_shared_checkout_seer_dispatch_passes_readiness_without_modifying_settings() {
+        // Shared-checkout read-only role (Seer) on Antigravity: the readiness
+        // probe has no lane-worktree-only marker and passes against `AGY_IDLE`,
+        // while `ensure_agy_trust` obeys the own-lane-only pre-trust rule and
+        // leaves `settings.json` untouched.
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        store.launch.role = "seer".into();
+        store.launch.cwd = store.launch.project_root.clone();
+        let root = fs::canonicalize(&store.launch.project_root).unwrap();
+        let (path, before) = seed_agy_settings(&sandbox, json!([root]));
+
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
     }
 
     #[test]

@@ -25,6 +25,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// A chain entry's static/observed state, as far as selection needs to
@@ -869,6 +870,137 @@ fn should_stop(policy: FallbackPolicy, skip: &Skip, degrade_once_spent: &mut boo
     }
 }
 
+/// Where an active dispatch seat preference came from, for ACCOUNT SELECTION
+/// outcome and reason logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferenceSource {
+    /// Per-dispatch `--prefer <seat>` flag(s).
+    DispatchFlag,
+    /// Fleet-wide default stored in `HERDR_PLUGIN_STATE_DIR` via
+    /// `accounts prefer <seat>...`.
+    FleetDefault,
+}
+
+impl PreferenceSource {
+    /// Human-readable label included in selection reasons and dry-run blocks.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DispatchFlag => "--prefer",
+            Self::FleetDefault => "fleet preference",
+        }
+    }
+}
+
+/// Ordered seat preference resolved for a selection run. Deduplicated while
+/// preserving first-seen order; empty `seats` means no preference is active.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeatPreference {
+    pub seats: Vec<String>,
+    pub source: Option<PreferenceSource>,
+}
+
+impl SeatPreference {
+    pub fn is_empty(&self) -> bool {
+        self.seats.is_empty()
+    }
+}
+
+/// Resolve the effective seat preference for a dispatch: explicit `--prefer`
+/// flags override the fleet default (`accounts prefer`). Duplicates are dropped
+/// while preserving first-seen order, and blank entries are ignored.
+pub fn resolve_preference(dispatch_prefer: &[String], fleet_prefer: &[String]) -> SeatPreference {
+    let dedup = |list: &[String]| -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for raw in list {
+            let name = raw.trim();
+            if !name.is_empty() && seen.insert(name.to_string()) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    };
+    let from_flag = dedup(dispatch_prefer);
+    if !from_flag.is_empty() {
+        return SeatPreference {
+            seats: from_flag,
+            source: Some(PreferenceSource::DispatchFlag),
+        };
+    }
+    let from_fleet = dedup(fleet_prefer);
+    if !from_fleet.is_empty() {
+        return SeatPreference {
+            seats: from_fleet,
+            source: Some(PreferenceSource::FleetDefault),
+        };
+    }
+    SeatPreference::default()
+}
+
+/// Fleet-wide ordered seat preference file stored in `HERDR_PLUGIN_STATE_DIR`
+/// by `accounts prefer <seat>...` / cleared by `accounts prefer --clear`.
+pub const FLEET_PREFER_FILENAME: &str = "fleet-prefer.json";
+const FLEET_PREFER_LOCK_FILENAME: &str = "fleet-prefer.lock";
+
+/// Path to the fleet-wide ordered seat preference file inside `state_dir`.
+pub fn fleet_prefer_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(FLEET_PREFER_FILENAME)
+}
+
+/// Load the fleet-wide ordered seat preference from `state_dir`. Missing or
+/// corrupt files fail open to an empty list so dispatch is never blocked.
+pub fn load_fleet_prefer(state_dir: &Path) -> Vec<String> {
+    let path = fleet_prefer_path(state_dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(raw) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    resolve_preference(&[], &raw).seats
+}
+
+/// Atomically persist the fleet-wide ordered seat preference in `state_dir`
+/// under a lock. Passing an empty list clears the file.
+pub fn save_fleet_prefer(state_dir: &Path, seats: &[String]) -> Result<(), String> {
+    let normalized = resolve_preference(&[], seats).seats;
+    if normalized.is_empty() {
+        return clear_fleet_prefer(state_dir);
+    }
+    let lock_path = state_dir.join(FLEET_PREFER_LOCK_FILENAME);
+    let _lock = mv_core::lock::acquire(
+        &lock_path,
+        "fleet-prefer",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+    )
+    .map_err(|e| format!("failed to lock {}: {e}", lock_path.display()))?;
+    let path = fleet_prefer_path(state_dir);
+    let bytes = serde_json::to_vec_pretty(&normalized).expect("Vec<String> always serializes");
+    mv_core::atomic::write_atomic(&path, &bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Remove the fleet-wide ordered seat preference file in `state_dir`.
+pub fn clear_fleet_prefer(state_dir: &Path) -> Result<(), String> {
+    let path = fleet_prefer_path(state_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let lock_path = state_dir.join(FLEET_PREFER_LOCK_FILENAME);
+    let _lock = mv_core::lock::acquire(
+        &lock_path,
+        "fleet-prefer",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+    )
+    .map_err(|e| format!("failed to lock {}: {e}", lock_path.display()))?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to remove {}: {e}", path.display())),
+    }
+}
+
 /// A successful selection: the chosen seat, every entry skipped to reach
 /// it, and (when the chosen seat's pool was half-open) the trial token
 /// claimed on its behalf.
@@ -879,6 +1011,11 @@ pub struct Selection {
     pub trial_token: Option<String>,
     /// Pacing decisions included in dispatch output and the routing reason.
     pub quota_notes: Vec<String>,
+    /// Active seat preference that applied to this selection, if any.
+    pub preference: Option<SeatPreference>,
+    /// Whether the chosen seat came directly from the active preference list
+    /// rather than falling through to the unpreferred chain.
+    pub selected_via_preference: bool,
 }
 
 impl Selection {
@@ -886,6 +1023,87 @@ impl Selection {
     /// as opposed to landing on the chain's first entry.
     pub fn is_fallback(&self) -> bool {
         !self.skipped.is_empty()
+    }
+
+    /// Routing-log / ACCOUNT SELECTION `outcome` label for this selection.
+    pub fn outcome(&self) -> &'static str {
+        if self.selected_via_preference {
+            if self.skipped.is_empty() {
+                "preferred"
+            } else {
+                "preferred-fallback"
+            }
+        } else if self.is_fallback() {
+            "chain-fallback"
+        } else {
+            "chain-primary"
+        }
+    }
+
+    /// Human-readable selection reason for ACCOUNT SELECTION and the routing
+    /// log, combining preference source, skipped seats, and quota headroom.
+    pub fn describe_reason(&self, role_display: &str, project_name: &str) -> String {
+        let skipped_summary = || {
+            self.skipped
+                .iter()
+                .map(|s| format!("{} ({})", s.seat, s.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let active_pref = self.preference.as_ref().filter(|p| !p.is_empty());
+        let reason = match active_pref {
+            Some(pref) => {
+                let source = pref
+                    .source
+                    .map(PreferenceSource::label)
+                    .unwrap_or("preference");
+                let list = pref.seats.join(" → ");
+                if self.selected_via_preference {
+                    if self.skipped.is_empty() {
+                        format!(
+                            "selected via {source} ({list}) in {role_display} chain for {project_name}"
+                        )
+                    } else {
+                        format!(
+                            "selected via {source} ({list}) in {role_display} chain for {project_name}; skipped {}",
+                            skipped_summary()
+                        )
+                    }
+                } else if !self.skipped.is_empty() {
+                    format!(
+                        "entry {} in {role_display} chain for {project_name} (after {source} {list}); skipped {}",
+                        self.skipped.len() + 1,
+                        skipped_summary()
+                    )
+                } else if !self.quota_notes.is_empty() {
+                    format!(
+                        "selected by quota headroom in {role_display} chain for {project_name} ({source} {list} not in chain)"
+                    )
+                } else {
+                    format!(
+                        "first entry in {role_display} chain for {project_name} ({source} {list} not in chain)"
+                    )
+                }
+            }
+            None => {
+                if self.skipped.is_empty() && !self.quota_notes.is_empty() {
+                    format!("selected by quota headroom in {role_display} chain for {project_name}")
+                } else if self.skipped.is_empty() {
+                    format!("first entry in {role_display} chain for {project_name}")
+                } else {
+                    format!(
+                        "entry {} in {role_display} chain for {project_name}; skipped {}",
+                        self.skipped.len() + 1,
+                        skipped_summary()
+                    )
+                }
+            }
+        };
+        if self.quota_notes.is_empty() {
+            reason
+        } else {
+            format!("{reason}; quota headroom: {}", self.quota_notes.join("; "))
+        }
     }
 }
 
@@ -1169,6 +1387,44 @@ pub fn reorder_chain_by_preference(chain: &[Seat], preferred: impl Fn(&str) -> b
     front
 }
 
+/// Reorders `chain` by an ordered list of preferred seat names: every name in
+/// `preferred` that exists in `chain` moves to the front in `preferred`'s exact
+/// order (ignoring duplicates and names absent from `chain`), followed by the
+/// remaining chain entries in their original order.
+pub fn reorder_chain_by_ordered_preference(chain: &[Seat], preferred: &[String]) -> Vec<Seat> {
+    partition_chain_by_ordered_preference(chain, preferred)
+        .0
+        .into_iter()
+        .map(|(_, seat)| seat)
+        .collect()
+}
+
+/// Partition `chain` into `(ordered_entries_with_orig_index, preferred_count)`.
+fn partition_chain_by_ordered_preference(
+    chain: &[Seat],
+    preferred: &[String],
+) -> (Vec<(usize, Seat)>, usize) {
+    let mut chosen_indices = HashSet::new();
+    let mut front = Vec::with_capacity(chain.len());
+    for pref_name in preferred {
+        if let Some((orig_idx, seat)) = chain
+            .iter()
+            .enumerate()
+            .find(|(idx, s)| s.name == *pref_name && !chosen_indices.contains(idx))
+        {
+            chosen_indices.insert(orig_idx);
+            front.push((orig_idx, seat.clone()));
+        }
+    }
+    let preferred_count = front.len();
+    for (orig_idx, seat) in chain.iter().enumerate() {
+        if !chosen_indices.contains(&orig_idx) {
+            front.push((orig_idx, seat.clone()));
+        }
+    }
+    (front, preferred_count)
+}
+
 /// `select` (`accounts.py:1467-1577`): walk the chain, claiming a
 /// half-open trial on the first otherwise-usable seat and failing that
 /// one candidate over (not the whole call) if another dispatch already
@@ -1190,16 +1446,47 @@ pub fn select_with_quota(
     now: Instant,
     quota: Option<&QuotaSnapshot>,
 ) -> Result<Selection, ChainExhaustedError> {
+    select_with_quota_and_preference(chain, params, breaker, now, quota, None)
+}
+
+/// Dispatch selection with optional quota pacing and ordered seat preference.
+///
+/// Preferred seats present in `chain` move to the front in their requested
+/// order and stay ahead of quota-paced unpreferred seats, while still being
+/// subject to every eligibility check, quota hard ceiling skip, and quota soft
+/// ceiling cap. Ineligible preferred seats are skipped with their logged reason
+/// and never forced.
+pub fn select_with_quota_and_preference(
+    chain: &[Seat],
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
+    now: Instant,
+    quota: Option<&QuotaSnapshot>,
+    preference: Option<&SeatPreference>,
+) -> Result<Selection, ChainExhaustedError> {
+    let active_pref = preference.filter(|p| !p.is_empty());
+    let (mut ordered, preferred_count) = match active_pref {
+        Some(pref) => partition_chain_by_ordered_preference(chain, &pref.seats),
+        None => (
+            chain
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.clone()))
+                .collect(),
+            0,
+        ),
+    };
     let quota = quota.filter(|q| q.policy.enabled);
+    let ordered_seats: Vec<Seat> = ordered.iter().map(|(_, s)| s.clone()).collect();
     let notes = quota
-        .filter(|q| chain.iter().any(|s| q.headroom(&s.pool).is_some()))
-        .map_or_else(Vec::new, |q| quota_notes(chain, q));
-    let mut ordered: Vec<Seat> = chain.to_vec();
+        .filter(|q| ordered_seats.iter().any(|s| q.headroom(&s.pool).is_some()))
+        .map_or_else(Vec::new, |q| quota_notes(&ordered_seats, q));
     if let Some(q) = quota {
-        // Sort only eligible slots with a known pace. All other slots stay in place.
+        // Pace only eligible unpreferred slots with a known pace; preferred
+        // seats keep their explicit order ahead of the unpreferred suffix.
         let mut positions = Vec::new();
         let mut paced = Vec::new();
-        for (index, seat) in chain.iter().enumerate() {
+        for (index, (orig_idx, seat)) in ordered.iter().enumerate().skip(preferred_count) {
             let Some(headroom) = q.headroom(&seat.pool) else {
                 continue;
             };
@@ -1225,18 +1512,23 @@ pub fn select_with_quota(
             .is_ok()
             {
                 positions.push(index);
-                paced.push((seat.clone(), pace));
+                paced.push((*orig_idx, seat.clone(), pace));
             }
         }
-        paced.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (index, (seat, _)) in positions.into_iter().zip(paced) {
-            ordered[index] = seat;
+        paced.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (index, (orig_idx, seat, _)) in positions.into_iter().zip(paced) {
+            ordered[index] = (orig_idx, seat);
         }
     }
     let mut skipped = Vec::new();
     let mut degrade_once_spent = false;
 
-    for seat in &ordered {
+    for (pos, (orig_idx, seat)) in ordered.iter().enumerate() {
+        let in_preferred_prefix = pos < preferred_count;
+        let promoted_by_preference = in_preferred_prefix
+            && ordered[pos + 1..]
+                .iter()
+                .any(|(later_orig, _)| *later_orig < *orig_idx);
         if let Some(q) = quota {
             if q.headroom(&seat.pool)
                 .is_some_and(|h| h.used_percent >= f64::from(q.policy.hard_ceiling_percent))
@@ -1280,6 +1572,8 @@ pub fn select_with_quota(
                         skipped,
                         trial_token: None,
                         quota_notes: notes,
+                        preference: active_pref.cloned(),
+                        selected_via_preference: in_preferred_prefix,
                     });
                 }
                 match breaker.claim_trial(&seat.pool, params.task_id, params.trial_token) {
@@ -1289,6 +1583,8 @@ pub fn select_with_quota(
                             skipped,
                             trial_token: Some(token),
                             quota_notes: notes,
+                            preference: active_pref.cloned(),
+                            selected_via_preference: in_preferred_prefix,
                         })
                     }
                     None => Skip {
@@ -1302,7 +1598,8 @@ pub fn select_with_quota(
             Err(skip) => skip,
         };
 
-        let stop = should_stop(params.policy, &skip, &mut degrade_once_spent);
+        let stop =
+            !promoted_by_preference && should_stop(params.policy, &skip, &mut degrade_once_spent);
         skipped.push(skip);
         if stop {
             return Err(ChainExhaustedError::new(
@@ -1448,10 +1745,23 @@ pub fn select_or_wait(
 pub fn select_or_wait_with_quota(
     params: &SelectParams,
     breaker: &dyn BreakerQuery,
+    chain: impl FnMut() -> Vec<Seat>,
+    opts: WaitOptions,
+    now: impl FnMut() -> Instant,
+    quota: &dyn Fn() -> Option<QuotaSnapshot>,
+) -> Result<Selection, WaitError> {
+    select_or_wait_with_quota_and_preference(params, breaker, chain, opts, now, quota, None)
+}
+
+/// Re-read quota evidence with each live chain poll while honoring seat preference.
+pub fn select_or_wait_with_quota_and_preference(
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
     mut chain: impl FnMut() -> Vec<Seat>,
     opts: WaitOptions,
     mut now: impl FnMut() -> Instant,
     quota: &dyn Fn() -> Option<QuotaSnapshot>,
+    preference: Option<&SeatPreference>,
 ) -> Result<Selection, WaitError> {
     if let Some(timeout) = opts.timeout {
         if !timeout.is_finite() || timeout < 0.0 {
@@ -1462,7 +1772,14 @@ pub fn select_or_wait_with_quota(
     let mut waited = 0.0_f64;
     loop {
         let current_chain = chain();
-        match select_with_quota(&current_chain, params, breaker, now(), quota().as_ref()) {
+        match select_with_quota_and_preference(
+            &current_chain,
+            params,
+            breaker,
+            now(),
+            quota().as_ref(),
+            preference,
+        ) {
             Ok(selection) => return Ok(selection),
             Err(err) => {
                 if !should_keep_waiting(&err) {
@@ -2815,5 +3132,256 @@ mod tests {
         .expect("capacity frees on the second poll");
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("capped"));
+    }
+
+    // --- Card 20261204-b-b53950: ordered seat preference & quota pacing ---
+
+    #[test]
+    fn ordered_preference_selects_preferred_seats_in_order_ahead_of_chain_and_pace() {
+        let mut q = quota_snapshot();
+        // claude has better pace (r=2.0) than agy (r=0.5), but agy is below
+        // hard ceiling and explicitly preferred.
+        q.gauges
+            .insert("claude".into(), quota_gauge(&q, 72.0, 300, 30)); // r = 2.0
+        q.gauges
+            .insert("agy".into(), quota_gauge(&q, 45.0, 300, 300)); // r = 0.5
+        let chain = [
+            seat("claude", "claude"),
+            seat("codex", "codex"),
+            seat("agy", "agy"),
+            seat("grok", "grok"),
+        ];
+        let pref = resolve_preference(&["agy".into(), "codex".into()], &[]);
+        let selection = select_with_quota_and_preference(
+            &chain,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            Some(&q),
+            Some(&pref),
+        )
+        .unwrap();
+        assert_eq!(selection.seat.name, "agy");
+        assert!(selection.selected_via_preference);
+        assert_eq!(selection.outcome(), "preferred");
+        let reason = selection.describe_reason("Builder", "sandbox");
+        assert!(reason.contains("--prefer (agy → codex)"), "{reason}");
+        assert!(selection.skipped.is_empty());
+
+        // If the first preferred seat is unavailable, the second preferred seat
+        // wins ahead of the chain primary.
+        let mut chain2 = chain.clone();
+        chain2[2].available = false;
+        let selection2 = select_with_quota_and_preference(
+            &chain2,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            Some(&q),
+            Some(&pref),
+        )
+        .unwrap();
+        assert_eq!(selection2.seat.name, "codex");
+        assert!(selection2.selected_via_preference);
+        assert_eq!(selection2.outcome(), "preferred-fallback");
+        assert_eq!(selection2.skipped.len(), 1);
+        assert_eq!(selection2.skipped[0].seat, "agy");
+    }
+
+    #[test]
+    fn ineligible_preferred_seat_is_skipped_with_reason_and_never_forced() {
+        let mut agy = seat("agy", "agy");
+        agy.lent = false;
+        let chain = [seat("claude", "claude"), agy];
+        let pref = resolve_preference(&["agy".into()], &[]);
+
+        // Even under FallbackPolicy::Warn, a promoted preferred seat that is
+        // ineligible is skipped with its logged reason and falls back to the
+        // chain primary rather than being forced or aborting the dispatch.
+        for policy in [FallbackPolicy::Degrade, FallbackPolicy::Warn] {
+            let selection = select_with_quota_and_preference(
+                &chain,
+                &params(&[], policy),
+                &FakeBreaker::new(),
+                Instant::now(),
+                None,
+                Some(&pref),
+            )
+            .unwrap();
+            assert_eq!(selection.seat.name, "claude");
+            assert!(!selection.selected_via_preference);
+            assert_eq!(selection.outcome(), "chain-fallback");
+            assert_eq!(selection.skipped.len(), 1);
+            assert_eq!(selection.skipped[0].seat, "agy");
+            assert!(selection.skipped[0].reason.contains("lent off"));
+            let reason = selection.describe_reason("Builder", "sandbox");
+            assert!(reason.contains("after --prefer agy"), "{reason}");
+            assert!(reason.contains("agy (lent off"), "{reason}");
+        }
+
+        // Vendor exclusion also skips a preferred seat instead of forcing it.
+        let exclude = vec!["agy".to_string()];
+        let chain_live = [seat("claude", "claude"), seat("agy", "agy")];
+        let selection = select_with_quota_and_preference(
+            &chain_live,
+            &params(&exclude, FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            None,
+            Some(&pref),
+        )
+        .unwrap();
+        assert_eq!(selection.seat.name, "claude");
+        assert_eq!(selection.skipped[0].seat, "agy");
+        assert_eq!(selection.skipped[0].cause, Cause::VendorExcluded);
+    }
+
+    #[test]
+    fn hard_ceiling_preferred_seat_is_skipped_and_soft_ceiling_cap_still_applies() {
+        let mut q = quota_snapshot();
+        q.gauges
+            .insert("agy".into(), quota_gauge(&q, 95.0, 300, 150)); // >= 93% hard ceiling
+        q.gauges
+            .insert("claude".into(), quota_gauge(&q, 45.0, 300, 300)); // r = 0.5
+        q.gauges
+            .insert("codex".into(), quota_gauge(&q, 72.0, 300, 30)); // r = 2.0
+
+        let chain = [
+            seat("claude", "claude"),
+            seat("codex", "codex"),
+            seat("agy", "agy"),
+        ];
+        let pref = resolve_preference(&["agy".into()], &[]);
+        let selection = select_with_quota_and_preference(
+            &chain,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            Some(&q),
+            Some(&pref),
+        )
+        .unwrap();
+        // Hard-ceiling preferred seat is skipped; remaining unpreferred seats
+        // are still paced by headroom (codex r=2.0 ahead of claude r=0.5).
+        assert_eq!(selection.seat.name, "codex");
+        assert!(!selection.selected_via_preference);
+        assert_eq!(selection.outcome(), "chain-fallback");
+        assert_eq!(selection.skipped.len(), 1);
+        assert_eq!(selection.skipped[0].seat, "agy");
+        assert_eq!(selection.skipped[0].cause, Cause::Draining);
+        assert!(selection.skipped[0].reason.contains("quota hard ceiling"));
+
+        // Soft ceiling (88%) still caps a preferred seat to at_ceiling_limit=1.
+        q.gauges
+            .insert("agy".into(), quota_gauge(&q, 88.0, 300, 150));
+        let mut agy_busy = seat("agy", "agy");
+        agy_busy.open_count = Some(1);
+        let chain_soft = [seat("claude", "claude"), agy_busy];
+        let selection_soft = select_with_quota_and_preference(
+            &chain_soft,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            Some(&q),
+            Some(&pref),
+        )
+        .unwrap();
+        assert_eq!(selection_soft.seat.name, "claude");
+        assert_eq!(selection_soft.skipped[0].seat, "agy");
+        assert_eq!(selection_soft.skipped[0].cause, Cause::AtCapacity);
+    }
+
+    #[test]
+    fn dispatch_flag_preference_overrides_fleet_preference() {
+        let chain = [
+            seat("claude", "claude"),
+            seat("codex", "codex"),
+            seat("agy", "agy"),
+        ];
+        let fleet_only = resolve_preference(&[], &["codex".into()]);
+        assert_eq!(fleet_only.source, Some(PreferenceSource::FleetDefault));
+        let sel_fleet = select_with_quota_and_preference(
+            &chain,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            None,
+            Some(&fleet_only),
+        )
+        .unwrap();
+        assert_eq!(sel_fleet.seat.name, "codex");
+        assert!(sel_fleet
+            .describe_reason("Builder", "sandbox")
+            .contains("fleet preference (codex)"));
+
+        // --prefer overrides fleet preference completely.
+        let flag_override = resolve_preference(&["agy".into()], &["codex".into()]);
+        assert_eq!(flag_override.source, Some(PreferenceSource::DispatchFlag));
+        assert_eq!(flag_override.seats, vec!["agy"]);
+        let sel_flag = select_with_quota_and_preference(
+            &chain,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            None,
+            Some(&flag_override),
+        )
+        .unwrap();
+        assert_eq!(sel_flag.seat.name, "agy");
+        assert!(sel_flag
+            .describe_reason("Builder", "sandbox")
+            .contains("--prefer (agy)"));
+
+        // When the --prefer seat is ineligible, dispatch falls through to
+        // chain order (claude), NOT the overridden fleet preference (codex).
+        let mut chain_agy_down = chain.clone();
+        chain_agy_down[2].available = false;
+        let sel_fallthrough = select_with_quota_and_preference(
+            &chain_agy_down,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            None,
+            Some(&flag_override),
+        )
+        .unwrap();
+        assert_eq!(sel_fallthrough.seat.name, "claude");
+    }
+
+    #[test]
+    fn preferred_seat_not_in_chain_is_never_forced_and_logged_in_reason() {
+        let chain = [seat("claude", "claude"), seat("codex", "codex")];
+        let pref = resolve_preference(&[], &["agy".into()]);
+        let selection = select_with_quota_and_preference(
+            &chain,
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            None,
+            Some(&pref),
+        )
+        .unwrap();
+        assert_eq!(selection.seat.name, "claude");
+        assert!(!selection.selected_via_preference);
+        assert_eq!(selection.outcome(), "chain-primary");
+        assert!(selection
+            .describe_reason("Critic", "sandbox")
+            .contains("fleet preference agy not in chain"));
+    }
+
+    #[test]
+    fn fleet_prefer_store_round_trips_clears_and_fails_open_on_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_fleet_prefer(dir.path()).is_empty());
+
+        save_fleet_prefer(dir.path(), &["agy".into(), "claude".into(), "agy".into()]).unwrap();
+        assert_eq!(load_fleet_prefer(dir.path()), vec!["agy", "claude"]);
+
+        clear_fleet_prefer(dir.path()).unwrap();
+        assert!(load_fleet_prefer(dir.path()).is_empty());
+        assert!(!fleet_prefer_path(dir.path()).exists());
+
+        std::fs::write(fleet_prefer_path(dir.path()), b"{not json").unwrap();
+        assert!(load_fleet_prefer(dir.path()).is_empty());
     }
 }

@@ -214,16 +214,29 @@ fn focus_if_open<H: Herdr>(
     match focus_result {
         Ok(base_message) => {
             let message = if dashboard {
-                maybe_dashboard(
-                    herdr,
-                    config,
-                    config_path,
-                    project,
-                    path,
-                    workspace_id.as_deref(),
-                    true,
-                    base_message,
-                )
+                if project.name == HUB_PROJECT_NAME {
+                    with_home_board(
+                        herdr,
+                        config,
+                        config_path,
+                        project,
+                        path,
+                        workspace_id.as_deref(),
+                        true,
+                        base_message,
+                    )
+                } else {
+                    maybe_dashboard(
+                        herdr,
+                        config,
+                        config_path,
+                        project,
+                        path,
+                        workspace_id.as_deref(),
+                        true,
+                        base_message,
+                    )
+                }
             } else {
                 base_message
             };
@@ -232,13 +245,6 @@ fn focus_if_open<H: Herdr>(
         Err(message) => Some(Outcome::Failed { message }),
     }
 }
-
-/// Label Herdr copies from `[[panes]] title` onto the pane when the
-/// dashboard entrypoint opens. Same identity `scripts/open-dashboard.sh`
-/// uses to find an existing live board.
-const HOME_DASHBOARD_LABEL: &str = "Multiverse Dashboard";
-const HOME_DASHBOARD_PLUGIN: &str = "multiverse";
-const HOME_DASHBOARD_ENTRYPOINT: &str = "dashboard";
 
 /// `accounts._routing_log_lock_path`: the same `routing.log.lock` every
 /// other project-level transaction holds (`accounts._project_lock`).
@@ -249,11 +255,10 @@ fn project_lock_path(project_root: &Path) -> PathBuf {
 /// `config.dashboard_for` (`config.py:1623-1627`): `--dashboard` is the
 /// operator override; otherwise `[board].dashboard_tab` (bool, or the
 /// empty-by-default project list, decided change 3 `20261108-b-81cb2b`)
-/// decides per project. `launch_project` never calls this for the hub —
-/// its board is the live plugin dashboard pane `start` opens directly,
-/// never a `[board].dashboard_tab` tab — so a `true` here for
-/// `"multiverse"` only matters to a caller that asks this function
-/// directly.
+/// decides per project. For an ordinary project, `true` opens a watching
+/// `dashboard` tab; for the `multiverse` hub (card `20261204-b-cf3d98`),
+/// `true` opts its `board` tab/pane into `--watch`, while `false` (the
+/// default) runs the hub board once without `--watch`.
 fn dashboard_for(flag: bool, config: &Config, project_name: &str) -> bool {
     if flag {
         return true;
@@ -300,11 +305,13 @@ fn dashboard_tab_script(invocation: &str, config_path: &Path, target: &str) -> S
     )
 }
 
-/// Pure script-render for the hub's one-shot, read-only board — no
-/// `--watch`: it runs once and exits. See [`dashboard_tab_script`].
-fn home_board_script(invocation: &str, config_path: &Path) -> String {
+/// Pure script-render for the hub's read-only board. One-shot by default
+/// (no `--watch`); passes `--watch` only when explicitly requested via
+/// `start --dashboard` or `[board].dashboard_tab`. See [`dashboard_tab_script`].
+fn home_board_script(invocation: &str, config_path: &Path, watch: bool) -> String {
+    let watch_flag = if watch { " --watch" } else { "" };
     format!(
-        "{invocation} --config {} board --all --read-only",
+        "{invocation} --config {} board --all{watch_flag} --read-only",
         posix_quote(&config_path.display().to_string())
     )
 }
@@ -319,18 +326,84 @@ fn overlong_pane_run(script: &str) -> String {
     )
 }
 
+/// Whether `listed_tabs` (`tab list --workspace <workspace_id>`) has at least
+/// one tab labelled `label` that is backed by a live pane in `listed_panes`
+/// (`pane list --workspace <workspace_id>`). A tab whose `pane_count` is `0`,
+/// or whose `tab_id` appears on no live pane in `listed_panes` (with a
+/// non-empty `pane_id`), is stale — its pane is gone and must be reopened
+/// rather than reported as already open (card `20261204-b-cf3d98`).
+fn has_live_labeled_tab(
+    listed_tabs: &CommandResult,
+    listed_panes: &CommandResult,
+    workspace_id: &str,
+    label: &str,
+) -> bool {
+    let tabs = listed_tabs
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("result"))
+        .and_then(|result| result.get("tabs"))
+        .and_then(|tabs| tabs.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let panes = listed_panes
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("result"))
+        .and_then(|result| result.get("panes"))
+        .and_then(|panes| panes.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    tabs.iter().any(|tab| {
+        let label_ok = tab.get("label").and_then(|v| v.as_str()) == Some(label);
+        let ws_ok = tab
+            .get("workspace_id")
+            .and_then(|v| v.as_str())
+            .is_none_or(|ws| ws == workspace_id);
+        if !label_ok || !ws_ok {
+            return false;
+        }
+        if tab.get("pane_count").and_then(|v| v.as_u64()) == Some(0) {
+            return false;
+        }
+        let tab_id = tab
+            .get("tab_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty());
+        panes.iter().any(|pane| {
+            let pane_ok = pane
+                .get("pane_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| !id.is_empty());
+            let pane_ws_ok = pane
+                .get("workspace_id")
+                .and_then(|v| v.as_str())
+                .is_none_or(|ws| ws == workspace_id);
+            if !pane_ok || !pane_ws_ok {
+                return false;
+            }
+            match tab_id {
+                Some(tid) => pane.get("tab_id").and_then(|v| v.as_str()) == Some(tid),
+                None => pane.get("label").and_then(|v| v.as_str()) == Some(label),
+            }
+        })
+    })
+}
+
 /// Shared create-if-absent tab logic behind both `ensure_dashboard_tab`
 /// and the hub's `ensure_home_board_tab`: the same per-workspace lock
 /// (covering list/create only, matching Python — the caller's own
-/// `pane run` happens after it is released), `tab_list`, create only if
-/// no tab labeled `label` exists. Returns the new-or-already-open tab's
-/// root pane id for the caller to run a script in, or the message lines
-/// to report instead.
+/// `pane run` happens after it is released), `tab_list`, live-pane check
+/// via `pane_list` when a tab labelled `label` exists (so a stale tab record
+/// whose pane is gone is reopened instead of reported as already open), and
+/// `tab_create` otherwise. When `rename_pane` is `true`, also renames the
+/// new tab's root pane to `label` so both tab and pane share the name.
 fn ensure_tab(
     herdr: &mut impl Herdr,
     path: &Path,
     workspace_id: &str,
     label: &str,
+    rename_pane: bool,
 ) -> Result<String, Vec<String>> {
     let created = {
         // Hash the workspace id into a fixed-length, filesystem-safe key so
@@ -369,10 +442,32 @@ fn ensure_tab(
             .and_then(|tabs| tabs.as_array())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let Some(create) = argv::ensure_dashboard_tab(existing, workspace_id, path, Some(label))
-        else {
-            return Err(vec![format!("      {label} tab already open")]);
-        };
+        let has_candidate_tab = existing.iter().any(|tab| {
+            tab.get("label").and_then(|v| v.as_str()) == Some(label)
+                && tab
+                    .get("workspace_id")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|ws| ws == workspace_id)
+                && tab.get("pane_count").and_then(|v| v.as_u64()) != Some(0)
+        });
+        if has_candidate_tab {
+            let panes = match herdr.call(&argv::pane_list(Some(workspace_id)), HERDR_TIMEOUT) {
+                Ok(result) if result.ok() => result,
+                Ok(result) => {
+                    return Err(vec![format!(
+                        "      {label} tab unavailable: {}",
+                        result.message()
+                    )]);
+                }
+                Err(error) => {
+                    return Err(vec![format!("      {label} tab unavailable: {error}")]);
+                }
+            };
+            if has_live_labeled_tab(&listed, &panes, workspace_id, label) {
+                return Err(vec![format!("      {label} tab already open")]);
+            }
+        }
+        let create = argv::tab_create(workspace_id, path, label, &[], false);
         match herdr.call(&create, HERDR_TIMEOUT) {
             Ok(result) => result,
             Err(error) => {
@@ -386,19 +481,26 @@ fn ensure_tab(
             created.message()
         )]);
     }
-    created
+    let pane = created
         .payload
         .as_ref()
         .and_then(|payload| payload.get("result"))
         .and_then(|result| result.get("root_pane"))
         .and_then(|pane| pane.get("pane_id"))
         .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| {
             vec![format!(
                 "      {label} tab created, but its pane was not returned"
             )]
-        })
+        })?;
+    if rename_pane {
+        // Best-effort: name the pane to match the tab (`board`) without
+        // blocking the board command if an older Herdr rejects the rename.
+        let _ = herdr.call(&argv::pane_rename(&pane, label), HERDR_TIMEOUT);
+    }
+    Ok(pane)
 }
 
 /// `cli._ensure_dashboard_tab` (`cli.py:5331-5377`): create-if-absent one
@@ -410,7 +512,7 @@ fn ensure_dashboard_tab(
     path: &Path,
     workspace_id: &str,
 ) -> Vec<String> {
-    let pane = match ensure_tab(herdr, path, workspace_id, "dashboard") {
+    let pane = match ensure_tab(herdr, path, workspace_id, "dashboard", false) {
         Ok(pane) => pane,
         Err(lines) => return lines,
     };
@@ -438,21 +540,26 @@ fn ensure_dashboard_tab(
     }
 }
 
-/// Fallback for the hub board: a create-if-absent, unfocused `board` tab
-/// running the one-shot `board --all --read-only` (no `--watch`). Used
-/// only when [`ensure_home_dashboard_pane`] cannot open the live plugin
-/// pane. Modeled on `ensure_dashboard_tab` via the shared [`ensure_tab`].
+/// Hub board tab (card `20261204-b-cf3d98`): create-if-absent unfocused
+/// `board` tab whose root pane is also named `board`, running
+/// `board --all --read-only` once by default (no `--watch`), or with
+/// `--watch` only when explicitly requested via `start --dashboard` or
+/// `[board].dashboard_tab`. Because it runs inside a normal shell pane
+/// rather than a standalone plugin pane, quitting `--watch` with `q`
+/// returns to the shell instead of closing the pane or tab, and a stale
+/// tab record whose pane is gone is detected and reopened.
 fn ensure_home_board_tab(
     herdr: &mut impl Herdr,
     config_path: &Path,
     path: &Path,
     workspace_id: &str,
+    watch: bool,
 ) -> Vec<String> {
-    let pane = match ensure_tab(herdr, path, workspace_id, "board") {
+    let pane = match ensure_tab(herdr, path, workspace_id, "board", true) {
         Ok(pane) => pane,
         Err(lines) => return lines,
     };
-    let script = home_board_script(&nexus_seed::multiverse_invocation(), config_path);
+    let script = home_board_script(&nexus_seed::multiverse_invocation(), config_path, watch);
     if !argv::pane_run_fits(&script) {
         return vec![format!(
             "      board tab created, but board failed: {}",
@@ -471,101 +578,20 @@ fn ensure_home_board_tab(
     }
 }
 
-/// Whether `listed` (`pane list`) already has a pane in `workspace_id`
-/// whose label is [`HOME_DASHBOARD_LABEL`] and whose pane id is nonempty —
-/// the same identity `scripts/open-dashboard.sh` uses.
-fn workspace_has_dashboard_pane(listed: &CommandResult, workspace_id: &str) -> bool {
-    listed
-        .payload
-        .as_ref()
-        .and_then(|payload| payload.get("result"))
-        .and_then(|result| result.get("panes"))
-        .and_then(|panes| panes.as_array())
-        .is_some_and(|panes| {
-            panes.iter().any(|pane| {
-                pane.get("workspace_id").and_then(|value| value.as_str()) == Some(workspace_id)
-                    && pane.get("label").and_then(|value| value.as_str())
-                        == Some(HOME_DASHBOARD_LABEL)
-                    && pane
-                        .get("pane_id")
-                        .and_then(|value| value.as_str())
-                        .is_some_and(|id| !id.is_empty())
-            })
-        })
-}
-
-fn fallback_home_board_tab(
-    herdr: &mut impl Herdr,
-    config_path: &Path,
-    path: &Path,
-    workspace_id: &str,
-    reason: String,
-) -> Vec<String> {
-    let mut lines = vec![format!(
-        "      dashboard pane FAILED — {reason}; falling back to one-shot board tab"
-    )];
-    lines.extend(ensure_home_board_tab(
-        herdr,
-        config_path,
-        path,
-        workspace_id,
-    ));
-    lines
-}
-
-/// Open the hub's live plugin dashboard pane (`[[panes]] id = "dashboard"`,
-/// `board --all --watch --read-only`) in `workspace_id` without stealing
-/// focus. An existing pane labelled [`HOME_DASHBOARD_LABEL`] in that
-/// workspace is left alone. A failed `plugin pane open` falls back to
-/// [`ensure_home_board_tab`] and reports why. Best-effort: a failure is
-/// a line in `start`'s own output, never a reason to fail the hub launch.
-fn ensure_home_dashboard_pane(
-    herdr: &mut impl Herdr,
-    config_path: &Path,
-    path: &Path,
-    workspace_id: &str,
-) -> Vec<String> {
-    let listed = match herdr.call(&argv::pane_list(Some(workspace_id)), HERDR_TIMEOUT) {
-        Ok(result) if result.ok() => Some(result),
-        _ => None,
-    };
-    if listed
-        .as_ref()
-        .is_some_and(|listed| workspace_has_dashboard_pane(listed, workspace_id))
-    {
-        return vec!["      dashboard pane already open".to_string()];
-    }
-
-    let open = argv::plugin_pane_open(
-        HOME_DASHBOARD_PLUGIN,
-        HOME_DASHBOARD_ENTRYPOINT,
-        Some(workspace_id),
-        false,
-    );
-    match herdr.call(&open, HERDR_TIMEOUT) {
-        Ok(result) if result.ok() => vec!["      dashboard pane running".to_string()],
-        Ok(result) => {
-            fallback_home_board_tab(herdr, config_path, path, workspace_id, result.message())
-        }
-        Err(error) => {
-            fallback_home_board_tab(herdr, config_path, path, workspace_id, error.to_string())
-        }
-    }
-}
-
-/// The hub's live dashboard pane is ensured on every `start multiverse`,
-/// not only when its workspace is freshly created — a user who closed
-/// the pane gets it back on the next start. Appends
-/// `ensure_home_dashboard_pane`'s lines to `message` when `project` is
-/// the hub and a workspace id is known; returns `message` unchanged
-/// otherwise, including for every other project, whose board is
-/// `maybe_dashboard`'s dashboard-tab handling.
+/// The hub's `board` tab/pane is ensured on every `start multiverse` (and on
+/// bare `start --dashboard` from the hub home dir), not only when its
+/// workspace is freshly created — a user whose board pane is gone gets it
+/// back on the next start. Runs one-shot by default and adds `--watch` only
+/// when `dashboard_for(dashboard, config, &project.name)` is true.
+#[allow(clippy::too_many_arguments)]
 fn with_home_board(
     herdr: &mut impl Herdr,
+    config: &Config,
     config_path: &Path,
     project: &Project,
     path: &Path,
     workspace_id: Option<&str>,
+    dashboard: bool,
     message: String,
 ) -> String {
     if project.name != HUB_PROJECT_NAME {
@@ -574,9 +600,10 @@ fn with_home_board(
     let Some(workspace_id) = workspace_id.filter(|id| !id.is_empty()) else {
         return message;
     };
+    let watch = dashboard_for(dashboard, config, &project.name);
     with_extra_lines(
         message,
-        ensure_home_dashboard_pane(herdr, config_path, path, workspace_id),
+        ensure_home_board_tab(herdr, config_path, path, workspace_id, watch),
     )
 }
 
@@ -591,10 +618,8 @@ fn maybe_dashboard(
     dashboard: bool,
     message: String,
 ) -> String {
-    // The hub's board is the live plugin dashboard pane `launch_project`
-    // opens directly when its workspace is created, never a
-    // `[board].dashboard_tab` tab — unconditionally, regardless of
-    // `--dashboard` or `[board].dashboard_tab`.
+    // The hub's board is handled by `with_home_board` / `ensure_home_board_tab`
+    // (a `board` tab+pane, one-shot by default, `--watch` only when opted in).
     if project.name == HUB_PROJECT_NAME {
         return message;
     }
@@ -1304,10 +1329,12 @@ fn launch_project<H: Herdr>(
         if !reseed && !orchestrator_dead {
             let message = with_home_board(
                 herdr,
+                config,
                 config_path,
                 project,
                 path,
                 workspace_id.as_deref(),
+                dashboard,
                 format!("  {name:<20} already open"),
             );
             return Outcome::Idle {
@@ -1368,10 +1395,12 @@ fn launch_project<H: Herdr>(
             };
             let message = with_home_board(
                 herdr,
+                config,
                 config_path,
                 project,
                 path,
                 workspace_id.as_deref(),
+                dashboard,
                 message,
             );
             return Outcome::Idle {
@@ -1509,10 +1538,12 @@ fn launch_project<H: Herdr>(
         };
         let message = with_home_board(
             herdr,
+            config,
             config_path,
             project,
             path,
             workspace_id.as_deref(),
+            dashboard,
             format!("{backup_note}{reseed_line}"),
         );
         return Outcome::Idle {
@@ -1626,9 +1657,10 @@ fn launch_project<H: Herdr>(
 
     let mut board_fragment = String::new();
     if is_hub {
+        let watch = dashboard_for(dashboard, config, name);
         board_fragment = with_extra_lines(
             String::new(),
-            ensure_home_dashboard_pane(herdr, config_path, path, &created.workspace_id),
+            ensure_home_board_tab(herdr, config_path, path, &created.workspace_id, watch),
         );
     }
 
@@ -2744,16 +2776,62 @@ mod tests {
     }
 
     #[test]
-    fn ensure_dashboard_tab_reports_already_open_when_the_label_exists() {
+    fn ensure_dashboard_tab_reports_already_open_when_the_label_has_a_live_pane() {
         let (_dir, sandbox, config, config_path) = sandbox_fixture("sandbox");
         let project = &config.projects["sandbox"];
-        let mut herdr = Scripted::new(vec![(
-            "tab list",
-            ok(json!({"result": {"tabs": [{"label": "dashboard"}]}})),
-        )]);
+        let mut herdr = Scripted::new(vec![
+            (
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "dashboard", "pane_count": 1}]}}),
+                ),
+            ),
+            (
+                "pane list",
+                ok(
+                    json!({"result": {"panes": [{"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1"}]}}),
+                ),
+            ),
+        ]);
         let lines = ensure_dashboard_tab(&mut herdr, &config_path, project, &sandbox, "w1");
         assert_eq!(lines, vec!["      dashboard tab already open".to_string()]);
-        assert_eq!(herdr.calls, vec!["tab list --workspace w1".to_string()]);
+        assert_eq!(
+            herdr.calls,
+            vec![
+                "tab list --workspace w1".to_string(),
+                "pane list --workspace w1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ensure_dashboard_tab_reopens_when_stale_tab_has_no_live_pane() {
+        let (_dir, sandbox, config, config_path) = sandbox_fixture("sandbox");
+        let project = &config.projects["sandbox"];
+        let mut herdr = Scripted::new(vec![
+            (
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "dashboard", "pane_count": 1}]}}),
+                ),
+            ),
+            (
+                "pane list",
+                ok(
+                    json!({"result": {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}]}}),
+                ),
+            ),
+            (
+                "tab create",
+                ok(json!({"result": {"root_pane": {"pane_id": "w1:p3"}}})),
+            ),
+            ("pane run", ok(json!({"result": {}}))),
+        ]);
+        let lines = ensure_dashboard_tab(&mut herdr, &config_path, project, &sandbox, "w1");
+        assert_eq!(lines, vec!["      dashboard tab running".to_string()]);
+        assert_eq!(herdr.calls.len(), 4);
+        assert!(herdr.calls[2].starts_with("tab create --workspace w1"));
+        assert!(herdr.calls[3].contains("board sandbox --watch"));
     }
 
     #[test]
@@ -2797,11 +2875,17 @@ mod tests {
     }
 
     #[test]
-    fn home_board_script_runs_once_without_watch() {
+    fn home_board_script_defaults_to_one_shot_and_adds_watch_only_when_asked() {
         let config_path = Path::new("/sandbox/config.toml");
-        let script = home_board_script("multiverse", config_path);
-        assert!(script.contains("board --all --read-only"), "{script}");
-        assert!(!script.contains("--watch"), "{script}");
+        let one_shot = home_board_script("multiverse", config_path, false);
+        assert!(one_shot.contains("board --all --read-only"), "{one_shot}");
+        assert!(!one_shot.contains("--watch"), "{one_shot}");
+
+        let watched = home_board_script("multiverse", config_path, true);
+        assert!(
+            watched.contains("board --all --watch --read-only"),
+            "{watched}"
+        );
     }
 
     #[test]
@@ -2811,147 +2895,128 @@ mod tests {
         // by the pane-run argv, so this script never fights the operator.
         let config_path = Path::new("/sandbox/config.toml");
         let dashboard = dashboard_tab_script("multiverse", config_path, "--all");
-        let home = home_board_script("multiverse", config_path);
-        for script in [&dashboard, &home] {
+        let home_once = home_board_script("multiverse", config_path, false);
+        let home_watch = home_board_script("multiverse", config_path, true);
+        for script in [&dashboard, &home_once, &home_watch] {
             assert!(!script.contains("--color"), "{script}");
             assert!(!script.contains("--no-color"), "{script}");
         }
     }
 
     #[test]
-    fn ensure_home_board_tab_reports_already_open_when_the_label_exists() {
-        let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
-        let mut herdr = Scripted::new(vec![(
-            "tab list",
-            ok(json!({"result": {"tabs": [{"label": "board"}]}})),
-        )]);
-        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1");
-        assert_eq!(lines, vec!["      board tab already open".to_string()]);
-        assert_eq!(herdr.calls, vec!["tab list --workspace w1".to_string()]);
-        assert!(herdr
-            .calls
-            .iter()
-            .all(|call| !call.starts_with("tab create")));
-    }
-
-    #[test]
-    fn ensure_home_dashboard_pane_leaves_an_existing_labeled_pane() {
-        let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
-        let mut herdr = Scripted::new(vec![(
-            "pane list",
-            ok(json!({"result": {"panes": [{
-                "workspace_id": "w1",
-                "pane_id": "w1:p9",
-                "label": HOME_DASHBOARD_LABEL,
-            }]}})),
-        )]);
-        let lines = ensure_home_dashboard_pane(&mut herdr, &config_path, &sandbox, "w1");
-        assert_eq!(lines, vec!["      dashboard pane already open".to_string()]);
-        assert_eq!(herdr.calls, vec!["pane list --workspace w1".to_string()]);
-        assert!(herdr
-            .calls
-            .iter()
-            .all(|call| !call.starts_with("plugin pane open") && !call.starts_with("tab create")));
-    }
-
-    #[test]
-    fn ensure_home_dashboard_pane_opens_when_none_is_labeled() {
+    fn ensure_home_board_tab_reports_already_open_when_live_pane_exists() {
         let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
         let mut herdr = Scripted::new(vec![
             (
-                "pane list",
-                ok(json!({"result": {"panes": [{
-                    "workspace_id": "w1",
-                    "pane_id": "w1:p1",
-                    "label": "home-nexus",
-                }]}})),
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "board", "pane_count": 1}]}}),
+                ),
             ),
-            ("plugin pane open", ok(json!({"result": {}}))),
+            (
+                "pane list",
+                ok(
+                    json!({"result": {"panes": [{"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "label": "board"}]}}),
+                ),
+            ),
         ]);
-        let lines = ensure_home_dashboard_pane(&mut herdr, &config_path, &sandbox, "w1");
-        assert_eq!(lines, vec!["      dashboard pane running".to_string()]);
+        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1", false);
+        assert_eq!(lines, vec!["      board tab already open".to_string()]);
         assert_eq!(
             herdr.calls,
             vec![
+                "tab list --workspace w1".to_string(),
                 "pane list --workspace w1".to_string(),
-                "plugin pane open --plugin multiverse --entrypoint dashboard --workspace w1 --no-focus"
-                    .to_string(),
             ]
         );
         assert!(herdr
             .calls
             .iter()
-            .all(|call| !call.starts_with("tab create") && !call.starts_with("pane run")));
+            .all(|call| !call.starts_with("tab create") && !call.starts_with("plugin pane open")));
     }
 
     #[test]
-    fn ensure_home_dashboard_pane_opens_when_the_label_is_in_another_workspace() {
+    fn ensure_home_board_tab_reopens_when_stale_board_tab_has_no_live_pane() {
         let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
         let mut herdr = Scripted::new(vec![
+            (
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "board", "pane_count": 1}]}}),
+                ),
+            ),
             (
                 "pane list",
-                ok(json!({"result": {"panes": [{
-                    "workspace_id": "w99",
-                    "pane_id": "w99:p1",
-                    "label": HOME_DASHBOARD_LABEL,
-                }]}})),
+                ok(
+                    json!({"result": {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}]}}),
+                ),
             ),
-            ("plugin pane open", ok(json!({"result": {}}))),
-        ]);
-        let lines = ensure_home_dashboard_pane(&mut herdr, &config_path, &sandbox, "w1");
-        assert_eq!(lines, vec!["      dashboard pane running".to_string()]);
-        assert_eq!(
-            herdr.calls[1],
-            "plugin pane open --plugin multiverse --entrypoint dashboard --workspace w1 --no-focus"
-        );
-    }
-
-    #[test]
-    fn ensure_home_dashboard_pane_falls_back_to_the_one_shot_tab_when_open_fails() {
-        let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
-        let mut herdr = Scripted::new(vec![
-            ("pane list", ok(json!({"result": {"panes": []}}))),
-            ("plugin pane open", failed("plugin pane open refused")),
-            ("tab list", ok(json!({"result": {"tabs": []}}))),
             (
                 "tab create",
-                ok(json!({"result": {"root_pane": {"pane_id": "w1:p2"}}})),
+                ok(json!({"result": {"root_pane": {"pane_id": "w1:p3"}}})),
             ),
+            ("pane rename", ok(json!({"result": {}}))),
             ("pane run", ok(json!({"result": {}}))),
         ]);
-        let lines = ensure_home_dashboard_pane(&mut herdr, &config_path, &sandbox, "w1");
-        assert_eq!(
-            lines[0],
-            "      dashboard pane FAILED — plugin pane open refused; falling back to one-shot board tab"
-        );
-        assert_eq!(lines[1], "      board tab running");
-        assert_eq!(herdr.calls.len(), 5);
-        assert_eq!(herdr.calls[0], "pane list --workspace w1");
-        assert_eq!(
-            herdr.calls[1],
-            "plugin pane open --plugin multiverse --entrypoint dashboard --workspace w1 --no-focus"
-        );
-        assert!(herdr.calls[2].starts_with("tab list --workspace w1"));
-        assert!(herdr.calls[3].starts_with("tab create --workspace w1"));
-        assert!(herdr.calls[3].contains("--label board"));
-        assert!(herdr.calls[4].contains("board --all --read-only"));
-        assert!(!herdr.calls[4].contains("--watch"));
-    }
-
-    #[test]
-    fn ensure_home_board_tab_runs_the_board_once_after_create() {
-        let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
-        let mut herdr = Scripted::new(vec![
-            ("tab list", ok(json!({"result": {"tabs": []}}))),
-            (
-                "tab create",
-                ok(json!({"result": {"root_pane": {"pane_id": "w1:p2"}}})),
-            ),
-            ("pane run", ok(json!({"result": {}}))),
-        ]);
-        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1");
+        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1", true);
         assert_eq!(lines, vec!["      board tab running".to_string()]);
-        assert_eq!(herdr.calls.len(), 3);
+        assert_eq!(herdr.calls.len(), 5);
+        assert_eq!(herdr.calls[0], "tab list --workspace w1");
+        assert_eq!(herdr.calls[1], "pane list --workspace w1");
+        assert!(
+            herdr.calls[2].starts_with("tab create --workspace w1")
+                && herdr.calls[2].contains("--label board"),
+            "{}",
+            herdr.calls[2]
+        );
+        assert_eq!(herdr.calls[3], "pane rename w1:p3 board");
+        assert!(
+            herdr.calls[4].contains("board --all --watch --read-only"),
+            "{}",
+            herdr.calls[4]
+        );
+    }
+
+    #[test]
+    fn ensure_home_board_tab_reopens_when_stale_board_tab_reports_zero_panes() {
+        let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
+        let mut herdr = Scripted::new(vec![
+            (
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "board", "pane_count": 0}]}}),
+                ),
+            ),
+            (
+                "tab create",
+                ok(json!({"result": {"root_pane": {"pane_id": "w1:p3"}}})),
+            ),
+            ("pane rename", ok(json!({"result": {}}))),
+            ("pane run", ok(json!({"result": {}}))),
+        ]);
+        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1", false);
+        assert_eq!(lines, vec!["      board tab running".to_string()]);
+        assert!(herdr.calls[1].contains("--label board"));
+        assert_eq!(herdr.calls[2], "pane rename w1:p3 board");
+        assert!(herdr.calls[3].contains("board --all --read-only"));
+        assert!(!herdr.calls[3].contains("--watch"));
+    }
+
+    #[test]
+    fn ensure_home_board_tab_names_tab_and_pane_board_and_runs_once_by_default() {
+        let (_dir, sandbox, _config, config_path) = sandbox_fixture("sandbox");
+        let mut herdr = Scripted::new(vec![
+            ("tab list", ok(json!({"result": {"tabs": []}}))),
+            (
+                "tab create",
+                ok(json!({"result": {"root_pane": {"pane_id": "w1:p2"}}})),
+            ),
+            ("pane rename", ok(json!({"result": {}}))),
+            ("pane run", ok(json!({"result": {}}))),
+        ]);
+        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1", false);
+        assert_eq!(lines, vec!["      board tab running".to_string()]);
+        assert_eq!(herdr.calls.len(), 4);
         assert!(herdr.calls[0].starts_with("tab list --workspace w1"));
         assert!(herdr.calls[1].starts_with("tab create --workspace w1"));
         assert!(
@@ -2959,13 +3024,18 @@ mod tests {
             "{}",
             herdr.calls[1]
         );
+        assert_eq!(herdr.calls[2], "pane rename w1:p2 board");
         assert!(
-            herdr.calls[2].starts_with("pane run w1:p2 "),
+            herdr.calls[3].starts_with("pane run w1:p2 "),
             "{}",
-            herdr.calls[2]
+            herdr.calls[3]
         );
-        assert!(herdr.calls[2].contains("board --all --read-only"));
-        assert!(!herdr.calls[2].contains("--watch"));
+        assert!(herdr.calls[3].contains("board --all --read-only"));
+        assert!(!herdr.calls[3].contains("--watch"));
+        assert!(herdr
+            .calls
+            .iter()
+            .all(|call| !call.starts_with("plugin pane open")));
     }
 
     #[test]
@@ -2975,19 +3045,19 @@ mod tests {
             ("tab list", ok(json!({"result": {"tabs": []}}))),
             ("tab create", failed("tab create refused")),
         ]);
-        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1");
+        let lines = ensure_home_board_tab(&mut herdr, &config_path, &sandbox, "w1", false);
         assert_eq!(
             lines,
             vec!["      board tab FAILED — tab create refused".to_string()]
         );
     }
 
-    fn hub_fixture() -> (tempfile::TempDir, PathBuf, Config, PathBuf) {
+    fn hub_fixture_with(extra_toml: &str) -> (tempfile::TempDir, PathBuf, Config, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".multiverse")).unwrap();
         let toml = format!(
-            "[projects.{HUB_PROJECT_NAME}]\npath = \"{}\"\n",
+            "{extra_toml}[projects.{HUB_PROJECT_NAME}]\npath = \"{}\"\n",
             home.display()
         );
         let config_path = home.join("config.toml");
@@ -2995,24 +3065,174 @@ mod tests {
         (dir, home, config, config_path)
     }
 
+    fn hub_fixture() -> (tempfile::TempDir, PathBuf, Config, PathBuf) {
+        hub_fixture_with("")
+    }
+
     #[test]
-    fn a_second_hub_start_with_an_existing_dashboard_pane_issues_no_open() {
-        // The hub's live dashboard pane is ensured on every
-        // `start multiverse`, not only when its workspace is freshly
-        // created — this is the hub already open, with the labeled pane
-        // already in the workspace.
+    fn hub_fresh_start_opens_one_shot_board_tab_and_watch_only_via_flag_or_config() {
+        let _state = StateDirEnvGuard::new();
+        // Default: one-shot (no --watch).
+        {
+            let (_dir, home, config, config_path) = hub_fixture();
+            let project = &config.projects[HUB_PROJECT_NAME];
+            let mut herdr = Scripted::new(vec![
+                ("workspace list", ok(json!({"result": {"workspaces": []}}))),
+                ("pane list", ok(json!({"result": {"panes": []}}))),
+                (
+                    "workspace create",
+                    ok(
+                        json!({"result": {"workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}}}),
+                    ),
+                ),
+                ("tab list", ok(json!({"result": {"tabs": []}}))),
+                (
+                    "tab create",
+                    ok(json!({"result": {"root_pane": {"pane_id": "w1:p2"}}})),
+                ),
+                ("pane rename", ok(json!({"result": {}}))),
+                ("pane run", ok(json!({"result": {}}))),
+            ]);
+            let message = outcome_message(launch_project(
+                &mut herdr,
+                &config,
+                &config_path,
+                project,
+                &home,
+                None,
+                &empty_fleet(),
+                false,
+                false,
+                &Timing::default(),
+            ));
+            assert!(message.contains("board tab running"), "{message}");
+            let run_call = herdr
+                .calls
+                .iter()
+                .find(|c| c.starts_with("pane run w1:p2 "))
+                .expect("pane run for board tab");
+            assert!(run_call.contains("board --all --read-only"), "{run_call}");
+            assert!(!run_call.contains("--watch"), "{run_call}");
+            assert!(herdr.calls.iter().any(|c| c == "pane rename w1:p2 board"));
+            assert!(herdr
+                .calls
+                .iter()
+                .all(|c| !c.starts_with("plugin pane open")));
+        }
+
+        // Explicit --dashboard flag adds --watch.
+        {
+            let (_dir, home, config, config_path) = hub_fixture();
+            let project = &config.projects[HUB_PROJECT_NAME];
+            let mut herdr = Scripted::new(vec![
+                ("workspace list", ok(json!({"result": {"workspaces": []}}))),
+                ("pane list", ok(json!({"result": {"panes": []}}))),
+                (
+                    "workspace create",
+                    ok(
+                        json!({"result": {"workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}}}),
+                    ),
+                ),
+                ("tab list", ok(json!({"result": {"tabs": []}}))),
+                (
+                    "tab create",
+                    ok(json!({"result": {"root_pane": {"pane_id": "w1:p2"}}})),
+                ),
+                ("pane rename", ok(json!({"result": {}}))),
+                ("pane run", ok(json!({"result": {}}))),
+            ]);
+            let message = outcome_message(launch_project(
+                &mut herdr,
+                &config,
+                &config_path,
+                project,
+                &home,
+                None,
+                &empty_fleet(),
+                false,
+                true,
+                &Timing::default(),
+            ));
+            assert!(message.contains("board tab running"), "{message}");
+            let run_call = herdr
+                .calls
+                .iter()
+                .find(|c| c.starts_with("pane run w1:p2 "))
+                .expect("pane run for board tab");
+            assert!(
+                run_call.contains("board --all --watch --read-only"),
+                "{run_call}"
+            );
+        }
+
+        // Config `[board].dashboard_tab = ["multiverse"]` (and `true`) adds --watch.
+        for cfg in [
+            "[board]\ndashboard_tab = [\"multiverse\"]\n",
+            "[board]\ndashboard_tab = true\n",
+        ] {
+            let (_dir, home, config, config_path) = hub_fixture_with(cfg);
+            let project = &config.projects[HUB_PROJECT_NAME];
+            let fleet = open_fleet(HUB_PROJECT_NAME, &home);
+            let mut herdr = Scripted::new(vec![
+                ("tab list", ok(json!({"result": {"tabs": []}}))),
+                (
+                    "tab create",
+                    ok(json!({"result": {"root_pane": {"pane_id": "w1:p2"}}})),
+                ),
+                ("pane rename", ok(json!({"result": {}}))),
+                ("pane run", ok(json!({"result": {}}))),
+            ]);
+            let message = outcome_message(launch_project(
+                &mut herdr,
+                &config,
+                &config_path,
+                project,
+                &home,
+                None,
+                &fleet,
+                false,
+                false,
+                &Timing::default(),
+            ));
+            assert!(message.contains("board tab running"), "{message}");
+            let run_call = herdr
+                .calls
+                .iter()
+                .find(|c| c.starts_with("pane run w1:p2 "))
+                .expect("pane run for board tab");
+            assert!(
+                run_call.contains("board --all --watch --read-only"),
+                "{cfg}: {run_call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_hub_start_with_a_live_board_tab_issues_no_open() {
         let _state = StateDirEnvGuard::new();
         let (_dir, home, config, config_path) = hub_fixture();
         let project = &config.projects[HUB_PROJECT_NAME];
         let fleet = open_fleet(HUB_PROJECT_NAME, &home);
-        let mut herdr = Scripted::new(vec![(
-            "pane list",
-            ok(json!({"result": {"panes": [{
-                "workspace_id": "w1",
-                "pane_id": "w1:p9",
-                "label": HOME_DASHBOARD_LABEL,
-            }]}})),
-        )]);
+        let mut herdr = Scripted::new(vec![
+            (
+                "tab list",
+                ok(json!({"result": {"tabs": [{
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t2",
+                    "label": "board",
+                    "pane_count": 1,
+                }]}})),
+            ),
+            (
+                "pane list",
+                ok(json!({"result": {"panes": [{
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t2",
+                    "pane_id": "w1:p9",
+                    "label": "board",
+                }]}})),
+            ),
+        ]);
         let message = outcome_message(launch_project(
             &mut herdr,
             &config,
@@ -3026,7 +3246,7 @@ mod tests {
             &Timing::default(),
         ));
         assert!(message.contains("already open"), "{message}");
-        assert!(message.contains("dashboard pane already open"), "{message}");
+        assert!(message.contains("board tab already open"), "{message}");
         assert!(
             herdr.calls.iter().all(|call| {
                 !call.starts_with("plugin pane open") && !call.starts_with("tab create")
@@ -3034,6 +3254,54 @@ mod tests {
             "{:?}",
             herdr.calls
         );
+    }
+
+    #[test]
+    fn focus_if_open_on_hub_with_dashboard_flag_reopens_stale_board_tab_with_watch() {
+        let _state = StateDirEnvGuard::new();
+        let (_dir, home, config, config_path) = hub_fixture();
+        let project = &config.projects[HUB_PROJECT_NAME];
+        let fleet = open_fleet(HUB_PROJECT_NAME, &home);
+        let mut herdr = Scripted::new(vec![
+            ("workspace focus w1", readable("")),
+            (
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "board", "pane_count": 1}]}}),
+                ),
+            ),
+            (
+                "pane list",
+                ok(
+                    json!({"result": {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}]}}),
+                ),
+            ),
+            (
+                "tab create",
+                ok(json!({"result": {"root_pane": {"pane_id": "w1:p3"}}})),
+            ),
+            ("pane rename", ok(json!({"result": {}}))),
+            ("pane run", ok(json!({"result": {}}))),
+        ]);
+        let outcome = focus_if_open(
+            &mut herdr,
+            &config,
+            &config_path,
+            project,
+            &home,
+            None,
+            &fleet,
+            true,
+        )
+        .expect("open hub must be focused");
+        let message = outcome_message(outcome);
+        assert!(message.contains("focused (workspace w1)"), "{message}");
+        assert!(message.contains("board tab running"), "{message}");
+        assert!(herdr.calls.iter().any(|c| c == "pane rename w1:p3 board"));
+        assert!(herdr
+            .calls
+            .iter()
+            .any(|c| c.contains("board --all --watch --read-only")));
     }
 
     /// Card `board-invocation.md`: both board panes must start with the
@@ -3053,7 +3321,7 @@ mod tests {
             "{dashboard_script}"
         );
 
-        let board_script = home_board_script("'/opt/x/bin/multiverse'", config_path);
+        let board_script = home_board_script("'/opt/x/bin/multiverse'", config_path, false);
         assert!(
             board_script.starts_with("'/opt/x/bin/multiverse' --config"),
             "{board_script}"
@@ -3165,10 +3433,20 @@ mod tests {
         let (_dir, sandbox, config, config_path) = sandbox_fixture("sandbox");
         let project = &config.projects["sandbox"];
         let fleet = open_fleet("sandbox", &sandbox);
-        let mut herdr = Scripted::new(vec![(
-            "tab list",
-            ok(json!({"result": {"tabs": [{"label": "dashboard"}]}})),
-        )]);
+        let mut herdr = Scripted::new(vec![
+            (
+                "tab list",
+                ok(
+                    json!({"result": {"tabs": [{"tab_id": "w1:t2", "workspace_id": "w1", "label": "dashboard", "pane_count": 1}]}}),
+                ),
+            ),
+            (
+                "pane list",
+                ok(
+                    json!({"result": {"panes": [{"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1"}]}}),
+                ),
+            ),
+        ]);
         let message = outcome_message(launch_project(
             &mut herdr,
             &config,

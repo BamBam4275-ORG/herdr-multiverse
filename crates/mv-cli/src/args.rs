@@ -129,6 +129,11 @@ pub fn command() -> Command {
                 .arg(repeat("reviewing", "TASK_ID", "Lane to review; repeat for a batch review"))
                 .arg(repeat("exclude-vendor", "VENDOR", "Vendor to exclude from selection; repeatable"))
                 .arg(repeat(
+                    "prefer",
+                    "SEAT",
+                    "Seat to try first when eligible; repeatable, ordered (overrides fleet preference)",
+                ))
+                .arg(repeat(
                     "commits",
                     "SHA",
                     "Exact commit to review, oldest first; repeatable. Only used with exactly one --reviewing id",
@@ -177,6 +182,25 @@ pub fn command() -> Command {
                         .allow_hyphen_values(true),
                 )
                 .arg(dry_run())
+                .arg(flag(
+                    "for-upgrade",
+                    "Prepare the fleet for a host or binary upgrade (alias for `multiverse upgrade-prep`)",
+                ))
+                .arg(many("projects", "Project names (defaults to every configured project, including the hub)")),
+        )
+        .subcommand(
+            Command::new("upgrade-prep")
+                .about("Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-resume manifest")
+                .arg(value("reason", "TEXT", "Reason recorded on the halt").default_value("operator requested"))
+                .arg(
+                    Arg::new("upgrade-prep-timeout")
+                        .long("timeout")
+                        .value_name("SECONDS")
+                        .help("Seconds to wait for each project to wrap (0 means forever; default 1800)")
+                        .allow_hyphen_values(true),
+                )
+                .arg(dry_run())
+                .arg(repeat("project", "NAME", "Project name to prepare; repeatable"))
                 .arg(many("projects", "Project names (defaults to every configured project, including the hub)")),
         )
         .subcommand(
@@ -554,7 +578,12 @@ fn accounts() -> Command {
         .subcommand(
             Command::new("prefer")
                 .about("Set the preferred seat")
-                .arg(positional("seat", false, "Seat name").required_unless_present("clear"))
+                .arg(
+                    positional("seat", false, "Seat name(s) in preference order")
+                        .num_args(1..)
+                        .required_unless_present("clear")
+                        .conflicts_with("clear"),
+                )
                 .arg(flag("clear", "Clear the preferred seat")),
         )
         .subcommand(
@@ -923,6 +952,29 @@ mod tests {
             "60",
             "--dry-run",
         ],
+        &[
+            "down",
+            "one",
+            "two",
+            "--for-upgrade",
+            "--reason",
+            "upgrade",
+            "--timeout",
+            "60",
+            "--dry-run",
+        ],
+        &[
+            "upgrade-prep",
+            "--project",
+            "one",
+            "--project",
+            "two",
+            "--reason",
+            "upgrade",
+            "--timeout",
+            "60",
+            "--dry-run",
+        ],
         &["up", "one", "two", "--timeout", "60", "--dry-run"],
         &["projects", "--names"],
         &["stop", "one", "two", "--force"],
@@ -1234,6 +1286,7 @@ mod tests {
         "halt",
         "start",
         "down",
+        "upgrade-prep",
         "up",
         "projects",
         "stop",
@@ -1394,7 +1447,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 33);
+        assert_eq!(expected.len(), 34);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config
@@ -2079,5 +2132,96 @@ mod tests {
             clap::error::ErrorKind::MissingRequiredArgument
         );
         assert_eq!(missing.exit_code(), 2);
+    }
+
+    #[test]
+    fn upgrade_prep_and_down_for_upgrade_parse_expected_flags() {
+        let m = parse(&[
+            "upgrade-prep",
+            "--project",
+            "alpha",
+            "--project",
+            "beta",
+            "--timeout",
+            "0",
+            "--reason",
+            "host patch",
+            "--dry-run",
+        ]);
+        let prep = m.subcommand_matches("upgrade-prep").unwrap();
+        assert_eq!(
+            prep.get_many::<String>("project")
+                .unwrap()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(
+            prep.get_one::<String>("upgrade-prep-timeout")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            prep.get_one::<String>("reason").map(String::as_str),
+            Some("host patch")
+        );
+        assert!(prep.get_flag("dry-run"));
+
+        let alias = parse(&["down", "--for-upgrade", "--timeout", "120", "alpha"]);
+        let down = alias.subcommand_matches("down").unwrap();
+        assert!(down.get_flag("for-upgrade"));
+        assert_eq!(
+            down.get_one::<String>("down-timeout").map(String::as_str),
+            Some("120")
+        );
+        assert_eq!(
+            down.get_many::<String>("projects")
+                .unwrap()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["alpha"]
+        );
+
+        let bad = parse_err(&["upgrade-prep", "--bogus"]);
+        assert_eq!(bad.exit_code(), 2);
+    }
+
+    #[test]
+    fn dispatch_prefer_is_repeatable_and_ordered() {
+        let m = parse(&[
+            "dispatch",
+            "project",
+            "ship fix",
+            "--prefer",
+            "agy",
+            "--prefer",
+            "claude",
+            "--dry-run",
+        ]);
+        let d = m.subcommand_matches("dispatch").unwrap();
+        let preferred: Vec<&str> = d
+            .get_many::<String>("prefer")
+            .unwrap()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(preferred, vec!["agy", "claude"]);
+    }
+
+    #[test]
+    fn accounts_prefer_accepts_multiple_seats_and_conflicts_with_clear() {
+        let m = parse(&["accounts", "prefer", "agy", "claude"]);
+        let accounts = m.subcommand_matches("accounts").unwrap();
+        let prefer = accounts.subcommand_matches("prefer").unwrap();
+        let seats: Vec<&str> = prefer
+            .get_many::<String>("seat")
+            .unwrap()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(seats, vec!["agy", "claude"]);
+        assert!(!prefer.get_flag("clear"));
+
+        let conflict = parse_err(&["accounts", "prefer", "--clear", "agy"]);
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(conflict.exit_code(), 2);
     }
 }

@@ -66,9 +66,14 @@ does not rewrite it except through an explicit, versioned migration (see
 The example file, [`config.example.toml`](../config.example.toml), is the
 intended fleet-wide schema:
 
-- Top-level knobs such as `max_concurrent`, quota floors, and board
-  settings. Board colour is off by default until the terminal is
-  confirmed — see [Board colour](#board-colour).
+- Top-level knobs such as `max_concurrent`, quota floors, and `[board]`
+  settings (`refresh_seconds`, `dashboard_tab`, `color`). On the `multiverse`
+  hub, `multiverse start` opens an unfocused `board` tab and pane running
+  `board --all --read-only` once by default (no `--watch`); set
+  `[board].dashboard_tab = true` or `dashboard_tab = ["multiverse"]` (or pass
+  `multiverse start --dashboard`) to opt into `--watch`. Board colour is off
+  by default until the terminal is confirmed — see
+  [Board colour](#board-colour).
 - `[accounts.<name>]` — one seat per vendor login (`kind`,
   `config_dir_var`, `config_dir`, `pool`, `available`, optional `short`,
   `interactive`, `command`, `model`, `nexus_slots`, `usage_file`). `kind` must be one of
@@ -106,14 +111,19 @@ intended fleet-wide schema:
   `MULTIVERSE_ANTIGRAVITY_USAGE`. A missing or stale file is no gauge,
   never an error.
 
-  A Grok seat (`kind = "grok"`) reads live usage from `grok usage --json`
-  first (with a short timeout) and falls back to Home's seat-usage JSON at
-  `<fleet state dir>/home/.multiverse/seat-usage/grok.json`, or the
-  per-account `usage_file` (absolute path) / `MULTIVERSE_GROK_USAGE`
-  override. Local reset clocks (e.g. `"December 6, 15:03"` or
-  `"Resets: Dec 6, 15:03"`) are converted to UTC. Readings whose reset has
-  passed or whose observation is six hours old are treated as stale in
-  `accounts`, on the board, and by `sweep`'s weekly quota park.
+  A Grok seat (`kind = "grok"`) refreshes live usage from `grok usage --json`
+  first (with a short timeout) on write paths (`sweep --tick` and plain
+  `accounts usage` without `MULTIVERSE_READ_ONLY=1`), falling back to Home's
+  seat-usage JSON at `<fleet state dir>/home/.multiverse/seat-usage/grok.json`
+  (or the per-account `usage_file` absolute path / `MULTIVERSE_GROK_USAGE`
+  override) and recording fresh readings into `gauge-state.json`. Read paths
+  (`board`, `accounts`, `accounts usage --json`, and `accounts usage` under
+  `MULTIVERSE_READ_ONLY=1`) never spawn `grok` and instead read from the
+  stored gauge (`gauge-state.json`) and the seat-usage file. Local reset
+  clocks (e.g. `"December 6, 15:03"` or `"Resets: Dec 6, 15:03"`) are
+  converted to UTC. Readings whose reset has passed or whose observation is
+  six hours old are treated as stale in `accounts`, on the board, and by
+  `sweep`'s weekly quota park.
 
   A Claude seat (`kind = "claude"`) reads Home's seat-usage JSON at
   `<fleet state dir>/home/.multiverse/seat-usage/claude.json` (or the
@@ -278,6 +288,31 @@ ignored. Missing observation clocks do not establish age. Selection
 reasons include percent used, pace, and ceiling decisions in the
 `ACCOUNT SELECTION` dry-run block and routing log. Run
 `multiverse accounts usage` before dispatching to inspect headroom.
+
+**Dispatch seat preference.** Operators and fleet advice can steer dispatch
+order without editing `config.toml`:
+
+- **Per-dispatch override:** `multiverse dispatch <path> "<task>" --prefer <seat>`
+  (repeatable, ordered; accepts canonical seat names or short codes). Moves the
+  named seats to the front of the role's chain in the given order when they are
+  eligible. Unknown `--prefer` names are refused (exit 3); seats outside the
+  role's chain are never forced.
+- **Fleet-wide default:** `multiverse accounts prefer <seat>...` stores an
+  ordered fleet preference in `$HERDR_PLUGIN_STATE_DIR/fleet-prefer.json` that
+  the selector applies as the default preference for every dispatch;
+  `multiverse accounts prefer --clear` clears it and restores config chain
+  order. Passing `--prefer` on `dispatch` overrides the fleet preference for
+  that dispatch.
+
+Preferences only reorder eligible seats: an ineligible preferred seat
+(unavailable, lent off, vendor-excluded, at cap, open breaker, or at the quota
+hard ceiling) is skipped with its logged reason and never forced. Quota soft
+ceiling limits (`at_ceiling_limit`) and hard ceiling skips still apply to
+preferred seats, while quota headroom pacing orders the remaining unpreferred
+seats behind them. The active preference, its source (`--prefer` or
+`fleet preference`), and the resulting outcome (`preferred`,
+`preferred-fallback`, `chain-fallback`, or `chain-primary`) and reason are
+logged in the `ACCOUNT SELECTION` block and `routing.log`.
 
 **Quota park.** `quota_wrap_percent_used` (top-level, 1-100, default
 `90`) is the weekly-window percent used at which `multiverse sweep
@@ -534,11 +569,19 @@ is the config equivalent of `--color always`, for a fleet that wants
 color in the dashboard / home board tabs Herdr starts. A non-boolean
 value such as `"always"` is a load-time type error.
 
-The home `board` tab and per-project dashboard tab that `multiverse
-start` opens do **not** pass `--color` or `--no-color` on the pane-run
-script; the board process applies the rules above itself, so an
-operator can opt in with `--color always` or `[board].color = true`
-without the launch argv fighting them.
+The home `board` tab (and its `board`-named pane) and per-project dashboard
+tab that `multiverse start` opens do **not** pass `--color` or `--no-color` on
+the pane-run script; the board process applies the rules above itself, so an
+operator can opt in with `--color always` or `[board].color = true` without
+the launch argv fighting them. On a tty (`TERM != dumb`), one-shot `board`
+clears the screen (`ESC[2J ESC[H`) before drawing and derives `--limit auto`
+height from the real window rows (`TIOCGWINSZ`) on every run so repeated runs
+never stack or overflow the pane. For the `multiverse` hub, `start` runs
+`board --all --read-only` once by default; pass `--dashboard` or set
+`[board].dashboard_tab = true` / `["multiverse"]` to pass `--watch` inside the
+shell-backed `board` pane (so pressing `q` returns to the shell rather than
+closing the tab, and a stale tab record whose pane is gone is detected and
+reopened on the next `start`).
 
 ## Roster files
 
@@ -570,7 +613,7 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
 | `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. `check` skips its newer-release lookup when it is `1`, so the `check` plugin action never prints that warning | plugin wrapper; `check` |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `accounts` / `accounts usage` skip store writes and live `grok` probes; `check` skips its newer-release lookup | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `check` |
 | `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
@@ -579,7 +622,7 @@ which accounts a role's chain draws from, per project.
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
 | `MULTIVERSE_GROK_USAGE` | Absolute path to Home's Grok usage file when the account does not set `usage_file`. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/grok.json` | `mv-engine::usage::grok_usage_path`; `accounts` / `accounts usage` / board / `sweep` |
-| `MULTIVERSE_GROK_BIN` | Override the `grok` binary used for the preferred `grok usage --json` probe | `mv-engine::usage::read_grok_usage_raw` |
+| `MULTIVERSE_GROK_BIN` | Override the `grok` binary used for write-path `grok usage --json` probes (`sweep --tick`, plain `accounts usage` without `MULTIVERSE_READ_ONLY=1`); read paths never spawn it | `mv-engine::usage::read_grok_usage_raw` |
 | `MV_FAKE_HERDR_STATE` | Disposable JSON path for `fake-herdr` mutations | `fake-herdr` |
 
 ## Shared cargo build-dir

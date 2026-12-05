@@ -421,7 +421,7 @@ fn column_parts(
     let overflow = cards.len() - shown_count;
 
     let mut body: Vec<String> = Vec::new();
-    if shown.is_empty() {
+    if shown.is_empty() && overflow == 0 {
         body.push(box_text("(none)", col_width));
     } else {
         body.extend(
@@ -483,33 +483,40 @@ fn render_columns_generic(
     };
     // Too narrow for `n` columns side by side: recurse once per column,
     // rendering each at the full `total_width` and stacking the results
-    // vertically instead.
+    // vertically instead. When a terminal height budget is active, distribute
+    // it across the stacked columns (empty columns take their fixed 3 rows and
+    // non-empty columns share the remainder, rolling unused rows forward) and
+    // never abandon the budget to an unbounded card limit.
     if n > 1 && layout.total_width < n * MIN_COLUMN_WIDTH + n - 1 {
         let mut out = Vec::new();
-        for column in selected {
+        let mut remaining = layout.height;
+        for (index, &column) in selected.iter().enumerate() {
             let (_, cards, _) = column_for(column);
             let mut child = layout;
             child.statuses = StatusFilter::from_keys([column]);
-            child.height = layout.height.map(|height| height / n);
-            if let Some(height) = child.height {
-                let inner = layout.total_width.saturating_sub(4).max(1);
-                let lanes = resolve_cards_per_row(layout.cards_per_row, inner);
-                let width = n_up_card_width(inner, lanes);
-                let first_height = cards
+            if let Some(rem) = remaining {
+                let rest = &selected[index..];
+                let rem_empty = rest
                     .iter()
-                    .take(lanes)
-                    .map(|placed| card_height(placed.card, width))
-                    .max()
-                    .unwrap_or(0);
-                // Even the first row would overflow this column's share of
-                // the height budget: give up on height-based packing and
-                // fall back to the narrow stacked-view card limit instead.
-                if !cards.is_empty() && first_height > height.saturating_sub(2) {
-                    child.height = None;
-                    child.limit = STACKED_FALLBACK_LIMIT.min(crate::layout::DEFAULT_LIMIT);
-                }
+                    .filter(|col| column_for(**col).1.is_empty())
+                    .count();
+                let rem_non_empty = rest.len() - rem_empty;
+                let col_budget = if cards.is_empty() {
+                    3.min(rem)
+                } else {
+                    let reserved_empty = rem_empty.saturating_mul(3);
+                    let avail = rem.saturating_sub(reserved_empty);
+                    avail / rem_non_empty.max(1)
+                };
+                child.height = Some(col_budget);
+            } else {
+                child.height = None;
             }
-            out.extend(render_columns_generic(blocked, in_progress, backlog, child));
+            let rendered = render_columns_generic(blocked, in_progress, backlog, child);
+            if let Some(rem) = remaining {
+                remaining = Some(rem.saturating_sub(rendered.len()));
+            }
+            out.extend(rendered);
         }
         return out;
     }
@@ -1172,5 +1179,81 @@ mod tests {
             assert!(!line.contains("[2J"), "{line:?}");
         }
         assert!(lines.iter().any(|l| l.contains("keep") && l.contains("me")));
+    }
+
+    #[test]
+    fn stacked_auto_height_fits_tight_and_tall_windows_without_overflowing() {
+        let cards: Vec<Card> = (0..15)
+            .map(|i| backlog_card(&item(1, &format!("card-{i:02}"))))
+            .collect();
+        let tight = render_columns_with(
+            &[],
+            &[],
+            &cards,
+            ColumnLayout {
+                total_width: 80,
+                height: Some(20),
+                limit: 10,
+                color: false,
+                cards_per_row: CardsPerRow::Auto,
+                statuses: StatusFilter::all(),
+            },
+        );
+        let tall = render_columns_with(
+            &[],
+            &[],
+            &cards,
+            ColumnLayout {
+                total_width: 80,
+                height: Some(48),
+                limit: 10,
+                color: false,
+                cards_per_row: CardsPerRow::Auto,
+                statuses: StatusFilter::all(),
+            },
+        );
+        assert!(
+            tight.len() <= 20,
+            "tight stacked board overflowed 20 rows: {}",
+            tight.len()
+        );
+        assert!(
+            tall.len() <= 48,
+            "tall stacked board overflowed 48 rows: {}",
+            tall.len()
+        );
+        assert!(
+            tall.len() > tight.len(),
+            "taller window must pack more rows ({} vs {})",
+            tall.len(),
+            tight.len()
+        );
+        // When a column overflows with zero fitted cards, do not print `(none)`
+        // alongside `+N more`.
+        let tiny = render_columns_with(
+            &[],
+            &[],
+            &cards,
+            ColumnLayout {
+                total_width: 80,
+                height: Some(10),
+                limit: 10,
+                color: false,
+                cards_per_row: CardsPerRow::Auto,
+                statuses: StatusFilter::all(),
+            },
+        );
+        assert!(
+            tiny.len() <= 10,
+            "tiny stacked board overflowed: {}",
+            tiny.len()
+        );
+        let backlog_idx = tiny
+            .iter()
+            .position(|l| l.contains("BACKLOG"))
+            .expect("BACKLOG header");
+        let backlog_slice = &tiny[backlog_idx..];
+        assert!(backlog_slice.iter().any(|l| l.contains("+15 more")));
+        assert!(backlog_slice.iter().all(|l| !l.contains("(none)")));
     }
 }

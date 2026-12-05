@@ -277,8 +277,40 @@ fn watch_tick(args: &ArgMatches, refresh_seconds: u32) -> std::time::Duration {
     }
 }
 
+/// ANSI clear-screen + cursor-home emitted before a one-shot TTY draw so
+/// re-running `multiverse board` in a pane replaces the previous output
+/// instead of stacking or scrolling.
+const CLEAR_SCREEN: &str = "\u{1b}[2J\u{1b}[H";
+
+fn resolve_width_for(is_tty: bool) -> usize {
+    mv_board::layout::terminal_width_for(is_tty).unwrap_or(DEFAULT_WIDTH)
+}
+
+fn resolve_height_for(is_tty: bool) -> usize {
+    mv_board::layout::terminal_height_for(is_tty).unwrap_or(24)
+}
+
+#[cfg(test)]
 fn resolve_width() -> usize {
-    mv_board::layout::terminal_width().unwrap_or(DEFAULT_WIDTH)
+    resolve_width_for(false)
+}
+
+fn should_clear_screen(is_tty: bool, term: Option<&str>) -> bool {
+    is_tty && !matches!(term, Some("dumb"))
+}
+
+fn write_one_shot(
+    out: &mut impl std::io::Write,
+    lines: &[String],
+    clear: bool,
+) -> std::io::Result<()> {
+    if clear {
+        out.write_all(CLEAR_SCREEN.as_bytes())?;
+    }
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()
 }
 
 /// `--no-color` wins over `--color`. `--color` defaults to `auto`.
@@ -377,20 +409,41 @@ fn run_with(
     source: &dyn BoardDataSource,
     watch_loop: &dyn BoardWatchLoop,
 ) -> Result<(), Failure> {
+    let is_tty = {
+        use std::io::IsTerminal;
+        std::io::stdout().is_terminal()
+    };
+    let clear = should_clear_screen(is_tty, std::env::var("TERM").ok().as_deref());
+    let mut stdout = std::io::stdout().lock();
+    run_with_io(
+        args,
+        source,
+        watch_loop,
+        is_tty,
+        clear,
+        &|| resolve_width_for(is_tty),
+        &|| resolve_height_for(is_tty),
+        &mut stdout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_io(
+    args: &ArgMatches,
+    source: &dyn BoardDataSource,
+    watch_loop: &dyn BoardWatchLoop,
+    is_tty: bool,
+    clear: bool,
+    width_probe: &dyn Fn() -> usize,
+    height_probe: &dyn Fn() -> usize,
+    out: &mut impl std::io::Write,
+) -> Result<(), Failure> {
     validate_scope_combination(args)?;
     let scope = BoardScope::resolve(args);
     let render_fn = move || -> Result<BoardFrame, Failure> {
-        let is_tty = {
-            use std::io::IsTerminal;
-            std::io::stdout().is_terminal()
-        };
         let options = RenderOptions {
-            width: resolve_width(),
-            height: auto_height(
-                args,
-                is_tty,
-                mv_board::layout::terminal_height().unwrap_or(24),
-            ),
+            width: width_probe(),
+            height: auto_height(args, is_tty, height_probe()),
             limit: resolve_limit(args),
             color: resolve_color(args, is_tty, source.force_color()),
             cards_per_row: resolve_cards_per_row(args),
@@ -413,10 +466,9 @@ fn run_with(
     if is_watch(args) {
         return watch_loop.watch(&render_fn);
     }
-    for line in render_fn()?.lines {
-        println!("{line}");
-    }
-    Ok(())
+    let frame = render_fn()?;
+    write_one_shot(out, &frame.lines, clear)
+        .map_err(|error| Failure::Operation(format!("board output failed: {error}")))
 }
 
 #[cfg(test)]
@@ -874,6 +926,107 @@ mod tests {
                 "board", "--status", "backlog", "--status", "blocked"
             ])),
             StatusFilter::from_keys([BoardColumn::Backlog, BoardColumn::Blocked])
+        );
+    }
+
+    #[test]
+    fn one_shot_tty_output_begins_with_clear_sequence_and_adapts_height_across_two_runs() {
+        let source = Fixed(|| {
+            let mut project = empty_project();
+            project.tasks = (0..15)
+                .map(|i| running_task(&format!("task-{i:02}")))
+                .collect();
+            BoardView::Project(ProjectRenderSnapshot {
+                project,
+                fleet_health: FleetHealth::default(),
+            })
+        });
+        let args = matches(&["board", "--no-color"]);
+
+        let mut small_buf = Vec::new();
+        run_with_io(
+            &args,
+            &source,
+            &LiveWatch::default(),
+            true,
+            should_clear_screen(true, Some("xterm-256color")),
+            &|| 100,
+            &|| 26,
+            &mut small_buf,
+        )
+        .unwrap();
+        let small = String::from_utf8(small_buf).unwrap();
+        assert!(
+            small.starts_with(CLEAR_SCREEN),
+            "tty one-shot must start with clear sequence: {small:?}"
+        );
+        let small_lines: Vec<&str> = small.strip_prefix(CLEAR_SCREEN).unwrap().lines().collect();
+        assert!(
+            small_lines.len() < 26,
+            "small run overflowed 26 rows: {} lines",
+            small_lines.len()
+        );
+
+        let mut large_buf = Vec::new();
+        run_with_io(
+            &args,
+            &source,
+            &LiveWatch::default(),
+            true,
+            should_clear_screen(true, Some("xterm-256color")),
+            &|| 100,
+            &|| 56,
+            &mut large_buf,
+        )
+        .unwrap();
+        let large = String::from_utf8(large_buf).unwrap();
+        assert!(
+            large.starts_with(CLEAR_SCREEN),
+            "second tty one-shot must also start with clear sequence: {large:?}"
+        );
+        let large_lines: Vec<&str> = large.strip_prefix(CLEAR_SCREEN).unwrap().lines().collect();
+        assert!(
+            large_lines.len() < 56,
+            "large run overflowed 56 rows: {} lines",
+            large_lines.len()
+        );
+        assert!(
+            large_lines.len() > small_lines.len(),
+            "auto height must grow from 26-row run ({}) to 56-row run ({})",
+            small_lines.len(),
+            large_lines.len()
+        );
+    }
+
+    #[test]
+    fn piped_or_dumb_one_shot_emits_no_clear_sequence() {
+        assert!(!should_clear_screen(false, Some("xterm-256color")));
+        assert!(!should_clear_screen(true, Some("dumb")));
+        assert!(should_clear_screen(true, Some("xterm-256color")));
+        assert!(should_clear_screen(true, None));
+
+        let source = Fixed(|| {
+            BoardView::Project(ProjectRenderSnapshot {
+                project: empty_project(),
+                fleet_health: FleetHealth::default(),
+            })
+        });
+        let mut buf = Vec::new();
+        run_with_io(
+            &matches(&["board", "--no-color"]),
+            &source,
+            &LiveWatch::default(),
+            false,
+            should_clear_screen(false, Some("xterm-256color")),
+            &|| 80,
+            &|| 24,
+            &mut buf,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(
+            !out.contains('\u{1b}'),
+            "piped output must not emit ESC: {out:?}"
         );
     }
 }

@@ -1,6 +1,6 @@
 {
   "id": "start-opens-home-workspace",
-  "description": "`start multiverse`, with `[projects.multiverse]` omitting `path`, opens exactly one workspace for the hub (decided changes 1a-1c, `20261108-b-81cb2b`, revised by card `20261204-b-56afa4`): `workspace create` labeled `multiverse` rooted at `<state dir>/home` (created since it did not exist — a missing hub home is created, never refused, unlike an ordinary project's missing path), the home seed written there, and the live plugin dashboard pane (`pane list --workspace`, then `plugin pane open --plugin multiverse --entrypoint dashboard --workspace --no-focus`) when none labelled `Multiverse Dashboard` is already in that workspace. No account is configured, so no Nexus launches into the root pane. The strict scripted transcript below is exhaustive: no `tab create` / `pane run` of the one-shot `board` tab is scripted, so falling back to that tab (or the old split-pane board) would fail this scenario rather than merely going unchecked. Exit EXIT_OK (0).",
+  "description": "`start multiverse`, with `[projects.multiverse]` omitting `path`, opens exactly one workspace for the hub (decided changes 1a-1c, `20261108-b-81cb2b`, revised by card `20261204-b-cf3d98`): `workspace create` labeled `multiverse` rooted at `<state dir>/home` (created since it did not exist — a missing hub home is created, never refused, unlike an ordinary project's missing path), the home seed written there, and an unfocused `board` tab whose root pane is renamed to `board` running one-shot `board --all --read-only` (no `--watch`, never `plugin pane open`). No account is configured, so no Nexus launches into the root pane. Exit EXIT_OK (0).",
   "projects": {
     "project-a": {
       "git": true,
@@ -36,12 +36,20 @@
           "reply": { "exit": 0, "stdout": "{\"result\": {\"workspace\": {\"workspace_id\": \"w1\"}, \"root_pane\": {\"pane_id\": \"w1:p1\"}}}\n" }
         },
         {
-          "match_argv": ["pane", "list", "--workspace", "w1"],
-          "reply": { "exit": 0, "stdout": "{\"result\": {\"panes\": []}}\n" }
+          "match_argv": ["tab", "list", "--workspace", "w1"],
+          "reply": { "exit": 0, "stdout": "{\"result\": {\"tabs\": []}}\n" }
         },
         {
-          "match_argv": ["plugin", "pane", "open", "--plugin", "multiverse", "--entrypoint", "dashboard", "--workspace", "w1", "--no-focus"],
-          "reply": { "exit": 0, "stdout": "{\"result\": {\"pane\": {\"pane_id\": \"w1:p2\"}}}\n" }
+          "match_argv": ["tab", "create", "--workspace", "w1", "--cwd", "{{RUNTIME_DIR}}/home", "--label", "board", "--no-focus"],
+          "reply": { "exit": 0, "stdout": "{\"result\": {\"root_pane\": {\"pane_id\": \"w1:p2\"}}}\n" }
+        },
+        {
+          "match_argv": ["pane", "rename", "w1:p2", "board"],
+          "reply": { "exit": 0, "stdout": "" }
+        },
+        {
+          "match_argv": ["pane", "run", "w1:p2", "multiverse --config {{STATE_DIR}}/config.toml board --all --read-only"],
+          "reply": { "exit": 0, "stdout": "" }
         }
       ],
       "expect": {
@@ -49,7 +57,7 @@
         "stdout_contains": [
           "w1  pane w1:p1",
           "<RUNTIME_DIR>/home",
-          "dashboard pane running",
+          "board tab running",
           "opened 1 of 1"
         ]
       }

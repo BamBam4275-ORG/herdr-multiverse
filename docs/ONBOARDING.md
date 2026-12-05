@@ -516,6 +516,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse activity inbox` | Unread messages between projects | The MAIL card shows unread messages |
 | `multiverse check [--verbose]` | Read-only readiness report; exit 0 ready, 3 needs config | After any config edit, and when something won't dispatch |
 | `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
+| `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, writes the upgrade-resume manifest, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
 

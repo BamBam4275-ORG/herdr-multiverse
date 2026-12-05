@@ -279,6 +279,20 @@ impl ProjectLog {
     }
 }
 
+/// Read the newest `event=dispatch` record for `task_id` from
+/// `project_root/.multiverse/routing.log` without creating an index or
+/// writing anything to disk. Returns `None` when the log is absent,
+/// unreadable, or contains no dispatch record for `task_id`.
+pub fn latest_dispatch_record(project_root: &Path, task_id: &str) -> Option<LogRecord> {
+    let log = fs::read_to_string(ProjectLog::new(project_root).path()).ok()?;
+    log.lines()
+        .filter_map(|line| parse(line).ok())
+        .rfind(|record| {
+            record.event() == "dispatch"
+                && record.fields.get("task").is_some_and(|id| id == task_id)
+        })
+}
+
 // Lifetime adapter: retain the shared guard until the last project guard drops,
 // including when callers drop the outer guard before a nested one.
 thread_local! {
@@ -738,5 +752,39 @@ pub(crate) mod tests {
                 .high_water_seq,
             100
         );
+    }
+
+    #[test]
+    fn latest_dispatch_record_returns_newest_dispatch_without_creating_index() {
+        let project = TempProject::new();
+        assert!(latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").is_none());
+
+        let state_dir = project.0.join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("routing.log"),
+            "2026-12-04T00:00:00Z\tevent=dispatch\ttask=20261204-builder-aaaaaa\taccount=old\tbranch=multiverse/20261204-builder-aaaaaa\n\
+             2026-12-04T00:01:00Z\tevent=result\ttask=20261204-builder-aaaaaa\tstatus=done\n\
+             2026-12-04T00:02:00Z\tevent=dispatch\ttask=20261204-builder-aaaaaa\taccount=new\tbranch=multiverse/20261204-builder-aaaaaa\n\
+             2026-12-04T00:03:00Z\tevent=dispatch\ttask=20261204-builder-bbbbbb\taccount=new\tbranch=multiverse/20261204-builder-aaaaaa\n",
+        )
+        .unwrap();
+
+        let orig = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").unwrap();
+        assert_eq!(orig.fields.get("account").map(String::as_str), Some("new"));
+        assert_eq!(
+            orig.fields.get("branch").map(String::as_str),
+            Some("multiverse/20261204-builder-aaaaaa")
+        );
+
+        let fix = latest_dispatch_record(&project.0, "20261204-builder-bbbbbb").unwrap();
+        assert_eq!(
+            fix.fields.get("branch").map(String::as_str),
+            Some("multiverse/20261204-builder-aaaaaa")
+        );
+
+        assert!(latest_dispatch_record(&project.0, "20261204-builder-cccccc").is_none());
+        // Read-only lookup must not create routing.idx or any lock file.
+        assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 1);
     }
 }

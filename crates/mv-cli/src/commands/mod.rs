@@ -445,6 +445,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "scratch" => scratch::run(args),
         "start" => start::run(args),
         "down" => lifecycle::run_down(args),
+        "upgrade-prep" => lifecycle::run_upgrade_prep(args),
         "up" => lifecycle::run_up(args),
         "projects" => projects::run(args),
         "stop" => stop::run(args),

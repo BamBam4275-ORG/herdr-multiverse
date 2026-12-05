@@ -37,46 +37,95 @@ pub const SECTION_CARD_MIN_WIDTH: usize = 20;
 /// A pane considered abandoned past this many minutes.
 pub const STALE_AFTER_MINUTES: i64 = 30;
 
-/// The real terminal width behind this process's stdout, or `None` when
-/// neither `COLUMNS` nor the underlying `ioctl` can answer (piped,
-/// redirected, or off a tty) — the one piece of Python's
-/// `shutil.get_terminal_size(fallback=(80, 24)).columns` this crate can
-/// answer on its own, since only `mv-board` carries a crossterm
-/// dependency (`mv-cli`'s own module doc on `commands::board` explains why
-/// `cmd_board` cannot query this itself). `shutil.get_terminal_size` reads
-/// `COLUMNS` from the environment first and only falls through to the
-/// real tty query when it is absent or not a positive integer, so a
-/// caller (or a test fixture) that exports `COLUMNS` wins over whatever
-/// the actual terminal reports, same as Python. The `(80, 24)` fallback
-/// itself is left to the caller rather than baked in here, so a caller
-/// wanting a different fallback is not forced to carry this crate's
-/// opinion about it (card `20261102-b-2c4922`).
-pub fn terminal_width() -> Option<usize> {
-    terminal_width_from(std::env::var("COLUMNS").ok().as_deref())
+fn parse_positive_dim(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|n| *n > 0)
 }
 
-fn terminal_width_from(columns: Option<&str>) -> Option<usize> {
-    columns
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|columns| *columns > 0)
-        .or_else(|| {
-            crossterm::terminal::size()
-                .ok()
-                .map(|(columns, _rows)| columns as usize)
-        })
-}
-
-/// Terminal rows, with the same positive `LINES` override as Python's terminal probe.
-pub fn terminal_height() -> Option<usize> {
-    std::env::var("LINES")
+fn tty_size() -> Option<(usize, usize)> {
+    crossterm::terminal::size()
         .ok()
-        .and_then(|rows| rows.parse::<usize>().ok())
-        .filter(|rows| *rows > 0)
-        .or_else(|| {
-            crossterm::terminal::size()
-                .ok()
-                .map(|(_, rows)| rows as usize)
-        })
+        .map(|(cols, rows)| (cols as usize, rows as usize))
+}
+
+fn tty_cols() -> Option<usize> {
+    tty_size().map(|(cols, _)| cols).filter(|cols| *cols > 0)
+}
+
+fn tty_rows() -> Option<usize> {
+    tty_size().map(|(_, rows)| rows).filter(|rows| *rows > 0)
+}
+
+/// The real terminal width behind this process's stdout, or `None` when
+/// neither the live tty ioctl nor `COLUMNS` can answer.
+///
+/// When stdout is a tty, the live window width from `TIOCGWINSZ` wins so a
+/// stale `COLUMNS` exported at shell launch never overrides a resized pane;
+/// positive `COLUMNS` is still used as fallback when the ioctl reports 0 or
+/// fails, and wins off a tty (piped/captured output) so test fixtures and
+/// `COLUMNS=N multiverse board | ...` continue to behave like Python's
+/// `shutil.get_terminal_size`. The `(80, 24)` fallback itself is left to the
+/// caller (card `20261102-b-2c4922`).
+pub fn terminal_width() -> Option<usize> {
+    use std::io::IsTerminal;
+    terminal_width_for(std::io::stdout().is_terminal())
+}
+
+/// [`terminal_width`] with an explicit `is_tty` flag from the caller.
+pub fn terminal_width_for(is_tty: bool) -> Option<usize> {
+    terminal_width_with(is_tty, tty_cols(), std::env::var("COLUMNS").ok().as_deref())
+}
+
+/// Pure width resolution for tests: live tty columns beat stale `COLUMNS`
+/// when `is_tty` is true; `COLUMNS` wins when piped (`is_tty` is false).
+pub fn terminal_width_with(
+    is_tty: bool,
+    tty_cols: Option<usize>,
+    columns_env: Option<&str>,
+) -> Option<usize> {
+    let env_cols = parse_positive_dim(columns_env);
+    let live_cols = tty_cols.filter(|cols| *cols > 0);
+    if is_tty {
+        live_cols.or(env_cols)
+    } else {
+        env_cols.or(live_cols)
+    }
+}
+
+#[cfg(test)]
+fn terminal_width_from(columns: Option<&str>) -> Option<usize> {
+    terminal_width_with(false, tty_cols(), columns)
+}
+
+/// Terminal rows behind stdout: on a real tty, prefers the live `TIOCGWINSZ`
+/// window height on every call so a stale `LINES` env var from an earlier size
+/// never pins the board to the wrong height; falls back to positive `LINES`
+/// when the ioctl is unavailable or reports 0 (and prefers `LINES` off a tty).
+pub fn terminal_height() -> Option<usize> {
+    use std::io::IsTerminal;
+    terminal_height_for(std::io::stdout().is_terminal())
+}
+
+/// [`terminal_height`] with an explicit `is_tty` flag from the caller.
+pub fn terminal_height_for(is_tty: bool) -> Option<usize> {
+    terminal_height_with(is_tty, tty_rows(), std::env::var("LINES").ok().as_deref())
+}
+
+/// Pure height resolution for tests: live tty rows beat stale `LINES` when
+/// `is_tty` is true; positive `LINES` is used as fallback or when off-tty.
+pub fn terminal_height_with(
+    is_tty: bool,
+    tty_rows: Option<usize>,
+    lines_env: Option<&str>,
+) -> Option<usize> {
+    let env_rows = parse_positive_dim(lines_env);
+    let live_rows = tty_rows.filter(|rows| *rows > 0);
+    if is_tty {
+        live_rows.or(env_rows)
+    } else {
+        env_rows.or(live_rows)
+    }
 }
 
 /// How the operator asked the board to treat SGR color.
@@ -1152,5 +1201,26 @@ mod tests {
         assert!(!ascii.contains('⚠'));
         let already = "+- BLOCKED -+| * AVAILABLE |";
         assert_eq!(to_ascii_plain(already), already);
+    }
+
+    #[test]
+    fn terminal_height_with_prefers_live_tty_rows_over_stale_lines_env() {
+        assert_eq!(terminal_height_with(true, Some(30), Some("99")), Some(30));
+        assert_eq!(terminal_height_with(true, Some(60), Some("99")), Some(60));
+        // Zero-row launch falls back to positive LINES instead of returning 0.
+        assert_eq!(terminal_height_with(true, Some(0), Some("42")), Some(42));
+        assert_eq!(terminal_height_with(true, Some(0), Some("0")), None);
+        // Piped output keeps LINES precedence.
+        assert_eq!(terminal_height_with(false, Some(30), Some("45")), Some(45));
+    }
+
+    #[test]
+    fn terminal_width_with_prefers_live_tty_cols_over_stale_columns_env() {
+        assert_eq!(terminal_width_with(true, Some(100), Some("200")), Some(100));
+        assert_eq!(terminal_width_with(true, Some(0), Some("120")), Some(120));
+        assert_eq!(
+            terminal_width_with(false, Some(100), Some("200")),
+            Some(200)
+        );
     }
 }

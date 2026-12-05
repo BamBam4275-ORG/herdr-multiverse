@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "mv-board"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "crc32fast",
  "crossterm",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "mv-cli"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "mv-config"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "dirs",
  "mv-core",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "mv-core"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "crc32fast",
  "regex",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "mv-engine"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "mv-config",
  "mv-core",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "mv-herdr"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "mv-core",
  "serde",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "mv-state"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "crc32fast",
  "mv-config",

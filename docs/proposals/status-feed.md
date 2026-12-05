@@ -1,0 +1,313 @@
+# Proposal: a versioned, read-only fleet status feed
+
+Status: proposal, awaiting maintainer approval; nothing is built.
+
+**Problem:** an external status widget scrapes text from `accounts usage`, `workers` and `herdr pane list`, plus an operator-local script, to show seat usage and fleet health. Every CLI wording change breaks it, and `workers` takes 5–8 s. Both projects are going open source, so the integration must be generic: no operator-specific rows, hosts, or providers.
+
+**Recommendation, in one line:** `multiverse status --json` is the versioned contract and never writes. The snapshot file is that same output, written atomically on pane events, on `sweep --tick`, and by an opt-in 60-second status job. Remote hosts receive the file by push over an existing authenticated channel. Seat usage comes from pluggable providers that run on the write path only.
+
+## 1. What multiverse exposes today
+
+Paths are relative to the repo root.
+
+| Fact | Where it lives today | Read via | Notes |
+|---|---|---|---|
+| Fleet state dir | `MULTIVERSE_STATE_DIR`, else the parent of the canonical config (`crates/mv-config/src/load.rs:159-176`, `:292`); the plugin sets it from `HERDR_PLUGIN_STATE_DIR` (`scripts/plugin-action.sh`) | — | Per-project history lives in `<project>/.multiverse/` (`crates/mv-state/src/paths.rs:12`) |
+| Seat gauges (all vendors) | `<state>/gauge-state.json`, keyed by pool (`crates/mv-state/src/gauge.rs:121`, struct `:54`, `load` `:130`) | `accounts usage --json` (`crates/mv-cli/src/commands/accounts.rs:477-531`) | Primary and secondary window, `resets_at`, `observed_at`, `window_minutes`; staleness rule `gauge_is_stale` (`accounts.rs:1289-1306`, 6 h cap at `:1278`) |
+| Claude gauge feed | status-line sidecar `<state>/claude-usage/<pool>.json` (`crates/mv-engine/src/usage.rs:69`, `:149`, `:183`) | merged in `accounts.rs:272-290` | |
+| Codex gauge feed | seat rollout under `config_dir` (`crates/mv-engine/src/limits.rs`, `read_codex_usage_with_observed`) | `accounts.rs:366-389` | |
+| Grok gauge feed | `grok usage --json` subprocess, else `<state>/<project>/.multiverse/seat-usage/grok.json` or the account's `usage_file` (`usage.rs:748-760`, `:1095`, `:1192`) | `accounts.rs:299-339`, `board_data.rs:1037` | Spawns on every read (risk R2) |
+| Antigravity gauge feed | `<state>/<project>/.multiverse/seat-usage/antigravity.json` (`usage.rs:624-741`) | `accounts.rs:353-355` | |
+| Breakers | `<state>/breaker-state.json` (`crates/mv-state/src/breaker_store.rs:144`) | `BreakerStatus{open, half_open, kind, rule, reset_at, manual, evidence_path…}` (`crates/mv-engine/src/breaker.rs:109-123`) | `evidence_path` must never be emitted |
+| Seat cap / prefer / lend | `<state>/seat-state.json` (`crates/mv-state/src/seatstate_store.rs:41-55`, `:73`) | `accounts`, `seat show --json` | |
+| Board data producer | `LiveSource` (`crates/mv-cli/src/commands/board_data.rs:681`); snapshot assembly `:1458-1572` | `board --read-only` (text only) | Writes a token cache even when `--read-only` (risk R1); reads pane text per lane (`:2545`, `:2554`) |
+| Live agents | `herdr agent list` via `fetch_live_agents` (`board_data.rs:456`) | — | One call per render; failure gives `None`, never zero |
+| Workers / lanes | routing log and task dirs; `workers --json` (`commands/workers.rs:1167-1232`) | `workers --json --read-only` | Auto-reconciles unless `--read-only` (`workers.rs:1288`) |
+| Nexus up / parked | `cycling_and_parked` (`board_data.rs:2012-2040`): one live `-nexu-`/`-orch-` pane on the interactive seat means up; its status `blocked` means parked | board only | |
+| Halt | `<state>/halt` JSON, legacy `halt.state` (`crates/mv-state/src/halt.rs:47-56`); `read_halt_state` fails closed (`:402`) | `halt status`, embedded in `workers --json` | |
+| Heavy slots | **no runtime source**; only `HeavySlotQueueEntry` in the upgrade-resume manifest (`crates/mv-state/src/lifecycle.rs:288-338`) | — | Reserved as `null` in v1 |
+| Activity asks / owed replies | per-project routing log; `owed_replies` (`board_data.rs:1309-1368`) | board only | |
+| Unread mail | cursor vs inbox (`board_data.rs:1202-1263`, `crates/mv-state/src/activity.rs:1564`) | board only | |
+| Last cycle | `.multiverse/orchestrator-pass` and the mail marker (`board_data.rs:2171`, `activity.rs:1602`) | board only | |
+| Passdown state | `.multiverse/passdown.state` (`crates/mv-engine/src/nexus_seed.rs:231`, `resolve_passdown` `:243`) | — | Values: `pending`, `wrapped`, `quota-pending`, `quota-wrapped`, `up`; unreadable fails closed as pending |
+| P1 backlog | `crates/mv-state/src/backlog.rs` (`priority` `:205`, `is_open` `:240`) | `backlog` | |
+| Blocked-dialog kind | `classify_prompt` (`crates/mv-engine/src/blocking_prompt.rs:460`; six rules `:291-429`); trust dialogs separately (`crates/mv-engine/src/runner.rs:1143`, `commands/sweep.rs:1265`) | — | No identity/login detector exists |
+| Lifecycle manifest | `<state>/lifecycle/upgrade-resume.json` (`lifecycle.rs:37-51`, `:307-339`) | — | Precedent for a schema-versioned JSON with `deny_unknown_fields` |
+| Event hook | `[[events]]` on `pane.agent_status_changed` and `pane.exited` → `scripts/reconcile-event.sh` (5 s debounce) | — | Fires on transitions only |
+| Periodic clock | `multiverse timer install` (launchd/systemd), default 60 min, runs `sweep --tick` (`commands/timer.rs:1-47`) | `timer status` | Opt-in; `sweep --tick` sends a Nexus heartbeat prompt (`sweep.rs:175`) |
+
+## 2. Options
+
+### Option A: command only (`multiverse status --json`)
+
+The widget execs the command every 30–60 s. A remote host gets the JSON by a widget-side push.
+
+- **Gains:** the fewest parts. No file schema on disk, no hook change, no new timer job, and freshness is bounded by the widget's own poll. That is within the 2-minute budget.
+- **Costs:**
+  - Every consumer pays an exec plus a Herdr call. A second consumer doubles the load.
+  - Seat providers must then run on a read (network calls triggered by a read-only consumer), or seats go stale in quiet periods.
+  - Without the local widget running, nothing exists for a remote host or any other reader.
+  - It ignores the consumer's stated file-first preference.
+
+### Option B (recommended): one producer, two outlets
+
+`status --json` is the contract. `status --write` writes the identical bytes to `<state>/status/status.json`. Writers:
+
+- the pane-event hook, after its reconcile, under the same debounce, so a newly blocked pane appears within seconds;
+- `sweep --tick`;
+- a new opt-in 60-second status job installed by `multiverse timer install --status-interval-seconds 60`. This is a second launchd/systemd unit reusing `timer.rs`'s runner, marker and uninstall machinery. It is not `sweep --tick`, because `sweep --tick` nudges the Nexus on every run.
+
+Seat providers refresh inside `status --write` (and before quota-aware dispatch), throttled per provider by `min_interval_s`. The widget reads the file and falls back to exec when it is stale.
+
+- **Gains:**
+  - Near-zero cost per read.
+  - Event latency for the "needs you" row.
+  - One serialized place that makes provider network calls (rate limits respected).
+  - A generic integration surface: any tool, static server or sync mechanism can use a file.
+  - The remote host has something to receive.
+- **Costs:**
+  - A second timer unit (opt-in).
+  - The event hook gains a write, which needs `scripts/test_plugin.py` coverage.
+  - The on-disk JSON becomes a compatibility surface.
+  - Two outlets must be shown to be byte-identical, which needs a test.
+
+### Option C: B plus a read-only HTTP server on the overlay network
+
+The remote host pulls over HTTPS.
+
+- **Gains:** pull semantics, and no credentials needed on the fleet host for the remote.
+- **Costs:**
+  - A long-running listener in an open-source plugin.
+  - TLS certificates and authentication.
+  - Binding to the overlay interface only, and proving it in a test.
+  - A new attack surface, and a public misconfiguration is one flag away. The consumer forbids public exposure outright.
+
+**Rejected** for now. Anyone who wants pull can point their own static server at the file. The plugin does not ship one.
+
+Transport options considered for phase 2:
+
+- **Push over the existing ssh channel to the remote host.** Recommended. It reuses an authenticated, overlay-only channel that already runs every widget cycle, adds no new listener, and needs no inbound login on the fleet host.
+- **HTTPS pull.** See Option C.
+- **Synced directory.** Rejected: new sync infrastructure, unbounded latency, and conflict files.
+
+## 3. Recommendation and reasons
+
+Adopt **Option B, delivered so Option A is its first slice.**
+
+1. **It is the smallest system that meets every budget in quiet periods.** The event hook only fires on transitions, and the existing clock is hourly. Without a 60-second writer, a file-first consumer would mark healthy rows stale.
+2. **Reads stay pure.** Usage providers make network or subprocess calls. They belong on one throttled write path, not on every read. Today's reads already spawn `grok usage` per seat per run (risk R2).
+3. **It matches the consumer's committed design.** The generic `multiverse` source reads a file or the command, and freshness is judged from `generated_at`.
+4. **The plugin stays transport-agnostic.** Publishing to another host is the consumer's job, over a channel it already authenticates.
+
+**Trade-off accepted:** a second opt-in host timer unit, and an on-disk schema to keep stable.
+
+**Strongest rejected option:** Option A alone. It is genuinely sufficient for a single local consumer. It loses because a remote host needs a file, and because seat refresh would have to run on reads.
+
+**Falsifier:** if slice 1 measures `status --json` p95 under 1 s and no remote consumer materializes, stop after slices 1–2 and skip the status job.
+
+**Decision points** (what I chose at each):
+
+| Decision | Choice |
+|---|---|
+| D1 Contract surface | Both outlets, one serializer; the command is the source of truth |
+| D2 Periodic writer | Opt-in 60-second status job, separate from sweep-tick |
+| D3 Remote transport | Consumer-side push over existing ssh, overlay only |
+| D4 Heavy slots | `null` in v1; filled later by whichever component owns heavy-job admission |
+| D5 `http-json` implementation | `curl` subprocess with the auth header on stdin, so no new TLS crate (the workspace has none; sync subprocesses are the house rule) |
+| D6 Provider secrets | `auth_env` **and** `auth_file` (owner-only, opened with `mv_core::secure_open`); timer jobs do not inherit the shell environment |
+| D7 Project names | Emit the configured project `name`/`short` only; never paths |
+| D8 Dialog kinds | Map existing rules; `identity` stays unreachable until a detector exists; unclassified gives `other` |
+
+## 4. Schema v1 (sketch)
+
+```json
+{
+  "schema_version": 1,
+  "kind": "multiverse.status",
+  "generated_at": "2026-12-04T18:00:05Z",
+  "producer": {
+    "version": "0.1.25",
+    "trigger": "timer",
+    "interval_s": 60,
+    "herdr_ok": true
+  },
+  "fleet": {
+    "max_concurrent": 6,
+    "workers": 3,
+    "working": 2,
+    "unrecognized": 0,
+    "halt": { "halted": false, "kind": null, "reason": null, "since": null },
+    "heavy_slots": null
+  },
+  "seats": [
+    {
+      "name": "seat-a",
+      "vendor": "claude",
+      "pool": "pool-a",
+      "usage": {
+        "source": "provider:http-json",
+        "pct_left": 62,
+        "window": "5h",
+        "window_minutes": 300,
+        "resets_at": "2026-12-04T21:00:00Z",
+        "observed_at": "2026-12-04T17:58:40Z",
+        "stale": false,
+        "last_error": null,
+        "secondary": { "pct_left": 80, "window": "weekly", "resets_at": "2026-12-08T00:00:00Z" }
+      },
+      "open": 2,
+      "cap": 3,
+      "preferred": false,
+      "available": true,
+      "breaker": { "state": "closed", "kind": null, "rule": null, "reset_at": null, "manual": false }
+    }
+  ],
+  "projects": [
+    {
+      "name": "project-a",
+      "short": "pa",
+      "nexus": { "alive": true, "parked": false },
+      "passdown_state": "up",
+      "lanes": { "running": 2, "blocked": 1, "awaiting": 0 },
+      "owed_replies": 1,
+      "unread_mail": 0,
+      "p1_open": 2,
+      "last_cycle_at": "2026-12-04T17:55:00Z"
+    }
+  ],
+  "blocked": [
+    {
+      "project": "project-a",
+      "task": "20261204-builder-abc123",
+      "role": "builder",
+      "seat": "seat-a",
+      "dialog_kind": "permission",
+      "rule": "codex_sandbox_permission_request",
+      "since": "2026-12-04T17:54:25Z",
+      "age_s": 340
+    }
+  ]
+}
+```
+
+**Enumerations:**
+
+| Field | Values |
+|---|---|
+| `producer.trigger` | `command` \| `event` \| `tick` \| `timer` |
+| `usage.source` | `builtin:<vendor>` \| `provider:file` \| `provider:command` \| `provider:http-json` |
+| `usage.last_error` | `null` \| `timeout` \| `http_status` \| `parse` \| `auth_missing` \| `spawn` (a kind only, never a message) |
+| `breaker.state` | `closed` \| `open` \| `half_open` |
+| `halt.kind` | `fleet_down` \| `quota_park` \| `manual` \| `unreadable` |
+| `passdown_state` | `absent` \| `up` \| `pending` \| `wrapped` \| `quota-pending` \| `quota-wrapped` \| `unreadable` |
+| `dialog_kind` | `money` \| `permission` \| `update` \| `trust` \| `identity` \| `other` |
+
+**Dialog-kind mapping:**
+
+| Rule | `dialog_kind` |
+|---|---|
+| `*_usage_limit_reached`, `*_weekly_limit_reached`, `codex_model_switch_offer` | `money` |
+| `*_sandbox_permission_request` | `permission` |
+| `codex_cli_update_prompt` | `update` |
+| Trust-dialog detection | `trust` |
+| Blocked with no matching rule | `other` |
+
+A blocked Nexus pane appears in `blocked[]` with `task: null`. `identity` stays unreachable until a detector exists; the status widget hides null fields.
+
+The seat limit is `cap`, the existing `accounts limit` cap; there is no separate limit field. The `nudge` rule uses only `usage.pct_left` and `usage.resets_at`, with thresholds in status widget config (defaults: `pct_left >= 50` and time until `resets_at < 2 days`). `fleet.heavy_slots` stays `null` in v1; the multiverse plugin is the future owner of fleet-wide heavy-job admission. Project `short` labels are acceptable on remote surfaces; public docs and screenshots use generic examples only.
+
+**Versioning:**
+- An additive field does not bump `schema_version`.
+- A removal, rename, or change of meaning bumps it.
+- Consumers ignore unknown fields and refuse a `schema_version` they do not know.
+- The producer builds the document from typed `serde` structs, so only declared fields can ever appear. The precedent is `LifecycleManifest`.
+
+**Unknown vs zero:** when `producer.herdr_ok` is false, every Herdr-derived field is `null`, never `0`. Those fields are `fleet.workers`, `fleet.working`, `fleet.unrecognized`, `nexus.alive`, `nexus.parked`, `lanes.*`, `seats[].open` and `blocked`. This matches the existing behavior in `workers.rs:2609` and `board_data.rs:1126`.
+
+### Freshness and staleness rules
+
+| Section | Clock | Budget | Rule |
+|---|---|---|---|
+| Whole file (local) | `generated_at` | min(2 × `producer.interval_s`, 120 s) | If older, the status widget execs `status --json` locally |
+| Whole file (remote) | `generated_at` | 2 × expected interval | File staleness is authoritative: all rows go stale past this budget; past 10 minutes, emit one WARN, "fleet feed stale". No command fallback |
+| `fleet`, `projects`, `blocked`, Nexus | `generated_at` | 120 s | Stale if `herdr_ok` is false, or by the whole-file rule |
+| `seats[].usage` | `usage.observed_at` | 600 s for display | Also stale if `usage.stale` is true (the plugin's own rule: 6 h, or the window length, or `resets_at` already passed; `accounts.rs:1289`) |
+| `fleet.halt` | none (state file) | — | Never stale locally. An unreadable state fails closed: `halted: true`, `kind: "unreadable"`. Remote whole-file staleness still applies |
+| `blocked[].age_s` | `since` | — | Computed at `generated_at`; consumers recompute from `since` |
+
+All timestamps are UTC RFC 3339 with `Z`. Remote consumers allow 30 s of clock skew.
+
+## 5. The no-secrets rule
+
+The feed carries **names, counts, percentages, enums and UTC timestamps only.** The following must never be emitted, to the file, the command output, or any log written by the producer:
+
+- **Credentials:** any token, API key or bearer value, including provider `auth_env` or `auth_file` contents and seat auth tokens. The provider's env-var name and file path are also omitted, because they are not needed.
+- **Identity:** account emails, login names, or organization identifiers read from vendor CLIs.
+- **Paths:** any absolute path. That includes `config_dir`, `usage_file`, the state dir, the config path, project and worktree paths, and breaker `evidence_path`.
+- **Hosts:** URLs and hostnames, including `health_url`, provider `url`, and Codex provider `base_url`.
+- **Content:** pane text, dialog text, `BlockingPrompt.quote`, brief and result text, mail bodies, and backlog titles or reasons.
+- **Free-text config fields:** for example `unavailable_reason`.
+- **Halt reason:** emitted only after `mv_core::redact::redact` and truncation to 120 characters. Prefer `halt.kind`.
+
+**Distribution rules:**
+- The snapshot is created owner-only (`0600`, via `mv_core::atomic`).
+- A remote copy travels only over the overlay network and never through a public endpoint.
+- Project names are the operator's configured keys, and the operator decides whether to forward them.
+
+**Enforcement:** a canary test populates a temp fleet with a known fake token in env and in an `auth_file`, an email in a fake vendor login file, distinctive absolute paths, a URL in `health_url`, and canary pane and brief text. It runs `status --json` and `status --write`, and asserts that no canary string appears in either output.
+
+## 6. Who builds what
+
+Each slice is independently mergeable and carries its own test and falsifier. Slices 1 and 2 are the Option A prefix.
+
+| # | Side | Slice | Tests / evidence | Falsifier | Effort |
+|---|---|---|---|---|---|
+| 1 | multiverse | **`status --json` v1 core:** `fleet`, `halt`, `seats` from the stored gauge only, and `projects`. It reads state only: no reconcile, no provider, no `grok` spawn, no token cache. Requires lifting owed/mail/last-cycle/Nexus/seat-count helpers out of `LiveSource` into a shared writer-free module, which needs `board_data.rs` ownership | mv-cli integration test with fake Herdr: golden shape; `herdr_ok:false` gives `null`, not `0`; canary no-secrets test; timing test on N fixture projects | The state dir (tree, bytes, mtimes) differs after a run; `MULTIVERSE_GROK_BIN` pointing at a sentinel-writing script leaves the sentinel; a canary appears; p95 > 1.5 s | M (2–3 d) |
+| 2 | multiverse | **`blocked[]`:** one pane read per Herdr-`blocked` agent, classified to `dialog_kind`; pane text discarded in memory | Unit test of the rule→kind table over the existing `tests/fixtures/sandbox-dialog/` and `stall-cause/` captures; canary test that dialog text is never emitted | A fixture dialog maps to `other` when a rule exists; dialog text found in the output | S (1 d) |
+| 3 | multiverse + packaging | **Snapshot writer:** `status --write` atomically writes `<state>/status/status.json` (`0600`). It is called from `scripts/reconcile-event.sh` after its reconcile (same debounce) and from `sweep --tick` | Byte-equality test between the `--json` stdout and the file, apart from `producer.trigger`; `scripts/test_plugin.py` case that an event produces or refreshes the file under an isolated `HERDR_PLUGIN_STATE_DIR` | The file differs from the command beyond `trigger`; a reader observes a partial file; the hook writes outside the plugin state dir | S (1 d) |
+| 4 | multiverse | **Opt-in status job:** `timer install --status-interval-seconds N` adds a second launchd/systemd unit running `status --write`, reusing `timer.rs`'s runner, `MARKER` and uninstall guarantees; `timer status` reports both units | Existing timer test harness (Runner fake): dry-run prints both units; uninstall removes exactly what install wrote | Uninstall leaves a unit behind or deletes an unmarked file; the job inherits `MULTIVERSE_READ_ONLY` | S–M (1–2 d) |
+| 5 | multiverse | **Pluggable seat-usage providers.** See the sub-slices below | See the sub-slices below | See the sub-slices below | L (4–6 d) |
+| 6 | widget | **Generic `multiverse` source:** file-first, local exec fallback only, per-section budgets from §4. Generic `http-json`/`command`/`file` row types with field mapping and `dependsOn` (row names, `group:`, `host:`). Phase 2: after a local read, push the snapshot to `<widget data dir>/feed/status.json` on remote hosts over the existing ssh channel (write to `.tmp`, then rename, `umask 077` / owner-only ACL); the remote config points `source` at that file. Remote file staleness is authoritative: rows go stale past 2× the expected interval, with one WARN "fleet feed stale" past 10 minutes and no command fallback. Retire the operator-local usage script and the awk/grep rows only after slice 5 covers every vendor the script reads and the new rows have run side by side with the old ones for 24 hours with matching numbers | Widget-side fixtures for every `schema_version:1` example in §4, including the `herdr_ok:false` and `heavy_slots:null` cases | A Herdr-derived `null` renders as OK or zero; an unknown `schema_version` renders instead of erroring; a 3-minute-old file shows `blocked` as fresh | M (2–3 d) |
+
+**Slice 5 sub-slices** (each separately mergeable):
+
+- **5a: config and normalized gauge.**
+  - Add an `[accounts.<name>.usage]` table: `kind = "file"|"command"|"http-json"`, plus `path`, `argv` (array, no shell), `url`, `auth_env` or `auth_file`, `timeout_ms`, `min_interval_s` (default 300), and a `map` of RFC 6901 JSON Pointers (`serde_json::Value::pointer`, so no jq dependency).
+  - The `map` covers `pct_used` or `pct_left`, `scale` (`unit` or `percent`), `resets_at`, `window`, optional `rows` (pointer to an array of per-account objects) and `aggregate` (`max` or `min`, default `max`).
+  - Output is a `GaugeEntry` written to `gauge-state.json`.
+  - Existing vendor readers become `builtin:` providers with no config change. `usage_file` keeps working.
+- **5b: `http-json` via `curl`.** The header is passed on stdin, never on argv.
+- **5c: converge readers.** `accounts`, `board` and dispatch all read the same read-only normalized gauge view. Providers refresh only in `status --write`, `sweep --tick` and dispatch selection.
+- **Fixes in 5c:**
+  - R2: no `grok` spawn on reads.
+  - R1 (separately, small): no token-cache write under read-only.
+
+**Slice 5 tests and falsifiers:**
+- **Tests:**
+  - Unit tests over a fixture shaped like a generic capacity API: `summary` plus `accounts[]` with `five_hour.used` in 0–1 and `weekly`.
+  - A provider over its time budget yields `last_error:"timeout"`, and the old value is kept with its old `observed_at`.
+  - `ps`-visible argv contains no bearer value. Assert on the constructed `Command`.
+  - An `auth_file` with group or world permissions is refused.
+  - Config round-trip preserves comments.
+- **Falsifiers:**
+  - A bearer value appears in argv, the gauge store, the snapshot, or the logs.
+  - `board` or `accounts` triggers a provider call.
+  - A provider failure resets `observed_at`.
+  - An unconfigured seat changes behavior.
+
+**Multiverse prerequisites to file as cards:** R1 (`board --read-only` writes a token cache) and R2 (Grok subprocess per seat per read). Both are described under Findings.
+
+## 7. Consumer answers
+
+The status widget accepts Option B and confirms:
+
+- **Seat cap:** `cap` is the existing `accounts limit` cap. No other source or field is needed.
+- **Nudge:** the only inputs are `usage.pct_left` and `usage.resets_at`. Thresholds live in status widget config; defaults are `pct_left >= 50` and time until `resets_at < 2 days`. No new field is needed.
+- **Heavy slots:** `fleet.heavy_slots: null` is acceptable. The multiverse plugin is the future owner of fleet-wide heavy-job admission; a build script's nonblocking host lock is only a local backstop.
+- **Identity:** `identity` stays unreachable until a detector exists. The status widget hides null fields.
+- **Remote push:** the destination is `<widget data dir>/feed/status.json`. Write atomically as tmp + rename, with `umask 077` / an owner-only ACL. On the remote, file staleness is authoritative: past 2× the expected interval, rows go stale; past 10 minutes, emit one WARN, "fleet feed stale". There is no command fallback.
+- **Display names:** project `short` labels are fine on remote surfaces. Public docs and screenshots use generic examples only, never real project names.
+- **Retirement:** retire the operator-local usage script once slice 5 covers every vendor it reads and the new rows have run side by side with the old ones for 24 hours with matching numbers.
+
+---
+2026-12-04 · task 20261204-seer-53bff1-2 · card 20261204-b-d8c36f · read at `820ff14` (no commits cited beyond the base).

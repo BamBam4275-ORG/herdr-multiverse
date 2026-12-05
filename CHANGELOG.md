@@ -9,6 +9,59 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-12-05
+
+### Added
+
+- CLI: added `multiverse upgrade-prep` and its alias `multiverse down --for-upgrade`, consuming `mv-state`'s durable lifecycle manifest (`<fleet state dir>/lifecycle/upgrade-resume.json`) to halt dispatch first with recorded halt ownership, wrap and close open Nexus workspaces deterministically (hub last) with a live per-project progress view, persist retryable `failed` state while continuing independent projects on errors/timeouts, and print `Safe to shut down / upgrade now` only when every selected project completes.
+- Dispatch: added repeatable, ordered `--prefer <seat>` on `multiverse dispatch`
+  and multi-seat `multiverse accounts prefer <seat>...` / `--clear` stored in
+  fleet runtime state (`$HERDR_PLUGIN_STATE_DIR/fleet-prefer.json`). `--prefer`
+  overrides the fleet default; both move eligible preferred seats to the front
+  of the role's chain while still honoring eligibility checks, quota soft
+  ceiling caps, and quota hard ceiling skips, and log the active preference in
+  `ACCOUNT SELECTION` (`prefer`, `outcome`, `reason`) and `routing.log`.
+- Docs: add the fleet status feed proposal and confirmed status widget requirements;
+  it awaits maintainer approval and implements no behavior.
+
+### Changed
+
+- CLI / Board: `multiverse start` on the `multiverse` hub now opens an unfocused
+  `board` tab whose pane is also named `board` and runs `board --all --read-only`
+  once by default (no `--watch`), opting into `--watch` only when explicitly
+  requested via `start --dashboard` or `[board].dashboard_tab` (`true` or
+  including `"multiverse"`). Because the hub board runs inside a shell-backed
+  tab rather than a standalone plugin pane, quitting `--watch` with `q` returns
+  to the shell instead of closing the pane/tab, and stale tab records whose
+  pane is missing from `pane list` (or with `pane_count = 0`) are detected and
+  reopened. One-shot `multiverse board` on a TTY now clears the screen before
+  drawing and derives `--limit auto` height from the live window rows
+  (`TIOCGWINSZ`) on every run without overflowing narrow stacked layouts.
+
+### Fixed
+
+- Dispatch: capture redacted visible pane text into
+  `<task_dir>/failed-start-pane.txt` (mode `0600`) before closing the pane on
+  failed-to-start dispatches (including `not-ready-timeout`) across every
+  vendor, so startup/readiness failures leave pane evidence inside the task
+  directory even when the pane is closed.
+- CLI: `board --read-only` (and `MULTIVERSE_READ_ONLY=1`) no longer writes
+  `claude-token-scan-cache.tsv` or records Codex gauges into the fleet state
+  dir, reading existing caches passively instead.
+- CLI: read paths (`board`, `accounts`, `accounts usage --json`, and
+  `MULTIVERSE_READ_ONLY=1 accounts usage`) no longer spawn `grok usage --json`;
+  they read passively from `gauge-state.json` and the Grok seat-usage file,
+  leaving live Grok probes to write paths (`sweep --tick` and plain `accounts
+  usage` without `MULTIVERSE_READ_ONLY=1`).
+- Dispatch: `multiverse dispatch --reviewing <task>` now resolves fix-round
+  tasks dispatched with `--into` or `--from-revise` (including multi-round
+  chains) through `.multiverse/routing.log` to their owning lane before
+  diffing, resolving author vendor exclusions, and recording review markers,
+  and names the owning lane task in the error when that lane truly has no
+  branch to diff against.
+- Conformance: hub start now checks the default unfocused `board` tab and
+  `board` pane running once, replacing the obsolete live plugin-pane transcript.
+
 ## [0.1.26] - 2026-12-04
 
 ### Added

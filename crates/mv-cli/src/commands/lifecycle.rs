@@ -30,6 +30,7 @@
 //! carries the `fleet down: ` prefix this command writes — never a
 //! `maintenance` halt or any other operator-set reason.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,11 @@ use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::halt::{
     clear_halt_state, format_halt_line, read_halt_state, write_halt_state, HaltState,
 };
+use mv_state::lifecycle::{
+    self as manifest_store, FleetSnapshot, LifecycleManifest, ManifestState, PassdownRef,
+    PassdownState, ProdStopState, ProjectSnapshot,
+};
+use time::OffsetDateTime;
 
 use super::doctor::{project_path, resolve_config_path, state_dir_from_config, utc_timestamp};
 use super::start::find_reseed_target;
@@ -58,6 +64,15 @@ const DEFAULT_WRAP_TIMEOUT_SECS: u64 = 1800;
 /// to clear — a `halt on --reason maintenance` (or any other operator
 /// reason) must survive `up` untouched (design decision 4 / Q3).
 const HALT_REASON_PREFIX: &str = "fleet down: ";
+
+/// The halt reason prefix `upgrade-prep` / `down --for-upgrade` writes when it
+/// creates or renews a prep-owned fleet halt (card `20261204-b-a5fa56`).
+const UPGRADE_HALT_REASON_PREFIX: &str = "fleet upgrade-prep: ";
+
+/// Exact readiness line printed by `upgrade-prep` / `down --for-upgrade` only
+/// after every selected project has completed and the manifest has been saved
+/// in [`ManifestState::Ready`].
+const SAFE_TO_SHUT_DOWN_LINE: &str = "Safe to shut down / upgrade now";
 
 /// Matches `stop.rs`'s own `LABEL_WIDTH`; duplicated rather than imported
 /// since that one is private to its file.
@@ -474,6 +489,9 @@ pub(crate) fn close_if_wrapped<H: Herdr>(
 /// describes in full. Reports `ERROR` if any project was skipped, timed
 /// out, or could not close, after still acting on every other one.
 pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
+    if args.get_flag("for-upgrade") {
+        return run_upgrade_prep_with(args, "down-timeout");
+    }
     let (config_path, config) = load_config_or_report(args)?;
     let state_dir = state_dir_from_config(&config_path);
     let requested: Vec<String> = args
@@ -642,6 +660,745 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
     if problems.is_empty() {
         Ok(())
     } else {
+        Err(Failure::Reported(ERROR))
+    }
+}
+
+// --- upgrade-prep (and `down --for-upgrade`) ------------------------------
+
+/// Planned fleet-halt posture for an `upgrade-prep` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpgradeHaltPlan {
+    write_halt: bool,
+    halt_owned_by_prep: bool,
+    halt_reason: Option<String>,
+    halt_owner_token: Option<String>,
+}
+
+/// Per-project live progress state rendered during and at the end of
+/// `upgrade-prep`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrepStatus {
+    Pending,
+    AlreadyDown,
+    AlreadyQuotaParked,
+    MissingNexus,
+    SidecarError(String),
+    Unreachable(String),
+    Waiting,
+    Wrapped,
+    TimedOut(String),
+    Closed,
+    AlreadyClosed,
+    Kept(String),
+}
+
+impl PrepStatus {
+    fn summary_label(&self) -> String {
+        match self {
+            Self::Pending => "pending".to_string(),
+            Self::AlreadyDown => "already down".to_string(),
+            Self::AlreadyQuotaParked => "already parked (quota)".to_string(),
+            Self::MissingNexus => {
+                "MISSING NEXUS \u{2014} no open Nexus; upgrade-prep never starts one".to_string()
+            }
+            Self::SidecarError(msg) => format!("FAILED (sidecar) \u{2014} {msg}"),
+            Self::Unreachable(msg) => format!("UNREACHABLE \u{2014} {msg}"),
+            Self::Waiting => "wrapping".to_string(),
+            Self::Wrapped => "wrapped".to_string(),
+            Self::TimedOut(msg) => format!("TIMEOUT \u{2014} {msg}"),
+            Self::Closed => "closed".to_string(),
+            Self::AlreadyClosed => "already closed".to_string(),
+            Self::Kept(msg) => format!("KEPT \u{2014} {msg}"),
+        }
+    }
+}
+
+/// Collect requested project names from repeatable `--project` (when present)
+/// and positional `projects...`, deduplicating while preserving first-seen
+/// order before [`hub_last`] sorts deterministically.
+fn collect_requested_projects(args: &ArgMatches) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in ["project", "projects"] {
+        if let Ok(Some(values)) = args.try_get_many::<String>(id) {
+            for value in values {
+                if seen.insert(value.clone()) {
+                    out.push(value.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn snapshot_passdown_state(repository: &Path) -> PassdownState {
+    match sidecar_value(repository).as_deref() {
+        Some("pending") => PassdownState::Pending,
+        Some("wrapped") => PassdownState::Wrapped,
+        Some("up") => PassdownState::Up,
+        Some("quota-pending") => PassdownState::QuotaPending,
+        Some("quota-wrapped") => PassdownState::QuotaWrapped,
+        _ => PassdownState::None,
+    }
+}
+
+fn snapshot_seat_caps(config: &Config, state_dir: &Path) -> BTreeMap<String, u32> {
+    let mut caps = BTreeMap::new();
+    for seat in config.accounts.keys() {
+        if let Some(cap) = mv_engine::seatstate::get_cap(state_dir, seat) {
+            if cap >= 1 && mv_core::id::is_valid_identifier(seat) {
+                caps.insert(seat.clone(), cap);
+            }
+        }
+    }
+    caps
+}
+
+fn compute_deadline_at(now: OffsetDateTime, timeout: Duration) -> Option<String> {
+    if timeout == Duration::MAX {
+        return None;
+    }
+    let extra_sec = u64::from(timeout.subsec_nanos() > 0);
+    let secs = timeout.as_secs().saturating_add(extra_sec);
+    let delta = time::Duration::seconds(secs.min(i64::MAX as u64) as i64);
+    now.checked_add(delta)
+        .map(mv_core::time::format_seconds_utc)
+}
+
+fn generate_halt_owner_token(now: OffsetDateTime) -> String {
+    let secs = now.unix_timestamp().max(0);
+    format!("prep-{secs}-{}", std::process::id())
+}
+
+fn resolve_upgrade_halt(
+    existing_halt: &HaltState,
+    prior_manifest: Option<&LifecycleManifest>,
+    reason: &str,
+    now: OffsetDateTime,
+) -> UpgradeHaltPlan {
+    let is_existing_prep_halt = existing_halt.halted
+        && existing_halt
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(UPGRADE_HALT_REASON_PREFIX));
+    if existing_halt.halted && !is_existing_prep_halt {
+        return UpgradeHaltPlan {
+            write_halt: false,
+            halt_owned_by_prep: false,
+            halt_reason: existing_halt
+                .reason
+                .clone()
+                .filter(|r| !r.trim().is_empty()),
+            halt_owner_token: None,
+        };
+    }
+
+    let token = if is_existing_prep_halt {
+        prior_manifest
+            .filter(|m| m.fleet.halt_owned_by_prep)
+            .and_then(|m| m.fleet.halt_owner_token.clone())
+            .unwrap_or_else(|| generate_halt_owner_token(now))
+    } else {
+        generate_halt_owner_token(now)
+    };
+
+    UpgradeHaltPlan {
+        write_halt: true,
+        halt_owned_by_prep: true,
+        halt_reason: Some(format!("{UPGRADE_HALT_REASON_PREFIX}{reason}")),
+        halt_owner_token: Some(token),
+    }
+}
+
+fn check_existing_manifest(state_dir: &Path) -> Result<Option<LifecycleManifest>, Failure> {
+    let existing = manifest_store::load(state_dir).map_err(|err| {
+        Failure::Operation(format!(
+            "cannot run upgrade-prep: existing lifecycle manifest is incompatible or corrupt: {err}"
+        ))
+    })?;
+    if let Some(ref manifest) = existing {
+        if manifest.state == ManifestState::Resuming {
+            return Err(Failure::Operation(
+                "cannot run upgrade-prep: a lifecycle resume is already in progress (manifest state: resuming)"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(existing)
+}
+
+fn flush_stdout() {
+    let _ = io::stdout().flush();
+}
+
+/// Poll every waiting project in a single wave together until each confirms
+/// `wrap_confirmed` or `timeout` elapses. Returns `(wrapped, timed_out)` in
+/// deterministic wave order, invoking `on_wrapped` immediately when a project
+/// flips and `on_tick` on periodic polls while projects remain pending.
+fn wait_wave_wrapped<FWrap, FTick>(
+    waiting: &[(usize, String, PathBuf)],
+    timeout: Duration,
+    poll: Duration,
+    confirmed: impl Fn(&Path) -> bool,
+    mut on_wrapped: FWrap,
+    mut on_tick: FTick,
+) -> (Vec<usize>, Vec<usize>)
+where
+    FWrap: FnMut(usize, &str),
+    FTick: FnMut(Duration, &[(usize, String, bool)]),
+{
+    if waiting.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let start = Instant::now();
+    let mut done = vec![false; waiting.len()];
+    loop {
+        for (slot, (idx, name, path)) in waiting.iter().enumerate() {
+            if !done[slot] && confirmed(path) {
+                done[slot] = true;
+                on_wrapped(*idx, name);
+            }
+        }
+        if done.iter().all(|&d| d) {
+            break;
+        }
+        let snapshot: Vec<(usize, String, bool)> = waiting
+            .iter()
+            .enumerate()
+            .map(|(slot, (idx, name, _))| (*idx, name.clone(), done[slot]))
+            .collect();
+        on_tick(start.elapsed(), &snapshot);
+        if !pause(start, timeout, poll) {
+            for (slot, (idx, name, path)) in waiting.iter().enumerate() {
+                if !done[slot] && confirmed(path) {
+                    done[slot] = true;
+                    on_wrapped(*idx, name);
+                }
+            }
+            break;
+        }
+    }
+    let mut wrapped = Vec::new();
+    let mut timed_out = Vec::new();
+    for (slot, (idx, _, _)) in waiting.iter().enumerate() {
+        if done[slot] {
+            wrapped.push(*idx);
+        } else {
+            timed_out.push(*idx);
+        }
+    }
+    (wrapped, timed_out)
+}
+
+/// `multiverse upgrade-prep`'s command handler (also invoked via
+/// `multiverse down --for-upgrade`).
+///
+/// Consumes `mv_state::lifecycle` (Slice 1) to acquire the lifecycle lock,
+/// record halt ownership and project snapshots in
+/// `<state_dir>/lifecycle/upgrade-resume.json`, wrap every open project's
+/// Nexus deterministically (hub last) using today's [`deliver_wrap_prompt`]
+/// delivery, poll with a live per-project progress view, close settled
+/// workspaces hub-last, and print [`SAFE_TO_SHUT_DOWN_LINE`] only when every
+/// selected project completed without error.
+///
+/// Deliberately deferred to later slices (card `e5a941`): automatic lane
+/// rescue (Slice 3), halted wake path / restart notes / mail-ask replay
+/// snapshot (Slice 4), hub-first manifest resume (Slice 5), and opt-in prod
+/// stop policy (Slice 6).
+pub(crate) fn run_upgrade_prep(args: &ArgMatches) -> Result<(), Failure> {
+    run_upgrade_prep_with(args, "upgrade-prep-timeout")
+}
+
+fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), Failure> {
+    let (config_path, config) = load_config_or_report(args)?;
+    let state_dir = absolute_path(&state_dir_from_config(&config_path));
+    let config_path = absolute_path(&config_path);
+    let requested = collect_requested_projects(args);
+    let selected = hub_last(select_projects(&config, &requested)?);
+    let timeout = parse_timeout(args, timeout_arg_id)?;
+    let dry_run = args.get_flag("dry-run");
+    let reason = args
+        .get_one::<String>("reason")
+        .cloned()
+        .unwrap_or_else(|| "operator requested".to_string());
+    let seat_account = config.accounts.values().find(|account| account.interactive);
+
+    // Resolve and validate every selected project's path before any writes so
+    // an unconfigured path fails cleanly with exit 3 (`NEEDS_CONFIG`).
+    let mut targets: Vec<(&Project, PathBuf)> = Vec::with_capacity(selected.len());
+    for project in &selected {
+        let Some(raw_path) = project_path(project) else {
+            println!(
+                "config error: project {} has no configured path\nRun `multiverse doctor` for a full readiness check.",
+                project.name
+            );
+            return Err(Failure::Reported(NEEDS_CONFIG));
+        };
+        targets.push((project, absolute_path(raw_path)));
+    }
+
+    // Read-only check of any existing manifest before mutating anything (also
+    // runs on `--dry-run`, without touching the lock file).
+    let existing_manifest_preview = check_existing_manifest(&state_dir)?;
+
+    let mut herdr = ProcessHerdr;
+    let fleet = FleetState::fetch(&mut herdr, true).map_err(|message| {
+        eprintln!("{message}");
+        Failure::Reported(ERROR)
+    })?;
+
+    let now = OffsetDateTime::now_utc();
+    let existing_halt_preview = read_halt_state(&state_dir);
+    let halt_preview = resolve_upgrade_halt(
+        &existing_halt_preview,
+        existing_manifest_preview.as_ref(),
+        &reason,
+        now,
+    );
+
+    if dry_run {
+        if halt_preview.halt_owned_by_prep {
+            println!(
+                "would halt: {}",
+                halt_preview.halt_reason.as_deref().unwrap_or("")
+            );
+        } else {
+            println!(
+                "would preserve existing operator halt: {} (not owned by upgrade-prep)",
+                halt_preview.halt_reason.as_deref().unwrap_or("halted")
+            );
+        }
+        println!(
+            "would write manifest: {}",
+            manifest_store::manifest_path(&state_dir).display()
+        );
+        for (project, path) in &targets {
+            if fleet.is_open(&project.name, path) {
+                if wrap_confirmed(path) {
+                    println!(
+                        "  {:<width$}already wrapped \u{2014} would close",
+                        project.name,
+                        width = LABEL_WIDTH
+                    );
+                } else {
+                    println!(
+                        "  {:<width$}would wrap (wait up to {})",
+                        project.name,
+                        describe_timeout(timeout),
+                        width = LABEL_WIDTH
+                    );
+                }
+            } else if wrap_confirmed(path) {
+                println!(
+                    "  {:<width$}already down",
+                    project.name,
+                    width = LABEL_WIDTH
+                );
+            } else if quota_wrap_confirmed(path) {
+                println!(
+                    "  {:<width$}already parked (quota)",
+                    project.name,
+                    width = LABEL_WIDTH
+                );
+            } else {
+                println!(
+                    "  {:<width$}MISSING NEXUS \u{2014} no open Nexus; upgrade-prep never starts one",
+                    project.name,
+                    width = LABEL_WIDTH
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    // Acquire the advisory lifecycle lock for the full prep orchestration span.
+    let _lock = manifest_store::acquire_lock(&state_dir)
+        .map_err(|err| Failure::Operation(format!("could not acquire lifecycle lock: {err}")))?;
+    let prior_manifest = check_existing_manifest(&state_dir)?;
+    let now = OffsetDateTime::now_utc();
+    let created_at = mv_core::time::format_seconds_utc(now);
+    let existing_halt = read_halt_state(&state_dir);
+    let halt_plan = resolve_upgrade_halt(&existing_halt, prior_manifest.as_ref(), &reason, now);
+
+    // Step 1: halt dispatch FIRST, before writing sidecars or sending any
+    // wrap prompt.
+    if halt_plan.write_halt {
+        let halt_state = HaltState {
+            halted: true,
+            reason: halt_plan.halt_reason.clone(),
+            at: Some(created_at.clone()),
+        };
+        write_halt_state(&state_dir, &halt_state)
+            .map_err(|error| Failure::Operation(format!("could not write halt state: {error}")))?;
+        println!("{}", format_halt_line(&halt_state));
+    } else {
+        println!(
+            "fleet halt preserved (not owned by upgrade-prep): {}",
+            halt_plan.halt_reason.as_deref().unwrap_or("halted")
+        );
+    }
+    flush_stdout();
+
+    // Preserve `was_open: true` across retries within the same prep cycle if a
+    // project was already wrapped and closed by an earlier failed attempt.
+    let prior_open_names: HashSet<&str> = prior_manifest
+        .as_ref()
+        .filter(|m| matches!(m.state, ManifestState::Preparing | ManifestState::Failed))
+        .map(|m| {
+            m.projects
+                .iter()
+                .filter(|p| p.was_open)
+                .map(|p| p.name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let fleet_snapshot = FleetSnapshot {
+        max_concurrent: config.max_concurrent,
+        seat_caps: snapshot_seat_caps(&config, &state_dir),
+        halt_reason: halt_plan.halt_reason.clone(),
+        halt_owned_by_prep: halt_plan.halt_owned_by_prep,
+        halt_owner_token: halt_plan.halt_owner_token.clone(),
+    };
+    let mut manifest = LifecycleManifest::new_preparing(
+        state_dir.to_string_lossy().into_owned(),
+        config_path.to_string_lossy().into_owned(),
+        created_at,
+        fleet_snapshot,
+    );
+    manifest.deadline_at = compute_deadline_at(now, timeout);
+
+    let mut statuses: Vec<PrepStatus> = Vec::with_capacity(targets.len());
+    let mut non_hub_open: Vec<usize> = Vec::new();
+    let mut hub_open: Vec<usize> = Vec::new();
+
+    for (idx, (project, path)) in targets.iter().enumerate() {
+        let is_open = fleet.is_open(&project.name, path);
+        let is_hub = project.name == HUB_PROJECT_NAME;
+        let was_open =
+            is_open || (prior_open_names.contains(project.name.as_str()) && wrap_confirmed(path));
+        manifest.projects.push(ProjectSnapshot {
+            name: project.name.clone(),
+            path: path.to_string_lossy().into_owned(),
+            hub: is_hub,
+            was_open,
+            close_order: ((idx + 1) * 10) as u32,
+            next_steps: Vec::new(),
+            passdown: PassdownRef {
+                state: snapshot_passdown_state(path),
+                path: PASSDOWN_FILE.to_string(),
+            },
+            restart_notes: Vec::new(),
+            pending_asks: Vec::new(),
+            pending_mail: None,
+            prod_stop: ProdStopState::default(),
+            failure: None,
+            rescue_conflicts: Vec::new(),
+        });
+        statuses.push(PrepStatus::Pending);
+
+        if is_open {
+            if is_hub {
+                hub_open.push(idx);
+            } else {
+                non_hub_open.push(idx);
+            }
+        }
+    }
+
+    // Step 2: write the manifest in `preparing` state before prompting any
+    // Nexus.
+    manifest_store::save(&state_dir, &manifest)
+        .map_err(|err| Failure::Operation(format!("could not write lifecycle manifest: {err}")))?;
+    let manifest_file = manifest_store::manifest_path(&state_dir);
+    println!("manifest: {} (state: preparing)", manifest_file.display());
+    flush_stdout();
+
+    // Classify non-open projects first so their state is visible in the
+    // progress stream immediately.
+    for (idx, (project, path)) in targets.iter().enumerate() {
+        if fleet.is_open(&project.name, path) {
+            continue;
+        }
+        if wrap_confirmed(path) {
+            statuses[idx] = PrepStatus::AlreadyDown;
+            manifest.projects[idx].passdown.state = PassdownState::Wrapped;
+            println!(
+                "  {:<width$}already down",
+                project.name,
+                width = LABEL_WIDTH
+            );
+        } else if quota_wrap_confirmed(path) {
+            statuses[idx] = PrepStatus::AlreadyQuotaParked;
+            manifest.projects[idx].passdown.state = PassdownState::QuotaWrapped;
+            println!(
+                "  {:<width$}already parked (quota)",
+                project.name,
+                width = LABEL_WIDTH
+            );
+        } else {
+            let msg = "no open Nexus; upgrade-prep never starts one".to_string();
+            statuses[idx] = PrepStatus::MissingNexus;
+            manifest.projects[idx].failure = Some(msg);
+            println!(
+                "  {:<width$}MISSING NEXUS \u{2014} no open Nexus; upgrade-prep never starts one",
+                project.name,
+                width = LABEL_WIDTH
+            );
+        }
+        flush_stdout();
+    }
+
+    // Step 3: wrap open projects in two deterministic waves — all non-hub
+    // projects first, then the hub last — so the hub never begins wrapping
+    // until every other project has completed or reported its outcome. Even
+    // when a project fails or times out, all remaining projects (and the hub)
+    // continue processing.
+    let timing = Timing::default();
+    let mut wrapped_indices: Vec<usize> = Vec::new();
+    for wave in [&non_hub_open, &hub_open] {
+        let mut wave_waiting: Vec<(usize, String, PathBuf)> = Vec::new();
+        for &idx in wave {
+            let (project, ref path) = targets[idx];
+            let already_wrapped = sidecar_value(path).as_deref() == Some("wrapped");
+            if let Err(error) = ensure_pending_sidecar(path) {
+                let msg = format!("could not write passdown.state: {error}");
+                statuses[idx] = PrepStatus::SidecarError(msg.clone());
+                manifest.projects[idx].failure = Some(msg.clone());
+                println!(
+                    "  {:<width$}FAILED (sidecar) \u{2014} {msg}",
+                    project.name,
+                    width = LABEL_WIDTH
+                );
+                flush_stdout();
+                continue;
+            }
+            manifest.projects[idx].passdown.state = snapshot_passdown_state(path);
+
+            if already_wrapped {
+                if wrap_confirmed(path) {
+                    statuses[idx] = PrepStatus::Wrapped;
+                    manifest.projects[idx].passdown.state = PassdownState::Wrapped;
+                    println!(
+                        "  {:<width$}already wrapped \u{2014} waiting to close",
+                        project.name,
+                        width = LABEL_WIDTH
+                    );
+                    flush_stdout();
+                    wrapped_indices.push(idx);
+                } else {
+                    statuses[idx] = PrepStatus::Waiting;
+                    println!(
+                        "  {:<width$}already wrapped \u{2014} waiting for PASSDOWN.md",
+                        project.name,
+                        width = LABEL_WIDTH
+                    );
+                    flush_stdout();
+                    wave_waiting.push((idx, project.name.clone(), path.clone()));
+                }
+            } else {
+                match deliver_wrap_prompt(&mut herdr, &fleet, project, path, seat_account, &timing)
+                {
+                    Ok(()) => {
+                        statuses[idx] = PrepStatus::Waiting;
+                        println!(
+                            "  {:<width$}wrap prompt delivered (waiting up to {})",
+                            project.name,
+                            describe_timeout(timeout),
+                            width = LABEL_WIDTH
+                        );
+                        flush_stdout();
+                        wave_waiting.push((idx, project.name.clone(), path.clone()));
+                    }
+                    Err(message) => {
+                        let failure = format!("UNREACHABLE \u{2014} {message}");
+                        statuses[idx] = PrepStatus::Unreachable(message.clone());
+                        manifest.projects[idx].failure = Some(failure);
+                        println!(
+                            "  {:<width$}UNREACHABLE \u{2014} {message}",
+                            project.name,
+                            width = LABEL_WIDTH
+                        );
+                        flush_stdout();
+                    }
+                }
+            }
+        }
+
+        let budget_label = describe_timeout(timeout);
+        let (wave_wrapped, wave_timed_out) = wait_wave_wrapped(
+            &wave_waiting,
+            timeout,
+            WRAP_POLL,
+            wrap_confirmed,
+            |idx, name| {
+                statuses[idx] = PrepStatus::Wrapped;
+                manifest.projects[idx].passdown.state = PassdownState::Wrapped;
+                println!("  {:<width$}wrapped", name, width = LABEL_WIDTH);
+                flush_stdout();
+            },
+            |elapsed, snapshot| {
+                let parts: Vec<String> = snapshot
+                    .iter()
+                    .map(|(_, name, done)| {
+                        let label = if *done { "wrapped" } else { "wrapping" };
+                        format!("{name}: {label}")
+                    })
+                    .collect();
+                println!(
+                    "  [progress {}s/{budget_label}] {}",
+                    elapsed.as_secs(),
+                    parts.join(", ")
+                );
+                flush_stdout();
+            },
+        );
+        wrapped_indices.extend(wave_wrapped);
+        for idx in wave_timed_out {
+            let (project, ref path) = targets[idx];
+            let msg = format!("PASSDOWN.md was not confirmed within {budget_label}");
+            statuses[idx] = PrepStatus::TimedOut(msg.clone());
+            manifest.projects[idx].passdown.state = snapshot_passdown_state(path);
+            manifest.projects[idx].failure = Some(format!("TIMEOUT \u{2014} {msg}"));
+            println!(
+                "  {:<width$}TIMEOUT \u{2014} {msg}",
+                project.name,
+                width = LABEL_WIDTH
+            );
+            flush_stdout();
+        }
+    }
+
+    // Step 4: close settled workspaces in deterministic hub-last order.
+    wrapped_indices.sort_unstable();
+    if !wrapped_indices.is_empty() {
+        match FleetState::fetch(&mut herdr, true) {
+            Ok(fleet_after) => {
+                for &idx in &wrapped_indices {
+                    let (project, ref path) = targets[idx];
+                    match close_if_wrapped(&mut herdr, &fleet_after, project, path) {
+                        Ok(true) => {
+                            statuses[idx] = PrepStatus::Closed;
+                            println!("  {:<width$}closed", project.name, width = LABEL_WIDTH);
+                        }
+                        Ok(false) => {
+                            statuses[idx] = PrepStatus::AlreadyClosed;
+                            println!(
+                                "  {:<width$}already closed",
+                                project.name,
+                                width = LABEL_WIDTH
+                            );
+                        }
+                        Err(message) => {
+                            statuses[idx] = PrepStatus::Kept(message.clone());
+                            manifest.projects[idx].failure =
+                                Some(format!("KEPT \u{2014} {message}"));
+                            println!(
+                                "  {:<width$}KEPT \u{2014} {message}",
+                                project.name,
+                                width = LABEL_WIDTH
+                            );
+                        }
+                    }
+                    flush_stdout();
+                }
+            }
+            Err(message) => {
+                for &idx in &wrapped_indices {
+                    statuses[idx] = PrepStatus::Kept(message.clone());
+                    manifest.projects[idx].failure = Some(format!(
+                        "could not refresh Herdr state before close: {message}"
+                    ));
+                }
+                eprintln!("{message}");
+            }
+        }
+    }
+
+    // Step 5: print final per-project progress summary, persist manifest as
+    // `ready` or `failed`, and gate `Safe to shut down / upgrade now` strictly
+    // on every selected project completing with zero failures.
+    println!("\nUpgrade prep summary:");
+    for (idx, (project, _)) in targets.iter().enumerate() {
+        println!(
+            "  {:<width$}{}",
+            project.name,
+            statuses[idx].summary_label(),
+            width = LABEL_WIDTH
+        );
+    }
+
+    manifest.updated_at = Some(mv_core::time::format_seconds_utc(OffsetDateTime::now_utc()));
+    let failed_projects: Vec<(&str, &str)> = manifest
+        .projects
+        .iter()
+        .filter_map(|p| p.failure.as_deref().map(|f| (p.name.as_str(), f)))
+        .collect();
+
+    if failed_projects.is_empty() {
+        manifest.state = ManifestState::Ready;
+        manifest_store::save(&state_dir, &manifest).map_err(|err| {
+            Failure::Operation(format!(
+                "could not finalize lifecycle manifest as ready: {err}"
+            ))
+        })?;
+        println!(
+            "\nmanifest: {} (state: ready)\n{SAFE_TO_SHUT_DOWN_LINE}",
+            manifest_file.display()
+        );
+        if !manifest.fleet.halt_owned_by_prep {
+            println!(
+                "Needs attention: existing operator halt ({}) was preserved and will not be cleared automatically on resume.",
+                manifest
+                    .fleet
+                    .halt_reason
+                    .as_deref()
+                    .unwrap_or("halted")
+            );
+        }
+        let quota_parked: Vec<&str> = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (project, _))| {
+                matches!(statuses[idx], PrepStatus::AlreadyQuotaParked)
+                    .then_some(project.name.as_str())
+            })
+            .collect();
+        if !quota_parked.is_empty() {
+            println!(
+                "Needs attention: quota-parked project(s) remained quota-wrapped: {}.",
+                quota_parked.join(", ")
+            );
+        }
+        Ok(())
+    } else {
+        manifest.state = ManifestState::Failed;
+        manifest_store::save(&state_dir, &manifest).map_err(|err| {
+            Failure::Operation(format!(
+                "could not persist failed lifecycle manifest: {err}"
+            ))
+        })?;
+        println!(
+            "\nmanifest: {} (state: failed)\nUpgrade prep incomplete \u{2014} do NOT shut down or upgrade yet.\nNeeds attention:",
+            manifest_file.display()
+        );
+        for (name, failure) in &failed_projects {
+            println!("  - {name}: {failure}");
+        }
+        println!(
+            "Halt and manifest retained for retry; resolve the issue(s) above and re-run `multiverse upgrade-prep`."
+        );
         Err(Failure::Reported(ERROR))
     }
 }
@@ -1004,6 +1761,163 @@ mod tests {
         assert!(!bring_up_confirmed(dir.path()));
         write_sidecar(dir.path(), "up").unwrap();
         assert!(bring_up_confirmed(dir.path()));
+    }
+
+    #[test]
+    fn collect_requested_projects_merges_and_deduplicates_flag_and_positionals() {
+        let matches = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "upgrade-prep",
+                "--project",
+                "hub",
+                "--project",
+                "alpha",
+                "alpha",
+                "beta",
+            ])
+            .unwrap();
+        let prep = matches.subcommand_matches("upgrade-prep").unwrap();
+        assert_eq!(
+            collect_requested_projects(prep),
+            vec!["hub", "alpha", "beta"]
+        );
+
+        let alias = crate::args::command()
+            .try_get_matches_from(["multiverse", "down", "--for-upgrade", "beta", "alpha"])
+            .unwrap();
+        let down = alias.subcommand_matches("down").unwrap();
+        assert_eq!(collect_requested_projects(down), vec!["beta", "alpha"]);
+    }
+
+    #[test]
+    fn resolve_upgrade_halt_owns_fresh_or_retry_halt_and_preserves_operator_halt() {
+        let now = OffsetDateTime::from_unix_timestamp(1_796_413_122).unwrap();
+
+        // Fresh fleet: upgrade-prep owns the halt.
+        let unhalted = HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        let fresh = resolve_upgrade_halt(&unhalted, None, "host upgrade", now);
+        assert!(fresh.write_halt);
+        assert!(fresh.halt_owned_by_prep);
+        assert_eq!(
+            fresh.halt_reason.as_deref(),
+            Some("fleet upgrade-prep: host upgrade")
+        );
+        assert!(mv_core::id::is_valid_identifier(
+            fresh.halt_owner_token.as_deref().unwrap()
+        ));
+
+        // Unrelated operator halt: preserved, not owned by prep.
+        let operator = HaltState {
+            halted: true,
+            reason: Some("maintenance".to_string()),
+            at: Some("2026-12-04T18:00:00+00:00".to_string()),
+        };
+        let preserved = resolve_upgrade_halt(&operator, None, "host upgrade", now);
+        assert!(!preserved.write_halt);
+        assert!(!preserved.halt_owned_by_prep);
+        assert_eq!(preserved.halt_reason.as_deref(), Some("maintenance"));
+        assert_eq!(preserved.halt_owner_token, None);
+
+        // Retry of an existing upgrade-prep halt: keeps ownership and reuses
+        // the prior token from the manifest when present.
+        let retry_halt = HaltState {
+            halted: true,
+            reason: Some("fleet upgrade-prep: host upgrade".to_string()),
+            at: Some("2026-12-04T18:00:00+00:00".to_string()),
+        };
+        let prior = LifecycleManifest::new_preparing(
+            "/tmp/state",
+            "/tmp/config.toml",
+            "2026-12-04T18:00:00+00:00",
+            FleetSnapshot {
+                max_concurrent: 4,
+                seat_caps: BTreeMap::new(),
+                halt_reason: Some("fleet upgrade-prep: host upgrade".to_string()),
+                halt_owned_by_prep: true,
+                halt_owner_token: Some("prep-existing-token".to_string()),
+            },
+        );
+        let retried = resolve_upgrade_halt(&retry_halt, Some(&prior), "host upgrade", now);
+        assert!(retried.write_halt);
+        assert!(retried.halt_owned_by_prep);
+        assert_eq!(
+            retried.halt_owner_token.as_deref(),
+            Some("prep-existing-token")
+        );
+    }
+
+    #[test]
+    fn compute_deadline_at_handles_zero_and_fractional_timeouts() {
+        let now = OffsetDateTime::from_unix_timestamp(1_796_413_122).unwrap();
+        assert_eq!(compute_deadline_at(now, Duration::MAX), None);
+        let half_sec = compute_deadline_at(now, Duration::from_millis(500)).unwrap();
+        let created = mv_core::time::format_seconds_utc(now);
+        assert!(
+            mv_core::time::parse_flexible(&half_sec).unwrap()
+                >= mv_core::time::parse_flexible(&created).unwrap(),
+            "deadline {half_sec} must not precede created_at {created}"
+        );
+    }
+
+    #[test]
+    fn wait_wave_wrapped_completes_one_project_while_another_times_out() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let path_b = dir_b.path().to_path_buf();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            fs::create_dir_all(path_b.join(".multiverse")).unwrap();
+            fs::write(path_b.join(PASSDOWN_FILE), "## STATE\n").unwrap();
+            write_sidecar(&path_b, "wrapped").unwrap();
+        });
+
+        let waiting = vec![
+            (0usize, "stuck".to_string(), dir_a.path().to_path_buf()),
+            (1usize, "finishes".to_string(), dir_b.path().to_path_buf()),
+        ];
+        let mut saw_wrapped = Vec::new();
+        let mut saw_ticks = 0usize;
+        let (wrapped, timed_out) = wait_wave_wrapped(
+            &waiting,
+            Duration::from_millis(80),
+            Duration::from_millis(10),
+            wrap_confirmed,
+            |idx, name| saw_wrapped.push((idx, name.to_string())),
+            |_elapsed, _snapshot| saw_ticks += 1,
+        );
+        writer.join().unwrap();
+
+        assert_eq!(wrapped, vec![1]);
+        assert_eq!(timed_out, vec![0]);
+        assert_eq!(saw_wrapped, vec![(1, "finishes".to_string())]);
+        assert!(saw_ticks >= 1, "progress callback must run while polling");
+    }
+
+    #[test]
+    fn prep_status_labels_never_contain_safe_to_shut_down() {
+        let statuses = [
+            PrepStatus::Pending,
+            PrepStatus::AlreadyDown,
+            PrepStatus::AlreadyQuotaParked,
+            PrepStatus::MissingNexus,
+            PrepStatus::SidecarError("boom".into()),
+            PrepStatus::Unreachable("gone".into()),
+            PrepStatus::Waiting,
+            PrepStatus::Wrapped,
+            PrepStatus::TimedOut("slow".into()),
+            PrepStatus::Closed,
+            PrepStatus::AlreadyClosed,
+            PrepStatus::Kept("busy".into()),
+        ];
+        for status in &statuses {
+            assert!(!status.summary_label().is_empty());
+            assert!(!status.summary_label().contains("Safe to shut down"));
+        }
     }
 
     fn test_config() -> Config {

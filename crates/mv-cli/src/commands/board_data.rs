@@ -44,11 +44,14 @@
 //!   it writes `activity.lastseen`, which `--read-only` must not do.
 //! - Every account now gets a quota window line (`LiveSource::read_quota`,
 //!   card `20261102-b-c1a2e5`): Codex keeps its live session-log reader
-//!   (`limits::read_and_record_codex_usage`); every other kind reads back
-//!   whatever the shared `mv_state::gauge` store already holds for that
-//!   pool (plain structs, not `serde_json::Value` — no new dependency
-//!   needed), falling back to the same `"window: n/a (not reported)"` line
-//!   `board.py`'s `_window_lines` does when nothing has been recorded yet.
+//!   (`limits::read_and_record_codex_usage`, or `limits::read_codex_usage`
+//!   under `--read-only` / `MULTIVERSE_READ_ONLY=1`); Grok reads passively
+//!   from `mv_state::gauge` and Home's seat-usage file without spawning
+//!   `grok usage --json`; every other kind reads back whatever the shared
+//!   `mv_state::gauge` store already holds for that pool (plain structs,
+//!   not `serde_json::Value` — no new dependency needed), falling back to
+//!   the same `"window: n/a (not reported)"` line `board.py`'s
+//!   `_window_lines` does when nothing has been recorded yet.
 //! - Claude accounts now get a real 24h token total (`claude_tokens_24h`,
 //!   card `20261102-b-2c4922`'s token-usage half): every `*.jsonl` under
 //!   `<config_dir>/projects/`, summed with `mv_engine::usage::
@@ -705,6 +708,7 @@ pub(crate) struct LiveSource {
     state_dir: PathBuf,
     active: bool,
     reconcile: bool,
+    read_only: bool,
     agent_fingerprint: std::cell::Cell<u64>,
 }
 
@@ -719,13 +723,16 @@ impl LiveSource {
         let config = mv_config::load::load_config(&path)
             .map_err(|error| Failure::Config(error.to_string()))?;
         let state_dir = state_dir_from_config(&path);
+        let read_only = args.get_flag("read-only")
+            || std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
         Ok(Self {
             config,
             state_dir,
             active: args.get_flag("active"),
             reconcile: !args.get_flag("no-reconcile")
-                && !args.get_flag("read-only")
+                && !read_only
                 && args.get_one::<crate::args::WatchArg>("watch").is_none(),
+            read_only,
             agent_fingerprint: std::cell::Cell::new(0),
         })
     }
@@ -1061,31 +1068,29 @@ impl LiveSource {
             });
         }
         if account.kind == "grok" || account.vendor == "grok" {
-            if let Some(entry) = usage::grok_gauge(
+            // Card `20261204-b-a2324e`: `board` is a read path and must never
+            // spawn `grok usage --json`. Read passively from the stored gauge
+            // (`gauge-state.json`) and Home's seat-usage file (`grok.json` or
+            // per-account `usage_file`), preferring the newer observation.
+            let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
+            let path = usage::grok_usage_path(
                 &self.state_dir,
                 account.usage_file.as_deref().map(Path::new),
-                Some(&account.config_dir_var),
-                account.config_dir.value(),
-                now,
-            ) {
-                return entry.percent_left.map(|primary| {
-                    QuotaReading {
-                        primary: Some(primary),
-                        secondary: entry.percent_left_secondary,
-                        ..Default::default()
-                    }
-                    .with_clocks(&entry)
-                });
-            }
-            let gauges = mv_state::gauge::load(&self.state_dir);
-            let entry = gauges.get(&account.pool)?;
+            );
+            let file_reading =
+                usage::read_grok_usage_raw_with(|| None, &path, now, mv_core::time::local_datetime)
+                    .filter(|reading| !reading.is_stale(now));
+            let entry = match file_reading {
+                Some(reading) => limits::grok_seat_gauge(&reading, stored.as_ref()).or(stored),
+                None => stored,
+            }?;
             let reading = entry.percent_left.map(|primary| {
                 QuotaReading {
                     primary: Some(primary),
                     secondary: entry.percent_left_secondary,
                     ..Default::default()
                 }
-                .with_clocks(entry)
+                .with_clocks(&entry)
             })?;
             return (!reading.primary_is_stale(now)).then_some(reading);
         }
@@ -1126,11 +1131,16 @@ impl LiveSource {
         }
         if account.kind == "codex" {
             if let Some(dir) = account.config_dir.value() {
-                if let Some(reading) = limits::read_and_record_codex_usage(
-                    Path::new(dir),
-                    &self.state_dir,
-                    &account.pool,
-                ) {
+                let reading = if self.read_only {
+                    limits::read_codex_usage(Path::new(dir))
+                } else {
+                    limits::read_and_record_codex_usage(
+                        Path::new(dir),
+                        &self.state_dir,
+                        &account.pool,
+                    )
+                };
+                if let Some(reading) = reading {
                     // Live percents keep this reading's own reset clocks —
                     // overlaying the persisted gauge would mix a newer
                     // store's clocks onto an older transcript when
@@ -1172,7 +1182,9 @@ impl LiveSource {
     fn tokens_24h(&self, account: &Account, now: OffsetDateTime) -> Option<String> {
         let dir = account.config_dir.value()?;
         match account.kind.as_str() {
-            "claude" => claude_tokens_24h(dir, now, &self.state_dir).map(format_tokens_24h),
+            "claude" => {
+                claude_tokens_24h(dir, now, &self.state_dir, self.read_only).map(format_tokens_24h)
+            }
             "codex" => codex_tokens_24h(dir, now).map(format_tokens_24h),
             _ => None,
         }
@@ -1848,7 +1860,12 @@ fn save_token_cache(cache_path: &Path, entries: &HashMap<PathBuf, TokenCacheEntr
 /// evidenced log at all, same as Python's "nothing to show" case; a
 /// directory that exists but has had no recent activity still returns
 /// `Some(0)`, a real answer rather than "n/a".
-fn claude_tokens_24h(config_dir: &str, now: OffsetDateTime, state_dir: &Path) -> Option<u64> {
+fn claude_tokens_24h(
+    config_dir: &str,
+    now: OffsetDateTime,
+    state_dir: &Path,
+    read_only: bool,
+) -> Option<u64> {
     let root = Path::new(config_dir).join("projects");
     if !root.is_dir() {
         return None;
@@ -1905,7 +1922,7 @@ fn claude_tokens_24h(config_dir: &str, now: OffsetDateTime, state_dir: &Path) ->
         next.insert(path.clone(), (size, mtime_sec, mtime_nsec, messages));
     }
 
-    if cache_changed {
+    if !read_only && cache_changed {
         save_token_cache(&cache_path, &next);
     }
     Some(total)
@@ -3506,7 +3523,7 @@ mod tests {
         let now = OffsetDateTime::from_unix_timestamp(0).unwrap();
         let state_dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path()),
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
             Some(18)
         );
     }
@@ -3517,7 +3534,7 @@ mod tests {
         let now = OffsetDateTime::from_unix_timestamp(0).unwrap();
         let state_dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path()),
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
             None
         );
     }
@@ -3544,7 +3561,7 @@ mod tests {
         assert!(status.success(), "touch -t to age the jsonl mtime");
         let state_dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path()),
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
             Some(0)
         );
     }
@@ -3564,7 +3581,7 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
 
         assert_eq!(
-            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path()),
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
             Some(15)
         );
         assert!(claude_token_cache_path(state_dir.path()).is_file());
@@ -3593,7 +3610,7 @@ mod tests {
         );
 
         assert_eq!(
-            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path()),
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
             Some(15)
         );
     }
@@ -5478,6 +5495,7 @@ short = "cl"
             state_dir: state_dir.to_path_buf(),
             active: false,
             reconcile: false,
+            read_only: false,
             agent_fingerprint: std::cell::Cell::new(0),
         }
     }
@@ -6081,6 +6099,488 @@ scout = ["seat"]
         assert_eq!(
             events.get(a).unwrap().outcome.unwrap().fields.get("status"),
             Some(&"blocked".to_string())
+        );
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// Recursive snapshot of every directory and file under `root` (including
+    /// `root` itself): relative path, raw bytes (for files), and
+    /// `(mtime, mtime_nsec)` so any create, rewrite, or touch is detected.
+    fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, i64, i64)> {
+        fn walk(base: &Path, current: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>, i64, i64)>) {
+            let meta = std::fs::symlink_metadata(current).unwrap();
+            let rel = current.strip_prefix(base).unwrap().to_path_buf();
+            let bytes = if meta.is_file() {
+                Some(std::fs::read(current).unwrap())
+            } else {
+                None
+            };
+            out.push((rel, bytes, meta.mtime(), meta.mtime_nsec()));
+            if meta.is_dir() {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(current)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                entries.sort();
+                for entry in entries {
+                    walk(base, &entry, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn set_file_mtime_past(path: &Path, seconds_ago: u64) {
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+
+    fn write_sentinel_grok_script(dir: &Path, sentinel: &Path, payload: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-grok");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'invoked\\n' > '{}'\nprintf '%s\\n' '{}'\n",
+                sentinel.display(),
+                payload.replace('\'', "'\\''"),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    /// Card `20261204-b-9f89d4` (R1): in read-only mode, `claude_tokens_24h`
+    /// reads an existing cache if present and never creates or updates
+    /// `claude-token-scan-cache.tsv`.
+    #[test]
+    fn claude_tokens_24h_read_only_reads_existing_cache_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("projects").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let path = project_dir.join("session.jsonl");
+        let original = concat!(
+            r#"{"type":"assistant","timestamp_ms":100,"message":{"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            "\n",
+        );
+        std::fs::write(&path, original).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(0).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let cache_path = claude_token_cache_path(state_dir.path());
+
+        // Cold cache in read-only mode computes the total without creating the cache file.
+        assert_eq!(
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), true),
+            Some(15)
+        );
+        assert!(
+            !cache_path.exists(),
+            "read-only scan must not create claude-token-scan-cache.tsv"
+        );
+
+        // Warm the cache in writable mode, then replace bytes while keeping
+        // identical size+mtime so only a cache hit still reports 15.
+        assert_eq!(
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
+            Some(15)
+        );
+        assert!(cache_path.is_file());
+        set_file_mtime_past(&cache_path, 30);
+
+        let replaced = concat!(
+            r#"{"type":"assistant","timestamp_ms":100,"message":{"usage":{"input_tokens":99,"output_tokens":9}}}"#,
+            "\n",
+        );
+        assert_eq!(original.len(), replaced.len());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, replaced).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        // Add a second uncached file so `cache_changed` is true and an ungated
+        // save would rewrite `claude-token-scan-cache.tsv`.
+        std::fs::write(
+            project_dir.join("second.jsonl"),
+            concat!(
+                r#"{"type":"assistant","timestamp_ms":200,"message":{"usage":{"input_tokens":7}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let before = snapshot_tree(state_dir.path());
+        assert_eq!(
+            claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), true),
+            Some(22)
+        );
+        assert_eq!(
+            snapshot_tree(state_dir.path()),
+            before,
+            "read-only scan must keep cache file bytes and mtime unchanged"
+        );
+    }
+
+    /// Card `20261204-b-9f89d4` (R1): running the real `LiveSource` board
+    /// producer in read-only mode (`--read-only` or `MULTIVERSE_READ_ONLY=1`)
+    /// leaves the entire temp `state_dir` tree (files, bytes, mtimes) unchanged
+    /// across both empty and pre-seeded state dirs, even with live Claude and
+    /// Codex transcripts present.
+    #[test]
+    fn board_read_only_leaves_state_dir_tree_unchanged() {
+        let root = temp_project("board-ro-tree");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let claude_home = root.join("claude-home");
+        let claude_projects = claude_home.join("projects").join("demo");
+        std::fs::create_dir_all(&claude_projects).unwrap();
+        let now = now_utc();
+        let ts_ms = now.unix_timestamp() * 1000;
+        let session_path = claude_projects.join("s1.jsonl");
+        std::fs::write(
+            &session_path,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":1000,\"output_tokens\":250}}}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let codex_home = root.join("codex-home");
+        let codex_sessions = codex_home.join("sessions/2026/12/05");
+        std::fs::create_dir_all(&codex_sessions).unwrap();
+        std::fs::write(
+            codex_sessions.join("rollout.jsonl"),
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":35}}}}\n",
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[projects.demo]\npath = {:?}\n\n\
+                 [accounts.claude-main]\nkind = \"claude\"\nvendor = \"claude\"\npool = \"claude\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\n\n\
+                 [accounts.codex-main]\nkind = \"codex\"\nvendor = \"codex\"\npool = \"codex\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\n\n\
+                 [accounts.grok-main]\nkind = \"grok\"\nvendor = \"grok\"\npool = \"grok\"\n\
+                 config_dir_var = \"GROK_HOME\"\nconfig_dir = \"<<PLACEHOLDER: path>>\"\n",
+                root.to_str().unwrap(),
+                claude_home.to_str().unwrap(),
+                codex_home.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let fake = fake_board_herdr(&root, r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+
+        let _state = StateDirEnvGuard::set(&state_dir);
+
+        let assert_snapshot_accounts = |view: BoardView, expected_grok: &str| {
+            let BoardView::Project(snapshot) = view else {
+                panic!("expected single-project board view");
+            };
+            let accounts = &snapshot.fleet_health.accounts;
+            let claude = accounts.iter().find(|a| a.name == "claude-main").unwrap();
+            assert_eq!(claude.tokens_24h.as_deref(), Some("1.2K"));
+            let codex = accounts.iter().find(|a| a.name == "codex-main").unwrap();
+            assert_eq!(codex.quota_windows, vec!["primary: 65% left"]);
+            let grok = accounts.iter().find(|a| a.name == "grok-main").unwrap();
+            assert_eq!(grok.quota_windows, vec![expected_grok]);
+        };
+
+        // 1. Empty state dir with explicit `--read-only` flag.
+        {
+            let _ro = ScopedEnvVar::remove("MULTIVERSE_READ_ONLY");
+            let before = snapshot_tree(&state_dir);
+            let args = crate::args::command()
+                .try_get_matches_from([
+                    "multiverse",
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "board",
+                    "--read-only",
+                ])
+                .unwrap();
+            let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+            assert!(source.read_only);
+            assert!(!source.reconcile);
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            assert_snapshot_accounts(view, "window: n/a (no usage gauge)");
+            assert_eq!(
+                snapshot_tree(&state_dir),
+                before,
+                "--read-only must leave empty state_dir tree unchanged"
+            );
+        }
+
+        // 2. Empty state dir with `MULTIVERSE_READ_ONLY=1` and no CLI flag.
+        {
+            let _ro = ScopedEnvVar::set("MULTIVERSE_READ_ONLY", "1");
+            let before = snapshot_tree(&state_dir);
+            let args = crate::args::command()
+                .try_get_matches_from([
+                    "multiverse",
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "board",
+                ])
+                .unwrap();
+            let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+            assert!(source.read_only);
+            assert!(!source.reconcile);
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            assert_snapshot_accounts(view, "window: n/a (no usage gauge)");
+            assert_eq!(
+                snapshot_tree(&state_dir),
+                before,
+                "MULTIVERSE_READ_ONLY=1 must leave empty state_dir tree unchanged"
+            );
+        }
+
+        // 3. Pre-seeded state dir (existing cache + existing gauge-state.json +
+        // a newly added uncached transcript so a writable pass would rewrite
+        // both files): verify files, bytes, and mtimes stay unchanged.
+        assert_eq!(
+            claude_tokens_24h(claude_home.to_str().unwrap(), now, &state_dir, false),
+            Some(1250)
+        );
+        mv_state::gauge::with_locked(&state_dir, |map| {
+            map.insert(
+                "grok".to_owned(),
+                mv_state::gauge::GaugeEntry {
+                    vendor: Some("grok".to_owned()),
+                    percent_left: Some(82.0),
+                    label: Some("weekly limit".to_owned()),
+                    observed_at: Some(mv_core::time::format_seconds_utc(
+                        now - time::Duration::minutes(5),
+                    )),
+                    resets_at: Some(mv_core::time::format_seconds_utc(
+                        now + time::Duration::hours(24),
+                    )),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let cache_path = claude_token_cache_path(&state_dir);
+        let gauge_path = mv_state::gauge::store_path(&state_dir);
+        set_file_mtime_past(&cache_path, 30);
+        set_file_mtime_past(&gauge_path, 30);
+
+        // Add a second transcript file so the cache is stale relative to disk.
+        std::fs::write(
+            claude_projects.join("s2.jsonl"),
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":500}}}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let before = snapshot_tree(&state_dir);
+        for (env_ro, extra_flags) in [(false, vec!["--read-only"]), (true, vec![])] {
+            let _ro = if env_ro {
+                ScopedEnvVar::set("MULTIVERSE_READ_ONLY", "1")
+            } else {
+                ScopedEnvVar::remove("MULTIVERSE_READ_ONLY")
+            };
+            let mut argv = vec![
+                "multiverse",
+                "--config",
+                config_path.to_str().unwrap(),
+                "board",
+            ];
+            argv.extend(extra_flags);
+            let args = crate::args::command().try_get_matches_from(argv).unwrap();
+            let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("expected single-project board view");
+            };
+            let claude = snapshot
+                .fleet_health
+                .accounts
+                .iter()
+                .find(|a| a.name == "claude-main")
+                .unwrap();
+            assert_eq!(claude.tokens_24h.as_deref(), Some("1.8K"));
+            let grok = snapshot
+                .fleet_health
+                .accounts
+                .iter()
+                .find(|a| a.name == "grok-main")
+                .unwrap();
+            assert_eq!(grok.quota_windows, vec!["primary: 82% left"]);
+            assert_eq!(
+                snapshot_tree(&state_dir),
+                before,
+                "pre-seeded state_dir tree (files, bytes, mtimes) must stay unchanged (env_ro={env_ro})"
+            );
+        }
+    }
+
+    /// Card `20261204-b-a2324e` (R2): `board` (both default and `--read-only`)
+    /// must never spawn `MULTIVERSE_GROK_BIN` (`grok usage --json`); it reads
+    /// passively from `gauge-state.json` and Home's seat-usage file.
+    #[test]
+    fn board_never_spawns_grok_bin_and_uses_stored_or_file_gauge() {
+        let root = temp_project("board-no-grok-spawn");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sentinel = root.join("grok-invoked");
+        let now = now_utc();
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
+        let live_payload = format!(r#"{{"left_pct":91,"resets_at":"{reset}"}}"#);
+        let grok_bin = write_sentinel_grok_script(&root, &sentinel, &live_payload);
+
+        mv_state::gauge::with_locked(&state_dir, |map| {
+            map.insert(
+                "grok".to_owned(),
+                mv_state::gauge::GaugeEntry {
+                    vendor: Some("grok".to_owned()),
+                    percent_left: Some(77.0),
+                    label: Some("weekly limit".to_owned()),
+                    observed_at: Some(mv_core::time::format_seconds_utc(
+                        now - time::Duration::minutes(10),
+                    )),
+                    resets_at: Some(reset.clone()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[projects.demo]\npath = {:?}\n\n\
+                 [accounts.grok-seat]\nkind = \"grok\"\nvendor = \"grok\"\npool = \"grok\"\n\
+                 config_dir_var = \"GROK_HOME\"\nconfig_dir = \"<<PLACEHOLDER: path>>\"\n",
+                root.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let fake = fake_board_herdr(&root, r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+
+        let _state = StateDirEnvGuard::set(&state_dir);
+        let _grok = ScopedEnvVar::set(usage::GROK_BIN_ENV, &grok_bin);
+        let _ro = ScopedEnvVar::remove("MULTIVERSE_READ_ONLY");
+
+        for extra_flags in [vec!["--no-reconcile"], vec!["--read-only"]] {
+            let mut argv = vec![
+                "multiverse",
+                "--config",
+                config_path.to_str().unwrap(),
+                "board",
+            ];
+            argv.extend(extra_flags);
+            let args = crate::args::command().try_get_matches_from(argv).unwrap();
+            let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("expected single-project board view");
+            };
+            let grok = snapshot
+                .fleet_health
+                .accounts
+                .iter()
+                .find(|a| a.name == "grok-seat")
+                .unwrap();
+            assert_eq!(grok.quota_windows, vec!["primary: 77% left"]);
+            assert!(
+                !sentinel.exists(),
+                "board must never spawn MULTIVERSE_GROK_BIN"
+            );
+        }
+
+        // A newer seat-usage file supersedes the older stored gauge, still
+        // without spawning `MULTIVERSE_GROK_BIN`.
+        let file_path = usage::grok_usage_path(&state_dir, None);
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        let newer_obs = mv_core::time::format_seconds_utc(now - time::Duration::minutes(2));
+        std::fs::write(
+            &file_path,
+            format!(
+                r#"{{"seat":"grok","left_pct":86,"resets_at":"{reset}","checked_utc":"{newer_obs}"}}"#
+            ),
+        )
+        .unwrap();
+        let args = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "--config",
+                config_path.to_str().unwrap(),
+                "board",
+                "--read-only",
+            ])
+            .unwrap();
+        let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+        let (_, view) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+        let BoardView::Project(snapshot) = view else {
+            panic!("expected single-project board view");
+        };
+        let grok = snapshot
+            .fleet_health
+            .accounts
+            .iter()
+            .find(|a| a.name == "grok-seat")
+            .unwrap();
+        assert_eq!(grok.quota_windows, vec!["primary: 86% left"]);
+        assert!(
+            !sentinel.exists(),
+            "board with seat-usage file must never spawn MULTIVERSE_GROK_BIN"
         );
     }
 }

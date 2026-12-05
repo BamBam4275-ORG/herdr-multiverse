@@ -151,8 +151,11 @@ workspaces, starts interactive Nexus sessions, and writes project seeds.
 Subsequent dispatches can spend vendor quota and write assigned worktrees.
 The `Multiverse: Start` action itself runs `start multiverse`: it opens only
 the home `multiverse` workspace — a Nexus pane seeded as your cross-project
-chat, plus an unfocused live `dashboard` pane that runs
-`board --all --watch --read-only`. Add a `[projects.multiverse]` section to
+chat, plus an unfocused `board` tab and pane that runs
+`board --all --read-only` once (no `--watch` by default; pass `--dashboard`
+to `multiverse start`, set `[board].dashboard_tab = ["multiverse"]` or
+`true` in `config.toml`, or invoke `multiverse-dashboard` when you want
+auto-refresh). Add a `[projects.multiverse]` section to
 `config.toml` to use it; only a `short` (e.g. `short = "mv"`) is required,
 and `path` is optional — it defaults to `<state dir>/home`, created on first
 `start` if it does not exist. Open (or focus) an individual project's own
@@ -379,6 +382,43 @@ force-closes a pane; the Nexus does the project-specific work — writing
 `PASSDOWN.md`, stopping its own remote stack with `compose down` (never
 `-v`) after a verified backup on the way down, and running `BRING-UP`'s
 checks on the way back up.
+
+#### Upgrade prep (`multiverse upgrade-prep` / `multiverse down --for-upgrade`)
+
+`multiverse upgrade-prep [--project NAME...] [projects...] [--timeout SECONDS] [--reason TEXT] [--dry-run]`
+(and its alias `multiverse down --for-upgrade [projects...]`) prepares the
+fleet for a host or binary upgrade using the durable lifecycle manifest at
+`<fleet state dir>/lifecycle/upgrade-resume.json` (guarded by
+`upgrade-resume.lock`, written atomically at mode `0600`):
+
+1. Validates config, project selection, and any existing manifest before
+   writing anything (`--dry-run` is strictly write-free and prints the
+   deterministic plan without touching the halt, sidecars, lock, or
+   manifest).
+2. Sets the fleet halt (`fleet upgrade-prep: <reason>`) **before** writing
+   sidecars or sending any wrap prompt, recording halt ownership in the
+   manifest (`halt_owned_by_prep: true`). An existing unrelated operator
+   halt (such as `maintenance`) is preserved rather than overwritten
+   (`halt_owned_by_prep: false`) and called out for the operator.
+3. Selects projects deterministically with the hub (`multiverse`) last,
+   writes the manifest in `preparing` state, wraps non-hub open projects
+   first and the hub last using today's direct wrap-prompt delivery
+   (`WRAP_PROMPT`), polls with a live per-project progress view, and closes
+   settled workspaces hub-last.
+4. Only when every selected project completes without error does it write
+   the manifest in `ready` state and print `Safe to shut down / upgrade now`
+   plus any non-blocking operator notes. Any timeout, missing Nexus,
+   unreachable/blocked Nexus, sidecar error, or close refusal leaves the
+   halt in force, persists the manifest in a retryable `failed` state with
+   per-project failures, continues processing all other projects, never
+   prints `Safe to shut down`, and exits `1`.
+
+Exit codes stay in the standard `0`/`1`/`2`/`3` set (`0` ready or dry-run,
+`1` operational/prep failure or invalid `--timeout`, `2` CLI parse error,
+`3` missing/invalid config or unknown project name). Automatic lane rescue
+before close and a dedicated halted wake/replay path are planned follow-up
+slices; until they land, `upgrade-prep` uses today's `deliver_wrap_prompt`
+and `close_if_wrapped` guards.
 
 ### Quota park
 

@@ -154,6 +154,8 @@ pub struct Request {
     pub inputs: Vec<String>,
     pub scope: Vec<String>,
     pub exclude_vendor: Vec<String>,
+    /// Repeatable, ordered `--prefer <seat>` values; overrides fleet preference.
+    pub prefer: Vec<String>,
     pub reviewing: Vec<String>,
     /// Repeatable `--commits SHA`, oldest first. Only applied with exactly
     /// one `--reviewing` id; otherwise ignored after a warning.
@@ -646,6 +648,7 @@ fn request_from(args: &ArgMatches) -> Request {
         inputs: many(args, "input"),
         scope: many(args, "scope"),
         exclude_vendor: many(args, "exclude-vendor"),
+        prefer: many(args, "prefer"),
         reviewing: many(args, "reviewing"),
         commits: many(args, "commits"),
         full: args.get_flag("full"),
@@ -1017,6 +1020,13 @@ impl engine_dispatch::AccountLookup for ConfigAccounts<'_> {
             .map(|a| a.vendor.clone())
             .collect()
     }
+    fn resolve_account_name(&self, raw: &str) -> Option<String> {
+        self.0
+            .accounts
+            .get(raw)
+            .or_else(|| self.0.accounts.values().find(|a| a.short == raw))
+            .map(|a| a.name.clone())
+    }
 }
 
 /// Read only this project's dispatch history; planning never creates an index.
@@ -1032,19 +1042,11 @@ impl engine_dispatch::RoutingLookup for ProjectRouting<'_> {
         project: &str,
         task_id: &str,
     ) -> Option<engine_dispatch::LoggedDispatch> {
-        if project != self.project {
-            return None;
+        engine_dispatch::ProjectLogRouting {
+            project: self.project,
+            root: self.root,
         }
-        let log = std::fs::read_to_string(self.root.join(".multiverse/routing.log")).ok()?;
-        log.lines()
-            .filter_map(|line| mv_state::log::parse(line).ok())
-            .rfind(|record| {
-                record.event() == "dispatch"
-                    && record.fields.get("task").is_some_and(|id| id == task_id)
-            })
-            .map(|record| engine_dispatch::LoggedDispatch {
-                account: record.fields.get("account").cloned(),
-            })
+        .dispatch_for_task(project, task_id)
     }
 }
 
@@ -2089,7 +2091,31 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         &mut out,
         "ACCOUNT SELECTION  (spec §7 — explicit and logged, never inferred)",
     );
-    out.push_str(&format!("  project     {}  →  {}\n  chain       {}\n  selected    {}\n  outcome     {}\n  reason      {}\n", resolved.project_name, resolved.project_root.display(), resolved.chain_names.join(" → "), account.name, store.outcome, store.reason));
+    out.push_str(&format!(
+        "  project     {}  →  {}\n  chain       {}\n",
+        resolved.project_name,
+        resolved.project_root.display(),
+        resolved.chain_names.join(" → "),
+    ));
+    if let Some(pref) = resolved
+        .selection
+        .preference
+        .as_ref()
+        .filter(|p| !p.is_empty())
+    {
+        let source = pref
+            .source
+            .map(selector::PreferenceSource::label)
+            .unwrap_or("preference");
+        out.push_str(&format!(
+            "  prefer      {} ({source})\n",
+            pref.seats.join(" → ")
+        ));
+    }
+    out.push_str(&format!(
+        "  selected    {}\n  outcome     {}\n  reason      {}\n",
+        account.name, store.outcome, store.reason
+    ));
     for note in &resolved.exclusion_notes {
         out.push_str(&format!("  excluded    {note}\n"));
     }
@@ -2589,7 +2615,12 @@ impl RealEngine {
                 "no chain configured for role {role_display:?} in project {project_name:?}"
             ))
         })?;
-        let chain_names = reorder_chain_by_preference(&chain_names, &config.accounts, &config_dir);
+        let fleet_prefer = selector::load_fleet_prefer(&config_dir);
+        let chain_names = if request.prefer.is_empty() && fleet_prefer.is_empty() {
+            reorder_chain_by_preference(&chain_names, &config.accounts, &config_dir)
+        } else {
+            chain_names
+        };
 
         // Card 20261102-b-15ee38: one live `agent list` call, made only
         // when at least one chain entry is actually capped — see
@@ -2728,6 +2759,8 @@ impl RealEngine {
             task_len_chars: effective_task.chars().count(),
             reviewing: &request.reviewing,
             explicit_exclude_vendor: &request.exclude_vendor,
+            dispatch_prefer: &request.prefer,
+            fleet_prefer: &fleet_prefer,
             chain: &seats,
             policy: to_selector_policy(on_exhausted),
             review_policy,
@@ -3085,10 +3118,14 @@ impl Engine for RealEngine {
                     &store.config.review_policy.scope,
                 ) {
                     let reviewed_commit = request.commits.last().map(String::as_str);
-                    for lane_task_id in &store.reviewing {
+                    for task_id in &store.reviewing {
+                        let target = engine_dispatch::resolve_reviewing_lane_in_root(
+                            &store.project_root,
+                            task_id,
+                        );
                         mv_state::worktrees::record_reviewed(
                             &store.project_root,
-                            lane_task_id,
+                            &target.lane_task_id,
                             reviewed_commit,
                         );
                     }
@@ -3248,37 +3285,15 @@ fn role_short(role: Role) -> &'static str {
     }
 }
 
-/// The dispatch record's human-readable `reason` field — Python's
-/// `Selection.reason` property (`accounts.py:178-190`).
+/// The dispatch record's human-readable `reason` field — delegated to
+/// [`selector::Selection::describe_reason`] so selection business rules stay
+/// in `mv-engine`.
 pub(super) fn dispatch_reason(
     selection: &selector::Selection,
     role_display: &str,
     project_name: &str,
 ) -> String {
-    let reason = if selection.skipped.is_empty() && !selection.quota_notes.is_empty() {
-        format!("selected by quota headroom in {role_display} chain for {project_name}")
-    } else if selection.skipped.is_empty() {
-        format!("first entry in {role_display} chain for {project_name}")
-    } else {
-        let skipped = selection
-            .skipped
-            .iter()
-            .map(|s| format!("{} ({})", s.seat, s.reason))
-            .collect::<Vec<_>>()
-            .join("; ");
-        format!(
-            "entry {} in {role_display} chain for {project_name}; skipped {skipped}",
-            selection.skipped.len() + 1
-        )
-    };
-    if selection.quota_notes.is_empty() {
-        reason
-    } else {
-        format!(
-            "{reason}; quota headroom: {}",
-            selection.quota_notes.join("; ")
-        )
-    }
+    selection.describe_reason(role_display, project_name)
 }
 
 /// Either lock `DispatchStore::lock_fleet`/`lock_project` can hand back —
@@ -3409,11 +3424,7 @@ impl RealDispatchStore {
             .projects
             .get(&resolved.project_name)
             .and_then(|p| p.lane_setup.clone());
-        let outcome = if resolved.selection.is_fallback() {
-            "chain-fallback"
-        } else {
-            "chain-primary"
-        };
+        let outcome = resolved.selection.outcome();
         let reason = dispatch_reason(
             &resolved.selection,
             &resolved.role_display,
@@ -3588,7 +3599,9 @@ impl RealDispatchStore {
             &[]
         };
         for task in &self.reviewing {
-            parts.push(format!("\n### Lane {task}"));
+            let target = engine_dispatch::resolve_reviewing_lane_in_root(&self.project_root, task);
+            let lane = target.lane_task_id.as_str();
+            parts.push(format!("\n### Lane {lane}"));
             if policy.scope == "diff" {
                 let (diff, diff_note): (mv_engine::lane_diff::LaneDiff, &'static str) =
                     if !explicit_commits.is_empty() {
@@ -3609,16 +3622,18 @@ impl RealDispatchStore {
                         // still gets the full `lane_diff` against the
                         // lane's own cut point.
                         let since =
-                            mv_state::worktrees::last_reviewed_commit(&self.project_root, task);
+                            mv_state::worktrees::last_reviewed_commit(&self.project_root, lane);
                         match since {
                             Some(since) if policy.rereview == "diff" => {
                                 let fix_commits = mv_engine::lane_diff::fix_round_commits(
                                     &self.project_root,
-                                    task,
+                                    lane,
                                     &since,
                                 )
                                 .map_err(|e| {
-                                    RunnerError::Refused(format!("--reviewing {task:?}: {e}"))
+                                    RunnerError::Refused(
+                                        engine_dispatch::format_reviewing_lane_error(&target, &e),
+                                    )
                                 })?;
                                 (
                                     mv_engine::lane_diff::commit_set_diff(
@@ -3633,11 +3648,13 @@ impl RealDispatchStore {
                             _ => (
                                 mv_engine::lane_diff::lane_diff(
                                     &self.project_root,
-                                    task,
+                                    lane,
                                     policy.max_diff_lines,
                                 )
                                 .map_err(|e| {
-                                    RunnerError::Refused(format!("--reviewing {task:?}: {e}"))
+                                    RunnerError::Refused(
+                                        engine_dispatch::format_reviewing_lane_error(&target, &e),
+                                    )
                                 })?,
                                 "against this lane's own cut point",
                             ),
@@ -3677,7 +3694,7 @@ impl RealDispatchStore {
                     })
                 ));
             } else {
-                let branch = mv_state::worktrees::branch_name(task)
+                let branch = mv_state::worktrees::branch_name(lane)
                     .map_err(|e| RunnerError::Refused(e.to_string()))?;
                 parts.push(format!("`review_scope = \"repo\"` — explore the repository as needed. This lane's work is on branch `{branch}`."));
             }
@@ -3772,7 +3789,14 @@ impl RealDispatchStore {
 
         // Review metadata is shared by the preview and the dispatched brief.
         if self.role == Role::Critic {
-            brief.review_lanes = self.reviewing.clone();
+            brief.review_lanes = self
+                .reviewing
+                .iter()
+                .map(|task| {
+                    engine_dispatch::resolve_reviewing_lane_in_root(&self.project_root, task)
+                        .lane_task_id
+                })
+                .collect();
             brief.review_scope_section = self.review_scope()?;
             let rp = &self.config.review_policy;
             brief.review_policy = format!(
@@ -5471,6 +5495,7 @@ mod tests {
             inputs: vec!["a.md".into()],
             scope: vec![],
             exclude_vendor: vec![],
+            prefer: vec![],
             reviewing: vec![],
             commits: vec![],
             full: false,
@@ -7086,6 +7111,7 @@ review_scope = "repo"
                 inputs: Vec::new(),
                 scope: Vec::new(),
                 exclude_vendor: Vec::new(),
+                prefer: Vec::new(),
                 reviewing: Vec::new(),
                 commits: Vec::new(),
                 full: false,
@@ -7870,6 +7896,7 @@ review_scope = "repo"
             inputs: Vec::new(),
             scope: Vec::new(),
             exclude_vendor: Vec::new(),
+            prefer: Vec::new(),
             reviewing: Vec::new(),
             commits: Vec::new(),
             full: false,
@@ -9047,6 +9074,7 @@ review_scope = "repo"
             inputs: Vec::new(),
             scope: Vec::new(),
             exclude_vendor: Vec::new(),
+            prefer: Vec::new(),
             reviewing: Vec::new(),
             commits: Vec::new(),
             full: false,
@@ -9162,6 +9190,7 @@ review_scope = "repo"
             inputs: Vec::new(),
             scope: Vec::new(),
             exclude_vendor: Vec::new(),
+            prefer: Vec::new(),
             reviewing: Vec::new(),
             commits: Vec::new(),
             full: false,
@@ -10652,6 +10681,347 @@ review_scope = "repo"
         assert!(
             new_brief.contains("crates/mv-cli/src/args.rs: add --from-revise"),
             "{new_brief}"
+        );
+    }
+
+    #[test]
+    fn dry_run_logs_prefer_flag_skips_ineligible_and_overrides_fleet_preference_with_revert() {
+        let _state_dir = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let claude_home = dir.path().join("claude-home");
+        let codex_home = dir.path().join("codex-home");
+        let agy_home = dir.path().join("agy-home");
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&agy_home).unwrap();
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[accounts.claude]\nkind = \"claude\"\nshort = \"cl\"\ncommand = \"claude-wrap\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}\"\npool = \"claude:main\"\n\n\
+                 [accounts.codex]\nkind = \"codex\"\nshort = \"cx\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:main\"\n\n\
+                 [accounts.agy]\nkind = \"antigravity\"\nshort = \"ag\"\n\
+                 config_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = \"{}\"\npool = \"agy:main\"\n\n\
+                 [roles.scout]\nwrite_scope = \"none\"\n\
+                 [roles.scout.models]\nclaude = \"opus\"\ncodex = \"gpt\"\nantigravity = \"gemini\"\n\n\
+                 [projects.sandbox]\npath = \"{}\"\n\
+                 [projects.sandbox.chains]\nscout = [\"claude\", \"codex\", \"agy\"]\n",
+                claude_home.display(),
+                codex_home.display(),
+                agy_home.display(),
+                project.display(),
+            ),
+        )
+        .unwrap();
+
+        let dry_run = |extra: &[&str]| -> String {
+            let mut argv = vec![
+                "dispatch",
+                project.to_str().unwrap(),
+                "inspect layout",
+                "--role",
+                "scout",
+                "--dry-run",
+                "--config",
+                config_path.to_str().unwrap(),
+            ];
+            argv.extend_from_slice(extra);
+            let args = matches(&argv);
+            let mut out = Vec::new();
+            run(&args, &RealEngine, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        // 1. Baseline: no preference -> chain primary (claude).
+        let baseline = dry_run(&[]);
+        assert!(baseline.contains("  selected    claude\n"), "{baseline}");
+        assert!(
+            baseline.contains("  outcome     chain-primary\n"),
+            "{baseline}"
+        );
+        assert!(!baseline.contains("  prefer      "), "{baseline}");
+
+        // 2. Fleet preference stored in state_dir moves agy to front.
+        let state_dir = super::super::doctor::state_dir_from_config(&config_path);
+        selector::save_fleet_prefer(&state_dir, &["agy".into(), "codex".into()]).unwrap();
+        let with_fleet = dry_run(&[]);
+        assert!(
+            with_fleet.contains("  prefer      agy → codex (fleet preference)\n"),
+            "{with_fleet}"
+        );
+        assert!(with_fleet.contains("  selected    agy\n"), "{with_fleet}");
+        assert!(
+            with_fleet.contains("  outcome     preferred\n"),
+            "{with_fleet}"
+        );
+        assert!(
+            with_fleet.contains("  reason      selected via fleet preference (agy → codex)"),
+            "{with_fleet}"
+        );
+
+        // 3. --prefer overrides the fleet preference (short code works too).
+        let with_flag = dry_run(&["--prefer", "cx"]);
+        assert!(
+            with_flag.contains("  prefer      codex (--prefer)\n"),
+            "{with_flag}"
+        );
+        assert!(with_flag.contains("  selected    codex\n"), "{with_flag}");
+        assert!(
+            with_flag.contains("  outcome     preferred\n"),
+            "{with_flag}"
+        );
+        assert!(
+            with_flag.contains("  reason      selected via --prefer (codex)"),
+            "{with_flag}"
+        );
+
+        // 4. Ineligible preferred seat (lent off) is skipped with logged reason,
+        //    never forced, and falls through to the next preferred seat.
+        mv_engine::seatstate::set_lend(&state_dir, "agy", false).unwrap();
+        let skipped_fleet = dry_run(&[]);
+        assert!(
+            skipped_fleet.contains("  selected    codex\n"),
+            "{skipped_fleet}"
+        );
+        assert!(
+            skipped_fleet.contains("  outcome     preferred-fallback\n"),
+            "{skipped_fleet}"
+        );
+        assert!(
+            skipped_fleet.contains("  skipped     agy: lent off"),
+            "{skipped_fleet}"
+        );
+        assert!(
+            skipped_fleet.contains("skipped agy (lent off"),
+            "{skipped_fleet}"
+        );
+        mv_engine::seatstate::set_lend(&state_dir, "agy", true).unwrap();
+
+        // 5. Hard-ceiling preferred seat is skipped and logged.
+        let now = mv_core::time::now_utc();
+        let mut gauges = mv_state::gauge::GaugeMap::new();
+        gauges.insert(
+            "agy:main".to_owned(),
+            mv_state::gauge::GaugeEntry {
+                percent_left: Some(5.0),
+                window_minutes: Some(300),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                ..Default::default()
+            },
+        );
+        mv_state::gauge::save(&state_dir, &gauges).unwrap();
+        let hard_ceiling = dry_run(&["--prefer", "agy"]);
+        assert!(
+            hard_ceiling.contains("  selected    claude\n"),
+            "{hard_ceiling}"
+        );
+        assert!(
+            hard_ceiling.contains("  outcome     chain-fallback\n"),
+            "{hard_ceiling}"
+        );
+        assert!(
+            hard_ceiling.contains("  skipped     agy: quota hard ceiling 93% used"),
+            "{hard_ceiling}"
+        );
+
+        // 6. Revert check: clearing fleet preference restores baseline primary.
+        selector::clear_fleet_prefer(&state_dir).unwrap();
+        let reverted = dry_run(&[]);
+        assert!(reverted.contains("  selected    claude\n"), "{reverted}");
+        assert!(
+            reverted.contains("  outcome     chain-primary\n"),
+            "{reverted}"
+        );
+        assert!(!reverted.contains("  prefer      "), "{reverted}");
+    }
+
+    /// Card `20261204-b-8ac789`: `dispatch --reviewing <task>` resolves a fix
+    /// round (`--into` / `--from-revise`) and a two-round chain through
+    /// `.multiverse/routing.log` to the owning lane's diff and excluded author
+    /// vendor, names the owning task when that lane truly has no branch, and
+    /// refuses an unknown task cleanly.
+    ///
+    /// Revert check: reverting [`engine_dispatch::resolve_reviewing_lane_in_root`]
+    /// in `review_scope` causes `RealEngine.plan` for `fix1` and `fix2` below
+    /// to fail with `"has no branch to diff against"`.
+    #[test]
+    fn dispatch_reviewing_resolves_fix_round_and_chain_to_owning_lane_diff_and_vendor() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (_dir, mut request) = parity_fixture("critic");
+        let config_path = Path::new(request.config_override.as_deref().unwrap());
+        let config_text = std::fs::read_to_string(config_path)
+            .unwrap()
+            .replace("review_scope = \"repo\"", "review_scope = \"diff\"");
+        std::fs::write(config_path, config_text).unwrap();
+
+        let project = PathBuf::from(&request.project_path);
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+
+        let orig = "20261204-builder-aaa111";
+        let fix1 = "20261204-builder-bbb222";
+        let fix2 = "20261204-builder-ccc333";
+        let missing_orig = "20261204-builder-ddd444";
+        let missing_fix = "20261204-builder-eee555";
+        let unknown = "20261204-builder-ffffff";
+
+        git(
+            &project,
+            &["checkout", "-q", "-b", &format!("multiverse/{orig}")],
+        );
+        std::fs::write(project.join("feature.rs"), "pub fn v1() {}\n").unwrap();
+        git(&project, &["add", "."]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-qm",
+                "orig commit",
+            ],
+        );
+        std::fs::write(
+            project.join("feature.rs"),
+            "pub fn v1() {}\npub fn fix() {}\n",
+        )
+        .unwrap();
+        git(&project, &["add", "."]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-qm",
+                "fix round commit",
+            ],
+        );
+        git(&project, &["checkout", "-q", "main"]);
+
+        write_routing_log(
+            &project,
+            &format!(
+                "2026-12-04T00:00:00Z\tevent=dispatch\ttask={orig}\tproject=sandbox\trole=builder\taccount=author\tbranch=multiverse/{orig}\n\
+                 2026-12-04T00:30:00Z\tevent=result\ttask={orig}\tstatus=done\tstate=reconciled\trevisions=0\n\
+                 2026-12-04T01:00:00Z\tevent=dispatch\ttask={fix1}\tproject=sandbox\trole=builder\taccount=author\tbranch=multiverse/{orig}\n\
+                 2026-12-04T01:30:00Z\tevent=result\ttask={fix1}\tstatus=done\tstate=reconciled\trevisions=0\n\
+                 2026-12-04T02:00:00Z\tevent=dispatch\ttask={fix2}\tproject=sandbox\trole=builder\taccount=author\tbranch=multiverse/{fix1}\n\
+                 2026-12-04T02:30:00Z\tevent=result\ttask={fix2}\tstatus=done\tstate=reconciled\trevisions=0\n\
+                 2026-12-04T03:00:00Z\tevent=dispatch\ttask={missing_orig}\tproject=sandbox\trole=builder\taccount=author\tbranch=multiverse/{missing_orig}\n\
+                 2026-12-04T03:30:00Z\tevent=result\ttask={missing_orig}\tstatus=done\tstate=reconciled\trevisions=0\n\
+                 2026-12-04T04:00:00Z\tevent=dispatch\ttask={missing_fix}\tproject=sandbox\trole=builder\taccount=author\tbranch=multiverse/{missing_orig}\n\
+                 2026-12-04T04:30:00Z\tevent=result\ttask={missing_fix}\tstatus=done\tstate=reconciled\trevisions=0\n"
+            ),
+        );
+
+        // 1. Original writer: baseline diff and excluded author vendor.
+        request.reviewing = vec![orig.into()];
+        let orig_resolved = RealEngine.resolve(&request).unwrap();
+        let orig_report = RealEngine.plan(&request).unwrap().dry_run_report;
+        assert_eq!(orig_resolved.selection.seat.name, "other");
+        assert!(orig_report.contains(&format!("### Lane {orig}")));
+        assert!(orig_report.contains(&format!("## Lane {orig}: verdict")));
+        assert!(orig_report.contains("+pub fn fix() {}"));
+
+        // 2. Fix-round task: resolves to the same lane diff and excludes the same author vendor.
+        request.reviewing = vec![fix1.into()];
+        let fix1_resolved = RealEngine.resolve(&request).unwrap();
+        let fix1_report = RealEngine.plan(&request).unwrap().dry_run_report;
+        assert_eq!(fix1_resolved.selection.seat.name, "other");
+        assert_eq!(
+            fix1_resolved.selection.skipped.len(),
+            orig_resolved.selection.skipped.len()
+        );
+        assert!(fix1_report.contains(&format!("### Lane {orig}")));
+        assert!(fix1_report.contains(&format!("## Lane {orig}: verdict")));
+        assert!(fix1_report.contains("+pub fn fix() {}"));
+
+        // 3. Chain of two fix rounds: also resolves to the owning lane.
+        request.reviewing = vec![fix2.into()];
+        let fix2_report = RealEngine.plan(&request).unwrap().dry_run_report;
+        assert!(fix2_report.contains(&format!("### Lane {orig}")));
+        assert!(fix2_report.contains(&format!("## Lane {orig}: verdict")));
+        assert!(fix2_report.contains("+pub fn fix() {}"));
+
+        // 4. Fix round whose owning lane truly has no branch: error names the owning task.
+        request.reviewing = vec![missing_fix.into()];
+        let missing_err = RealEngine.plan(&request).unwrap_err();
+        let missing_msg = format!("{missing_err:?}");
+        assert!(
+            missing_msg.contains(missing_fix)
+                && missing_msg.contains(missing_orig)
+                && missing_msg.contains("has no branch to diff against"),
+            "{missing_msg}"
+        );
+
+        // 5. Unknown task: clear error from routing log lookup.
+        request.reviewing = vec![unknown.into()];
+        let unknown_err = RealEngine.plan(&request).unwrap_err();
+        let unknown_msg = format!("{unknown_err:?}");
+        assert!(
+            unknown_msg.contains(unknown) && unknown_msg.contains("routing log"),
+            "{unknown_msg}"
+        );
+
+        // 6. Rereview diff scope also follows the resolved lane's review marker.
+        mv_state::worktrees::record_reviewed(&project, orig, None);
+        git(&project, &["checkout", "-q", &format!("multiverse/{orig}")]);
+        std::fs::write(project.join("round2.rs"), "pub fn round2() {}\n").unwrap();
+        git(&project, &["add", "round2.rs"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-qm",
+                "round 2 commit",
+            ],
+        );
+        git(&project, &["checkout", "-q", "main"]);
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut store = store_for(
+            &project,
+            config_dir.path(),
+            Role::Critic,
+            "20261205-critic-111111",
+        );
+        store.reviewing = vec![fix2.into()];
+        let rereview_out = store.review_scope().unwrap();
+        assert!(
+            rereview_out.contains(&format!("### Lane {orig}"))
+                && rereview_out.contains("against this lane's own fix-round commits")
+                && rereview_out.contains("+pub fn round2() {}")
+                && !rereview_out.contains("+pub fn v1() {}"),
+            "{rereview_out}"
         );
     }
 }

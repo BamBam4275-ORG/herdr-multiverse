@@ -34,7 +34,7 @@ pub trait AccountsSource {
     /// println!("{line}") }` loop stays unchanged either way.
     fn usage(&self, detail: Option<&str>, json: bool) -> Result<Vec<String>, Failure>;
     fn lend(&self, seat: &str, lend: bool) -> Result<(), Failure>;
-    fn prefer(&self, seat: Option<&str>, clear: bool) -> Result<(), Failure>;
+    fn prefer(&self, seats: &[String], clear: bool) -> Result<(), Failure>;
     /// `accounts statusline --install|--uninstall ACCOUNT`: set or remove
     /// the usage statusLine in a claude seat's `settings.json`, returning
     /// the diff and an outcome line. `dry_run` writes nothing.
@@ -82,7 +82,7 @@ impl AccountsSource for Unconfigured {
     fn lend(&self, _seat: &str, _lend: bool) -> Result<(), Failure> {
         Err(unconfigured())
     }
-    fn prefer(&self, _seat: Option<&str>, _clear: bool) -> Result<(), Failure> {
+    fn prefer(&self, _seats: &[String], _clear: bool) -> Result<(), Failure> {
         Err(unconfigured())
     }
     fn statusline(&self, _request: &StatusLineRequest<'_>) -> Result<Vec<String>, Failure> {
@@ -336,26 +336,40 @@ impl LiveConfig {
     }
 
     /// A `kind = "grok"` / `vendor = "grok"` seat's gauge from `grok usage
-    /// --json` (preferred) or Home's `seat-usage/grok.json` (or `usage_file`),
-    /// returning `(fresh_for_display, raw_for_json)`. Stale readings are
-    /// omitted from human `accounts` / `accounts usage` lines and DRAINING,
-    /// while remaining visible to `accounts usage --json` with `stale: true`.
-    /// Fresh readings are persisted into `mv_state::gauge` unless `read_only`,
-    /// obeying the newer-evidence rule so `sweep.rs` `quota_window` sees them.
+    /// --json` (only when `probe_live` — write paths such as plain `accounts
+    /// usage` without `MULTIVERSE_READ_ONLY=1`) or Home's
+    /// `seat-usage/grok.json` (or `usage_file`), merged with `stored`
+    /// (`gauge-state.json`), returning `(fresh_for_display, raw_for_json)`.
+    /// Read paths (`accounts`, `accounts usage --json`, and `MULTIVERSE_READ_ONLY=1`)
+    /// pass `probe_live = false` so they never spawn `grok` (card
+    /// `20261204-b-a2324e`). Stale readings are omitted from human `accounts`
+    /// / `accounts usage` lines and DRAINING, while remaining visible to
+    /// `accounts usage --json` with `stale: true`. Fresh readings are
+    /// persisted into `mv_state::gauge` unless `read_only`, obeying the
+    /// newer-evidence rule so `sweep.rs` `quota_window` sees them.
     fn grok_seat_gauges(
         &self,
         account: &Account,
         stored: Option<GaugeEntry>,
         now: time::OffsetDateTime,
         read_only: bool,
+        probe_live: bool,
     ) -> (Option<GaugeEntry>, Option<GaugeEntry>) {
-        let reading = usage::read_grok_usage_raw(
-            &self.state_dir,
-            account.usage_file.as_deref().map(Path::new),
-            Some(&account.config_dir_var),
-            account.config_dir.value(),
-            now,
-        );
+        let reading = if probe_live {
+            usage::read_grok_usage_raw(
+                &self.state_dir,
+                account.usage_file.as_deref().map(Path::new),
+                Some(&account.config_dir_var),
+                account.config_dir.value(),
+                now,
+            )
+        } else {
+            let path = usage::grok_usage_path(
+                &self.state_dir,
+                account.usage_file.as_deref().map(Path::new),
+            );
+            usage::read_grok_usage_raw_with(|| None, &path, now, mv_core::time::local_datetime)
+        };
         if let Some(reading) = reading {
             if !reading.is_stale(now) {
                 if !read_only {
@@ -371,7 +385,10 @@ impl LiveConfig {
             if let Some(entry) = stored.as_ref().filter(|entry| !entry_is_stale(entry, now)) {
                 return (Some(entry.clone()), Some(entry.clone()));
             }
-            return (None, Some(reading.into_gauge_entry()));
+            let stale = limits::grok_seat_gauge(&reading, stored.as_ref())
+                .or(stored)
+                .or_else(|| Some(reading.into_gauge_entry()));
+            return (None, stale);
         }
         let display = stored
             .as_ref()
@@ -384,7 +401,9 @@ impl LiveConfig {
     /// `--detail`) listing — the same gauge/grok-summary/breaker-suffix
     /// computation the text table has always used, kept exactly once so
     /// `render_usage_text`/`render_usage_json` cannot drift apart.
-    fn usage_rows(&self) -> Vec<UsageRow> {
+    /// `probe_grok`: spawn `grok usage --json` for Grok seats only on the
+    /// plain write path (`!json && !read_only`).
+    fn usage_rows(&self, json: bool) -> Vec<UsageRow> {
         let mut accounts: Vec<_> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         let now = mv_core::time::now_utc();
@@ -398,7 +417,7 @@ impl LiveConfig {
                     (g.clone(), g)
                 } else if account.kind == "grok" || account.vendor == "grok" {
                     let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
-                    self.grok_seat_gauges(account, stored, now, read_only)
+                    self.grok_seat_gauges(account, stored, now, read_only, !json && !read_only)
                 } else if account.kind == "claude" || account.vendor == "claude" {
                     let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
                     self.claude_seat_gauges(account, stored, now, read_only)
@@ -680,7 +699,8 @@ impl AccountsSource for LiveConfig {
             let entry = if account.kind == "antigravity" {
                 usage::antigravity_gauge(&self.state_dir, now)
             } else if account.kind == "grok" || account.vendor == "grok" {
-                self.grok_seat_gauges(account, stored, now, read_only).0
+                self.grok_seat_gauges(account, stored, now, read_only, false)
+                    .0
             } else if account.kind == "claude" || account.vendor == "claude" {
                 self.claude_seat_gauges(account, stored, now, read_only).0
             } else {
@@ -701,6 +721,7 @@ impl AccountsSource for LiveConfig {
         // project — the same scope `nexus_agents` above already reads.
         let project_root_bufs = project_roots(&self.config);
         let evidence_roots: Vec<&Path> = project_root_bufs.iter().map(PathBuf::as_path).collect();
+        let fleet_prefer = selector::load_fleet_prefer(&self.state_dir);
 
         for account in accounts {
             if !read_only {
@@ -769,7 +790,17 @@ impl AccountsSource for LiveConfig {
                     None => lines.push(format!("{:<18} ⛁ open: ?/{cap} (Herdr unreachable)", "")),
                 }
             }
-            if seatstate::is_preferred(&self.state_dir, &account.name) {
+            if fleet_prefer.len() > 1 {
+                if let Some(rank) = fleet_prefer.iter().position(|name| name == &account.name) {
+                    lines.push(format!(
+                        "{:<18} ⛁ prefer: #{} in fleet preference ({}; \
+                         `accounts prefer --clear` to drop this)",
+                        "",
+                        rank + 1,
+                        fleet_prefer.join(" → "),
+                    ));
+                }
+            } else if seatstate::is_preferred(&self.state_dir, &account.name) {
                 lines.push(format!(
                     "{:<18} ⛁ prefer: ahead of its same-kind siblings \
                      (`accounts prefer --clear` to drop this)",
@@ -864,7 +895,7 @@ impl AccountsSource for LiveConfig {
         if let Some(name) = detail {
             return self.usage_detail(name, json);
         }
-        let rows = self.usage_rows();
+        let rows = self.usage_rows(json);
         Ok(if json {
             vec![render_usage_json(&rows)]
         } else {
@@ -898,11 +929,11 @@ impl AccountsSource for LiveConfig {
     }
     /// `--clear` names no seat (`args::command`'s "prefer" subcommand
     /// makes `seat` `required_unless_present("clear")`), so clearing
-    /// means every configured seat, not one this call was told about —
-    /// unpreferring all of them is the only way to guarantee no seat
-    /// reads as preferred afterward.
-    fn prefer(&self, seat: Option<&str>, clear: bool) -> Result<(), Failure> {
+    /// drops both the ordered fleet preference (`fleet-prefer.json`) and
+    /// every configured seat's `seat-state.json` flag.
+    fn prefer(&self, seats: &[String], clear: bool) -> Result<(), Failure> {
         if clear {
+            selector::clear_fleet_prefer(&self.state_dir).map_err(Failure::Operation)?;
             for account in self.config.accounts.values() {
                 seatstate::set_prefer(&self.state_dir, &account.name, false)
                     .map_err(|error| Failure::Operation(error.to_string()))?;
@@ -910,20 +941,49 @@ impl AccountsSource for LiveConfig {
             println!("cleared every seat preference — chains follow config order again.");
             return Ok(());
         }
-        let seat = seat.ok_or_else(|| {
-            Failure::Operation("accounts prefer requires a seat or --clear".to_owned())
-        })?;
-        let name = self.seat_name(seat)?;
-        let kind = &self.config.accounts[name].kind;
-        for other in self.config.accounts.values() {
-            if other.name != name && other.kind == *kind {
-                seatstate::set_prefer(&self.state_dir, &other.name, false)
-                    .map_err(|error| Failure::Operation(error.to_string()))?;
+        if seats.is_empty() {
+            return Err(Failure::Operation(
+                "accounts prefer requires a seat or --clear".to_owned(),
+            ));
+        }
+        let mut resolved = Vec::with_capacity(seats.len());
+        let mut seen = std::collections::HashSet::new();
+        for seat in seats {
+            let name = self.seat_name(seat)?.to_owned();
+            if seen.insert(name.clone()) {
+                resolved.push(name);
             }
         }
-        seatstate::set_prefer(&self.state_dir, name, true)
-            .map_err(|error| Failure::Operation(error.to_string()))?;
-        println!("{name}: ahead of every same-kind sibling in its chains now.");
+        selector::save_fleet_prefer(&self.state_dir, &resolved).map_err(Failure::Operation)?;
+        if resolved.len() == 1 {
+            let name = &resolved[0];
+            let kind = &self.config.accounts[name].kind;
+            for other in self.config.accounts.values() {
+                if other.name != *name && other.kind == *kind {
+                    seatstate::set_prefer(&self.state_dir, &other.name, false)
+                        .map_err(|error| Failure::Operation(error.to_string()))?;
+                }
+            }
+            seatstate::set_prefer(&self.state_dir, name, true)
+                .map_err(|error| Failure::Operation(error.to_string()))?;
+            println!("{name}: ahead of every same-kind sibling in its chains now.");
+        } else {
+            let preferred_set: std::collections::HashSet<&str> =
+                resolved.iter().map(String::as_str).collect();
+            for account in self.config.accounts.values() {
+                seatstate::set_prefer(
+                    &self.state_dir,
+                    &account.name,
+                    preferred_set.contains(account.name.as_str()),
+                )
+                .map_err(|error| Failure::Operation(error.to_string()))?;
+            }
+            println!(
+                "fleet seat preference set: {} (chains try these first when eligible; \
+                 `accounts prefer --clear` to drop).",
+                resolved.join(" → ")
+            );
+        }
         Ok(())
     }
 
@@ -2048,8 +2108,11 @@ fn run_with(args: &ArgMatches, source: &dyn AccountsSource) -> Result<(), Failur
             source.lend(seat, lend)
         }
         "prefer" => {
-            let seat = sub.get_one::<String>("seat").map(String::as_str);
-            source.prefer(seat, sub.get_flag("clear"))
+            let seats: Vec<String> = sub
+                .get_many::<String>("seat")
+                .map(|values| values.cloned().collect())
+                .unwrap_or_default();
+            source.prefer(&seats, sub.get_flag("clear"))
         }
         "statusline" => {
             let (account, uninstall) = match sub.get_one::<String>("install") {
@@ -2107,7 +2170,7 @@ mod tests {
         reset: RefCell<Option<String>>,
         limited: RefCell<Option<(String, Option<u32>)>>,
         lent: RefCell<Option<(String, bool)>>,
-        preferred: RefCell<Option<(Option<String>, bool)>>,
+        preferred: RefCell<Option<(Vec<String>, bool)>>,
         statusline: RefCell<Option<(String, bool, bool, bool)>>,
     }
 
@@ -2143,8 +2206,8 @@ mod tests {
             *self.lent.borrow_mut() = Some((seat.into(), lend));
             Ok(())
         }
-        fn prefer(&self, seat: Option<&str>, clear: bool) -> Result<(), Failure> {
-            *self.preferred.borrow_mut() = Some((seat.map(str::to_owned), clear));
+        fn prefer(&self, seats: &[String], clear: bool) -> Result<(), Failure> {
+            *self.preferred.borrow_mut() = Some((seats.to_vec(), clear));
             Ok(())
         }
         fn statusline(&self, request: &StatusLineRequest<'_>) -> Result<Vec<String>, Failure> {
@@ -2252,10 +2315,19 @@ mod tests {
         run_with(&matches(&["accounts", "prefer", "scout-1"]), &fake).unwrap();
         assert_eq!(
             fake.preferred.borrow().as_ref().unwrap(),
-            &(Some("scout-1".to_owned()), false)
+            &(vec!["scout-1".to_owned()], false)
+        );
+        run_with(
+            &matches(&["accounts", "prefer", "scout-2", "scout-1"]),
+            &fake,
+        )
+        .unwrap();
+        assert_eq!(
+            fake.preferred.borrow().as_ref().unwrap(),
+            &(vec!["scout-2".to_owned(), "scout-1".to_owned()], false)
         );
         run_with(&matches(&["accounts", "prefer", "--clear"]), &fake).unwrap();
-        assert_eq!(fake.preferred.borrow().as_ref().unwrap(), &(None, true));
+        assert_eq!(fake.preferred.borrow().as_ref().unwrap(), &(vec![], true));
     }
 
     #[test]
@@ -3059,6 +3131,139 @@ vendor = "grok"
         assert_eq!(row["gauge"]["stale"], true);
     }
 
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// Card `20261204-b-a2324e` (R2): read paths (`accounts`, `accounts usage
+    /// --json`, and `MULTIVERSE_READ_ONLY=1 accounts usage`) must never spawn
+    /// `MULTIVERSE_GROK_BIN` (`grok usage --json`) and instead read stored
+    /// gauges / seat-usage files, while plain `accounts usage` (write path,
+    /// without `MULTIVERSE_READ_ONLY=1`) still spawns it and records the gauge.
+    #[test]
+    fn grok_usage_read_paths_never_spawn_grok_bin_while_plain_usage_does() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
+        let stored_obs = mv_core::time::format_seconds_utc(now - time::Duration::minutes(10));
+        let sentinel = state.path().join("grok-invoked");
+        let script = state.path().join("fake-grok");
+        let live_payload = format!(r#"{{"left_pct":91,"resets_at":"{reset}"}}"#);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'invoked\\n' > '{}'\nprintf '%s\\n' '{}'\n",
+                sentinel.display(),
+                live_payload.replace('\'', "'\\''"),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        mv_state::gauge::with_locked(state.path(), |map| {
+            map.insert(
+                "grok:seat".to_owned(),
+                GaugeEntry {
+                    vendor: Some("grok".to_owned()),
+                    percent_left: Some(77.0),
+                    label: Some("weekly limit".to_owned()),
+                    resets_at: Some(reset.clone()),
+                    observed_at: Some(stored_obs.clone()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+
+        let live = grok_live_config(state.path(), None, None);
+
+        let _held = crate::commands::worktrees::herdr_env::lock();
+        let _grok = ScopedEnvVar::set(usage::GROK_BIN_ENV, &script);
+        let _ro_clear = ScopedEnvVar::remove("MULTIVERSE_READ_ONLY");
+
+        // Read path 1: bare `accounts` listing.
+        let listing = live.list().unwrap();
+        assert!(
+            listing.iter().any(|line| line.contains("77% left")),
+            "accounts listing should render stored gauge: {listing:?}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "`accounts` listing must never spawn MULTIVERSE_GROK_BIN"
+        );
+
+        // Read path 2: `accounts usage --json` (even without MULTIVERSE_READ_ONLY).
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["gauge"]["percent_left"], 77);
+        assert_eq!(row["gauge"]["stale"], false);
+        assert!(
+            !sentinel.exists(),
+            "`accounts usage --json` must never spawn MULTIVERSE_GROK_BIN"
+        );
+
+        // Read path 3: `MULTIVERSE_READ_ONLY=1 accounts usage`.
+        {
+            let _ro = ScopedEnvVar::set("MULTIVERSE_READ_ONLY", "1");
+            let ro_usage = live.usage(None, false).unwrap();
+            assert!(
+                ro_usage
+                    .iter()
+                    .any(|line| line.starts_with("grok-seat") && line.contains("77% left")),
+                "read-only `accounts usage` should use stored gauge: {ro_usage:?}"
+            );
+            assert!(
+                !sentinel.exists(),
+                "read-only `accounts usage` must never spawn MULTIVERSE_GROK_BIN"
+            );
+        }
+
+        // Write path: plain `accounts usage` without MULTIVERSE_READ_ONLY=1
+        // refreshes via `grok usage --json` and records the new reading.
+        let write_usage = live.usage(None, false).unwrap();
+        assert!(
+            sentinel.exists(),
+            "plain `accounts usage` (write path) must spawn MULTIVERSE_GROK_BIN"
+        );
+        assert!(
+            write_usage
+                .iter()
+                .any(|line| line.starts_with("grok-seat") && line.contains("91% left")),
+            "plain `accounts usage` should report refreshed reading: {write_usage:?}"
+        );
+        let stored = &mv_state::gauge::load(state.path())["grok:seat"];
+        assert_eq!(stored.percent_left, Some(91.0));
+    }
+
     fn claude_seat_usage_live_config(state_dir: &Path, payload: Option<&str>) -> LiveConfig {
         if let Some(payload) = payload {
             let path = claude_seat_usage_path(state_dir, None);
@@ -3547,19 +3752,22 @@ vendor = "claude"
         let dir = tempfile::tempdir().unwrap();
         let live = two_seat_live_config(dir.path());
 
-        live.prefer(Some("scout-1"), false).unwrap();
+        live.prefer(&["scout-1".to_owned()], false).unwrap();
         assert!(seatstate::is_preferred(dir.path(), "scout-1"));
         assert!(!seatstate::is_preferred(dir.path(), "scout-2"));
+        assert_eq!(selector::load_fleet_prefer(dir.path()), vec!["scout-1"]);
 
-        live.prefer(Some("scout-2"), false).unwrap();
+        live.prefer(&["scout-2".to_owned()], false).unwrap();
         assert!(seatstate::is_preferred(dir.path(), "scout-2"));
         // Setting one seat's preference does not disturb another's —
         // only `--clear` unprefers every seat at once.
         assert!(seatstate::is_preferred(dir.path(), "scout-1"));
+        assert_eq!(selector::load_fleet_prefer(dir.path()), vec!["scout-2"]);
 
-        live.prefer(None, true).unwrap();
+        live.prefer(&[], true).unwrap();
         assert!(!seatstate::is_preferred(dir.path(), "scout-1"));
         assert!(!seatstate::is_preferred(dir.path(), "scout-2"));
+        assert!(selector::load_fleet_prefer(dir.path()).is_empty());
     }
 
     #[test]
@@ -3570,9 +3778,9 @@ vendor = "claude"
         claude.name = "claude".into();
         claude.kind = "claude".into();
         live.config.accounts.insert(claude.name.clone(), claude);
-        live.prefer(Some("claude"), false).unwrap();
-        live.prefer(Some("codex-a"), false).unwrap();
-        live.prefer(Some("codex-b"), false).unwrap();
+        live.prefer(&["claude".to_owned()], false).unwrap();
+        live.prefer(&["codex-a".to_owned()], false).unwrap();
+        live.prefer(&["codex-b".to_owned()], false).unwrap();
         assert!(!seatstate::is_preferred(dir.path(), "codex-a"));
         assert!(seatstate::is_preferred(dir.path(), "codex-b"));
         assert!(seatstate::is_preferred(dir.path(), "claude"));
@@ -3582,7 +3790,7 @@ vendor = "claude"
     fn live_config_prefer_without_a_seat_or_clear_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let live = two_seat_live_config(dir.path());
-        assert!(live.prefer(None, false).is_err());
+        assert!(live.prefer(&[], false).is_err());
     }
 
     // -- card 20261102-b-70e8c1: open-count, quota, same-vendor, lend-state --
@@ -4524,6 +4732,53 @@ path = {:?}
         assert!(
             !lines.iter().any(|l| l.contains("sweep escalation")),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn live_config_multi_seat_prefer_persists_ordered_fleet_list_renders_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = two_seat_live_config(dir.path());
+
+        // Short code "s2" resolves to "scout-2"; order is preserved.
+        live.prefer(&["s2".to_owned(), "scout-1".to_owned()], false)
+            .unwrap();
+        assert_eq!(
+            selector::load_fleet_prefer(dir.path()),
+            vec!["scout-2", "scout-1"]
+        );
+
+        let lines = live.list().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("#1 in fleet preference (scout-2 → scout-1")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("#2 in fleet preference (scout-2 → scout-1")),
+            "{lines:?}"
+        );
+
+        // Unknown seat in a multi-seat call fails before modifying state.
+        let err = live
+            .prefer(&["scout-1".to_owned(), "ghost".to_owned()], false)
+            .unwrap_err();
+        assert_eq!(err.code(), 3);
+        assert_eq!(
+            selector::load_fleet_prefer(dir.path()),
+            vec!["scout-2", "scout-1"]
+        );
+
+        // --clear drops both fleet-prefer.json and seat-state flags.
+        live.prefer(&[], true).unwrap();
+        assert!(selector::load_fleet_prefer(dir.path()).is_empty());
+        let after_clear = live.list().unwrap();
+        assert!(
+            !after_clear.iter().any(|l| l.contains("⛁ prefer:")),
+            "{after_clear:?}"
         );
     }
 }
