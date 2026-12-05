@@ -275,6 +275,7 @@ impl LiveConfig {
         stored: Option<GaugeEntry>,
         read_only: bool,
     ) -> Option<GaugeEntry> {
+        let stored = stored.filter(|entry| claude_gauge_matches_account(account, entry));
         if account.kind != "claude" {
             return stored;
         }
@@ -284,13 +285,20 @@ impl LiveConfig {
             return stored;
         };
         if !read_only {
-            limits::record_claude_statusline(&self.state_dir, &account.pool, &reading);
+            let _ = mv_state::gauge::with_locked(&self.state_dir, |map| {
+                let previous = map
+                    .get(&account.pool)
+                    .filter(|entry| claude_gauge_matches_account(account, entry));
+                if let Some(entry) = limits::claude_statusline_gauge(&reading, previous) {
+                    map.insert(account.pool.clone(), entry);
+                }
+            });
         }
         limits::claude_statusline_gauge(&reading, stored.as_ref()).or(stored)
     }
 
-    /// A `kind = "claude"` / `vendor = "claude"` seat's gauge from Home's
-    /// `seat-usage/claude.json` (or per-account `usage_file`), falling back
+    /// A `kind = "claude"` / `vendor = "claude"` seat opts into a pool
+    /// gauge with an explicit per-account `usage_file`, falling back
     /// to the pool's statusLine sidecar / stored gauge when the file is
     /// missing, malformed, or `"unavailable"`. Returns `(fresh_for_display,
     /// raw_for_json)` with the same staleness semantics as
@@ -1087,6 +1095,11 @@ const CLAUDE_SEAT_USAGE_RELATIVE: &str = "home/.multiverse/seat-usage/claude.jso
 /// `selector::QuotaSnapshot::headroom` pacing.
 const WEEKLY_WINDOW_MINUTES: u32 = 10_080;
 
+/// Supported major version of Home's `seat-usage/claude.json` provider schema
+/// (card `20261204-b-6550ff`). Files without a `version` field remain accepted
+/// as pre-v1; unknown major versions return `None` ("unknown"), never an error.
+const CLAUDE_SEAT_USAGE_MAJOR_VERSION: u64 = 1;
+
 /// Resolve the Claude seat-usage file path: explicit per-account
 /// `usage_file` first, else `<state_dir>/home/.multiverse/seat-usage/claude.json`.
 pub(crate) fn claude_seat_usage_path(state_dir: &Path, configured: Option<&Path>) -> PathBuf {
@@ -1094,6 +1107,232 @@ pub(crate) fn claude_seat_usage_path(state_dir: &Path, configured: Option<&Path>
         Some(path) => path.to_path_buf(),
         None => state_dir.join(CLAUDE_SEAT_USAGE_RELATIVE),
     }
+}
+
+fn parse_schema_major_version(value: &super::board_data::Json) -> Option<u64> {
+    if let Some(major) = value.as_u64() {
+        return Some(major);
+    }
+    let raw = value.as_str()?.trim();
+    let raw = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
+    let core = raw.split(['-', '+']).next()?;
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major_str = parts.next()?;
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if parts.any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    major_str.parse::<u64>().ok()
+}
+
+fn parse_headroom_object(value: &super::board_data::Json) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    let Some(entries) = value.as_object() else {
+        return out;
+    };
+    for (window, item) in entries {
+        if window == "source" {
+            continue;
+        }
+        let number = item.as_f64().or_else(|| {
+            item.get("headroom")
+                .or_else(|| item.get("remaining"))
+                .or_else(|| item.get("left"))
+                .or_else(|| item.get("percent_left"))
+                .and_then(super::board_data::Json::as_f64)
+        });
+        if let Some(n) = number {
+            out.insert(window.clone(), n);
+        }
+    }
+    out
+}
+
+fn parse_projected_field(
+    value: &super::board_data::Json,
+) -> (Option<time::OffsetDateTime>, Option<time::OffsetDateTime>) {
+    if value.is_null() {
+        return (None, None);
+    }
+    if let Some(raw) = value.as_str() {
+        return (parse_iso_utc(raw), None);
+    }
+    if value.as_object().is_some() {
+        let primary = value
+            .get("weekly")
+            .or_else(|| value.get("7d"))
+            .and_then(super::board_data::Json::as_str)
+            .and_then(parse_iso_utc);
+        let secondary = value
+            .get("five_hour")
+            .or_else(|| value.get("5h"))
+            .and_then(super::board_data::Json::as_str)
+            .and_then(parse_iso_utc);
+        return (primary, secondary);
+    }
+    (None, None)
+}
+
+fn parse_claude_v1_metadata(
+    root: &super::board_data::Json,
+    per_account: &[super::board_data::Json],
+    account_room_flags: &[bool],
+) -> selector::GaugeV1Metadata {
+    use super::board_data::Json;
+
+    let mut meta = selector::GaugeV1Metadata::default();
+    let projection = root.get("projection");
+
+    // 1. Summary headroom per window (falling back to min per-account headroom).
+    if let Some(headroom) = root.get("headroom") {
+        meta.headroom = parse_headroom_object(headroom);
+    }
+    if meta.headroom.is_empty() {
+        for entry in per_account {
+            if let Some(headroom) = entry.get("headroom") {
+                for (window, value) in parse_headroom_object(headroom) {
+                    meta.headroom
+                        .entry(window)
+                        .and_modify(|current| *current = current.min(value))
+                        .or_insert(value);
+                }
+            }
+        }
+    }
+
+    // 2. rate_per_hour (scalar or per-window object, top-level, projection, or per-account).
+    if let Some(rate_val) = root
+        .get("rate_per_hour")
+        .or_else(|| projection.and_then(|p| p.get("rate_per_hour")))
+    {
+        if let Some(rate) = rate_val.as_f64().filter(|r| *r >= 0.0) {
+            meta.rate_per_hour = Some(rate);
+        } else if let Some(entries) = rate_val.as_object() {
+            for (window, item) in entries {
+                if window == "source" {
+                    continue;
+                }
+                if let Some(rate) = item.as_f64().filter(|r| *r >= 0.0) {
+                    meta.rate_per_hour_windows.insert(window.clone(), rate);
+                }
+            }
+        }
+    } else {
+        for entry in per_account {
+            if let Some(rate) = entry
+                .get("rate_per_hour")
+                .and_then(Json::as_f64)
+                .filter(|r| *r >= 0.0)
+            {
+                meta.rate_per_hour = Some(meta.rate_per_hour.map_or(rate, |cur| cur.max(rate)));
+            }
+        }
+    }
+
+    // 3. projected_threshold_at (top-level / projection, else earliest per-account).
+    let (proj_primary, proj_secondary) = if let Some(value) = root
+        .get("projected_threshold_at")
+        .or_else(|| projection.and_then(|p| p.get("projected_threshold_at")))
+    {
+        parse_projected_field(value)
+    } else {
+        let mut primary: Option<time::OffsetDateTime> = None;
+        let mut secondary: Option<time::OffsetDateTime> = None;
+        for entry in per_account {
+            if let Some(value) = entry.get("projected_threshold_at") {
+                let (p, s) = parse_projected_field(value);
+                if let Some(ts) = p {
+                    primary = Some(primary.map_or(ts, |cur| cur.min(ts)));
+                }
+                if let Some(ts) = s {
+                    secondary = Some(secondary.map_or(ts, |cur| cur.min(ts)));
+                }
+            }
+        }
+        (primary, secondary)
+    };
+    meta.projected_threshold_at = proj_primary.map(mv_core::time::format_seconds_utc);
+    meta.projected_threshold_at_secondary = proj_secondary.map(mv_core::time::format_seconds_utc);
+
+    // 4. Projection warnings.
+    if let Some(warnings) = root
+        .get("projection_warnings")
+        .or_else(|| root.get("warnings"))
+        .or_else(|| projection.and_then(|p| p.get("warnings")))
+        .and_then(Json::as_array)
+    {
+        for item in warnings {
+            let text = item.as_str().or_else(|| {
+                item.get("message")
+                    .or_else(|| item.get("warning"))
+                    .or_else(|| item.get("code"))
+                    .and_then(Json::as_str)
+            });
+            if let Some(text) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                meta.projection_warnings.push(text.to_owned());
+            }
+        }
+    }
+
+    // 5. rate_limited_until (top-level, else earliest across all eligible accounts).
+    let rate_limited = match root.get("rate_limited_until") {
+        Some(value) if value.is_null() => None,
+        Some(value) => value.as_str().and_then(parse_iso_utc),
+        None => {
+            let with_room_indices: Vec<usize> = account_room_flags
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, has_room)| has_room.then_some(idx))
+                .collect();
+            let scope: Vec<usize> = if with_room_indices.is_empty() {
+                (0..per_account.len()).collect()
+            } else {
+                with_room_indices
+            };
+            if scope.is_empty() {
+                None
+            } else {
+                let parsed: Option<Vec<time::OffsetDateTime>> = scope
+                    .into_iter()
+                    .map(|idx| {
+                        per_account[idx]
+                            .get("rate_limited_until")
+                            .and_then(Json::as_str)
+                            .and_then(parse_iso_utc)
+                    })
+                    .collect();
+                parsed.and_then(|mut times| times.drain(..).min())
+            }
+        }
+    };
+    meta.rate_limited_until = rate_limited.map(mv_core::time::format_seconds_utc);
+
+    // 6. in_flight (top-level, else sum of per-account counts).
+    meta.in_flight = match root.get("in_flight") {
+        Some(value) if value.is_null() => None,
+        Some(value) => value.as_u64(),
+        None => {
+            let mut found = false;
+            let mut total: u64 = 0;
+            for entry in per_account {
+                if let Some(count) = entry.get("in_flight").and_then(Json::as_u64) {
+                    found = true;
+                    total = total.saturating_add(count);
+                }
+            }
+            found.then_some(total)
+        }
+    };
+
+    meta
 }
 
 fn parse_iso_utc(raw: &str) -> Option<time::OffsetDateTime> {
@@ -1119,29 +1358,44 @@ fn parse_iso_utc(raw: &str) -> Option<time::OffsetDateTime> {
 /// Defensively parse Home's `seat-usage/claude.json` into a normalized
 /// [`GaugeEntry`] without filtering on staleness (callers apply
 /// [`entry_is_stale`] so `accounts usage --json` can still report
-/// `stale: true`). The `source` field is intentionally ignored and never
-/// copied into the returned gauge.
+/// `stale: true`). Unknown major schema versions return `None` ("unknown"),
+/// staleness prefers `observed_at` over `checked_utc`, and the `source` field
+/// is intentionally ignored and never copied into the returned gauge.
 fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
     use super::board_data::{Json, JsonParser};
 
     let root = JsonParser::parse(text)?;
     let _ = root.as_object()?;
+    if let Some(version) = root.get("version") {
+        if parse_schema_major_version(version) != Some(CLAUDE_SEAT_USAGE_MAJOR_VERSION) {
+            return None;
+        }
+    }
     if let Some(seat) = root.get("seat") {
         if seat.as_str() != Some("claude") {
             return None;
         }
     }
     let state = root.get("state")?.as_str()?;
-    let exhausted = match state {
-        "available" => false,
-        "exhausted" => true,
+    let (exhausted, state_rate_limited) = match state {
+        "available" => (false, false),
+        "exhausted" => (true, false),
+        "rate_limited" => (false, true),
         "unavailable" => return None,
         _ => return None,
     };
-    let checked_at = root
-        .get("checked_utc")
-        .and_then(Json::as_str)
-        .and_then(parse_iso_utc)?;
+    let observed_at = match root.get("observed_at") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(parse_iso_utc(value.as_str()?)?),
+    };
+    let checked_at = match root.get("checked_utc") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(parse_iso_utc(value.as_str()?)?),
+    };
+    let observation_at = observed_at.or(checked_at)?;
+    let reference_now = checked_at.unwrap_or(observation_at);
     let accounts = root.get("accounts").and_then(Json::as_u64)?;
     let with_room = root.get("with_room").and_then(Json::as_u64)?;
     if accounts == 0 || with_room > accounts {
@@ -1156,6 +1410,7 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
 
     let mut worst: Option<(f64, f64, f64)> = None;
     let mut weekly_resets = Vec::new();
+    let mut account_room_flags = Vec::with_capacity(per_account.len());
     for entry in per_account {
         let _ = entry.as_object()?;
         let weekly_used = entry.get("weekly_used").and_then(Json::as_f64)?;
@@ -1176,6 +1431,7 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
                 weekly_resets.push(parse_iso_utc(raw_reset.as_str()?)?);
             }
         }
+        account_room_flags.push(weekly_used < threshold);
         let ratio = weekly_used / threshold;
         let is_worse = worst.is_none_or(|(best_ratio, best_used, _)| {
             ratio > best_ratio || (ratio == best_ratio && weekly_used > best_used)
@@ -1185,24 +1441,36 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
         }
     }
 
+    let v1_meta = parse_claude_v1_metadata(&root, per_account, &account_room_flags);
+
     let (percent_left, label) = match worst {
         Some((ratio, weekly_used, threshold)) => {
-            let used_of_threshold = (ratio * 100.0).clamp(0.0, 100.0).round();
-            let left = if exhausted || with_room == 0 {
+            let worst_used = (ratio * 100.0).clamp(0.0, 100.0).round();
+            // Availability is a pool property: one nearly full account must
+            // not impose the selector's hard ceiling on the whole gateway.
+            let left = if exhausted {
                 0.0
             } else {
-                100.0 - used_of_threshold
+                100.0 * with_room as f64 / accounts as f64
             };
             let used_pct = (weekly_used * 100.0).round() as u64;
             let threshold_pct = (threshold * 100.0).round() as u64;
             (
-                left,
-                format!("{with_room}/{accounts} with room · {used_pct}%/{threshold_pct}% weekly"),
+                Some(left),
+                format!(
+                    "pool {}% left · {with_room}/{accounts} with room · worst {}% used ({used_pct}%/{threshold_pct}% weekly)",
+                    display_percent(left.round()),
+                    display_percent(worst_used),
+                ),
             )
         }
         None if exhausted && with_room == 0 => (
-            0.0,
-            format!("{with_room}/{accounts} with room · weekly limit"),
+            Some(0.0),
+            format!("pool 0% left · {with_room}/{accounts} with room · weekly limit"),
+        ),
+        None if state_rate_limited && v1_meta.rate_limited_until.is_some() => (
+            None,
+            format!("{with_room}/{accounts} with room · rate limited"),
         ),
         None => return None,
     };
@@ -1210,30 +1478,33 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
     let reset_at = weekly_resets
         .iter()
         .copied()
-        .filter(|instant| *instant > checked_at)
+        .filter(|instant| *instant > reference_now)
         .min()
         .or_else(|| weekly_resets.into_iter().min())
         .or(next_capacity_at);
 
-    Some(GaugeEntry {
+    let mut gauge = GaugeEntry {
         vendor: Some("claude".to_owned()),
-        percent_left: Some(percent_left),
+        percent_left,
         label: Some(label),
         resets_at: reset_at.map(mv_core::time::format_seconds_utc),
-        observed_at: Some(mv_core::time::format_seconds_utc(checked_at)),
+        observed_at: Some(mv_core::time::format_seconds_utc(observation_at)),
         window_minutes: Some(WEEKLY_WINDOW_MINUTES),
         ..Default::default()
-    })
+    };
+    selector::apply_gauge_v1_metadata(&mut gauge, &v1_meta);
+    Some(gauge)
 }
 
 fn read_claude_seat_usage_raw(state_dir: &Path, configured: Option<&Path>) -> Option<GaugeEntry> {
-    let path = claude_seat_usage_path(state_dir, configured);
+    // A kind/vendor match alone never opts a subscription into the gateway.
+    let path = claude_seat_usage_path(state_dir, Some(configured?));
     let text = std::fs::read_to_string(path).ok()?;
     parse_claude_seat_usage(&text)
 }
 
-/// The fresh Claude seat-usage gauge for `state_dir` (and optional
-/// per-account `usage_file`), or `None` when missing, malformed,
+/// The fresh Claude pool gauge explicitly selected by a per-account
+/// `usage_file`, or `None` when not configured, missing, malformed,
 /// `"unavailable"`, or stale under [`entry_is_stale`].
 pub(crate) fn claude_seat_gauge(
     state_dir: &Path,
@@ -1242,6 +1513,17 @@ pub(crate) fn claude_seat_gauge(
 ) -> Option<GaugeEntry> {
     let entry = read_claude_seat_usage_raw(state_dir, configured)?;
     (!entry_is_stale(&entry, now)).then_some(entry)
+}
+
+/// Discard gateway gauges left on an independent subscription by older
+/// releases. The summary shape identifies both legacy and current pool
+/// readings; a newer gateway observation must not mask its own sidecar.
+pub(crate) fn claude_gauge_matches_account(account: &Account, entry: &GaugeEntry) -> bool {
+    account.usage_file.is_some()
+        || !entry
+            .label
+            .as_deref()
+            .is_some_and(|label| label.contains(" with room · "))
 }
 
 fn merge_claude_seat_gauge(
@@ -1274,6 +1556,7 @@ fn merge_claude_seat_gauge(
     entry.resets_at_secondary = None;
     entry.window_minutes_secondary = None;
     entry.extra.remove("observed_at_secondary");
+    selector::copy_gauge_v1_metadata(reading, &mut entry);
     entry.observed_at = reading.observed_at.clone();
     Some(entry)
 }
@@ -1645,6 +1928,17 @@ fn display_percent(value: f64) -> String {
 /// render time, plus an optional UTC reset clock and label.
 fn format_claude_usage_piece(gauge: &GaugeEntry) -> Option<String> {
     let left = gauge.percent_left?;
+    if let Some(summary) = gauge
+        .label
+        .as_deref()
+        .filter(|label| label.starts_with("pool "))
+    {
+        let mut piece = summary.to_owned();
+        if let Some(resets) = gauge.resets_at.as_deref().and_then(format_resets_utc) {
+            piece.push_str(&format!(" · resets {resets}"));
+        }
+        return Some(piece);
+    }
     let mut piece = format!("{}% used", display_percent(100.0 - left));
     if let Some(resets) = gauge.resets_at.as_deref().and_then(format_resets_utc) {
         piece.push_str(&format!(" · resets {resets}"));
@@ -2401,6 +2695,7 @@ mod tests {
 
     #[test]
     fn usage_reads_persisted_vendor_gauges_without_probing() {
+        let _held = crate::commands::worktrees::herdr_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-2").unwrap().vendor = "grok".into();
@@ -3021,6 +3316,9 @@ vendor = "grok"
 
     #[test]
     fn grok_usage_reads_seat_usage_file_for_accounts_and_json() {
+        // The probe test overrides MULTIVERSE_GROK_BIN and MULTIVERSE_READ_ONLY;
+        // keep this file-backed reading isolated from its fake live response.
+        let _held = crate::commands::worktrees::herdr_env::lock();
         let state = tempfile::tempdir().unwrap();
         let now = mv_core::time::now_utc();
         let observed = now - time::Duration::minutes(5);
@@ -3092,6 +3390,7 @@ vendor = "grok"
 
     #[test]
     fn grok_usage_honors_usage_file_knob_and_staleness() {
+        let _held = crate::commands::worktrees::herdr_env::lock();
         let state = tempfile::tempdir().unwrap();
         let custom = state.path().join("custom-grok.json");
         let now = mv_core::time::now_utc();
@@ -3280,9 +3579,16 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude:seat"
 vendor = "claude"
 "#;
+        let mut config =
+            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        config.accounts.get_mut("claude-seat").unwrap().usage_file = Some(
+            claude_seat_usage_path(state_dir, None)
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
         LiveConfig {
-            config: load::load_config_str(content, Path::new("config.toml"))
-                .expect("valid fixture"),
+            config,
             state_dir: state_dir.to_path_buf(),
         }
     }
@@ -3322,10 +3628,10 @@ vendor = "claude"
         );
         let live = claude_seat_usage_live_config(state.path(), Some(&payload));
 
-        let expected_label = "2/2 with room · 43%/60% weekly";
-        let expected_usage = format!("72% used · resets {reset_early_short} · {expected_label}");
+        let expected_label = "pool 100% left · 2/2 with room · worst 72% used (43%/60% weekly)";
+        let expected_usage = format!("{expected_label} · resets {reset_early_short}");
         let listing_piece =
-            format!("weekly: 28% left · resets {reset_early_short} · {expected_label}");
+            format!("weekly: 100% left · resets {reset_early_short} · {expected_label}");
 
         let listing = live.list().unwrap();
         let quota = listing
@@ -3351,7 +3657,7 @@ vendor = "claude"
         assert_eq!(row["account"], "claude-seat");
         assert_eq!(row["pool"], "claude:seat");
         assert_eq!(row["usage"], expected_usage);
-        assert_eq!(row["gauge"]["percent_left"], 28);
+        assert_eq!(row["gauge"]["percent_left"], 100);
         assert_eq!(row["gauge"]["label"], expected_label);
         assert_eq!(row["gauge"]["resets_at"], reset_early_rfc3339);
         assert_eq!(row["gauge"]["observed_at"], checked_rfc3339);
@@ -3381,12 +3687,12 @@ vendor = "claude"
         let headroom = snapshot
             .headroom("claude:seat")
             .expect("selector pacing sees persisted claude gauge");
-        assert_eq!(headroom.used_percent, 72.0);
+        assert_eq!(headroom.used_percent, 0.0);
         assert!(headroom.pace.is_some(), "weekly window enables pacing");
     }
 
     #[test]
-    fn claude_seat_usage_picks_worst_ratio_relative_to_threshold_and_handles_exhausted() {
+    fn claude_seat_usage_shows_worst_ratio_separately_from_pool_capacity() {
         let state = tempfile::tempdir().unwrap();
         let now = mv_core::time::now_utc();
         let checked = utc_minute_stamp(now - time::Duration::minutes(2));
@@ -3400,8 +3706,11 @@ vendor = "claude"
         let json_lines = live.usage(None, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
         let row = &parsed.as_array().unwrap()[0];
-        assert_eq!(row["gauge"]["percent_left"], 20);
-        assert_eq!(row["gauge"]["label"], "2/2 with room · 48%/60% weekly");
+        assert_eq!(row["gauge"]["percent_left"], 100);
+        assert_eq!(
+            row["gauge"]["label"],
+            "pool 100% left · 2/2 with room · worst 80% used (48%/60% weekly)"
+        );
 
         // Exhausted seat with `with_room: 0` uses `next_capacity_at` fallback
         // and trips the pool's gauge-exhausted fence (`0% left`).
@@ -3423,13 +3732,16 @@ vendor = "claude"
         let row = &parsed.as_array().unwrap()[0];
         assert_eq!(row["gauge"]["percent_left"], 0);
         assert_eq!(row["gauge"]["resets_at"], next_cap);
-        assert_eq!(row["gauge"]["label"], "0/2 with room · 62%/60% weekly");
+        assert_eq!(
+            row["gauge"]["label"],
+            "pool 0% left · 0/2 with room · worst 100% used (62%/60% weekly)"
+        );
 
-        // Low non-zero headroom (57%/60% = 95% used -> 5% left <= 10% floor)
-        // marks the seat DRAINING.
+        // Low pool availability (5/100 = 5% left <= 10% floor) drains the
+        // seat independently of the worst single account's weekly ratio.
         let draining_state = tempfile::tempdir().unwrap();
         let draining = format!(
-            r#"{{"seat":"claude","source":"https://internal.example.invalid/low","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.2,"weekly_used":0.57,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{checked}"}}"#
+            r#"{{"seat":"claude","source":"https://internal.example.invalid/low","state":"available","accounts":100,"with_room":5,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.2,"weekly_used":0.57,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{checked}"}}"#
         );
         let live = claude_seat_usage_live_config(draining_state.path(), Some(&draining));
         let listing = live.list().unwrap();
@@ -3439,6 +3751,23 @@ vendor = "claude"
                 .any(|line| line.starts_with("claude-seat") && line.contains("DRAINING")),
             "low-headroom seat should drain: {listing:?}"
         );
+    }
+
+    #[test]
+    fn claude_pool_availability_preserves_fractional_math_and_exhaustion() {
+        for (accounts, with_room, state, expected) in [
+            (5, 3, "available", 60.0),
+            (3, 1, "available", 100.0 / 3.0),
+            (5, 0, "available", 0.0),
+            (5, 3, "exhausted", 0.0),
+        ] {
+            let payload = format!(
+                r#"{{"seat":"claude","state":"{state}","accounts":{accounts},"with_room":{with_room},"observed_at":"2026-12-05T12:00:00Z","per_account":[{{"weekly_used":0.57,"threshold":0.6}}]}}"#
+            );
+            let gauge = parse_claude_seat_usage(&payload).unwrap();
+            assert_eq!(gauge.percent_left, Some(expected));
+            assert!(gauge.label.unwrap().contains("worst 95% used"));
+        }
     }
 
     #[test]
@@ -3521,8 +3850,11 @@ vendor = "claude"
         let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
         let row = &parsed.as_array().unwrap()[0];
         assert_eq!(row["usage"], serde_json::Value::Null);
-        assert_eq!(row["gauge"]["percent_left"], 2);
-        assert_eq!(row["gauge"]["label"], "1/1 with room · 59%/60% weekly");
+        assert_eq!(row["gauge"]["percent_left"], 100);
+        assert_eq!(
+            row["gauge"]["label"],
+            "pool 100% left · 1/1 with room · worst 98% used (59%/60% weekly)"
+        );
         assert_eq!(row["gauge"]["stale"], true);
 
         for text in listing
@@ -3535,6 +3867,295 @@ vendor = "claude"
                 "source leaked into stale output: {text}"
             );
         }
+    }
+
+    /// Card `20261204-b-6550ff`: provider schema v1 version guard accepts
+    /// major version 1 (and pre-v1 files without `version`) and treats any
+    /// unknown major version as `unknown`, never as a misparse or error.
+    #[test]
+    fn claude_seat_usage_version_guard_accepts_v1_and_treats_unknown_major_as_unknown() {
+        let now = mv_core::time::now_utc();
+        let observed = mv_core::time::format_seconds_utc(now - time::Duration::minutes(3));
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(36));
+
+        for accepted_version in [
+            r#""version":1,"#,
+            r#""version":"1","#,
+            r#""version":"1.2","#,
+            r#""version":"v1.0.3","#,
+            "",
+        ] {
+            let payload = format!(
+                r#"{{{accepted_version}"seat":"claude","source":"https://provider.example.invalid/v1","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{reset}"}}],"observed_at":"{observed}"}}"#
+            );
+            let parsed = parse_claude_seat_usage(&payload)
+                .unwrap_or_else(|| panic!("expected accepted version {accepted_version:?}"));
+            assert_eq!(parsed.percent_left, Some(100.0));
+            if accepted_version.is_empty() {
+                assert!(
+                    parsed.extra.is_empty(),
+                    "legacy file without v1 fields must keep extra empty: {:?}",
+                    parsed.extra
+                );
+            }
+        }
+
+        for unknown_payload in [
+            format!(
+                r#"{{"version":2,"seat":"claude","source":"https://provider.example.invalid/v2","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
+            ),
+            r#"{"version":"2.0","seat":"claude","source":"https://provider.example.invalid/v2","future_shape":{"windows":[]}}"#.to_owned(),
+            format!(
+                r#"{{"version":"v2","seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
+            ),
+            format!(
+                r#"{{"version":0,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
+            ),
+            format!(
+                r#"{{"version":"0.9","seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
+            ),
+            format!(
+                r#"{{"version":"not-a-version","seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
+            ),
+            format!(
+                r#"{{"version":null,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
+            ),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let live = claude_seat_usage_live_config(state.path(), Some(&unknown_payload));
+            let usage_lines = live.usage(None, false).unwrap();
+            assert!(
+                usage_lines
+                    .iter()
+                    .any(|line| line.starts_with("claude-seat") && line.ends_with("unknown")),
+                "unknown major version must render unknown, not error: {usage_lines:?}"
+            );
+            let json_lines = live.usage(None, true).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+            assert_eq!(parsed[0]["usage"], serde_json::Value::Null);
+            assert_eq!(parsed[0]["gauge"], serde_json::Value::Null);
+            assert!(!json_lines[0].contains("provider.example.invalid"));
+            assert!(live.list().is_ok());
+        }
+    }
+
+    /// Card `20261204-b-6550ff`: staleness uses `observed_at` when present
+    /// (even when `checked_utc` is recent), falling back to `checked_utc`
+    /// when `observed_at` is absent or null.
+    #[test]
+    fn claude_seat_usage_observed_at_drives_staleness_with_checked_utc_fallback() {
+        let now = mv_core::time::now_utc();
+        let fresh_checked = utc_minute_stamp(now - time::Duration::minutes(2));
+        let stale_obs = mv_core::time::format_seconds_utc(now - time::Duration::hours(7));
+        let fresh_obs = mv_core::time::format_seconds_utc(now - time::Duration::minutes(4));
+        let future_reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(36));
+
+        // 1. Stale `observed_at` with fresh `checked_utc` => STALE.
+        let stale_state = tempfile::tempdir().unwrap();
+        let stale_payload = format!(
+            r#"{{"version":1,"seat":"claude","source":"https://provider.example.invalid/stale","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.59,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"observed_at":"{stale_obs}","checked_utc":"{fresh_checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(stale_state.path(), Some(&stale_payload));
+        let listing = live.list().unwrap();
+        assert!(
+            !listing.iter().any(|line| line.contains("⛁ quota:")),
+            "stale observed_at must omit quota line even when checked_utc is fresh: {listing:?}"
+        );
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.starts_with("claude-seat") && line.contains("available")),
+            "stale observed_at must not drain the seat: {listing:?}"
+        );
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        assert_eq!(parsed[0]["usage"], serde_json::Value::Null);
+        assert_eq!(parsed[0]["gauge"]["observed_at"], stale_obs);
+        assert_eq!(parsed[0]["gauge"]["stale"], true);
+        assert!(
+            mv_state::gauge::load(stale_state.path()).is_empty(),
+            "stale reading must not persist to gauge-state.json"
+        );
+
+        // 2. Fresh `observed_at` without `checked_utc` => FRESH.
+        let fresh_state = tempfile::tempdir().unwrap();
+        let fresh_payload = format!(
+            r#"{{"version":1,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"observed_at":"{fresh_obs}"}}"#
+        );
+        let live = claude_seat_usage_live_config(fresh_state.path(), Some(&fresh_payload));
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        assert_eq!(parsed[0]["gauge"]["observed_at"], fresh_obs);
+        assert_eq!(parsed[0]["gauge"]["stale"], false);
+        assert_eq!(parsed[0]["gauge"]["percent_left"], 100);
+
+        // 3. `observed_at: null` falls back to `checked_utc`.
+        let fallback_state = tempfile::tempdir().unwrap();
+        let fallback_payload = format!(
+            r#"{{"version":1,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"observed_at":null,"checked_utc":"{fresh_checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(fallback_state.path(), Some(&fallback_payload));
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let expected_checked = mv_core::time::format_seconds_utc(
+            parse_iso_utc(&fresh_checked).expect("checked_utc parses"),
+        );
+        assert_eq!(parsed[0]["gauge"]["observed_at"], expected_checked);
+        assert_eq!(parsed[0]["gauge"]["stale"], false);
+    }
+
+    /// Card `20261204-b-6550ff`: provider schema v1 fields (`headroom`,
+    /// `rate_per_hour`, `projected_threshold_at`, projection warnings,
+    /// `rate_limited_until`, `in_flight`) persist into `gauge-state.json`
+    /// for selector pacing, clear when a newer reading drops them, and
+    /// never leak `source`.
+    #[test]
+    fn claude_seat_usage_v1_fields_persist_for_selector_and_clear_on_refresh() {
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let observed = mv_core::time::format_seconds_utc(now - time::Duration::minutes(5));
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(48));
+        let projected = mv_core::time::format_seconds_utc(now + time::Duration::hours(12));
+        let rate_limited_until =
+            mv_core::time::format_seconds_utc(now + time::Duration::minutes(20));
+        let secret_source = "https://provider.example.invalid/private-usage-endpoint";
+        let payload = format!(
+            r#"{{
+                "version": 1,
+                "seat": "claude",
+                "source": "{secret_source}",
+                "state": "available",
+                "accounts": 2,
+                "with_room": 2,
+                "observed_at": "{observed}",
+                "checked_utc": "{observed}",
+                "headroom": {{"weekly": 0.27, "five_hour": 0.72}},
+                "rate_per_hour": 0.04,
+                "projected_threshold_at": "{projected}",
+                "warnings": ["weekly projected to reach threshold before reset"],
+                "rate_limited_until": "{rate_limited_until}",
+                "in_flight": 2,
+                "per_account": [
+                    {{
+                        "account": "account 1",
+                        "five_hour_used": 0.28,
+                        "weekly_used": 0.33,
+                        "threshold": 0.6,
+                        "weekly_resets": "{reset}",
+                        "headroom": {{"weekly": 0.27, "five_hour": 0.72}},
+                        "rate_per_hour": 0.04,
+                        "projected_threshold_at": "{projected}",
+                        "rate_limited_until": "{rate_limited_until}",
+                        "in_flight": 1
+                    }},
+                    {{
+                        "account": "account 2",
+                        "five_hour_used": 0.12,
+                        "weekly_used": 0.21,
+                        "threshold": 0.6,
+                        "weekly_resets": "{reset}",
+                        "headroom": {{"weekly": 0.39, "five_hour": 0.88}},
+                        "in_flight": 1
+                    }}
+                ]
+            }}"#
+        );
+        let live = claude_seat_usage_live_config(state.path(), Some(&payload));
+        let usage_lines = live.usage(None, false).unwrap();
+        let json_lines = live.usage(None, true).unwrap();
+        let listing = live.list().unwrap();
+
+        let stored_text =
+            std::fs::read_to_string(mv_state::gauge::store_path(state.path())).unwrap();
+        for text in listing
+            .iter()
+            .chain(usage_lines.iter())
+            .chain(json_lines.iter())
+            .chain(std::iter::once(&stored_text))
+        {
+            assert!(
+                !text.contains("provider.example.invalid")
+                    && !text.contains("private-usage-endpoint"),
+                "source leaked: {text}"
+            );
+        }
+
+        let stored = &mv_state::gauge::load(state.path())["claude:seat"];
+        assert_eq!(
+            stored.extra[selector::GAUGE_EXTRA_PROJECTED_THRESHOLD_AT],
+            projected
+        );
+        assert_eq!(
+            stored.extra[selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL],
+            rate_limited_until
+        );
+        assert_eq!(stored.extra[selector::GAUGE_EXTRA_RATE_PER_HOUR], 0.04);
+        assert_eq!(stored.extra[selector::GAUGE_EXTRA_IN_FLIGHT], 2);
+        assert_eq!(stored.extra[selector::GAUGE_EXTRA_HEADROOM]["weekly"], 0.27);
+        assert_eq!(
+            stored.extra[selector::GAUGE_EXTRA_PROJECTION_WARNINGS][0],
+            "weekly projected to reach threshold before reset"
+        );
+
+        let snapshot =
+            selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path());
+        assert!(snapshot.rate_limited_until("claude:seat").is_some());
+        assert!(snapshot
+            .headroom("claude:seat")
+            .unwrap()
+            .projected_threshold_at
+            .is_some());
+        assert_eq!(snapshot.effective_cap("claude:seat", None), Some(0));
+
+        // A newer reading with cleared v1 fields removes stale projection/rate-limit keys.
+        let newer_obs = mv_core::time::format_seconds_utc(now - time::Duration::minutes(1));
+        let cleared_payload = format!(
+            r#"{{"version":1,"seat":"claude","state":"available","accounts":2,"with_room":2,"observed_at":"{newer_obs}","projected_threshold_at":null,"rate_limited_until":null,"per_account":[{{"account":"account 1","weekly_used":0.33,"threshold":0.6,"weekly_resets":"{reset}"}}]}}"#
+        );
+        std::fs::write(claude_seat_usage_path(state.path(), None), cleared_payload).unwrap();
+        live.usage(None, false).unwrap();
+
+        let refreshed = &mv_state::gauge::load(state.path())["claude:seat"];
+        assert!(
+            !refreshed
+                .extra
+                .contains_key(selector::GAUGE_EXTRA_PROJECTED_THRESHOLD_AT)
+                && !refreshed
+                    .extra
+                    .contains_key(selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL),
+            "cleared reading must remove stale v1 keys: {:?}",
+            refreshed.extra
+        );
+        let snapshot2 =
+            selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path());
+        assert!(snapshot2.rate_limited_until("claude:seat").is_none());
+        assert!(snapshot2
+            .headroom("claude:seat")
+            .unwrap()
+            .projected_threshold_at
+            .is_none());
+        assert_eq!(snapshot2.effective_cap("claude:seat", None), None);
+
+        // Per-account fallback: when top-level rate_limited_until is absent,
+        // rate-limiting only 1 of 2 open accounts leaves the pool open, while
+        // rate-limiting both picks the earliest expiry.
+        let later_rl = mv_core::time::format_seconds_utc(now + time::Duration::minutes(40));
+        let partial_rl = format!(
+            r#"{{"version":1,"seat":"claude","state":"available","accounts":2,"with_room":2,"observed_at":"{newer_obs}","per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{reset}","rate_limited_until":"{rate_limited_until}"}},{{"account":"account 2","weekly_used":0.20,"threshold":0.6,"weekly_resets":"{reset}","rate_limited_until":null}}]}}"#
+        );
+        let parsed_partial = parse_claude_seat_usage(&partial_rl).unwrap();
+        assert!(!parsed_partial
+            .extra
+            .contains_key(selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL));
+
+        let both_rl = format!(
+            r#"{{"version":1,"seat":"claude","state":"available","accounts":2,"with_room":2,"observed_at":"{newer_obs}","per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{reset}","rate_limited_until":"{later_rl}"}},{{"account":"account 2","weekly_used":0.20,"threshold":0.6,"weekly_resets":"{reset}","rate_limited_until":"{rate_limited_until}"}}]}}"#
+        );
+        let parsed_both = parse_claude_seat_usage(&both_rl).unwrap();
+        assert_eq!(
+            parsed_both.extra[selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL],
+            rate_limited_until
+        );
     }
 
     /// The bare listing feeds the same reading into DRAINING, and the

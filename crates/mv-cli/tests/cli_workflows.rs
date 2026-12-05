@@ -1614,8 +1614,45 @@ fn reconcile_reports_an_orphan_pane_past_the_old_nine_instance_cap() {
 fn result_reads_completed_legacy_role_artifact_without_rewriting_it() {
     let sandbox = Sandbox::new();
     let task = sandbox.seed_task();
+    // Fixture commits can launch detached Git maintenance. CI observed
+    // recipient/.git/objects/maintenance.lock disappearing during this
+    // unrelated read. Wait for any existing maintenance, then reserve its
+    // locks so delayed fixture maintenance cannot start after the snapshot.
+    // Keep every path in the comparison, including both .git directories.
+    let mut maintenance_locks = Vec::new();
+    let guard = std::time::Instant::now() + support::HANG_GUARD;
+    for project in [&sandbox.project, &sandbox.recipient] {
+        let path = project.join(".git/objects/maintenance.lock");
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(lock) => {
+                    maintenance_locks.push(lock);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    assert!(
+                        std::time::Instant::now() < guard,
+                        "hang guard: fixture Git maintenance never released {}",
+                        path.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("cannot reserve {}: {error}", path.display()),
+            }
+        }
+    }
     let before = sandbox.snapshot();
-    let output = sandbox.cli(&["result", task]);
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .args(["result", task])
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_SOCKET_PATH")
+        .output()
+        .expect("read result outside a Herdr pane");
     assert_code(&output, 0);
     let expected = fs::read_to_string(
         sandbox
@@ -1626,7 +1663,16 @@ fn result_reads_completed_legacy_role_artifact_without_rewriting_it() {
     )
     .unwrap();
     assert_eq!(stdout(&output).trim_end(), expected.trim_end());
-    assert_eq!(sandbox.snapshot(), before);
+    let after = sandbox.snapshot();
+    assert!(
+        after == before,
+        "result changed sandbox files: {:?}",
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .collect::<std::collections::BTreeSet<_>>()
+    );
 }
 
 #[test]
@@ -1668,6 +1714,138 @@ fn backlog_add_list_show_and_done_persist_a_card() {
     assert!(log.contains("state=done"), "{log}");
     assert!(log.contains("role=builder"), "{log}");
     assert!(!log.contains("role=fixer"), "{log}");
+}
+
+#[test]
+fn backlog_retitle_updates_list_records_annotation_and_survives_log_replay() {
+    let sandbox = Sandbox::new();
+    let added = sandbox.cli(&[
+        "backlog",
+        "add",
+        "FOR MIKE: decide rollout strategy",
+        "--why",
+        "Decided hours ago; card is open, not asked",
+    ]);
+    assert_code(&added, 0);
+    let added_text = stdout(&added);
+    let id = added_text
+        .split_whitespace()
+        .nth(1)
+        .expect("added <id> to sandbox");
+
+    // Multi-word unquoted <title...> joins into the new title.
+    let retitled = sandbox.cli(&[
+        "backlog", "retitle", id, "Rollout:", "use", "staged", "canary",
+    ]);
+    assert_code(&retitled, 0);
+    assert!(
+        stdout(&retitled).contains(&format!("{id} retitled.")),
+        "{}",
+        stdout(&retitled)
+    );
+
+    // `backlog list` shows the new title and drops the stale one.
+    let listed = sandbox.cli(&["backlog", "list"]);
+    assert_code(&listed, 0);
+    let list_out = stdout(&listed);
+    assert!(
+        list_out.contains("Rollout: use staged canary"),
+        "{list_out}"
+    );
+    assert!(!list_out.contains("FOR MIKE:"), "{list_out}");
+
+    // `backlog show` displays the new title and lists the old title as an annotation.
+    let shown = sandbox.cli(&["backlog", "show", id]);
+    assert_code(&shown, 0);
+    let show_out = stdout(&shown);
+    assert!(
+        show_out.contains("  title: Rollout: use staged canary"),
+        "{show_out}"
+    );
+    assert!(
+        show_out.contains("retitled from: FOR MIKE: decide rollout strategy"),
+        "{show_out}"
+    );
+
+    // Remove the sidecar index so the next reads replay routing.log from scratch.
+    let log_path = sandbox.project.join(".multiverse/routing.log");
+    let _ = fs::remove_file(sandbox.project.join(".multiverse/routing.idx"));
+    let _ = fs::remove_file(sandbox.project.join(".multiverse/routing.idx.fp"));
+
+    let replayed_items = mv_state::backlog::read_items(&sandbox.project, false);
+    assert_eq!(replayed_items.len(), 1);
+    assert_eq!(replayed_items[0].title, "Rollout: use staged canary");
+    assert_eq!(replayed_items[0].annotations.len(), 1);
+    assert_eq!(
+        replayed_items[0].annotations[0].note,
+        "retitled from: FOR MIKE: decide rollout strategy"
+    );
+
+    let shown_after_replay = sandbox.cli(&["backlog", "show", id]);
+    assert_code(&shown_after_replay, 0);
+    assert_eq!(stdout(&shown_after_replay), show_out);
+
+    // Log uses only standard event=backlog and event=annotation records so older readers keep working.
+    let raw_log = fs::read_to_string(&log_path).unwrap();
+    let events: Vec<String> = raw_log
+        .lines()
+        .map(|line| mv_state::log::parse(line).unwrap().event().to_string())
+        .collect();
+    assert_eq!(events, vec!["backlog", "backlog", "annotation"]);
+
+    // Retitling with the same title is a no-op and does not append another annotation.
+    let repeat = sandbox.cli(&["backlog", "retitle", id, "Rollout: use staged canary"]);
+    assert_code(&repeat, 0);
+    assert!(
+        stdout(&repeat).contains("already has that title"),
+        "{}",
+        stdout(&repeat)
+    );
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), raw_log);
+}
+
+#[test]
+fn backlog_retitle_rejects_empty_titles_unknown_ids_and_done_cards() {
+    let sandbox = Sandbox::new();
+    let added = sandbox.cli(&["backlog", "add", "Initial title"]);
+    assert_code(&added, 0);
+    let added_text = stdout(&added);
+    let id = added_text
+        .split_whitespace()
+        .nth(1)
+        .expect("added <id> to sandbox");
+
+    let log_path = sandbox.project.join(".multiverse/routing.log");
+    let before = fs::read_to_string(&log_path).unwrap();
+
+    // Unknown id exits with the same code as other backlog commands (3).
+    let show_unknown = sandbox.cli(&["backlog", "show", "20261204-b-ffffff"]);
+    let retitle_unknown = sandbox.cli(&["backlog", "retitle", "20261204-b-ffffff", "New title"]);
+    assert_code(&show_unknown, 3);
+    assert_code(&retitle_unknown, 3);
+    assert_eq!(retitle_unknown.status.code(), show_unknown.status.code());
+
+    // Empty and whitespace-only titles are rejected without mutating the log.
+    for blank in ["", "   "] {
+        let empty = sandbox.cli(&["backlog", "retitle", id, blank]);
+        assert_code(&empty, 1);
+        assert!(
+            stderr(&empty).contains("title must not be empty"),
+            "{}",
+            stderr(&empty)
+        );
+    }
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), before);
+
+    // Done cards are refused with exit 3, matching `backlog reprioritize`.
+    assert_code(
+        &sandbox.cli(&["backlog", "done", id, "--evidence", "done"]),
+        0,
+    );
+    let after_done = fs::read_to_string(&log_path).unwrap();
+    let retitle_done = sandbox.cli(&["backlog", "retitle", id, "Too late"]);
+    assert_code(&retitle_done, 3);
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), after_done);
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! `backlog add|list|done|reopen|annotate|reprioritize|show|ask|mark-asked|
-//! answer`: durable project backlog cards, via `mv_state::backlog`.
+//! `backlog add|list|done|reopen|annotate|reprioritize|retitle|show|ask|
+//! mark-asked|answer`: durable project backlog cards, via `mv_state::backlog`.
 
 use std::path::{Path, PathBuf};
 
@@ -236,9 +236,13 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
     let (name, args) = matches.subcommand().expect("backlog requires a subcommand");
     // Like Python, load config before explaining surplus positionals, but
     // explain them before cwd resolution, pane checks, or any write.
+    // `retitle` takes `<item> <title...>` directly, so tokens after `<item>`
+    // are the new title rather than surplus overflow arguments.
     if name != "list" {
         super::load_config(args)?;
-        validate_cwd_value(name, args)?;
+        if name != "retitle" {
+            validate_cwd_value(name, args)?;
+        }
     }
     match name {
         "add" => add(args),
@@ -247,6 +251,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "reopen" => reopen(args),
         "annotate" => annotate(args),
         "reprioritize" => reprioritize(args),
+        "retitle" => retitle(args),
         "show" => show(args),
         "ask" => ask(args),
         "mark-asked" => mark_asked(args),
@@ -677,6 +682,28 @@ fn reprioritize(args: &ArgMatches) -> Result<(), Failure> {
     let id = resolve(&root, token)?;
     let item = backlog::reprioritize(&root, &id, priority, None).map_err(fail_terminal)?;
     println!("{} is now {}.", item.item, item.priority);
+    Ok(())
+}
+
+fn retitle(args: &ArgMatches) -> Result<(), Failure> {
+    let token = args.get_one::<String>("item").expect("required");
+    let title = args
+        .get_many::<String>("title")
+        .expect("required")
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (by, root) = current_project(args)?;
+    let id = resolve(&root, token)?;
+    let outcome = backlog::retitle(&root, &id, &title, &by, None).map_err(fail_terminal)?;
+    if outcome.changed {
+        println!("{} retitled.", outcome.item.item);
+    } else {
+        println!(
+            "{} already has that title; nothing written.",
+            outcome.item.item
+        );
+    }
     Ok(())
 }
 

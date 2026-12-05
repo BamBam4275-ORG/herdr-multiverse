@@ -247,6 +247,23 @@ pub struct ProdStopState {
     pub stopped: bool,
 }
 
+/// Per-lane artifact rescue outcome recorded before closing a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneRescueReport {
+    /// Lane task identifier (unique within a project's `rescue_reports`).
+    pub lane: String,
+    /// Project-relative paths of artifacts copied into the project `.multiverse/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copied: Vec<String>,
+    /// Project-relative paths of regenerable caches skipped during rescue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// Rescue error or conflict recorded for this lane, if rescue did not succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Per-project lifecycle snapshot inside [`LifecycleManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,6 +297,9 @@ pub struct ProjectSnapshot {
     /// Named failure reason if prep or resume failed for this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// Per-lane artifact rescue reports captured before closing this project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rescue_reports: Vec<LaneRescueReport>,
     /// Lane artifact rescue conflicts retained for operator/retry visibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rescue_conflicts: Vec<String>,
@@ -417,6 +437,21 @@ impl LifecycleManifest {
                             "project {:?} still has {} rescue conflict(s)",
                             project.name,
                             project.rescue_conflicts.len()
+                        ),
+                    });
+                }
+                if let Some(failed_lane) = project
+                    .rescue_reports
+                    .iter()
+                    .find(|report| report.error.is_some())
+                {
+                    return Err(LifecycleManifestError::InvalidManifestState {
+                        state: self.state,
+                        reason: format!(
+                            "project {:?} lane {:?} still carries a rescue error ({:?})",
+                            project.name,
+                            failed_lane.lane,
+                            failed_lane.error.as_deref().unwrap_or("")
                         ),
                     });
                 }
@@ -632,6 +667,53 @@ impl LifecycleManifest {
 
             if let Some(failure) = project.failure.as_deref() {
                 validate_non_empty_text(&format!("projects[{}].failure", project.name), failure)?;
+            }
+
+            let mut seen_rescue_lanes: HashSet<&str> =
+                HashSet::with_capacity(project.rescue_reports.len());
+            for (idx, report) in project.rescue_reports.iter().enumerate() {
+                if !is_valid_identifier(&report.lane) {
+                    return Err(LifecycleManifestError::InvalidProjectReference {
+                        project: project.name.clone(),
+                        reason: format!(
+                            "rescue_reports[{idx}].lane {:?} is not a valid identifier",
+                            report.lane
+                        ),
+                    });
+                }
+                if !seen_rescue_lanes.insert(report.lane.as_str()) {
+                    return Err(LifecycleManifestError::InvalidProjectReference {
+                        project: project.name.clone(),
+                        reason: format!(
+                            "duplicate rescue_reports entry for lane {:?}",
+                            report.lane
+                        ),
+                    });
+                }
+                for (path_idx, copied_path) in report.copied.iter().enumerate() {
+                    validate_relative_contained_path(
+                        &format!(
+                            "projects[{}].rescue_reports[{idx}].copied[{path_idx}]",
+                            project.name
+                        ),
+                        copied_path,
+                    )?;
+                }
+                for (path_idx, skipped_path) in report.skipped.iter().enumerate() {
+                    validate_relative_contained_path(
+                        &format!(
+                            "projects[{}].rescue_reports[{idx}].skipped[{path_idx}]",
+                            project.name
+                        ),
+                        skipped_path,
+                    )?;
+                }
+                if let Some(err_text) = report.error.as_deref() {
+                    validate_non_empty_text(
+                        &format!("projects[{}].rescue_reports[{idx}].error", project.name),
+                        err_text,
+                    )?;
+                }
             }
 
             for (idx, conflict) in project.rescue_conflicts.iter().enumerate() {
@@ -1283,6 +1365,7 @@ mod tests {
                         stopped: true,
                     },
                     failure: None,
+                    rescue_reports: Vec::new(),
                     rescue_conflicts: Vec::new(),
                 },
                 ProjectSnapshot {
@@ -1304,6 +1387,7 @@ mod tests {
                     }),
                     prod_stop: ProdStopState::default(),
                     failure: None,
+                    rescue_reports: Vec::new(),
                     rescue_conflicts: Vec::new(),
                 },
             ],
@@ -1913,5 +1997,85 @@ mod tests {
         assert!(remove(dir.path()).unwrap());
         assert_eq!(load(dir.path()).unwrap(), None);
         assert!(!remove(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn rescue_reports_round_trip_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("alpha");
+        let proj_hub = dir.path().join("hub");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_hub).unwrap();
+
+        let mut manifest = sample_manifest(dir.path(), &proj_a, &proj_hub);
+        manifest.projects[0].rescue_reports = vec![LaneRescueReport {
+            lane: "20261205-builder-111111".to_string(),
+            copied: vec![".multiverse/tasks/20261205-builder-111111/result.md".to_string()],
+            skipped: vec![
+                ".multiverse/worktrees/20261205-builder-111111/.multiverse/tasks/20261205-builder-111111/venv".to_string(),
+            ],
+            error: None,
+        }];
+        save(dir.path(), &manifest).unwrap();
+        assert_eq!(load(dir.path()).unwrap().unwrap(), manifest);
+
+        // A Ready manifest cannot carry a lane rescue error even if
+        // rescue_conflicts was left empty.
+        let mut ready_with_err = manifest.clone();
+        ready_with_err.state = ManifestState::Ready;
+        ready_with_err.projects[0].rescue_reports[0].error =
+            Some("rescue conflict: result.md".to_string());
+        assert!(matches!(
+            ready_with_err.validate(),
+            Err(LifecycleManifestError::InvalidManifestState {
+                state: ManifestState::Ready,
+                ..
+            })
+        ));
+
+        // Same lane error is valid while Failed or Preparing.
+        ready_with_err.state = ManifestState::Failed;
+        assert!(ready_with_err.validate().is_ok());
+
+        // Duplicate lane report refused.
+        let mut dup = manifest.clone();
+        let copy = dup.projects[0].rescue_reports[0].clone();
+        dup.projects[0].rescue_reports.push(copy);
+        assert!(matches!(
+            dup.validate(),
+            Err(LifecycleManifestError::InvalidProjectReference { .. })
+        ));
+
+        // Invalid lane identifier refused.
+        let mut bad_lane = manifest.clone();
+        bad_lane.projects[0].rescue_reports[0].lane = "../escape".to_string();
+        assert!(matches!(
+            bad_lane.validate(),
+            Err(LifecycleManifestError::InvalidProjectReference { .. })
+        ));
+
+        // Path traversal in copied or skipped refused.
+        let mut bad_copied = manifest.clone();
+        bad_copied.projects[0].rescue_reports[0].copied = vec!["../outside.md".to_string()];
+        assert!(matches!(
+            bad_copied.validate(),
+            Err(LifecycleManifestError::InvalidField { .. })
+        ));
+
+        let mut bad_skipped = manifest.clone();
+        bad_skipped.projects[0].rescue_reports[0].skipped = vec!["/abs/venv".to_string()];
+        assert!(matches!(
+            bad_skipped.validate(),
+            Err(LifecycleManifestError::InvalidField { .. })
+        ));
+
+        // Blank error text refused.
+        let mut blank_err = manifest;
+        blank_err.state = ManifestState::Failed;
+        blank_err.projects[0].rescue_reports[0].error = Some("   ".to_string());
+        assert!(matches!(
+            blank_err.validate(),
+            Err(LifecycleManifestError::InvalidField { .. })
+        ));
     }
 }

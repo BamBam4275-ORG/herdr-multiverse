@@ -516,7 +516,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse activity inbox` | Unread messages between projects | The MAIL card shows unread messages |
 | `multiverse check [--verbose]` | Read-only readiness report; exit 0 ready, 3 needs config | After any config edit, and when something won't dispatch |
 | `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
-| `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, writes the upgrade-resume manifest, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
+| `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), writes the upgrade-resume manifest, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
 
@@ -682,7 +682,11 @@ question with `multiverse backlog ask`. The card sits in **BLOCKED** with
 `asked` on its bottom border until you answer. A Nexus may also title
 such a card `FOR <your name>: ...`; it is the same kind of card. Read it with `multiverse backlog
 show <id>` and answer with `multiverse backlog answer <id> --note "..."`.
-An answered card moves to BACKLOG and shows `answered` instead.
+An answered card moves to BACKLOG and shows `answered` instead. If an
+open card carries a stale title (for example a `FOR <your name>: ...`
+card that was already decided), update it with `multiverse backlog
+retitle <id> <title...>`; the old title is kept as a `retitled from:`
+annotation on the card.
 
 <!-- source: crates/mv-board/src/columns.rs, crates/mv-board/src/card.rs
 (split_dispatched, task_card, backlog_card),

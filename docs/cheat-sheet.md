@@ -18,20 +18,31 @@ list is printed at the end of `multiverse onboard`
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | `workers --read-only` still shows `done-unrecorded`, or you want to reconcile without listing workers |
 | `multiverse backlog list` | Open and asked cards for the project | Deciding what to do next |
 | `multiverse backlog add "<title>" --why "<evidence>"` | Files a durable card | You notice something that should not be lost |
+| `multiverse backlog add "<title>" --source 'proj#6000'` | Links a card to a source reference such as a project's activity sequence | Recording where the evidence came from |
+| `multiverse backlog retitle <id> <title...>` | Changes an open or asked card's title and records the old title as an annotation (`retitled from: <old>`) | A card's title is stale (for example an open `FOR ...:` card whose decision is already settled) |
 | `multiverse activity inbox` | Unread messages between projects | The MAIL card shows unread messages |
 | `multiverse check [--verbose]` | Read-only readiness report; exit 0 ready, 3 needs config | After any config edit, and when something will not dispatch |
 | `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
-| `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, writes `<state_dir>/lifecycle/upgrade-resume.json`, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
+| `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), writes `<state_dir>/lifecycle/upgrade-resume.json`, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
 | `multiverse timer install/status/uninstall` | Host clock for `sweep --tick` after a quota park. `status` ends with `backup tick: needed` or `not needed`. Dispatch refuses a `quota-pending`/`quota-wrapped` project until a backup seat or the reset; `--force` overrides | After a weekly-quota park, so a parked fleet still wakes |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
 | `multiverse dispatch <path> --from-revise <task-id> [--dry-run]` | Re-dispatches a task from its original brief plus its `revise` sidecar, reusing its lane via `--into` when present (`--yes` to run) | A Builder stopped with a `revise` sidecar asking for wider write scope |
 | `multiverse dispatch <path> "<task>" --prefer <seat> [--prefer <seat>...]` | Moves named eligible seats to the front of the role's chain in order for this dispatch (overrides fleet preference); ineligible or hard-ceiling seats are skipped with a logged reason, never forced | You want one dispatch to try a specific seat first |
+| `multiverse dispatch <path> "<task>" --role scout --input <file> [--input <file>...]` | Gives Scout, Seer, Archivist and Critic a `Read these inputs:` section naming absolute paths to read in place; writer roles copy inputs into their lane | Passing evidence to a task (`--dry-run` to preview, `--yes` to dispatch) |
 | `multiverse accounts prefer <seat>...` / `multiverse accounts prefer --clear` | Sets or clears the fleet-wide ordered default seat preference in `$HERDR_PLUGIN_STATE_DIR` for all dispatches (`--prefer` on `dispatch` overrides it) | Acting on fleet advice like preferring one seat ahead of others without editing `config.toml` |
 
 `workers` auto-reconcile lives in `crates/mv-cli/src/commands/workers.rs`
 (`auto_reconcile_unrecorded`, skipped when `--read-only` or
 `MULTIVERSE_READ_ONLY=1`).
+
+`--input` paths resolve from the directory where you invoke dispatch. Inputs
+must exist as files. Writer copies remain under
+`.multiverse/inputs/<task-id>/<basename>` and require distinct basenames;
+read-only roles can receive separate paths with the same basename.
+`backlog add` and `backlog ask` sources accept 1–64 ASCII characters,
+starting with a letter or digit, followed by letters, digits, `.`, `_`, `-`
+or `#`. Quote `PROJECT#SEQ` references in shell commands.
 
 ## Where the config lives
 

@@ -59,6 +59,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 32 (`config`, `dow
 | `backlog mark-asked` | yes | yes |
 | `backlog reopen` | yes | yes |
 | `backlog reprioritize` | yes | yes |
+| `backlog retitle` | no | yes |
 | `backlog show` | yes | yes |
 | `board` | yes | yes |
 | `check` | yes | yes |
@@ -355,7 +356,7 @@ Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional
 | `--due` | YYYY-MM-DD | DATE |  |
 | `--priority` | VAL {P1, P2, P3} | PRIORITY |  |
 | `--role` | VAL | ROLE | Python free text; Rust closed worker-role list. |
-| `--source` | VAL | SOURCE |  |
+| `--source` | VAL | SOURCE | Rust also accepts `#`, e.g. `proj#6000`; see source grammar below. |
 | `--why` | VAL | TEXT |  |
 
 ### `backlog annotate`
@@ -402,7 +403,7 @@ Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional
 | `--priority` | VAL {P1, P2, P3} | PRIORITY |  |
 | `--recommend` | N, required | N |  |
 | `--role` | VAL | ROLE | Python free text; Rust closed worker-role list. |
-| `--source` | VAL | SOURCE |  |
+| `--source` | VAL | SOURCE | Same Rust source grammar as `backlog add`. |
 | `--why` | VAL | TEXT |  |
 
 ### `backlog done`
@@ -473,6 +474,17 @@ Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--priority` | VAL, required {P1, P2, P3} | PRIORITY |  |
+
+### `backlog retitle`
+
+Rust about: Change card title
+
+| Positional | Python | Rust |
+|---|---|---|
+| `item` | — | required |
+| `title` | — | required, variadic |
+
+No flags besides global `--config` / `--help`. Rust-only; appends a standard `v=1` `event=backlog` (`title=`) record and a `retitled from: <old>` `event=annotation` record so older readers fold it unchanged.
 
 ### `backlog show`
 
@@ -581,7 +593,7 @@ Rust about: Dispatch a scoped task to a worker; execution requires --yes
 | `--exclude-vendor` | repeat VENDOR | repeat VENDOR |  |
 | `--force` | flag | flag |  |
 | `--full` | flag | flag |  |
-| `--input` | repeat PATH | repeat PATH |  |
+| `--input` | repeat PATH | repeat PATH | Rust readers receive absolute read-in-place pointers; writers retain input copies. See behavior below. |
 | `--into` | TASK_ID | TASK_ID |  |
 | `--no-reconcile` | flag | flag |  |
 | `--reviewing` | repeat TASK_ID | repeat TASK_ID |  |
@@ -593,6 +605,17 @@ Rust about: Dispatch a scoped task to a worker; execution requires --yes
 | `--wait-for-seat` | flag | flag |  |
 | `--wait-for-seat-seconds` | SECONDS | SECONDS |  |
 | `--yes` | flag | flag |  |
+
+Rust intentionally accepts `--input` for read-only roles (Scout, Seer,
+Archivist and Critic), where frozen Python refuses it. Each existing file
+is resolved against the invocation cwd and canonicalized, then listed in a
+`Read these inputs:` brief section. Preview and execution share that
+section; readers create no input copies or worktree. Duplicate basenames
+are allowed for readers. Writer behavior is unchanged: files are copied to
+`.multiverse/inputs/<task-id>/<basename>` in their lane, with colliding
+basenames refused. Missing files and directories still fail. `--scope`
+still warns for a reader, and a citation of a nonexistent shared
+`.multiverse/input/<name>` still fails; a pointer does not create that path.
 
 ### `doctor`
 
@@ -1001,6 +1024,8 @@ Handlers already reject several of these at runtime; clap is looser than argpars
 - Leftover host processes with cwd still inside a finished lane are report-only on both `--prune` and `tasks --reclaimable` (pid, command, cwd; operator ends them by hand). `sweep` reports the same class (`crates/mv-cli/src/commands/sweep.rs`'s `lane_process_notes`). Shared process-probe primitives live in `mv_engine::dockerreport` (`process_cwds`, `processes_under`, `protected`). `--reap` was removed (Mike's kill rule: never signal a pid found by a cwd scan).
 - `dispatch --role` / `backlog add --role` / `backlog ask --role`: Python argparse still lists the retired keys (and treats `orchestrator`/`council` as undispatchable on `dispatch`). Rust write surfaces accept current worker names only; unknown and retired names exit 3.
 - `notify --priority` is a closed, case-sensitive `{low, default, high, urgent}` choice on both sides (`crates/mv-cli/src/args.rs:242`) — not free text as this page previously said; Rust treats `urgent` as the bypass and every other value as normal (`commands::notify`).
+- `backlog retitle <id> <title...>` is Rust-only. It updates a non-`done` card's title using existing `event=backlog` (`title=`) and `event=annotation` (`retitled from: <old>`) log records, so older readers continue folding the log unchanged.
+- `backlog add --source` / `backlog ask --source` widen only the source grammar to `[A-Za-z0-9][A-Za-z0-9._#-]{0,63}`. The routing-log codec splits on tabs and the first `=`, so `#` is stored literally with no quoting or format change and is covered by the existing CRC. Rust backlog history decoding accepts the same grammar and still accepts all old identifier sources and retired role names. This is an intentional divergence from frozen Python's identifier-only source validation; replay `backlog-source-reference` and `dispatch-read-only-input-pointers` against Rust only.
 - `config migrate` (`--dry-run`, `--backup`) is Rust-only. It rewrites retired role keys so an unmigrated Python `config.toml` can load.
 - `import-python` (`--from`, `--dry-run`, `--force`) is Rust-only. It copies a Python install's config and fleet state into this install's config/state directories.
 - Root `-V` / `--version` is Rust-only (clap).

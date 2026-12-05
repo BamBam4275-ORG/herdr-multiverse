@@ -2,10 +2,11 @@
 """Replay every recorded scenario against Rust (default), Python, or both.
 
 Also runs the diff_fuzz normalizer unit tests, which need no frozen Python
-reference. Rust is built from this checkout unless --rust-bin explicitly
-overrides it.
-Exit status: 0 all selected implementations and unit tests pass, 1 parity
-or unit test failure, 2 setup error.
+reference, and verifies that conformance/history/runner/Cargo.lock pins its
+workspace crates at the workspace version. Rust is built from this checkout
+unless --rust-bin explicitly overrides it.
+Exit status: 0 all selected implementations, unit tests, and lock checks pass,
+1 parity, unit test, or lock check failure, 2 setup error.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -24,7 +26,70 @@ import run_scenario  # noqa: E402
 import test_diff_fuzz  # noqa: E402
 from rust_binary import build_rust_binary  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS_DIR = Path(__file__).resolve().parent / "scenarios"
+
+
+def check_history_runner_lock(repo_root: Path = REPO_ROOT) -> bool:
+    """Verify conformance/history/runner/Cargo.lock matches workspace crate versions."""
+    workspace_manifest = repo_root / "Cargo.toml"
+    runner_manifest = repo_root / "conformance" / "history" / "runner" / "Cargo.toml"
+    runner_lock = repo_root / "conformance" / "history" / "runner" / "Cargo.lock"
+    try:
+        workspace = tomllib.loads(workspace_manifest.read_text(encoding="utf-8"))
+        workspace_version = workspace["workspace"]["package"]["version"]
+        workspace_versions: dict[str, str] = {}
+        for member in workspace["workspace"]["members"]:
+            pkg = tomllib.loads((repo_root / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+            ver = pkg["version"]
+            if isinstance(ver, dict) and ver.get("workspace") is True:
+                workspace_versions[pkg["name"]] = workspace_version
+            elif isinstance(ver, str):
+                workspace_versions[pkg["name"]] = ver
+            else:
+                raise ValueError(f"unsupported version spec for {pkg['name']}: {ver!r}")
+        runner_deps = tomllib.loads(runner_manifest.read_text(encoding="utf-8")).get("dependencies", {})
+        expected_direct = sorted(name for name in runner_deps if name in workspace_versions)
+        lock = tomllib.loads(runner_lock.read_text(encoding="utf-8"))
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"history runner lock: FAIL ({exc})")
+        return False
+
+    matched: dict[str, list[str]] = {}
+    mismatches: list[tuple[str, str | None, str]] = []
+    for pkg in lock.get("package", []):
+        name = pkg.get("name")
+        if name in workspace_versions:
+            lock_version = pkg.get("version")
+            matched.setdefault(name, []).append(str(lock_version))
+            expected = workspace_versions[name]
+            if lock_version != expected:
+                mismatches.append((name, lock_version, expected))
+
+    missing_direct = [name for name in expected_direct if name not in matched]
+    if not matched or missing_direct:
+        detail = (
+            f"missing direct workspace dependencies: {', '.join(missing_direct)}"
+            if missing_direct
+            else "no workspace crates found in lockfile"
+        )
+        print(f"history runner lock: FAIL ({detail})")
+        return False
+
+    if mismatches:
+        details = ", ".join(
+            f"{name} ({lock_ver} != {expected})"
+            for name, lock_ver, expected in sorted(mismatches)
+        )
+        update_flags = " ".join(f"-p {name}" for name in sorted({name for name, _, _ in mismatches}))
+        print(
+            f"history runner lock: FAIL ({details}); refresh with: "
+            f"cargo update --manifest-path conformance/history/runner/Cargo.toml {update_flags}"
+        )
+        return False
+
+    print(f"history runner lock: PASS ({len(matched)} workspace crates match {workspace_version})")
+    return True
 
 
 def run_diff_fuzz_unit_tests() -> bool:
@@ -48,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rust-bin", help="explicit binary override (skips cargo build)")
     args = parser.parse_args(argv)
     unit_tests_ok = run_diff_fuzz_unit_tests()
+    runner_lock_ok = check_history_runner_lock()
     implementations = ["python", "rust"] if args.impl == "both" else [args.impl]
     if "python" in implementations and not args.python_repo:
         print("Python replay requires --python-repo or MV_CONFORMANCE_PYTHON_REPO")
@@ -93,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{impl}: {len(scenarios) - failed[impl]}/{len(scenarios)} passed"
         for impl in implementations
     ))
-    return 1 if any(failed.values()) or not unit_tests_ok else 0
+    return 1 if any(failed.values()) or not unit_tests_ok or not runner_lock_ok else 0
 
 
 if __name__ == "__main__":

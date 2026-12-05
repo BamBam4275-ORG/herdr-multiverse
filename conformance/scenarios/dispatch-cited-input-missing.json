@@ -1,6 +1,6 @@
 {
   "id": "dispatch-cited-input-missing",
-  "description": "A brief that cites `` `.multiverse/input/<name>` `` with nothing that will actually stage there is refused before any worktree or pane is created (cli.py:295-381, backlog card 20260914-b-811e56: three real dispatches cited such a path with nothing behind it). Written against the current role names directly (`[roles.builder]`) for the same reason as `dispatch-read-only-input-refused`: new port behavior, no recorded Python transcript, and the role word here sits outside `role_translate.py`'s fixed rewrite positions.",
+  "description": "A brief that cites `` `.multiverse/input/<name>` `` with nothing that will actually stage there is refused before any worktree or pane is created (cli.py:295-381, backlog card 20260914-b-811e56: three real dispatches cited such a path with nothing behind it). Written against the current role names directly (`[roles.builder]`) for the same reason as `dispatch-read-only-input-pointers`: new port behavior, no recorded Python transcript, and the role word here sits outside `role_translate.py`'s fixed rewrite positions.",
   "dirs": {
     "codex-home": {}
   },

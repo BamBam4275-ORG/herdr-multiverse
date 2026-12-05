@@ -402,23 +402,57 @@ fleet for a host or binary upgrade using the durable lifecycle manifest at
    (`halt_owned_by_prep: false`) and called out for the operator.
 3. Selects projects deterministically with the hub (`multiverse`) last,
    writes the manifest in `preparing` state, wraps non-hub open projects
-   first and the hub last using today's direct wrap-prompt delivery
-   (`WRAP_PROMPT`), polls with a live per-project progress view, and closes
-   settled workspaces hub-last.
-4. Only when every selected project completes without error does it write
+   first and the hub last using an upgrade-specific direct wake while the
+   halt remains set. Only idle/done, readable Nexus panes receive it;
+   blocked, working, unknown, and dialog/menu panes receive no input.
+   Ordinary `activity nudge` remains refused while halted. The prompt asks
+   for one `Restart after upgrade:` annotation per unfinished card with a
+   concrete next step, reusing identical notes, and a PASSDOWN with exact
+   BRING-UP checks. Production stacks remain running. Prep polls with a
+   live per-project progress view.
+4. Before closing each wrapped project, runs the existing `worktrees --rescue`
+   sweep across every discovered lane to copy lane-only `.multiverse/`
+   artifacts into the project checkout (identical artifacts are idempotent;
+   regenerable task caches such as `venv`, `__pycache__`, and `*.egg-info`
+   stay skipped), persists per-lane rescue reports (`rescue_reports`) and
+   conflicts (`rescue_conflicts`) into the manifest, and then runs the
+   existing unrescued-output and idle/done agent checks before closing the
+   workspace hub-last. Any conflicting bytes keep both the lane and its
+   workspace open without overwriting existing files; any busy agent also
+   keeps the workspace open.
+5. Only when every selected project completes without error does it write
    the manifest in `ready` state and print `Safe to shut down / upgrade now`
    plus any non-blocking operator notes. Any timeout, missing Nexus,
-   unreachable/blocked Nexus, sidecar error, or close refusal leaves the
-   halt in force, persists the manifest in a retryable `failed` state with
-   per-project failures, continues processing all other projects, never
-   prints `Safe to shut down`, and exits `1`.
+   unreachable/blocked Nexus, sidecar error, rescue conflict, or busy-agent
+   close refusal leaves the halt in force, persists the manifest in a
+   retryable `failed` state with per-project failures and rescue reports,
+   continues processing all other projects, never prints `Safe to shut down`,
+   and exits `1`.
 
 Exit codes stay in the standard `0`/`1`/`2`/`3` set (`0` ready or dry-run,
 `1` operational/prep failure or invalid `--timeout`, `2` CLI parse error,
-`3` missing/invalid config or unknown project name). Automatic lane rescue
-before close and a dedicated halted wake/replay path are planned follow-up
-slices; until they land, `upgrade-prep` uses today's `deliver_wrap_prompt`
-and `close_if_wrapped` guards.
+`3` missing/invalid config or unknown project name).
+
+Prep snapshots open asks by `(holder project, asker project, seq)` and the
+unread mail cursor/high-water range before waking the Nexus, then captures
+restart annotations and PASSDOWN NEXT UP lines before closing it. The
+manifest retains those references across retries, alongside a private
+(mode `0600`) project-local `.multiverse/upgrade-recovery.json` copy for
+seed rendering. Message bodies remain in the original routing log.
+
+On a pending PASSDOWN, both project and home Nexus seeds replay the
+recorded messages by original `Project#SEQ`, once each per recovery block
+(an ask that is also unread mail appears once). Rendering never sends new
+messages, creates asks or annotations, or advances the inbox cursor or
+peek/ack markers. Repeated pending reseeds show the same original references;
+after verified BRING-UP sets `passdown.state` to `up`, subsequent seeds omit
+recovery. Mail arriving after the snapshot stays in the normal inbox.
+A missing local recovery copy falls back to PASSDOWN; unreadable or invalid
+recovery produces a seed warning to retain the halt and resolve the issue.
+Hub-first manifest resume and opt-in production stack stop/restart remain
+follow-up slices; this slice supplies recovery for the existing start/reseed
+path without clearing the upgrade halt. A successful ordinary down or quota
+wrap retires the local upgrade copy before its next recovery cycle.
 
 ### Quota park
 

@@ -14,6 +14,7 @@ use std::process::Output;
 
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::lifecycle::{self as manifest_store, ManifestState, PassdownState};
+use mv_state::worktrees::Worktrees;
 use serde_json::Value;
 use support::{assert_code, stderr, stdout, Sandbox};
 
@@ -83,6 +84,63 @@ fn fake_state_path(sandbox: &Sandbox) -> PathBuf {
 fn read_fake_state(sandbox: &Sandbox) -> Value {
     serde_json::from_slice(&fs::read(fake_state_path(sandbox)).unwrap())
         .expect("MV_FAKE_HERDR_STATE must be JSON")
+}
+
+fn write_fake_state(sandbox: &Sandbox, state: &Value) {
+    fs::write(fake_state_path(sandbox), serde_json::to_vec(state).unwrap()).unwrap();
+}
+
+fn set_agent_status(sandbox: &Sandbox, agent_name: &str, status: &str) {
+    let mut state = read_fake_state(sandbox);
+    let agent = state["agents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|agent| agent["name"].as_str() == Some(agent_name))
+        .unwrap_or_else(|| panic!("no agent named {agent_name} in fake Herdr state"));
+    agent["agent_status"] = Value::String(status.to_string());
+    write_fake_state(sandbox, &state);
+}
+
+fn add_worker_agent(sandbox: &Sandbox, workspace_label: &str, cwd: &Path, name: &str) {
+    let state = read_fake_state(sandbox);
+    let workspace_id = state["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ws| ws["label"].as_str() == Some(workspace_label))
+        .unwrap_or_else(|| panic!("workspace {workspace_label:?} must be open"))["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_pane = state["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["workspace_id"].as_str() == Some(workspace_id.as_str()))
+        .expect("workspace must have a pane")["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let split = sandbox.herdr(&[
+        "pane",
+        "split",
+        "--pane",
+        &parent_pane,
+        "--direction",
+        "right",
+        "--cwd",
+        cwd.to_str().unwrap(),
+    ]);
+    let split_json: Value =
+        serde_json::from_slice(&split.stdout).expect("fake herdr pane split returns JSON");
+    let pane_id = split_json["result"]["pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sandbox.herdr(&[
+        "agent", "start", name, "--kind", "codex", "--pane", &pane_id,
+    ]);
 }
 
 fn workspace_is_open(sandbox: &Sandbox, label: &str) -> bool {
@@ -836,4 +894,573 @@ fn upgrade_prep_exit_codes_stay_in_0_1_2_3() {
     let unknown_alias = sandbox.cli(&["down", "--for-upgrade", "does-not-exist"]);
     assert_code(&unknown_alias, 3);
     assert!(!halt_file(&sandbox).exists());
+}
+
+// ---------------------------------------------------------------------
+// 9. Slice 3: Lane artifact rescue copies lane output, skips regenerable
+//    caches, records per-lane reports in the manifest, and closes.
+// ---------------------------------------------------------------------
+
+#[test]
+fn upgrade_prep_rescues_lane_artifact_skips_regenerable_caches_and_closes() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+
+    let task_id = "20261205-builder-111111";
+    let worktrees = Worktrees::new(&sandbox.project).unwrap();
+    let lane = worktrees.create(task_id, "HEAD").unwrap();
+
+    // Plant a lane-only artifact alongside regenerable caches (a venv with a
+    // symlink, __pycache__, and *.egg-info).
+    let lane_task_dir = lane.path.join(".multiverse/tasks").join(task_id);
+    fs::create_dir_all(&lane_task_dir).unwrap();
+    fs::write(lane_task_dir.join("result.md"), "# Rescued findings\n").unwrap();
+    fs::write(lane_task_dir.join("status"), "done\n").unwrap();
+
+    let venv_bin = lane_task_dir.join("venv/bin");
+    fs::create_dir_all(&venv_bin).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/usr/bin/python3", venv_bin.join("python")).unwrap();
+    let pycache = lane_task_dir.join("__pycache__");
+    fs::create_dir_all(&pycache).unwrap();
+    fs::write(pycache.join("mod.cpython-312.pyc"), b"pyc").unwrap();
+    let egg = lane_task_dir.join("demo.egg-info");
+    fs::create_dir_all(&egg).unwrap();
+    fs::write(egg.join("PKG-INFO"), "Name: demo\n").unwrap();
+
+    let log_path = sandbox.root.join("rescue-close.log");
+    let wrapper = write_observing_herdr_wrapper(
+        &sandbox,
+        "rescue-close-herdr.sh",
+        &log_path,
+        &[sandbox.project.as_path()],
+    );
+
+    let output = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["upgrade-prep", "--project", "sandbox", "--timeout", "5"],
+    );
+    let text = stdout(&output);
+    assert_code(&output, 0);
+    assert!(
+        text.contains("Safe to shut down / upgrade now"),
+        "expected safe shutdown after rescue: {text}"
+    );
+    assert!(
+        !workspace_is_open(&sandbox, "sandbox"),
+        "workspace must close after lane artifacts are rescued"
+    );
+
+    // Rescued artifacts landed in the project checkout; regenerable caches stayed skipped.
+    let project_task_dir = sandbox.project.join(".multiverse/tasks").join(task_id);
+    assert_eq!(
+        fs::read_to_string(project_task_dir.join("result.md")).unwrap(),
+        "# Rescued findings\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project_task_dir.join("status")).unwrap(),
+        "done\n"
+    );
+    assert!(!project_task_dir.join("venv").exists());
+    assert!(!project_task_dir.join("__pycache__").exists());
+    assert!(!project_task_dir.join("demo.egg-info").exists());
+    assert!(
+        lane.path.exists(),
+        "rescue must preserve the lane directory on disk"
+    );
+
+    // Manifest persists the per-lane rescue report and transitions to Ready.
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(manifest.state, ManifestState::Ready);
+    assert!(manifest.projects[0].failure.is_none());
+    assert!(manifest.projects[0].rescue_conflicts.is_empty());
+    assert_eq!(manifest.projects[0].rescue_reports.len(), 1);
+    let report = &manifest.projects[0].rescue_reports[0];
+    assert_eq!(report.lane, task_id);
+    assert_eq!(report.error, None);
+    assert_eq!(
+        report.copied,
+        vec![
+            format!(".multiverse/tasks/{task_id}/result.md"),
+            format!(".multiverse/tasks/{task_id}/status"),
+        ]
+    );
+    assert_eq!(
+        report.skipped,
+        vec![
+            format!(".multiverse/worktrees/{task_id}/.multiverse/tasks/{task_id}/__pycache__"),
+            format!(".multiverse/worktrees/{task_id}/.multiverse/tasks/{task_id}/demo.egg-info"),
+            format!(".multiverse/worktrees/{task_id}/.multiverse/tasks/{task_id}/venv"),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------
+// 10. Slice 3: Identical artifacts are idempotent (0 newly copied, closes cleanly).
+// ---------------------------------------------------------------------
+
+#[test]
+fn upgrade_prep_identical_lane_artifacts_are_idempotent() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+
+    let task_id = "20261205-builder-222222";
+    let worktrees = Worktrees::new(&sandbox.project).unwrap();
+    let lane = worktrees.create(task_id, "HEAD").unwrap();
+
+    let rel = format!(".multiverse/tasks/{task_id}/result.md");
+    fs::create_dir_all(lane.path.join(&rel).parent().unwrap()).unwrap();
+    fs::write(lane.path.join(&rel), "identical bytes\n").unwrap();
+    fs::create_dir_all(sandbox.project.join(&rel).parent().unwrap()).unwrap();
+    fs::write(sandbox.project.join(&rel), "identical bytes\n").unwrap();
+
+    let log_path = sandbox.root.join("idempotent-rescue.log");
+    let wrapper = write_observing_herdr_wrapper(
+        &sandbox,
+        "idempotent-rescue-herdr.sh",
+        &log_path,
+        &[sandbox.project.as_path()],
+    );
+
+    let output = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["down", "--for-upgrade", "--timeout", "5", "sandbox"],
+    );
+    let text = stdout(&output);
+    assert_code(&output, 0);
+    assert!(text.contains("Safe to shut down / upgrade now"), "{text}");
+    assert!(!workspace_is_open(&sandbox, "sandbox"));
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join(&rel)).unwrap(),
+        "identical bytes\n"
+    );
+
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(manifest.state, ManifestState::Ready);
+    assert!(manifest.projects[0].rescue_conflicts.is_empty());
+    assert_eq!(manifest.projects[0].rescue_reports.len(), 1);
+    let report = &manifest.projects[0].rescue_reports[0];
+    assert_eq!(report.lane, task_id);
+    assert!(
+        report.copied.is_empty(),
+        "identical artifacts must not be re-copied: {report:?}"
+    );
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.error, None);
+}
+
+// ---------------------------------------------------------------------
+// 11. Slice 3 Scout's falsifier: lane-only result + conflicting project
+//     result — prep reports the conflict, keeps the lane and workspace,
+//     never overwrites conflicting bytes, never claims safe shutdown, and
+//     succeeds on retry once the conflict is resolved.
+// ---------------------------------------------------------------------
+
+#[test]
+fn upgrade_prep_falsifier_conflict_keeps_lane_and_workspace_and_never_claims_safe_shutdown() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+
+    let clean_task = "20261205-builder-333333";
+    let conflict_task = "20261205-builder-444444";
+    let worktrees = Worktrees::new(&sandbox.project).unwrap();
+    let clean_lane = worktrees.create(clean_task, "HEAD").unwrap();
+    let conflict_lane = worktrees.create(conflict_task, "HEAD").unwrap();
+
+    // Lane 1: lane-only result that can be rescued cleanly.
+    let clean_rel = format!(".multiverse/tasks/{clean_task}/result.md");
+    fs::create_dir_all(clean_lane.path.join(&clean_rel).parent().unwrap()).unwrap();
+    fs::write(clean_lane.path.join(&clean_rel), "clean lane result\n").unwrap();
+
+    // Lane 2: a lane-only file PLUS a conflicting project result.
+    let conflict_only_rel = format!(".multiverse/tasks/{conflict_task}/lane-only.md");
+    let conflict_rel = format!(".multiverse/tasks/{conflict_task}/result.md");
+    fs::create_dir_all(conflict_lane.path.join(&conflict_rel).parent().unwrap()).unwrap();
+    fs::write(
+        conflict_lane.path.join(&conflict_only_rel),
+        "only in lane\n",
+    )
+    .unwrap();
+    fs::write(conflict_lane.path.join(&conflict_rel), "lane version\n").unwrap();
+    fs::create_dir_all(sandbox.project.join(&conflict_rel).parent().unwrap()).unwrap();
+    fs::write(sandbox.project.join(&conflict_rel), "project version\n").unwrap();
+
+    let log_path = sandbox.root.join("conflict-falsifier.log");
+    let wrapper = write_observing_herdr_wrapper(
+        &sandbox,
+        "conflict-falsifier-herdr.sh",
+        &log_path,
+        &[sandbox.project.as_path()],
+    );
+
+    let output = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["upgrade-prep", "--project", "sandbox", "--timeout", "5"],
+    );
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert_code(&output, 1);
+
+    // Must report the conflict and NEVER claim safe shutdown.
+    assert!(
+        !out.contains("Safe to shut down") && !err.contains("Safe to shut down"),
+        "rescue conflict must NEVER claim safe shutdown:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        out.contains("rescue conflict") && out.contains(conflict_task),
+        "stdout must name the conflicting lane and conflict reason:\n{out}"
+    );
+
+    // Workspace and conflicting lane must stay open and intact; project bytes untouched.
+    assert!(
+        workspace_is_open(&sandbox, "sandbox"),
+        "conflicting lane must keep workspace open"
+    );
+    assert!(
+        conflict_lane.path.exists(),
+        "conflicting lane directory must be retained"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join(&conflict_rel)).unwrap(),
+        "project version\n",
+        "conflicting project artifact must NEVER be overwritten"
+    );
+    assert_eq!(
+        fs::read_to_string(conflict_lane.path.join(&conflict_rel)).unwrap(),
+        "lane version\n",
+        "conflicting lane artifact must remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join(&clean_rel)).unwrap(),
+        "clean lane result\n",
+        "non-conflicting sibling lane artifact should still rescue cleanly"
+    );
+
+    // Halt retained and manifest persisted as Failed with per-lane rescue reports + conflicts.
+    assert!(halt_file(&sandbox).exists());
+    let failed = manifest_store::load(&state_dir(&sandbox))
+        .expect("failed manifest must remain valid")
+        .expect("failed manifest must exist");
+    assert_eq!(failed.state, ManifestState::Failed);
+    let proj = &failed.projects[0];
+    assert!(
+        proj.failure
+            .as_deref()
+            .is_some_and(|f| f.contains("rescue conflict")),
+        "project failure must record rescue conflict: {proj:?}"
+    );
+    assert_eq!(proj.rescue_conflicts.len(), 1);
+    assert!(proj.rescue_conflicts[0].contains(conflict_task));
+    assert!(proj.rescue_conflicts[0].contains("rescue conflict"));
+    assert_eq!(proj.rescue_reports.len(), 2);
+    assert_eq!(proj.rescue_reports[0].lane, clean_task);
+    assert_eq!(proj.rescue_reports[0].copied, vec![clean_rel.clone()]);
+    assert_eq!(proj.rescue_reports[0].error, None);
+    assert_eq!(proj.rescue_reports[1].lane, conflict_task);
+    assert!(proj.rescue_reports[1].copied.is_empty());
+    assert!(proj.rescue_reports[1]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("rescue conflict")));
+
+    // Resolve the conflict by reconciling the project copy to match the lane,
+    // then retry upgrade-prep: lane-only.md rescues, workspace closes, manifest becomes Ready.
+    fs::write(sandbox.project.join(&conflict_rel), "lane version\n").unwrap();
+    let retry = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["upgrade-prep", "--project", "sandbox", "--timeout", "5"],
+    );
+    let retry_out = stdout(&retry);
+    assert_code(&retry, 0);
+    assert!(
+        retry_out.contains("Safe to shut down / upgrade now"),
+        "{retry_out}"
+    );
+    assert!(!workspace_is_open(&sandbox, "sandbox"));
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join(&conflict_only_rel)).unwrap(),
+        "only in lane\n"
+    );
+    let ready = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(ready.state, ManifestState::Ready);
+    assert!(ready.projects[0].rescue_conflicts.is_empty());
+    assert!(ready.projects[0]
+        .rescue_reports
+        .iter()
+        .all(|r| r.error.is_none()));
+}
+
+// ---------------------------------------------------------------------
+// 12. Slice 3: A busy agent still prevents close even after rescue succeeds.
+// ---------------------------------------------------------------------
+
+#[test]
+fn upgrade_prep_busy_agent_still_prevents_close_after_rescue() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+
+    let task_id = "20261205-builder-555555";
+    let worktrees = Worktrees::new(&sandbox.project).unwrap();
+    let lane = worktrees.create(task_id, "HEAD").unwrap();
+    let rel = format!(".multiverse/tasks/{task_id}/result.md");
+    fs::create_dir_all(lane.path.join(&rel).parent().unwrap()).unwrap();
+    fs::write(lane.path.join(&rel), "partial or finished output\n").unwrap();
+
+    // Add a live worker agent in the same workspace and mark it `working`.
+    add_worker_agent(&sandbox, "sandbox", &sandbox.project, "busy-worker");
+    set_agent_status(&sandbox, "busy-worker", "working");
+
+    let log_path = sandbox.root.join("busy-agent.log");
+    let wrapper = write_observing_herdr_wrapper(
+        &sandbox,
+        "busy-agent-herdr.sh",
+        &log_path,
+        &[sandbox.project.as_path()],
+    );
+
+    let output = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["upgrade-prep", "--project", "sandbox", "--timeout", "5"],
+    );
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert_code(&output, 1);
+    assert!(
+        !out.contains("Safe to shut down") && !err.contains("Safe to shut down"),
+        "busy agent must prevent safe shutdown:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        out.contains("is still working"),
+        "stdout must explain why the workspace stayed open:\n{out}"
+    );
+    assert!(
+        workspace_is_open(&sandbox, "sandbox"),
+        "busy worker must keep workspace open"
+    );
+
+    let failed = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(failed.state, ManifestState::Failed);
+    assert!(failed.projects[0]
+        .failure
+        .as_deref()
+        .is_some_and(|f| f.contains("is still working")));
+    assert_eq!(failed.projects[0].rescue_reports.len(), 1);
+    assert_eq!(failed.projects[0].rescue_reports[0].copied, vec![rel]);
+    assert!(failed.projects[0].rescue_conflicts.is_empty());
+
+    // Once the worker settles to `done`, retry closes cleanly.
+    set_agent_status(&sandbox, "busy-worker", "done");
+    let retry = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["upgrade-prep", "--project", "sandbox", "--timeout", "5"],
+    );
+    assert_code(&retry, 0);
+    assert!(stdout(&retry).contains("Safe to shut down / upgrade now"));
+    assert!(!workspace_is_open(&sandbox, "sandbox"));
+}
+
+// Slice 4 falsifier: idle Nexus, unread mail, and an open ask survive two
+// prep/seed-resume attempts, retaining original routing-log identities.
+#[test]
+fn upgrade_prep_repeated_seed_resume_replays_originals_without_new_asks_or_annotations() {
+    use mv_state::{activity, backlog};
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    let card = backlog::add(
+        &sandbox.project,
+        "Continue checks",
+        "sandbox",
+        "",
+        None,
+        None,
+        None,
+        "P2",
+        None,
+    )
+    .unwrap();
+    backlog::append_annotation_if_absent(
+        &sandbox.project,
+        &card.item,
+        "sandbox",
+        "Restart after upgrade: run checks",
+        None,
+    )
+    .unwrap();
+    let log = activity::ProjectLog::open("sandbox", &sandbox.project);
+    for (id, body, ask) in [
+        ("notice", "Unread upgrade mail", false),
+        ("question", "Open upgrade question", true),
+    ] {
+        activity::send_message(
+            &log,
+            id,
+            "sender",
+            "sandbox",
+            body,
+            ask,
+            None,
+            true,
+            &str::to_string,
+        )
+        .unwrap();
+    }
+    let original_log = fs::read(log.log_path()).unwrap();
+    let events = sandbox.root.join("recovery-events.log");
+    let wrapper =
+        write_observing_herdr_wrapper(&sandbox, "recovery.sh", &events, &[&sandbox.project]);
+    for _ in 0..2 {
+        assert_code(
+            &cli_with_herdr(
+                &sandbox,
+                &wrapper,
+                &["upgrade-prep", "sandbox", "--timeout", "5"],
+            ),
+            0,
+        );
+        let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+        let project = &manifest.projects[0];
+        assert!(
+            project.was_open,
+            "retry must preserve the original resume target"
+        );
+        assert_eq!(project.pending_asks.len(), 1);
+        assert_eq!(project.restart_notes.len(), 1);
+        assert_eq!(project.pending_mail.unwrap().cursor, 0);
+        assert_eq!(project.pending_mail.unwrap().high_water, 4);
+    }
+    // No second prep wake to the already wrapped/closed Nexus.
+    assert_eq!(
+        fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("prompt|"))
+            .count(),
+        1
+    );
+    for args in [
+        vec!["start", "sandbox"],
+        vec!["start", "sandbox", "--reseed"],
+    ] {
+        assert_code(&sandbox.cli(&args), 0);
+        let seed = fs::read_to_string(sandbox.project.join(".multiverse/nexus.md")).unwrap();
+        assert_eq!(seed.matches("Unread upgrade mail").count(), 1);
+        assert_eq!(seed.matches("Open upgrade question").count(), 1);
+        assert_eq!(seed.matches("Restart after upgrade: run checks").count(), 1);
+        assert_eq!(fs::read(log.log_path()).unwrap(), original_log);
+        assert_eq!(activity::open_asks(&log).unwrap().len(), 1);
+        assert_eq!(
+            backlog::read_items(&sandbox.project, true)[0]
+                .annotations
+                .len(),
+            1
+        );
+        assert_eq!(
+            activity::read_cursor(&sandbox.project.join(".multiverse"), &log).unwrap(),
+            0
+        );
+        assert_eq!(
+            activity::read_marker(&sandbox.project.join(".multiverse")),
+            None
+        );
+    }
+    fs::write(sandbox.project.join(".multiverse/passdown.state"), "up\n").unwrap();
+    assert_code(&sandbox.cli(&["start", "sandbox", "--reseed"]), 0);
+    let seed = fs::read_to_string(sandbox.project.join(".multiverse/nexus.md")).unwrap();
+    assert!(!seed.contains("## Upgrade recovery"));
+    // A later ordinary down must not reuse the prior upgrade's snapshot.
+    assert_code(
+        &cli_with_herdr(&sandbox, &wrapper, &["down", "sandbox", "--timeout", "5"]),
+        0,
+    );
+    assert!(!sandbox
+        .project
+        .join(mv_engine::nexus_seed::UPGRADE_RECOVERY_FILE)
+        .exists());
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    let seed = fs::read_to_string(sandbox.project.join(".multiverse/nexus.md")).unwrap();
+    assert!(!seed.contains("## Upgrade recovery"));
+}
+
+#[test]
+fn upgrade_prep_never_types_into_blocked_or_dialog_panes() {
+    for (status, dialog) in [
+        ("blocked", None),
+        ("working", None),
+        ("unknown", None),
+        (
+            "idle",
+            Some("Do you trust the contents of this directory?\n1. Yes\n2. No\n"),
+        ),
+        (
+            "idle",
+            Some(include_str!(
+                "../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt"
+            )),
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        configure_fleet(&sandbox, &[]);
+        assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+        let mut state = read_fake_state(&sandbox);
+        let agent = state["agents"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|agent| agent["cwd"].as_str() == sandbox.project.to_str())
+            .unwrap();
+        let pane = agent["pane_id"].as_str().unwrap().to_string();
+        agent["agent_status"] = Value::String(status.into());
+        if let Some(dialog) = dialog {
+            state["text"][&pane] = Value::String(dialog.into());
+        }
+        write_fake_state(&sandbox, &state);
+        let events = sandbox.root.join("refused-events.log");
+        let wrapper =
+            write_observing_herdr_wrapper(&sandbox, "refused.sh", &events, &[&sandbox.project]);
+        let output = cli_with_herdr(
+            &sandbox,
+            &wrapper,
+            &["upgrade-prep", "sandbox", "--timeout", "1"],
+        );
+        assert_code(&output, 1);
+        assert!(workspace_is_open(&sandbox, "sandbox"));
+        assert!(
+            !events.exists(),
+            "parked Nexus must receive no prompt or close"
+        );
+        assert!(halt_file(&sandbox).is_file());
+    }
+}
+
+#[test]
+fn ordinary_activity_nudge_still_refuses_unrelated_halt_without_waking_nexus() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    mv_state::halt::write_halt_state(
+        &state_dir(&sandbox),
+        &mv_state::halt::HaltState {
+            halted: true,
+            reason: Some("maintenance".into()),
+            at: None,
+        },
+    )
+    .unwrap();
+    let events = sandbox.root.join("nudge-events.log");
+    let wrapper = write_observing_herdr_wrapper(&sandbox, "nudge.sh", &events, &[]);
+    let output = cli_with_herdr(&sandbox, &wrapper, &["activity", "nudge", "sandbox"]);
+    assert_code(&output, 1);
+    assert!(stderr(&output).contains("activity nudge refused"));
+    assert!(!events.exists());
 }

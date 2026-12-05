@@ -104,7 +104,7 @@ pub enum BacklogError {
     #[error("{0}")]
     InvalidQuestion(String),
 
-    /// A free-text field failed the shared 4 KiB/NUL validator.
+    /// A field failed its content validator.
     #[error("{field}: {reason}")]
     InvalidField { field: String, reason: String },
 
@@ -316,6 +316,27 @@ fn validate_field(value: &str, field: &str) -> Result<(), BacklogError> {
     Ok(())
 }
 
+/// Sources retain the identifier length/start rules but also accept `#`
+/// for PROJECT#SEQ references. The tab-separated log treats `#` literally.
+fn is_valid_source(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'#'))
+}
+
+fn validate_source(value: &str) -> Result<(), BacklogError> {
+    if is_valid_source(value) {
+        Ok(())
+    } else {
+        Err(BacklogError::InvalidField {
+            field: "source".into(),
+            reason: format!("{value:?} must be 1-64 ASCII characters, starting with a letter or digit; only letters, digits, '.', '_', '-' and '#' are allowed"),
+        })
+    }
+}
+
 fn is_valid_calendar_date(year: i64, month: u32, day: u32) -> bool {
     if !(1..=12).contains(&month) || day == 0 {
         return false;
@@ -488,9 +509,14 @@ fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
         }
         decoded.due = Some(due.clone());
     }
+    if let Some(raw) = fields.get("source") {
+        if !is_valid_source(raw) {
+            return None;
+        }
+        decoded.source = Some(raw.clone());
+    }
     for (key, slot) in [
         ("role", &mut decoded.role),
-        ("source", &mut decoded.source),
         ("by", &mut decoded.by),
         ("task", &mut decoded.task),
     ] {
@@ -805,9 +831,7 @@ pub fn add(
         validate_field(why, "why")?;
     }
     if let Some(s) = source {
-        if !is_valid_identifier(s) {
-            return Err(invalid_identifier("source", s));
-        }
+        validate_source(s)?;
     }
     if let Some(r) = role {
         if !is_valid_identifier(r) {
@@ -908,6 +932,96 @@ pub fn link_task(
             &[("item", &resolved_id), ("task", task_id)],
         )?;
         Ok(true)
+    })
+}
+
+/// Outcome of [`retitle`]: the folded card after the call and whether any
+/// records were appended to the routing log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetitleOutcome {
+    /// The backlog item after the operation.
+    pub item: BacklogItem,
+    /// `true` when the title changed and `event=backlog` + `event=annotation`
+    /// records were written; `false` when the card already had that title.
+    pub changed: bool,
+}
+
+/// Change a non-`done` item's `title=` and record the previous title as an
+/// annotation (`retitled from: <old>`), both under the same project lock.
+///
+/// Uses the existing `event=backlog` (last-wins `title=`) and
+/// `event=annotation` records rather than introducing a new event kind, so
+/// older history readers fold the updated title and annotation unchanged.
+/// Rejects empty or whitespace-only titles, refuses `done` items with
+/// [`BacklogError::TerminalItem`], and is a no-op when the redacted new title
+/// already matches the current title.
+pub fn retitle(
+    project_root: &Path,
+    item_id: &str,
+    title: &str,
+    by: &str,
+    when: Option<OffsetDateTime>,
+) -> Result<RetitleOutcome, BacklogError> {
+    if !is_valid_identifier(item_id) {
+        return Err(invalid_identifier("item id", item_id));
+    }
+    if !is_valid_identifier(by) {
+        return Err(invalid_identifier("project name", by));
+    }
+    if title.trim().is_empty() {
+        return Err(BacklogError::InvalidField {
+            field: "title".to_string(),
+            reason: "title must not be empty".to_string(),
+        });
+    }
+    validate_field(title, "title")?;
+
+    let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
+    let title_r = redact_text(title);
+    let title_json = json_encode_str(&title_r);
+
+    with_project_lock(project_root, |lock, records| {
+        let (_order, folded) = fold(records);
+        let (resolved_id, entry) = lookup_folded(&folded, item_id)?;
+        if entry.state == "done" {
+            return Err(BacklogError::TerminalItem {
+                item_id: resolved_id,
+            });
+        }
+        let old_title = entry.title.as_deref().unwrap_or("");
+        if old_title == title_r {
+            return Ok(RetitleOutcome {
+                item: item_from_entry(resolved_id, entry),
+                changed: false,
+            });
+        }
+
+        let note_r = redact_text(&format!("retitled from: {old_title}"));
+        let note_json = json_encode_str(&note_r);
+
+        lock.append_versioned(
+            &stamp,
+            "backlog",
+            &[("item", &resolved_id), ("title", &title_json)],
+        )?;
+        lock.append_versioned(
+            &stamp,
+            "annotation",
+            &[("item", &resolved_id), ("note", &note_json), ("by", by)],
+        )?;
+
+        let mut updated = entry.clone();
+        updated.title = Some(title_r.clone());
+        updated.updated_at = stamp.clone();
+        updated.annotations.push(Annotation {
+            note: note_r,
+            by: by.to_string(),
+            when: stamp.clone(),
+        });
+        Ok(RetitleOutcome {
+            item: item_from_entry(resolved_id, &updated),
+            changed: true,
+        })
     })
 }
 
@@ -1098,9 +1212,7 @@ pub fn ask(
         validate_field(why, "why")?;
     }
     if let Some(s) = source {
-        if !is_valid_identifier(s) {
-            return Err(invalid_identifier("source", s));
-        }
+        validate_source(s)?;
     }
     if let Some(r) = role {
         if !is_valid_identifier(r) {
@@ -1460,6 +1572,104 @@ mod tests {
         let project = TempProject::new();
         let err = add(&project.0, "x", "example", "", None, None, None, "P0", None).unwrap_err();
         assert!(matches!(err, BacklogError::InvalidPriority { .. }));
+    }
+
+    #[test]
+    fn source_references_round_trip_alongside_old_identifier_sources() {
+        let project = TempProject::new();
+        for source in ["review", "20250101-explorer-abcdef", "proj#6000"] {
+            let item = add(
+                &project.0,
+                "x",
+                "example",
+                "",
+                None,
+                Some(source),
+                None,
+                "P2",
+                None,
+            )
+            .unwrap();
+            assert_eq!(item.source, source);
+            let saved = read_items(&project.0, false);
+            assert_eq!(
+                saved.iter().find(|i| i.item == item.item).unwrap().source,
+                source
+            );
+        }
+        let asked = ask(
+            &project.0,
+            "ship?",
+            &["yes".into(), "no".into()],
+            1,
+            "example",
+            "",
+            Some("proj#6000"),
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let saved = read_items(&project.0, false);
+        assert_eq!(
+            saved.iter().find(|i| i.item == asked.item).unwrap().source,
+            "proj#6000"
+        );
+        let log = std::fs::read_to_string(project.log().path()).unwrap();
+        assert!(log.contains("\tsource=proj#6000\t"));
+        for line in log.lines() {
+            assert!(crate::log::parse(line).unwrap().versioned);
+        }
+    }
+
+    #[test]
+    fn unsafe_source_references_are_rejected_before_writing() {
+        for source in [
+            "",
+            "#6000",
+            "proj#6000\n",
+            "proj\tstate=done",
+            "proj\r",
+            "proj\0",
+            "a/b",
+            "a b",
+            &"a".repeat(65),
+        ] {
+            let project = TempProject::new();
+            assert!(
+                add(
+                    &project.0,
+                    "x",
+                    "example",
+                    "",
+                    None,
+                    Some(source),
+                    None,
+                    "P2",
+                    None
+                )
+                .is_err(),
+                "{source:?}"
+            );
+            assert!(
+                ask(
+                    &project.0,
+                    "ship?",
+                    &["yes".into(), "no".into()],
+                    1,
+                    "example",
+                    "",
+                    Some(source),
+                    None,
+                    "P2",
+                    None
+                )
+                .is_err(),
+                "{source:?}"
+            );
+            assert!(!project.log().path().exists());
+        }
+        assert!(!is_valid_identifier("proj#6000"));
     }
 
     #[test]
@@ -2316,5 +2526,214 @@ mod tests {
         .unwrap();
         let err = reopen(&project.0, &item.item, "example", None).unwrap_err();
         assert!(matches!(err, BacklogError::ItemNotDone { .. }));
+    }
+
+    // --- retitle -------------------------------------------------------------
+
+    #[test]
+    fn retitle_updates_title_preserves_fields_and_records_old_title_annotation() {
+        let project = TempProject::new();
+        let created = datetime!(2026-12-04 10:00:00 UTC);
+        let retitled_at = datetime!(2026-12-04 11:30:00 UTC);
+        let item = add(
+            &project.0,
+            "FOR MIKE: pick a deployment strategy",
+            "example",
+            "needed before release",
+            Some("2026-12-10"),
+            Some("review"),
+            Some("builder"),
+            "P1",
+            Some(created),
+        )
+        .unwrap();
+
+        let outcome = retitle(
+            &project.0,
+            &item.item,
+            "Use blue-green deployment",
+            "example",
+            Some(retitled_at),
+        )
+        .unwrap();
+
+        assert!(outcome.changed);
+        assert_eq!(outcome.item.item, item.item);
+        assert_eq!(outcome.item.title, "Use blue-green deployment");
+        assert_eq!(outcome.item.state, "open");
+        assert_eq!(outcome.item.priority, "P1");
+        assert_eq!(outcome.item.why, "needed before release");
+        assert_eq!(outcome.item.due, "2026-12-10");
+        assert_eq!(outcome.item.source, "review");
+        assert_eq!(outcome.item.role, "builder");
+        assert_eq!(outcome.item.created_at, format_seconds_utc(created));
+        assert_eq!(outcome.item.updated_at, format_seconds_utc(retitled_at));
+        assert_eq!(outcome.item.annotations.len(), 1);
+        assert_eq!(
+            outcome.item.annotations[0].note,
+            "retitled from: FOR MIKE: pick a deployment strategy"
+        );
+        assert_eq!(outcome.item.annotations[0].by, "example");
+        assert_eq!(
+            outcome.item.annotations[0].when,
+            format_seconds_utc(retitled_at)
+        );
+
+        // Delete the sidecar index and replay routing.log from scratch to prove
+        // the durable log reproduces the exact same folded state using only
+        // existing event=backlog and event=annotation records.
+        let log_path = project.log().path().to_path_buf();
+        let _ = std::fs::remove_file(crate::index::index_path(&log_path));
+        let _ = std::fs::remove_file(crate::index::fingerprint_path(&log_path));
+
+        let raw = std::fs::read_to_string(&log_path).unwrap();
+        let parsed: Vec<LogRecord> = raw
+            .lines()
+            .map(|line| crate::log::parse(line).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].event(), "backlog");
+        assert_eq!(parsed[1].event(), "backlog");
+        assert_eq!(parsed[2].event(), "annotation");
+
+        let replayed = read_items(&project.0, false);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0], outcome.item);
+    }
+
+    #[test]
+    fn retitle_rejects_empty_and_whitespace_only_titles_without_writing() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "original title",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(project.log().path()).unwrap();
+
+        for blank in ["", "   ", "\t\n"] {
+            let err = retitle(&project.0, &item.item, blank, "example", None).unwrap_err();
+            match err {
+                BacklogError::InvalidField { field, .. } => assert_eq!(field, "title"),
+                other => panic!("expected InvalidField for {blank:?}, got {other:?}"),
+            }
+        }
+
+        let after = std::fs::read_to_string(project.log().path()).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(read_items(&project.0, false)[0].title, "original title");
+    }
+
+    #[test]
+    fn retitle_redacts_secrets_in_the_new_title_before_persistence() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "original title",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+
+        let outcome = retitle(
+            &project.0,
+            &item.item,
+            "Rotate password=topsecretvalue",
+            "example",
+            None,
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(project.log().path()).unwrap();
+        assert!(!raw.contains("topsecretvalue"));
+        assert_eq!(outcome.item.title, "Rotate password=…[redacted]");
+        assert_eq!(read_items(&project.0, false)[0].title, outcome.item.title);
+    }
+
+    #[test]
+    fn retitle_works_on_asked_items_and_resolves_unique_prefixes() {
+        let project = TempProject::new();
+        let options = vec!["option A".to_string(), "option B".to_string()];
+        let item = ask(
+            &project.0,
+            "FOR MIKE: old question",
+            &options,
+            1,
+            "example",
+            "",
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let prefix = &item.item[..item.item.len() - 2];
+
+        let outcome = retitle(&project.0, prefix, "Clarified question", "example", None).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.item.item, item.item);
+        assert_eq!(outcome.item.state, "asked");
+        assert_eq!(outcome.item.title, "Clarified question");
+        assert_eq!(outcome.item.options, options);
+        assert_eq!(outcome.item.recommendation, Some(1));
+        assert_eq!(
+            outcome.item.annotations[0].note,
+            "retitled from: FOR MIKE: old question"
+        );
+    }
+
+    #[test]
+    fn retitle_is_a_noop_when_title_is_unchanged() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "already current",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(project.log().path()).unwrap();
+
+        let outcome = retitle(&project.0, &item.item, "already current", "example", None).unwrap();
+        assert!(!outcome.changed);
+        assert!(outcome.item.annotations.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(project.log().path()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn retitle_refuses_unknown_ambiguous_and_done_items() {
+        let project = TempProject::new();
+        write_named_item(&project, "20261204-b-aaa111", "one", 1, "open");
+        write_named_item(&project, "20261204-b-aaa222", "two", 2, "open");
+
+        let err = retitle(&project.0, "20261204-b-ffffff", "new", "example", None).unwrap_err();
+        assert!(matches!(err, BacklogError::UnknownItem { .. }));
+
+        let err = retitle(&project.0, "20261204-b-aaa", "new", "example", None).unwrap_err();
+        assert!(matches!(err, BacklogError::AmbiguousItem { .. }));
+
+        done(&project.0, "20261204-b-aaa111", "finished", None).unwrap();
+        let err = retitle(&project.0, "20261204-b-aaa111", "new", "example", None).unwrap_err();
+        assert!(matches!(err, BacklogError::TerminalItem { .. }));
     }
 }

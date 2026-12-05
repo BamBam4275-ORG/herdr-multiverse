@@ -40,15 +40,19 @@ use std::{fs, thread};
 use clap::ArgMatches;
 use mv_config::load::{Account, Config, Project};
 use mv_engine::fleet_start::{close_workspace, FleetState};
-use mv_engine::nexus_seed::{resolve_passdown, PASSDOWN_FILE, PASSDOWN_STATE_FILE, WRAP_PROMPT};
-use mv_engine::runner::{deliver_prompt_to, Herdr, ProcessHerdr, Timing};
+use mv_engine::mv_herdr::argv;
+use mv_engine::nexus_seed::{
+    capture_upgrade_recovery, resolve_passdown, PASSDOWN_FILE, PASSDOWN_STATE_FILE,
+    UPGRADE_RECOVERY_FILE, UPGRADE_WRAP_PROMPT, WRAP_PROMPT,
+};
+use mv_engine::runner::{deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, Timing};
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::halt::{
     clear_halt_state, format_halt_line, read_halt_state, write_halt_state, HaltState,
 };
 use mv_state::lifecycle::{
-    self as manifest_store, FleetSnapshot, LifecycleManifest, ManifestState, PassdownRef,
-    PassdownState, ProdStopState, ProjectSnapshot,
+    self as manifest_store, FleetSnapshot, LaneRescueReport, LifecycleManifest, ManifestState,
+    PassdownRef, PassdownState, ProdStopState, ProjectSnapshot,
 };
 use time::OffsetDateTime;
 
@@ -433,6 +437,55 @@ pub(crate) fn deliver_wrap_text<H: Herdr>(
         &agent_name,
         &live.pane_id,
         prompt,
+        account.kind.as_str(),
+        live.state_change_seq,
+        timing,
+    )
+    .map_err(|error| error.to_string())?;
+    // A successful ordinary down/quota wrap starts a different recovery
+    // cycle. Its next seed must not replay an earlier upgrade snapshot.
+    match fs::remove_file(path.join(UPGRADE_RECOVERY_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("could not retire old upgrade recovery: {error}")),
+    }
+}
+
+/// The only upgrade-prep wake: direct delivery deliberately bypasses the
+/// ordinary activity nudge's halt gate. Only an idle/done, readable Nexus
+/// composer may receive it; no keystrokes go to blocked or vendor dialogs.
+fn deliver_upgrade_wrap_prompt<H: Herdr>(
+    herdr: &mut H,
+    fleet: &FleetState,
+    project: &Project,
+    path: &Path,
+    seat_account: Option<&Account>,
+    timing: &Timing,
+) -> Result<(), String> {
+    let account = seat_account.ok_or_else(|| "no interactive seat is configured".to_string())?;
+    let (seat, short) = naming_parts(project, account);
+    let (name, live) = find_reseed_target(herdr, fleet, &project.name, path, seat, short)
+        .ok_or_else(|| "its Nexus pane could not be found".to_string())?;
+    if !live.is_ready_for_input() {
+        return Err(format!("{name} is not idle/done; nothing was sent"));
+    }
+    let visible = herdr
+        .call(
+            &argv::agent_read(&name, Some("visible"), None),
+            Duration::from_secs(30),
+        )
+        .map_err(|error| error.to_string())?;
+    if !visible.ok() {
+        return Err("its Nexus pane could not be read; nothing was sent".into());
+    }
+    if let Some(reason) = dialog_or_menu_reason(&visible.stdout, account.kind.as_str()) {
+        return Err(format!("{name} is parked on a {reason}; nothing was sent"));
+    }
+    deliver_prompt_to(
+        herdr,
+        &name,
+        &live.pane_id,
+        UPGRADE_WRAP_PROMPT,
         account.kind.as_str(),
         live.state_change_seq,
         timing,
@@ -901,6 +954,68 @@ where
     (wrapped, timed_out)
 }
 
+/// Per-project lane rescue results captured in the `upgrade-prep` close path.
+struct ProjectRescueOutcome {
+    reports: Vec<LaneRescueReport>,
+    conflicts: Vec<String>,
+}
+
+fn project_relative_string(project_root: &Path, canonical_root: &Path, path: &Path) -> String {
+    let rel = path
+        .strip_prefix(canonical_root)
+        .or_else(|_| path.strip_prefix(project_root))
+        .unwrap_or(path);
+    rel.to_string_lossy().into_owned()
+}
+
+/// Run the existing `worktrees --rescue` sweep across every discovered lane of
+/// `project_root` before checking `lanes_holding_unrescued_output` and closing
+/// the workspace. Converts copied/skipped paths to deterministic, sorted
+/// project-relative strings for the lifecycle manifest and collects per-lane
+/// conflicts without overwriting conflicting bytes.
+fn rescue_lanes_for_upgrade_close(project_root: &Path) -> Result<ProjectRescueOutcome, String> {
+    let outcomes = mv_state::worktrees::rescue_project_lanes(project_root, false)
+        .map_err(|err| err.to_string())?;
+    let canonical_root =
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let mut reports = Vec::with_capacity(outcomes.len());
+    let mut conflicts = Vec::new();
+    for lane in outcomes {
+        match lane.outcome {
+            Ok(report) => {
+                let mut copied: Vec<String> = report
+                    .copied
+                    .iter()
+                    .map(|p| project_relative_string(project_root, &canonical_root, p))
+                    .collect();
+                copied.sort();
+                let mut skipped: Vec<String> = report
+                    .skipped
+                    .iter()
+                    .map(|p| project_relative_string(project_root, &canonical_root, p))
+                    .collect();
+                skipped.sort();
+                reports.push(LaneRescueReport {
+                    lane: lane.task,
+                    copied,
+                    skipped,
+                    error: None,
+                });
+            }
+            Err(err_msg) => {
+                conflicts.push(format!("{}: {err_msg}", lane.task));
+                reports.push(LaneRescueReport {
+                    lane: lane.task,
+                    copied: Vec::new(),
+                    skipped: Vec::new(),
+                    error: Some(err_msg),
+                });
+            }
+        }
+    }
+    Ok(ProjectRescueOutcome { reports, conflicts })
+}
+
 /// `multiverse upgrade-prep`'s command handler (also invoked via
 /// `multiverse down --for-upgrade`).
 ///
@@ -908,14 +1023,14 @@ where
 /// record halt ownership and project snapshots in
 /// `<state_dir>/lifecycle/upgrade-resume.json`, wrap every open project's
 /// Nexus deterministically (hub last) using today's [`deliver_wrap_prompt`]
-/// delivery, poll with a live per-project progress view, close settled
-/// workspaces hub-last, and print [`SAFE_TO_SHUT_DOWN_LINE`] only when every
-/// selected project completed without error.
+/// delivery, poll with a live per-project progress view, rescue lane
+/// `.multiverse/` artifacts before the unrescued-output guard (Slice 3) while
+/// persisting per-lane rescue reports and conflicts in the manifest, close
+/// settled workspaces hub-last, and print [`SAFE_TO_SHUT_DOWN_LINE`] only when
+/// every selected project completed without error.
 ///
-/// Deliberately deferred to later slices (card `e5a941`): automatic lane
-/// rescue (Slice 3), halted wake path / restart notes / mail-ask replay
-/// snapshot (Slice 4), hub-first manifest resume (Slice 5), and opt-in prod
-/// stop policy (Slice 6).
+/// Deliberately deferred to later slices (card `e5a941`): hub-first manifest
+/// resume (Slice 5), and opt-in prod stop policy (Slice 6).
 pub(crate) fn run_upgrade_prep(args: &ArgMatches) -> Result<(), Failure> {
     run_upgrade_prep_with(args, "upgrade-prep-timeout")
 }
@@ -1051,10 +1166,11 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
     flush_stdout();
 
     // Preserve `was_open: true` across retries within the same prep cycle if a
-    // project was already wrapped and closed by an earlier failed attempt.
+    // project was already wrapped and closed by an earlier attempt, including
+    // a completed prep repeated before resume consumes the manifest.
     let prior_open_names: HashSet<&str> = prior_manifest
         .as_ref()
-        .filter(|m| matches!(m.state, ManifestState::Preparing | ManifestState::Failed))
+        .filter(|m| m.state != ManifestState::Consumed)
         .map(|m| {
             m.projects
                 .iter()
@@ -1104,9 +1220,32 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             pending_mail: None,
             prod_stop: ProdStopState::default(),
             failure: None,
+            rescue_reports: Vec::new(),
             rescue_conflicts: Vec::new(),
         });
         statuses.push(PrepStatus::Pending);
+        if let Some(prior) = prior_manifest
+            .as_ref()
+            .filter(|m| m.state != ManifestState::Consumed)
+            .and_then(|m| {
+                m.projects.iter().find(|p| {
+                    p.name == project.name
+                        && p.path == manifest.projects[idx].path
+                        && sidecar_value(path).as_deref() != Some("up")
+                })
+            })
+        {
+            manifest.projects[idx].restart_notes = prior.restart_notes.clone();
+            manifest.projects[idx].next_steps = prior.next_steps.clone();
+            manifest.projects[idx].pending_asks = prior.pending_asks.clone();
+            manifest.projects[idx].pending_mail = prior.pending_mail;
+        }
+        if let Err(error) = capture_upgrade_recovery(path, &mut manifest.projects[idx]) {
+            let message = format!("could not snapshot upgrade recovery: {error}");
+            manifest.projects[idx].failure = Some(message.clone());
+            statuses[idx] = PrepStatus::Kept(message);
+            continue;
+        }
 
         if is_open {
             if is_hub {
@@ -1128,7 +1267,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
     // Classify non-open projects first so their state is visible in the
     // progress stream immediately.
     for (idx, (project, path)) in targets.iter().enumerate() {
-        if fleet.is_open(&project.name, path) {
+        if fleet.is_open(&project.name, path) || manifest.projects[idx].failure.is_some() {
             continue;
         }
         if wrap_confirmed(path) {
@@ -1208,8 +1347,14 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                     wave_waiting.push((idx, project.name.clone(), path.clone()));
                 }
             } else {
-                match deliver_wrap_prompt(&mut herdr, &fleet, project, path, seat_account, &timing)
-                {
+                match deliver_upgrade_wrap_prompt(
+                    &mut herdr,
+                    &fleet,
+                    project,
+                    path,
+                    seat_account,
+                    &timing,
+                ) {
                     Ok(()) => {
                         statuses[idx] = PrepStatus::Waiting;
                         println!(
@@ -1280,13 +1425,89 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
         }
     }
 
-    // Step 4: close settled workspaces in deterministic hub-last order.
+    // Step 4: rescue lane artifacts before the unrescued-output guard, persist
+    // per-lane rescue reports and conflicts into the manifest, and close
+    // settled workspaces in deterministic hub-last order.
     wrapped_indices.sort_unstable();
     if !wrapped_indices.is_empty() {
         match FleetState::fetch(&mut herdr, true) {
             Ok(fleet_after) => {
                 for &idx in &wrapped_indices {
                     let (project, ref path) = targets[idx];
+                    match rescue_lanes_for_upgrade_close(path) {
+                        Ok(rescue) => {
+                            for report in &rescue.reports {
+                                for skipped in &report.skipped {
+                                    println!(
+                                        "  {:<width$}rescue skipped (regenerable) ({}) \u{2014} {skipped}",
+                                        project.name,
+                                        report.lane,
+                                        width = LABEL_WIDTH
+                                    );
+                                }
+                                for copied in &report.copied {
+                                    println!(
+                                        "  {:<width$}rescued ({}) \u{2014} {copied}",
+                                        project.name,
+                                        report.lane,
+                                        width = LABEL_WIDTH
+                                    );
+                                }
+                                if let Some(ref err_msg) = report.error {
+                                    println!(
+                                        "  {:<width$}RESCUE FAILED ({}) \u{2014} {err_msg}",
+                                        project.name,
+                                        report.lane,
+                                        width = LABEL_WIDTH
+                                    );
+                                }
+                            }
+                            manifest.projects[idx].rescue_reports = rescue.reports;
+                            manifest.projects[idx].rescue_conflicts = rescue.conflicts;
+                            if !manifest.projects[idx].rescue_conflicts.is_empty() {
+                                let message = format!(
+                                    "rescue failed: {}",
+                                    manifest.projects[idx].rescue_conflicts.join("; ")
+                                );
+                                statuses[idx] = PrepStatus::Kept(message.clone());
+                                manifest.projects[idx].failure =
+                                    Some(format!("KEPT \u{2014} {message}"));
+                                println!(
+                                    "  {:<width$}KEPT \u{2014} {message}",
+                                    project.name,
+                                    width = LABEL_WIDTH
+                                );
+                                flush_stdout();
+                                continue;
+                            }
+                        }
+                        Err(err_msg) => {
+                            let message = format!("rescue failed: {err_msg}");
+                            statuses[idx] = PrepStatus::Kept(message.clone());
+                            manifest.projects[idx].failure =
+                                Some(format!("KEPT \u{2014} {message}"));
+                            println!(
+                                "  {:<width$}KEPT \u{2014} {message}",
+                                project.name,
+                                width = LABEL_WIDTH
+                            );
+                            flush_stdout();
+                            continue;
+                        }
+                    }
+
+                    // Persist the wrap's annotations, NEXT UP, and final mail
+                    // high-water before destroying its pane evidence.
+                    if let Err(error) = capture_upgrade_recovery(path, &mut manifest.projects[idx])
+                    {
+                        let message = format!("could not save upgrade recovery: {error}");
+                        statuses[idx] = PrepStatus::Kept(message.clone());
+                        manifest.projects[idx].failure = Some(message);
+                        continue;
+                    }
+                    manifest_store::save(&state_dir, &manifest).map_err(|error| {
+                        Failure::Operation(format!("could not save recovery manifest: {error}"))
+                    })?;
                     match close_if_wrapped(&mut herdr, &fleet_after, project, path) {
                         Ok(true) => {
                             statuses[idx] = PrepStatus::Closed;
@@ -1868,34 +2089,40 @@ mod tests {
     fn wait_wave_wrapped_completes_one_project_while_another_times_out() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let path_b = dir_b.path().to_path_buf();
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            fs::create_dir_all(path_b.join(".multiverse")).unwrap();
-            fs::write(path_b.join(PASSDOWN_FILE), "## STATE\n").unwrap();
-            write_sidecar(&path_b, "wrapped").unwrap();
-        });
-
         let waiting = vec![
             (0usize, "stuck".to_string(), dir_a.path().to_path_buf()),
             (1usize, "finishes".to_string(), dir_b.path().to_path_buf()),
         ];
         let mut saw_wrapped = Vec::new();
         let mut saw_ticks = 0usize;
+        // Complete from the first pending tick, not a background thread
+        // racing an 80ms budget on a loaded runner. A zero test budget
+        // makes the final confirmation poll deterministic; production
+        // timeouts and polling intervals are unchanged.
         let (wrapped, timed_out) = wait_wave_wrapped(
             &waiting,
-            Duration::from_millis(80),
+            Duration::ZERO,
             Duration::from_millis(10),
             wrap_confirmed,
             |idx, name| saw_wrapped.push((idx, name.to_string())),
-            |_elapsed, _snapshot| saw_ticks += 1,
+            |_elapsed, snapshot| {
+                saw_ticks += 1;
+                assert_eq!(
+                    snapshot,
+                    &[
+                        (0, "stuck".to_string(), false),
+                        (1, "finishes".to_string(), false),
+                    ]
+                );
+                write_passdown(dir_b.path(), "## STATE\n").unwrap();
+                write_sidecar(dir_b.path(), "wrapped").unwrap();
+            },
         );
-        writer.join().unwrap();
 
         assert_eq!(wrapped, vec![1]);
         assert_eq!(timed_out, vec![0]);
         assert_eq!(saw_wrapped, vec![(1, "finishes".to_string())]);
-        assert!(saw_ticks >= 1, "progress callback must run while polling");
+        assert_eq!(saw_ticks, 1, "progress callback must run while polling");
     }
 
     #[test]

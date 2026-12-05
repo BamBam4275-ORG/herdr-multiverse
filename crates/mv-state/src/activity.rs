@@ -1784,6 +1784,79 @@ pub fn replay_inbox(
     Ok(messages)
 }
 
+/// Capture upgrade recovery coordinates under the routing-log lock. This is
+/// read-only: neither a peek marker nor an acknowledgement is recorded.
+pub fn snapshot_upgrade_activity(
+    log: &ProjectLog,
+) -> Result<
+    (
+        Vec<crate::lifecycle::PendingAskRef>,
+        crate::lifecycle::PendingMailRange,
+    ),
+    ActivityError,
+> {
+    log.with_lock(|| -> Result<_, ActivityError> {
+        let cursor = read_cursor(&log.root.join(".multiverse"), log)?;
+        let high_water = log.high_water_seq()?;
+        let asks = open_asks(log)?
+            .into_iter()
+            .map(|ask| crate::lifecycle::PendingAskRef {
+                holder: log.project.clone(),
+                asker: ask.from_project,
+                seq: ask.seq,
+            })
+            .collect();
+        Ok((
+            asks,
+            crate::lifecycle::PendingMailRange { cursor, high_water },
+        ))
+    })
+}
+
+/// Resolve original upgrade messages once each, in sequence order. An open ask
+/// can also be unread mail; its original `(project, seq)` is its identity.
+/// Never append a replacement message, recreate an ask, or move inbox cursors.
+pub fn replay_upgrade_activity(
+    log: &ProjectLog,
+    asks: &[crate::lifecycle::PendingAskRef],
+    mail: Option<crate::lifecycle::PendingMailRange>,
+) -> Result<Vec<MessageRecord>, ActivityError> {
+    log.with_lock(|| -> Result<_, ActivityError> {
+        let high_water = log.high_water_seq()?;
+        if let Some(range) = mail {
+            if range.cursor > range.high_water || range.high_water > high_water {
+                return Err(ActivityError::DamagedRecord(
+                    "upgrade mail range exceeds routing log".into(),
+                ));
+            }
+        }
+        if asks
+            .iter()
+            .any(|ask| ask.holder != log.project || ask.seq == 0 || ask.seq > high_water)
+        {
+            return Err(ActivityError::DamagedRecord(
+                "upgrade ask reference does not belong to this log".into(),
+            ));
+        }
+        let open: HashSet<u64> = open_asks(log)?.into_iter().map(|ask| ask.seq).collect();
+        let mut messages: Vec<_> = log
+            .inbox_messages()?
+            .into_iter()
+            .filter(|message| {
+                mail.is_some_and(|range| {
+                    message.seq > range.cursor && message.seq <= range.high_water
+                }) || (open.contains(&message.seq)
+                    && asks
+                        .iter()
+                        .any(|ask| ask.seq == message.seq && ask.asker == message.from_project))
+            })
+            .collect();
+        messages.sort_by_key(|message| message.seq);
+        messages.dedup_by_key(|message| message.seq);
+        Ok(messages)
+    })
+}
+
 /// How far `project_root`'s read cursor trails the highest *message* the
 /// last-seen marker could see, or [`None`] when there is nothing to flag.
 ///
@@ -3231,6 +3304,57 @@ mod tests {
         assert!(closed.ask);
 
         assert!(find_message(&log, 99).unwrap().is_none());
+    }
+
+    #[test]
+    fn upgrade_snapshot_replay_preserves_identities_and_acknowledgements() {
+        let dir = tempdir().unwrap();
+        let log = log_in(dir.path(), "example");
+        let state = dir.path().join(".multiverse");
+        for (id, ask) in [("mail", false), ("question", true)] {
+            send_message(
+                &log, id, "sender", "example", id, ask, None, true, &no_redact,
+            )
+            .unwrap();
+        }
+        let (asks, mail) = snapshot_upgrade_activity(&log).unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].holder, "example");
+        assert_eq!(asks[0].asker, "sender");
+        assert_eq!(asks[0].seq, 2);
+        assert_eq!((mail.cursor, mail.high_water), (0, 2));
+        let original = fs::read(log.log_path()).unwrap();
+        // Messages after the snapshot are left for the normal inbox.
+        send_message(
+            &log, "later", "sender", "example", "later", false, None, true, &no_redact,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let messages = replay_upgrade_activity(&log, &asks, Some(mail)).unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|message| message.seq)
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+            assert_eq!(read_cursor(&state, &log).unwrap(), 0);
+            assert_eq!(read_marker(&state), None);
+            assert_eq!(read_lastack(&state), None);
+            assert_eq!(open_asks(&log).unwrap().len(), 1);
+        }
+        assert!(fs::read(log.log_path()).unwrap().starts_with(&original));
+        acknowledge(&state, &log, 3, 3).unwrap();
+        replay_upgrade_activity(&log, &asks, Some(mail)).unwrap();
+        assert_eq!(read_cursor(&state, &log).unwrap(), 3);
+        let (_, newer) = snapshot_upgrade_activity(&log).unwrap();
+        assert_eq!((newer.cursor, newer.high_water), (3, 3));
+        close_ask(&log, 2, "handled", &no_redact).unwrap();
+        assert!(replay_upgrade_activity(&log, &asks, None)
+            .unwrap()
+            .is_empty());
+        let wrong = ProjectLog::open("other", dir.path());
+        assert!(replay_upgrade_activity(&wrong, &asks, None).is_err());
     }
 
     #[test]

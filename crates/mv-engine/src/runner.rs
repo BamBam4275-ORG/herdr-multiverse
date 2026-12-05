@@ -1296,12 +1296,21 @@ fn is_antigravity_kind(kind: &str) -> bool {
     matches!(kind, "antigravity" | "agy")
 }
 
-/// Antigravity's idle composer is a line that is only `>` — confirmed
-/// against `tests/fixtures/stall-cause/agy-idle-done-no-task.txt`. A
-/// trust-dialog option line (`> Yes, I trust this folder`) is longer
-/// and must not count: [`visible`] refuses that dialog first.
+/// Antigravity shows either a lone `>` composer or the idle footer's
+/// `? for shortcuts` and `Auto mode` lines (card `20261204-b-693616`).
+/// Require both footer markers at the start of their lines so a prose
+/// mention is not readiness evidence. [`visible`] refuses dialogs first.
 fn agy_idle_prompt_visible(text: &str) -> bool {
-    text.lines().any(|line| line.trim() == ">")
+    let mut shortcuts = false;
+    let mut auto_mode = false;
+    for line in text.lines().map(str::trim) {
+        if line == ">" {
+            return true;
+        }
+        shortcuts |= line.starts_with("? for shortcuts");
+        auto_mode |= line == "Auto mode" || line.starts_with("Auto mode ");
+    }
+    shortcuts && auto_mode
 }
 
 /// Whether `prompt` actually reached the pane — wrapping and box-drawing
@@ -6653,6 +6662,10 @@ mod tests {
     const AGY_IDLE: &str =
         include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
 
+    // Observed startup footer excerpt reported in card `20261204-b-693616`
+    // and this task's brief; unlike AGY_IDLE, it has no lone `>` line.
+    const AGY_STARTUP_FOOTER: &str = "  ? for shortcuts\n  Auto mode\n";
+
     const AGY_TRUST: &str = "Do you trust the contents of this project?\n\n\
          > Yes, I trust this folder\n  No, I don't trust this folder\n";
 
@@ -6770,6 +6783,63 @@ mod tests {
         assert!(!agy_idle_prompt_visible(AGY_TRUST));
         assert!(!agy_idle_prompt_visible("Ready >"));
         assert_eq!(attention_reason(AGY_TRUST), Some(TRUST_DIALOG));
+    }
+
+    #[test]
+    fn agy_startup_footer_is_ready_without_a_lone_gt() {
+        assert!(agy_idle_prompt_visible(AGY_STARTUP_FOOTER));
+        assert!(agy_idle_prompt_visible(
+            "  ? for shortcuts\n  Auto mode (shift+tab to cycle)\n"
+        ));
+        assert!(!agy_idle_prompt_visible("? for shortcuts\n"));
+        assert!(!agy_idle_prompt_visible("Auto mode\n"));
+        assert!(!agy_idle_prompt_visible(
+            "? for shortcuts\nAuto models are available\n"
+        ));
+        assert!(!agy_idle_prompt_visible(
+            "The footer says ? for shortcuts and Auto mode.\n"
+        ));
+    }
+
+    #[test]
+    fn agy_startup_footer_dispatch_delivers_and_retries_only_once() {
+        for dropped in [0, 1, usize::MAX] {
+            let (_sandbox, mut store, mut fake) = agy_fixture();
+            fake.banner = Some(AGY_STARTUP_FOOTER);
+            fake.drop_prompts = dropped;
+            let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+            if dropped == usize::MAX {
+                assert!(is_brief_not_delivered(&result.unwrap_err()));
+                assert!(store.started.is_empty());
+                assert_eq!(store.failed_to_start.len(), 1);
+            } else {
+                let task = result.unwrap();
+                assert_eq!(store.started, [task.launch.agent_name]);
+                assert!(store.failed_to_start.is_empty());
+            }
+            let prompts = fake.called("agent", "prompt");
+            assert_eq!(prompts.len(), if dropped == 0 { 1 } else { 2 });
+            if prompts.len() == 2 {
+                assert_eq!(prompts[0].argv, prompts[1].argv);
+            }
+            assert!(fake.called("agent", "send-keys").is_empty());
+        }
+    }
+
+    #[test]
+    fn agy_startup_footer_does_not_bypass_a_trust_dialog() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.banner = Some(
+            "Do you trust the contents of this project?\n\n\
+             > Yes, I trust this folder\n  No, I don't trust this folder\n\n\
+             ? for shortcuts\nAuto mode\n",
+        );
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.started.is_empty());
+        assert!(store.failed_to_start.is_empty());
     }
 
     #[test]

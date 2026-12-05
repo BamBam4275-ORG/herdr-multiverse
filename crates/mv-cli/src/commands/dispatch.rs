@@ -448,13 +448,10 @@ fn check_cited_inputs(
     Ok(())
 }
 
-/// Python `cli.py:3308-3334`: `--input` only ever lands in a writer's own
-/// worktree, so it is meaningless for a read-only role, which already runs
-/// in the shared checkout where every path it would name is one it can open
-/// directly — refused, the louder and checkable answer. `--scope` is
-/// likewise rendered only in a writer's brief (`Brief.render`'s `## Write
-/// scope` section), so it is not refused — nothing fails to copy — but
-/// warned: the paths named never reach the agent. Returns the warning text
+/// `--input` is accepted for readers as read-in-place pointers in the brief.
+/// `--scope` is rendered only in a writer's brief (`Brief.render`'s `## Write
+/// scope` section), so warn that the paths named never reach a reader.
+/// Returns the warning text
 /// rather than printing it, so the caller ([`RealEngine::plan`]) can print
 /// it exactly once even though [`RealEngine::resolve`] itself runs twice on
 /// a real (non-dry-run) dispatch.
@@ -465,11 +462,6 @@ fn check_read_only_flags(
 ) -> Result<Option<String>, EngineError> {
     if write_scope != "none" {
         return Ok(None);
-    }
-    if !request.inputs.is_empty() {
-        return Err(EngineError::Refused(format!(
-            "--input is for a writing role; {role_display} is read-only and runs in the shared checkout, where it can already open any of these paths directly. Drop --input, or dispatch a writing role."
-        )));
     }
     if request.scope.is_empty() {
         return Ok(None);
@@ -2043,7 +2035,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
     let mut seen = HashSet::new();
     let invocation_cwd =
         std::env::current_dir().map_err(|e| EngineError::Refused(e.to_string()))?;
-    for raw in &request.inputs {
+    for raw in request.inputs.iter().filter(|_| store.isolated) {
         let source = resolve_user_path(raw, &invocation_cwd).map_err(EngineError::Refused)?;
         let basename = source
             .file_name()
@@ -3740,6 +3732,21 @@ impl RealDispatchStore {
         );
         brief.isolated = self.isolated;
         brief.context = context;
+        if self.write_scope == "none" && !self.inputs.is_empty() {
+            let invocation_cwd = std::env::current_dir().map_err(|e| {
+                RunnerError::Refused(format!(
+                    "--input: could not read the current directory: {e}"
+                ))
+            })?;
+            for raw in &self.inputs {
+                let source = resolve_user_path(raw, &invocation_cwd)
+                    .map_err(|e| RunnerError::Refused(format!("--input {raw:?}: {e}")))?;
+                if !source.is_file() {
+                    return Err(RunnerError::Refused(format!("--input {raw:?}: not a file")));
+                }
+                brief.read_inputs.push(source.display().to_string());
+            }
+        }
         brief.write_scope = self.write_scope.clone();
         brief.scope = self.scope.clone();
         brief.result_path = format!(".multiverse/tasks/{}/result.md", self.task_id);
@@ -4804,22 +4811,10 @@ impl DispatchStore for RealDispatchStore {
             self.project_root.clone()
         };
 
-        // Critic finding 4: `--input` used to be copied nowhere — the
-        // brief just listed the operator's own original paths, which an
-        // isolated writer cannot read (its own module doc forbids reading
-        // outside the lane) and a reader would otherwise follow straight
-        // out to wherever the operator happened to be standing. Each input
-        // is copied into `.multiverse/inputs/<task_id>/`, namespaced by
-        // task id so two unrelated dispatches' same-named input can never
-        // collide in a reader's shared, never-pruned checkout — deliberately
-        // *not* inside `.multiverse/tasks/<task_id>/`, which `write_brief`
-        // (`mv-engine::runner`) still requires to be freshly created on
-        // every dispatch as its own redispatch-collision signal; creating
-        // it early here would defeat that check. The brief references each
-        // copy's relative path instead of the original. Two `--input`
-        // basenames colliding is refused up front, before anything is
-        // copied.
-        let context = if self.inputs.is_empty() {
+        // Writers receive copies inside their lane, outside the task directory
+        // that `write_brief` requires to be freshly created. Readers instead
+        // get absolute read-in-place pointers from `build_brief`.
+        let context = if self.inputs.is_empty() || !self.isolated {
             Vec::new()
         } else {
             let invocation_cwd = std::env::current_dir().map_err(|e| {
@@ -5485,7 +5480,7 @@ mod tests {
     }
 
     #[test]
-    fn check_read_only_flags_refuses_input_and_warns_on_scope() {
+    fn check_read_only_flags_accepts_input_and_warns_on_scope() {
         let mut request = Request {
             project_path: String::new(),
             task: String::new(),
@@ -5510,10 +5505,9 @@ mod tests {
             no_reconcile: false,
             config_override: None,
         };
-        assert!(matches!(
-            check_read_only_flags(&request, "Scout", "none"),
-            Err(EngineError::Refused(message)) if message.contains("--input is for a writing role")
-        ));
+        for role in ["Scout", "Seer", "Archivist", "Critic"] {
+            assert_eq!(check_read_only_flags(&request, role, "none").unwrap(), None);
+        }
         // A writing role is never refused or warned, regardless of flags.
         assert_eq!(
             check_read_only_flags(&request, "Builder", "declared").unwrap(),
@@ -6116,18 +6110,60 @@ mod tests {
     }
 
     #[test]
-    fn resolve_refuses_input_for_a_read_only_role_before_planning() {
+    fn read_only_inputs_reach_preview_and_launch_as_absolute_pointers_without_copies() {
         let _state_dir = StateDirEnvGuard::new();
-        let (_dir, mut request) = parity_fixture("scout");
-        let input = tempfile::NamedTempFile::new().unwrap();
-        request.inputs.push(input.path().display().to_string());
-        let Err(error) = RealEngine.resolve(&request) else {
-            panic!("expected a refusal");
-        };
-        assert!(matches!(
-            error,
-            EngineError::Refused(m) if m.contains("--input is for a writing role")
-        ));
+        for role in ["scout", "seer", "archivist", "critic"] {
+            let (dir, mut request) = parity_fixture("scout");
+            let config = Path::new(request.config_override.as_deref().unwrap());
+            let text = std::fs::read_to_string(config).unwrap();
+            if role != "critic" {
+                std::fs::write(config, text.replace("scout", role)).unwrap();
+            }
+            request.role = Some(role.into());
+            if role == "critic" {
+                request.exclude_vendor = vec!["grok".into()];
+            }
+            let input = dir.path().join("notes with spaces.md");
+            std::fs::write(&input, "input content must not enter the brief").unwrap();
+            let input = input.canonicalize().unwrap();
+            request.inputs.push(input.display().to_string());
+            let report = RealEngine.plan(&request).unwrap().dry_run_report;
+            assert!(report.contains("## Read these inputs:"), "{report}");
+            assert!(report.contains(&input.display().to_string()), "{report}");
+            assert!(!report.contains("copied from"));
+            let root = Path::new(&request.project_path);
+            assert!(!root.join(".multiverse").exists());
+            let resolved = RealEngine.resolve(&request).unwrap();
+            let mut store = RealDispatchStore::new(resolved, &request);
+            let launch = store.prepare().unwrap();
+            assert!(launch
+                .brief
+                .contains(&format!("## Read these inputs:\n- {}", input.display())));
+            assert!(!launch
+                .brief
+                .contains("input content must not enter the brief"));
+            assert!(!root.join(".multiverse/inputs").exists());
+            assert!(!root.join(".multiverse/worktrees").exists());
+            assert_eq!(
+                std::fs::read_to_string(input).unwrap(),
+                "input content must not enter the brief"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_inputs_must_be_files() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, mut request) = parity_fixture("scout");
+        for input in [dir.path().join("missing.md"), dir.path().to_path_buf()] {
+            request.inputs = vec![input.display().to_string()];
+            assert!(
+                matches!(RealEngine.plan(&request), Err(EngineError::Refused(m)) if m.contains("--input"))
+            );
+            assert!(!Path::new(&request.project_path)
+                .join(".multiverse")
+                .exists());
+        }
     }
 
     #[test]

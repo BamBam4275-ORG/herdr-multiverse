@@ -9,6 +9,61 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-05
+
+### Added
+
+- CLI/state: `multiverse backlog retitle <id> <title...>` updates a non-`done`
+  backlog card's title and appends a `retitled from: <old>` annotation under the
+  same project lock using existing `event=backlog` and `event=annotation`
+  routing-log records so older readers keep working (`20261204-b-ed95d8`).
+
+### Changed
+
+- CLI & State: `multiverse upgrade-prep` / `down --for-upgrade` now rescues
+  lane `.multiverse/` artifacts via `Worktrees::rescue` before checking
+  unrescued output and closing each wrapped project, persisting per-lane
+  `rescue_reports` and `rescue_conflicts` into the upgrade-resume manifest.
+  Conflicting bytes keep the lane and workspace open without overwriting
+  existing files, identical artifacts are idempotent, regenerable task caches
+  stay skipped across both rescue and `lanes_holding_unrescued_output`, and
+  busy agents continue to prevent close.
+- Accounts & dispatch quota pacing: extended the Claude `seat-usage/claude.json`
+  reader and quota selector for provider schema v1 — checking the `version` major
+  number (unknown major versions report `unknown`, never a misparse), preferring
+  `observed_at` over `checked_utc` for staleness, slowing pools whose
+  `projected_threshold_at` falls before `resets_at` to `at_ceiling_limit` with a
+  logged reason, and skipping seats whose `rate_limited_until` is in the future
+  like the hard ceiling until expiry.
+- Lifecycle: upgrade prep now wakes idle Nexus panes directly while halted,
+  refuses blocked and dialog panes, captures card restart notes and original
+  ask/mail references, and replays those references in pending resume seeds
+  without duplicating asks or advancing inbox cursors.
+
+### Fixed
+
+- Tests: make mixed lifecycle wrap/timeout coverage deterministic and keep
+  fixture Git maintenance from racing the legacy-result read-only snapshot.
+- Conformance: refreshed `conformance/history/runner/Cargo.lock` so its
+  workspace crates (`mv-core`, `mv-config`, `mv-herdr`, `mv-state`) match the
+  workspace version (`0.1.27`) and documented `--locked` runner test/clippy
+  commands pass; added a workspace-version parity check to
+  `conformance/run_all.py` so future release version bumps fail CI and release
+  exports if the history runner lockfile drifts.
+- CLI: backlog `--source` accepts references such as `proj#6000`, preserving
+  them through routing-log history reads.
+- CLI: read-only dispatch roles accept `--input` as absolute read-in-place
+  pointers in the brief; writing roles keep copying inputs into their lane.
+- Claude gateway pool usage now requires an explicit per-account `usage_file`,
+  keeping independent subscriptions on their own statusLine gauges. Pool
+  availability drives quota pacing; the worst account is shown separately.
+- Dispatch: recognise Antigravity's `? for shortcuts` / `Auto mode` idle
+  footer during startup so the first brief can be delivered even without a
+  lone `>` prompt. Delivery still retries once before reporting a missed
+  brief, and trust dialogs remain unanswered.
+- Tests: serialize Grok account file and stored-gauge checks with tests that
+  override the process-wide Grok probe and read-only environment.
+
 ## [0.1.27] - 2026-12-05
 
 ### Added

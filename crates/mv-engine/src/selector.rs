@@ -86,6 +86,138 @@ pub struct Seat {
     pub local_alive: Option<Result<(), String>>,
 }
 
+/// Extension field keys stored in `GaugeEntry.extra` for provider schema v1
+/// quota signals (card `20261204-b-6550ff`).
+pub const GAUGE_EXTRA_PROJECTED_THRESHOLD_AT: &str = "projected_threshold_at";
+pub const GAUGE_EXTRA_PROJECTED_THRESHOLD_AT_SECONDARY: &str = "projected_threshold_at_secondary";
+pub const GAUGE_EXTRA_RATE_LIMITED_UNTIL: &str = "rate_limited_until";
+pub const GAUGE_EXTRA_RATE_PER_HOUR: &str = "rate_per_hour";
+pub const GAUGE_EXTRA_HEADROOM: &str = "headroom";
+pub const GAUGE_EXTRA_PROJECTION_WARNINGS: &str = "projection_warnings";
+pub const GAUGE_EXTRA_IN_FLIGHT: &str = "in_flight";
+
+const GAUGE_V1_EXTRA_KEYS: [&str; 7] = [
+    GAUGE_EXTRA_PROJECTED_THRESHOLD_AT,
+    GAUGE_EXTRA_PROJECTED_THRESHOLD_AT_SECONDARY,
+    GAUGE_EXTRA_RATE_LIMITED_UNTIL,
+    GAUGE_EXTRA_RATE_PER_HOUR,
+    GAUGE_EXTRA_HEADROOM,
+    GAUGE_EXTRA_PROJECTION_WARNINGS,
+    GAUGE_EXTRA_IN_FLIGHT,
+];
+
+/// Optional provider schema v1 metadata normalized into `GaugeEntry.extra`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GaugeV1Metadata {
+    pub projected_threshold_at: Option<String>,
+    pub projected_threshold_at_secondary: Option<String>,
+    pub rate_limited_until: Option<String>,
+    pub rate_per_hour: Option<f64>,
+    pub rate_per_hour_windows: std::collections::BTreeMap<String, f64>,
+    pub headroom: std::collections::BTreeMap<String, f64>,
+    pub projection_warnings: Vec<String>,
+    pub in_flight: Option<u64>,
+}
+
+/// Remove every provider schema v1 extension key from `entry`.
+pub fn clear_gauge_v1_metadata(entry: &mut mv_state::gauge::GaugeEntry) {
+    for key in GAUGE_V1_EXTRA_KEYS {
+        entry.extra.remove(key);
+    }
+}
+
+/// Replace every provider schema v1 extension key on `entry` with `meta`.
+/// Omitted/empty fields are removed rather than serialized as nulls so legacy
+/// readings without v1 fields remain unchanged on disk.
+pub fn apply_gauge_v1_metadata(entry: &mut mv_state::gauge::GaugeEntry, meta: &GaugeV1Metadata) {
+    clear_gauge_v1_metadata(entry);
+    if let Some(ts) = &meta.projected_threshold_at {
+        entry.extra.insert(
+            GAUGE_EXTRA_PROJECTED_THRESHOLD_AT.to_owned(),
+            serde_json::Value::String(ts.clone()),
+        );
+    }
+    if let Some(ts) = &meta.projected_threshold_at_secondary {
+        entry.extra.insert(
+            GAUGE_EXTRA_PROJECTED_THRESHOLD_AT_SECONDARY.to_owned(),
+            serde_json::Value::String(ts.clone()),
+        );
+    }
+    if let Some(ts) = &meta.rate_limited_until {
+        entry.extra.insert(
+            GAUGE_EXTRA_RATE_LIMITED_UNTIL.to_owned(),
+            serde_json::Value::String(ts.clone()),
+        );
+    }
+    if !meta.rate_per_hour_windows.is_empty() {
+        let mut map = serde_json::Map::new();
+        for (window, rate) in &meta.rate_per_hour_windows {
+            if let Some(num) = serde_json::Number::from_f64(*rate) {
+                map.insert(window.clone(), serde_json::Value::Number(num));
+            }
+        }
+        if !map.is_empty() {
+            entry.extra.insert(
+                GAUGE_EXTRA_RATE_PER_HOUR.to_owned(),
+                serde_json::Value::Object(map),
+            );
+        }
+    } else if let Some(rate) = meta.rate_per_hour.filter(|r| r.is_finite()) {
+        if let Some(num) = serde_json::Number::from_f64(rate) {
+            entry.extra.insert(
+                GAUGE_EXTRA_RATE_PER_HOUR.to_owned(),
+                serde_json::Value::Number(num),
+            );
+        }
+    }
+    if !meta.headroom.is_empty() {
+        let mut map = serde_json::Map::new();
+        for (window, value) in &meta.headroom {
+            if let Some(num) = serde_json::Number::from_f64(*value) {
+                map.insert(window.clone(), serde_json::Value::Number(num));
+            }
+        }
+        if !map.is_empty() {
+            entry.extra.insert(
+                GAUGE_EXTRA_HEADROOM.to_owned(),
+                serde_json::Value::Object(map),
+            );
+        }
+    }
+    if !meta.projection_warnings.is_empty() {
+        entry.extra.insert(
+            GAUGE_EXTRA_PROJECTION_WARNINGS.to_owned(),
+            serde_json::Value::Array(
+                meta.projection_warnings
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(in_flight) = meta.in_flight {
+        entry.extra.insert(
+            GAUGE_EXTRA_IN_FLIGHT.to_owned(),
+            serde_json::Value::from(in_flight),
+        );
+    }
+}
+
+/// Copy provider schema v1 extension keys from `src` to `dst`, clearing any
+/// previously persisted v1 keys that are no longer present in `src`.
+pub fn copy_gauge_v1_metadata(
+    src: &mv_state::gauge::GaugeEntry,
+    dst: &mut mv_state::gauge::GaugeEntry,
+) {
+    clear_gauge_v1_metadata(dst);
+    for key in GAUGE_V1_EXTRA_KEYS {
+        if let Some(val) = src.extra.get(key) {
+            dst.extra.insert(key.to_owned(), val.clone());
+        }
+    }
+}
+
 /// Passive gauge snapshot for a dispatch attempt. Re-read on every wait poll.
 #[derive(Debug, Clone)]
 pub struct QuotaSnapshot {
@@ -105,18 +237,54 @@ impl QuotaSnapshot {
         }
     }
 
+    fn manual_reset_at(&self, pool: &str) -> Option<time::OffsetDateTime> {
+        self.breakers
+            .get(pool)
+            .filter(|entry| entry.close_reason.as_deref() == Some("manual reset"))
+            .and_then(|entry| entry.closed_at.as_deref())
+            .and_then(crate::breaker::parse_stored_timestamp)
+    }
+
+    /// Active future `rate_limited_until` timestamp for `pool`, or `None` when
+    /// quota pacing is disabled, absent, expired (`<= now`), or predating a
+    /// manual breaker reset.
+    pub fn rate_limited_until(&self, pool: &str) -> Option<time::OffsetDateTime> {
+        if !self.policy.enabled {
+            return None;
+        }
+        let entry = self.gauges.get(pool)?;
+        let observed = entry
+            .observed_at
+            .as_deref()
+            .and_then(crate::breaker::parse_stored_timestamp);
+        if matches!((observed, self.manual_reset_at(pool)), (Some(o), Some(r)) if o <= r) {
+            return None;
+        }
+        let until = entry
+            .extra
+            .get(GAUGE_EXTRA_RATE_LIMITED_UNTIL)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::breaker::parse_stored_timestamp)?;
+        (until > self.now).then_some(until)
+    }
+
     /// Both windows constrain the seat: worst pace and highest used percentage win.
+    /// A gateway gauge's percentages describe pool availability; any worst
+    /// single-account percentage in its display label is diagnostic only.
     pub fn headroom(&self, pool: &str) -> Option<QuotaHeadroom> {
         if !self.policy.enabled {
             return None;
         }
         let entry = self.gauges.get(pool)?;
-        let manual_reset = self
-            .breakers
-            .get(pool)
-            .filter(|entry| entry.close_reason.as_deref() == Some("manual reset"))
-            .and_then(|entry| entry.closed_at.as_deref())
-            .and_then(crate::breaker::parse_stored_timestamp);
+        let manual_reset = self.manual_reset_at(pool);
+        let primary_projected = entry
+            .extra
+            .get(GAUGE_EXTRA_PROJECTED_THRESHOLD_AT)
+            .and_then(serde_json::Value::as_str);
+        let secondary_projected = entry
+            .extra
+            .get(GAUGE_EXTRA_PROJECTED_THRESHOLD_AT_SECONDARY)
+            .and_then(serde_json::Value::as_str);
         let windows = [
             (
                 entry.percent_left,
@@ -124,6 +292,7 @@ impl QuotaSnapshot {
                 entry.observed_at.as_deref(),
                 entry.window_minutes,
                 entry.label.as_deref(),
+                primary_projected,
                 false,
             ),
             (
@@ -132,11 +301,12 @@ impl QuotaSnapshot {
                 crate::limits::secondary_observed_at(entry),
                 entry.window_minutes_secondary,
                 entry.label_secondary.as_deref(),
+                secondary_projected,
                 true,
             ),
         ];
         let mut result: Option<QuotaHeadroom> = None;
-        for (left, reset, observed, minutes, label, secondary) in windows {
+        for (left, reset, observed, minutes, label, projected, secondary) in windows {
             let Some(left) = left.filter(|p| p.is_finite() && (0.0..=100.0).contains(p)) else {
                 continue;
             };
@@ -169,11 +339,17 @@ impl QuotaSnapshot {
                     (reset - self.now).as_seconds_f64() / (f64::from(minutes) * 60.0);
                 ((90.0 - used) / 90.0) / fraction_left
             });
+            let projected_before_reset = projected
+                .and_then(crate::breaker::parse_stored_timestamp)
+                .zip(reset)
+                .filter(|(projected, reset)| projected < reset)
+                .map(|(projected, _)| projected);
             match &mut result {
                 None => {
                     result = Some(QuotaHeadroom {
                         used_percent: used,
                         pace,
+                        projected_threshold_at: projected_before_reset,
                     })
                 }
                 Some(current) => {
@@ -182,6 +358,11 @@ impl QuotaSnapshot {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
+                    current.projected_threshold_at =
+                        match (current.projected_threshold_at, projected_before_reset) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
                 }
             }
         }
@@ -189,14 +370,16 @@ impl QuotaSnapshot {
     }
 
     pub fn effective_cap(&self, pool: &str, cap: Option<u32>) -> Option<u32> {
-        if self
-            .headroom(pool)
-            .is_some_and(|h| h.used_percent >= f64::from(self.policy.hard_ceiling_percent))
-        {
+        if self.rate_limited_until(pool).is_some() {
+            return Some(0);
+        }
+        let Some(headroom) = self.headroom(pool) else {
+            return cap;
+        };
+        if headroom.used_percent >= f64::from(self.policy.hard_ceiling_percent) {
             Some(0)
-        } else if self
-            .headroom(pool)
-            .is_some_and(|h| h.used_percent >= f64::from(self.policy.soft_ceiling_percent))
+        } else if headroom.used_percent >= f64::from(self.policy.soft_ceiling_percent)
+            || headroom.projected_threshold_at.is_some()
         {
             Some(cap.map_or(self.policy.at_ceiling_limit, |cap| {
                 cap.min(self.policy.at_ceiling_limit)
@@ -211,40 +394,62 @@ impl QuotaSnapshot {
 pub struct QuotaHeadroom {
     pub used_percent: f64,
     pub pace: Option<f64>,
+    /// Earliest fresh window's `projected_threshold_at` strictly earlier than
+    /// that window's `resets_at`, if any.
+    pub projected_threshold_at: Option<time::OffsetDateTime>,
 }
 
 fn quota_notes(chain: &[Seat], quota: &QuotaSnapshot) -> Vec<String> {
     chain
         .iter()
-        .map(|seat| match quota.headroom(&seat.pool) {
-            None => format!("{}: quota unknown/stale; chain order retained", seat.name),
-            Some(h) => {
-                let pace = h.pace.map_or_else(
-                    || "pace unknown; chain position retained".to_owned(),
-                    |r| {
+        .map(|seat| {
+            let rate_limited = quota.rate_limited_until(&seat.pool);
+            match (quota.headroom(&seat.pool), rate_limited) {
+                (None, Some(until)) => format!(
+                    "{}: rate limited until {}: skipped",
+                    seat.name,
+                    mv_core::time::format_seconds_utc(until)
+                ),
+                (None, None) => format!("{}: quota unknown/stale; chain order retained", seat.name),
+                (Some(h), rate_limited) => {
+                    let pace = h.pace.map_or_else(
+                        || "pace unknown; chain position retained".to_owned(),
+                        |r| {
+                            format!(
+                                "r={r:.3} ({})",
+                                if r >= 1.0 { "on pace" } else { "deprioritized" }
+                            )
+                        },
+                    );
+                    let action = if let Some(until) = rate_limited {
                         format!(
-                            "r={r:.3} ({})",
-                            if r >= 1.0 { "on pace" } else { "deprioritized" }
+                            "; rate limited until {}: skipped",
+                            mv_core::time::format_seconds_utc(until)
                         )
-                    },
-                );
-                let action = if h.used_percent >= f64::from(quota.policy.hard_ceiling_percent) {
+                    } else if h.used_percent >= f64::from(quota.policy.hard_ceiling_percent) {
+                        format!(
+                            "; hard ceiling {}%: skipped",
+                            quota.policy.hard_ceiling_percent
+                        )
+                    } else if h.used_percent >= f64::from(quota.policy.soft_ceiling_percent) {
+                        format!(
+                            "; soft ceiling {}%: at most {} concurrent lanes",
+                            quota.policy.soft_ceiling_percent, quota.policy.at_ceiling_limit
+                        )
+                    } else if let Some(projected) = h.projected_threshold_at {
+                        format!(
+                            "; projected threshold {} before reset: at most {} concurrent lanes",
+                            mv_core::time::format_seconds_utc(projected),
+                            quota.policy.at_ceiling_limit
+                        )
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "; hard ceiling {}%: skipped",
-                        quota.policy.hard_ceiling_percent
+                        "{}: quota {:.1}% used; {pace}{action}",
+                        seat.name, h.used_percent
                     )
-                } else if h.used_percent >= f64::from(quota.policy.soft_ceiling_percent) {
-                    format!(
-                        "; soft ceiling {}%: at most {} concurrent lanes",
-                        quota.policy.soft_ceiling_percent, quota.policy.at_ceiling_limit
-                    )
-                } else {
-                    String::new()
-                };
-                format!(
-                    "{}: quota {:.1}% used; {pace}{action}",
-                    seat.name, h.used_percent
-                )
+                }
             }
         })
         .collect()
@@ -1479,7 +1684,11 @@ pub fn select_with_quota_and_preference(
     let quota = quota.filter(|q| q.policy.enabled);
     let ordered_seats: Vec<Seat> = ordered.iter().map(|(_, s)| s.clone()).collect();
     let notes = quota
-        .filter(|q| ordered_seats.iter().any(|s| q.headroom(&s.pool).is_some()))
+        .filter(|q| {
+            ordered_seats
+                .iter()
+                .any(|s| q.headroom(&s.pool).is_some() || q.rate_limited_until(&s.pool).is_some())
+        })
         .map_or_else(Vec::new, |q| quota_notes(&ordered_seats, q));
     if let Some(q) = quota {
         // Pace only eligible unpreferred slots with a known pace; preferred
@@ -1487,6 +1696,9 @@ pub fn select_with_quota_and_preference(
         let mut positions = Vec::new();
         let mut paced = Vec::new();
         for (index, (orig_idx, seat)) in ordered.iter().enumerate().skip(preferred_count) {
+            if q.rate_limited_until(&seat.pool).is_some() {
+                continue;
+            }
             let Some(headroom) = q.headroom(&seat.pool) else {
                 continue;
             };
@@ -1530,6 +1742,18 @@ pub fn select_with_quota_and_preference(
                 .iter()
                 .any(|(later_orig, _)| *later_orig < *orig_idx);
         if let Some(q) = quota {
+            if let Some(until) = q.rate_limited_until(&seat.pool) {
+                skipped.push(Skip {
+                    seat: seat.name.clone(),
+                    cause: Cause::Draining,
+                    reason: format!(
+                        "rate limited until {}: skipped",
+                        mv_core::time::format_seconds_utc(until)
+                    ),
+                    returns_soon: false,
+                });
+                continue;
+            }
             if q.headroom(&seat.pool)
                 .is_some_and(|h| h.used_percent >= f64::from(q.policy.hard_ceiling_percent))
             {
@@ -1904,6 +2128,28 @@ mod tests {
     }
 
     #[test]
+    fn quota_pacing_uses_pool_availability_not_the_worst_account_in_its_label() {
+        let mut q = quota_snapshot();
+        let mut pool = quota_gauge(&q, 40.0, 10080, 2880);
+        pool.vendor = Some("claude".into());
+        pool.label = Some("pool 60% left · 3/5 with room · worst 95% used (57%/60% weekly)".into());
+        q.gauges.insert("a".into(), pool);
+        assert_eq!(q.headroom("a").unwrap().used_percent, 40.0);
+        assert_eq!(q.effective_cap("a", None), None);
+        let chain = [seat("a", "a"), seat("b", "b")];
+        let selected = paced_select(&chain, &q, FallbackPolicy::Degrade).unwrap();
+        assert_eq!(selected.seat.name, "a");
+        assert!(selected.skipped.is_empty());
+
+        // The hard ceiling still works when the pool itself has only 5% left.
+        q.gauges.get_mut("a").unwrap().percent_left = Some(5.0);
+        assert_eq!(q.effective_cap("a", None), Some(0));
+        let selected = paced_select(&chain, &q, FallbackPolicy::Degrade).unwrap();
+        assert_eq!(selected.seat.name, "b");
+        assert_eq!(selected.skipped[0].cause, Cause::Draining);
+    }
+
+    #[test]
     fn quota_pacing_soft_ceiling_limits_concurrent_lanes_at_88_percent() {
         let mut q = quota_snapshot();
         q.gauges.insert("a".into(), quota_gauge(&q, 88.0, 300, 150));
@@ -2147,6 +2393,245 @@ mod tests {
         assert_eq!(selected.seat.name, "a");
         assert_eq!(selected.seat.cap, None);
         assert!(selected.quota_notes.is_empty());
+    }
+
+    // --- Card 20261204-b-6550ff: provider schema v1 pacing signals ---
+
+    #[test]
+    fn quota_pacing_projection_before_reset_slows_pool_like_soft_ceiling() {
+        let mut q = quota_snapshot();
+        // 55% used is well below the 88% soft ceiling, but projected_threshold_at
+        // is earlier than resets_at, so the pool is slowed to at_ceiling_limit=1.
+        let mut gauge = quota_gauge(&q, 55.0, 10080, 48 * 60);
+        let projected = mv_core::time::format_seconds_utc(q.now + time::Duration::hours(12));
+        apply_gauge_v1_metadata(
+            &mut gauge,
+            &GaugeV1Metadata {
+                projected_threshold_at: Some(projected.clone()),
+                ..Default::default()
+            },
+        );
+        q.gauges.insert("a".into(), gauge);
+
+        let mut a = seat("a", "a");
+        a.open_count = Some(0);
+        let selected = paced_select(&[a.clone(), seat("b", "b")], &q, FallbackPolicy::Degrade)
+            .expect("0 open lanes fits within at_ceiling_limit=1");
+        assert_eq!(selected.seat.name, "a");
+        assert_eq!(selected.seat.cap, Some(1));
+        assert!(
+            selected.quota_notes.iter().any(|note| {
+                note.contains("a: quota 55.0% used")
+                    && note.contains(&format!(
+                        "projected threshold {projected} before reset: at most 1 concurrent lanes"
+                    ))
+            }),
+            "{:?}",
+            selected.quota_notes
+        );
+        assert!(
+            selected
+                .describe_reason("Builder", "sandbox")
+                .contains(&format!("projected threshold {projected} before reset")),
+            "{}",
+            selected.describe_reason("Builder", "sandbox")
+        );
+
+        // At 1 open lane, the projection cap skips to fallback (or AtCapacity alone).
+        a.open_count = Some(1);
+        let fallback = paced_select(&[a.clone(), seat("b", "b")], &q, FallbackPolicy::Degrade)
+            .expect("falls back when projection cap is full");
+        assert_eq!(fallback.seat.name, "b");
+        assert_eq!(fallback.skipped[0].cause, Cause::AtCapacity);
+        assert!(
+            fallback
+                .quota_notes
+                .iter()
+                .any(|note| note.contains("projected threshold")),
+            "{:?}",
+            fallback.quota_notes
+        );
+        assert_eq!(
+            paced_select(&[a.clone()], &q, FallbackPolicy::Degrade)
+                .unwrap_err()
+                .skipped[0]
+                .cause,
+            Cause::AtCapacity
+        );
+        // Tighter configured cap wins over at_ceiling_limit.
+        q.policy.at_ceiling_limit = 2;
+        assert_eq!(q.effective_cap("a", None), Some(2));
+        assert_eq!(q.effective_cap("a", Some(1)), Some(1));
+        q.policy.at_ceiling_limit = 1;
+
+        // Projected at or after resets_at does NOT slow the pool.
+        let at_reset = q.gauges["a"].resets_at.clone().unwrap();
+        let after_reset = mv_core::time::format_seconds_utc(q.now + time::Duration::hours(60));
+        for safe in [at_reset, after_reset] {
+            apply_gauge_v1_metadata(
+                q.gauges.get_mut("a").unwrap(),
+                &GaugeV1Metadata {
+                    projected_threshold_at: Some(safe),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(q.effective_cap("a", None), None);
+            assert!(q.headroom("a").unwrap().projected_threshold_at.is_none());
+        }
+
+        // Missing resets_at or disabled quota pacing keeps today's behavior.
+        apply_gauge_v1_metadata(
+            q.gauges.get_mut("a").unwrap(),
+            &GaugeV1Metadata {
+                projected_threshold_at: Some(projected.clone()),
+                ..Default::default()
+            },
+        );
+        q.gauges.get_mut("a").unwrap().resets_at = None;
+        assert_eq!(q.effective_cap("a", None), None);
+        q.gauges.get_mut("a").unwrap().resets_at = Some(mv_core::time::format_seconds_utc(
+            q.now + time::Duration::hours(48),
+        ));
+
+        // Secondary window projection before its own reset also slows the pool.
+        let sec_reset = mv_core::time::format_seconds_utc(q.now + time::Duration::hours(4));
+        let sec_proj = mv_core::time::format_seconds_utc(q.now + time::Duration::hours(2));
+        {
+            let entry = q.gauges.get_mut("a").unwrap();
+            entry.percent_left_secondary = Some(50.0);
+            entry.resets_at_secondary = Some(sec_reset);
+            entry.window_minutes_secondary = Some(300);
+            apply_gauge_v1_metadata(
+                entry,
+                &GaugeV1Metadata {
+                    projected_threshold_at_secondary: Some(sec_proj),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(q.effective_cap("a", None), Some(1));
+
+        q.policy.enabled = false;
+        assert_eq!(q.effective_cap("a", None), None);
+    }
+
+    #[test]
+    fn quota_pacing_rate_limited_until_skips_like_hard_ceiling_until_expiry() {
+        let mut q = quota_snapshot();
+        // Low usage (30% used), but rate_limited_until is in the future.
+        let mut gauge = quota_gauge(&q, 30.0, 10080, 72 * 60);
+        let until = mv_core::time::format_seconds_utc(q.now + time::Duration::minutes(25));
+        apply_gauge_v1_metadata(
+            &mut gauge,
+            &GaugeV1Metadata {
+                rate_limited_until: Some(until.clone()),
+                ..Default::default()
+            },
+        );
+        q.gauges.insert("a".into(), gauge);
+
+        assert_eq!(q.effective_cap("a", None), Some(0));
+        for policy in [
+            FallbackPolicy::Degrade,
+            FallbackPolicy::Warn,
+            FallbackPolicy::Queue,
+            FallbackPolicy::DegradeOnce,
+        ] {
+            let selected = paced_select(&[seat("a", "a"), seat("b", "b")], &q, policy)
+                .expect("falls back past rate-limited seat under every policy");
+            assert_eq!(selected.seat.name, "b");
+            assert_eq!(selected.skipped[0].cause, Cause::Draining);
+            assert_eq!(
+                selected.skipped[0].reason,
+                format!("rate limited until {until}: skipped")
+            );
+            assert!(
+                selected
+                    .quota_notes
+                    .iter()
+                    .any(|note| note.contains(&format!("rate limited until {until}: skipped"))),
+                "{:?}",
+                selected.quota_notes
+            );
+        }
+
+        // Preferred seat is also skipped when rate-limited.
+        let pref = resolve_preference(&["a".into()], &[]);
+        let pref_selected = select_with_quota_and_preference(
+            &[seat("b", "b"), seat("a", "a")],
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            Instant::now(),
+            Some(&q),
+            Some(&pref),
+        )
+        .unwrap();
+        assert_eq!(pref_selected.seat.name, "b");
+        assert_eq!(pref_selected.skipped[0].seat, "a");
+        assert_eq!(pref_selected.skipped[0].cause, Cause::Draining);
+
+        // Once now reaches or passes rate_limited_until, the skip clears.
+        let mut expired = q.clone();
+        expired.now = q.now + time::Duration::minutes(25);
+        assert_eq!(expired.rate_limited_until("a"), None);
+        assert_eq!(expired.effective_cap("a", None), None);
+        assert_eq!(
+            paced_select(
+                &[seat("a", "a"), seat("b", "b")],
+                &expired,
+                FallbackPolicy::Degrade
+            )
+            .unwrap()
+            .seat
+            .name,
+            "a"
+        );
+
+        // Manual breaker reset after observed_at clears an older rate_limited_until.
+        let mut reset_q = q.clone();
+        reset_q.breakers.insert(
+            "a".into(),
+            mv_state::breaker_store::BreakerEntry {
+                close_reason: Some("manual reset".into()),
+                closed_at: Some(mv_core::time::format_seconds_utc(q.now)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(reset_q.rate_limited_until("a"), None);
+        assert_eq!(
+            paced_select(
+                &[seat("a", "a"), seat("b", "b")],
+                &reset_q,
+                FallbackPolicy::Degrade
+            )
+            .unwrap()
+            .seat
+            .name,
+            "a"
+        );
+
+        // Rate-limited seat with no percent_left still skips until expiry.
+        let mut no_pct = quota_snapshot();
+        let mut bare = mv_state::gauge::GaugeEntry::default();
+        apply_gauge_v1_metadata(
+            &mut bare,
+            &GaugeV1Metadata {
+                rate_limited_until: Some(until.clone()),
+                ..Default::default()
+            },
+        );
+        no_pct.gauges.insert("a".into(), bare);
+        let sel = paced_select(
+            &[seat("a", "a"), seat("b", "b")],
+            &no_pct,
+            FallbackPolicy::Warn,
+        )
+        .unwrap();
+        assert_eq!(sel.seat.name, "b");
+        assert!(sel
+            .quota_notes
+            .iter()
+            .any(|note| note.contains(&format!("a: rate limited until {until}: skipped"))));
     }
 
     struct FakeBreaker {

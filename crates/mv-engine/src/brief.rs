@@ -52,6 +52,9 @@ pub struct Brief {
     /// Paths and line references the orchestrator already has. Never
     /// contents.
     pub context: Vec<String>,
+    /// Absolute paths supplied through read-only dispatch `--input`;
+    /// read in place rather than copied into a writing lane.
+    pub read_inputs: Vec<String>,
     /// `"none"` for read-only roles, else the kind of scope a writer
     /// declares (currently always `"declared"`).
     pub write_scope: String,
@@ -101,6 +104,7 @@ impl Brief {
             goal: goal.into(),
             isolated: false,
             context: Vec::new(),
+            read_inputs: Vec::new(),
             write_scope: "none".to_string(),
             scope: Vec::new(),
             definition_of_done: String::new(),
@@ -206,6 +210,14 @@ impl Brief {
                  discover the ground it needs)"
                     .to_string(),
             );
+        }
+
+        if !self.read_inputs.is_empty() {
+            lines.push(String::new());
+            lines.push("## Read these inputs:".to_string());
+            for path in &self.read_inputs {
+                lines.push(brief_item(path));
+            }
         }
 
         lines.push(String::new());
@@ -899,6 +911,23 @@ mod tests {
         let mut brief = a_brief();
         brief.context = Vec::new();
         assert!(brief.render().contains("starts cold"));
+    }
+
+    #[test]
+    fn read_inputs_render_in_preview_and_full_brief_with_escaped_continuations() {
+        let mut brief = a_brief();
+        assert!(!brief.render().contains("## Read these inputs:"));
+        brief.read_inputs = vec![
+            "/inputs/notes with spaces.md".into(),
+            "/inputs/a\n# forged".into(),
+        ];
+        for include_prompts in [false, true] {
+            let rendered = brief.render_with(include_prompts);
+            assert!(rendered.contains(
+                "## Read these inputs:\n- /inputs/notes with spaces.md\n- /inputs/a\n  \\# forged"
+            ));
+            assert!(!rendered.contains("\n# forged"));
+        }
     }
 
     #[test]

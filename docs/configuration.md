@@ -125,24 +125,46 @@ intended fleet-wide schema:
   six hours old are treated as stale in `accounts`, on the board, and by
   `sweep`'s weekly quota park.
 
-  A Claude seat (`kind = "claude"`) reads Home's seat-usage JSON at
-  `<fleet state dir>/home/.multiverse/seat-usage/claude.json` (or the
-  per-account `usage_file` override) before falling back to the pool's
-  statusLine sidecar and persisted gauge store. The file reports
+  A Claude seat (`kind = "claude"` or `vendor = "claude"`) opts into a
+  gateway pool gauge only when its account sets `usage_file` to the absolute
+  path of that pool's JSON file. For Home's pool file, set
+  `usage_file = "/path/to/fleet-state/home/.multiverse/seat-usage/claude.json"`
+  under the gateway's `[accounts.<name>]` table, substituting the actual
+  fleet state directory. The file is never automatically attached to other
+  Claude accounts. Leave `usage_file` unset for an independent subscription:
+  it keeps its own pool's statusLine sidecar and persisted gauge. Give
+  independent subscriptions distinct `pool` values and `config_dir` paths.
+  An opted-in account falls back to its sidecar/store when the file is
+  missing or unusable. The file follows provider
+  schema v1 (optional `version` with major version `1`; any unknown major
+  version is treated as `unknown`, never as a misparse or error). It reports
   `with_room`/`accounts` and `per_account` fractions (`weekly_used`,
-  `threshold`, `weekly_resets`, plus `next_capacity_at` and `checked_utc`);
-  Multiverse normalizes it into the existing weekly gauge using the worst
-  `weekly_used / threshold` ratio (`0%` left when `state = "exhausted"` or
-  `with_room = 0`), the earliest upcoming weekly reset (falling back to
-  `next_capacity_at`), and `observed_at = checked_utc`, with summary label
-  `"<with_room>/<accounts> with room · <used>%/<threshold>% weekly"`. The
-  `source` field is never printed or stored. A missing, malformed, or
-  `"unavailable"` file stays `unknown` with no error; readings whose reset
-  has passed or whose `checked_utc` is six hours old are omitted from human
-  `accounts`, `accounts usage`, and the board ACCOUNTS card, and marked
-  `stale: true` in `accounts usage --json`. Fresh readings persist into
-  `gauge-state.json` (obeying the newer-evidence rule) so quota-aware
-  selector pacing sees them through existing gauge plumbing.
+  `threshold`, `weekly_resets`, plus `next_capacity_at`, `observed_at`, and
+  `checked_utc`) along with optional v1 fields (`headroom` per window,
+  `rate_per_hour`, `projected_threshold_at`, projection `warnings` /
+  `projection_warnings`, `rate_limited_until`, and `in_flight`); missing or
+  unknown optional fields keep the baseline behavior. Multiverse normalizes
+  it into the existing weekly gauge with `100 * with_room / accounts`
+  percent left (`0%` when `state = "exhausted"` or `with_room = 0`). This
+  measures the fraction of pool accounts able to serve work, rather than
+  letting one nearly full account fence the whole gateway. It is an
+  availability fraction, not an estimate of tokens remaining. The selector
+  uses its complement as percent used for pacing and quota ceilings. The
+  worst single account is selected by `weekly_used / threshold` and shown
+  separately, with used relative to that threshold capped at 100%:
+  `"pool 60% left · 3/5 with room · worst 95% used (57%/60% weekly)"`.
+  The weekly reset is the earliest upcoming account reset (falling back to
+  `next_capacity_at`), and the observation time is `observed_at` when
+  present (falling back to `checked_utc`).
+  The `source` field is never printed or stored. A missing, malformed,
+  unknown-major-version, or `"unavailable"` file stays `unknown` with no
+  error; readings whose reset has passed or whose `observed_at` (or
+  fallback `checked_utc`) is six hours old are omitted from human `accounts`,
+  `accounts usage`, and the board ACCOUNTS card, and marked `stale: true` in
+  `accounts usage --json`. Fresh readings persist into `gauge-state.json`
+  (obeying the newer-evidence rule, carrying v1 projection/rate-limit signals
+  and clearing them when a newer reading drops them) so quota-aware selector
+  pacing sees them through existing gauge plumbing.
 
   `multiverse accounts usage --json` prints a single-line JSON array (one
   object per configured account, sorted by account name, alphabetical
@@ -256,6 +278,14 @@ seats in the configured role chain by headroom, highest pace first. Both
 is on pace, while `r < 1` is deprioritized. The target is 90% used.
 At 88% used a seat allows at most one concurrent lane; at 93% it is
 skipped and dispatch falls through, including under `warn` and `queue`.
+When a provider schema v1 gauge reports `projected_threshold_at` strictly
+earlier than its fresh window's `resets_at`, the pool is slowed with the
+same effect as the soft ceiling (at most `at_ceiling_limit` concurrent lanes)
+and a logged reason (`projected threshold <ts> before reset`). When
+`rate_limited_until` is in the future (and does not predate a manual breaker
+reset), the seat is skipped like the hard ceiling until that time
+(`rate limited until <ts>: skipped`), including under `warn`, `queue`, and
+explicit seat preferences.
 The cap is also checked under the fleet admission lock. This guards new
 dispatches; it does not interrupt running lanes or guarantee their future
 quota consumption.

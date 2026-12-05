@@ -3838,6 +3838,12 @@ fn collect_lane_artifacts(
             continue;
         }
         let path = relative.join(name);
+        if path
+            .strip_prefix(".multiverse")
+            .is_ok_and(crate::worktrees::is_task_regenerable_cache)
+        {
+            continue;
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
             collect_lane_artifacts(root, &path, artifacts)?;
@@ -6499,6 +6505,31 @@ mod tests {
         std::fs::remove_file(lane.join(relative)).unwrap();
         std::os::unix::fs::symlink(root.join("README"), lane.join(relative)).unwrap();
         assert!(lanes_holding_unrescued_output(&root).is_err());
+    }
+
+    #[test]
+    fn stop_artifact_gate_skips_task_regenerable_caches_including_symlinks() {
+        let root = temp_dir("stop-artifact-caches");
+        let lane = artifact_lane_fixture(&root);
+        let task_rel = Path::new(".multiverse/tasks/20260101-builder-bbbbbb");
+        let result_rel = task_rel.join("result.md");
+        write(&lane.join(&result_rel), "rescued output\n");
+        write(&root.join(&result_rel), "rescued output\n");
+
+        // Plant regenerable caches (venv with a symlink + __pycache__ + *.egg-info)
+        // inside the task dir in the lane only — rescue skips these, so the
+        // unrescued-output guard must skip them too.
+        let venv_bin = lane.join(task_rel.join("venv/bin"));
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/usr/bin/python3", venv_bin.join("python")).unwrap();
+        write(&lane.join(task_rel.join("__pycache__/mod.pyc")), "pyc");
+        write(&lane.join(task_rel.join("demo.egg-info/PKG-INFO")), "pkg");
+
+        assert!(
+            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            "regenerable caches inside .multiverse/tasks/<task>/ must not block close"
+        );
     }
 
     // -- `auto_supersede` / `lane_reuse_index` (card `20261102-b-0d8b17`) --

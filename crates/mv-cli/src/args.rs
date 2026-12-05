@@ -139,7 +139,7 @@ pub fn command() -> Command {
                     "Exact commit to review, oldest first; repeatable. Only used with exactly one --reviewing id",
                 ))
                 .arg(value("title", "TITLE", "Task title"))
-                .arg(repeat("input", "PATH", "Input file to attach to the brief; repeatable"))
+                .arg(repeat("input", "PATH", "Input file: copied for writers, read in place for readers; repeatable"))
                 .arg(repeat("scope", "PATH", "Allowed write scope; repeatable"))
                 .arg(value("into", "TASK_ID", "Adopt an existing lane"))
                 .arg(
@@ -717,7 +717,11 @@ fn backlog() -> Command {
                 .arg(positional("title", true, "Card title").num_args(1..))
                 .arg(value("why", "TEXT", "Evidence and cost of the issue"))
                 .arg(value("due", "DATE", "Due date"))
-                .arg(value("source", "SOURCE", "Source reference"))
+                .arg(value(
+                    "source",
+                    "SOURCE",
+                    "Source reference (e.g. PROJECT#SEQ)",
+                ))
                 .arg(role())
                 .arg(value("priority", "PRIORITY", "Card priority")),
         )
@@ -772,6 +776,12 @@ fn backlog() -> Command {
                 .arg(value("priority", "PRIORITY", "New priority").required(true)),
         )
         .subcommand(
+            Command::new("retitle")
+                .about("Change card title")
+                .arg(positional("item", true, "Card ID"))
+                .arg(positional("title", true, "New card title").num_args(1..)),
+        )
+        .subcommand(
             Command::new("show")
                 .about("Show a backlog card")
                 .arg(positional("item", true, "Card ID"))
@@ -796,7 +806,11 @@ fn backlog() -> Command {
                     .value_parser(clap::value_parser!(u32)),
                 )
                 .arg(value("why", "TEXT", "Why a decision is needed"))
-                .arg(value("source", "SOURCE", "Source reference"))
+                .arg(value(
+                    "source",
+                    "SOURCE",
+                    "Source reference (e.g. PROJECT#SEQ)",
+                ))
                 .arg(role())
                 .arg(value("priority", "PRIORITY", "Card priority")),
         )
@@ -1182,6 +1196,7 @@ mod tests {
         &["backlog", "reopen", "card"],
         &["backlog", "annotate", "card", "--note", "note"],
         &["backlog", "reprioritize", "card", "--priority", "high"],
+        &["backlog", "retitle", "card", "new", "title"],
         &["backlog", "show", "card"],
         &[
             "backlog",
@@ -1255,7 +1270,7 @@ mod tests {
     /// `activity`/`backlog` are wired to `mv-state`; `mv_state::backlog`
     /// is a real, fully implemented module (`crates/mv-state/src/backlog.rs`)
     /// backing `commands::backlog`'s add/list/done/reopen/annotate/
-    /// reprioritize/show/ask/mark-asked/answer subcommands, not a stub.
+    /// reprioritize/retitle/show/ask/mark-asked/answer subcommands, not a stub.
     /// Their actual behavior is covered by their own modules' unit tests
     /// and, for `doctor`/`check`, by
     /// `conformance/scenarios/{doctor,check}-missing-accounts.json`.
@@ -1870,6 +1885,56 @@ mod tests {
                 "{sub}: {help}"
             );
             assert!(!help.contains("extra"), "{sub}: {help}");
+        }
+    }
+
+    #[test]
+    fn backlog_retitle_accepts_single_or_multi_word_titles_and_requires_both_args() {
+        let quoted = parse(&["backlog", "retitle", "20261204-b-ed95d8", "New title"]);
+        let args = quoted
+            .subcommand_matches("backlog")
+            .unwrap()
+            .subcommand_matches("retitle")
+            .unwrap();
+        assert_eq!(args.get_one::<String>("item").unwrap(), "20261204-b-ed95d8");
+        assert_eq!(
+            args.get_many::<String>("title")
+                .unwrap()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["New title"]
+        );
+
+        let multi = parse(&[
+            "backlog",
+            "retitle",
+            "20261204-b-ed95d8",
+            "Decided:",
+            "ship",
+            "it",
+        ]);
+        let args = multi
+            .subcommand_matches("backlog")
+            .unwrap()
+            .subcommand_matches("retitle")
+            .unwrap();
+        assert_eq!(args.get_one::<String>("item").unwrap(), "20261204-b-ed95d8");
+        assert_eq!(
+            args.get_many::<String>("title")
+                .unwrap()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["Decided:", "ship", "it"]
+        );
+
+        for missing in [
+            &["backlog", "retitle"][..],
+            &["backlog", "retitle", "20261204-b-ed95d8"][..],
+        ] {
+            assert_eq!(
+                parse_err(missing).kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
         }
     }
 

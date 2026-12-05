@@ -126,7 +126,7 @@ binding — see each one's own module doc for the complete list.
 | `inspect` | Inspect project context | Real |
 | `result` | Read a task result | Real |
 | `activity` | `send` / `reply` / `close` / `show` / `broadcast` / `nudge` / `inbox` / `update` | Real for all eight: `nudge` types Python's exact `NUDGE_PROMPT` into each permitted recipient's live Nexus pane and confirms it landed through the same `FleetState::orchestrator_agent` / `deliver_prompt_to` pair `start --reseed` uses. Before typing, `nudge_one` `agent read`s and runs `dialog_or_menu_reason`; a parked dialog is never sent keystrokes, an already-working agent is prompted once and reported unverifiable, and the summary is the reached/unconfirmed/unverifiable/unreached/skipped split (`commands::activity`'s own module doc) |
-| `backlog` | `add` / `list` / `done` / `reopen` / `annotate` / `reprioritize` / `show` / `ask` / `mark-asked` / `answer` | Real |
+| `backlog` | `add` / `list` / `done` / `reopen` / `annotate` / `reprioritize` / `retitle` / `show` / `ask` / `mark-asked` / `answer` | Real |
 | `directives set\|show` | Standing project directives | Real |
 | `workers` | List worker sessions | Real: auto-reconciles unrecorded outcomes through `mv_state::tasks::reconcile_project` unless `--read-only` (`commands::workers`'s own module doc) |
 | `config migrate` | One-shot role-key rewrite, dry-run or in place with backup | Real |

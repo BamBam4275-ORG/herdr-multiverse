@@ -1067,6 +1067,25 @@ BRING-UP section before dispatching anything. When its checks pass, replace
 directly into one pass of Every cycle. Do not assume the human is present
 either way.
 
+## Upgrade preparation
+
+`multiverse upgrade-prep` delivers an upgrade-specific wrap request directly
+while the fleet halt is set. Do not dispatch or clear that halt. Leave
+production stacks running. For every unfinished card with a concrete next
+step, append one `Restart after upgrade:` annotation naming the next action
+and relevant original ask/mail `Project#SEQ` references; reuse an identical
+note. Write the six PASSDOWN sections above and list the cards in NEXT UP.
+Preserve open asks and unread mail without acknowledging them merely to wrap,
+then write `wrapped` and go idle.
+
+A resume seed's Upgrade recovery section points to original routing-log
+messages and restart notes. Read it with PASSDOWN before completing BRING-UP.
+An ask that is also unread mail is one original message. Reuse its identity;
+do not send a replacement ask, create another card, or append another copy of
+a restart annotation. Acknowledge mail only after handling it through the
+normal inbox workflow. Once verified BRING-UP writes `up`, subsequent seeds
+omit this recovery. The operator's lifecycle command owns the fleet halt.
+
 ## Quota park
 
 When this seat's weekly quota is nearly spent, the hub parks every project

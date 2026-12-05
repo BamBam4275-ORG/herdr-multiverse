@@ -1036,25 +1036,12 @@ impl LiveSource {
     }
 
     /// `account`'s most recent quota reading, for the ACCOUNTS card's
-    /// window line(s) and the DRAINING check above. Codex refreshes the
-    /// gauge live from its own session logs
-    /// (`limits::read_and_record_codex_usage`, keeping its existing
-    /// behavior); antigravity reads Home's
-    /// `home/.multiverse/seat-usage/antigravity.json` through
-    /// [`usage::antigravity_gauge`] (missing or stale is no gauge, never
-    /// an error). Every other kind — claude, grok, claude-work — has no
-    /// equivalent live reader here, so it reads back whatever the shared
-    /// `mv_state::gauge` store already holds for this pool (written by
-    /// whichever process last recorded a reading for it). That store is a
-    /// plain struct, not `serde_json::Value`, so reading it needs no new
-    /// dependency on this crate (card `20261102-b-c1a2e5`'s own worry) —
-    /// but it does mean a claude/grok seat with nothing yet recorded
-    /// renders the same `"window: n/a (not reported)"` line `board.py`'s
-    /// `_window_lines` falls back to, rather than the API-billing-specific
-    /// wording that needs an `account.kind`-aware flag this struct does
-    /// not carry. An antigravity seat with no file falls back to
-    /// `"window: n/a (no usage gauge)"`, the same wording a claude seat
-    /// uses when its sidecar is missing.
+    /// window lines and DRAINING check. Codex reads its session logs;
+    /// Antigravity reads Home's passive gauge. Grok reads its file/store
+    /// without a live probe. Claude reads an explicitly configured pool
+    /// usage file, falling back to its own statusLine sidecar/store. A
+    /// missing or stale reading is no gauge, never an error. Board reads
+    /// never persist Claude or Grok gauge updates.
     fn read_quota(&self, account: &Account, now: OffsetDateTime) -> Option<QuotaReading> {
         if account.kind == "antigravity" {
             let entry = usage::antigravity_gauge(&self.state_dir, now)?;
@@ -1110,15 +1097,27 @@ impl LiveSource {
                     .with_clocks(&entry)
                 });
             }
-            let gauges = mv_state::gauge::load(&self.state_dir);
-            let entry = gauges.get(&account.pool)?;
+            let stored = mv_state::gauge::load(&self.state_dir)
+                .remove(&account.pool)
+                .filter(|entry| super::accounts::claude_gauge_matches_account(account, entry));
+            let entry = if account.kind == "claude" {
+                usage::read_claude_usage_sidecar(&self.state_dir, &account.pool)
+                    .and_then(|reading| limits::claude_statusline_gauge(&reading, stored.as_ref()))
+                    .or(stored)
+            } else {
+                stored
+            }?;
             let reading = entry.percent_left.map(|primary| {
                 QuotaReading {
                     primary: Some(primary),
                     secondary: entry.percent_left_secondary,
+                    summary: entry
+                        .label
+                        .clone()
+                        .filter(|label| label.starts_with("pool ")),
                     ..Default::default()
                 }
-                .with_clocks(entry)
+                .with_clocks(&entry)
             })?;
             let secondary_fresh = reading.secondary.is_some()
                 && !super::accounts::gauge_is_stale(
@@ -5770,8 +5769,14 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude"
 vendor = "claude"
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+        let mut config = mv_config::load::load_config_str(content, Path::new("config.toml"))
             .expect("valid fixture");
+        config.accounts.get_mut("claude-seat").unwrap().usage_file = Some(
+            crate::commands::accounts::claude_seat_usage_path(dir.path(), None)
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
         let now = now_utc();
 
         let missing = live_source(config.clone(), dir.path());
@@ -5809,7 +5814,7 @@ vendor = "claude"
         let snapshot = fresh.account_snapshot(&account, None, "12:00", now);
         assert_eq!(
             snapshot.quota_windows,
-            vec!["2/2 with room · 43%/60% weekly"]
+            vec!["pool 100% left · 2/2 with room · worst 72% used (43%/60% weekly)"]
         );
         assert_eq!(snapshot.state, AccountState::Available);
         assert!(snapshot.quota_windows.iter().all(|line| !line
@@ -5828,7 +5833,7 @@ vendor = "claude"
         let snapshot = exhausted.account_snapshot(&account, None, "12:00", now);
         assert_eq!(
             snapshot.quota_windows,
-            vec!["0/2 with room · 62%/60% weekly"]
+            vec!["pool 0% left · 0/2 with room · worst 100% used (62%/60% weekly)"]
         );
         assert_eq!(snapshot.state, AccountState::Draining);
 
@@ -5853,6 +5858,96 @@ vendor = "claude"
         let snapshot = stale.account_snapshot(&account, None, "12:00", now);
         assert_eq!(snapshot.quota_windows, vec!["window: n/a (no usage gauge)"]);
         assert_eq!(snapshot.state, AccountState::Available);
+    }
+
+    #[test]
+    fn claude_board_pool_opt_in_preserves_an_independent_sidecar_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::commands::accounts::claude_seat_usage_path(dir.path(), None);
+        let content = format!(
+            r#"
+dispatch_min_quota_percent = 10
+[accounts.gateway]
+kind = "claude"
+vendor = "claude"
+pool = "claude:gateway"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = {:?}
+usage_file = {:?}
+[accounts.independent]
+kind = "claude"
+vendor = "claude"
+pool = "claude:independent"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = {:?}
+"#,
+            dir.path().join("gateway-config"),
+            path,
+            dir.path().join("independent-config"),
+        );
+        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let now = now_utc();
+        let reset = now + time::Duration::hours(48);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!(
+            r#"{{"version":1,"seat":"claude","source":"private-source-sentinel","state":"available","accounts":5,"with_room":3,"observed_at":"{}","per_account":[{{"weekly_used":0.57,"threshold":0.6,"weekly_resets":"{}"}}]}}"#,
+            mv_core::time::format_seconds_utc(now),
+            mv_core::time::format_seconds_utc(reset),
+        )).unwrap();
+        let sidecar = usage::parse_claude_statusline(
+            &format!(
+                r#"{{"rate_limits":{{"seven_day":{{"used_percentage":42,"resets_at":{}}}}}}}"#,
+                reset.unix_timestamp()
+            ),
+            "claude:independent",
+            now - time::Duration::minutes(1),
+        )
+        .unwrap();
+        usage::write_claude_usage_sidecar(dir.path(), &sidecar).unwrap();
+        // An old release's newer gateway observation must not hide the sidecar.
+        mv_state::gauge::with_locked(dir.path(), |gauges| {
+            gauges.insert(
+                "claude:independent".into(),
+                mv_state::gauge::GaugeEntry {
+                    vendor: Some("claude".into()),
+                    percent_left: Some(5.0),
+                    label: Some("3/5 with room · 57%/60% weekly".into()),
+                    observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                    resets_at: Some(mv_core::time::format_seconds_utc(reset)),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let store = mv_state::gauge::store_path(dir.path());
+        let before = std::fs::read(&store).unwrap();
+        let mut source = live_source(config, dir.path());
+        source.read_only = true;
+        let gateway =
+            source.account_snapshot(&source.config.accounts["gateway"], None, "12:00", now);
+        assert_eq!(
+            gateway.quota_windows,
+            vec!["pool 60% left · 3/5 with room · worst 95% used (57%/60% weekly)"]
+        );
+        assert_eq!(gateway.state, AccountState::Available);
+        let independent =
+            source.account_snapshot(&source.config.accounts["independent"], None, "12:00", now);
+        assert_eq!(independent.quota_windows, vec!["primary: 58% left"]);
+        assert_eq!(independent.state, AccountState::Available);
+        assert_eq!(
+            std::fs::read(&store).unwrap(),
+            before,
+            "board must not persist gauges"
+        );
+
+        std::fs::remove_file(usage::claude_usage_sidecar_path(
+            dir.path(),
+            "claude:independent",
+        ))
+        .unwrap();
+        let unknown =
+            source.account_snapshot(&source.config.accounts["independent"], None, "12:00", now);
+        assert_eq!(unknown.quota_windows, vec!["window: n/a (no usage gauge)"]);
     }
 
     fn source_pool(config: &Config, name: &str) -> String {

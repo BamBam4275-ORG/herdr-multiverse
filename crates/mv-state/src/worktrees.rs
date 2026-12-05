@@ -84,6 +84,46 @@ pub struct RescueReport {
     pub skipped: Vec<PathBuf>,
 }
 
+/// Per-lane outcome returned by [`rescue_project_lanes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneRescueOutcome {
+    /// Lane task identifier.
+    pub task: String,
+    /// Canonical path to the lane worktree directory.
+    pub lane_path: PathBuf,
+    /// Per-lane [`Worktrees::rescue`] result (`Ok(report)` or formatted error).
+    pub outcome: std::result::Result<RescueReport, String>,
+}
+
+/// Sweep every discovered lane under `project` with [`Worktrees::rescue`],
+/// returning per-lane reports and errors without aborting on the first
+/// failing lane.
+///
+/// Mirrors [`crate::tasks::lanes_holding_unrescued_output`]: if
+/// `.multiverse/worktrees` does not exist under `project`, returns an empty
+/// list without requiring `project` to be a git repository, while still
+/// refusing a symlinked `.multiverse` or `.multiverse/worktrees` directory.
+pub fn rescue_project_lanes(project: &Path, dry_run: bool) -> Result<Vec<LaneRescueOutcome>> {
+    let lanes_root = guarded_path(project, Path::new(".multiverse/worktrees"), true)?;
+    if !lanes_root.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let worktrees = Worktrees::new(project)?;
+    let lanes = worktrees.lanes()?;
+    let mut outcomes = Vec::with_capacity(lanes.len());
+    for lane in lanes {
+        let outcome = worktrees
+            .rescue(&lane.task, dry_run)
+            .map_err(|err| err.to_string());
+        outcomes.push(LaneRescueOutcome {
+            task: lane.task,
+            lane_path: lane.path,
+            outcome,
+        });
+    }
+    Ok(outcomes)
+}
+
 /// [`Worktrees::merge`]'s success case: the merge commit it made, plus any
 /// warning lines a caller should print (`required = false` proceeding
 /// unscanned past a missing `gitleaks`) even though nothing was refused.
@@ -5740,7 +5780,7 @@ fn is_rescue_excluded(name: &std::ffi::OsStr) -> bool {
 /// `__pycache__`, `*.egg-info`, and the rest of the built-in list.
 /// Rescue skips these (never copies or follows them) rather than refusing
 /// the whole lane on the symlinks they contain (card `20261122-b-4961e4`).
-fn is_task_regenerable_cache(relative: &Path) -> bool {
+pub(crate) fn is_task_regenerable_cache(relative: &Path) -> bool {
     let mut comps = relative.components();
     match (comps.next(), comps.next()) {
         (Some(Component::Normal(tasks)), Some(Component::Normal(_id))) if tasks == "tasks" => comps
@@ -11350,6 +11390,58 @@ pub(crate) mod tests {
             "expected WouldRemove after skipping the venv, got {:?}",
             outcomes[0]
         );
+    }
+
+    #[test]
+    fn rescue_project_lanes_sweeps_all_lanes_and_isolates_conflicts() {
+        // Non-git directory without `.multiverse/worktrees` returns empty.
+        let non_git = tempfile::tempdir().unwrap();
+        assert!(rescue_project_lanes(non_git.path(), false)
+            .unwrap()
+            .is_empty());
+
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane_ok = store.create("20261205-builder-111111", "HEAD").unwrap();
+        let lane_bad = store.create("20261205-builder-222222", "HEAD").unwrap();
+        plant_task_venv_and_egg_info(&lane_ok, "20261205-builder-111111");
+
+        // Conflict on lane_bad: project already holds different bytes.
+        let bad_rel = ".multiverse/tasks/20261205-builder-222222/result.md";
+        fs::create_dir_all(lane_bad.path.join(bad_rel).parent().unwrap()).unwrap();
+        fs::write(lane_bad.path.join(bad_rel), "lane bytes\n").unwrap();
+        fs::create_dir_all(repo.0.join(bad_rel).parent().unwrap()).unwrap();
+        fs::write(repo.0.join(bad_rel), "project bytes\n").unwrap();
+
+        let outcomes = rescue_project_lanes(&repo.0, false).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].task, "20261205-builder-111111");
+        let ok_report = outcomes[0].outcome.as_ref().expect("lane_ok must rescue");
+        assert!(!ok_report.copied.is_empty());
+        assert_eq!(ok_report.skipped.len(), 2);
+
+        assert_eq!(outcomes[1].task, "20261205-builder-222222");
+        let err = outcomes[1]
+            .outcome
+            .as_ref()
+            .expect_err("lane_bad must report conflict");
+        assert!(err.contains("rescue conflict"), "{err}");
+        assert_eq!(
+            fs::read_to_string(repo.0.join(bad_rel)).unwrap(),
+            "project bytes\n",
+            "conflicting project artifact must never be overwritten"
+        );
+        assert_eq!(
+            fs::read_to_string(lane_bad.path.join(bad_rel)).unwrap(),
+            "lane bytes\n",
+            "conflicting lane artifact must remain intact"
+        );
+
+        // Second sweep on lane_ok is idempotent (0 newly copied files).
+        let second = rescue_project_lanes(&repo.0, false).unwrap();
+        let ok_second = second[0].outcome.as_ref().unwrap();
+        assert!(ok_second.copied.is_empty());
+        assert_eq!(ok_second.skipped.len(), 2);
     }
 
     #[test]
