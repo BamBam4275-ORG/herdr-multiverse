@@ -521,13 +521,26 @@ argv plus `--wait --timeout 8`; stdout also contains `settled as done`,
 `event=result` `status=done` `state=done`. Its brief/status/result
 inspect steps match `dispatch-real-builder`.
 
+## Intentional divergences from the frozen oracle
+
+A scenario whose `expect` block deliberately no longer matches what the
+frozen Python oracle produces is listed here, with the commit that changed
+the behavior. Its own `description` also says so. Replaying such a
+scenario with `--impl python` (or `--impl both`) fails the named step by
+design. That is not drift. Do not re-record it from the oracle.
+
+| Scenario | Step | Oracle behavior | Current Rust behavior | Changed by |
+| --- | --- | --- | --- | --- |
+| `dispatch-capacity-cap` | 1 | A capped seat whose open-agent count is unreadable (the scripted `agent list` fails) is treated as AT CAP: `skipped seat-a: at cap: open-agent count unreadable ...`, then `chain-fallback` to `seat-b`. | The per-seat cap fails open: `selected seat-a`, `outcome chain-primary`, plus the stderr warning `warning: open-agent count unreadable (Herdr unreachable); per-seat caps unchecked, fleet-wide max_concurrent still enforced`. The failing `agent list` transcript is unchanged, so Rust must still make exactly that one call. A known count at or over the cap still refuses the seat. | 772d42c (task `20261205-builder-3bd922`) |
+
 ## What these scenarios intentionally do not cover
 
 - **#9 concurrent dispatch cap** (two genuinely concurrent `dispatch
-  --yes` processes). Approximated by `dispatch-capacity-cap`, which
-  exercises the same cap-enforcement code path (`accounts.py`'s
-  `_availability` check 5) via a pre-set `seat-state.json` cap and an
-  unreachable herdr reply. A single `dispatch --yes` is covered by
+  --yes` processes). `dispatch-capacity-cap` pre-sets a
+  `seat-state.json` cap and scripts an unreachable herdr reply. Since
+  772d42c it pins the fail-open path for an unreadable count (see
+  "Intentional divergences from the frozen oracle" above), not a cap
+  refusal. A single `dispatch --yes` is covered by
   `dispatch-real-builder` (no `--wait`) and `dispatch-real-wait`
   (`--wait --timeout 8`); see Status. Families #12 start lifecycle and
   #13 stop safety have their own `start-*` / `stop-*` scenarios and are

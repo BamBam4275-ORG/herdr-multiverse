@@ -449,10 +449,35 @@ after verified BRING-UP sets `passdown.state` to `up`, subsequent seeds omit
 recovery. Mail arriving after the snapshot stays in the normal inbox.
 A missing local recovery copy falls back to PASSDOWN; unreadable or invalid
 recovery produces a seed warning to retain the halt and resolve the issue.
-Hub-first manifest resume and opt-in production stack stop/restart remain
-follow-up slices; this slice supplies recovery for the existing start/reseed
-path without clearing the upgrade halt. A successful ordinary down or quota
-wrap retires the local upgrade copy before its next recovery cycle.
+A successful ordinary down or quota wrap retires the local upgrade copy
+before its next recovery cycle.
+
+After the upgrade, bare `multiverse up` automatically detects an active
+upgrade manifest. It validates the recorded project names and paths against
+the current config, then reopens only projects recorded as previously open
+and still configured with `autostart = true`. Projects omitted from prep,
+previously closed projects, and projects with `autostart = false` stay closed.
+The hub starts first and must confirm `passdown.state = up` before other
+projects start, even when config names sort ahead of the hub. Each resumed
+project must explicitly confirm `up`; missing PASSDOWN files or sidecars do
+not count as confirmation.
+
+Resume holds the lifecycle lock and persists `resuming` before opening any
+workspace. A launch failure or confirmation timeout records per-project
+failures in a retryable `failed` manifest and leaves the halt untouched.
+Resolve the failure and rerun bare `up`; already open workspaces are reused.
+An interrupted `resuming` manifest is also retryable. Incomplete prep must be
+retried with `upgrade-prep` before resume. `up --dry-run` previews the recorded
+plan without creating or modifying the lock, manifest, halt, or projects.
+
+Only after every resumed project confirms `up` is the manifest marked
+`consumed`. Resume clears the halt only if prep owned it and its exact
+reason and timestamp still match the prep snapshot. An operator halt, or a
+replacement halt (even with the same reason and a different timestamp), is
+preserved and reported. The consumed manifest remains as a terminal record;
+later bare `up` uses ordinary fleet startup. Explicit `up PROJECT...` keeps
+its ordinary behavior and does not consume the upgrade manifest. Production
+stack stop/restart policy remains a follow-up slice.
 
 ### Quota park
 

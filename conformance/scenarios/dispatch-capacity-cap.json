@@ -1,6 +1,6 @@
 {
   "id": "dispatch-capacity-cap",
-  "description": "`accounts limit <seat> <cap>` writes seat-state.json persistently. Only a CAPPED seat ever triggers the one live `agent list` call `_open_counts` makes (accounts.py: an uncapped seat never reaches it). Card 20261102-b-15ee38: the one scripted call below fails (exit 1), so `default_open_agent_counts` returns None rather than raising — None is read as AT-CAPACITY for a capped seat, not as zero open, the fail-open answer stays only on an uncapped seat. dispatch --dry-run then falls to the next chain entry with the exact 'open-agent count unreadable' wording. Re-recorded from the Python oracle (`conformance/run_scenario.py --impl python --python-repo <frozen checkout>`), which makes this exact `agent list` call too — the transcript used to be empty, which (verified against the oracle, not just this port) was always a latent gap in this fixture rather than evidence the call never happens.",
+  "description": "`accounts limit <seat> <cap>` writes seat-state.json persistently. Only a CAPPED seat ever triggers the one live `agent list` call `_open_counts` makes (accounts.py: an uncapped seat never reaches it). The one scripted call below fails (exit 1), so the open-agent count is unreadable. INTENTIONAL DIVERGENCE from the frozen Python oracle (commit 772d42c, task 20261205-builder-3bd922; see conformance/README.md \"Intentional divergences from the frozen oracle\"): Python (and card 20261102-b-15ee38's earlier port) read None as AT-CAPACITY for a capped seat and fell back to seat-b with 'skipped seat-a: at cap: open-agent count unreadable'. Rust now fails open for the per-seat cap: dispatch --dry-run still selects seat-a (outcome chain-primary) and prints a stderr warning that per-seat caps are unchecked while fleet-wide max_concurrent is still enforced. The failing `agent list` transcript is kept: it was re-recorded from the Python oracle, which makes this exact call too, and Rust must still make exactly that one call. Replaying this scenario with `--impl python` now fails step 1 by design.",
   "dirs": {
     "codex-home-a": {},
     "codex-home-b": {}
@@ -35,10 +35,17 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "account     seat-b   (pool: codex:b)",
-          "outcome     chain-fallback",
+          "account     seat-a   (pool: codex:a)",
+          "outcome     chain-primary",
+          "selected    seat-a"
+        ],
+        "stdout_not_contains": [
           "selected    seat-b",
-          "skipped     seat-a: at cap: open-agent count unreadable (Herdr unreachable), cap is 1"
+          "chain-fallback",
+          "skipped     seat-a"
+        ],
+        "stderr_contains": [
+          "warning: open-agent count unreadable (Herdr unreachable); per-seat caps unchecked, fleet-wide max_concurrent still enforced"
         ]
       }
     }

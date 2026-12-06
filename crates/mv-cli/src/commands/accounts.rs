@@ -795,7 +795,10 @@ impl AccountsSource for LiveConfig {
                     Some(seatstate::SeatOpenCounts { workers, .. }) => {
                         lines.push(format!("{:<18} ⛁ open: {workers}/{cap}", ""))
                     }
-                    None => lines.push(format!("{:<18} ⛁ open: ?/{cap} (Herdr unreachable)", "")),
+                    None => lines.push(format!(
+                        "{:<18} ⛁ open: unknown (cap: {cap}; Herdr unreachable)",
+                        ""
+                    )),
                 }
             }
             if fleet_prefer.len() > 1 {
@@ -1746,10 +1749,8 @@ fn settings_diff(path: &Path, before: Option<&str>, after: &str) -> Vec<String> 
 /// function's own call count from Python's for a conformance scenario
 /// scripting a fixed `agent list` reply. `None` reads as "not capped" when
 /// [`seatstate::get_cap`] also says so, and as "capped but Herdr
-/// unreachable" when it does not — the same fail-closed posture
-/// `commands::dispatch`'s own `seat_from_account`/`live_open_counts` take
-/// for the exact same signal: unreadable reads as at-cap, never as
-/// available.
+/// unreachable" when it does not. Unknown counts display as unknown;
+/// dispatch warns and allows the seat while retaining the fleet-wide limit.
 ///
 /// Card `20261106-b-255666`: the local-liveness gap this doc used to admit
 /// (Python's `_availability` check 6, `accounts.py:1114-1123`) is closed —
@@ -1813,9 +1814,7 @@ pub(crate) fn account_state(
     if let Some(cap) = seatstate::get_cap(state_dir, &account.name) {
         match live_open_count {
             None => {
-                return format!(
-                    "at cap: open-agent count unreadable (Herdr unreachable), cap is {cap}"
-                );
+                return "open: unknown (Herdr unreachable)".to_owned();
             }
             Some(open) if open >= cap => {
                 // Pinned by conformance (`accounts-open-agent-cap`): the
@@ -4797,7 +4796,7 @@ short = "cb"
         let lines = live.list().unwrap();
         assert!(lines
             .iter()
-            .any(|l| l.trim_start() == "⛁ open: ?/2 (Herdr unreachable)"));
+            .any(|l| l.trim_start() == "⛁ open: unknown (cap: 2; Herdr unreachable)"));
     }
 
     /// Card `20261105-fixer-9d070c`: before this task, `account_state` had
@@ -4828,10 +4827,9 @@ short = "cb"
 
     /// The Herdr-unreachable twin of the test above: the STATE column
     /// itself (not just the supplementary "⛁ open:" line) must read
-    /// at-cap, matching `AccountSelector._availability`'s own fail-closed
-    /// posture for a capped seat Herdr cannot be asked about.
+    /// unknown rather than claiming the capped seat is full.
     #[test]
-    fn account_state_reads_at_cap_when_herdr_is_unreachable() {
+    fn account_state_reads_unknown_when_herdr_is_unreachable() {
         let dir = tempfile::tempdir().unwrap();
         let live = two_codex_pools_live_config(dir.path());
         seatstate::set_cap(dir.path(), "codex-a", Some(2)).unwrap();
@@ -4845,10 +4843,7 @@ short = "cb"
             None,
             &selector::HttpLocalLivenessProbe,
         );
-        assert_eq!(
-            state,
-            "at cap: open-agent count unreadable (Herdr unreachable), cap is 2"
-        );
+        assert_eq!(state, "open: unknown (Herdr unreachable)");
     }
 
     /// A scripted [`selector::LocalLivenessProbe`] — card `20261106-b-255666`

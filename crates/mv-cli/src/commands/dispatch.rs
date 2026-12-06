@@ -1093,8 +1093,7 @@ impl engine_dispatch::HaltQuery for RealHalt<'_> {
 /// around to reclaim. `None` (Herdr unreadable) reads as "every pane is
 /// live": [`breaker::with_active_trial`]'s own doc comment requires a
 /// liveness-check failure to fail open rather than silently expiring a
-/// trial on a flaky call, the same fail-safe direction `live_open_counts`
-/// already takes for seat caps.
+/// trial on a flaky call.
 fn live_pane_ids() -> Option<HashSet<String>> {
     let mut herdr = runner::ProcessHerdr;
     let result = herdr
@@ -1455,9 +1454,9 @@ fn is_task_pane_still_open(
 /// `agent_status` — [`fleet_open_counts`]'s sole source of truth for
 /// [`is_task_pane_still_open`]. `None` means Herdr could not be asked at
 /// all (spawn failure or a non-`ok` reply) or its reply had no usable
-/// `agents` listing, the same fail-closed posture [`live_open_counts`]
-/// already takes for the per-seat cap; callers must never read that as
-/// "every pane is gone".
+/// `agents` listing; the fleet count stays conservative, so callers must
+/// never read that as "every pane is gone". Per-seat caps fail open with
+/// a warning in [`live_open_counts`].
 ///
 /// `pub(super)`, like [`fleet_open_counts`]/[`is_nexus_role`] above, so
 /// `commands::council` can retry its own conservative `fleet_open_counts`
@@ -1490,9 +1489,8 @@ fn live_agent_listing() -> Option<CommandResult> {
 /// [`fleet_open_counts`], the opposite of "an unknown never frees a slot"
 /// (card `20261117-b-d49eb3`). An `agents` array that is present but empty
 /// is a genuine "nobody live" answer and still folds to `Some(empty)`.
-/// [`live_agent_statuses`] alone calls this; [`live_open_counts`]'s own
-/// `agent_status_by_name` call keeps its existing Python-parity fold to an
-/// empty map on a missing `agents` field unchanged.
+/// Both the fleet and per-seat counts use this validation before folding
+/// a listing, so a missing `agents` field stays unknown.
 fn checked_agent_statuses(result: &CommandResult) -> Option<HashMap<String, String>> {
     result
         .payload
@@ -1726,14 +1724,27 @@ fn grace_open_counts(
 }
 
 /// One live `agent list` call, folded into per-seat open counts —
-/// Python's `default_open_agent_counts` (`accounts.py:864-886`): `None`
-/// when Herdr could not be asked at all (card `20260927-b-8b6e34`: that
-/// must read as "at cap" for a capped seat, never as zero open), `Some`
-/// otherwise, even if no seat in it is actually open. [`grace_open_counts`]
+/// `None` when Herdr could not be asked or its listing is malformed,
+/// allowing a capped seat with a visible warning rather than claiming it
+/// is full; `Some` otherwise, even if no seat is open. [`grace_open_counts`]
 /// is folded in here so every caller sees the post-start grace window
 /// without having to ask for it separately.
 fn live_open_counts(config: &Config) -> Option<HashMap<String, u32>> {
-    Some(open_counts_from_listing(config, &live_agent_listing()?))
+    let counts = live_agent_listing().and_then(|result| {
+        checked_agent_statuses(&result)?;
+        Some(open_counts_from_listing(config, &result))
+    });
+    if counts.is_none() {
+        warn_unknown_seat_count();
+    }
+    counts
+}
+
+fn warn_unknown_seat_count() {
+    eprintln!(
+        "warning: open-agent count unreadable (Herdr unreachable); \
+         per-seat caps unchecked, fleet-wide max_concurrent still enforced"
+    );
 }
 
 /// [`live_open_counts`]'s fold of an already-fetched `agent list` reply.
@@ -4613,7 +4624,7 @@ impl DispatchStore for RealDispatchStore {
 
     /// Finding 5's fresh recheck: current fleet/project capacity, then —
     /// only for a capped seat — a fresh live open-count probe for that one
-    /// seat, failing closed (at-cap) when Herdr cannot be asked. Also runs
+    /// seat, warning and failing open when Herdr cannot be asked. Also runs
     /// the pre-admission fleet-wide reconcile/reclaim pass first (Python
     /// `cli.py:3452-3543`), unless `--no-reconcile` was given.
     ///
@@ -4716,21 +4727,20 @@ impl DispatchStore for RealDispatchStore {
             mv_engine::seatstate::get_cap(&self.config_dir, &self.account.name),
         );
         if let Some(cap) = cap {
-            let open_now = match listing
+            let open_now = listing
                 .as_ref()
+                .filter(|_| live_statuses.is_some())
                 .map(|result| open_counts_from_listing(&self.config, result))
-            {
-                Some(counts) => counts.get(&self.account.short).copied().unwrap_or(0),
-                // Herdr unreadable reads as at-cap, the same fail-closed
-                // posture `seat_from_account` already takes at plan time.
-                None => cap,
-            };
-            if open_now >= cap {
+                .map(|counts| counts.get(&self.account.short).copied().unwrap_or(0));
+            if let Some(open_now) = open_now.filter(|open| *open >= cap) {
                 self.admission_seat_full = Some((open_now, cap));
                 return Err(RunnerError::Refused(format!(
                     "seat {:?} is now at its open-agent cap ({open_now}/{cap} open)",
                     self.account.name
                 )));
+            }
+            if open_now.is_none() {
+                warn_unknown_seat_count();
             }
         }
         Ok(())

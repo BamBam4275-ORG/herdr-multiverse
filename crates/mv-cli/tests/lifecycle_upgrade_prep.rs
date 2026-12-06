@@ -293,6 +293,387 @@ fn cli_with_herdr(sandbox: &Sandbox, herdr_bin: &Path, args: &[&str]) -> Output 
         .expect("run built multiverse binary with wrapper")
 }
 
+/// Observe launch order and simulate BRING-UP acknowledgements after the real
+/// fake-Herdr accepts each seed prompt. The confirmation list can change on retry.
+fn write_resume_wrapper(sandbox: &Sandbox, confirm: &[&Path]) -> (PathBuf, PathBuf, PathBuf) {
+    let wrapper = sandbox.root.join("resume-herdr.sh");
+    let events = sandbox.root.join("resume-events.jsonl");
+    let confirmations = sandbox.root.join("resume-confirmations.json");
+    fs::write(&confirmations, serde_json::to_vec(confirm).unwrap()).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+exec python3 - "$@" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+manifest = Path({manifest})
+halt = Path({halt})
+events = Path({events})
+if args[:2] == ['workspace', 'create']:
+    name = args[args.index('--label') + 1]
+    snapshot = json.loads(manifest.read_text())
+    with events.open('a') as log:
+        log.write(json.dumps(dict(project=name, state=snapshot['state'],
+                                  halt=halt.exists())) + '\n')
+    if name == os.environ.get('MV_RESUME_FAIL_CREATE'):
+        sys.exit(1)
+result = subprocess.run([{real}] + args)
+if result.returncode == 0 and args[:2] == ['agent', 'prompt']:
+    name = args[3] if args[2] == '--' else args[2]
+    state = json.loads(Path({fake_state}).read_text())
+    cwd = next((a.get('cwd') for a in state['agents'] if a['name'] == name), None)
+    if not cwd:
+        cwd = next((p.get('cwd') for p in state['panes'] if p.get('label') == name), None)
+    if cwd in json.loads(Path({confirmations}).read_text()):
+        Path(cwd, '.multiverse/passdown.state').write_text('up\n')
+sys.exit(result.returncode)
+PY
+"#,
+        manifest =
+            serde_json::to_string(&manifest_store::manifest_path(&state_dir(sandbox))).unwrap(),
+        halt = serde_json::to_string(&halt_file(sandbox)).unwrap(),
+        events = serde_json::to_string(&events).unwrap(),
+        real = serde_json::to_string(&fake_herdr_bin(sandbox)).unwrap(),
+        fake_state = serde_json::to_string(&fake_state_path(sandbox)).unwrap(),
+        confirmations = serde_json::to_string(&confirmations).unwrap(),
+    );
+    fs::write(&wrapper, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    (wrapper, events, confirmations)
+}
+
+fn prepare_for_resume(sandbox: &Sandbox, names: &[&str], paths: &[&Path]) -> Vec<(String, String)> {
+    sandbox.herdr(&["workspace", "close", "w52"]);
+    let mut start = vec!["start"];
+    start.extend_from_slice(names);
+    assert_code(&sandbox.cli(&start), 0);
+    let workspaces = names
+        .iter()
+        .map(|name| (name.to_string(), workspace_id_for(sandbox, name)))
+        .collect();
+    let wrapper = write_observing_herdr_wrapper(
+        sandbox,
+        "resume-prep.sh",
+        &sandbox.root.join("resume-prep.log"),
+        paths,
+    );
+    let mut prep = vec!["upgrade-prep", "--timeout", "5"];
+    prep.extend_from_slice(names);
+    assert_code(&cli_with_herdr(sandbox, &wrapper, &prep), 0);
+    workspaces
+}
+
+fn resume_events(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn upgrade_resume_bare_up_opens_only_recorded_autostart_projects_hub_first() {
+    let sandbox = Sandbox::new();
+    let extra = configure_fleet(
+        &sandbox,
+        &["alpha", HUB_PROJECT_NAME, "zebra", "omitted", "closed"],
+    );
+    let alpha = &extra[0].1;
+    let hub = &extra[1].1;
+    let zebra = &extra[2].1;
+    let workspaces = prepare_for_resume(
+        &sandbox,
+        &["alpha", HUB_PROJECT_NAME, "zebra"],
+        &[alpha, hub, zebra],
+    );
+    // A selected, already-wrapped project that was closed before prep is
+    // recorded but must not be reopened. Exercise prep's real snapshot path.
+    let closed = &extra[4].1;
+    fs::create_dir_all(closed.join(".multiverse")).unwrap();
+    fs::write(closed.join(".multiverse/PASSDOWN.md"), "Already down\n").unwrap();
+    fs::write(closed.join(".multiverse/passdown.state"), "wrapped\n").unwrap();
+    assert_code(
+        &sandbox.cli(&[
+            "upgrade-prep",
+            "alpha",
+            HUB_PROJECT_NAME,
+            "zebra",
+            "closed",
+            "--timeout",
+            "1",
+        ]),
+        0,
+    );
+    // Config changes must not turn resume back into start --all. Even a
+    // previously open project is skipped if autostart has since been disabled.
+    let config_path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        config.replace("[projects.zebra]", "[projects.zebra]\nautostart = false"),
+    )
+    .unwrap();
+    let (wrapper, events, _) = write_resume_wrapper(&sandbox, &[alpha, hub]);
+    let before = sandbox.snapshot();
+    let preview = cli_with_herdr(&sandbox, &wrapper, &["up", "--dry-run"]);
+    assert_code(&preview, 0);
+    assert!(stdout(&preview).contains("would start: multiverse, alpha"));
+    assert_eq!(sandbox.snapshot(), before, "dry-run writes nothing");
+
+    let output = cli_with_herdr(&sandbox, &wrapper, &["up", "--timeout", "1"]);
+    assert_code(&output, 0);
+    let events = resume_events(&events);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e["project"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [HUB_PROJECT_NAME, "alpha"]
+    );
+    assert!(events
+        .iter()
+        .all(|e| e["halt"] == true && e["state"] == "resuming"));
+    assert!(workspace_is_open(&sandbox, HUB_PROJECT_NAME));
+    assert!(workspace_is_open(&sandbox, "alpha"));
+    for name in ["zebra", "omitted", "closed", "sandbox", "recipient"] {
+        assert!(!workspace_is_open(&sandbox, name), "must not open {name}");
+    }
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(manifest.state, ManifestState::Consumed);
+    assert_eq!(manifest.projects[0].passdown.state, PassdownState::Up);
+    assert!(!halt_file(&sandbox).exists());
+    // A consumed manifest no longer constrains ordinary startup.
+    let ordinary = sandbox.cli(&["up", "--dry-run"]);
+    assert_code(&ordinary, 0);
+    assert!(stdout(&ordinary).contains("omitted"));
+    let prep = fs::read_to_string(sandbox.root.join("resume-prep.log")).unwrap();
+    let closes: Vec<_> = prep
+        .lines()
+        .filter(|line| line.starts_with("close|"))
+        .collect();
+    assert_eq!(closes.len(), 3);
+    let hub_ws = &workspaces
+        .iter()
+        .find(|(name, _)| name == HUB_PROJECT_NAME)
+        .unwrap()
+        .1;
+    assert_eq!(closes.last().unwrap(), &format!("close|ws={hub_ws}"));
+}
+
+#[test]
+fn upgrade_resume_hub_timeout_blocks_other_starts_and_interrupted_resume_retries() {
+    let sandbox = Sandbox::new();
+    let extra = configure_fleet(&sandbox, &["alpha", HUB_PROJECT_NAME]);
+    let alpha = &extra[0].1;
+    let hub = &extra[1].1;
+    prepare_for_resume(&sandbox, &["alpha", HUB_PROJECT_NAME], &[alpha, hub]);
+    let halt = fs::read(halt_file(&sandbox)).unwrap();
+    let (wrapper, events, _) = write_resume_wrapper(&sandbox, &[alpha]);
+    assert_code(
+        &cli_with_herdr(&sandbox, &wrapper, &["up", "--timeout", "0.01"]),
+        1,
+    );
+    assert_eq!(fs::read(halt_file(&sandbox)).unwrap(), halt);
+    assert!(!workspace_is_open(&sandbox, "alpha"));
+    assert_eq!(resume_events(&events).len(), 1);
+    assert_eq!(resume_events(&events)[0]["project"], HUB_PROJECT_NAME);
+    // Simulate a Nexus finishing after the CLI timed out, and a CLI process
+    // interrupted while the manifest still said resuming.
+    fs::write(hub.join(".multiverse/passdown.state"), "up\n").unwrap();
+    let mut manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    manifest.state = ManifestState::Resuming;
+    manifest_store::save(&state_dir(&sandbox), &manifest).unwrap();
+    assert_code(
+        &cli_with_herdr(&sandbox, &wrapper, &["up", "--timeout", "1"]),
+        0,
+    );
+    assert_eq!(resume_events(&events).len(), 2);
+    assert!(!halt_file(&sandbox).exists());
+}
+
+#[test]
+fn upgrade_resume_invalid_manifest_or_config_refuses_before_any_writes() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    prepare_for_resume(&sandbox, &["sandbox"], &[&sandbox.project]);
+    let path = manifest_store::manifest_path(&state_dir(&sandbox));
+    let original = fs::read(&path).unwrap();
+    let original_manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    let explicit = sandbox.cli(&["up", "sandbox", "--dry-run"]);
+    assert_code(&explicit, 0);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    for defect in [
+        "corrupt",
+        "project-path",
+        "config-path",
+        "preparing",
+        "failed-prep",
+    ] {
+        let mut manifest = original_manifest.clone();
+        match defect {
+            "corrupt" => fs::write(&path, b"{broken manifest").unwrap(),
+            "project-path" => {
+                manifest.projects[0].path = sandbox.recipient.to_string_lossy().into_owned();
+                manifest_store::save(&state_dir(&sandbox), &manifest).unwrap();
+            }
+            "config-path" => {
+                manifest.config_path = sandbox
+                    .root
+                    .join("other-config.toml")
+                    .to_string_lossy()
+                    .into_owned();
+                manifest_store::save(&state_dir(&sandbox), &manifest).unwrap();
+            }
+            "preparing" => {
+                manifest.state = ManifestState::Preparing;
+                manifest_store::save(&state_dir(&sandbox), &manifest).unwrap();
+            }
+            "failed-prep" => {
+                manifest.state = ManifestState::Failed;
+                manifest.projects[0].failure = Some("busy agent prevented close".to_string());
+                manifest_store::save(&state_dir(&sandbox), &manifest).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = sandbox.snapshot();
+        for args in [vec!["up", "--timeout", "0.01"], vec!["up", "--dry-run"]] {
+            assert_code(&sandbox.cli(&args), 1);
+            assert_eq!(
+                sandbox.snapshot(),
+                before,
+                "must refuse {defect} without writes"
+            );
+        }
+    }
+}
+
+#[test]
+fn upgrade_resume_partial_failure_keeps_halt_and_retries_without_duplicate_workspaces() {
+    let sandbox = Sandbox::new();
+    let extra = configure_fleet(&sandbox, &["alpha", HUB_PROJECT_NAME]);
+    let alpha = &extra[0].1;
+    let hub = &extra[1].1;
+    prepare_for_resume(&sandbox, &["alpha", HUB_PROJECT_NAME], &[alpha, hub]);
+    let original_halt = fs::read(halt_file(&sandbox)).unwrap();
+    let (wrapper, events, _) = write_resume_wrapper(&sandbox, &[alpha, hub]);
+    let failed = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("HERDR_BIN_PATH", &wrapper)
+        .env("MV_RESUME_FAIL_CREATE", "alpha")
+        .args(["up", "--timeout", "0.01"])
+        .output()
+        .unwrap();
+    assert_code(&failed, 1);
+    assert_eq!(fs::read(halt_file(&sandbox)).unwrap(), original_halt);
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(manifest.state, ManifestState::Failed);
+    assert!(manifest
+        .projects
+        .iter()
+        .find(|p| p.name == "alpha")
+        .unwrap()
+        .failure
+        .is_some());
+    assert_eq!(
+        manifest
+            .projects
+            .iter()
+            .find(|p| p.hub)
+            .unwrap()
+            .passdown
+            .state,
+        PassdownState::Up
+    );
+    let hub_ws = workspace_id_for(&sandbox, HUB_PROJECT_NAME);
+    assert_code(
+        &cli_with_herdr(&sandbox, &wrapper, &["up", "--timeout", "1"]),
+        0,
+    );
+    assert_eq!(workspace_id_for(&sandbox, HUB_PROJECT_NAME), hub_ws);
+    assert_eq!(
+        resume_events(&events)
+            .iter()
+            .filter(|e| e["project"] == HUB_PROJECT_NAME)
+            .count(),
+        1
+    );
+    assert_eq!(
+        manifest_store::load(&state_dir(&sandbox))
+            .unwrap()
+            .unwrap()
+            .state,
+        ManifestState::Consumed
+    );
+    assert!(!halt_file(&sandbox).exists());
+}
+
+#[test]
+fn upgrade_resume_requires_explicit_up_even_when_passdown_is_missing() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    prepare_for_resume(&sandbox, &["sandbox"], &[&sandbox.project]);
+    fs::remove_file(sandbox.project.join(".multiverse/PASSDOWN.md")).unwrap();
+    let halt = fs::read(halt_file(&sandbox)).unwrap();
+    let output = sandbox.cli(&["up", "--timeout", "0.01"]);
+    assert_code(&output, 1);
+    assert_eq!(fs::read(halt_file(&sandbox)).unwrap(), halt);
+    assert_eq!(
+        manifest_store::load(&state_dir(&sandbox))
+            .unwrap()
+            .unwrap()
+            .state,
+        ManifestState::Failed
+    );
+}
+
+#[test]
+fn upgrade_resume_preserves_operator_and_replacement_halts() {
+    for replacement in [
+        None,
+        Some("maintenance"),
+        Some("fleet upgrade-prep: operator requested"),
+    ] {
+        let sandbox = Sandbox::new();
+        configure_fleet(&sandbox, &[]);
+        if replacement.is_none() {
+            assert_code(
+                &sandbox.cli(&["halt", "on", "--reason", "operator maintenance"]),
+                0,
+            );
+        }
+        prepare_for_resume(&sandbox, &["sandbox"], &[&sandbox.project]);
+        if let Some(reason) = replacement {
+            // Same reason, different timestamp is still a replacement halt.
+            fs::write(
+                halt_file(&sandbox),
+                serde_json::to_vec(&serde_json::json!({
+                    "reason": reason, "since": "2020-01-01T00:00:00Z"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let halt = fs::read(halt_file(&sandbox)).unwrap();
+        let (wrapper, _, _) = write_resume_wrapper(&sandbox, &[&sandbox.project]);
+        assert_code(
+            &cli_with_herdr(&sandbox, &wrapper, &["up", "--timeout", "1"]),
+            0,
+        );
+        assert_eq!(fs::read(halt_file(&sandbox)).unwrap(), halt);
+        assert_eq!(
+            manifest_store::load(&state_dir(&sandbox))
+                .unwrap()
+                .unwrap()
+                .state,
+            ManifestState::Consumed
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // 1. Dry run is strictly write-free (both `upgrade-prep` and `down --for-upgrade`).
 // ---------------------------------------------------------------------

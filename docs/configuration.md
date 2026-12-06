@@ -89,7 +89,9 @@ intended fleet-wide schema:
   counts worker panes only, so a Nexus pane never eats a shared seat's
   worker capacity, and the fleet-wide `max_concurrent` check excludes
   Nexus panes entirely. `multiverse accounts` reports both counts on a
-  capped seat: `workers N/cap, nexus M/nexus_slots`. An explicitly written
+  capped seat: `workers N/cap, nexus M/nexus_slots`. If Herdr cannot supply
+  the count, it shows `open: unknown`; dispatch warns and allows the seat
+  while still enforcing fleet-wide `max_concurrent`. An explicitly written
   `vendor` must be one of `claude`, `codex`, `grok`, `chatgpt`, `antigravity`, `local` —
   anything else, including a mis-cased spelling, is a load-time config
   error (exit code 3) that names the bad value and suggests the closest

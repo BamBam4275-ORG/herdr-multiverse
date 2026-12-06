@@ -1229,7 +1229,7 @@ fn wait_for_seat_on_a_seat_that_stays_full_refuses_saying_how_long_it_waited() {
 /// A `HERDR_BIN_PATH` wrapper around the sandbox's fake-herdr whose first
 /// `agent list` made while `dispatch.lock` is held — admission's own
 /// seat-cap recheck, under `--no-reconcile` — fails, so admission reads
-/// the selected capped seat as full (fail-closed) while every unlocked
+/// the selected capped seat's count as unknown while every unlocked
 /// read, selection's included, still sees it free. Every other call runs
 /// the real fake-herdr unchanged.
 fn herdr_unreadable_at_first_admission(sandbox: &Sandbox) -> PathBuf {
@@ -1266,14 +1266,10 @@ fn herdr_unreadable_at_first_admission(sandbox: &Sandbox) -> PathBuf {
     script
 }
 
-/// Card `20261123-b-2aea97`: the admission pin is load-bearing when the
-/// live count re-selection reads lags what admission saw. Here admission
-/// could not read Herdr and so treated the capped seat as full, while the
-/// unlocked re-read still shows it free: pinned, re-selection falls
-/// through to the next seat; unpinned, it would pick the same seat again
-/// and admit it on the second (readable) recheck.
+/// An unreadable count at admission must keep the selected seat and warn,
+/// rather than treating an unknown as a full seat and falling through.
 #[test]
-fn a_seat_admission_found_full_stays_pinned_when_the_live_count_lags() {
+fn an_unreadable_seat_count_at_admission_warns_and_keeps_the_selected_seat() {
     let sandbox = Sandbox::new();
     enable_fallback_chain(&sandbox);
     assert_code(&sandbox.cli(&["accounts", "limit", "test-seat", "1"]), 0);
@@ -1301,14 +1297,16 @@ fn a_seat_admission_found_full_stays_pinned_when_the_live_count_lags() {
         "admission's recheck must have hit the failing list, or this proves nothing"
     );
     let text = stdout(&output);
+    assert!(!text.contains("reached its open-agent cap"), "{text}");
+    assert!(text.contains("Dispatched scout on test-seat"), "{text}");
+    let diagnostic = stderr(&output);
     assert!(
-        text.contains("reached its open-agent cap before admission (1/1 open)"),
-        "{text}"
+        diagnostic.contains("warning: open-agent count unreadable"),
+        "{diagnostic}"
     );
-    assert!(text.contains("Dispatched scout on fallback-seat"), "{text}");
     let log = fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap();
-    assert!(!log.contains("account=test-seat"), "{log}");
-    assert!(log.contains("account=fallback-seat"), "{log}");
+    assert!(log.contains("account=test-seat"), "{log}");
+    assert!(!log.contains("account=fallback-seat"), "{log}");
 }
 
 #[test]

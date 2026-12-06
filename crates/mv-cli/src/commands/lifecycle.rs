@@ -22,7 +22,11 @@
 //! with no open workspace is skipped with a warning unless it is already
 //! wrapped — `down` never starts an agent as a side effect of itself.
 //!
-//! `up`: `start` every targeted project in-process (so a pending PASSDOWN
+//! Bare `up` detects an active upgrade manifest and resumes its previously
+//! open, autostart-enabled projects hub-first, requiring explicit `up`
+//! acknowledgements before consuming it and clearing the original prep halt.
+//! Without an active manifest (or with explicit project names), `up` starts
+//! every targeted project in-process (so a pending PASSDOWN
 //! is resumed exactly the way an ordinary `start`/`--reseed` already
 //! would, once Lane A's seed hook lands), then wait on whichever of those
 //! projects were pending or wrapped *before* this call until their
@@ -1638,7 +1642,225 @@ fn clears_our_halt(state: &HaltState) -> bool {
             .is_some_and(|reason| reason.starts_with(HALT_REASON_PREFIX))
 }
 
-/// `multiverse up`'s command handler: snapshot which selected projects
+/// The existing start seam preserves explicit project order. Manifest resume
+/// always names its targets; using `--all` would reopen omitted projects.
+fn start_projects(config_path: &Path, names: &[String], all: bool) -> Result<(), Failure> {
+    let mut argv = vec!["multiverse".to_string(), "start".to_string()];
+    if all {
+        argv.push("--all".to_string());
+    } else {
+        argv.extend_from_slice(names);
+    }
+    argv.extend([
+        "--config".to_string(),
+        config_path.to_string_lossy().into_owned(),
+    ]);
+    let top = crate::args::command()
+        .try_get_matches_from(argv)
+        .map_err(|error| {
+            Failure::Operation(format!(
+                "internal: could not build a start invocation: {error}"
+            ))
+        })?;
+    super::start::run(top.subcommand_matches("start").expect("start invocation"))
+}
+
+fn load_resume_manifest(
+    config_path: &Path,
+    config: &Config,
+    state_dir: &Path,
+) -> Result<Option<LifecycleManifest>, Failure> {
+    let Some(manifest) = manifest_store::load(state_dir).map_err(|err| {
+        Failure::Operation(format!(
+            "cannot resume upgrade: incompatible or corrupt lifecycle manifest: {err}"
+        ))
+    })?
+    else {
+        return Ok(None);
+    };
+    if manifest.state.is_terminal() {
+        return Ok(None);
+    }
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| absolute_path(path));
+    if resolved(Path::new(&manifest.config_path)) != resolved(config_path) {
+        return Err(Failure::Operation(
+            "cannot resume upgrade: manifest belongs to a different config".to_string(),
+        ));
+    }
+    let paths: BTreeMap<String, &Path> = config
+        .projects
+        .values()
+        .filter_map(|project| project_path(project).map(|path| (project.name.clone(), path)))
+        .collect();
+    manifest
+        .verify_project_paths(&paths)
+        .map_err(|err| Failure::Operation(format!("cannot resume upgrade: {err}")))?;
+    // Failed prep and failed resume share a wire state. Resume failures are
+    // explicitly tagged; unfinished prep must never be consumed by `up`.
+    if manifest.state == ManifestState::Preparing
+        || manifest.projects.iter().any(|project| {
+            project
+                .failure
+                .as_deref()
+                .is_some_and(|failure| !failure.starts_with("resume: "))
+                || !project.rescue_conflicts.is_empty()
+                || project
+                    .rescue_reports
+                    .iter()
+                    .any(|report| report.error.is_some())
+                || (project.was_open
+                    && !matches!(
+                        project.passdown.state,
+                        PassdownState::Wrapped | PassdownState::Up
+                    ))
+        })
+    {
+        return Err(Failure::Operation(
+            "upgrade prep is incomplete; rerun `multiverse upgrade-prep` before `up`".to_string(),
+        ));
+    }
+    Ok(Some(manifest))
+}
+
+/// Halt's stable wire format has no owner-token field. Its exact reason and
+/// creation timestamp bind it to prep without changing that shared format.
+fn clears_upgrade_halt(manifest: &LifecycleManifest, halt: &HaltState) -> bool {
+    manifest.fleet.halt_owned_by_prep
+        && halt.halted
+        && halt.reason == manifest.fleet.halt_reason
+        && halt.at.as_deref() == Some(manifest.created_at.as_str())
+}
+
+fn save_resume_manifest(state_dir: &Path, manifest: &mut LifecycleManifest) -> Result<(), Failure> {
+    manifest.updated_at = Some(utc_timestamp());
+    manifest_store::save(state_dir, manifest).map_err(|err| {
+        Failure::Operation(format!("could not persist upgrade resume manifest: {err}"))
+    })
+}
+
+fn run_upgrade_resume(
+    config_path: &Path,
+    config: &Config,
+    state_dir: &Path,
+    mut manifest: LifecycleManifest,
+    timeout: Duration,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let mut targets = Vec::new();
+    for (idx, project) in manifest.projects.iter().enumerate() {
+        if !project.was_open {
+            println!("  {} skipped — not open before prep", project.name);
+        } else if !config.projects[&project.name].autostart {
+            println!("  {} skipped — autostart = false", project.name);
+        } else {
+            targets.push(idx);
+        }
+    }
+    targets.sort_by_key(|&idx| {
+        let project = &manifest.projects[idx];
+        (!project.hub, project.name.clone())
+    });
+    if dry_run {
+        let names: Vec<_> = targets
+            .iter()
+            .map(|&idx| manifest.projects[idx].name.as_str())
+            .collect();
+        println!("would start: {}", names.join(", "));
+        for name in names {
+            println!("  {name:<LABEL_WIDTH$}would wait for passdown.state = up");
+        }
+        if clears_upgrade_halt(&manifest, &read_halt_state(state_dir)) {
+            println!("would clear prep-owned fleet halt after all bring-up confirmations");
+        }
+        return Ok(());
+    }
+
+    manifest.state = ManifestState::Resuming;
+    for project in &mut manifest.projects {
+        project.failure = None;
+    }
+    save_resume_manifest(state_dir, &mut manifest)?;
+    println!(
+        "manifest: {} (state: resuming)",
+        manifest_store::manifest_path(state_dir).display()
+    );
+
+    for idx in targets {
+        let project = &manifest.projects[idx];
+        let name = project.name.clone();
+        let path = PathBuf::from(&project.path);
+        let is_hub = project.hub;
+        let failure = match start_projects(config_path, std::slice::from_ref(&name), false) {
+            Err(error) => Some(format!("resume: start failed: {error}")),
+            Ok(())
+                if wait_until(
+                    &path,
+                    |path| sidecar_value(path).as_deref() == Some("up"),
+                    timeout,
+                    WRAP_POLL,
+                ) =>
+            {
+                None
+            }
+            Ok(()) => Some(format!(
+                "resume: TIMEOUT — bring-up was not confirmed within {}",
+                describe_timeout(timeout)
+            )),
+        };
+        if let Some(failure) = failure {
+            println!("  {name:<LABEL_WIDTH$}{failure}");
+            manifest.projects[idx].failure = Some(failure);
+        } else {
+            println!("  {name:<LABEL_WIDTH$}up");
+            manifest.projects[idx].passdown.state = PassdownState::Up;
+        }
+        save_resume_manifest(state_dir, &mut manifest)?;
+        // The hub must be available before any project is reopened. Other
+        // project failures do not prevent independent projects from resuming.
+        if is_hub && manifest.projects[idx].failure.is_some() {
+            break;
+        }
+    }
+    if manifest
+        .projects
+        .iter()
+        .any(|project| project.failure.is_some())
+    {
+        manifest.state = ManifestState::Failed;
+        save_resume_manifest(state_dir, &mut manifest)?;
+        println!("Upgrade resume incomplete. Halt and manifest retained; resolve failures and rerun `multiverse up`.");
+        return Err(Failure::Reported(ERROR));
+    }
+
+    // Commit the terminal record before removing the halt: a failed save
+    // must never release dispatch. A clear failure remains retryable too.
+    manifest.state = ManifestState::Consumed;
+    save_resume_manifest(state_dir, &mut manifest)?;
+    let halt = read_halt_state(state_dir);
+    if clears_upgrade_halt(&manifest, &halt) {
+        if let Err(error) = clear_halt_state(state_dir) {
+            manifest.state = ManifestState::Failed;
+            save_resume_manifest(state_dir, &mut manifest)?;
+            return Err(Failure::Operation(format!(
+                "could not clear prep-owned halt: {error}"
+            )));
+        }
+        println!("prep-owned fleet halt cleared.");
+    } else if halt.halted {
+        println!(
+            "fleet halt preserved — not the original prep-owned halt: {}",
+            halt.reason.as_deref().unwrap_or("halted")
+        );
+    }
+    println!(
+        "manifest: {} (state: consumed)",
+        manifest_store::manifest_path(state_dir).display()
+    );
+    Ok(())
+}
+
+/// `multiverse up`'s command handler: bare `up` first tries the upgrade
+/// manifest's hub-first resume. Otherwise snapshot which selected projects
 /// have a pending PASSDOWN, `start` every selected project in-process,
 /// wait on only those pending/wrapped projects to confirm bring-up, then
 /// clear the fleet halt if it is still the one `down` wrote
@@ -1650,9 +1872,40 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
         .get_many::<String>("projects")
         .map(|values| values.cloned().collect())
         .unwrap_or_default();
-    let selected = select_projects(&config, &requested)?;
     let timeout = parse_timeout(args, "up-timeout")?;
     let dry_run = args.get_flag("dry-run");
+    if requested.is_empty() {
+        if let Some(manifest) = load_resume_manifest(&config_path, &config, &state_dir)? {
+            if dry_run {
+                return run_upgrade_resume(
+                    &config_path,
+                    &config,
+                    &state_dir,
+                    manifest,
+                    timeout,
+                    true,
+                );
+            }
+            let _lock = manifest_store::acquire_lock(&state_dir).map_err(|err| {
+                Failure::Operation(format!("could not lock upgrade resume: {err}"))
+            })?;
+            // Re-read after acquiring the lifecycle lock; a concurrent resume
+            // may already have consumed it. Never fall through to start --all.
+            if let Some(manifest) = load_resume_manifest(&config_path, &config, &state_dir)? {
+                return run_upgrade_resume(
+                    &config_path,
+                    &config,
+                    &state_dir,
+                    manifest,
+                    timeout,
+                    false,
+                );
+            }
+            println!("Upgrade manifest already consumed by another lifecycle invocation.");
+            return Ok(());
+        }
+    }
+    let selected = select_projects(&config, &requested)?;
 
     // Snapshot *before* `start` runs — design §4: "wait only on projects
     // that were pending or wrapped at the start of this invocation."
@@ -1689,27 +1942,7 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
     // `multiverse` process (design §6 Lane B / §1 step 2). Threading the
     // same `--config` through keeps this call resolving the identical
     // config file `up` itself just loaded.
-    let mut argv: Vec<String> = vec!["multiverse".into(), "start".into()];
-    if requested.is_empty() {
-        argv.push("--all".into());
-    } else {
-        argv.extend(requested.iter().cloned());
-    }
-    if let Some(config_arg) = args.get_one::<String>("config") {
-        argv.push("--config".into());
-        argv.push(config_arg.clone());
-    }
-    let top = crate::args::command()
-        .try_get_matches_from(&argv)
-        .map_err(|error| {
-            Failure::Operation(format!(
-                "internal: could not build a start invocation: {error}"
-            ))
-        })?;
-    let start_args = top
-        .subcommand_matches("start")
-        .expect("argv above always names the start subcommand");
-    super::start::run(start_args)?;
+    start_projects(&config_path, &requested, requested.is_empty())?;
 
     let mut problems: Vec<String> = Vec::new();
     for (name, path) in &pending {

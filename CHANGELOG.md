@@ -9,6 +9,30 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-06
+
+### Changed
+
+- Lifecycle: bare `up` resumes the upgrade manifest's previously open,
+  autostart-enabled projects hub-first, requires explicit bring-up confirmations,
+  retains failed attempts for retry, and clears only the original prep-owned halt.
+
+### Fixed
+
+- Seats: an unreadable Herdr open-agent count now shows `open: unknown` in
+  `accounts`; dispatch warns and allows selection and admission instead of
+  treating the seat as at cap, while retaining fleet-wide `max_concurrent`.
+- Dispatch: recognize Antigravity CLI 1.5.25's `> Auto mode:` idle composer
+  so ready agents receive their brief without a not-ready timeout, while
+  continuing to refuse trust and permission dialogs.
+- Antigravity readiness recognizes the single-line `> Auto mode` idle composer,
+  including a trailing hint, while preserving dialog checks and the one-retry
+  brief delivery limit.
+- Conformance: `dispatch-capacity-cap` now expects dispatch to select a
+  capped seat with an unreadable open-agent count, with a stderr warning,
+  matching the fail-open behavior from 772d42c. `conformance/README.md`
+  records it as an intentional divergence from the frozen Python oracle.
+
 ## [0.1.28] - 2026-12-05
 
 ### Added

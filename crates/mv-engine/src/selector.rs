@@ -68,7 +68,8 @@ pub struct Seat {
     /// `seatstate.get_cap(name)`; `None` means uncapped.
     pub cap: Option<u32>,
     /// Live open-agent count for this seat, or `None` when Herdr is
-    /// unreachable. Only consulted when `cap` is set.
+    /// unreachable. An unknown count does not block selection; dispatch
+    /// warns when the count cannot be read. Only consulted when `cap` is set.
     pub open_count: Option<u32>,
     /// Last-read primary usage-window percent left, or `None` if unknown.
     pub quota_primary_percent: Option<f64>,
@@ -664,8 +665,7 @@ pub enum Cause {
     /// `unavailable_until`, fenced by an open breaker, or a failed local
     /// liveness probe.
     Unavailable,
-    /// The seat's live open-agent count is at (or unreadable against) its
-    /// cap.
+    /// The seat's known live open-agent count is at its cap.
     AtCapacity,
     /// Strictly below the reviewer's own quota floor
     /// (`reviewer_min_quota_percent`).
@@ -906,15 +906,6 @@ fn availability(
     if let Some(cap) = seat.cap {
         let name = &seat.name;
         match seat.open_count {
-            None => {
-                return Err(at_capacity(
-                    seat,
-                    format!(
-                        "at cap: open-agent count unreadable (Herdr unreachable), cap is {cap} \
-                         (`accounts limit {name} <n>` / `accounts limit {name} --off` to change it)"
-                    ),
-                ))
-            }
             Some(open) if open >= cap => {
                 return Err(at_capacity(
                     seat,
@@ -924,7 +915,7 @@ fn availability(
                     ),
                 ))
             }
-            Some(_) => {}
+            Some(_) | None => {}
         }
     }
 
@@ -2175,7 +2166,13 @@ mod tests {
             Cause::AtCapacity
         );
         a.open_count = None;
-        assert!(paced_select(&[a.clone()], &q, FallbackPolicy::Degrade).is_err());
+        assert_eq!(
+            paced_select(&[a.clone()], &q, FallbackPolicy::Degrade)
+                .unwrap()
+                .seat
+                .cap,
+            Some(1)
+        );
         q.gauges.get_mut("a").unwrap().percent_left = Some(12.1);
         assert_eq!(
             paced_select(&[a], &q, FallbackPolicy::Degrade)
@@ -2850,21 +2847,20 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_count_reason_names_the_clearing_lever() {
+    fn unreadable_count_does_not_bypass_local_liveness() {
         let mut s = seat("a", "pool");
         s.cap = Some(2);
         s.open_count = None;
+        s.vendor = "local".to_owned();
+        s.local_alive = Some(Err("local seat unreachable".to_owned()));
         let breaker = FakeBreaker::new();
         let err = availability(&s, ROLE, NEXUS, &breaker, "t1", None, Instant::now()).unwrap_err();
-        assert_eq!(
-            err.reason,
-            "at cap: open-agent count unreadable (Herdr unreachable), cap is 2 \
-             (`accounts limit a <n>` / `accounts limit a --off` to change it)"
-        );
+        assert_eq!(err.cause, Cause::Unavailable);
+        assert_eq!(err.reason, "local seat unreachable");
     }
 
     #[test]
-    fn unreadable_count_is_at_capacity_only_for_a_capped_seat() {
+    fn unreadable_count_allows_both_capped_and_uncapped_seats() {
         let mut capped = seat("capped", "pool");
         capped.cap = Some(1);
         capped.open_count = None;
@@ -2872,12 +2868,7 @@ mod tests {
         uncapped.cap = None;
         uncapped.open_count = None;
         let breaker = FakeBreaker::new();
-        assert_eq!(
-            availability(&capped, ROLE, NEXUS, &breaker, "t1", None, Instant::now())
-                .unwrap_err()
-                .cause,
-            Cause::AtCapacity
-        );
+        assert!(availability(&capped, ROLE, NEXUS, &breaker, "t1", None, Instant::now()).is_ok());
         assert!(availability(&uncapped, ROLE, NEXUS, &breaker, "t1", None, Instant::now()).is_ok());
     }
 

@@ -1296,10 +1296,12 @@ fn is_antigravity_kind(kind: &str) -> bool {
     matches!(kind, "antigravity" | "agy")
 }
 
-/// Antigravity shows either a lone `>` composer or the idle footer's
-/// `? for shortcuts` and `Auto mode` lines (card `20261204-b-693616`).
-/// Require both footer markers at the start of their lines so a prose
-/// mention is not readiness evidence. [`visible`] refuses dialogs first.
+/// Antigravity shows a lone `>` composer, `> Auto mode` on one line, or
+/// the idle footer's `? for shortcuts` and `Auto mode` lines. Require
+/// markers at the start of their lines, whitespace before the inline mode
+/// label, and whitespace or a colon after it so prose is not readiness
+/// evidence. [`visible`] refuses
+/// dialogs first.
 fn agy_idle_prompt_visible(text: &str) -> bool {
     let mut shortcuts = false;
     let mut auto_mode = false;
@@ -1307,8 +1309,24 @@ fn agy_idle_prompt_visible(text: &str) -> bool {
         if line == ">" {
             return true;
         }
+        if line.strip_prefix('>').is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace)
+                && rest
+                    .trim_start()
+                    .strip_prefix("Auto mode")
+                    .is_some_and(|hint| {
+                        hint.is_empty()
+                            || hint.starts_with(char::is_whitespace)
+                            || hint.starts_with(':')
+                    })
+        }) {
+            return true;
+        }
         shortcuts |= line.starts_with("? for shortcuts");
-        auto_mode |= line == "Auto mode" || line.starts_with("Auto mode ");
+        let mode_line = line.strip_prefix("> ").unwrap_or(line);
+        auto_mode |= mode_line == "Auto mode"
+            || mode_line.starts_with("Auto mode ")
+            || mode_line.starts_with("Auto mode:");
     }
     shortcuts && auto_mode
 }
@@ -6666,6 +6684,22 @@ mod tests {
     // and this task's brief; unlike AGY_IDLE, it has no lone `>` line.
     const AGY_STARTUP_FOOTER: &str = "  ? for shortcuts\n  Auto mode\n";
 
+    // Antigravity 1.5.24's single-line composer, without a shortcuts footer.
+    const AGY_INLINE_AUTO_MODE: &str = "Antigravity CLI\n\n  > Auto mode\n";
+
+    // Sanitized Antigravity 1.5.25 idle screen from card `20261205-b-bcbb27`.
+    const AGY_1_5_25_IDLE: &str = r"      ▄▀▀▄        Antigravity CLI 1.5.25
+     ▀▀▀▀▀▀       user@example.com (Plan)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
+   ▄▀▀    ▀▀▄     ~/Code/example
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini 4 Neon · high · AI Credits: 2000
+";
+
     const AGY_TRUST: &str = "Do you trust the contents of this project?\n\n\
          > Yes, I trust this folder\n  No, I don't trust this folder\n";
 
@@ -6802,27 +6836,107 @@ mod tests {
     }
 
     #[test]
-    fn agy_startup_footer_dispatch_delivers_and_retries_only_once() {
-        for dropped in [0, 1, usize::MAX] {
+    fn agy_1_5_25_idle_screen_is_ready() {
+        assert!(agy_idle_prompt_visible(AGY_1_5_25_IDLE));
+    }
+
+    #[test]
+    fn agy_inline_auto_mode_is_ready_without_shortcuts() {
+        assert!(agy_idle_prompt_visible(AGY_INLINE_AUTO_MODE));
+        for screen in [
+            "  > Auto mode (shift+tab to cycle)  \n",
+            "\t>\tAuto mode\n",
+            ">  Auto mode\t(shift+tab to cycle)\n",
+            "> Auto mode:\n",
+            "\t>\tAuto mode: edits & safe commands auto-approved\n",
+        ] {
+            assert!(agy_idle_prompt_visible(screen), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn agy_inline_auto_mode_rejects_prose_and_other_quoted_lines() {
+        for screen in [
+            "The composer says > Auto mode.\n",
+            "Auto mode appears after > in the composer.\n",
+            "> This quote mentions Auto mode\n",
+            "> > Auto mode\n",
+            "> Auto models are available\n",
+            "> Auto model\n",
+            "> Auto modes\n",
+            "> Auto modeish\n",
+            ">Auto mode\n",
+            ">Auto mode: edits & safe commands auto-approved\n",
+            "> Auto mode.\n",
+            "? for shortcuts\n> Auto modes: edits auto-approved\n",
+        ] {
+            assert!(!agy_idle_prompt_visible(screen), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn agy_inline_auto_mode_does_not_bypass_trust_or_permission_dialogs() {
+        for (screen, expected_reason) in [
+            (
+                "Do you trust the contents of this project?\n\n\
+                 > Yes, I trust this folder\n  No, I don't trust this folder\n\n\
+                 > Auto mode\n",
+                TRUST_DIALOG,
+            ),
+            (
+                "Would you like to allow this command?\n\n\
+                 1. Yes\n  2. No\n\n> Auto mode\n",
+                "approval dialog or menu",
+            ),
+            (
+                "Do you trust the contents of this project?\n\n\
+                 > Yes, I trust this folder\n  No, I don't trust this folder\n\n\
+                 > Auto mode: edits & safe commands auto-approved\n",
+                TRUST_DIALOG,
+            ),
+            (
+                "Would you like to allow this command?\n\n\
+                 1. Yes\n  2. No\n\n> Auto mode: edits & safe commands auto-approved\n",
+                "approval dialog or menu",
+            ),
+        ] {
             let (_sandbox, mut store, mut fake) = agy_fixture();
-            fake.banner = Some(AGY_STARTUP_FOOTER);
-            fake.drop_prompts = dropped;
-            let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
-            if dropped == usize::MAX {
-                assert!(is_brief_not_delivered(&result.unwrap_err()));
-                assert!(store.started.is_empty());
-                assert_eq!(store.failed_to_start.len(), 1);
-            } else {
-                let task = result.unwrap();
-                assert_eq!(store.started, [task.launch.agent_name]);
-                assert!(store.failed_to_start.is_empty());
-            }
-            let prompts = fake.called("agent", "prompt");
-            assert_eq!(prompts.len(), if dropped == 0 { 1 } else { 2 });
-            if prompts.len() == 2 {
-                assert_eq!(prompts[0].argv, prompts[1].argv);
-            }
+            fake.banner = Some(screen);
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                matches!(&error, RunnerError::NeedsAttention { reason, .. } if reason == expected_reason),
+                "{error}"
+            );
+            assert!(fake.called("agent", "prompt").is_empty());
             assert!(fake.called("agent", "send-keys").is_empty());
+            assert!(store.started.is_empty());
+        }
+    }
+
+    #[test]
+    fn agy_idle_screens_dispatch_delivers_and_retries_only_once() {
+        for screen in [AGY_STARTUP_FOOTER, AGY_INLINE_AUTO_MODE, AGY_1_5_25_IDLE] {
+            for dropped in [0, 1, usize::MAX] {
+                let (_sandbox, mut store, mut fake) = agy_fixture();
+                fake.banner = Some(screen);
+                fake.drop_prompts = dropped;
+                let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+                if dropped == usize::MAX {
+                    assert!(is_brief_not_delivered(&result.unwrap_err()));
+                    assert!(store.started.is_empty());
+                    assert_eq!(store.failed_to_start.len(), 1);
+                } else {
+                    let task = result.unwrap();
+                    assert_eq!(store.started, [task.launch.agent_name]);
+                    assert!(store.failed_to_start.is_empty());
+                }
+                let prompts = fake.called("agent", "prompt");
+                assert_eq!(prompts.len(), if dropped == 0 { 1 } else { 2 });
+                if prompts.len() == 2 {
+                    assert_eq!(prompts[0].argv, prompts[1].argv);
+                }
+                assert!(fake.called("agent", "send-keys").is_empty());
+            }
         }
     }
 
