@@ -1,7 +1,6 @@
 //! `multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R]
-//! [--reason TEXT]`, `grant --list [PROJECT]`, `grant --revoke ID`, and
-//! `grant --notify ID` (card `20261206-b-3b92a8`, slice 2: CLI and
-//! notification orchestration).
+//! [--reason TEXT] [--card CARD_ID] [--brief PATH]`, `grant --list [PROJECT]`,
+//! `grant --revoke ID`, and `grant --notify ID`.
 //!
 //! The authoritative reservation lives in `mv_state::grant_store`, under the
 //! fleet `dispatch.lock` in the same state directory dispatch resolves
@@ -20,14 +19,17 @@
 //!   agent receives one unverifiable prompt; a delivery that may have landed
 //!   but was not confirmed is left in flight and never retyped.
 //!
-//! Both notices name the project's top READY backlog card (open, not linked
-//! to a task, ordered by `backlog list`'s `(priority, created_at)`). With no
-//! READY card, or while the fleet is halted, nothing is claimed or sent; the
-//! notices stay pending for `grant --notify ID`, which also spends the one
-//! retry the store allows after a known failure.
-//!
-//! Admission (consuming a lane) and sweep expiry are later slices and are not
-//! reached from here.
+//! Notice text follows what the operator specified: `--card` names that open
+//! card (with `--brief` if both were given); `--brief` alone names the brief
+//! path; a non-default `--reason` with neither card nor brief quotes the
+//! reason without auto-suggesting any backlog card; only when none of those
+//! were given does the notice suggest the project's top READY backlog card
+//! (open, not linked to a task, ordered by `backlog list`'s `(priority,
+//! created_at)`). While the fleet is halted, or when the fallback has no
+//! READY card (or a granted `--card` is no longer open at `--notify` time),
+//! nothing is claimed or sent; the notices stay pending for `grant --notify
+//! ID`, which also spends the one retry the store allows after a known
+//! failure.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -60,6 +62,8 @@ const DEFAULT_DURATION: &str = "2h";
 const DEFAULT_REASON: &str = "operator grant";
 /// A reason is a one-line note, not a document.
 const MAX_REASON_CHARS: usize = 200;
+/// Bounded single-line path for `--brief`.
+const MAX_BRIEF_CHARS: usize = 1024;
 /// Grants are reservations measured in hours or days; a longer `--for` is
 /// almost certainly a typo, and an unbounded one is not "finite".
 const MAX_DURATION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -96,6 +100,8 @@ struct GrantRequest {
     seat: Option<String>,
     role: Option<String>,
     reason: String,
+    card: Option<String>,
+    brief: Option<String>,
 }
 
 fn validate_request(config: &Config, args: &ArgMatches) -> Result<GrantRequest, Failure> {
@@ -125,6 +131,14 @@ fn validate_request(config: &Config, args: &ArgMatches) -> Result<GrantRequest, 
         })
         .transpose()?;
     let reason = normalize_reason(args.get_one::<String>("reason").map(String::as_str))?;
+    let card = args
+        .get_one::<String>("card")
+        .map(|raw| resolve_open_card(&root, raw))
+        .transpose()?;
+    let brief = args
+        .get_one::<String>("brief")
+        .map(|raw| normalize_brief(raw))
+        .transpose()?;
     Ok(GrantRequest {
         project,
         root,
@@ -133,6 +147,8 @@ fn validate_request(config: &Config, args: &ArgMatches) -> Result<GrantRequest, 
         seat,
         role,
         reason,
+        card,
+        brief,
     })
 }
 
@@ -261,6 +277,49 @@ fn normalize_reason(raw: Option<&str>) -> Result<String, Failure> {
     Ok(mv_core::redact::redact_text(&folded))
 }
 
+/// `--card`: resolves an exact card id or unique prefix against the project's
+/// backlog and verifies that the card is currently open.
+fn resolve_open_card(project_root: &Path, token: &str) -> Result<String, Failure> {
+    let items = backlog::read_items(project_root, false);
+    let ids: Vec<&str> = items.iter().map(|item| item.item.as_str()).collect();
+    let id =
+        backlog::resolve_item_id(ids, token).map_err(|e| Failure::ItemLookup(e.to_string()))?;
+    let item = items
+        .into_iter()
+        .find(|item| item.item == id)
+        .ok_or_else(|| {
+            Failure::ItemLookup(format!("no backlog item '{id}' found in this project"))
+        })?;
+    if !item.is_open() {
+        return Err(Failure::ItemLookup(format!(
+            "backlog item '{}' is '{}', not open",
+            item.item, item.state
+        )));
+    }
+    Ok(item.item)
+}
+
+/// `--brief`: a non-empty, single-line path bounded in length. Does not
+/// require the file to exist on disk so repo-relative or pending brief paths
+/// are accepted.
+fn normalize_brief(raw: &str) -> Result<String, Failure> {
+    if raw.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+        return Err(Failure::Operation(
+            "--brief must be a single-line path without control characters".into(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::Operation("--brief must not be empty".into()));
+    }
+    if trimmed.chars().count() > MAX_BRIEF_CHARS {
+        return Err(Failure::Operation(format!(
+            "--brief must be at most {MAX_BRIEF_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Who created the grant, for its record. The login name when it is a safe
 /// identifier, else a generic label.
 fn operator_name() -> String {
@@ -373,6 +432,8 @@ fn create(config: &Config, state_dir: &Path, args: &ArgMatches) -> Result<(), Fa
                 role: request.role.clone(),
                 operator: operator.clone(),
                 reason: request.reason.clone(),
+                card: request.card.clone(),
+                brief: request.brief.clone(),
             },
             now,
         )?;
@@ -389,6 +450,12 @@ fn create(config: &Config, state_dir: &Path, args: &ArgMatches) -> Result<(), Fa
         format_unix(grant.expires_at),
         grant_constraints(&grant)
     );
+    if let Some(card) = &grant.card {
+        println!("  card: {}", sanitize_title(card));
+    }
+    if let Some(brief) = &grant.brief {
+        println!("  brief: {}", sanitize_title(brief));
+    }
     println!("  reason: {}", sanitize_title(&grant.reason));
     if let Some(warning) = overage_warning(reserved, config.max_concurrent) {
         println!("  {warning}");
@@ -412,6 +479,21 @@ fn grant_constraints(grant: &Grant) -> String {
         String::new()
     } else {
         format!(" ({})", parts.join(", "))
+    }
+}
+
+fn grant_target_suffix(grant: &Grant) -> String {
+    let mut parts = Vec::new();
+    if let Some(card) = &grant.card {
+        parts.push(format!("card: {}", sanitize_title(card)));
+    }
+    if let Some(brief) = &grant.brief {
+        parts.push(format!("brief: {}", sanitize_title(brief)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", parts.join("  "))
     }
 }
 
@@ -460,8 +542,9 @@ fn list_lines(
             grant_constraints(grant)
         ));
         lines.push(format!(
-            "    reason: {}  notices: mail {}, nudge {}",
+            "    reason: {}{}  notices: mail {}, nudge {}",
             sanitize_title(&grant.reason),
+            grant_target_suffix(grant),
             notice_label(&grant.notice.mail),
             notice_label(&grant.notice.nudge)
         ));
@@ -568,13 +651,82 @@ fn renotify(config: &Config, state_dir: &Path, id: &str) -> Result<(), Failure> 
     Ok(())
 }
 
-/// The exact text both notices carry.
+fn has_custom_reason(grant: &Grant) -> bool {
+    let trimmed = grant.reason.trim();
+    !trimmed.is_empty() && trimmed != DEFAULT_REASON
+}
+
+/// The exact text both notices carry for a backlog card.
 fn notice_text(card: &BacklogItem) -> String {
     format!(
         "You have a granted lane: dispatch {} ({}) now",
         sanitize_title(&card.item),
         sanitize_title(&card.title)
     )
+}
+
+fn notice_text_for_card_and_brief(card: &BacklogItem, brief: &str) -> String {
+    format!(
+        "You have a granted lane: dispatch {} ({}) using brief {} now",
+        sanitize_title(&card.item),
+        sanitize_title(&card.title),
+        sanitize_title(brief)
+    )
+}
+
+fn notice_text_for_brief(brief: &str) -> String {
+    format!(
+        "You have a granted lane: dispatch brief {} now",
+        sanitize_title(brief)
+    )
+}
+
+fn notice_text_for_reason(reason: &str) -> String {
+    format!(
+        "You have a granted lane: \"{}\" — dispatch now",
+        sanitize_title(reason)
+    )
+}
+
+/// Choose what the grant's mail and Nexus nudge should say.
+///
+/// Precedence:
+/// 1. Explicit `--card` (with optional `--brief`): names that card, provided
+///    it still exists and is open.
+/// 2. Explicit `--brief` (without `--card`): names the brief path.
+/// 3. Non-default `--reason` (without `--card` or `--brief`): quotes the
+///    reason and never auto-suggests a backlog card.
+/// 4. Default (none of the above): names the project's top READY card, or
+///    withholds when none exists.
+fn resolve_notice_text(grant: &Grant, project_root: &Path) -> Result<String, Withheld> {
+    if let Some(card_id) = grant.card.as_deref() {
+        let item = backlog::read_items(project_root, false)
+            .into_iter()
+            .find(|item| item.item == card_id);
+        return match item {
+            Some(card) if card.is_open() => Ok(match grant.brief.as_deref() {
+                Some(brief) => notice_text_for_card_and_brief(&card, brief),
+                None => notice_text(&card),
+            }),
+            Some(card) => Err(Withheld::CardNotOpen {
+                id: card_id.to_string(),
+                state: Some(card.state),
+            }),
+            None => Err(Withheld::CardNotOpen {
+                id: card_id.to_string(),
+                state: None,
+            }),
+        };
+    }
+    if let Some(brief) = grant.brief.as_deref() {
+        return Ok(notice_text_for_brief(brief));
+    }
+    if has_custom_reason(grant) {
+        return Ok(notice_text_for_reason(&grant.reason));
+    }
+    top_ready_card(project_root)
+        .map(|card| notice_text(&card))
+        .ok_or(Withheld::NoReadyCard)
 }
 
 /// The activity message id for a grant's mail. `Grant::notice_key`
@@ -604,6 +756,7 @@ fn top_ready_card(project_root: &Path) -> Option<BacklogItem> {
 enum Withheld {
     Halted(String),
     NoReadyCard,
+    CardNotOpen { id: String, state: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -658,6 +811,17 @@ impl NoticeReport {
                 "notices withheld: no READY backlog card in this project; add one, then run \
                  {retry}"
             )],
+            NoticeReport::Withheld(Withheld::CardNotOpen { id, state }) => vec![match state {
+                Some(state) => format!(
+                    "notices withheld: granted card {} is '{}', not open",
+                    sanitize_title(id),
+                    sanitize_title(state)
+                ),
+                None => format!(
+                    "notices withheld: granted card {} was not found in this project's backlog",
+                    sanitize_title(id)
+                ),
+            }],
             NoticeReport::Sent { text, mail, nudge } => {
                 let mut lines = vec![format!("notice: {text}")];
                 lines.push(format!("mail: {}", channel_line(mail, &retry)));
@@ -702,7 +866,7 @@ fn channel_line(report: &ChannelReport, retry: &str) -> String {
     }
 }
 
-/// The live wiring for [`deliver_notices`]: halt marker, READY card,
+/// The live wiring for [`deliver_notices`]: halt marker, notice target,
 /// recipient log, and the real Herdr.
 fn notify_live(
     config: &Config,
@@ -712,12 +876,16 @@ fn notify_live(
 ) -> Result<NoticeReport, Failure> {
     let halt = mv_state::halt::read_halt_state(state_dir);
     let halted = halt.halted.then(|| mv_state::halt::format_halt_line(&halt));
-    let card = top_ready_card(root);
+    let notice = if halted.is_some() {
+        Err(Withheld::NoReadyCard)
+    } else {
+        resolve_notice_text(grant, root)
+    };
     deliver_notices(
         state_dir,
         &grant.id,
         halted,
-        card.as_ref(),
+        notice,
         |id, text| send_mail(&grant.project, root, id, text),
         |text| nudge_live(config, &grant.project, root, text),
     )
@@ -729,17 +897,17 @@ fn deliver_notices(
     state_dir: &Path,
     grant_id: &str,
     halted: Option<String>,
-    card: Option<&BacklogItem>,
+    notice: Result<String, Withheld>,
     mail: impl FnOnce(&str, &str) -> MailOutcome,
     nudge: impl FnOnce(&str) -> NudgeOutcome,
 ) -> Result<NoticeReport, Failure> {
     if let Some(halt) = halted {
         return Ok(NoticeReport::Withheld(Withheld::Halted(halt)));
     }
-    let Some(card) = card else {
-        return Ok(NoticeReport::Withheld(Withheld::NoReadyCard));
+    let text = match notice {
+        Ok(text) => text,
+        Err(reason) => return Ok(NoticeReport::Withheld(reason)),
     };
-    let text = notice_text(card);
 
     let mail_report = match claim(state_dir, grant_id, NoticeChannel::Mail)? {
         Err(attempt) => ChannelReport::NoAttempt(attempt),
@@ -954,7 +1122,14 @@ mod tests {
         mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap()
     }
 
-    fn create_grant(state_dir: &Path, id: &str, project: &str) -> Grant {
+    fn create_grant_with(
+        state_dir: &Path,
+        id: &str,
+        project: &str,
+        reason: &str,
+        card: Option<&str>,
+        brief: Option<&str>,
+    ) -> Grant {
         let now = now_unix();
         grant_store::with_locked(state_dir, |store| {
             store.create(
@@ -966,12 +1141,18 @@ mod tests {
                     seat: None,
                     role: None,
                     operator: "operator".into(),
-                    reason: "test".into(),
+                    reason: reason.into(),
+                    card: card.map(str::to_string),
+                    brief: brief.map(str::to_string),
                 },
                 now,
             )
         })
         .unwrap()
+    }
+
+    fn create_grant(state_dir: &Path, id: &str, project: &str) -> Grant {
+        create_grant_with(state_dir, id, project, DEFAULT_REASON, None, None)
     }
 
     fn card(id: &str, title: &str) -> BacklogItem {
@@ -1000,8 +1181,21 @@ mod tests {
     #[test]
     fn every_flag_form_parses() {
         let m = parse(&[
-            "demo", "--lanes", "3", "--seat", "ca", "--for", "90m", "--role", "builder",
-            "--reason", "release",
+            "demo",
+            "--lanes",
+            "3",
+            "--seat",
+            "ca",
+            "--for",
+            "90m",
+            "--role",
+            "builder",
+            "--reason",
+            "release",
+            "--card",
+            "20261206-b-abc123",
+            "--brief",
+            "docs/brief.md",
         ])
         .unwrap();
         assert_eq!(m.get_one::<String>("project").unwrap(), "demo");
@@ -1010,6 +1204,8 @@ mod tests {
         assert_eq!(m.get_one::<String>("for").unwrap(), "90m");
         assert_eq!(m.get_one::<String>("role").unwrap(), "builder");
         assert_eq!(m.get_one::<String>("reason").unwrap(), "release");
+        assert_eq!(m.get_one::<String>("card").unwrap(), "20261206-b-abc123");
+        assert_eq!(m.get_one::<String>("brief").unwrap(), "docs/brief.md");
 
         assert!(parse(&["--list"]).unwrap().get_flag("list"));
         let m = parse(&["--list", "demo"]).unwrap();
@@ -1032,8 +1228,14 @@ mod tests {
         assert!(parse(&["--list", "--revoke", "x"]).is_err());
         assert!(parse(&["--revoke", "x", "--notify", "y"]).is_err());
         assert!(parse(&["--list", "--lanes", "2"]).is_err());
+        assert!(parse(&["--list", "--card", "20261206-b-abc123"]).is_err());
+        assert!(parse(&["--list", "--brief", "docs/brief.md"]).is_err());
         assert!(parse(&["demo", "--revoke", "x"]).is_err());
+        assert!(parse(&["--revoke", "x", "--card", "20261206-b-abc123"]).is_err());
+        assert!(parse(&["--revoke", "x", "--brief", "docs/brief.md"]).is_err());
         assert!(parse(&["--notify", "x", "--reason", "r"]).is_err());
+        assert!(parse(&["--notify", "x", "--card", "20261206-b-abc123"]).is_err());
+        assert!(parse(&["--notify", "x", "--brief", "docs/brief.md"]).is_err());
     }
 
     #[test]
@@ -1104,20 +1306,109 @@ mod tests {
         assert_eq!(bad_lanes.unwrap_err().code(), 1);
     }
 
+    #[test]
+    fn card_validation_requires_existing_open_card_and_brief_must_be_single_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = config_with_project(root);
+        let open =
+            backlog::add(root, "Open job", "demo", "", None, None, None, "P2", None).unwrap();
+        let closed =
+            backlog::add(root, "Done job", "demo", "", None, None, None, "P2", None).unwrap();
+        backlog::done(root, &closed.item, "finished", None).unwrap();
+        let asked = backlog::ask(
+            root,
+            "Need answer",
+            &["Option A".to_string(), "Option B".to_string()],
+            1,
+            "demo",
+            "",
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+
+        // Exact card id and unique prefix resolve to canonical open card id.
+        let req = validate_request(
+            &config,
+            &parse(&["demo", "--card", &open.item, "--brief", "docs/job.md"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(req.card.as_deref(), Some(open.item.as_str()));
+        assert_eq!(req.brief.as_deref(), Some("docs/job.md"));
+
+        let prefix = &open.item[..open.item.len() - 1];
+        let via_prefix =
+            validate_request(&config, &parse(&["demo", "--card", prefix]).unwrap()).unwrap();
+        assert_eq!(via_prefix.card.as_deref(), Some(open.item.as_str()));
+
+        // Missing, closed, and asked cards are refused with exit 3 (ItemLookup).
+        let missing = validate_request(
+            &config,
+            &parse(&["demo", "--card", "20261206-b-000000"]).unwrap(),
+        );
+        assert_eq!(missing.unwrap_err().code(), 3);
+        let done_err =
+            validate_request(&config, &parse(&["demo", "--card", &closed.item]).unwrap());
+        assert_eq!(done_err.unwrap_err().code(), 3);
+        let asked_err =
+            validate_request(&config, &parse(&["demo", "--card", &asked.item]).unwrap());
+        assert_eq!(asked_err.unwrap_err().code(), 3);
+
+        // Blank, multiline, or overly long brief paths are refused with exit 1.
+        assert_eq!(
+            validate_request(&config, &parse(&["demo", "--brief", "   "]).unwrap())
+                .unwrap_err()
+                .code(),
+            1
+        );
+        assert_eq!(
+            validate_request(&config, &parse(&["demo", "--brief", "a\nb"]).unwrap())
+                .unwrap_err()
+                .code(),
+            1
+        );
+        let long = "a".repeat(MAX_BRIEF_CHARS + 1);
+        assert_eq!(
+            validate_request(&config, &parse(&["demo", "--brief", &long]).unwrap())
+                .unwrap_err()
+                .code(),
+            1
+        );
+    }
+
     // -- store-backed reporting ----------------------------------------
 
     #[test]
     fn list_marks_overdue_entries_and_warns_about_overage() {
         let dir = tempfile::tempdir().unwrap();
         create_grant(dir.path(), "g-one", "demo");
-        create_grant(dir.path(), "g-two", "other");
+        create_grant_with(
+            dir.path(),
+            "g-two",
+            "other",
+            "ship release",
+            Some("20261206-b-111111"),
+            Some("docs/release.md"),
+        );
         let state = grant_store::load(dir.path()).unwrap();
         let now = now_unix();
         let lines = list_lines(&state, now, None, 3);
         assert!(lines.iter().any(|l| l.starts_with("g-one  demo  active")));
         assert!(lines.iter().any(|l| l.contains("above max_concurrent (3)")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("card: 20261206-b-111111")
+                    && l.contains("brief: docs/release.md"))
+        );
         let filtered = list_lines(&state, now, Some("demo"), 10);
         assert!(!filtered.iter().any(|l| l.contains("other")));
+        assert!(!filtered
+            .iter()
+            .any(|l| l.contains("card:") || l.contains("brief:")));
         let later = list_lines(&state, now + 7200, None, 10);
         assert!(later.iter().any(|l| l.contains("expired (awaiting sweep)")));
         assert!(!later.iter().any(|l| l.contains("above max_concurrent")));
@@ -1165,6 +1456,144 @@ mod tests {
     }
 
     #[test]
+    fn notice_text_forms_match_each_grant_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Populate two open cards: top_ready (P1) and specific (P3).
+        let top_ready = backlog::add(
+            root,
+            "Top ready card",
+            "demo",
+            "",
+            None,
+            None,
+            None,
+            "P1",
+            None,
+        )
+        .unwrap();
+        let specific = backlog::add(
+            root,
+            "Specific job",
+            "demo",
+            "",
+            None,
+            None,
+            None,
+            "P3",
+            None,
+        )
+        .unwrap();
+
+        // 1. --card names that card (not the higher-priority top READY card).
+        let with_card = create_grant_with(
+            state_dir.path(),
+            "g-card",
+            "demo",
+            DEFAULT_REASON,
+            Some(&specific.item),
+            None,
+        );
+        assert_eq!(
+            resolve_notice_text(&with_card, root).unwrap(),
+            format!(
+                "You have a granted lane: dispatch {} (Specific job) now",
+                specific.item
+            )
+        );
+
+        // 2. --card + --brief names both the card and brief path.
+        let with_both = create_grant_with(
+            state_dir.path(),
+            "g-both",
+            "demo",
+            DEFAULT_REASON,
+            Some(&specific.item),
+            Some("docs/job.md"),
+        );
+        assert_eq!(
+            resolve_notice_text(&with_both, root).unwrap(),
+            format!(
+                "You have a granted lane: dispatch {} (Specific job) using brief docs/job.md now",
+                specific.item
+            )
+        );
+
+        // 3. --brief alone names the brief path and does NOT auto-suggest a card.
+        let with_brief = create_grant_with(
+            state_dir.path(),
+            "g-brief",
+            "demo",
+            DEFAULT_REASON,
+            None,
+            Some("docs/custom-brief.md"),
+        );
+        let brief_notice = resolve_notice_text(&with_brief, root).unwrap();
+        assert_eq!(
+            brief_notice,
+            "You have a granted lane: dispatch brief docs/custom-brief.md now"
+        );
+        assert!(!brief_notice.contains(&top_ready.item));
+
+        // 4. Non-default --reason with neither card nor brief quotes the reason
+        //    and does NOT auto-suggest the top READY card.
+        let with_reason = create_grant_with(
+            state_dir.path(),
+            "g-reason",
+            "demo",
+            "cut the release build",
+            None,
+            None,
+        );
+        let reason_notice = resolve_notice_text(&with_reason, root).unwrap();
+        assert_eq!(
+            reason_notice,
+            "You have a granted lane: \"cut the release build\" — dispatch now"
+        );
+        assert!(!reason_notice.contains(&top_ready.item));
+        assert!(!reason_notice.contains("Top ready card"));
+
+        // 5. Default (no card, no brief, default reason) suggests the top READY card.
+        let default_grant = create_grant(state_dir.path(), "g-default", "demo");
+        assert_eq!(
+            resolve_notice_text(&default_grant, root).unwrap(),
+            format!(
+                "You have a granted lane: dispatch {} (Top ready card) now",
+                top_ready.item
+            )
+        );
+
+        // With an empty backlog: --brief and custom --reason still produce a notice,
+        // while default withholds with NoReadyCard.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_notice_text(&with_brief, empty.path()).unwrap(),
+            "You have a granted lane: dispatch brief docs/custom-brief.md now"
+        );
+        assert_eq!(
+            resolve_notice_text(&with_reason, empty.path()).unwrap(),
+            "You have a granted lane: \"cut the release build\" — dispatch now"
+        );
+        assert_eq!(
+            resolve_notice_text(&default_grant, empty.path()),
+            Err(Withheld::NoReadyCard)
+        );
+
+        // If a granted --card is closed before --notify runs, withhold rather than
+        // misdirecting Nexus to a closed card.
+        backlog::done(root, &specific.item, "done earlier", None).unwrap();
+        assert_eq!(
+            resolve_notice_text(&with_card, root),
+            Err(Withheld::CardNotOpen {
+                id: specific.item,
+                state: Some("done".into()),
+            })
+        );
+    }
+
+    #[test]
     fn notice_text_is_exact() {
         assert_eq!(
             notice_text(&card("20261206-b-aaaaaa", "Fix the thing")),
@@ -1178,15 +1607,22 @@ mod tests {
         create_grant(dir.path(), "g-one", "demo");
         let never_mail = |_: &str, _: &str| -> MailOutcome { panic!("must not mail") };
         let never_nudge = |_: &str| -> NudgeOutcome { panic!("must not nudge") };
-        let report =
-            deliver_notices(dir.path(), "g-one", None, None, never_mail, never_nudge).unwrap();
+        let report = deliver_notices(
+            dir.path(),
+            "g-one",
+            None,
+            Err(Withheld::NoReadyCard),
+            never_mail,
+            never_nudge,
+        )
+        .unwrap();
         assert_eq!(report, NoticeReport::Withheld(Withheld::NoReadyCard));
         let c = card("20261206-b-aaaaaa", "t");
         let report = deliver_notices(
             dir.path(),
             "g-one",
             Some("halted".into()),
-            Some(&c),
+            Ok(notice_text(&c)),
             never_mail,
             never_nudge,
         )
@@ -1222,7 +1658,7 @@ mod tests {
                 state_dir.path(),
                 "g-one",
                 None,
-                Some(&c),
+                Ok(notice_text(&c)),
                 |id, text| {
                     mails.set(mails.get() + 1);
                     send_mail("demo", project.path(), id, text)
@@ -1257,7 +1693,7 @@ mod tests {
                 dir.path(),
                 "g-one",
                 None,
-                Some(&c),
+                Ok(notice_text(&c)),
                 |_, _| {
                     mails.set(mails.get() + 1);
                     MailOutcome::Failed("disk full".into())

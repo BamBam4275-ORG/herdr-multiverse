@@ -640,7 +640,10 @@ class PluginTests(unittest.TestCase):
             "if sys.argv[1:4] == ['tasks', '--reconcile', '--']:\n"
             "    assert 'MULTIVERSE_READ_ONLY' not in os.environ\n"
             "    print('reconciled ' + sys.argv[4])\n"
-            "    sys.exit(0)\n"
+            "    sys.exit(int(os.environ.get('FIXTURE_RECONCILE_EXIT', '0')))\n"
+            "if sys.argv[1:] == ['status', '--write', '--trigger', 'event']:\n"
+            "    assert 'MULTIVERSE_READ_ONLY' not in os.environ\n"
+            "    sys.exit(int(os.environ.get('FIXTURE_SNAPSHOT_EXIT', '0')))\n"
             "sys.exit(95)\n"
         )
         self.binary.chmod(0o755)
@@ -691,10 +694,12 @@ class PluginTests(unittest.TestCase):
                     [
                         ["tasks", "--read-only", "--for-pane", expected_pane],
                         ["tasks", "--reconcile", "--", expected_project],
+                        ["status", "--write", "--trigger", "event"],
                     ],
                 )
                 self.assertEqual(calls[0]["env"]["MULTIVERSE_READ_ONLY"], "1")
                 self.assertIsNone(calls[1]["env"]["MULTIVERSE_READ_ONLY"])
+                self.assertIsNone(calls[2]["env"]["MULTIVERSE_READ_ONLY"])
                 for call in calls:
                     self.assertEqual(
                         call["env"]["MULTIVERSE_CONFIG"], str(self.config / "config.toml")
@@ -754,6 +759,10 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         reconcile_calls = [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]]
         self.assertEqual(reconcile_calls, [["tasks", "--reconcile", "--", "sandbox"]])
+        self.assertEqual(
+            [c["argv"] for c in read_calls() if "--write" in c["argv"]],
+            [["status", "--write", "--trigger", "event"]],
+        )
 
         clear_calls()
         r3 = fire(
@@ -766,6 +775,22 @@ class PluginTests(unittest.TestCase):
             [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
             [["tasks", "--reconcile", "--", "sandbox"]],
         )
+
+        # A failed reconcile still refreshes the snapshot and keeps its exit
+        # status; a snapshot failure is visible when reconciliation succeeded.
+        for reconcile_exit, snapshot_exit, expected in ((3, 0, 3), (3, 1, 3), (0, 1, 1)):
+            with self.subTest(reconcile_exit=reconcile_exit, snapshot_exit=snapshot_exit):
+                clear_calls()
+                result = fire(
+                    "pane.exited", {"pane_id": "w1:p11"},
+                    extra_env={
+                        "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0",
+                        "FIXTURE_RECONCILE_EXIT": str(reconcile_exit),
+                        "FIXTURE_SNAPSHOT_EXIT": str(snapshot_exit),
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(read_calls()[-1]["argv"], ["status", "--write", "--trigger", "event"])
 
         # 4b. Fallback selectors: HERDR_PANE_ID and HERDR_PLUGIN_CONTEXT_JSON
         #     work when HERDR_PLUGIN_EVENT_JSON has no pane_id.
@@ -812,6 +837,26 @@ class PluginTests(unittest.TestCase):
         (self.config / "config.toml").write_text(
             f"[projects.sandbox]\npath = {json.dumps(str(project))}\n"
         )
+        ambient = Path(self.temp.name) / "ambient"
+        ambient.mkdir()
+        self.env["MULTIVERSE_STATE_DIR"] = str(ambient)
+        self.env["MULTIVERSE_CONFIG"] = str(ambient / "config.toml")
+        snapshot = self.state / "status/status.json"
+
+        def assert_snapshot():
+            self.assertTrue(snapshot.is_file(), "event must refresh plugin-state snapshot")
+            doc = json.loads(snapshot.read_text())
+            self.assertEqual(doc["producer"]["trigger"], "event")
+            self.assertEqual(doc["kind"], "multiverse.status")
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+            # The reconcile writes project history; its status writer must not
+            # write to config, ambient state, HOME, cwd, or project history.
+            self.assertEqual(list(ambient.iterdir()), [])
+            self.assertEqual(list(self.config.iterdir()), [self.config / "config.toml"])
+            self.assertEqual(
+                list(Path(self.temp.name).rglob("status.json")), [snapshot]
+            )
+
         task_status_evt = "20261204-critic-111111"
         task_no_status = "20261204-critic-333333"
         lines = []
@@ -864,6 +909,7 @@ class PluginTests(unittest.TestCase):
         r_no_status_exit = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p9"}})
         self.assertEqual(r_no_status_exit.returncode, 0, r_no_status_exit.stderr)
         self.assertNotIn("event=result", routing_log.read_text())
+        self.assertFalse(snapshot.exists())
 
         # Firing pane.agent_status_changed reconciles task_status_evt (and any other ready task in project).
         r_status = fire(
@@ -874,6 +920,8 @@ class PluginTests(unittest.TestCase):
         log_text = routing_log.read_text()
         self.assertIn(f"event=result\ttask={task_status_evt}\tstatus=done\tstate=reconciled", log_text)
         self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
+        assert_snapshot()
+        snapshot.write_text("stale snapshot sentinel\n")
 
         # Add a fresh unrecorded task and prove pane.exited reconciles it too.
         task_exit_only = "20261204-critic-444444"
@@ -891,6 +939,7 @@ class PluginTests(unittest.TestCase):
         log_text = routing_log.read_text()
         self.assertIn(f"event=result\ttask={task_exit_only}\tstatus=done\tstate=reconciled", log_text)
         self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
+        assert_snapshot()
 
     def test_hub_start_board_tab_defaults_watch_opt_in_and_stale_reopen(self):
         cli = REPO / "target/debug/multiverse"

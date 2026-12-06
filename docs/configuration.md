@@ -564,11 +564,13 @@ default, spelled out):
 
 - `gitleaks` (default `"gitleaks"`) — a bare command resolved against
   `PATH`, or an explicit path.
-- `trufflehog` (optional, unset by default) — run as a second pass, after
-  gitleaks passes, only when set *and* actually found.
-- `required` (default `true`) — a missing `gitleaks` blocks the merge
-  (exit code 3, with an install hint) rather than letting an unscanned
-  lane land silently; `false` only warns and lets the merge proceed.
+- `trufflehog` (optional, unset by default) — when explicitly set, run as
+  a second pass after gitleaks passes. When unset, skipped entirely.
+- `required` (default `true`) — a missing or non-executable `gitleaks`, or
+  a missing or non-executable `trufflehog` when `trufflehog` is explicitly
+  configured, blocks the merge (exit code 3, with an install hint) rather
+  than letting an unscanned lane land silently; `false` only warns and
+  lets the merge proceed.
 - `allowlist` (default `".gitleaks.toml"`) — a path relative to the
   project being merged (not to `config.toml`), passed to gitleaks as
   `--config` only when that file exists there.

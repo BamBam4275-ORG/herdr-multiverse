@@ -26,10 +26,14 @@ build/check tools as the fresh exporter.
 
 The script runs `export-fresh.sh` in a disposable temporary repository,
 exporting committed source `HEAD` and running every check described below.
-Its temporary single-commit history never enters the public clone. Both
-manifest versions must match the requested version before the clone's tree
-is changed. Export/check failures leave that tree and its commits untouched.
-The temporary export is removed on exit or an intercepted termination signal.
+Its temporary single-commit history never enters the public clone. Cargo runs
+inside that export pin `CARGO_BUILD_BUILD_DIR` and `CARGO_TARGET_DIR` under
+`${XDG_CACHE_HOME:-$HOME/.cache}/multiverse/sync-public/<hash>` keyed by the
+canonical public-clone path, so repeated releases reuse one cache instead of
+orphaning per-export `shared-build` directories. Both manifest versions must
+match the requested version before the clone's tree is changed. Export/check
+failures leave that tree and its commits untouched. The temporary export is
+removed on exit or an intercepted termination signal.
 
 After verification, the script removes build/check artifacts from the
 temporary tree, repeats the public-clone safety checks, and replaces the

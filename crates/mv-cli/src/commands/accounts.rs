@@ -3087,6 +3087,8 @@ mod tests {
                         role: None,
                         operator: "private-operator".into(),
                         reason: "private-reason".into(),
+                        card: None,
+                        brief: None,
                     },
                     now - 60,
                 )?;

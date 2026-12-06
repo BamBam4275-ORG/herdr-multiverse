@@ -290,7 +290,14 @@ pub fn command() -> Command {
         )
         .subcommand(Command::new("presence").about("Report operator presence (exit 2 if unknown)").arg(json()))
         .subcommand(Command::new("health").about("Report fleet health").arg(json()))
-        .subcommand(Command::new("status").about("Print the read-only, versioned fleet status feed (v1: --json only)").arg(json()))
+        .subcommand(
+            Command::new("status").about("Read or atomically write the versioned fleet status feed")
+                .arg(json())
+                .arg(flag("write", "Write <state>/status/status.json atomically (mode 0600)"))
+                .arg(value("trigger", "SOURCE", "Snapshot producer trigger")
+                    .value_parser(["command", "event", "tick", "timer"])
+                    .requires("write").hide(true)),
+        )
         .subcommand(Command::new("review-policy").about("Show effective review policy").arg(value("lane", "TASK_ID", "Resolve policy for this lane")))
         .subcommand(
             Command::new("sweep").about("Inspect and maintain fleet state")
@@ -373,7 +380,7 @@ pub fn command() -> Command {
 /// `--notify` are separate modes; the create-only flags conflict with all
 /// three. Values are validated in `commands::grant`, not here.
 fn grant() -> Command {
-    const CREATE_ONLY: [&str; 5] = ["lanes", "seat", "for", "role", "reason"];
+    const CREATE_ONLY: [&str; 7] = ["lanes", "seat", "for", "role", "reason", "card", "brief"];
     Command::new("grant")
         .about("Reserve fleet lanes for a project and tell its Nexus; --list, --revoke, or --notify manage grants")
         .arg(
@@ -385,6 +392,8 @@ fn grant() -> Command {
         .arg(value("for", "DURATION", "How long the grant lasts, e.g. 30m, 2h, 1h30m, 1d (default 2h, at most 30d)").allow_hyphen_values(true))
         .arg(role())
         .arg(value("reason", "TEXT", "Why the lanes are granted (redacted before it is stored)"))
+        .arg(value("card", "CARD_ID", "Open backlog card ID (or unique prefix) to name in the grant notice"))
+        .arg(value("brief", "PATH", "Brief path to name in the grant notice"))
         .arg(
             flag("list", "List grants without changing them")
                 .conflicts_with_all(CREATE_ONLY)
@@ -1278,8 +1287,22 @@ mod tests {
         &["directives", "show", "one", "two"],
         &["workers", "--json", "--read-only"],
         &[
-            "grant", "project", "--lanes", "2", "--seat", "seat", "--for", "2h", "--role",
-            "builder", "--reason", "release",
+            "grant",
+            "project",
+            "--lanes",
+            "2",
+            "--seat",
+            "seat",
+            "--for",
+            "2h",
+            "--role",
+            "builder",
+            "--reason",
+            "release",
+            "--card",
+            "20261206-b-abc123",
+            "--brief",
+            "docs/brief.md",
         ],
         &["grant", "--list"],
         &["grant", "--list", "project"],

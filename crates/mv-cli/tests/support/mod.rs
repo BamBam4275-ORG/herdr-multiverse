@@ -194,6 +194,15 @@ impl Sandbox {
         ] {
             fs::create_dir(sandbox.root.join(directory)).unwrap();
         }
+        // Card 20261206-b-a039fb: disable Git auto-maintenance and auto-gc in
+        // the sandbox global config so fixture commits (and later Git writes)
+        // never spawn detached `git maintenance run --auto --quiet --detach`
+        // children that race `Sandbox::snapshot()`.
+        fs::write(
+            sandbox.root.join("home/.gitconfig"),
+            "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n",
+        )
+        .unwrap();
         for project in [&sandbox.project, &sandbox.recipient] {
             let mut git = sandbox.command("git");
             git.current_dir(project).args(["init", "-q", "-b", "main"]);
@@ -210,6 +219,10 @@ impl Sandbox {
                 "user.email=integration@example.invalid",
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
                 "commit",
                 "-qm",
                 "fixture",

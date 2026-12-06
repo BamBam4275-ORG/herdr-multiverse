@@ -1,6 +1,6 @@
 # Proposal: a versioned, read-only fleet status feed
 
-Status: approved; slice 1 (`multiverse status --json` v1 core) is implemented on `main` (`crates/mv-cli/src/commands/status.rs`, `crates/mv-cli/src/commands/fleet_facts.rs`, `crates/mv-cli/tests/status_feed.rs`); the status-feed slices 2–6 in §6 are not built yet. `fleet.grants` (§4a) is planned and not emitted. Grant slices have their own numbering: the CLI (2), sweep expiry (4), and workers/accounts reservations (5) are built; dispatch admission is landing with grant slice 3; the board grant display (6) is planned.
+Status: approved; slice 1 (`multiverse status --json` v1 core) is implemented on `main` (`crates/mv-cli/src/commands/status.rs`, `crates/mv-cli/src/commands/fleet_facts.rs`, `crates/mv-cli/tests/status_feed.rs`); the snapshot writer (slice 3) is implemented in this checkout; the remaining status-feed work is tracked in §6. `fleet.grants` (§4a) is emitted by `status --json`. Grant slices have their own numbering: all six are built on `main` — the store (1), CLI and notifications (2), dispatch admission (3), sweep expiry (4), workers/accounts projections (5), and board grant display (6).
 
 **Problem:** an external status widget scrapes text from `accounts usage`, `workers` and `herdr pane list`, plus an operator-local script, to show seat usage and fleet health. Every CLI wording change breaks it, and `workers` takes 5–8 s. Both projects are going open source, so the integration must be generic: no operator-specific rows, hosts, or providers.
 
@@ -36,8 +36,8 @@ Paths are relative to the repo root.
 | Blocked-dialog kind | `classify_prompt` (`crates/mv-engine/src/blocking_prompt.rs:460`; six rules `:291-429`); trust dialogs separately (`crates/mv-engine/src/runner.rs:1143`, `commands/sweep.rs:1265`) | — | No identity/login detector exists |
 | Lifecycle manifest | `<state>/lifecycle/upgrade-resume.json` (`lifecycle.rs:37-51`, `:307-339`) | — | Precedent for a schema-versioned JSON with `deny_unknown_fields` |
 | Event hook | `[[events]]` on `pane.agent_status_changed` and `pane.exited` → `scripts/reconcile-event.sh` (5 s debounce) | — | Fires on transitions only |
-| Status feed | `multiverse status --json` (`crates/mv-cli/src/commands/status.rs`; parser `crates/mv-cli/src/args.rs:293`) | the command itself | Slice 1 only: no `blocked[]`, no `--write`, `producer.trigger` is always `command` and `interval_s` is `null`. Plain `status` without `--json` exits 1 |
-| Operator lane grants | `<state>/grant-state.json` (`crates/mv-state/src/grant_store.rs`: `store_path`, `load`, `GrantState::active_at`) | `grant` create/list/revoke/notify; `sweep` expiry; `workers` and `accounts` reservation reports | Reads and writes hold fleet `dispatch.lock`. Missing state means no grants; corrupt/unsupported state is an error. Dispatch admission is landing with grant slice 3; board grants and `fleet.grants` are planned |
+| Status feed | `multiverse status --json` / `--write` (`crates/mv-cli/src/commands/status.rs`; parser `crates/mv-cli/src/args.rs`) | command, event reconciliation, sweep tick | `--json` reads only; `--write` atomically replaces `<state>/status/status.json` at mode `0600`. `--json --write` also prints those exact bytes. Trigger is `command`, `event`, or `tick`; `interval_s` is `null`. Plain `status` exits 1 |
+| Operator lane grants | `<state>/grant-state.json` (`crates/mv-state/src/grant_store.rs`: `store_path`, `load`, `GrantState::active_at`) | `grant` create/list/revoke/notify; `dispatch` admission; `sweep` expiry; `workers`, `accounts`, `board`, and `status --json` (`fleet.grants`, §4a) | Reads and writes hold fleet `dispatch.lock`. Missing state means no grants; corrupt/unsupported state errors on `grant`/`workers`/`accounts`, warns and falls back to ordinary caps on `dispatch`, renders `?` on `board`, and emits `fleet.grants: null` in `status --json` |
 | Periodic clock | `multiverse timer install` (launchd/systemd), default 60 min, runs `sweep --tick` (`commands/timer.rs:1-47`) | `timer status` | Opt-in; `sweep --tick` sends a Nexus heartbeat prompt (`sweep.rs:175`) |
 
 ## 2. Options
@@ -118,7 +118,7 @@ Adopt **Option B, delivered so Option A is its first slice.**
 | D3 Remote transport | Consumer-side push over existing ssh, overlay only |
 | D4 Heavy slots | `null` in v1; filled later by whichever component owns heavy-job admission |
 | D5 `http-json` implementation | `curl` subprocess with the auth header on stdin, so no new TLS crate (the workspace has none; sync subprocesses are the house rule) |
-| D6 Provider secrets | `auth_env` **and** `auth_file` (owner-only, opened with `mv_core::secure_open`); timer jobs do not inherit the shell environment |
+| D6 Provider secrets | `auth_env` **and** `auth_file` (owner-only; recheck the opened file's permissions before reading); timer jobs do not inherit the shell environment |
 | D7 Project names | Emit the configured project `name`/`short` only; never paths |
 | D8 Dialog kinds | Map existing rules; `identity` stays unreachable until a detector exists; unclassified gives `other` |
 
@@ -205,7 +205,7 @@ Slice 1 (`multiverse status --json`, `crates/mv-cli/src/commands/status.rs`) imp
 | `usage.last_error` | `null` \| `timeout` \| `http_status` \| `parse` \| `auth_missing` \| `spawn` (a kind only, never a message) |
 | `breaker.state` | `closed` \| `open` \| `half_open` |
 | `halt.kind` | `fleet_down` \| `quota_park` \| `manual` \| `unreadable` (`quota_park` is reserved; slice 1 never emits it) |
-| `fleet.grants.entries[].state` (planned, §4a) | `active` \| `expired` |
+| `fleet.grants.entries[].state` (§4a) | `active` \| `expired` |
 | `passdown_state` | `absent` \| `up` \| `pending` \| `wrapped` \| `quota-pending` \| `quota-wrapped` \| `unreadable` |
 | `dialog_kind` | `money` \| `permission` \| `update` \| `trust` \| `identity` \| `other` |
 
@@ -244,18 +244,18 @@ The seat limit is `cap`, the existing `accounts limit` cap; there is no separate
 
 All timestamps are UTC RFC 3339 with `Z`. Remote consumers allow 30 s of clock skew.
 
-## 4a. Planned: `fleet.grants`
+## 4a. `fleet.grants`
 
-**Not emitted today.** `status --json` on main has no `grants` key (`crates/mv-cli/src/commands/status.rs`, `Fleet`). This is an additional status-feed producer slice. The operator lane-grant slices have separate numbering from §6:
+**Emitted.** `status --json` carries `fleet.grants` as the last `fleet` key, after `heavy_slots` (`crates/mv-cli/src/commands/status.rs`: `Fleet`, `grants`; unit tests in the same file, CLI tests in `crates/mv-cli/tests/status_feed.rs`). This is an additional status-feed producer slice. The operator lane-grant slices have separate numbering from §6:
 
 | Grant slice | State | Source |
 |---|---|---|
 | 1: store | Built | `crates/mv-state/src/grant_store.rs` |
 | 2: CLI and notifications | Built | `crates/mv-cli/src/args.rs` (`grant`), `crates/mv-cli/src/commands/grant.rs` |
-| 3: dispatch admission | Landing with slice 3; not on main at this review | Current capacity checks: `crates/mv-engine/src/dispatch.rs` (`check_fleet_capacity`); no grant consumption yet |
+| 3: dispatch admission | Built | `crates/mv-engine/src/dispatch.rs` (`grant_capacity_view`, `check_fleet_capacity_with_grants`, `evaluate_final_admission_with_grants`), `crates/mv-engine/src/selector.rs` (`GrantSelectorRules`, `check_seat_with_quota_and_grants`), `crates/mv-cli/src/commands/dispatch.rs` (`recheck_admission`, `record_dispatch`) |
 | 4: sweep expiry | Built | `crates/mv-cli/src/commands/sweep.rs` (`grant_expiry_lines`) |
 | 5: workers/accounts projections | Built | `crates/mv-cli/src/commands/workers.rs` (`GrantReservations`), `crates/mv-cli/src/commands/accounts.rs` |
-| 6: board grant display | Planned | No grant projection in `board_data.rs` or `mv-board` yet |
+| 6: board grant display | Built | `crates/mv-cli/src/commands/board_data.rs` (`grants_snapshot`), `crates/mv-board/src/status_cards.rs` (`GrantsSnapshot`, `grants_card_lines`), `crates/mv-board/src/accounts.rs` (`account_grant_lines`), `crates/mv-board/src/render.rs` |
 
 The built command is:
 
@@ -270,7 +270,7 @@ It defaults to one lane for two hours, validates the configured project and opti
 
 **Current workers/accounts projections:** `workers --json` already emits a top-level `grants` object with `active_count`, `reserved_lanes`, and `reservations`. Each reservation carries `id`, `project`, optional `seat`/`role`, `total_lanes`, `consumed_lanes`, `remaining_lanes`, Unix-seconds `expires_at`, and `status: "active"`. Text `workers` appends equivalent detail without changing live occupancy or configured caps. `accounts` lists targeted grants beneath their seat and untargeted grants separately; `accounts usage` shows only seat-targeted grants, with the same `grants` object per row in JSON. These projections use `GrantState::active_at`, omit due and terminal grants, and never expire or rewrite the grant JSON. Corrupt state returns an operation error rather than empty reservations.
 
-Everything below that describes `fleet.grants` is a producer contract, not an emitted field. The producer will build on the store's existing `load`/`GrantState::active_at` API without changing it; including expired entries awaiting sweep also requires inspecting `GrantState::active`.
+The producer builds on the store's existing `load`/`GrantState::active_at` API without changing it: `reserved` reuses the workers/accounts projection (`workers.rs`: `GrantReservations::from_state`, `reserved_lanes`), and expired entries awaiting sweep come from `GrantState::active`.
 
 **Shape** (additive, so `schema_version` stays `1`):
 
@@ -317,30 +317,33 @@ Entries come from the store's `active` map in ID order. Terminal history (`exhau
 
 **Staleness:** the clock is `generated_at`, and the whole-file rules in the table above apply. Consumers recompute `state` from `expires_at`: a grant that expired after `generated_at` reserves nothing, even in a file that is still fresh.
 
-**Read cost (constraint on the producer slice):** `grant_store::load` takes the fleet `dispatch.lock` even to read. Dispatch holds that lock through final admission, so the read can wait up to the 30 s default lock timeout (`crates/mv-core/src/lock.rs:29`). That is well past slice 1's 1.5 s p95 falsifier. Taking the lock also creates `dispatch.lock` if it is missing, which breaks slice 1's "state dir unchanged" falsifier on a fleet that has never dispatched. The producer slice must deal with both, and a lock timeout reports `null`.
+**Read cost:** `grant_store::load` takes the fleet `dispatch.lock` even to read. Dispatch holds that lock through final admission, and the store's default lock timeout is 30 s (`crates/mv-core/src/lock.rs:29`), well past slice 1's 1.5 s p95 falsifier. Taking the lock also creates `dispatch.lock` if it is missing, which would break slice 1's "state dir unchanged" falsifier on a fleet that has never dispatched. The producer handles both. A missing `grant-state.json` reads as empty without taking the lock. Otherwise the producer takes `dispatch.lock` itself with a 500 ms timeout (`status.rs`: `GRANT_LOCK_TIMEOUT`), and `load` re-enters that lock on the same thread. A lock still busy after 500 ms reports `null`.
 
-**Dispatch reservation math — landing with grant slice 3.** Main currently records and projects reservations but does not enforce this admission contract:
+**Dispatch reservation math (built, grant slice 3):**
 
-- Ordinary dispatch counts other projects' active `remaining` lanes as occupied: effective open = live open + other projects' remaining.
-- A matching granted dispatch consumes one lane during the final admission recheck, under the fleet lock. It then bypasses the fleet `max_concurrent` check and the target project's ceiling. The new worker counts in `fleet.workers`, and `remaining` drops by one, so what is left for other projects does not change until the grant is released or expires.
+- Ordinary dispatch counts other projects' active `remaining` lanes as occupied: `effective_open = live_open + other_project_remaining` (`mv-engine::dispatch::GrantCapacityView::adjust_capacity_for_ordinary`).
+- During final admission under the fleet `dispatch.lock` (`recheck_admission`), a matching active grant lets its project start past the fleet `max_concurrent` check, the target project's ceiling (`max_slots`), and floor-borrowing refusals (`evaluate_final_admission_with_grants`), selecting the most specific matching grant first (seat+role, seat-only, role-only, then untargeted; ties broken by earliest `expires_at`, then `id`). Once preparation, validation, and a second halt check succeed, `record_dispatch` atomically consumes one lane and appends the dispatch line to `routing.log` inside a single `grant_store::with_locked` transaction. The new worker counts in `fleet.workers`, and `remaining` drops by one, so what is left for other projects does not change until the grant is released or expires.
 - A grant can exceed `max_concurrent` on purpose. `fleet.workers + fleet.grants.reserved > fleet.max_concurrent` is a legitimate operator overage, not an error. `used` lanes are already inside `workers` and are not counted twice.
-- Other projects keep their configured floors after reservations are subtracted.
-- A failed safety check or a failed launch consumes nothing: an error inside the store transaction rolls the consume back.
+- Other projects keep their configured floors: each granted project's own reservation is subtracted from its floor gap so granted projects are not double-counted while every other project's floor gap remains protected.
+- Failed safety checks, failed preparation or validation, an intervening halt, or an error inside the `grant_store::with_locked` transaction (including appending `routing.log`) consume nothing: the transaction rolls the consume back without writing `grant-state.json`.
 
-**Admission contract for slice 3: a capacity override only.** A grant will override the fleet `max_concurrent` check and the target project's ceiling. It will override the project's role-eligibility refusal only when the grant explicitly names that role, and that seat if one is named. It will **not** override:
+**Admission contract (built, grant slice 3): a capacity override only.** A matching active grant overrides the fleet `max_concurrent` check, the target project's ceiling (`max_slots`), and floor-borrowing refusals. It overrides a seat's `roles_allowed` restriction only when the grant explicitly names that role (and that seat, if the grant specifies `--seat`); a grant without `--role` never bypasses `roles_allowed`. When ordinary capacity is unavailable and every matching grant specifies `--seat`, seat selection restricts candidates to those targeted seats. A grant **never** overrides:
 
-- per-seat caps (`AT CAP`), the quota floor (`DRAINING`), or an open or half-open breaker (`FENCED`, `HALF-OPEN`);
-- fleet halt, including a quota park;
-- model or config validity, or Herdr connectivity failures;
-- a named `--seat` that fails these checks (no lane is consumed).
+- per-seat caps (`AT CAP`), the quota floor (`DRAINING`) or passive quota limits, seat availability/lending/local health, or an open or half-open breaker (`FENCED`, `HALF-OPEN`);
+- fleet halt or project quota park;
+- dialogs or prompts (a grant never answers or dismisses a blocking or trust prompt);
+- model, command, brief-length, or config validity, or Herdr connectivity failures (if Herdr cannot confirm live fleet/seat state, dispatch refuses before consuming a grant);
+- a grant's targeted `--seat` when that seat fails any of the checks above (dispatch does not fall back to an untargeted seat when capacity requires the grant, and no lane is consumed).
 
-On corrupt grant state, slice 3 will warn, ignore grants for that attempt, and enforce ordinary caps. This admission fallback differs from the current `workers`/`accounts` error and the proposed feed `null`. `--force` is not a grant.
+On unreadable grant state (corrupt JSON, unsupported schema version, or I/O error), dispatch emits one stderr warning per invocation (`warning: grant state unreadable (<err>); grants ignored, ordinary caps enforced`), ignores grants for that attempt (no reservation, no capacity or `roles_allowed` bypass, no grant consumed, and `grant-state.json` left untouched), and enforces ordinary fleet, project, and seat caps. The atomic consume path in `record_dispatch` still fails closed on unreadable state so a lane is never burned or overwritten. This admission fallback differs from `workers`/`accounts` (which return an error), `board` (which renders `?`), and the feed's `null`. `--force` is not a grant.
 
 **Built notification behavior:** creation commits the grant, then attempts hub activity mail and a safe Nexus nudge. Both use `You have a granted lane: dispatch <card-id> (<card-title>) now`, naming the top READY card (open, not linked to a task, priority then creation time). A halt or no READY card withholds both without claiming an attempt. A blocked Nexus, unreadable pane, or idle pane classified as a dialog/menu/trust prompt receives no typing; a working Nexus receives one unverifiable prompt. A grant never answers or dismisses any prompt. `grant --notify ID` sends pending notices or spends at most one explicit retry after a known failure per channel, only while the grant is active. Delivered or possibly delivered notices are never resent. Notification failure does not roll back the reservation (`grant.rs`: `create`, `deliver_notices`, `nudge_nexus`; `grant_store.rs`: `claim_notice`).
 
-**Built expiry and revoke:** `grant --revoke ID`, bare `sweep`, and `sweep --tick` release unused lanes only; running workers are never preempted and consumed lanes stay in retained history. Sweep expires due grants once per pass even during a halt. `--dry-run` reports without rewriting the grant JSON. A missing grant file makes the expiry leg a no-op; corrupt state or a lock error produces a warning line and does not fail the whole sweep. Before sweep, a due entry is already excluded by `Grant::is_active` and by the workers/accounts projections; `grant --list` labels it expired awaiting sweep. The proposed feed would show such an entry as `state: "expired"`, reserving nothing (`sweep.rs`: `grant_expiry_lines`; `grant.rs`: `list_lines`, `revoke`).
+**Built expiry and revoke:** `grant --revoke ID`, bare `sweep`, and `sweep --tick` release unused lanes only; running workers are never preempted and consumed lanes stay in retained history. Sweep expires due grants once per pass even during a halt. `--dry-run` reports without rewriting the grant JSON. A missing grant file makes the expiry leg a no-op; corrupt state or a lock error produces a warning line and does not fail the whole sweep. Before sweep, a due entry is already excluded by `Grant::is_active` and by the workers/accounts projections; `grant --list` labels it expired awaiting sweep. The feed shows such an entry as `state: "expired"`, reserving nothing (`sweep.rs`: `grant_expiry_lines`; `grant.rs`: `list_lines`, `revoke`).
 
-**No-secrets contract for the proposed feed:** omit grant `reason` (free text), `operator` (identity), and notice state. Current workers/accounts reservation objects already omit all three; the human-facing grant create/list command does print the redacted reason. IDs minted by `grant.rs::mint_grant_id` contain only a date, `grant`, and a six-hex suffix, not a reason, path or host.
+**Built board display (grant slice 6):** `board` builds a `GrantsSnapshot` from the shared `GrantReservations` projection (`board_data.rs`: `grants_snapshot`) without creating `dispatch.lock` when `grant-state.json` is absent. When grants are active, the STATUS row adds a `GRANTS (N)` card listing each grant's project, remaining/used lanes, expiry, and seat/role, and matching seat cards list seat-targeted grants. Unreadable grant state never fails the board; it renders `GRANTS (?)` and `grants ? (state unreadable)` rather than zero reservations (`status_cards.rs`: `grants_card_lines`; `accounts.rs`: `account_grant_lines`).
+
+**No-secrets contract for the feed:** omit grant `reason` (free text), `operator` (identity), and notice state. Current workers/accounts reservation objects already omit all three; the human-facing grant create/list command does print the redacted reason. IDs minted by `grant.rs::mint_grant_id` contain only a date, `grant`, and a six-hex suffix, not a reason, path or host.
 
 ## 5. The no-secrets rule
 
@@ -364,18 +367,18 @@ The feed carries **names, counts, percentages, enums and UTC timestamps only.** 
 
 ## 6. Who builds what
 
-Each slice is independently mergeable and carries its own test and falsifier. Slices 1 and 2 are the Option A prefix. Slice 1 is **shipped** on `main`; slices 2–6 remain unbuilt.
+Each slice is independently mergeable and carries its own test and falsifier. Slices 1 and 2 are the Option A prefix. Slice 1 is **shipped** on `main`; slice 3 is implemented in this checkout.
 
 | # | Side | Slice | Tests / evidence | Falsifier | Effort |
 |---|---|---|---|---|---|
 | 1 | multiverse | **Shipped** (`172d5cf`, card `20261204-b-b04f14`) — **`status --json` v1 core:** `fleet`, `halt`, `seats` from the stored gauge only, and `projects` (`crates/mv-cli/src/commands/status.rs`, `docs/cheat-sheet.md`). Reads state only: no reconcile, no provider, no `grok` spawn, no token cache, no pane read. Owed/mail/last-cycle/Nexus/seat-count helpers were lifted out of `LiveSource` into `crates/mv-cli/src/commands/fleet_facts.rs` | `crates/mv-cli/tests/status_feed.rs` with fake Herdr: golden shape; `herdr_ok:false` gives `null`, not `0`; byte/mtime read-only check; `MULTIVERSE_GROK_BIN` sentinel; canary no-secrets test; p95 timing test over 32 fixture projects under 1.5 s | The state dir (tree, bytes, mtimes) differs after a run; `MULTIVERSE_GROK_BIN` pointing at a sentinel-writing script leaves the sentinel; a canary appears; p95 > 1.5 s | M (2–3 d) |
 | 2 | multiverse | **`blocked[]`:** one pane read per Herdr-`blocked` agent, classified to `dialog_kind`; pane text discarded in memory | Unit test of the rule→kind table over the existing `tests/fixtures/sandbox-dialog/` and `stall-cause/` captures; canary test that dialog text is never emitted | A fixture dialog maps to `other` when a rule exists; dialog text found in the output | S (1 d) |
-| 3 | multiverse + packaging | **Snapshot writer:** `status --write` atomically writes `<state>/status/status.json` (`0600`). It is called from `scripts/reconcile-event.sh` after its reconcile (same debounce) and from `sweep --tick` | Byte-equality test between the `--json` stdout and the file, apart from `producer.trigger`; `scripts/test_plugin.py` case that an event produces or refreshes the file under an isolated `HERDR_PLUGIN_STATE_DIR` | The file differs from the command beyond `trigger`; a reader observes a partial file; the hook writes outside the plugin state dir | S (1 d) |
+| 3 | multiverse + packaging | **Implemented — snapshot writer:** `status --write` atomically writes `<state>/status/status.json` (`0600`). It is called from `scripts/reconcile-event.sh` after its reconcile (same debounce, trigger `event`) and from `sweep --tick` (trigger `tick`, including while halted; dry-run and read-only ticks do not write). Neither status mode runs usage providers. `--json --write` prints the exact snapshot bytes; standalone `--write` is silent. The hook preserves reconcile failures and still attempts the snapshot refresh | Byte-equality test between the `--json` stdout and the file, apart from `producer.trigger`; `scripts/test_plugin.py` case that an event produces or refreshes the file under an isolated `HERDR_PLUGIN_STATE_DIR` | The file differs from the command beyond `trigger`; a reader observes a partial file; the hook writes outside the plugin state dir | S (1 d) |
 | 4 | multiverse | **Opt-in status job:** `timer install --status-interval-seconds N` adds a second launchd/systemd unit running `status --write`, reusing `timer.rs`'s runner, `MARKER` and uninstall guarantees; `timer status` reports both units | Existing timer test harness (Runner fake): dry-run prints both units; uninstall removes exactly what install wrote | Uninstall leaves a unit behind or deletes an unmarked file; the job inherits `MULTIVERSE_READ_ONLY` | S–M (1–2 d) |
 | 5 | multiverse | **Pluggable seat-usage providers.** See the sub-slices below | See the sub-slices below | See the sub-slices below | L (4–6 d) |
 | 6 | widget | **Generic `multiverse` source:** file-first, local exec fallback only, per-section budgets from §4. Generic `http-json`/`command`/`file` row types with field mapping and `dependsOn` (row names, `group:`, `host:`). Phase 2: after a local read, push the snapshot to `<widget data dir>/feed/status.json` on remote hosts over the existing ssh channel (write to `.tmp`, then rename, `umask 077` / owner-only ACL); the remote config points `source` at that file. Remote file staleness is authoritative: rows go stale past 2× the expected interval, with one WARN "fleet feed stale" past 10 minutes and no command fallback. Retire the operator-local usage script and the awk/grep rows only after slice 5 covers every vendor the script reads and the new rows have run side by side with the old ones for 24 hours with matching numbers | Widget-side fixtures for every `schema_version:1` example in §4, including the `herdr_ok:false` and `heavy_slots:null` cases | A Herdr-derived `null` renders as OK or zero; an unknown `schema_version` renders instead of erroring; a 3-minute-old file shows `blocked` as fresh | M (2–3 d) |
 
-Status-feed build status: slice 1 is on main (`crates/mv-cli/src/commands/status.rs`, tests in `crates/mv-cli/tests/status_feed.rs`). Status-feed slices 2–6 in this section are not. `fleet.grants` (§4a) is an additional planned producer slice. The grant CLI, sweep expiry and workers/accounts projections are already on main; grant-aware admission is landing with grant slice 3, and board grants remain planned.
+Status-feed build status: slice 1 is on main (`crates/mv-cli/src/commands/status.rs`, tests in `crates/mv-cli/tests/status_feed.rs`). The snapshot writer (slice 3) is implemented in this checkout; the opt-in status job, providers, and widget work remain separate slices. `fleet.grants` (§4a), an additional producer slice, is on main. All six operator lane-grant slices (store, CLI/notifications, dispatch admission, sweep expiry, workers/accounts projections, and board grant display) are on main.
 
 **Slice 5 sub-slices** (each separately mergeable):
 
@@ -384,7 +387,11 @@ Status-feed build status: slice 1 is on main (`crates/mv-cli/src/commands/status
   - The `map` covers `pct_used` or `pct_left`, `scale` (`unit` or `percent`), `resets_at`, `window`, optional `rows` (pointer to an array of per-account objects) and `aggregate` (`max` or `min`, default `max`).
   - Output is a `GaugeEntry` written to `gauge-state.json`.
   - Existing vendor readers become `builtin:` providers with no config change. `usage_file` keeps working.
-- **5b: `http-json` via `curl`.** The header is passed on stdin, never on argv.
+- **5b: `http-json` via `curl`.** Implemented in `crates/mv-engine/src/usage.rs` through the explicit refresh API; slice 5c owns refresh call sites.
+  - `auth_env` or `auth_file` supplies a bearer token. Leading/trailing whitespace is trimmed; empty values, embedded whitespace/control characters, and credentials larger than 16 KiB are refused as `auth_missing`. Files must be regular and have no group/world permissions; those checks are repeated against the opened file before reading.
+  - The `Authorization: Bearer` header is passed on curl's stdin (`--header @-`), never on argv. Curl does not inherit the configured auth environment variable. Its stderr and raw response never reach logs, errors, or state.
+  - Curl uses the configured timeout plus a parent-enforced deadline, a 1 MiB output cap, HTTP(S) only, no redirects, and no `.curlrc`. Non-2xx responses become `http_status`; transport/JSON/auth failures expose only fixed error kinds.
+  - HTTP refreshes use the same `min_interval_s` attempt throttle and keep-old-observation-on-failure rules as file/command providers. Reads and builtin readers are unchanged.
 - **5c: converge readers.** `accounts`, `board` and dispatch all read the same read-only normalized gauge view. Providers refresh only in `status --write`, `sweep --tick` and dispatch selection.
 - **Prior prerequisites (already fixed on `main`):**
   - R2: no `grok` spawn on reads (card `20261204-b-a2324e`).

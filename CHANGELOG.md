@@ -9,6 +9,88 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-06
+
+### Added
+
+- CLI: `status --json` now emits `fleet.grants` (status-feed §4a): the
+  reserved lane count and one entry per unfinished grant, with due grants
+  awaiting sweep shown as `expired`. A missing grant store is an empty
+  object; unreadable state or a fleet lock busy past 500 ms is `null`,
+  never zero reservations. A new sweep test pins that `--dry-run` reports
+  a grant expiring exactly now.
+- CLI: `multiverse status --json` now emits `blocked[]` (status feed slice 2):
+  for each agent Herdr reports `blocked`, it performs one visible pane read,
+  classifies the dialog to `dialog_kind` (`money`, `permission`, `update`,
+  `trust`, or `other`) using the shared vendor-aware classifiers, and discards
+  pane text in memory without emitting it. Blocked Nexus panes emit `task: null`,
+  and an unreachable Herdr emits `"blocked": null` rather than `[]`.
+- Usage providers: fetch `http-json` with bounded system curl, bearer auth on
+  stdin from an environment variable or an owner-only file, normalized gauges,
+  refresh throttling, and preservation of prior observations on failure.
+- Status feed: `status --write` atomically replaces `<state>/status/status.json`
+  at mode `0600`; `--json --write` also prints the exact snapshot bytes. Pane
+  event reconciliation refreshes it under the existing debounce with trigger
+  `event`, and `sweep --tick` refreshes it with trigger `tick` (including while
+  halted, excluding dry-run and read-only ticks). Plain `status --json` remains
+  read-only; neither status mode runs usage providers.
+- Seat usage: parse and validate `[accounts.<name>.usage]` with RFC 6901
+  mappings, unit/percent scales, row aggregation, and refresh intervals.
+  File and direct-argv command providers can normalize into the existing
+  atomic gauge store through an explicit refresh API; failures keep the
+  previous observation. HTTP configuration is accepted for the next slice,
+  without fetching credentials or making requests. Builtin readers and
+  `usage_file` retain their behavior; reader/write-path wiring is a later slice.
+
+### Changed
+
+- Docs: updated `docs/proposals/status-feed.md`, `docs/ONBOARDING.md`, and
+  `docs/architecture.md` to document shipped operator lane-grant dispatch
+  admission (slice 3) and board display (slice 6) in present tense, including
+  effective-open reservation math, capacity-only override limits, no
+  consumption on failed safety checks, and the unreadable grant-state warning
+  and ordinary-cap fallback.
+
+### Fixed
+
+- Release: `scripts/release/sync-public.sh` now pins `CARGO_BUILD_BUILD_DIR`
+  and `CARGO_TARGET_DIR` to a stable cache path under
+  `${XDG_CACHE_HOME:-$HOME/.cache}/multiverse/sync-public/<hash>` keyed by
+  the canonical public-clone path, so repeated releases reuse one Cargo cache
+  instead of minting an orphaned `~/.cargo/shared-build/<hash>` directory per
+  temporary export.
+- CLI: `status --json` and `status --write` read grant snapshots without
+  waiting on or creating `dispatch.lock`; unreadable grant state remains `null`.
+- CLI: `workers`, `accounts`, and every `board` frame (including `--watch`)
+  now read grant reservations from a lock-free snapshot
+  (`grant_store::load_snapshot`) instead of taking the fleet `dispatch.lock`,
+  so they no longer stall up to 30 s behind a running dispatch and never
+  create `dispatch.lock`. Corrupt or unsupported grant state is still an
+  error, never zero reservations; grant mutations and dispatch admission
+  still hold the lock.
+- CLI: `worktrees <path> --merge` now refuses with exit code 3 and an install
+  hint when `[secrets_scan] required = true` and `trufflehog` is explicitly
+  configured but missing or non-executable, matching missing `gitleaks`
+  behavior; when `required = false`, it emits a `WARNING` and proceeds, and
+  when `trufflehog` is unconfigured, behavior is unchanged.
+- CLI: `multiverse grant` gained optional `--card <card-id>` (validated
+  against the project's open backlog cards) and `--brief <path>` flags,
+  stored backward-compatibly on `grant-state.json` and shown by
+  `grant --list`. Grant mail and Nexus nudges now name the requested
+  card/brief, quote a non-default `--reason` without auto-suggesting a
+  backlog card, and only fall back to the project's top READY card when
+  none of `--card`, `--brief`, or a custom `--reason` is given.
+- Tests: stabilize `status_p95_stays_under_budget_on_many_projects` under host
+  load with same-run calibration and best-of-3 batches, and disable Git
+  auto-maintenance/auto-gc in `mv-cli` test sandboxes so detached maintenance
+  cannot race `result_reads_completed_legacy_role_artifact_without_rewriting_it`.
+- Test-only: the HTTP usage-provider timeout test checks that curl exited
+  with `ps -p`, not a raw `kill`, so the mv-core guard against kill call
+  sites passes. The three non-dry-run `sweep --tick` conformance
+  scenarios now script the extra `agent list` read made by the status
+  snapshot refresh, listed as an intentional divergence from the Python
+  oracle.
+
 ## [0.1.31] - 2026-12-06
 
 ### Added

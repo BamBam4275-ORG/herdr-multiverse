@@ -115,6 +115,16 @@
             "exit": 0,
             "stdout": "How should I finish?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n"
           }
+        },
+        {
+          "match_argv": [
+            "agent",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": []}}\n"
+          }
         }
       ],
       "expect": {

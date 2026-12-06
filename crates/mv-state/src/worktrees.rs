@@ -4806,10 +4806,12 @@ impl Worktrees {
     }
 
     /// `trufflehog git file://<root> --since-commit <trunk> --branch <lane>
-    /// --only-verified --fail --json`. Advisory only — unlike `gitleaks`, a
-    /// missing `trufflehog` never blocks the merge regardless of
-    /// `[secrets_scan] required`, matching "if trufflehog is configured and
-    /// present" in the card this implements. `--fail` exits TruffleHog with
+    /// --only-verified --fail --json`. Invoked only when `[secrets_scan]
+    /// trufflehog` is explicitly configured; if it cannot be run
+    /// (`ScanError::Missing`), [`Self::merge`] enforces `[secrets_scan]
+    /// required` the same way it does for `gitleaks` (refuse with
+    /// [`MergeError::ScannerMissing`] / exit 3 when `required = true`, warn
+    /// and proceed when `required = false`). `--fail` exits TruffleHog with
     /// code 183 on a verified finding (verified against its own `--help`;
     /// it does not reuse exit code 1). `--json` switches output to one
     /// finding object per line so [`redact_trufflehog_output`] can reliably
@@ -4864,8 +4866,9 @@ impl Worktrees {
     /// A finding from either scanner refuses the merge outright (exit 1 at
     /// the `mv-cli` boundary) with its own redacted evidence file named in
     /// the error text; [`MergeError::ScannerMissing`] is the one case that
-    /// maps to exit 3 instead, for a *required* `gitleaks` this could not
-    /// even run.
+    /// maps to exit 3 instead, for a *required* `gitleaks` (or an explicitly
+    /// configured `trufflehog` when `required` is true) this could not even
+    /// run.
     ///
     /// Also refuses outright, before anything else runs, when this
     /// checkout is already mid-merge (`MERGE_HEAD` present, or unmerged
@@ -4941,8 +4944,20 @@ impl Worktrees {
                     )));
                 }
                 Ok(None) => {}
-                // Advisory: a configured-but-absent trufflehog never blocks.
-                Err(ScanError::Missing) => {}
+                Err(ScanError::Missing) => {
+                    if secrets.required {
+                        return Err(MergeError::ScannerMissing(format!(
+                            "trufflehog ({trufflehog}) was not found or could not be run; install \
+                             it (https://github.com/trufflesecurity/trufflehog#installation) and \
+                             retry, unset [secrets_scan] trufflehog, or set [secrets_scan] \
+                             required = false to merge without it."
+                        )));
+                    }
+                    warnings.push(format!(
+                        "WARNING: trufflehog ({trufflehog}) was not found or could not be run; \
+                         [secrets_scan] required = false, skipping trufflehog pass for {task}."
+                    ));
+                }
                 Err(ScanError::Failed(message)) => {
                     return Err(MergeError::Refused(format!("trufflehog failed: {message}")));
                 }
@@ -13608,13 +13623,16 @@ pub(crate) mod tests {
         fs::remove_file(&trufflehog).ok();
     }
 
-    /// A configured trufflehog that cannot be run is advisory only — unlike
-    /// gitleaks, it never blocks the merge regardless of `required`.
+    /// Card `20261206-b-6e8764`: when `[secrets_scan] required = true` and
+    /// `trufflehog` is explicitly configured, a missing binary refuses the
+    /// merge with [`MergeError::ScannerMissing`] (exit 3 at the CLI boundary)
+    /// and an install hint, leaving main untouched.
     #[test]
-    fn merge_proceeds_when_a_configured_trufflehog_cannot_be_run() {
+    fn merge_blocks_when_configured_trufflehog_is_missing_and_required() {
         let repo = TempRepo::new();
         let store = repo.store();
         done_lane(&store, "task");
+        let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
         let gitleaks = fake_scanner("exit 0");
         let mut secrets = secrets_scan_with(&gitleaks);
         secrets.trufflehog = Some(
@@ -13624,9 +13642,134 @@ pub(crate) mod tests {
                 .to_string(),
         );
 
+        let error = store.merge("task", &secrets, &[]).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                MergeError::ScannerMissing(m)
+                    if m.contains("trufflehog") && m.contains("install")
+            ),
+            "{error}"
+        );
+        let after = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        assert_eq!(
+            before, after,
+            "a missing configured required trufflehog must merge nothing"
+        );
+        fs::remove_file(&gitleaks).ok();
+    }
+
+    /// Card `20261206-b-6e8764`: a non-executable configured `trufflehog`
+    /// binary hits `PermissionDenied` -> `ScanError::Missing` and is refused
+    /// the same way as a missing binary when `required = true`.
+    #[test]
+    fn merge_blocks_when_configured_trufflehog_is_not_executable_and_required() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        let gitleaks = fake_scanner("exit 0");
+        let non_exec = std::env::temp_dir().join(format!(
+            "mv-state-nonexec-trufflehog-{}-{}",
+            std::process::id(),
+            nonce()
+        ));
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&non_exec).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+        fs::set_permissions(&non_exec, perms).unwrap();
+
+        let mut secrets = secrets_scan_with(&gitleaks);
+        secrets.trufflehog = Some(non_exec.display().to_string());
+
+        let error = store.merge("task", &secrets, &[]).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                MergeError::ScannerMissing(m)
+                    if m.contains("trufflehog") && m.contains("install")
+            ),
+            "{error}"
+        );
+        let after = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        assert_eq!(
+            before, after,
+            "a non-executable configured required trufflehog must merge nothing"
+        );
+        fs::remove_file(&gitleaks).ok();
+        fs::remove_file(&non_exec).ok();
+    }
+
+    /// Card `20261206-b-6e8764`: when `trufflehog` is not configured (`None`),
+    /// `required = true` does not require it and the merge proceeds cleanly.
+    #[test]
+    fn merge_proceeds_when_trufflehog_is_unconfigured() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let gitleaks = fake_scanner("exit 0");
+        let secrets = secrets_scan_with(&gitleaks);
+        assert_eq!(secrets.trufflehog, None);
+        assert!(secrets.required);
+
         let result = store.merge("task", &secrets, &[]).unwrap();
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         fs::remove_file(&gitleaks).ok();
+    }
+
+    /// Card `20261206-b-6e8764`: when `trufflehog` is configured and missing
+    /// but `required = false`, the merge proceeds with an advisory warning.
+    #[test]
+    fn merge_warns_and_merges_when_configured_trufflehog_is_missing_and_not_required() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let gitleaks = fake_scanner("exit 0");
+        let mut secrets = secrets_scan_with(&gitleaks);
+        secrets.required = false;
+        secrets.trufflehog = Some(
+            std::env::temp_dir()
+                .join(format!("mv-state-missing-trufflehog-{}", nonce()))
+                .display()
+                .to_string(),
+        );
+
+        let result = store.merge("task", &secrets, &[]).unwrap();
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(
+            result.warnings[0].starts_with("WARNING:")
+                && result.warnings[0].contains("trufflehog")
+                && result.warnings[0].contains("required = false"),
+            "{:?}",
+            result.warnings
+        );
+        fs::remove_file(&gitleaks).ok();
+    }
+
+    /// A configured `trufflehog` that runs and fails (nonzero exit other than
+    /// 183) still refuses the merge with [`MergeError::Refused`] regardless of
+    /// `required`.
+    #[test]
+    fn merge_refuses_when_configured_trufflehog_fails_to_run_cleanly() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        let gitleaks = fake_scanner("exit 0");
+        let trufflehog = fake_scanner("echo 'boom' >&2\nexit 2");
+        let mut secrets = secrets_scan_with(&gitleaks);
+        secrets.required = false;
+        secrets.trufflehog = Some(trufflehog.display().to_string());
+
+        let error = store.merge("task", &secrets, &[]).unwrap_err();
+        assert!(
+            matches!(&error, MergeError::Refused(m) if m.contains("trufflehog failed")),
+            "{error}"
+        );
+        let after = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        assert_eq!(before, after, "a failed trufflehog must merge nothing");
+        fs::remove_file(&gitleaks).ok();
+        fs::remove_file(&trufflehog).ok();
     }
 
     /// Point 1 of card `20261116-b-9a5c0c`: a verified TruffleHog finding

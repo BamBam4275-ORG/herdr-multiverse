@@ -621,6 +621,265 @@ pub struct Account {
     /// `grok.json`). When unset, falls back to the vendor's environment
     /// override and default path under `<fleet state dir>/home/.multiverse/seat-usage/`.
     pub usage_file: Option<String>,
+    /// Explicit provider override; absence retains the builtin vendor reader.
+    pub usage: Option<UsageProvider>,
+}
+
+/// A usage source. HTTP configuration is accepted ahead of its fetch implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageKind {
+    File,
+    Command,
+    HttpJson,
+}
+
+/// Scale of a mapped percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageScale {
+    Unit,
+    Percent,
+}
+
+/// Aggregate in the source metric's direction, before converting used to left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageAggregate {
+    Max,
+    Min,
+}
+
+/// RFC 6901 pointers, relative to each row when `rows` is configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageMap {
+    pub pct_used: Option<String>,
+    pub pct_left: Option<String>,
+    pub scale: UsageScale,
+    pub resets_at: Option<String>,
+    /// Pointer to a positive integer duration in minutes.
+    pub window: Option<String>,
+    pub rows: Option<String>,
+    pub aggregate: UsageAggregate,
+}
+
+/// `[accounts.<name>.usage]`. Auth fields hold references only, never credentials.
+/// `argv` is executed directly, with no shell interpretation. Defaults are a
+/// 5-second timeout and a 300-second refresh interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageProvider {
+    pub kind: UsageKind,
+    pub path: Option<String>,
+    pub argv: Vec<String>,
+    pub url: Option<String>,
+    pub auth_env: Option<String>,
+    pub auth_file: Option<String>,
+    pub timeout_ms: u32,
+    pub min_interval_s: u32,
+    pub map: UsageMap,
+}
+
+fn valid_json_pointer(pointer: &str) -> bool {
+    if !pointer.is_empty() && !pointer.starts_with('/') {
+        return false;
+    }
+    let mut chars = pointer.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn usage_pointer(table: &Table, scope: &str, key: &str) -> Result<Option<String>, ConfigError> {
+    let pointer = optional_str(table, scope, key)?;
+    if pointer.as_deref().is_some_and(|p| !valid_json_pointer(p)) {
+        return Err(ConfigError::new("invalid JSON pointer"));
+    }
+    Ok(pointer)
+}
+
+fn valid_usage_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) || url.contains(['@', '#', '\\']) {
+        return false;
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let (host_valid, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = ipv6.split_once(']') else {
+            return false;
+        };
+        (host.parse::<std::net::Ipv6Addr>().is_ok(), suffix)
+    } else {
+        let (host, suffix) = authority
+            .find(':')
+            .map_or((authority, ""), |i| (&authority[..i], &authority[i..]));
+        (
+            !host.is_empty()
+                && host.split('.').all(|part| {
+                    !part.is_empty()
+                        && !part.starts_with('-')
+                        && !part.ends_with('-')
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }),
+            suffix,
+        )
+    };
+    host_valid
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|port| port > 0)))
+}
+
+fn parse_usage_provider(value: &Value, account_scope: &str) -> Result<UsageProvider, ConfigError> {
+    let scope = format!("{account_scope}.usage");
+    // Do not echo invalid values: an accidentally inlined credential must not
+    // escape through a validation error or warning.
+    parse_usage_provider_inner(value, &scope)
+        .map_err(|_| ConfigError::new(format!("{scope}: invalid usage provider configuration")))
+}
+
+fn parse_usage_provider_inner(value: &Value, scope: &str) -> Result<UsageProvider, ConfigError> {
+    let table = require_table(value, scope)?;
+    let keys = [
+        "kind",
+        "path",
+        "argv",
+        "url",
+        "auth_env",
+        "auth_file",
+        "timeout_ms",
+        "min_interval_s",
+        "map",
+    ];
+    if table.keys().any(|key| !keys.contains(&key.as_str())) {
+        return Err(ConfigError::new("unknown usage key"));
+    }
+    let kind = match require_str(table, scope, "kind")?.as_str() {
+        "file" => UsageKind::File,
+        "command" => UsageKind::Command,
+        "http-json" => UsageKind::HttpJson,
+        _ => return Err(ConfigError::new("unknown usage kind")),
+    };
+    let path = optional_str(table, scope, "path")?;
+    let argv_configured = table.contains_key("argv");
+    let argv = optional_str_list(table, scope, "argv")?.unwrap_or_default();
+    let url = optional_str(table, scope, "url")?;
+    let auth_env = optional_str(table, scope, "auth_env")?;
+    let auth_file = optional_str(table, scope, "auth_file")?;
+    if auth_env.is_some() && auth_file.is_some() {
+        return Err(ConfigError::new("conflicting auth references"));
+    }
+    if let Some(name) = &auth_env {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+        {
+            return Err(ConfigError::new("invalid auth environment name"));
+        }
+    }
+    for (key, path) in [("path", &path), ("auth_file", &auth_file)] {
+        if let Some(path) = path {
+            validate_absolute_usable_string(scope, key, path)?;
+        }
+    }
+    if let Some(path) = &auth_file {
+        use std::os::unix::fs::PermissionsExt;
+        // Inspect metadata only. Fetching (and opening the credential safely at
+        // use time) belongs to the HTTP implementation, never config loading.
+        if let Ok(metadata) = fs::metadata(path) {
+            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(ConfigError::new("auth file must be owner-only"));
+            }
+        }
+    }
+    match kind {
+        UsageKind::File
+            if path.is_some()
+                && !argv_configured
+                && url.is_none()
+                && auth_env.is_none()
+                && auth_file.is_none() => {}
+        UsageKind::Command
+            if path.is_none()
+                && !argv.is_empty()
+                && url.is_none()
+                && auth_env.is_none()
+                && auth_file.is_none() =>
+        {
+            if argv[0].trim().is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+                return Err(ConfigError::new("invalid argv"));
+            }
+        }
+        UsageKind::HttpJson if path.is_none() && !argv_configured && url.is_some() => {
+            let url = url.as_deref().unwrap();
+            if !valid_usage_url(url) {
+                return Err(ConfigError::new("invalid HTTP URL"));
+            }
+        }
+        _ => return Err(ConfigError::new("invalid fields for usage kind")),
+    }
+    let timeout_ms = u32_with_default(table, scope, "timeout_ms", 1, 5000)?;
+    let min_interval_s = u32_with_default(table, scope, "min_interval_s", 0, 300)?;
+    let map = table
+        .get("map")
+        .ok_or_else(|| ConfigError::new("map required"))?;
+    let map = require_table(map, scope)?;
+    let keys = [
+        "pct_used",
+        "pct_left",
+        "scale",
+        "resets_at",
+        "window",
+        "rows",
+        "aggregate",
+    ];
+    if map.keys().any(|key| !keys.contains(&key.as_str())) {
+        return Err(ConfigError::new("unknown map key"));
+    }
+    let pct_used = usage_pointer(map, scope, "pct_used")?;
+    let pct_left = usage_pointer(map, scope, "pct_left")?;
+    if pct_used.is_some() == pct_left.is_some() {
+        return Err(ConfigError::new("map needs exactly one percentage"));
+    }
+    let scale = match require_str(map, scope, "scale")?.as_str() {
+        "unit" => UsageScale::Unit,
+        "percent" => UsageScale::Percent,
+        _ => return Err(ConfigError::new("invalid scale")),
+    };
+    let aggregate = match optional_str(map, scope, "aggregate")?
+        .as_deref()
+        .unwrap_or("max")
+    {
+        "max" => UsageAggregate::Max,
+        "min" => UsageAggregate::Min,
+        _ => return Err(ConfigError::new("invalid aggregate")),
+    };
+    Ok(UsageProvider {
+        kind,
+        path,
+        argv,
+        url,
+        auth_env,
+        auth_file,
+        timeout_ms,
+        min_interval_s,
+        map: UsageMap {
+            pct_used,
+            pct_left,
+            scale,
+            aggregate,
+            resets_at: usage_pointer(map, scope, "resets_at")?,
+            window: usage_pointer(map, scope, "window")?,
+            rows: usage_pointer(map, scope, "rows")?,
+        },
+    })
 }
 
 /// The provider selected in a Codex seat's own `config.toml`.
@@ -678,6 +937,7 @@ const ACCOUNT_KEYS: &[&str] = &[
     "awaiting_lease_minutes_override",
     "nexus_slots",
     "usage_file",
+    "usage",
 ];
 
 /// The agent kinds Multiverse understands. Anything else is a config
@@ -835,6 +1095,10 @@ fn parse_account(
         awaiting_lease_minutes_override,
         nexus_slots,
         usage_file,
+        usage: table
+            .get("usage")
+            .map(|value| parse_usage_provider(value, &scope))
+            .transpose()?,
     })
 }
 
@@ -1547,8 +1811,9 @@ pub struct SecretsScan {
     pub gitleaks: String,
     /// Same shape as `gitleaks`; `None` skips the trufflehog pass entirely.
     pub trufflehog: Option<String>,
-    /// Missing `gitleaks` blocks the merge (exit 3) rather than skipping
-    /// the scan silently when true (the default); `false` only warns.
+    /// Missing or non-executable `gitleaks` (or an explicitly configured
+    /// `trufflehog`) blocks the merge (exit 3) rather than skipping the scan
+    /// silently when true (the default); `false` only warns.
     pub required: bool,
     /// Project-relative path to a gitleaks allowlist/config file, used
     /// only when it exists under the project being merged.
@@ -2403,6 +2668,169 @@ impl fmt::Display for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_config(text: &str) -> Result<UsageProvider, ConfigError> {
+        let table: Table = text.parse().unwrap();
+        parse_usage_provider(&Value::Table(table), "accounts.sample")
+    }
+
+    #[test]
+    fn usage_provider_parses_kinds_defaults_and_strict_pointers() {
+        let file = usage_config(
+            r#"kind = "file"
+path = "/capacity.json"
+[map]
+pct_used = "/five_hour/used"
+scale = "unit"
+rows = "/accounts"
+resets_at = "/five_hour/reset"
+window = "/five_hour/minutes"
+"#,
+        )
+        .unwrap();
+        assert_eq!(file.kind, UsageKind::File);
+        assert_eq!(file.timeout_ms, 5000);
+        assert_eq!(file.min_interval_s, 300);
+        assert_eq!(file.map.aggregate, UsageAggregate::Max);
+        let command = usage_config(
+            r#"kind = "command"
+argv = ["capacity", "--json", "literal; $(text)"]
+timeout_ms = 250
+min_interval_s = 0
+[map]
+pct_left = ""
+scale = "percent"
+aggregate = "min"
+"#,
+        )
+        .unwrap();
+        assert_eq!(command.kind, UsageKind::Command);
+        assert_eq!(command.map.pct_left.as_deref(), Some(""));
+        assert_eq!(command.map.aggregate, UsageAggregate::Min);
+        let http = usage_config(
+            r#"kind = "http-json"
+url = "https://example.invalid/capacity"
+auth_env = "CAPACITY_TOKEN"
+[map]
+pct_used = "/a~1b/~0key"
+scale = "percent"
+"#,
+        )
+        .unwrap();
+        assert_eq!(http.kind, UsageKind::HttpJson);
+        assert_eq!(http.auth_env.as_deref(), Some("CAPACITY_TOKEN"));
+    }
+
+    #[test]
+    fn usage_provider_rejects_invalid_fields_without_echoing_values() {
+        let valid = "kind = \"file\"\npath = \"/capacity.json\"\n[map]\npct_used = \"/used\"\nscale = \"unit\"\n";
+        for invalid in [
+            valid.replace("kind = \"file\"", "kind = \"unknown\""),
+            valid.replace("/capacity.json", "relative"),
+            valid.replace("path =", "argv ="),
+            valid.replace("/used", "/bad~2escape"),
+            valid.replace("/used", "missing-slash"),
+            valid.replace("scale = \"unit\"", "scale = \"other\""),
+            valid.replace("[map]", "timeout_ms = 0\n[map]"),
+            valid.replace("[map]", "min_interval_s = -1\n[map]"),
+            valid.replace("[map]", "auth_env = \"TOKEN\"\n[map]"),
+            valid.replace("pct_used =", "misspelled ="),
+            valid.replace("[map]", "[map]\npct_left = \"/left\""),
+            valid.replace("[map]", "[map]\naggregate = \"average\""),
+            valid.replace("[map]", "[map]\nrows = false"),
+            "kind = \"command\"\nargv = []\n[map]\npct_left = \"\"\nscale = \"percent\"".to_owned(),
+        ] {
+            assert!(
+                usage_config(&invalid).is_err(),
+                "accepted invalid config: {invalid}"
+            );
+        }
+        let credential = "credential-canary";
+        let invalid = valid.replace("[map]", &format!("auth_env = {credential:?}\n[map]"));
+        assert!(!usage_config(&invalid)
+            .unwrap_err()
+            .to_string()
+            .contains(credential));
+    }
+
+    #[test]
+    fn usage_http_validates_url_auth_and_private_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = "kind = \"http-json\"\nurl = \"https://example.invalid/capacity\"\n[map]\npct_left = \"/left\"\nscale = \"percent\"";
+        for url in [
+            "file:///capacity",
+            "https://",
+            "https://:80",
+            "https://host:bad",
+            "https://user:credential@example.invalid",
+            "https://host/has space",
+        ] {
+            assert!(usage_config(&base.replace("https://example.invalid/capacity", url)).is_err());
+        }
+        for auth in [
+            "auth_env = \"\"",
+            "auth_env = \"9TOKEN\"",
+            "auth_env = \"TOKEN\"\nauth_file = \"/token\"",
+            "auth_file = \"relative\"",
+        ] {
+            assert!(usage_config(&base.replace("[map]", &format!("{auth}\n[map]"))).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        fs::write(&path, "credential-canary").unwrap();
+        let config = base.replace(
+            "[map]",
+            &format!("auth_file = {:?}\n[map]", path.to_str().unwrap()),
+        );
+        for mode in [0o640, 0o604, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(usage_config(&config).is_err());
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let parsed = usage_config(&config).unwrap();
+        assert!(!format!("{parsed:?}").contains("credential-canary"));
+    }
+
+    #[test]
+    fn usage_account_and_comment_round_trip_preserve_legacy_file() {
+        let config = r#"# Configuration comment
+[accounts.sample]
+kind = "local"
+config_dir_var = "LOCAL_HOME"
+config_dir = "<<PLACEHOLDER: config directory>>"
+usage_file = "/legacy.json" # Legacy fallback
+[accounts.sample.usage] # Provider comment
+kind = "file"
+path = "/capacity.json"
+[accounts.sample.usage.map]
+pct_left = "/summary/left" # Mapping comment
+scale = "percent"
+"#;
+        let mut doc: toml_edit::DocumentMut = config.parse().unwrap();
+        crate::edit::append_account(&mut doc, "other", &[("kind", "local")]).unwrap();
+        assert!(doc.to_string().starts_with(config));
+        let root: Table = doc.to_string().parse().unwrap();
+        let account =
+            parse_account("sample", &root["accounts"]["sample"], &mut Vec::new()).unwrap();
+        assert_eq!(account.usage_file.as_deref(), Some("/legacy.json"));
+        assert_eq!(
+            account.usage.unwrap().map.pct_left.as_deref(),
+            Some("/summary/left")
+        );
+        let legacy: Table = config
+            .split("[accounts.sample.usage]")
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            parse_account("sample", &legacy["accounts"]["sample"], &mut Vec::new())
+                .unwrap()
+                .usage
+                .is_none()
+        );
+    }
+
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 

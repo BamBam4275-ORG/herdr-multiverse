@@ -708,16 +708,17 @@ scout = ["claude-personal"]
 # A bare command (resolved against PATH) or an explicit path to gitleaks.
 # gitleaks = "gitleaks"
 #
-# Optional second scanner. When set AND present on PATH/at this path,
-# `--merge` also runs `trufflehog git --only-verified --fail` over the
-# lane's commits after gitleaks passes. Unset by default: a missing
-# trufflehog is never required, only a missing gitleaks is.
+# Optional second scanner. Unset by default (skipped entirely when unset).
+# When explicitly configured, `--merge` also runs
+# `trufflehog git --only-verified --fail` over the lane's commits after
+# gitleaks passes; if it is missing or non-executable, `required` below
+# governs whether the merge is refused (exit 3) or proceeds with a warning.
 # trufflehog = "trufflehog"
 #
-# NEVER SKIP SILENTLY. true (the default): a missing gitleaks blocks the
-# merge (exit 3, with an install hint) rather than letting an unscanned
-# lane land. false: a missing gitleaks only prints a WARNING line and lets
-# the merge proceed unscanned.
+# NEVER SKIP SILENTLY. true (the default): a missing or non-executable
+# gitleaks (or an explicitly configured trufflehog) blocks the merge (exit 3,
+# with an install hint) rather than letting an unscanned lane land. false: a
+# missing scanner only prints a WARNING line and lets the merge proceed.
 # required = true
 #
 # Path to a gitleaks config/allowlist, relative to the project being

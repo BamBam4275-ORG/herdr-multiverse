@@ -1201,11 +1201,12 @@ impl LiveSource {
         let as_of = clock_hhmm(now);
         let mut accounts: Vec<&Account> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
-        // One lock-scoped read per frame. A failed read is unknown for the
-        // GRANTS card and every account, but never fails the board. An
-        // absent store already means no grants (`grant_store::load`), and
-        // skipping the lock then keeps board reads from creating the state
-        // dir or `dispatch.lock` (`--read-only` leaves that tree unchanged).
+        // One lock-free snapshot read per frame (`grant_store::load_snapshot`),
+        // so a dispatch holding the fleet lock never stalls a frame. A failed
+        // read is unknown for the GRANTS card and every account, but never
+        // fails the board. An absent store means no grants, and no read
+        // creates the state dir or `dispatch.lock` (`--read-only` leaves
+        // that tree unchanged).
         let reservations = if mv_state::grant_store::store_path(&self.state_dir).exists() {
             GrantReservations::load(&self.state_dir, now.unix_timestamp()).ok()
         } else {
@@ -5434,6 +5435,8 @@ short = "cl"
                         role: Some("builder".into()),
                         operator: "private-operator".into(),
                         reason: "private-reason".into(),
+                        card: None,
+                        brief: None,
                     },
                     at - 60,
                 )?;

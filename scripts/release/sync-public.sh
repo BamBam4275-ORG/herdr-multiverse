@@ -73,11 +73,36 @@ check_public() {
 }
 check_public
 
+# Reuse one Cargo build/target cache per public-clone destination so repeated
+# releases share one cache instead of minting an orphaned
+# ~/.cargo/shared-build/<workspace-path-hash> directory per mktemp export.
+case "${XDG_CACHE_HOME:-}" in
+    /*) CACHE_ROOT=$XDG_CACHE_HOME ;;
+    *)
+        if [ -n "${HOME:-}" ]; then
+            CACHE_ROOT="$HOME/.cache"
+        else
+            CACHE_ROOT="${TMPDIR:-/tmp}"
+        fi
+        ;;
+esac
+CACHE_ROOT=${CACHE_ROOT%/}
+DEST_HASH=$(python3 - "$PUBLIC_DIR" <<'PY'
+import hashlib
+import sys
+
+print(hashlib.sha256(sys.argv[1].encode("utf-8", "surrogateescape")).hexdigest()[:16])
+PY
+)
+BUILD_CACHE_DIR="$CACHE_ROOT/multiverse/sync-public/$DEST_HASH"
+
 EXPORT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/multiverse-sync.XXXXXX")
 trap 'rm -rf "$EXPORT_DIR"' 0
 trap 'exit 1' HUP INT TERM
 # This disposable repo provides exactly the same export and checks, including
 # git-backed private-name checking. Its fresh history never enters the clone.
+CARGO_BUILD_BUILD_DIR="$BUILD_CACHE_DIR/build" \
+CARGO_TARGET_DIR="$BUILD_CACHE_DIR/target" \
 sh "$SCRIPT_DIR/export-fresh.sh" "$EXPORT_DIR"
 
 # Refuse to continue unless both manifests already report VERSION, so the

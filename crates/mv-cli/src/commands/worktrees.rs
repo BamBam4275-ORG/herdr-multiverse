@@ -2029,6 +2029,69 @@ mod tests {
         assert!(error.to_string().contains("install"), "{error}");
     }
 
+    /// Card `20261206-b-6e8764`: when `[secrets_scan] required = true` (the
+    /// default) and `trufflehog` is explicitly configured, a missing binary
+    /// refuses the merge with exit 3 (`NEEDS_CONFIG`) and an install hint,
+    /// leaving `HEAD` untouched.
+    #[test]
+    fn cli_merge_exits_needs_config_when_configured_trufflehog_is_missing_and_required() {
+        let _cwd = CwdProbeOverride::none();
+        let repo = TempRepo::new();
+        let worktrees = Worktrees::new(&repo.0).unwrap();
+        let task = "20261101-fixer-abcdef";
+        done_lane(&worktrees, task);
+        let before = String::from_utf8(
+            Command::new("git")
+                .current_dir(&repo.0)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+
+        let gitleaks = fake_scanner("exit 0");
+        let config_path = repo.0.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[secrets_scan]\ngitleaks = \"{}\"\ntrufflehog = \"/nonexistent/mv-cli-test-trufflehog\"\n",
+                gitleaks.display()
+            ),
+        )
+        .unwrap();
+
+        let path = repo.0.to_str().unwrap();
+        let matches = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "worktrees",
+                path,
+                "--merge",
+                task,
+                "--config",
+                config_path.to_str().unwrap(),
+            ])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        let error = run(sub).unwrap_err();
+        assert_eq!(error.code(), crate::exit::NEEDS_CONFIG);
+        let message = error.to_string();
+        assert!(message.contains("trufflehog"), "{message}");
+        assert!(message.contains("install"), "{message}");
+
+        let after = String::from_utf8(
+            Command::new("git")
+                .current_dir(&repo.0)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(before, after, "a refused merge must leave HEAD unchanged");
+    }
+
     /// Proof item: `--merge` refuses outright through the CLI boundary
     /// when the project checkout is already mid-merge (`MERGE_HEAD`
     /// present, left over here by a raw conflicting `git merge`,

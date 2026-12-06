@@ -946,8 +946,8 @@ only for the project whose report this is.
 
 **Land a finished lane with `multiverse worktrees <path> --merge <task>`,
 never with a raw `git merge`.** `--merge` is the secrets gate: it scans
-the lane's own commits (gitleaks, and trufflehog when configured and
-present) before landing them. A finding writes redacted evidence to
+the lane's own commits (gitleaks, and trufflehog when configured) before
+landing them. A finding writes redacted evidence to
 `.multiverse/evidence/<task>-secrets.txt` and refuses without merging —
 send the lane a fix round; the evidence file is what it needs. A missing
 required scanner refuses with exit 3 and an install hint — ask the

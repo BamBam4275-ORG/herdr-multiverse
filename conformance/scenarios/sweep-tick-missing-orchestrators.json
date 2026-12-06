@@ -65,6 +65,16 @@
             "exit": 0,
             "stdout": "{\"result\": {\"agents\": [{\"name\": \"unrelated-specialist\", \"pane_id\": \"w1:p1\", \"agent_status\": \"working\"}]}}\n"
           }
+        },
+        {
+          "match_argv": [
+            "agent",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": []}}\n"
+          }
         }
       ],
       "env": {

@@ -2,7 +2,8 @@
 # Event hook for `pane.agent_status_changed` and `pane.exited` (herdr-plugin.toml).
 # Herdr 0.9.5 has no interval event; this only wakes `multiverse tasks --reconcile`
 # sooner for the pane's project and never infers completion from Herdr's agent
-# status label. The task's status file stays the gate.
+# status label. The task's status file stays the gate. After reconcile, refresh
+# the fleet snapshot in plugin state under the same debounce.
 # Herdr 0.9.5 contract: https://herdr.dev/tui/docs/plugins/#commands-and-environment
 set -eu
 
@@ -144,4 +145,12 @@ if [ "$debounce_secs" -gt 0 ]; then
 fi
 
 unset MULTIVERSE_READ_ONLY
-exec "$BIN" tasks --reconcile -- "$project"
+# Refresh even when reconcile fails, while preserving its exit status.
+reconcile_status=0
+"$BIN" tasks --reconcile -- "$project" || reconcile_status=$?
+snapshot_status=0
+"$BIN" status --write --trigger event || snapshot_status=$?
+if [ "$reconcile_status" -ne 0 ]; then
+    exit "$reconcile_status"
+fi
+exit "$snapshot_status"

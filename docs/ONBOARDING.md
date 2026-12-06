@@ -15,7 +15,7 @@ whenever a card says something new.
 6. [Board legend](#board-legend): every word the board and `workers` print,
    and the one command that fixes each.
 7. [Operator lane grants](#operator-lane-grants): create, inspect, revoke
-   and notify grants; what changes when dispatch admission lands in slice 3.
+   and notify grants, and how dispatch admission enforces them.
 
 `multiverse check` links its notes and warnings to sections of this page,
 as `see docs/ONBOARDING.md#<section>`. The shorter command list that
@@ -704,13 +704,10 @@ auto_reconcile_unrecorded) -->
 
 `multiverse grant` records a time-limited lane reservation for one project
 in `<state>/grant-state.json`. Creation, listing, revocation, notifications,
-sweep expiry, and the `workers`/`accounts` reservation reports are built.
-**Dispatch admission is landing with grant slice 3:** until that slice
-lands, grants do not change dispatch capacity checks or consume lanes.
-The board's grant display (slice 6) and `fleet.grants` in `status --json`
-are planned; neither displays grants today.
+dispatch admission, sweep expiry, `workers`/`accounts`/board displays, and
+`status --json`'s `fleet.grants` field are all built.
 
-    multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R] [--reason TEXT]
+    multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R] [--reason TEXT] [--card CARD_ID] [--brief PATH]
     multiverse grant --list [<project>]
     multiverse grant --revoke <grant-id>
     multiverse grant --notify <grant-id>
@@ -721,25 +718,39 @@ whole number; `--for` accepts durations such as `30m`, `2h`, `1h30m` or
 configured account name or short label; `--role` uses a current worker
 role name. An omitted seat or role leaves that constraint open. The
 optional reason is folded to one line, limited to 200 characters and
-redacted before storage; the default is `operator grant`.
+redacted before storage; the default is `operator grant`. `--card`
+accepts an open backlog card ID (or unique prefix) in the target project
+and validates that it exists and is open before reserving lanes; `--brief`
+records a single-line brief path. Both are stored on the grant.
 
 Creation commits the reservation before attempting hub activity mail and
-a safe Nexus nudge. Both name the project's top READY card: an open card
-not linked to a task, ordered by priority then creation time. The notice
-is `You have a granted lane: dispatch <card-id> (<card-title>) now`.
-A fleet halt or no READY card withholds both notices without spending an
-attempt. The reservation remains recorded if notification fails. Run
-`--notify` while the grant is active to send pending notices or retry a
-known failure once per channel. Delivered or possibly delivered notices
-are never resent.
+a safe Nexus nudge. The notice text reflects what the operator specified:
+
+- `--card` names that card: `You have a granted lane: dispatch <card-id> (<card-title>) now`
+  (or `dispatch <card-id> (<card-title>) using brief <path> now` when `--brief` is also set).
+- `--brief` alone names the brief path: `You have a granted lane: dispatch brief <path> now`.
+- Neither `--card` nor `--brief`, with a non-default `--reason`, quotes
+  the reason without auto-suggesting any backlog card:
+  `You have a granted lane: "<reason>" — dispatch now`.
+- Only when none of `--card`, `--brief`, or a custom `--reason` is given
+  does the notice auto-suggest the project's top READY card (an open card
+  not linked to a task, ordered by priority then creation time).
+
+A fleet halt, no READY card in the default fallback, or a granted `--card`
+that is no longer open at `--notify` time withholds both notices without
+spending an attempt. The reservation remains recorded if notification
+fails. Run `--notify` while the grant is active to send pending notices
+or retry a known failure once per channel. Delivered or possibly delivered
+notices are never resent.
 
 **A grant never answers a prompt.** A blocked Nexus, an unreadable pane,
 or an idle pane classified as a dialog, menu or trust prompt receives no
 typing. A working Nexus receives one prompt without landing confirmation;
 that prompt is not retried.
 
-`--list` shows remaining and used lanes, expiry, constraints and notice
-state, plus a count of retained finished grants. A due entry awaiting
+`--list` shows remaining and used lanes, expiry, constraints, reason,
+any recorded `card`/`brief`, and notice state, plus a count of retained
+finished grants. A due entry awaiting
 sweep is labelled expired, never available. `--revoke` releases only
 unused lanes. Bare `sweep` and `sweep --tick` expire due grants once per
 pass, even during a fleet halt; `--dry-run` reports without changing the
@@ -752,35 +763,76 @@ under that seat and untargeted grants separately. `accounts usage` shows
 only seat-targeted grants, including a per-row `grants` object with
 `--json`. These views exclude due grants without expiring them or rewriting
 the grant JSON. An unreadable grant store is an error, not zero reservations.
+`multiverse board` adds a `GRANTS` status card when grants are active (or
+`GRANTS (?)` if the grant store is unreadable) and lists seat-targeted
+grants on each matching seat card; an absent store reads as empty without
+creating `dispatch.lock`.
 
-### Dispatch admission: landing with grant slice 3
+`status --json` emits `fleet.grants`: `reserved` (remaining lanes over
+active grants) and `entries`, one per unfinished grant, in ID order. A due grant awaiting sweep appears with `state: "expired"` and
+reserves nothing. A missing grant store is `{"reserved": 0, "entries": []}`.
+Corrupt or unsupported state, a read error, or a fleet lock still busy
+after 500 ms is `"grants": null`, meaning unknown. The command still exits
+0 in that case. Herdr being unreachable does not null grants. Reasons,
+operators and notice state are never emitted.
 
-Once slice 3 lands, other projects' active unused lanes count as occupied
-for ordinary dispatch. A matching granted dispatch consumes one lane at
-the final admission recheck under the fleet lock and can pass the fleet
-`max_concurrent` and its project's ceiling. An explicitly named role can
-also override that project's role eligibility; any named seat must match.
-Reservations may exceed the fleet cap intentionally. Failed safety checks
-or a failed launch must leave the lane unused.
+### Dispatch admission
 
-The override preserves per-seat `AT CAP` limits, the quota floor
-(`DRAINING`), breakers (`FENCED`, `HALF-OPEN`), fleet halt or quota park,
-and model/config validity. Other projects retain their configured floors.
-Corrupt grant state will produce a warning, ignore grants for that attempt,
-and enforce ordinary capacity caps. `--force` is not a grant.
+Other projects' active unused granted lanes count as occupied for ordinary
+dispatch (`effective_open = live_open + other_project_remaining`), while
+other projects retain their configured floors (each granted project's own
+reservation is subtracted from its floor gap so it is not double-counted).
 
-The planned status-feed field and its reservation math are specified in
+A matching active grant lets its project start past the fleet
+`max_concurrent` limit, the project's ceiling (`max_slots`), and
+floor-borrowing refusals. If the grant explicitly names a role, it can
+also override a seat's `roles_allowed` restriction for that role (and for
+that seat only, if `--seat` is also set); a grant without `--role` never
+bypasses `roles_allowed`. When capacity requires a grant and every
+matching grant specifies `--seat`, seat selection restricts candidates to
+those targeted seats. Reservations may exceed `max_concurrent` on purpose.
+
+During final admission under the fleet `dispatch.lock`, dispatch rechecks
+halt, quota park, live Herdr state, capacity, and every seat safety rule.
+After preparation, validation, and a second halt check succeed, dispatch
+atomically consumes one lane and appends the dispatch line to
+`routing.log` inside a single `grant-state.json` store transaction. Failed
+safety checks, failed preparation or validation, an intervening halt, or an
+error inside the store transaction leave the lane unused.
+
+A grant is a capacity override only: it never bypasses per-seat `AT CAP`
+limits, the quota floor (`DRAINING`) or passive quota limits, seat
+availability/lending/local health, breakers (`FENCED`, `HALF-OPEN`), fleet
+halt or project quota park, blocking or trust dialogs, model/command/config
+validity, or Herdr connectivity failures. `--force` is not a grant.
+
+If `grant-state.json` is unreadable (corrupt JSON, unsupported schema
+version, or I/O error), dispatch emits one stderr warning per invocation
+(`warning: grant state unreadable (<err>); grants ignored, ordinary caps
+enforced`), ignores grants for that attempt (leaving `grant-state.json`
+untouched and consuming nothing), and enforces ordinary capacity and
+`roles_allowed` caps.
+
+The status-feed field and reservation math are documented in
 [`docs/proposals/status-feed.md`](proposals/status-feed.md) §4a. Its shape
-is separate from the reservation objects already emitted by `workers`
-and `accounts usage --json`.
+is separate from the reservation objects emitted by `workers` and
+`accounts usage --json`.
 
 <!-- source: crates/mv-cli/src/args.rs (grant),
 crates/mv-cli/src/commands/grant.rs (validate_request, create, list_lines,
-renotify, top_ready_card, deliver_notices, nudge_nexus),
+renotify, resolve_notice_text, top_ready_card, deliver_notices, nudge_nexus),
 crates/mv-state/src/grant_store.rs (Grant::is_active, GrantState::active_at,
 LockedGrants::consume/revoke/expire/claim_notice),
+crates/mv-engine/src/dispatch.rs (GrantCapacityView, grant_capacity_view,
+check_fleet_capacity_with_grants, evaluate_final_admission_with_grants),
+crates/mv-engine/src/selector.rs (GrantSelectorRules,
+check_seat_with_quota_and_grants),
+crates/mv-cli/src/commands/dispatch.rs (load_grants_for_plan_with_warn,
+recheck_admission, record_dispatch),
 crates/mv-cli/src/commands/sweep.rs (grant_expiry_lines),
 crates/mv-cli/src/commands/workers.rs (GrantReservations),
 crates/mv-cli/src/commands/accounts.rs (list, usage_rows),
-crates/mv-cli/src/commands/status.rs (Fleet: no grants field).
-Admission behavior above is the slice 3 contract, not current dispatch. -->
+crates/mv-cli/src/commands/board_data.rs (grants_snapshot),
+crates/mv-board/src/status_cards.rs (GrantsSnapshot, grants_card_lines),
+crates/mv-board/src/accounts.rs (account_grant_lines),
+crates/mv-cli/src/commands/status.rs (Fleet, grants, GRANT_LOCK_TIMEOUT) -->

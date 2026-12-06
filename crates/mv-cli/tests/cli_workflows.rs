@@ -1612,37 +1612,9 @@ fn reconcile_reports_an_orphan_pane_past_the_old_nine_instance_cap() {
 fn result_reads_completed_legacy_role_artifact_without_rewriting_it() {
     let sandbox = Sandbox::new();
     let task = sandbox.seed_task();
-    // Fixture commits can launch detached Git maintenance. CI observed
-    // recipient/.git/objects/maintenance.lock disappearing during this
-    // unrelated read. Wait for any existing maintenance, then reserve its
-    // locks so delayed fixture maintenance cannot start after the snapshot.
-    // Keep every path in the comparison, including both .git directories.
-    let mut maintenance_locks = Vec::new();
-    let guard = std::time::Instant::now() + support::HANG_GUARD;
-    for project in [&sandbox.project, &sandbox.recipient] {
-        let path = project.join(".git/objects/maintenance.lock");
-        loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(lock) => {
-                    maintenance_locks.push(lock);
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    assert!(
-                        std::time::Instant::now() < guard,
-                        "hang guard: fixture Git maintenance never released {}",
-                        path.display()
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("cannot reserve {}: {error}", path.display()),
-            }
-        }
-    }
+    // `Sandbox::new()` disables Git auto-maintenance and auto-gc so fixture
+    // commits never spawn detached `git maintenance` children that race this
+    // full-tree snapshot (card `20261206-b-a039fb`).
     let before = sandbox.snapshot();
     let output = sandbox
         .command(env!("CARGO_BIN_EXE_multiverse"))

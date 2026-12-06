@@ -3564,6 +3564,8 @@ mod tests {
             role: role.map(str::to_string),
             operator: "operator".into(),
             reason: "capacity grant".into(),
+            card: None,
+            brief: None,
             status: mv_state::grant_store::GrantStatus::Active,
             notice: Default::default(),
         }

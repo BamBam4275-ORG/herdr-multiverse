@@ -1,6 +1,6 @@
 {
   "id": "sweep-under-halt-tick-skipped",
-  "description": "`halt on` (cli.py cmd_halt, config.write_fleet_halt) writes the fleet-wide pause file beside the resolved config; a later `sweep --tick` still prints the reconcile/reclaim line for every project (the halt note in cmd_halt's own help: 'sweep still records and reclaims settled tasks') but takes the `elif args.tick` branch (cli.py ~13103-13105) instead of `_sweep_tick_orchestrator`, printing a flat `<project>: skipped (fleet halted)` per project with no orchestrator pane read or send at all — distinct from `sweep-dry-run-preview`, which previews the reconcile/reclaim leg itself rather than the tick-skip leg.",
+  "description": "`halt on` (cli.py cmd_halt, config.write_fleet_halt) writes the fleet-wide pause file beside the resolved config; a later `sweep --tick` still prints the reconcile/reclaim line for every project (the halt note in cmd_halt's own help: 'sweep still records and reclaims settled tasks') but takes the `elif args.tick` branch (cli.py ~13103-13105) instead of `_sweep_tick_orchestrator`, printing a flat `<project>: skipped (fleet halted)` per project with no orchestrator pane read or send at all — distinct from `sweep-dry-run-preview`, which previews the reconcile/reclaim leg itself rather than the tick-skip leg. Since fa72704 (task `20261206-builder-ae3ac0`) the Rust tick then refreshes the status snapshot (`status --write`), one more `agent list` read and still no orchestrator pane read or send; see README \"Intentional divergences\".",
   "projects": {
     "sandbox": {
       "git": true,
@@ -24,6 +24,10 @@
       "cwd": "sandbox",
       "argv": ["sweep", "--tick"],
       "transcript": [
+        {
+          "match_argv": ["agent", "list"],
+          "reply": { "exit": 0, "stdout": "{\"result\": {\"agents\": []}}\n" }
+        },
         {
           "match_argv": ["agent", "list"],
           "reply": { "exit": 0, "stdout": "{\"result\": {\"agents\": []}}\n" }

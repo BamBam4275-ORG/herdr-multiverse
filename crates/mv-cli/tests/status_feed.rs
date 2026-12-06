@@ -1,7 +1,9 @@
-//! `multiverse status --json` v1 core (card `20261204-b-b04f14`, status feed
-//! slice 1 of `docs/proposals/status-feed.md` §6): golden shape, `null`
-//! rather than `0` when Herdr is unreachable, no writes anywhere (tree,
-//! bytes, mtimes), no `grok` spawn, no secrets, and a latency budget.
+//! `multiverse status --json` v1 (`card 20261204-b-b04f14`, status feed
+//! slices 1–2 of `docs/proposals/status-feed.md` §6): golden shape, `null`
+//! rather than `0`/`[]` when Herdr is unreachable, single pane read and
+//! classification per Herdr-`blocked` agent, no writes anywhere (tree,
+//! bytes, mtimes), no `grok` spawn, no secrets or dialog text, and a
+//! latency budget.
 //!
 //! Every run uses an isolated fake Herdr (`HERDR_BIN_PATH`), a temporary
 //! config/state/HOME, and an environment cleared of pane, socket and auth
@@ -12,6 +14,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -42,6 +45,7 @@ struct Fleet {
     config: PathBuf,
     herdr: PathBuf,
     agents_file: PathBuf,
+    panes_dir: PathBuf,
     calls_file: PathBuf,
     projects: Vec<(String, PathBuf)>,
 }
@@ -355,6 +359,8 @@ beta = ["alpha"]
         .to_string(),
     )
     .unwrap();
+    let panes_dir = root.join("outside/panes");
+    fs::create_dir_all(&panes_dir).unwrap();
     let calls_file = root.join("outside/herdr-calls.log");
     let herdr = root.join("outside/fake-herdr");
     write_executable(
@@ -364,7 +370,11 @@ beta = ["alpha"]
            if [ -n \"${MV_TEST_HERDR_DOWN:-}\" ]; then echo 'herdr: socket unavailable' >&2; exit 1; fi\n\
            cat \"$MV_TEST_AGENTS_FILE\"\n  exit 0\nfi\n\
          if [ \"$1\" = pane ] && [ \"$2\" = read ]; then\n\
-           printf '%s\\n' '{\"result\":{\"text\":\"CANARY-PANE-TEXT\"}}'\n  exit 0\nfi\n\
+           pane=\"$3\"\n\
+           key=$(printf '%s' \"$pane\" | tr ':' '_')\n\
+           if [ -f \"$MV_TEST_PANES_DIR/$key.fail\" ]; then echo 'pane read failed' >&2; exit 1; fi\n\
+           if [ -f \"$MV_TEST_PANES_DIR/$key.txt\" ]; then cat \"$MV_TEST_PANES_DIR/$key.txt\"; exit 0; fi\n\
+           printf '%s\\n' 'CANARY-PANE-TEXT'\n  exit 0\nfi\n\
          exit 1\n",
     );
     Fleet {
@@ -373,6 +383,7 @@ beta = ["alpha"]
         config: config_path,
         herdr,
         agents_file,
+        panes_dir,
         calls_file,
         projects,
         root,
@@ -402,6 +413,7 @@ impl Fleet {
             .env("HERDR_BIN_PATH", &self.herdr)
             .env("MV_TEST_HERDR_CALLS", &self.calls_file)
             .env("MV_TEST_AGENTS_FILE", &self.agents_file)
+            .env("MV_TEST_PANES_DIR", &self.panes_dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(mv_state::worktrees::CWD_PROBE_OVERRIDE_ENV, "none")
             // Canary credentials in the environment.
@@ -422,6 +434,16 @@ impl Fleet {
         assert_eq!(text.lines().count(), 1, "one line of JSON: {text}");
         let doc: Value = serde_json::from_str(&text).expect("stdout is JSON");
         (output, doc)
+    }
+
+    fn set_pane_text(&self, pane_id: &str, text: &str) {
+        let key = pane_id.replace(':', "_");
+        fs::write(self.panes_dir.join(format!("{key}.txt")), text).unwrap();
+    }
+
+    fn set_pane_read_fail(&self, pane_id: &str) {
+        let key = pane_id.replace(':', "_");
+        fs::write(self.panes_dir.join(format!("{key}.fail")), "fail\n").unwrap();
     }
 
     fn herdr_calls(&self) -> Vec<String> {
@@ -485,7 +507,8 @@ const SHAPE: &str = r#"{
     "working": "number|null",
     "unrecognized": "number|null",
     "halt": {"halted": "bool", "kind": "string|null", "reason": "string|null", "since": "string|null"},
-    "heavy_slots": "null"
+    "heavy_slots": "null",
+    "grants": "object|null"
   },
   "seats": [{
     "name": "string",
@@ -508,7 +531,19 @@ const SHAPE: &str = r#"{
     "unread_mail": "number|null",
     "p1_open": "number|null",
     "last_cycle_at": "string|null"
-  }]
+  }],
+  "blocked": "array|null"
+}"#;
+
+const BLOCKED_ENTRY_SHAPE: &str = r#"{
+  "project": "string|null",
+  "task": "string|null",
+  "role": "string|null",
+  "seat": "string|null",
+  "dialog_kind": "string",
+  "rule": "string|null",
+  "since": "string|null",
+  "age_s": "number|null"
 }"#;
 
 const USAGE_SHAPE: &str = r#"{
@@ -567,6 +602,7 @@ fn status_json_matches_the_v1_golden_shape_and_values() {
         "\"fleet\"",
         "\"seats\"",
         "\"projects\"",
+        "\"blocked\"",
     ]
     .iter()
     .map(|key| raw.find(key).unwrap_or_else(|| panic!("{key} missing")))
@@ -603,6 +639,11 @@ fn status_json_matches_the_v1_golden_shape_and_values() {
     assert_eq!(f["working"], 1);
     assert_eq!(f["unrecognized"], 1, "only operator-scratch-shell");
     assert_eq!(f["heavy_slots"], Value::Null);
+    assert_eq!(
+        f["grants"],
+        serde_json::json!({"reserved": 0, "entries": []}),
+        "no grant-state.json reads as an empty, known reservation set"
+    );
     assert_eq!(f["halt"]["halted"], true);
     assert_eq!(f["halt"]["kind"], "fleet_down");
     assert!(is_utc_z(&f["halt"]["since"]));
@@ -697,7 +738,8 @@ fn status_json_matches_the_v1_golden_shape_and_values() {
     assert_eq!(beta["last_cycle_at"], Value::Null, "no cycle stamps at all");
     assert_eq!(beta["lanes"]["running"], 0);
 
-    // One Herdr question, and never a pane read.
+    // No blocked agents in the baseline fixture: empty array and zero pane reads.
+    assert_eq!(doc["blocked"], serde_json::json!([]));
     assert_eq!(fleet.herdr_calls(), ["agent list"]);
 }
 
@@ -707,6 +749,11 @@ fn unreachable_herdr_gives_null_not_zero_for_every_herdr_derived_field() {
     let (_, doc) = fleet.status(true);
     check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
     assert_eq!(doc["producer"]["herdr_ok"], false);
+    assert_eq!(
+        doc["blocked"],
+        Value::Null,
+        "blocked must be null, not [], when Herdr is unreachable"
+    );
     for field in ["workers", "working", "unrecognized"] {
         assert_eq!(doc["fleet"][field], Value::Null, "fleet.{field}");
     }
@@ -723,6 +770,11 @@ fn unreachable_herdr_gives_null_not_zero_for_every_herdr_derived_field() {
     }
     // State-only facts stay known.
     assert_eq!(doc["fleet"]["max_concurrent"], 4);
+    assert_eq!(
+        doc["fleet"]["grants"],
+        serde_json::json!({"reserved": 0, "entries": []}),
+        "grants are state-file facts, not Herdr facts"
+    );
     assert_eq!(doc["fleet"]["halt"]["halted"], true);
     assert_eq!(seat(&doc, "codex-b")["cap"], 2);
     assert_eq!(project(&doc, "alpha")["owed_replies"], 1);
@@ -823,6 +875,20 @@ fn status_writes_nothing_and_never_spawns_grok() {
     );
 }
 
+/// §4a unknown vs empty: an unreadable grant store is `fleet.grants: null`
+/// with the rest of the feed intact and exit 0, never zero reservations.
+#[test]
+fn corrupt_grant_state_gives_null_grants_without_failing_status() {
+    let fleet = fleet(0);
+    let path = fleet.state.join("grant-state.json");
+    fs::write(&path, "{not json").unwrap();
+    let (_, doc) = fleet.status(false);
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+    assert_eq!(doc["fleet"]["grants"], Value::Null);
+    assert_eq!(doc["fleet"]["max_concurrent"], 4);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{not json");
+}
+
 /// §5 enforcement: no canary credential, identity, path, host, or content
 /// string appears in the output, with Herdr up or down.
 #[test]
@@ -832,7 +898,15 @@ fn status_emits_no_canary_secret_path_host_or_content() {
         let (output, _) = fleet.status(herdr_down);
         let text = stdout(&output);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        for haystack in [&text, &stderr] {
+        let mut command = fleet.command();
+        command.args(["status", "--write"]);
+        if herdr_down {
+            command.env("MV_TEST_HERDR_DOWN", "1");
+        }
+        let written = command.output().unwrap();
+        assert_code(&written, 0);
+        let snapshot = fs::read_to_string(fleet.state.join("status/status.json")).unwrap();
+        for haystack in [&text, &stderr, &snapshot] {
             for needle in [
                 CANARY_TOKEN,
                 "CANARYTOKEN",
@@ -858,28 +932,430 @@ fn status_emits_no_canary_secret_path_host_or_content() {
     }
 }
 
-/// Falsifier: p95 > 1.5 s on N fixture projects.
+/// Falsifier: p95 stays under budget on 32 fixture projects.
+///
+/// Card `20261206-b-a039fb`: on a heavily loaded host, a single 20-run batch
+/// occasionally hit transient scheduling spikes past 1.5 s even while reruns
+/// finished in 0.87–1.2 s. Run up to `BATCHES` batches (stopping on the first
+/// passing batch) and scale the budget from an interleaved `multiverse
+/// --version` calibration clamped to `[BASE_BUDGET, MAX_BUDGET]`, so load
+/// spikes do not flake while genuine slowdowns in `status --json` still fail.
 #[test]
 fn status_p95_stays_under_budget_on_many_projects() {
     const PROJECTS: usize = 30;
     const RUNS: usize = 20;
+    const BATCHES: usize = 3;
+    const BASE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+    const MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
+    const CALIBRATION_RATIO: u32 = 60;
+
     let fleet = fleet(PROJECTS);
     assert_eq!(fleet.projects.len(), PROJECTS + 2);
-    let mut times = Vec::new();
-    for _ in 0..RUNS {
-        let started = std::time::Instant::now();
-        let (_, doc) = fleet.status(false);
-        times.push(started.elapsed());
-        assert_eq!(doc["projects"].as_array().unwrap().len(), PROJECTS + 2);
-    }
-    times.sort();
-    let p95 = times[(RUNS * 95).div_ceil(100) - 1];
-    eprintln!(
-        "status --json over {} projects: p95 {p95:?}, all {times:?}",
+
+    // One unmeasured warm-up keeps cold binary/page-cache startup out of the
+    // first batch's tail.
+    let (_, warmup_doc) = fleet.status(false);
+    assert_eq!(
+        warmup_doc["projects"].as_array().unwrap().len(),
         PROJECTS + 2
     );
-    assert!(
-        p95 < std::time::Duration::from_millis(1500),
-        "p95 {p95:?} over budget: {times:?}"
+
+    let mut batch_summaries = Vec::new();
+    for batch in 1..=BATCHES {
+        let mut status_times = Vec::with_capacity(RUNS);
+        let mut cal_times = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let cal_started = std::time::Instant::now();
+            let cal_output = fleet
+                .command()
+                .arg("--version")
+                .output()
+                .expect("run multiverse --version calibration");
+            assert_code(&cal_output, 0);
+            cal_times.push(cal_started.elapsed());
+
+            let started = std::time::Instant::now();
+            let (_, doc) = fleet.status(false);
+            status_times.push(started.elapsed());
+            assert_eq!(doc["projects"].as_array().unwrap().len(), PROJECTS + 2);
+        }
+        status_times.sort();
+        cal_times.sort();
+        let p95 = status_times[(RUNS * 95).div_ceil(100) - 1];
+        let cal_median = cal_times[RUNS / 2];
+        let budget = cal_median
+            .saturating_mul(CALIBRATION_RATIO)
+            .clamp(BASE_BUDGET, MAX_BUDGET);
+        eprintln!(
+            "status --json over {} projects (batch {batch}/{BATCHES}): p95 {p95:?}, \
+             calibration median {cal_median:?}, budget {budget:?}, all {status_times:?}",
+            PROJECTS + 2
+        );
+        if p95 < budget {
+            return;
+        }
+        batch_summaries.push(format!(
+            "batch {batch}: p95={p95:?} budget={budget:?} cal_median={cal_median:?} all={status_times:?}"
+        ));
+    }
+    panic!(
+        "status --json over {} projects exceeded budget in all {BATCHES} batches:\n{}",
+        PROJECTS + 2,
+        batch_summaries.join("\n")
     );
+}
+
+/// Slice 2: for each Herdr-`blocked` agent, do exactly one pane read,
+/// classify via the shared vendor-aware classifiers, emit `blocked[]`
+/// entries (with `task: null` for a blocked Nexus), never read non-blocked
+/// panes, write nothing on disk, and never leak dialog text or canaries.
+#[test]
+fn blocked_agents_read_each_blocked_pane_once_and_classify_without_leaking_text() {
+    let fleet = fleet(0);
+    let now = OffsetDateTime::now_utc();
+    let alpha = &fleet.projects[0].1;
+    let beta = &fleet.projects[1].1;
+
+    let alpha_nexus = mv_engine::fleet_start::nexus_agent_name("alpha", "cla", "al").unwrap();
+    let beta_nexus = mv_engine::fleet_start::nexus_agent_name("beta", "cla", "be").unwrap();
+    let alpha_builder =
+        mv_engine::runner::naming::agent_name("alpha", "buil", None, "cxb", "al").unwrap();
+    let alpha_scout =
+        mv_engine::runner::naming::agent_name("alpha", "scou", None, "grc", "al").unwrap();
+    let beta_scout =
+        mv_engine::runner::naming::agent_name("beta", "scou", None, "cxb", "be").unwrap();
+
+    // Append an active grok scout task to alpha's routing log and a codex
+    // scout task to beta's routing log.
+    let mut alpha_log = fs::read_to_string(alpha.join(".multiverse/routing.log")).unwrap();
+    alpha_log.push_str(&format!(
+        "{dispatched}\tevent=dispatch\ttask=20261204-scout-def456\tproject=alpha\trole=scout\taccount=grok-c\tpool=grok:c\tagent={alpha_scout}\toutcome=chain-primary\n\
+         {started}\tevent=started\ttask=20261204-scout-def456\tpane=w1:p4\n",
+        dispatched = stamp(now - Duration::minutes(12)),
+        started = stamp(now - Duration::minutes(11)),
+    ));
+    fs::write(alpha.join(".multiverse/routing.log"), alpha_log).unwrap();
+    fs::write(
+        beta.join(".multiverse/routing.log"),
+        format!(
+            "{dispatched}\tevent=dispatch\ttask=20261204-scout-789012\tproject=beta\trole=scout\taccount=codex-b\tpool=codex:b\tagent={beta_scout}\toutcome=chain-primary\n\
+             {started}\tevent=started\ttask=20261204-scout-789012\tpane=w1:p5\n",
+            dispatched = stamp(now - Duration::minutes(15)),
+            started = stamp(now - Duration::minutes(14)),
+        ),
+    )
+    .unwrap();
+
+    // Seed pane-watch.json for the blocked Nexus and the blocked codex
+    // builder (newer than its task start) so `since` reflects pane-watch.
+    fs::write(
+        fleet.state.join("pane-watch.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "w1:p1": {
+                "content_hash": "1111",
+                "last_changed_at": stamp(now - Duration::minutes(4)),
+            },
+            "w1:p2": {
+                "content_hash": "2222",
+                "last_changed_at": stamp(now - Duration::minutes(6)),
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        &fleet.agents_file,
+        serde_json::json!({"result": {"agents": [
+            {"pane_id": "w1:p1", "name": alpha_nexus, "agent_status": "blocked"},
+            {"pane_id": "w1:p2", "name": alpha_builder, "agent_status": "blocked"},
+            {"pane_id": "w1:p3", "name": "operator-scratch-shell", "agent_status": "idle"},
+            {"pane_id": "w1:p4", "name": alpha_scout, "agent_status": "blocked"},
+            {"pane_id": "w1:p5", "name": beta_scout, "agent_status": "blocked"},
+            {"pane_id": "w1:p6", "name": beta_nexus, "agent_status": "working"},
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // Feed real dialog captures plus unique canary dialog strings on each
+    // blocked pane; non-blocked panes carry distinctive canaries too.
+    let codex_sandbox = format!(
+        "CANARY-DIALOG-SANDBOX-HEADER\n{}",
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt")
+    );
+    let grok_trust = format!(
+        "CANARY-DIALOG-TRUST-HEADER\n{}",
+        include_str!("../../../tests/fixtures/sandbox-dialog/grok-trust-directory.txt")
+    );
+    let codex_update = format!(
+        "CANARY-DIALOG-UPDATE-HEADER\n{}",
+        include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt")
+    );
+    let nexus_picker = "CANARY-DIALOG-NEXUS-QUESTION\n\
+         Which option should we pick?\n\
+         1. Keep existing plan\n\
+         2. Pause until tomorrow\n\
+         Enter to select · ↑/↓ choose · Esc to cancel\n";
+    fleet.set_pane_text("w1:p1", nexus_picker);
+    fleet.set_pane_text("w1:p2", &codex_sandbox);
+    fleet.set_pane_text("w1:p4", &grok_trust);
+    fleet.set_pane_text("w1:p5", &codex_update);
+    fleet.set_pane_text("w1:p3", "CANARY-UNREAD-IDLE-PANE");
+    fleet.set_pane_text("w1:p6", "CANARY-UNREAD-WORKING-PANE");
+
+    let watched = ["state", "config", "home", CANARY_DIR];
+    let before: Vec<Tree> = watched.iter().map(|d| tree(&fleet.root.join(d))).collect();
+
+    let (output, doc) = fleet.status(false);
+
+    // Canary check first: dialog text and canary strings never appear in
+    // stdout or stderr, regardless of classification.
+    let text = stdout(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    for haystack in [&text, &stderr] {
+        for forbidden in [
+            "CANARY-DIALOG-SANDBOX-HEADER",
+            "CANARY-DIALOG-TRUST-HEADER",
+            "CANARY-DIALOG-UPDATE-HEADER",
+            "CANARY-DIALOG-NEXUS-QUESTION",
+            "CANARY-UNREAD-IDLE-PANE",
+            "CANARY-UNREAD-WORKING-PANE",
+            "CANARY-PANE-TEXT",
+            "Would you like to run the following command",
+            "Yes, proceed",
+            "loopback ports",
+            "Do you trust the contents of this directory",
+            "Grok Build",
+            "Update available!",
+            "brew upgrade",
+            "Which option should we pick",
+            "Enter to select",
+        ] {
+            assert!(
+                !haystack.contains(forbidden),
+                "dialog text leaked ({forbidden:?}): {haystack}"
+            );
+        }
+    }
+    assert!(!text.contains('/'), "a path-like value leaked: {text}");
+
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+
+    let entry_template: Value = serde_json::from_str(BLOCKED_ENTRY_SHAPE).unwrap();
+    let blocked = doc["blocked"].as_array().expect("blocked is an array");
+    assert_eq!(blocked.len(), 4, "doc={doc}");
+    for (index, entry) in blocked.iter().enumerate() {
+        check_shape(&entry_template, entry, &format!("$.blocked[{index}]"));
+    }
+
+    let find = |project_name: &str, task_id: Option<&str>| -> &Value {
+        blocked
+            .iter()
+            .find(|e| e["project"].as_str() == Some(project_name) && e["task"].as_str() == task_id)
+            .unwrap_or_else(|| panic!("missing blocked entry ({project_name}, {task_id:?}): {doc}"))
+    };
+
+    // 1. Blocked codex builder -> permission / codex_sandbox_permission_request
+    let b = find("alpha", Some("20261204-builder-abc123"));
+    assert_eq!(b["role"], "builder");
+    assert_eq!(b["seat"], "codex-b");
+    assert_eq!(b["dialog_kind"], "permission");
+    assert_eq!(b["rule"], "codex_sandbox_permission_request");
+    assert!(is_utc_z(&b["since"]), "{}", b["since"]);
+    assert!(
+        b["age_s"]
+            .as_u64()
+            .is_some_and(|s| (300..=420).contains(&s)),
+        "{b}"
+    );
+
+    // 2. Blocked grok scout -> trust / trust_dialog
+    let s = find("alpha", Some("20261204-scout-def456"));
+    assert_eq!(s["role"], "scout");
+    assert_eq!(s["seat"], "grok-c");
+    assert_eq!(s["dialog_kind"], "trust");
+    assert_eq!(s["rule"], "trust_dialog");
+    assert!(is_utc_z(&s["since"]), "{}", s["since"]);
+    assert!(s["age_s"].as_u64().is_some_and(|s| s >= 600), "{s}");
+
+    // 3. Blocked codex scout -> update / codex_cli_update_prompt
+    let u = find("beta", Some("20261204-scout-789012"));
+    assert_eq!(u["role"], "scout");
+    assert_eq!(u["seat"], "codex-b");
+    assert_eq!(u["dialog_kind"], "update");
+    assert_eq!(u["rule"], "codex_cli_update_prompt");
+    assert!(is_utc_z(&u["since"]), "{}", u["since"]);
+    assert!(u["age_s"].as_u64().is_some_and(|s| s >= 780), "{u}");
+
+    // 4. Blocked Nexus -> task: null, role: "nexus", dialog_kind: "other", rule: null
+    let n = find("alpha", None);
+    assert_eq!(n["role"], "nexus");
+    assert_eq!(n["seat"], "claude-a");
+    assert_eq!(n["dialog_kind"], "other");
+    assert_eq!(n["rule"], Value::Null);
+    assert!(is_utc_z(&n["since"]), "{}", n["since"]);
+    assert!(
+        n["age_s"]
+            .as_u64()
+            .is_some_and(|s| (180..=300).contains(&s)),
+        "{n}"
+    );
+
+    // Exactly one Herdr `agent list` plus one `pane read` per Herdr-blocked pane.
+    let calls = fleet.herdr_calls();
+    assert_eq!(calls[0], "agent list");
+    let mut pane_reads: Vec<&str> = calls[1..].iter().map(String::as_str).collect();
+    pane_reads.sort_unstable();
+    assert_eq!(
+        pane_reads,
+        [
+            "pane read w1:p1 --source visible",
+            "pane read w1:p2 --source visible",
+            "pane read w1:p4 --source visible",
+            "pane read w1:p5 --source visible",
+        ],
+        "expected exactly one pane read per blocked agent, got {calls:?}"
+    );
+
+    // Pure read: no tree, byte, or mtime changes anywhere.
+    let after: Vec<Tree> = watched.iter().map(|d| tree(&fleet.root.join(d))).collect();
+    for ((dir, before), after) in watched.iter().zip(&before).zip(&after) {
+        assert_eq!(before, after, "{dir}: mutated by status with blocked panes");
+    }
+}
+
+#[test]
+fn blocked_agent_with_failed_pane_read_still_emits_other_entry() {
+    let fleet = fleet(0);
+    let alpha_builder =
+        mv_engine::runner::naming::agent_name("alpha", "buil", None, "cxb", "al").unwrap();
+    fs::write(
+        &fleet.agents_file,
+        serde_json::json!({"result": {"agents": [
+            {"pane_id": "w1:p2", "name": alpha_builder, "agent_status": "blocked"},
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    fleet.set_pane_read_fail("w1:p2");
+
+    let (_, doc) = fleet.status(false);
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+    let blocked = doc["blocked"].as_array().unwrap();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["project"], "alpha");
+    assert_eq!(blocked[0]["task"], "20261204-builder-abc123");
+    assert_eq!(blocked[0]["dialog_kind"], "other");
+    assert_eq!(blocked[0]["rule"], Value::Null);
+    assert_eq!(
+        fleet.herdr_calls(),
+        ["agent list", "pane read w1:p2 --source visible"]
+    );
+}
+
+/// Both output surfaces share one observation and one serialization, so no
+/// timestamp normalization or key reordering can hide a wire-format drift.
+#[test]
+fn status_write_matches_json_bytes_and_replaces_the_file_atomically() {
+    let fleet = fleet(0);
+    let snapshot = fleet.state.join("status/status.json");
+    for trigger in ["command", "event", "tick", "timer"] {
+        let output = fleet
+            .command()
+            .args(["status", "--json", "--write", "--trigger", trigger])
+            .output()
+            .unwrap();
+        assert_code(&output, 0);
+        assert_eq!(fs::read(&snapshot).unwrap(), output.stdout);
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["producer"]["trigger"], trigger);
+        assert_eq!(doc["producer"]["interval_s"], Value::Null);
+        assert_eq!(
+            fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let old = fs::read(&snapshot).unwrap();
+    let mut old_reader = fs::File::open(&snapshot).unwrap();
+    let old_inode = old_reader.metadata().unwrap().ino();
+    let output = fleet
+        .command()
+        .args(["status", "--write"])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert!(output.stdout.is_empty());
+    assert_ne!(fs::metadata(&snapshot).unwrap().ino(), old_inode);
+    let mut still_old = Vec::new();
+    old_reader.read_to_end(&mut still_old).unwrap();
+    assert_eq!(
+        still_old, old,
+        "open readers retain the complete prior snapshot"
+    );
+    assert_eq!(fs::read_dir(snapshot.parent().unwrap()).unwrap().count(), 1);
+
+    // A read-only consumer must not refresh an existing snapshot.
+    let before = tree(&fleet.state);
+    fleet.status(false);
+    assert_eq!(tree(&fleet.state), before);
+}
+
+#[test]
+fn status_write_refuses_a_status_directory_symlink_outside_state() {
+    let fleet = fleet(0);
+    let outside = fleet.root.join("escaped-snapshot");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, fleet.state.join("status")).unwrap();
+    let before = tree(&outside);
+    let output = fleet
+        .command()
+        .args(["status", "--write"])
+        .output()
+        .unwrap();
+    assert_code(&output, 1);
+    assert_eq!(tree(&outside), before);
+}
+
+#[test]
+fn sweep_tick_refreshes_snapshot_even_halted_but_previews_and_reads_do_not() {
+    let fleet = fleet(0); // halted, so no vendor probe or heartbeat can run
+    let tools = fleet.root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    for name in ["docker", "df", "pmset", "ioreg", "lsof"] {
+        write_executable(&tools.join(name), "#!/bin/sh\nexit 1\n");
+    }
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+    let snapshot = fleet.state.join("status/status.json");
+    for flags in [vec![], vec!["--tick", "--dry-run"]] {
+        let output = fleet
+            .command()
+            .env("PATH", &path)
+            .arg("sweep")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_code(&output, 0);
+        assert!(!snapshot.exists());
+    }
+    let output = fleet
+        .command()
+        .env("PATH", &path)
+        .env("MULTIVERSE_READ_ONLY", "1")
+        .args(["sweep", "--tick"])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert!(!snapshot.exists());
+    let output = fleet
+        .command()
+        .env("PATH", &path)
+        .args(["sweep", "--tick"])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let doc: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    assert_eq!(doc["producer"]["trigger"], "tick");
+    assert_eq!(doc["fleet"]["halt"]["halted"], true);
 }

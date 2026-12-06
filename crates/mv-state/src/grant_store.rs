@@ -1,9 +1,12 @@
 //! Authoritative fleet reservations in `<fleet state>/grant-state.json`.
 //!
-//! Every read and transaction uses the existing fleet `dispatch.lock`, never
-//! a grant-specific lock. Pass the same resolved fleet state directory used
-//! by dispatch; a caller already holding that lock on this thread may reenter
-//! it. Acquire the fleet lock before any project lock, never in reverse order.
+//! Every transaction and lock-scoped read uses the existing fleet
+//! `dispatch.lock`, never a grant-specific lock. Pass the same resolved fleet
+//! state directory used by dispatch; a caller already holding that lock on
+//! this thread may reenter it. Acquire the fleet lock before any project lock,
+//! never in reverse order. Read-only projections may use [`load_snapshot`]
+//! instead, which takes no lock: saves replace the JSON by rename, so a
+//! reader sees either the previous or the next complete state.
 //! No environment lookup, admission decision, notification, or Herdr I/O lives
 //! here. Callers must finish safety checks before consuming a lane.
 //!
@@ -109,6 +112,10 @@ pub struct Grant {
     pub operator: String,
     /// Callers must redact sensitive text before creating a grant.
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
     pub status: GrantStatus,
     pub notice: NoticeState,
 }
@@ -167,6 +174,8 @@ pub struct NewGrant {
     pub role: Option<String>,
     pub operator: String,
     pub reason: String,
+    pub card: Option<String>,
+    pub brief: Option<String>,
 }
 
 /// Available only inside a fleet-lock-scoped transaction. Returning an error
@@ -204,6 +213,8 @@ impl LockedGrants {
             role: request.role,
             operator: request.operator,
             reason: request.reason,
+            card: request.card,
+            brief: request.brief,
             status: GrantStatus::Active,
             notice: NoticeState::default(),
         };
@@ -367,7 +378,8 @@ pub fn store_path(state_dir: &Path) -> PathBuf {
     state_dir.join("grant-state.json")
 }
 
-/// The existing dispatch lock, shared by reads, grant operations, and admission.
+/// The existing dispatch lock, shared by locked reads, grant operations, and
+/// admission.
 pub fn lock_path(state_dir: &Path) -> PathBuf {
     state_dir.join("dispatch.lock")
 }
@@ -375,6 +387,16 @@ pub fn lock_path(state_dir: &Path) -> PathBuf {
 /// Lock-scoped listing read. Does not expire entries or create/rewrite JSON.
 pub fn load(state_dir: &Path) -> Result<GrantState, StoreError> {
     with_locked(state_dir, |store| Ok(store.snapshot().clone()))
+}
+
+/// Lock-free read for display projections that must not wait behind a
+/// dispatch holding the fleet lock. Saves replace the JSON atomically, so
+/// this sees one complete committed state, validated as [`load`] would. It
+/// creates nothing — not the state directory, `dispatch.lock`, or the JSON.
+/// The snapshot may be stale by the time it is used, so never base a grant
+/// mutation or admission decision on it; use [`with_locked`] for those.
+pub fn load_snapshot(state_dir: &Path) -> Result<GrantState, StoreError> {
+    load_unlocked(&store_path(state_dir))
 }
 
 /// Run a transaction under the fleet dispatch lock, atomically saving only on
@@ -468,6 +490,16 @@ fn validate_grant(grant: &Grant) -> Result<(), StoreError> {
     if let Some(role) = &grant.role {
         Role::from_any_config_key(role).map_err(|_| invalid("unknown stored role"))?;
     }
+    if grant
+        .card
+        .as_ref()
+        .is_some_and(|card| !mv_core::id::is_valid_identifier(card))
+        || grant.brief.as_ref().is_some_and(|brief| {
+            brief.trim().is_empty() || brief.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r'))
+        })
+    {
+        return Err(invalid("invalid grant card or brief"));
+    }
     let accounted = grant
         .consumed_lanes
         .checked_add(grant.remaining_lanes)
@@ -556,6 +588,8 @@ mod tests {
             role: None,
             operator: "operator".into(),
             reason: "operator reservation".into(),
+            card: None,
+            brief: None,
         }
     }
 
@@ -570,6 +604,53 @@ mod tests {
         assert!(!store_path(dir.path()).exists());
         assert!(lock_path(dir.path()).exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn snapshot_of_missing_state_is_empty_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_snapshot(dir.path()).unwrap(), GrantState::default());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let absent = dir.path().join("never-dispatched");
+        assert_eq!(load_snapshot(&absent).unwrap(), GrantState::default());
+        assert!(!absent.exists());
+    }
+
+    #[test]
+    fn snapshot_does_not_wait_for_a_held_fleet_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), "g", 2);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let lock = lock_path(dir.path());
+        let holder = thread::spawn(move || {
+            let _guard = mv_core::lock::acquire_default(&lock, "fleet").unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = std::time::Instant::now();
+        let state = load_snapshot(dir.path());
+        let waited = started.elapsed();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(state.unwrap().active["g"].remaining_lanes, 2);
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+    }
+
+    #[test]
+    fn corrupt_snapshot_is_an_error_never_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        for text in ["{", "", "null", "{}", "[]"] {
+            fs::write(&path, text).unwrap();
+            assert!(load_snapshot(dir.path()).is_err(), "{text:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(load_snapshot(dir.path()).is_err());
+        assert!(!lock_path(dir.path()).exists());
     }
 
     #[test]
@@ -1025,5 +1106,110 @@ mod tests {
         assert!(with_locked(dir.path(), |store| store
             .claim_notice("unknown", NoticeChannel::Mail))
         .is_err());
+    }
+
+    #[test]
+    fn old_grant_state_without_card_or_brief_still_loads_and_new_fields_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        // Exact schema v1 payload from before `card` and `brief` existed.
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "active": {
+                "20261206-grant-aaaaaa": {
+                    "id": "20261206-grant-aaaaaa",
+                    "project": "project-a",
+                    "total_lanes": 1,
+                    "consumed_lanes": 0,
+                    "remaining_lanes": 1,
+                    "released_unused": 0,
+                    "created_at": 10,
+                    "expires_at": 100,
+                    "finished_at": null,
+                    "seat": null,
+                    "role": null,
+                    "operator": "operator",
+                    "reason": "operator grant",
+                    "status": "active",
+                    "notice": {
+                        "mail": { "attempts": 0, "status": "pending" },
+                        "nudge": { "attempts": 0, "status": "pending" }
+                    }
+                }
+            },
+            "history": [
+                {
+                    "id": "20261206-grant-bbbbbb",
+                    "project": "project-a",
+                    "total_lanes": 1,
+                    "consumed_lanes": 0,
+                    "remaining_lanes": 0,
+                    "released_unused": 1,
+                    "created_at": 10,
+                    "expires_at": 100,
+                    "finished_at": 50,
+                    "seat": null,
+                    "role": null,
+                    "operator": "operator",
+                    "reason": "operator grant",
+                    "status": "revoked",
+                    "notice": {
+                        "mail": { "attempts": 1, "status": "delivered" },
+                        "nudge": { "attempts": 1, "status": "delivered" }
+                    }
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded, load_snapshot(dir.path()).unwrap());
+        let active = &loaded.active["20261206-grant-aaaaaa"];
+        assert_eq!(active.card, None);
+        assert_eq!(active.brief, None);
+        assert_eq!(loaded.history[0].card, None);
+        assert_eq!(loaded.history[0].brief, None);
+
+        // Creating a new grant with card and brief persists and round-trips both,
+        // while grants without them omit the optional keys on disk.
+        let mut with_target = request("20261206-grant-cccccc", 1);
+        with_target.card = Some("20261206-b-123456".into());
+        with_target.brief = Some("docs/briefs/job.md".into());
+        let created = with_locked(dir.path(), |store| store.create(with_target, 10)).unwrap();
+        let raw_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw_json["active"]["20261206-grant-aaaaaa"]
+            .get("card")
+            .is_none());
+        assert!(raw_json["active"]["20261206-grant-aaaaaa"]
+            .get("brief")
+            .is_none());
+        assert_eq!(
+            raw_json["active"]["20261206-grant-cccccc"]["card"],
+            serde_json::json!("20261206-b-123456")
+        );
+        assert_eq!(
+            raw_json["active"]["20261206-grant-cccccc"]["brief"],
+            serde_json::json!("docs/briefs/job.md")
+        );
+        let reloaded = load(dir.path()).unwrap();
+        assert_eq!(reloaded.active["20261206-grant-cccccc"], created);
+        assert_eq!(
+            reloaded.active["20261206-grant-cccccc"].card.as_deref(),
+            Some("20261206-b-123456")
+        );
+        assert_eq!(
+            reloaded.active["20261206-grant-cccccc"].brief.as_deref(),
+            Some("docs/briefs/job.md")
+        );
+
+        // Invalid card or brief values are rejected before writing.
+        let mut bad_card = request("20261206-grant-ddddde", 1);
+        bad_card.card = Some("../bad".into());
+        assert!(with_locked(dir.path(), |store| store.create(bad_card, 10)).is_err());
+
+        let mut bad_brief = request("20261206-grant-dddddf", 1);
+        bad_brief.brief = Some("line1\nline2".into());
+        assert!(with_locked(dir.path(), |store| store.create(bad_brief, 10)).is_err());
     }
 }

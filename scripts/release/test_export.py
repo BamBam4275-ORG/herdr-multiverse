@@ -543,6 +543,119 @@ class SyncTests(ExportFixture):
                 self.assert_unchanged()
         self.assertFalse((self.work / "checks.log").exists())
 
+    def test_cargo_uses_stable_per_destination_build_cache(self):
+        """Repeated syncs to one public clone (including through a symlink)
+        pass one stable CARGO_BUILD_BUILD_DIR and CARGO_TARGET_DIR under the
+        user's cache dir -- outside both the disposable export dir and
+        ~/.cargo/shared-build -- distinct per destination, honoring
+        XDG_CACHE_HOME and overriding ambient Cargo build/target vars."""
+        env_log = self.work / "cargo-env.log"
+        self.env["CARGO_ENV_LOG"] = str(env_log)
+        for name in ("cargo", "python3"):
+            tool = self.tools_dir / name
+            tool.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = - ]; then exec "$REAL_PYTHON" "$@"; fi\n'
+                f'printf "%s\\t%s\\t%s\\t%s\\n" "{name} $*" "$(pwd)" '
+                '"${CARGO_BUILD_BUILD_DIR:-}" "${CARGO_TARGET_DIR:-}" >> "$CARGO_ENV_LOG"\n'
+                f'printf "{name} %s\\n" "$*" >> "$CHECK_LOG"\n'
+                'mkdir -p target\nprintf "artifact\\n" > target/build-output\n'
+                'exit 0\n'
+            )
+            tool.chmod(0o755)
+
+        def read_records():
+            records = [line.split("\t") for line in env_log.read_text().splitlines()]
+            env_log.unlink()
+            return records
+
+        def bump_version(version):
+            for manifest in ("Cargo.toml", "herdr-plugin.toml"):
+                path = self.source / manifest
+                lines = path.read_text().splitlines()
+                path.write_text(
+                    "\n".join(
+                        f'version = "{version}"' if line.startswith("version = ") else line
+                        for line in lines
+                    ) + "\n"
+                )
+            self.git(self.source, "add", "Cargo.toml", "herdr-plugin.toml")
+            self.git(self.source, "commit", "-q", "-m", f"bump to {version}")
+
+        # First release against self.output (default HOME/.cache).
+        first = self.sync("0.2.0")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        first_records = read_records()
+        self.assertEqual(
+            [rec[0] for rec in first_records],
+            ["cargo build --locked", "cargo test --workspace --locked", "python3 conformance/run_all.py"],
+        )
+        first_pwds = {rec[1] for rec in first_records}
+        first_builds = {rec[2] for rec in first_records}
+        first_targets = {rec[3] for rec in first_records}
+        self.assertEqual(len(first_pwds), 1)
+        self.assertEqual(len(first_builds), 1)
+        self.assertEqual(len(first_targets), 1)
+        first_pwd = Path(next(iter(first_pwds)))
+        first_build = next(iter(first_builds))
+        first_target = next(iter(first_targets))
+        self.assertTrue(first_build, "CARGO_BUILD_BUILD_DIR must be set")
+        self.assertTrue(first_target, "CARGO_TARGET_DIR must be set")
+        self.assertNotEqual(first_build, first_target)
+        expected_prefix = str(self.work / ".cache/multiverse/sync-public") + "/"
+        self.assertTrue(first_build.startswith(expected_prefix), first_build)
+        self.assertTrue(first_target.startswith(expected_prefix), first_target)
+        self.assertFalse(Path(first_build).is_relative_to(first_pwd))
+        self.assertFalse(Path(first_target).is_relative_to(first_pwd))
+        self.assertNotIn("shared-build", first_build)
+        self.assertNotIn("shared-build", first_target)
+        self.assertFalse((self.work / ".cargo/shared-build").exists())
+
+        # Second release against the same destination via a symlink alias:
+        # disposable export dir changes, build/target cache stays identical.
+        bump_version("0.3.0")
+        alias = self.work / "public-alias"
+        alias.symlink_to(self.output)
+        second = self.sync("0.3.0", target=alias)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        second_records = read_records()
+        second_pwd = Path(second_records[0][1])
+        self.assertNotEqual(second_pwd, first_pwd)
+        self.assertEqual({rec[2] for rec in second_records}, {first_build})
+        self.assertEqual({rec[3] for rec in second_records}, {first_target})
+
+        # Distinct destination gets its own distinct cache directory.
+        other_clone = self.work / "second public clone"
+        self.git(self.work, "clone", "-q", str(self.origin), str(other_clone))
+        other = self.sync("0.3.0", target=other_clone)
+        self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+        other_records = read_records()
+        other_build = other_records[0][2]
+        other_target = other_records[0][3]
+        self.assertTrue(other_build.startswith(expected_prefix), other_build)
+        self.assertTrue(other_target.startswith(expected_prefix), other_target)
+        self.assertNotEqual(other_build, first_build)
+        self.assertNotEqual(other_target, first_target)
+
+        # XDG_CACHE_HOME relocates the cache root (normalizing trailing slash),
+        # and ambient CARGO_BUILD_BUILD_DIR / CARGO_TARGET_DIR are overridden.
+        bump_version("0.4.0")
+        xdg_cache = self.work / "xdg cache"
+        self.env["XDG_CACHE_HOME"] = f"{xdg_cache}/"
+        self.env["CARGO_BUILD_BUILD_DIR"] = "/ambient/stale/build"
+        self.env["CARGO_TARGET_DIR"] = "/ambient/stale/target"
+        third = self.sync("0.4.0")
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        third_records = read_records()
+        third_build = third_records[0][2]
+        third_target = third_records[0][3]
+        first_rel = first_build[len(expected_prefix):]
+        first_target_rel = first_target[len(expected_prefix):]
+        self.assertEqual(third_build, f"{xdg_cache}/multiverse/sync-public/{first_rel}")
+        self.assertEqual(third_target, f"{xdg_cache}/multiverse/sync-public/{first_target_rel}")
+        self.assertNotIn("//", third_build)
+        self.assertNotIn("//", third_target)
+
 
 if __name__ == "__main__":
     unittest.main()

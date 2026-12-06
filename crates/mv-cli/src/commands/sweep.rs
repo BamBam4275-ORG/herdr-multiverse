@@ -3143,6 +3143,9 @@ fn run_with(
             println!("{}: {outcome}", project.name);
         }
     }
+    if tick && !dry_run && !read_only {
+        super::status::write_tick(&config, &state_dir)?;
+    }
     Ok(())
 }
 
@@ -6832,6 +6835,8 @@ vendor = "grok"
             role: None,
             operator: "operator".into(),
             reason: "test reservation".into(),
+            card: None,
+            brief: None,
         };
         with_locked(state_dir, |store| {
             store.create(request("due", "sandbox", 3, 1_000), 500)?;
@@ -6892,6 +6897,24 @@ vendor = "grok"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    }
+
+    /// Expiry is exclusive (`Grant::is_active`): a grant whose `expires_at`
+    /// equals `now` already reserves nothing, so a dry run must report it as
+    /// due — the same set a real pass's `LockedGrants::expire` would finish.
+    #[test]
+    fn grant_expiry_dry_run_reports_a_grant_expiring_exactly_now() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_grants(dir.path(), 5_000);
+        let path = mv_state::grant_store::store_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+
+        let lines = grant_expiry_lines(dir.path(), at(1_000), true);
+        assert_eq!(
+            lines,
+            ["grant due would expire (sandbox): would release 2 unused, 1 used"]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

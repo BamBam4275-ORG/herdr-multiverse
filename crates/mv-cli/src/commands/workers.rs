@@ -443,9 +443,9 @@ fn split_dispatched_name(name: &str) -> Option<(&str, &str, &str)> {
     Some((project, role_short, seat_short))
 }
 
-struct Recognized<'c> {
-    role: Role,
-    seat: &'c str,
+pub(super) struct Recognized<'c> {
+    pub(super) role: Role,
+    pub(super) seat: &'c str,
 }
 
 /// Resolve `name`'s role/seat short codes against `project`'s configured
@@ -460,7 +460,7 @@ struct Recognized<'c> {
 /// command must still show it rather than silently dropping it from the
 /// table, the same way a history reader keeps accepting an old on-disk
 /// role name.
-fn recognize<'c>(config: &'c Config, name: &str) -> Option<(&'c str, Recognized<'c>)> {
+pub(super) fn recognize<'c>(config: &'c Config, name: &str) -> Option<(&'c str, Recognized<'c>)> {
     // Names may use a configured project short or a truncated/hashed slug,
     // and repeated sessions append a numeric instance. Reuse the writer's
     // naming algorithm before accepting the historical plain-name shape.
@@ -825,6 +825,8 @@ fn render(config: &Config, agents: Option<&[LiveAgent]>) -> String {
 
 /// Time-aware reservation projection shared by worker and account reports.
 /// It contains only authoritative active grants, never inferred live capacity.
+/// [`Self::load`] reads a lock-free snapshot, so a dispatch holding the fleet
+/// lock never stalls a report and a read never creates `dispatch.lock`.
 #[derive(Default)]
 pub(super) struct GrantReservations {
     grants: Vec<mv_state::grant_store::Grant>,
@@ -832,12 +834,17 @@ pub(super) struct GrantReservations {
 
 impl GrantReservations {
     pub(super) fn load(state_dir: &Path, now: i64) -> Result<Self, Failure> {
-        let state = mv_state::grant_store::load(state_dir).map_err(|error| {
+        let state = mv_state::grant_store::load_snapshot(state_dir).map_err(|error| {
             Failure::Operation(format!("cannot read grant reservations: {error}"))
         })?;
-        Ok(Self {
+        Ok(Self::from_state(&state, now))
+    }
+
+    /// The same projection over a snapshot the caller already loaded.
+    pub(super) fn from_state(state: &mv_state::grant_store::GrantState, now: i64) -> Self {
+        Self {
             grants: state.active_at(now).cloned().collect(),
-        })
+        }
     }
 
     /// An untargeted grant belongs to the project, not to every account.
@@ -852,7 +859,7 @@ impl GrantReservations {
         }
     }
 
-    fn reserved_lanes(&self) -> u64 {
+    pub(super) fn reserved_lanes(&self) -> u64 {
         self.grants
             .iter()
             .map(|grant| u64::from(grant.remaining_lanes))
@@ -2641,6 +2648,8 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                         role: Some("builder".into()),
                         operator: "private-operator".into(),
                         reason: "private-reason".into(),
+                        card: None,
+                        brief: None,
                     },
                     50,
                 )?;
@@ -2750,6 +2759,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             .text_lines()
             .is_empty());
         assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         for bytes in [
             "{broken",
             r#"{"schema_version":2,"active":{},"history":[]}"#,
@@ -2762,6 +2772,35 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             assert!(error.to_string().contains("cannot read grant reservations"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
         }
+    }
+
+    /// A dispatch holding the fleet lock must not stall the projection that
+    /// `workers`, `accounts`, and every `board` frame read.
+    #[test]
+    fn grant_projection_does_not_wait_for_a_held_fleet_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        reservation_fixture(dir.path());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let lock_path = mv_state::grant_store::lock_path(dir.path());
+        let holder = std::thread::spawn(move || {
+            let _guard = mv_core::lock::acquire_default(&lock_path, "fleet").unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let grants = GrantReservations::load(dir.path(), 100);
+        let waited = started.elapsed();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(grants.unwrap().reserved_lanes() > 0);
+        assert!(
+            waited < std::time::Duration::from_secs(1),
+            "waited {waited:?}"
+        );
     }
 
     /// Proof for Scout finding `20261117-scout-c950ad`#4: `--json` carries

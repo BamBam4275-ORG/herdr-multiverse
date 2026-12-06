@@ -1,4 +1,9 @@
-//! Vendor usage parsers feeding the gauge store.
+//! Configured usage providers and vendor parsers feeding the gauge store.
+//!
+//! [`normalize_usage_provider`] maps generic JSON into a gauge;
+//! [`refresh_usage_provider`] explicitly runs file/command/HTTP providers and
+//! persists the result. Reads never call providers. Refresh call sites belong
+//! to later slices; builtin vendor readers remain unchanged.
 //!
 //! Claude: a seat's live weekly and five-hour usage comes from Claude
 //! Code's statusLine stdin JSON (`rate_limits.seven_day` /
@@ -25,7 +30,7 @@
 //! caching layer is left for whichever file ends up owning it — see this
 //! task's `result.md`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -35,6 +40,480 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
+
+// --- Configured usage providers (status-feed slice 5a) -----------------
+
+/// A provider failure kind. Error text, subprocess stderr and payloads never
+/// reach the gauge store or logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UsageProviderError {
+    #[error("timeout")]
+    Timeout,
+    #[error("parse")]
+    Parse,
+    #[error("spawn")]
+    Spawn,
+    #[error("http_status")]
+    HttpStatus,
+    #[error("auth_missing")]
+    AuthMissing,
+}
+
+impl UsageProviderError {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Parse => "parse",
+            Self::Spawn => "spawn",
+            Self::HttpStatus => "http_status",
+            Self::AuthMissing => "auth_missing",
+        }
+    }
+}
+
+/// The configured source identifier, or the unchanged builtin reader.
+pub fn usage_provider_source(account: &mv_config::load::Account) -> String {
+    use mv_config::load::UsageKind;
+    match account.usage.as_ref().map(|usage| usage.kind) {
+        None => format!("builtin:{}", account.vendor),
+        Some(UsageKind::File) => "provider:file".to_owned(),
+        Some(UsageKind::Command) => "provider:command".to_owned(),
+        Some(UsageKind::HttpJson) => "provider:http-json".to_owned(),
+    }
+}
+
+/// Normalize JSON using RFC 6901 pointers. `rows` selects an array; all other
+/// pointers are relative to each row. Aggregate the configured metric before
+/// converting `pct_used` to percent left. Reset/window metadata travels with
+/// the selected row (first row wins ties), never with an unrelated summary.
+/// `window` is an integer duration in minutes; reset accepts RFC 3339 or Unix
+/// seconds. Invalid/missing mapped fields reject the entire observation.
+pub fn normalize_usage_provider(
+    payload: &Value,
+    map: &mv_config::load::UsageMap,
+    vendor: &str,
+    observed_at: OffsetDateTime,
+) -> Result<mv_state::gauge::GaugeEntry, UsageProviderError> {
+    use mv_config::load::{UsageAggregate, UsageScale};
+    let bad = UsageProviderError::Parse;
+    let rows = match &map.rows {
+        Some(pointer) => payload
+            .pointer(pointer)
+            .and_then(Value::as_array)
+            .ok_or(bad)?
+            .iter()
+            .collect::<Vec<_>>(),
+        None => vec![payload],
+    };
+    let (pointer, used) = match (&map.pct_used, &map.pct_left) {
+        (Some(pointer), None) => (pointer, true),
+        (None, Some(pointer)) => (pointer, false),
+        _ => return Err(bad),
+    };
+    let ceiling = match map.scale {
+        UsageScale::Unit => 1.0,
+        UsageScale::Percent => 100.0,
+    };
+    let mut selected: Option<(f64, mv_state::gauge::GaugeEntry)> = None;
+    for row in rows {
+        let metric = row.pointer(pointer).and_then(Value::as_f64).ok_or(bad)?;
+        if !metric.is_finite() || !(0.0..=ceiling).contains(&metric) {
+            return Err(bad);
+        }
+        let percent = metric * (100.0 / ceiling);
+        let resets_at = map
+            .resets_at
+            .as_ref()
+            .map(|pointer| {
+                let value = row.pointer(pointer).ok_or(bad)?;
+                let instant = if let Some(seconds) = value.as_i64() {
+                    OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| bad)?
+                } else {
+                    OffsetDateTime::parse(
+                        value.as_str().ok_or(bad)?,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map_err(|_| bad)?
+                };
+                Ok::<_, UsageProviderError>(mv_core::time::format_seconds_utc(instant))
+            })
+            .transpose()?;
+        let window_minutes = map
+            .window
+            .as_ref()
+            .map(|pointer| {
+                let minutes = row.pointer(pointer).and_then(Value::as_u64).ok_or(bad)?;
+                u32::try_from(minutes)
+                    .ok()
+                    .filter(|minutes| *minutes > 0)
+                    .ok_or(bad)
+            })
+            .transpose()?;
+        let entry = mv_state::gauge::GaugeEntry {
+            vendor: Some(vendor.to_owned()),
+            percent_left: Some(if used { 100.0 - percent } else { percent }),
+            resets_at,
+            window_minutes,
+            observed_at: Some(mv_core::time::format_seconds_utc(observed_at)),
+            ..Default::default()
+        };
+        let replace = selected
+            .as_ref()
+            .is_none_or(|(prior, _)| match map.aggregate {
+                UsageAggregate::Max => metric > *prior,
+                UsageAggregate::Min => metric < *prior,
+            });
+        if replace {
+            selected = Some((metric, entry));
+        }
+    }
+    selected.map(|(_, entry)| entry).ok_or(bad)
+}
+
+const PROVIDER_OUTPUT_LIMIT: u64 = 1024 * 1024;
+
+/// Construct a direct command. No auth reference is resolved, no shell is
+/// inserted, and neither stdin nor stderr can expose credentials.
+fn usage_provider_command(
+    provider: &mv_config::load::UsageProvider,
+) -> Result<Command, UsageProviderError> {
+    let binary = provider
+        .argv
+        .first()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(UsageProviderError::Spawn)?;
+    let mut command = Command::new(binary);
+    command
+        .args(&provider.argv[1..])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+/// Drain output and feed optional stdin together under one deadline. Neither
+/// a child that never reads its header nor a full stdout pipe can block us.
+fn run_usage_provider_process(
+    mut command: Command,
+    timeout_ms: u32,
+    mut input: &[u8],
+) -> Result<(Vec<u8>, std::process::ExitStatus), UsageProviderError> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    // A socket lets this synchronous reader apply a deadline while draining
+    // stdout. Waiting before reading deadlocks once the child's pipe fills;
+    // a detached reader thread can hang on a grandchild holding stdout open.
+    let (mut reader, writer) = UnixStream::pair().map_err(|_| UsageProviderError::Spawn)?;
+    reader
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .map_err(|_| UsageProviderError::Spawn)?;
+    let (mut input_writer, input_reader) =
+        UnixStream::pair().map_err(|_| UsageProviderError::Spawn)?;
+    input_writer
+        .set_nonblocking(true)
+        .map_err(|_| UsageProviderError::Spawn)?;
+    command.stdin(Stdio::from(OwnedFd::from(input_reader)));
+    command.stdout(Stdio::from(OwnedFd::from(writer)));
+    let mut child = command.spawn().map_err(|_| UsageProviderError::Spawn)?;
+    // Command retains its stdout descriptor after spawn; close our copy so
+    // EOF means the provider (including any descendants) closed stdout.
+    drop(command);
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let mut output = Vec::new();
+    let mut eof = false;
+    let mut input_closed = false;
+    let result = loop {
+        if Instant::now() >= deadline {
+            break Err(UsageProviderError::Timeout);
+        }
+        if !input.is_empty() {
+            match input_writer.write(input) {
+                Ok(0) => break Err(UsageProviderError::Spawn),
+                Ok(size) => input = &input[size..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break Err(UsageProviderError::Spawn),
+            }
+        }
+        if input.is_empty() && !input_closed {
+            let _ = input_writer.shutdown(std::net::Shutdown::Write);
+            input_closed = true;
+        }
+        if !eof {
+            let mut buffer = [0; 8192];
+            match reader.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(size) => {
+                    output.extend_from_slice(&buffer[..size]);
+                    if output.len() as u64 > PROVIDER_OUTPUT_LIMIT {
+                        break Err(UsageProviderError::Parse);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break Err(UsageProviderError::Parse),
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() || eof => break Ok((output, status)),
+            Ok(_) => {}
+            Err(_) => break Err(UsageProviderError::Spawn),
+        }
+        if eof {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
+}
+
+fn run_usage_provider_command(
+    provider: &mv_config::load::UsageProvider,
+) -> Result<Vec<u8>, UsageProviderError> {
+    let (bytes, status) =
+        run_usage_provider_process(usage_provider_command(provider)?, provider.timeout_ms, &[])?;
+    if !status.success() {
+        return Err(UsageProviderError::Spawn);
+    }
+    Ok(bytes)
+}
+
+const PROVIDER_AUTH_LIMIT: u64 = 16 * 1024;
+
+/// Auth references resolve only on a refresh attempt. Check the opened file's
+/// metadata, not just the pathname inspected earlier by config loading.
+fn usage_provider_auth(
+    provider: &mv_config::load::UsageProvider,
+) -> Result<Vec<u8>, UsageProviderError> {
+    use std::os::unix::fs::PermissionsExt;
+    let bad = UsageProviderError::AuthMissing;
+    let token = match (&provider.auth_env, &provider.auth_file) {
+        (Some(name), None) => std::env::var(name).map_err(|_| bad)?,
+        (None, Some(path)) => {
+            let metadata = std::fs::metadata(path).map_err(|_| bad)?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(bad);
+            }
+            let file = std::fs::File::open(path).map_err(|_| bad)?;
+            let metadata = file.metadata().map_err(|_| bad)?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+                return Err(bad);
+            }
+            let mut token = String::new();
+            file.take(PROVIDER_AUTH_LIMIT + 1)
+                .read_to_string(&mut token)
+                .map_err(|_| bad)?;
+            token
+        }
+        (None, None) => return Ok(Vec::new()),
+        _ => return Err(bad),
+    };
+    if token.len() as u64 > PROVIDER_AUTH_LIMIT {
+        return Err(bad);
+    }
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad);
+    }
+    Ok(format!("Authorization: Bearer {token}\n").into_bytes())
+}
+
+fn usage_provider_http_command(
+    provider: &mv_config::load::UsageProvider,
+    curl: &Path,
+) -> Result<Command, UsageProviderError> {
+    let mut command = Command::new(curl);
+    // -q must be first: never let an ambient .curlrc enable verbose logging,
+    // redirects, retries, or additional output files. No redirects are followed.
+    command.args([
+        "-q",
+        "--silent",
+        "--globoff",
+        "--proto",
+        "=http,https",
+        "--max-time",
+        &format!("{:.3}", f64::from(provider.timeout_ms) / 1000.0),
+        "--max-filesize",
+        &PROVIDER_OUTPUT_LIMIT.to_string(),
+        "--header",
+        "@-",
+        "--write-out",
+        "\n%{http_code}",
+        "--url",
+        provider.url.as_deref().ok_or(UsageProviderError::Parse)?,
+    ]);
+    // The curl child needs the header only, not a second copy of its token in
+    // the environment. Stderr is discarded even when curl fails noisily.
+    if let Some(name) = &provider.auth_env {
+        command.env_remove(name);
+    }
+    command.stderr(Stdio::null());
+    Ok(command)
+}
+
+fn run_usage_provider_http(
+    provider: &mv_config::load::UsageProvider,
+    curl: &Path,
+) -> Result<Vec<u8>, UsageProviderError> {
+    let header = usage_provider_auth(provider)?;
+    let (mut bytes, status) = run_usage_provider_process(
+        usage_provider_http_command(provider, curl)?,
+        provider.timeout_ms,
+        &header,
+    )?;
+    match status.code() {
+        Some(0) => {}
+        Some(28) => return Err(UsageProviderError::Timeout),
+        Some(63) => return Err(UsageProviderError::Parse),
+        _ => return Err(UsageProviderError::Spawn),
+    }
+    let split = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .ok_or(UsageProviderError::Parse)?;
+    let status = &bytes[split + 1..];
+    if status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
+        return Err(UsageProviderError::Parse);
+    }
+    if status[0] != b'2' {
+        return Err(UsageProviderError::HttpStatus);
+    }
+    bytes.truncate(split);
+    Ok(bytes)
+}
+
+fn fetch_usage_provider(
+    provider: &mv_config::load::UsageProvider,
+) -> Result<Value, UsageProviderError> {
+    fetch_usage_provider_with_curl(provider, Path::new("curl"))
+}
+
+fn fetch_usage_provider_with_curl(
+    provider: &mv_config::load::UsageProvider,
+    curl: &Path,
+) -> Result<Value, UsageProviderError> {
+    use mv_config::load::UsageKind;
+    let started = Instant::now();
+    let bytes = match provider.kind {
+        UsageKind::File => {
+            let path = provider.path.as_ref().ok_or(UsageProviderError::Parse)?;
+            if !std::fs::metadata(path)
+                .map_err(|_| UsageProviderError::Parse)?
+                .is_file()
+            {
+                return Err(UsageProviderError::Parse);
+            }
+            let file = std::fs::File::open(path).map_err(|_| UsageProviderError::Parse)?;
+            if !file
+                .metadata()
+                .map_err(|_| UsageProviderError::Parse)?
+                .is_file()
+            {
+                return Err(UsageProviderError::Parse);
+            }
+            let mut bytes = Vec::new();
+            file.take(PROVIDER_OUTPUT_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| UsageProviderError::Parse)?;
+            bytes
+        }
+        UsageKind::Command => run_usage_provider_command(provider)?,
+        UsageKind::HttpJson => run_usage_provider_http(provider, curl)?,
+    };
+    if started.elapsed() >= Duration::from_millis(u64::from(provider.timeout_ms)) {
+        return Err(UsageProviderError::Timeout);
+    }
+    if bytes.len() as u64 > PROVIDER_OUTPUT_LIMIT {
+        return Err(UsageProviderError::Parse);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| UsageProviderError::Parse)
+}
+
+/// Outcome of an explicit write-path refresh. Builtin readers remain
+/// available unchanged, including their `usage_file` fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageRefresh {
+    Builtin,
+    Throttled,
+    Updated,
+    Failed(UsageProviderError),
+}
+
+/// Refresh one configured pool into `<state_dir>/gauge-state.json`, under the
+/// existing atomic store lock. This is an explicit write API: read surfaces
+/// must not call it. `min_interval_s` throttles attempts, including failures.
+/// Failure updates only source/error/attempt metadata, retaining every old
+/// gauge field and its old `observed_at`. Never persist a provider payload,
+/// command, URL, auth reference or error message. Later slices own wiring
+/// into status write, sweep tick and dispatch selection.
+pub fn refresh_usage_provider(
+    account: &mv_config::load::Account,
+    state_dir: &Path,
+    now: OffsetDateTime,
+) -> std::io::Result<UsageRefresh> {
+    refresh_usage_provider_with(account, state_dir, now, fetch_usage_provider)
+}
+
+fn refresh_usage_provider_with(
+    account: &mv_config::load::Account,
+    state_dir: &Path,
+    now: OffsetDateTime,
+    fetch: impl FnOnce(&mv_config::load::UsageProvider) -> Result<Value, UsageProviderError>,
+) -> std::io::Result<UsageRefresh> {
+    let Some(provider) = &account.usage else {
+        return Ok(UsageRefresh::Builtin);
+    };
+    mv_state::gauge::with_locked(state_dir, |gauges| {
+        let entry = gauges.entry(account.pool.clone()).or_default();
+        let last_attempt = entry
+            .extra
+            .get("provider_attempted_at")
+            .and_then(Value::as_str)
+            .or(entry.observed_at.as_deref());
+        if last_attempt
+            .and_then(|stamp| mv_core::time::parse_flexible(stamp).ok())
+            .is_some_and(|stamp| (now - stamp).whole_seconds() < i64::from(provider.min_interval_s))
+        {
+            return UsageRefresh::Throttled;
+        }
+        let reading = fetch(provider).and_then(|payload| {
+            normalize_usage_provider(&payload, &provider.map, &account.vendor, now)
+        });
+        let outcome = match reading {
+            Ok(mut reading) => {
+                reading.extra = std::mem::take(&mut entry.extra);
+                *entry = reading;
+                entry.extra.remove("last_error");
+                UsageRefresh::Updated
+            }
+            Err(error) => {
+                entry
+                    .extra
+                    .insert("last_error".into(), Value::from(error.kind()));
+                UsageRefresh::Failed(error)
+            }
+        };
+        entry
+            .extra
+            .insert("source".into(), Value::from(usage_provider_source(account)));
+        entry.extra.insert(
+            "provider_attempted_at".into(),
+            Value::from(mv_core::time::format_seconds_utc(now)),
+        );
+        outcome
+    })
+    .map_err(std::io::Error::other)
+}
 
 /// `cachedUsageUtilization.utilization.{five_hour,seven_day}` plus the
 /// cache key `cachedUsageUtilization.fetchedAtMs` (epoch milliseconds) —
@@ -1222,6 +1701,653 @@ pub fn grok_gauge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capacity_map() -> mv_config::load::UsageMap {
+        use mv_config::load::{UsageAggregate, UsageMap, UsageScale};
+        UsageMap {
+            pct_used: Some("/five_hour/used".into()),
+            pct_left: None,
+            scale: UsageScale::Unit,
+            resets_at: Some("/five_hour/reset".into()),
+            window: Some("/five_hour/minutes".into()),
+            rows: Some("/accounts".into()),
+            aggregate: UsageAggregate::Max,
+        }
+    }
+
+    fn capacity_fixture() -> Value {
+        json!({
+            "summary": {"left": 33},
+            "accounts": [
+                {"five_hour": {"used": 0.2, "reset": "2026-12-07T00:00:00Z", "minutes": 300}, "weekly": {"used": 0.8}},
+                {"five_hour": {"used": 0.75, "reset": 1796605200, "minutes": 300}, "weekly": {"used": 0.1}}
+            ],
+            "authorization": "credential-canary"
+        })
+    }
+
+    fn capacity_account() -> mv_config::load::Account {
+        let config = mv_config::load::load_config_str(
+            r#"
+[accounts.sample]
+kind = "local"
+config_dir_var = "LOCAL_HOME"
+config_dir = "<<PLACEHOLDER: config directory>>"
+vendor = "local"
+usage_file = "/legacy.json"
+"#,
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        config.accounts["sample"].clone()
+    }
+
+    fn capacity_provider(path: &Path) -> mv_config::load::UsageProvider {
+        mv_config::load::UsageProvider {
+            kind: mv_config::load::UsageKind::File,
+            path: Some(path.to_str().unwrap().into()),
+            argv: vec![],
+            url: None,
+            auth_env: None,
+            auth_file: None,
+            timeout_ms: 2000,
+            min_interval_s: 300,
+            map: capacity_map(),
+        }
+    }
+
+    #[test]
+    fn usage_provider_normalizes_summary_rows_units_and_metadata() {
+        use mv_config::load::{UsageAggregate, UsageScale};
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        let payload = capacity_fixture();
+        let mut map = capacity_map();
+        let max = normalize_usage_provider(&payload, &map, "local", now).unwrap();
+        assert_eq!(max.percent_left, Some(25.0));
+        assert_eq!(max.window_minutes, Some(300));
+        assert_eq!(
+            max.resets_at,
+            Some(mv_core::time::format_seconds_utc(
+                OffsetDateTime::from_unix_timestamp(1796605200).unwrap()
+            ))
+        );
+        assert_eq!(
+            max.observed_at.as_deref(),
+            Some("2026-12-06T00:00:00+00:00")
+        );
+        map.aggregate = UsageAggregate::Min;
+        let min = normalize_usage_provider(&payload, &map, "local", now).unwrap();
+        assert_eq!(min.percent_left, Some(80.0));
+        assert_eq!(min.resets_at.as_deref(), Some("2026-12-07T00:00:00+00:00"));
+        map.pct_used = Some("/weekly/used".into());
+        map.resets_at = None;
+        map.window = None;
+        assert_eq!(
+            normalize_usage_provider(&payload, &map, "local", now)
+                .unwrap()
+                .percent_left,
+            Some(90.0)
+        );
+        map.rows = None;
+        map.pct_used = None;
+        map.pct_left = Some("/summary/left".into());
+        map.scale = UsageScale::Percent;
+        assert_eq!(
+            normalize_usage_provider(&payload, &map, "local", now)
+                .unwrap()
+                .percent_left,
+            Some(33.0)
+        );
+        map.pct_left = Some("/a~1b/~0left".into());
+        assert_eq!(
+            normalize_usage_provider(&json!({"a/b": {"~left": 42}}), &map, "local", now)
+                .unwrap()
+                .percent_left,
+            Some(42.0)
+        );
+        map.rows = Some("/accounts".into());
+        map.pct_left = Some("/left".into());
+        let rows = json!({"accounts": [{"left": 20}, {"left": 80}]});
+        assert_eq!(
+            normalize_usage_provider(&rows, &map, "local", now)
+                .unwrap()
+                .percent_left,
+            Some(20.0)
+        );
+        map.aggregate = UsageAggregate::Max;
+        assert_eq!(
+            normalize_usage_provider(&rows, &map, "local", now)
+                .unwrap()
+                .percent_left,
+            Some(80.0)
+        );
+    }
+
+    #[test]
+    fn usage_provider_rejects_bad_rows_ranges_and_metadata() {
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        let map = capacity_map();
+        for payload in [json!({}), json!({"accounts": []}), json!({"accounts": {}})] {
+            assert_eq!(
+                normalize_usage_provider(&payload, &map, "local", now),
+                Err(UsageProviderError::Parse)
+            );
+        }
+        for bad in [
+            json!(null),
+            json!(true),
+            json!("0.2"),
+            json!(-0.1),
+            json!(1.1),
+        ] {
+            let mut payload = capacity_fixture();
+            payload["accounts"][0]["five_hour"]["used"] = bad;
+            assert_eq!(
+                normalize_usage_provider(&payload, &map, "local", now),
+                Err(UsageProviderError::Parse)
+            );
+        }
+        for (field, bad) in [
+            ("reset", json!("credential-canary")),
+            ("reset", json!(true)),
+            ("minutes", json!(0)),
+            ("minutes", json!(2.5)),
+            ("minutes", json!(u64::MAX)),
+        ] {
+            let mut payload = capacity_fixture();
+            payload["accounts"][0]["five_hour"][field] = bad;
+            assert_eq!(
+                normalize_usage_provider(&payload, &map, "local", now),
+                Err(UsageProviderError::Parse)
+            );
+        }
+    }
+
+    #[test]
+    fn usage_provider_file_persists_throttles_and_keeps_failure_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capacity.json");
+        std::fs::write(&path, capacity_fixture().to_string()).unwrap();
+        let mut account = capacity_account();
+        account.usage = Some(capacity_provider(&path));
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now).unwrap(),
+            UsageRefresh::Updated
+        );
+        let gauge = mv_state::gauge::load(dir.path())[&account.pool].clone();
+        assert_eq!(gauge.percent_left, Some(25.0));
+        assert_eq!(gauge.extra["source"], "provider:file");
+        std::fs::write(&path, "credential-canary: invalid JSON").unwrap();
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now + time::Duration::seconds(299))
+                .unwrap(),
+            UsageRefresh::Throttled
+        );
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now + time::Duration::seconds(300))
+                .unwrap(),
+            UsageRefresh::Failed(UsageProviderError::Parse)
+        );
+        let failed = mv_state::gauge::load(dir.path())[&account.pool].clone();
+        assert_eq!(failed.observed_at, gauge.observed_at);
+        assert_eq!(failed.percent_left, gauge.percent_left);
+        assert_eq!(failed.resets_at, gauge.resets_at);
+        assert_eq!(failed.extra["last_error"], "parse");
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now + time::Duration::seconds(301))
+                .unwrap(),
+            UsageRefresh::Throttled
+        );
+        let stored = std::fs::read_to_string(mv_state::gauge::store_path(dir.path())).unwrap();
+        assert!(!stored.contains("credential-canary"));
+        assert!(!stored.contains("authorization"));
+        std::fs::write(&path, capacity_fixture().to_string()).unwrap();
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now + time::Duration::seconds(600))
+                .unwrap(),
+            UsageRefresh::Updated
+        );
+        let recovered = mv_state::gauge::load(dir.path())[&account.pool].clone();
+        assert!(!recovered.extra.contains_key("last_error"));
+        assert_ne!(recovered.observed_at, gauge.observed_at);
+    }
+
+    fn capacity_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-capacity");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    #[test]
+    fn usage_provider_command_drains_output_and_passes_literal_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = capacity_script(dir.path(), "exec cat \"$1\"");
+        let path = dir.path().join("capacity.json");
+        let mut payload = capacity_fixture();
+        payload["padding"] = Value::from("x".repeat(200_000));
+        std::fs::write(&path, payload.to_string()).unwrap();
+        let mut provider = capacity_provider(&path);
+        provider.kind = mv_config::load::UsageKind::Command;
+        provider.path = None;
+        provider.argv = vec![
+            script.to_str().unwrap().into(),
+            path.to_str().unwrap().into(),
+        ];
+        let fetched = fetch_usage_provider(&provider).unwrap();
+        assert_eq!(fetched, payload);
+        let mut account = capacity_account();
+        account.usage = Some(provider.clone());
+        assert_eq!(
+            refresh_usage_provider(
+                &account,
+                dir.path(),
+                time::macros::datetime!(2026-12-06 00:00 UTC)
+            )
+            .unwrap(),
+            UsageRefresh::Updated
+        );
+        assert_eq!(
+            mv_state::gauge::load(dir.path())[&account.pool].extra["source"],
+            "provider:command"
+        );
+        provider.argv.push("literal; $(text)".into());
+        // Constructed Command argv is exactly the configured array. Auth
+        // references (even supplied programmatically) are never resolved.
+        provider.auth_env = Some("CAPACITY_TOKEN".into());
+        let token = dir.path().join("token");
+        std::fs::write(&token, "credential-canary").unwrap();
+        provider.auth_file = Some(token.to_str().unwrap().into());
+        let command = usage_provider_command(&provider).unwrap();
+        assert_eq!(command.get_program(), script.as_os_str());
+        assert_eq!(command.get_args().last().unwrap(), "literal; $(text)");
+        assert!(!format!("{command:?}").contains("credential-canary"));
+        assert_eq!(command.get_envs().count(), 0);
+        payload["padding"] = Value::from("x".repeat(PROVIDER_OUTPUT_LIMIT as usize));
+        std::fs::write(&path, payload.to_string()).unwrap();
+        assert_eq!(
+            fetch_usage_provider(&provider),
+            Err(UsageProviderError::Parse)
+        );
+    }
+
+    #[test]
+    fn usage_provider_timeout_keeps_old_value_and_observed_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = capacity_script(dir.path(), "exec sleep 2");
+        let mut account = capacity_account();
+        let mut provider = capacity_provider(&script);
+        provider.kind = mv_config::load::UsageKind::Command;
+        provider.path = None;
+        provider.argv = vec![script.to_str().unwrap().into()];
+        provider.timeout_ms = 50;
+        account.usage = Some(provider);
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        let old = mv_state::gauge::GaugeEntry {
+            percent_left: Some(61.0),
+            percent_left_secondary: Some(12.0),
+            observed_at: Some(mv_core::time::format_seconds_utc(
+                now - time::Duration::hours(1),
+            )),
+            ..Default::default()
+        };
+        mv_state::gauge::save(
+            dir.path(),
+            &std::collections::BTreeMap::from([(account.pool.clone(), old.clone())]),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now).unwrap(),
+            UsageRefresh::Failed(UsageProviderError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let stored = mv_state::gauge::load(dir.path())[&account.pool].clone();
+        assert_eq!(stored.observed_at, old.observed_at);
+        assert_eq!(stored.percent_left, old.percent_left);
+        assert_eq!(stored.percent_left_secondary, old.percent_left_secondary);
+        assert_eq!(stored.extra["last_error"], "timeout");
+    }
+
+    fn http_capacity_provider(dir: &Path) -> mv_config::load::UsageProvider {
+        let mut provider = capacity_provider(&dir.join("unused"));
+        provider.kind = mv_config::load::UsageKind::HttpJson;
+        provider.path = None;
+        provider.url = Some("https://example.invalid/capacity".into());
+        provider
+    }
+
+    fn fake_capacity_curl(dir: &Path, body: &str) -> PathBuf {
+        let script = capacity_script(
+            dir,
+            &format!(
+                r#"cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$@" > argv
+cat > stdin
+cat stdin >&2
+{body}"#
+            ),
+        );
+        std::fs::write(dir.join("response"), capacity_fixture().to_string()).unwrap();
+        std::fs::write(dir.join("status"), "200").unwrap();
+        script
+    }
+
+    const HTTP_RESPONSE: &str = r#"cat response; printf '\n%s' "$(cat status)""#;
+
+    fn refresh_http_capacity(
+        account: &mv_config::load::Account,
+        dir: &Path,
+        now: OffsetDateTime,
+        curl: &Path,
+    ) -> UsageRefresh {
+        refresh_usage_provider_with(account, dir, now, |provider| {
+            fetch_usage_provider_with_curl(provider, curl)
+        })
+        .unwrap()
+    }
+
+    /// Run the auth tests in a separate process so env auth and temporary
+    /// HOME/config/state do not race other unit tests or touch ambient state.
+    #[test]
+    fn usage_provider_http_secrets_stay_on_stdin() {
+        const CHILD: &str = "MV_HTTP_AUTH_TEST_CHILD";
+        const TOKEN_ENV: &str = "MV_HTTP_AUTH_TEST_TOKEN";
+        const TOKEN: &str = "http-credential-canary";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "usage::tests::usage_provider_http_secrets_stay_on_stdin",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(TOKEN_ENV, TOKEN)
+                .env("HOME", dir.path())
+                .env("HERDR_PLUGIN_CONFIG_DIR", dir.path().join("config"))
+                .env("HERDR_PLUGIN_STATE_DIR", dir.path().join("state"))
+                .env_remove("HERDR_PANE_ID")
+                .env_remove("HERDR_SOCKET_PATH")
+                .output()
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
+            assert!(
+                output.status.success(),
+                "isolated auth assertions failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        for file_auth in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let curl = fake_capacity_curl(dir.path(), HTTP_RESPONSE);
+            let mut provider = http_capacity_provider(dir.path());
+            let token_file = dir.path().join("token");
+            std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if file_auth {
+                provider.auth_file = Some(token_file.to_str().unwrap().into());
+            } else {
+                provider.auth_env = Some(TOKEN_ENV.into());
+            }
+            let command = usage_provider_http_command(&provider, &curl).unwrap();
+            assert!(
+                !format!("{command:?}").contains(TOKEN),
+                "credential on constructed argv"
+            );
+            let mut payload = capacity_fixture();
+            payload["secret"] = json!(TOKEN);
+            std::fs::write(dir.path().join("response"), payload.to_string()).unwrap();
+            let mut account = capacity_account();
+            account.usage = Some(provider);
+            let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+            assert_eq!(
+                refresh_http_capacity(&account, dir.path(), now, &curl),
+                UsageRefresh::Updated
+            );
+            let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+            assert!(!argv.contains(TOKEN), "credential on recorded argv");
+            assert!(argv.starts_with("-q\n"));
+            assert!(argv.contains("--header\n@-\n"));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("stdin")).unwrap(),
+                format!("Authorization: Bearer {TOKEN}\n")
+            );
+            let old = mv_state::gauge::load(dir.path())[&account.pool].clone();
+            assert_eq!(old.percent_left, Some(25.0));
+            assert_eq!(old.window_minutes, Some(300));
+            assert_eq!(old.resets_at.as_deref(), Some("2026-12-07T01:00:00+00:00"));
+            assert_eq!(old.extra["source"], "provider:http-json");
+            // A throttle must not even start curl or re-open auth references.
+            std::fs::remove_file(dir.path().join("argv")).unwrap();
+            assert_eq!(
+                refresh_http_capacity(
+                    &account,
+                    dir.path(),
+                    now + time::Duration::seconds(299),
+                    &curl
+                ),
+                UsageRefresh::Throttled
+            );
+            assert!(!dir.path().join("argv").exists());
+            for (index, status) in ["301", "401", "500"].iter().enumerate() {
+                std::fs::write(dir.path().join("status"), status).unwrap();
+                let outcome = refresh_http_capacity(
+                    &account,
+                    dir.path(),
+                    now + time::Duration::seconds(300 * (index as i64 + 1)),
+                    &curl,
+                );
+                assert_eq!(
+                    outcome,
+                    UsageRefresh::Failed(UsageProviderError::HttpStatus)
+                );
+                assert!(!format!("{outcome:?} {}", UsageProviderError::HttpStatus).contains(TOKEN));
+                let stored = mv_state::gauge::load(dir.path())[&account.pool].clone();
+                assert_eq!(stored.percent_left, old.percent_left);
+                assert_eq!(stored.observed_at, old.observed_at);
+                assert_eq!(stored.extra["last_error"], "http_status");
+            }
+            let state = std::fs::read_to_string(mv_state::gauge::store_path(dir.path())).unwrap();
+            for secret in [
+                TOKEN,
+                "credential-canary",
+                TOKEN_ENV,
+                "https://example.invalid",
+                token_file.to_str().unwrap(),
+            ] {
+                assert!(!state.contains(secret), "sensitive data in gauge state");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_provider_http_auth_revalidates_file_and_rejects_bad_headers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let curl = fake_capacity_curl(dir.path(), HTTP_RESPONSE);
+        let token = dir.path().join("token");
+        let mut provider = http_capacity_provider(dir.path());
+        provider.auth_file = Some(token.to_str().unwrap().into());
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        for (mode, contents) in [
+            (0o644, "token"),
+            (0o640, "token"),
+            (0o604, "token"),
+            (0o600, ""),
+            (0o600, "token\nX-Header: injected"),
+            (0o600, "bad token"),
+        ] {
+            std::fs::write(&token, "initial-token").unwrap();
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+            // Load while secure, then change permissions/content before fetch.
+            let config = format!(
+                r#"
+[accounts.sample]
+kind = "local"
+config_dir_var = "LOCAL_HOME"
+config_dir = "<<PLACEHOLDER: config directory>>"
+vendor = "local"
+[accounts.sample.usage]
+kind = "http-json"
+url = "https://example.invalid/capacity"
+auth_file = {path:?}
+min_interval_s = 0
+[accounts.sample.usage.map]
+pct_left = "/left"
+scale = "percent"
+"#,
+                path = token.to_str().unwrap()
+            );
+            let account = mv_config::load::load_config_str(&config, Path::new("config.toml"))
+                .unwrap()
+                .accounts["sample"]
+                .clone();
+            std::fs::write(&token, contents).unwrap();
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                refresh_http_capacity(&account, dir.path(), now, &curl),
+                UsageRefresh::Failed(UsageProviderError::AuthMissing)
+            );
+            assert!(!dir.path().join("argv").exists());
+        }
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&token, "x".repeat(PROVIDER_AUTH_LIMIT as usize + 1)).unwrap();
+        assert_eq!(
+            usage_provider_auth(&provider),
+            Err(UsageProviderError::AuthMissing)
+        );
+        std::fs::remove_file(&token).unwrap();
+        assert_eq!(
+            usage_provider_auth(&provider),
+            Err(UsageProviderError::AuthMissing)
+        );
+        std::fs::create_dir(&token).unwrap();
+        assert_eq!(
+            usage_provider_auth(&provider),
+            Err(UsageProviderError::AuthMissing)
+        );
+        provider.auth_file = None;
+        provider.auth_env = Some("INVALID=ENVIRONMENT=NAME".into());
+        assert_eq!(
+            usage_provider_auth(&provider),
+            Err(UsageProviderError::AuthMissing)
+        );
+        assert!(
+            !std::fs::read_to_string(mv_state::gauge::store_path(dir.path()))
+                .unwrap()
+                .contains("initial-token")
+        );
+    }
+
+    #[test]
+    fn usage_provider_http_timeout_kills_child_and_preserves_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let curl = fake_capacity_curl(dir.path(), "echo $$ > pid; exec sleep 10");
+        let mut provider = http_capacity_provider(dir.path());
+        provider.timeout_ms = 1000;
+        let mut account = capacity_account();
+        account.usage = Some(provider);
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        let old = mv_state::gauge::GaugeEntry {
+            percent_left: Some(61.0),
+            percent_left_secondary: Some(12.0),
+            observed_at: Some(mv_core::time::format_seconds_utc(
+                now - time::Duration::hours(1),
+            )),
+            ..Default::default()
+        };
+        mv_state::gauge::save(
+            dir.path(),
+            &std::collections::BTreeMap::from([(account.pool.clone(), old.clone())]),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            refresh_http_capacity(&account, dir.path(), now, &curl),
+            UsageRefresh::Failed(UsageProviderError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        assert!(
+            !Command::new("ps")
+                .args(["-p", pid.trim()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success(),
+            "timed-out curl still running"
+        );
+        let stored = mv_state::gauge::load(dir.path())[&account.pool].clone();
+        assert_eq!(stored.percent_left, old.percent_left);
+        assert_eq!(stored.percent_left_secondary, old.percent_left_secondary);
+        assert_eq!(stored.observed_at, old.observed_at);
+        assert_eq!(stored.extra["last_error"], "timeout");
+        assert_eq!(
+            refresh_http_capacity(
+                &account,
+                dir.path(),
+                now + time::Duration::seconds(1),
+                &curl
+            ),
+            UsageRefresh::Throttled
+        );
+    }
+
+    #[test]
+    fn usage_provider_http_caps_output_and_handles_transport_and_parse_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = http_capacity_provider(dir.path());
+        let curl = fake_capacity_curl(dir.path(), HTTP_RESPONSE);
+        for response in [
+            "garbage".to_owned(),
+            "x".repeat(PROVIDER_OUTPUT_LIMIT as usize + 1),
+        ] {
+            std::fs::write(dir.path().join("response"), response).unwrap();
+            assert_eq!(
+                fetch_usage_provider_with_curl(&provider, &curl),
+                Err(UsageProviderError::Parse)
+            );
+        }
+        for (body, expected) in [
+            ("exit 28", UsageProviderError::Timeout),
+            ("exit 63", UsageProviderError::Parse),
+            ("exit 7", UsageProviderError::Spawn),
+            ("echo '{}'", UsageProviderError::Parse),
+        ] {
+            let curl = fake_capacity_curl(dir.path(), body);
+            assert_eq!(
+                fetch_usage_provider_with_curl(&provider, &curl),
+                Err(expected)
+            );
+        }
+        assert_eq!(
+            fetch_usage_provider_with_curl(&provider, &dir.path().join("missing-curl")),
+            Err(UsageProviderError::Spawn)
+        );
+    }
+
+    #[test]
+    fn usage_provider_builtin_is_not_executed_or_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = capacity_account();
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        assert_eq!(usage_provider_source(&account), "builtin:local");
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now).unwrap(),
+            UsageRefresh::Builtin
+        );
+        assert!(!mv_state::gauge::store_path(dir.path()).exists());
+        assert_eq!(account.usage_file.as_deref(), Some("/legacy.json"));
+    }
+
     use serde_json::json;
 
     #[test]

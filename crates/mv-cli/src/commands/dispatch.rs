@@ -11603,6 +11603,8 @@ review_scope = "repo"
                     role: role.map(str::to_string),
                     operator: "operator".into(),
                     reason: "slice 3 test".into(),
+                    card: None,
+                    brief: None,
                 },
                 now,
             )?;

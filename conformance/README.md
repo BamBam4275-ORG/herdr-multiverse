@@ -532,6 +532,7 @@ design. That is not drift. Do not re-record it from the oracle.
 | Scenario | Step | Oracle behavior | Current Rust behavior | Changed by |
 | --- | --- | --- | --- | --- |
 | `dispatch-capacity-cap` | 1 | A capped seat whose open-agent count is unreadable (the scripted `agent list` fails) is treated as AT CAP: `skipped seat-a: at cap: open-agent count unreadable ...`, then `chain-fallback` to `seat-b`. | The per-seat cap fails open: `selected seat-a`, `outcome chain-primary`, plus the stderr warning `warning: open-agent count unreadable (Herdr unreachable); per-seat caps unchecked, fleet-wide max_concurrent still enforced`. The failing `agent list` transcript is unchanged, so Rust must still make exactly that one call. A known count at or over the cap still refuses the seat. | 772d42c (task `20261205-builder-3bd922`) |
+| `sweep-under-halt-tick-skipped` (step 1), `sweep-tick-refuses-done-picker` (step 0), `sweep-tick-missing-orchestrators` (step 1) | see Scenario | A non-dry-run `sweep --tick` ends after its per-project lines; its last Herdr call is the tick's own. | Same output, but after the per-project lines the tick refreshes the fleet status snapshot (`status --write`), which makes one more `agent list` read, scripted as a final `agent list` reply in each step. `--dry-run` ticks write nothing and make no extra call. No extra orchestrator pane read or send. | fa72704 (task `20261206-builder-ae3ac0`) |
 
 ## What these scenarios intentionally do not cover
 
