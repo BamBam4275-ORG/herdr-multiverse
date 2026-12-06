@@ -465,6 +465,99 @@ fn upgrade_resume_bare_up_opens_only_recorded_autostart_projects_hub_first() {
 }
 
 #[test]
+fn upgrade_resume_falsifier() {
+    let sandbox = Sandbox::new();
+    let extra = configure_fleet(&sandbox, &["alpha", HUB_PROJECT_NAME, "beta", "omitted"]);
+    let alpha = &extra[0].1;
+    let hub = &extra[1].1;
+    let beta = &extra[2].1;
+    let workspaces = prepare_for_resume(
+        &sandbox,
+        &["beta", "alpha", HUB_PROJECT_NAME],
+        &[beta, alpha, hub],
+    );
+    let prep = fs::read_to_string(sandbox.root.join("resume-prep.log")).unwrap();
+    let hub_ws = &workspaces
+        .iter()
+        .find(|(name, _)| name == HUB_PROJECT_NAME)
+        .unwrap()
+        .1;
+    assert_eq!(
+        prep.lines().rfind(|line| line.starts_with("close|")),
+        Some(format!("close|ws={hub_ws}").as_str())
+    );
+    let original_halt = fs::read(halt_file(&sandbox)).unwrap();
+    let (wrapper, events, _) = write_resume_wrapper(&sandbox, &[alpha, hub, beta]);
+    let failed = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_SOCKET_PATH")
+        .env("HERDR_BIN_PATH", &wrapper)
+        .env("MV_RESUME_FAIL_CREATE", "alpha")
+        .args(["up", "--timeout", "0.01"])
+        .output()
+        .unwrap();
+    let first = resume_events(&events);
+    assert_eq!(
+        first
+            .iter()
+            .map(|event| event["project"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [HUB_PROJECT_NAME, "alpha", "beta"],
+        "resume must use hub-first ordering even when config sorts alpha/beta first"
+    );
+    assert_code(&failed, 1);
+    assert_eq!(fs::read(halt_file(&sandbox)).unwrap(), original_halt);
+    assert_eq!(
+        manifest_store::load(&state_dir(&sandbox))
+            .unwrap()
+            .unwrap()
+            .state,
+        ManifestState::Failed
+    );
+    assert!(!workspace_is_open(&sandbox, "omitted"));
+
+    // Replace the prep-owned halt between failed resume and retry. Reusing its
+    // reason must not make an operator's replacement ours to clear.
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    let replacement = serde_json::to_vec(&serde_json::json!({
+        "reason": manifest.fleet.halt_reason,
+        "since": "2020-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    fs::write(halt_file(&sandbox), &replacement).unwrap();
+    let retry = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_SOCKET_PATH")
+        .env("HERDR_BIN_PATH", &wrapper)
+        .args(["up", "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_code(&retry, 0);
+    assert_eq!(fs::read(halt_file(&sandbox)).unwrap(), replacement);
+    assert_eq!(
+        manifest_store::load(&state_dir(&sandbox))
+            .unwrap()
+            .unwrap()
+            .state,
+        ManifestState::Consumed
+    );
+    let all = resume_events(&events);
+    assert_eq!(
+        all.iter()
+            .map(|event| event["project"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [HUB_PROJECT_NAME, "alpha", "beta", "alpha"],
+        "retry must reuse confirmed workspaces and open only the failed recorded project"
+    );
+    assert!(all
+        .iter()
+        .all(|event| event["halt"] == true && event["state"] == "resuming"));
+    assert!(!workspace_is_open(&sandbox, "omitted"));
+}
+
+#[test]
 fn upgrade_resume_hub_timeout_blocks_other_starts_and_interrupted_resume_retries() {
     let sandbox = Sandbox::new();
     let extra = configure_fleet(&sandbox, &["alpha", HUB_PROJECT_NAME]);

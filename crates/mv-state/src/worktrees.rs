@@ -5944,10 +5944,17 @@ fn check_copy_from(source: &Path, destination: &Path, relative: &Path) -> Result
                 )));
             }
             if meta.is_file() && fs::read(&src)? != fs::read(&dst)? {
-                return Err(WorktreeError::Refused(format!(
-                    "rescue conflict: {}",
-                    dst.display()
-                )));
+                // Diagnostic captures (failed-start pane text, evidence)
+                // suffix instead of refusing: a pre-existing rescue target
+                // used to abort prune with os error 17 / rescue conflict
+                // (card `20261205-b-7bc954`). Occupant artifacts
+                // (`result.md`, `status`, `brief.md`) still conflict.
+                if !allows_rescue_suffix(&name, &child) {
+                    return Err(WorktreeError::Refused(format!(
+                        "rescue conflict: {}",
+                        dst.display()
+                    )));
+                }
             }
         }
         if meta.is_dir() {
@@ -5957,13 +5964,106 @@ fn check_copy_from(source: &Path, destination: &Path, relative: &Path) -> Result
     Ok(())
 }
 
+/// Diagnostic leftover names a rescue may write beside an existing target
+/// instead of refusing: pane captures and evidence files. Occupant
+/// artifacts (`result.md`, `status`, `brief.md`) still conflict so
+/// upgrade-prep can see a genuine result clash.
+fn allows_rescue_suffix(name: &std::ffi::OsStr, relative: &Path) -> bool {
+    if relative.components().any(|c| c.as_os_str() == "evidence") {
+        return true;
+    }
+    let Some(n) = name.to_str() else {
+        return false;
+    };
+    n == "failed-start-pane.txt"
+        || (n.starts_with("failed-start-pane-") && n.ends_with(".txt"))
+        || n.ends_with("-failed-to-start.txt")
+        || n.ends_with("-failed-start-pane.txt")
+        || n.ends_with("-never-started-first-pane.txt")
+}
+
+/// `path`, or the first of `stem-2.ext`, `stem-3.ext`, … that does not
+/// exist — `rebind_free_task_id`'s own scheme, reused here so a
+/// pre-existing rescue target is never overwritten (card
+/// `20261205-b-7bc954`).
+fn unique_rescue_dest(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (file_name.as_ref(), String::new()),
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    for n in 2..100 {
+        let candidate = parent.join(format!("{stem}-{n}{ext}"));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+    }
+    Err(WorktreeError::Refused(format!(
+        "no free rescue name for {}",
+        path.display()
+    )))
+}
+
+fn copy_rescue_file(
+    src: &Path,
+    dst: &Path,
+    name: &std::ffi::OsStr,
+    relative: &Path,
+    copied: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut input = File::open(src)?;
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)
+    {
+        Ok(mut output) => {
+            io::copy(&mut input, &mut output)?;
+            let meta = input.metadata()?;
+            output.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(meta.accessed()?)
+                    .set_modified(meta.modified()?),
+            )?;
+            output.sync_all()?;
+            copied.push(dst.to_path_buf());
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::read(src)? == fs::read(dst)? {
+                return Ok(());
+            }
+            if !allows_rescue_suffix(name, relative) {
+                return Err(WorktreeError::Refused("rescue conflict".into()));
+            }
+            let dest = unique_rescue_dest(dst)?;
+            if dest == dst {
+                return Err(WorktreeError::Refused("rescue conflict".into()));
+            }
+            copy_rescue_file(src, &dest, name, relative, copied)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Returns every destination path actually written — mirrors Python's
 /// `rescue`'s own `copied` list, which only names a freshly-created file,
 /// never one already present with identical bytes (`rescue_plan`'s
 /// `to_copy`/conflict split). Directories are never themselves reported,
 /// matching `lane_artifacts`'s file-only `rglob`. Regenerable caches
 /// inside `.multiverse/tasks/<task>/` are listed on [`RescueReport::skipped`]
-/// instead of being copied.
+/// instead of being copied. Diagnostic captures whose destination already
+/// exists with different bytes are written to a suffixed name rather than
+/// refused (card `20261205-b-7bc954`).
 fn copy_without_overwrite(source: &Path, destination: &Path) -> Result<RescueReport> {
     check_copy(source, destination)?;
     copy_without_overwrite_from(source, destination, Path::new(""))
@@ -5996,31 +6096,7 @@ fn copy_without_overwrite_from(
             copied.extend(nested.copied);
             skipped.extend(nested.skipped);
         } else {
-            let mut input = File::open(&src)?;
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&dst)
-            {
-                Ok(mut output) => {
-                    io::copy(&mut input, &mut output)?;
-                    let meta = input.metadata()?;
-                    output.set_times(
-                        std::fs::FileTimes::new()
-                            .set_accessed(meta.accessed()?)
-                            .set_modified(meta.modified()?),
-                    )?;
-                    output.sync_all()?;
-                    copied.push(dst);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if fs::read(&src)? != fs::read(&dst)? {
-                        return Err(WorktreeError::Refused("rescue conflict".into()));
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
+            copy_rescue_file(&src, &dst, &name, &child, &mut copied)?;
         }
     }
     fsync_dir(destination)?;
@@ -6063,6 +6139,10 @@ fn would_copy_without_overwrite_from(
             skipped.extend(nested.skipped);
         } else if !dst.exists() {
             copied.push(dst);
+        } else if allows_rescue_suffix(&name, &child)
+            && fs::read(&src).ok().as_deref() != fs::read(&dst).ok().as_deref()
+        {
+            copied.push(unique_rescue_dest(&dst)?);
         }
     }
     Ok(RescueReport { copied, skipped })
@@ -11311,6 +11391,83 @@ pub(crate) mod tests {
                 && msg.contains(&link.display().to_string())
                 && msg.contains("refuses to follow symlinks out of the lane"),
             "{msg}"
+        );
+    }
+
+    /// Card `20261205-b-7bc954`: a pre-existing `failed-start-pane.txt`
+    /// rescue target used to refuse prune with a rescue conflict (and
+    /// `create_new` os error 17). Rescue now writes a suffixed name and
+    /// leaves the original bytes in place, so prune can proceed.
+    fn plant_failed_start_pane_rescue_conflict(store: &Worktrees, task: &str) -> (Lane, PathBuf) {
+        let lane = store.create(task, "HEAD").unwrap();
+        let task_dir = lane.path.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("status"), "failed\n").unwrap();
+        fs::write(task_dir.join("brief.md"), "brief\n").unwrap();
+        fs::write(
+            task_dir.join("failed-start-pane.txt"),
+            "lane pane capture\n",
+        )
+        .unwrap();
+        let dest_dir = store.project.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("failed-start-pane.txt"), "already rescued\n").unwrap();
+        fs::write(
+            store.project.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-06T00:00:00Z\tevent=result\ttask={task}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\treason=not-ready-timeout\n"
+            ),
+        )
+        .unwrap();
+        (lane, dest_dir)
+    }
+
+    #[test]
+    fn rescue_suffixes_a_preexisting_failed_start_pane_without_overwriting_it() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let (_lane, dest_dir) =
+            plant_failed_start_pane_rescue_conflict(&store, "20261206-builder-dead01");
+        let report = store.rescue("20261206-builder-dead01", false).unwrap();
+        assert!(
+            report
+                .copied
+                .iter()
+                .any(|p| p.ends_with("failed-start-pane-2.txt")),
+            "expected a suffixed capture in copied={:?}",
+            report.copied
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("failed-start-pane.txt")).unwrap(),
+            "already rescued\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("failed-start-pane-2.txt")).unwrap(),
+            "lane pane capture\n"
+        );
+    }
+
+    #[test]
+    fn prune_suffixes_a_preexisting_failed_start_pane_rescue_target_without_overwriting_it() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let (lane, dest_dir) =
+            plant_failed_start_pane_rescue_conflict(&store, "20261206-builder-dead02");
+        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Removed { .. }),
+            "expected Removed, got {:?}",
+            outcomes[0]
+        );
+        assert!(!lane.path.exists());
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("failed-start-pane.txt")).unwrap(),
+            "already rescued\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("failed-start-pane-2.txt")).unwrap(),
+            "lane pane capture\n"
         );
     }
 

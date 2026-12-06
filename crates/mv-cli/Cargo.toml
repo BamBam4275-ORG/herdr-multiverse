@@ -27,10 +27,11 @@ toml_edit = { workspace = true }
 time = { workspace = true }
 sha2 = { workspace = true }
 rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-serde_json = { workspace = true }
 mv-herdr = { workspace = true }
 # Card 20261124-b-831813: the test binary honours MULTIVERSE_TEST_CWD_PROBE
 # (tests/support sets it), so no integration test runs the host lsof probe.

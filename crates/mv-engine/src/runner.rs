@@ -1881,9 +1881,24 @@ fn deliver_agy_brief(
     Err(attention(name, pane, BRIEF_NOT_DELIVERED))
 }
 
+/// Consecutive extra reads [`confirm_agy_delivered`] gives a non-trust
+/// needs-attention screen (a `menu`) before believing it, one `timing.poll`
+/// apart — about 8 s at the default 2 s poll. Card `20261206-b-f80020`:
+/// right after the brief lands, Antigravity's generating footer (`esc to
+/// cancel`) reads as a question menu until Herdr reports the agent
+/// `Working`, so the first such read alone is not grounds for
+/// `failed-to-start`.
+const AGY_ATTENTION_RECHECKS: u32 = 4;
+
 /// Whether the Antigravity pane picked up `prompt`: `Working`, a sequence
 /// move into idle/done, or the brief visible on the screen. `Ok(false)`
 /// means the budget observed no such evidence — retry, do not press Enter.
+///
+/// A trust dialog is returned at once. Any other needs-attention screen is
+/// re-read up to [`AGY_ATTENTION_RECHECKS`] more times, even past
+/// `timing.prompt` (card `20261206-b-f80020`): the brief visible on that
+/// same screen, or Herdr reporting `Working`, still confirms delivery; only
+/// a screen that stays needs-attention throughout is returned as such.
 fn confirm_agy_delivered(
     herdr: &mut impl Herdr,
     name: &str,
@@ -1893,6 +1908,7 @@ fn confirm_agy_delivered(
     timing: &Timing,
 ) -> Result<bool, RunnerError> {
     let start = Instant::now();
+    let mut attention_reads = 0;
     loop {
         if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
             if let Some((state, seq)) = result
@@ -1908,10 +1924,22 @@ fn confirm_agy_delivered(
                 }
             }
         }
-        match visible(herdr, name, pane) {
-            Err(error @ RunnerError::NeedsAttention { .. }) => return Err(error),
-            Ok(text) if agy_prompt_accepted(&text, prompt) => return Ok(true),
-            Ok(_) | Err(_) => {}
+        let screen = read_for_classification(herdr, pane);
+        let accepted = screen
+            .as_deref()
+            .is_some_and(|text| agy_prompt_accepted(text, prompt));
+        match screen.as_deref().and_then(attention_reason) {
+            Some(TRUST_DIALOG) => return Err(attention(name, pane, TRUST_DIALOG)),
+            _ if accepted => return Ok(true),
+            Some(reason) => {
+                attention_reads += 1;
+                if attention_reads > AGY_ATTENTION_RECHECKS {
+                    return Err(attention(name, pane, reason));
+                }
+                thread::sleep(timing.poll);
+                continue;
+            }
+            None => attention_reads = 0,
         }
         if !pause(start, timing.prompt, timing.poll) {
             return Ok(false);
@@ -3709,6 +3737,18 @@ mod tests {
         /// changing pane text or agent state — the brief never reached
         /// Antigravity's TUI (card `20261204-b-5c4414`).
         drop_prompts: usize,
+        /// Card `20261206-b-f80020`: the next `agent prompt` leaves the
+        /// agent `idle` at its old sequence with Antigravity's generating
+        /// footer ([`AGY_GENERATING`], which reads as a `menu`) on screen,
+        /// and Herdr reports `working` only after this many more
+        /// `pane read`s. `usize::MAX` keeps the menu up for good.
+        agy_menu_after_prompt: Option<usize>,
+        /// With `agy_menu_after_prompt`, also echo the brief above that
+        /// footer, wrapped as the observed pane wrapped it.
+        agy_menu_echoes_brief: bool,
+        /// `pane read`s left before an armed `agy_menu_after_prompt`
+        /// reports `working`.
+        agy_menu_reads: Option<usize>,
         /// Optional path to read at the exact moment `pane close` is called
         /// (card `20261204-b-693616`), proving a capture exists on disk
         /// before the pane is closed.
@@ -3973,6 +4013,29 @@ mod tests {
                         protocol_error: None,
                     });
                 }
+                if let Some(reads) = self.agy_menu_after_prompt.take() {
+                    self.agy_menu_reads = Some(reads);
+                    let pane = self.agent_pane(&command.argv[3]);
+                    let screen = if self.agy_menu_echoes_brief {
+                        let chars: Vec<char> = command.argv[4].chars().collect();
+                        let wrapped: Vec<String> = chars
+                            .chunks(60)
+                            .map(|row| format!("  {}", row.iter().collect::<String>()))
+                            .collect();
+                        format!("> {}\n\n{AGY_GENERATING}", wrapped.join("\n").trim_start())
+                    } else {
+                        AGY_GENERATING.to_owned()
+                    };
+                    self.edit(|state| state["text"][&pane] = json!(screen));
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
                 let name = &command.argv[3];
                 let text = &command.argv[4];
                 if !text.is_empty() && self.stuck_pastes > 0 {
@@ -4032,6 +4095,24 @@ mod tests {
                 }
             }
             if command.argv[1] == "pane" && action == "read" {
+                match self.agy_menu_reads {
+                    Some(0) => {
+                        self.agy_menu_reads = None;
+                        let pane = command.argv[3].clone();
+                        self.edit(|state| {
+                            if let Some(agent) = state["agents"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|a| a["pane_id"] == pane)
+                            {
+                                agent["agent_status"] = json!("working");
+                            }
+                        });
+                    }
+                    Some(left) => self.agy_menu_reads = Some(left - 1),
+                    None => {}
+                }
                 if let Some(left) = self.agy_ready_after_reads {
                     let pane = command.argv[3].clone();
                     if left > 0 {
@@ -4716,6 +4797,9 @@ mod tests {
             gets_since_prompt: 0,
             agy_ready_after_reads: None,
             drop_prompts: 0,
+            agy_menu_after_prompt: None,
+            agy_menu_echoes_brief: false,
+            agy_menu_reads: None,
             observe_on_pane_close: None,
             seen_at_pane_close: Vec::new(),
         };
@@ -6703,6 +6787,21 @@ mod tests {
     const AGY_TRUST: &str = "Do you trust the contents of this project?\n\n\
          > Yes, I trust this folder\n  No, I don't trust this folder\n";
 
+    // Sanitized Antigravity 1.5.25 screen a few seconds after it accepted
+    // a brief (card `20261206-b-f80020`, task f420d2's pane capture): the
+    // generating footer's `esc to cancel` is a `DIALOG_MENU_MARKERS` entry.
+    const AGY_GENERATING: &str = "● Explored 1 file (brief.md) (ctrl+o to expand)
+
+  I've read the task brief and will now inspect the layout.
+
+● Ran (git status && ls -la) (ctrl+o to expand)
+⣾  Target scope strictly restricts modifications to documentation files... 4s
+─────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────
+esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000
+";
+
     fn agy_fixture() -> (Sandbox, Store, Fake) {
         let (sandbox, mut store, mut fake) = fixture();
         store.launch.kind = "antigravity".into();
@@ -7055,6 +7154,63 @@ mod tests {
             "trust-dialog warning must name the worktree {worktree:?}: {:?}",
             store.warnings
         );
+    }
+
+    // --- Card `20261206-b-f80020`: a `menu` read right after an
+    // Antigravity brief is re-checked before it becomes failed-to-start. ---
+
+    #[test]
+    fn agy_generating_footer_reads_as_a_menu() {
+        assert_eq!(attention_reason(AGY_GENERATING), Some("menu"));
+    }
+
+    #[test]
+    fn an_agy_menu_read_then_working_is_started_not_needs_attention() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_menu_after_prompt = Some(2);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1, "never re-sent");
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_menu_screen_showing_the_accepted_brief_is_started() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_menu_after_prompt = Some(usize::MAX);
+        fake.agy_menu_echoes_brief = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1, "never re-sent");
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_menu_that_persists_is_still_needs_attention() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_menu_after_prompt = Some(usize::MAX);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            matches!(&error, RunnerError::NeedsAttention { reason, .. } if reason == "menu"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1, "never re-sent");
+        assert!(fake.called("agent", "send-keys").is_empty());
+        let reads_after_prompt = fake
+            .calls
+            .iter()
+            .skip_while(|c| c.argv[1..3] != ["agent", "prompt"])
+            .filter(|c| c.argv[1..3] == ["pane", "read"])
+            .count();
+        assert!(
+            reads_after_prompt > AGY_ATTENTION_RECHECKS as usize,
+            "the menu must be re-read before it is believed: {reads_after_prompt} reads"
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "needs-attention");
     }
 
     #[test]

@@ -290,6 +290,7 @@ pub fn command() -> Command {
         )
         .subcommand(Command::new("presence").about("Report operator presence (exit 2 if unknown)").arg(json()))
         .subcommand(Command::new("health").about("Report fleet health").arg(json()))
+        .subcommand(Command::new("status").about("Print the read-only, versioned fleet status feed (v1: --json only)").arg(json()))
         .subcommand(Command::new("review-policy").about("Show effective review policy").arg(value("lane", "TASK_ID", "Resolve policy for this lane")))
         .subcommand(
             Command::new("sweep").about("Inspect and maintain fleet state")
@@ -1122,6 +1123,7 @@ mod tests {
         ],
         &["presence", "--json"],
         &["health", "--json"],
+        &["status", "--json"],
         &["review-policy", "--lane", "lane"],
         &["sweep", "--dry-run", "--tick", "--stale-only", "--verbose"],
         &["timer", "install", "--interval-minutes", "30", "--dry-run"],
@@ -1256,6 +1258,7 @@ mod tests {
         ("accounts", 3),
         ("seat", 1),
         ("health", 3),
+        ("status", 3),
         ("review-policy", 3),
         ("sweep", 3),
         // Refuses on the missing scratch config before resolving HOME,
@@ -1462,7 +1465,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 34);
+        assert_eq!(expected.len(), 35);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

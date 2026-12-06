@@ -134,6 +134,26 @@ fn purpose_or_default(command: &HerdrCommand) -> String {
     }
 }
 
+/// Whether an ambient environment variable should be stripped before
+/// spawning a child process.
+///
+/// Card `20261103-b-1da16f`: never let the child — fake or real — see
+/// the pane this process is itself running in (`HERDR_PANE_ID`,
+/// `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`, `HERDR_ENV`), nor plugin/binary
+/// overrides (`HERDR_BIN_PATH`, `HERDR_PLUGIN_*`). A wrapper script that
+/// needs its own `HERDR_BIN_PATH`/`MV_FAKE_HERDR_STATE` (the fixtures in
+/// `council.rs`/`runner.rs`) re-`export`s them before `exec`, which
+/// overrides whatever is stripped here, so this costs those fixtures
+/// nothing.
+///
+/// Backlog `20261205-b-ea3454`: keep `HERDR_SOCKET_PATH` on Herdr calls
+/// (`is_herdr`) when the caller set a custom socket, so open-agent count
+/// readers (`live_seat_open_counts` / `live_open_count`) and other Herdr
+/// queries target that socket instead of Herdr's default socket.
+fn should_strip_env_var(key: &str, is_herdr: bool) -> bool {
+    key.starts_with("HERDR_") && !(is_herdr && key == "HERDR_SOCKET_PATH")
+}
+
 /// The default-timeout decision, pulled out as a pure function so it is
 /// testable without waiting on the real 30-second default: Herdr calls
 /// get a bounded default when the caller passes none; anything else gets
@@ -295,14 +315,8 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
     if command.argv.len() > 1 {
         child_command.args(&command.argv[1..]);
     }
-    // Card 20261103-b-1da16f: never let the child — fake or real — see
-    // the pane this process is itself running in. A wrapper script that
-    // needs its own `HERDR_BIN_PATH`/`MV_FAKE_HERDR_STATE` (the fixtures
-    // in `council.rs`/`runner.rs`) re-`export`s them before `exec`, which
-    // overrides whatever is stripped here, so this costs those fixtures
-    // nothing.
     for (key, _) in std::env::vars() {
-        if key.starts_with("HERDR_") {
+        if should_strip_env_var(&key, is_herdr) {
             child_command.env_remove(key);
         }
     }
@@ -1097,5 +1111,113 @@ mod tests {
         assert!(!result.ok());
         assert!(result.message().contains("pane not found"));
         assert!(result.error_code().is_none());
+    }
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(entries: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(entries.len());
+            for &(key, value) in entries {
+                saved.push((key, std::env::var(key).ok()));
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (key, previous) in self.saved.iter().rev() {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn should_strip_env_var_keeps_socket_path_only_for_herdr_calls() {
+        assert!(!should_strip_env_var("HERDR_SOCKET_PATH", true));
+        assert!(should_strip_env_var("HERDR_SOCKET_PATH", false));
+
+        for key in [
+            "HERDR_PANE_ID",
+            "HERDR_TAB_ID",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_ENV",
+            "HERDR_BIN_PATH",
+            "HERDR_PLUGIN_STATE_DIR",
+        ] {
+            assert!(should_strip_env_var(key, true), "{key} must be stripped");
+            assert!(should_strip_env_var(key, false), "{key} must be stripped");
+        }
+
+        assert!(!should_strip_env_var("PATH", true));
+        assert!(!should_strip_env_var("HOME", false));
+    }
+
+    /// Backlog `20261205-b-ea3454`: Herdr queries run through `run()` must
+    /// inherit a caller's `HERDR_SOCKET_PATH` while still stripping pane,
+    /// tab, workspace, and environment identity variables.
+    #[test]
+    fn run_passes_herdr_socket_path_while_stripping_identity_vars() {
+        let script = fake_herdr_script(
+            r#"printf '{"result":{"socket":"%s","pane":"%s","tab":"%s","workspace":"%s","env":"%s","bin":"%s"}}\n' \
+  "${HERDR_SOCKET_PATH:-}" \
+  "${HERDR_PANE_ID:-}" \
+  "${HERDR_TAB_ID:-}" \
+  "${HERDR_WORKSPACE_ID:-}" \
+  "${HERDR_ENV:-}" \
+  "${HERDR_BIN_PATH:-}""#,
+        );
+        let _bin_guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        let custom_socket = "/tmp/mv-test-custom-herdr.sock";
+        let _env_guard = EnvVarGuard::set(&[
+            ("HERDR_SOCKET_PATH", Some(custom_socket)),
+            ("HERDR_PANE_ID", Some("w1:p9")),
+            ("HERDR_TAB_ID", Some("t1")),
+            ("HERDR_WORKSPACE_ID", Some("w1")),
+            ("HERDR_ENV", Some("1")),
+        ]);
+
+        let herdr_result = run(&agent_list(), None).unwrap();
+        let non_herdr_result = run(
+            &HerdrCommand::new(vec![script.to_string_lossy().into_owned()]),
+            None,
+        )
+        .unwrap();
+
+        std::env::remove_var("HERDR_SOCKET_PATH");
+        let unset_result = run(&agent_list(), None).unwrap();
+
+        std::fs::remove_file(&script).ok();
+
+        assert!(herdr_result.ok(), "{herdr_result:?}");
+        let result_obj = &herdr_result.payload.as_ref().unwrap()["result"];
+        assert_eq!(result_obj["socket"], custom_socket);
+        assert_eq!(result_obj["pane"], "");
+        assert_eq!(result_obj["tab"], "");
+        assert_eq!(result_obj["workspace"], "");
+        assert_eq!(result_obj["env"], "");
+        assert_eq!(result_obj["bin"], "");
+
+        assert!(non_herdr_result.ok(), "{non_herdr_result:?}");
+        assert_eq!(
+            non_herdr_result.payload.as_ref().unwrap()["result"]["socket"],
+            ""
+        );
+
+        assert!(unset_result.ok(), "{unset_result:?}");
+        assert_eq!(
+            unset_result.payload.as_ref().unwrap()["result"]["socket"],
+            ""
+        );
     }
 }

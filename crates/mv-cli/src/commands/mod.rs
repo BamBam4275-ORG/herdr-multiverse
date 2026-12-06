@@ -20,6 +20,7 @@ mod board_data;
 mod check;
 mod directives;
 mod doctor;
+mod fleet_facts;
 mod halt;
 mod health;
 mod import_python;
@@ -35,6 +36,7 @@ mod review_policy;
 mod scratch;
 mod seat;
 mod start;
+mod status;
 mod stop;
 mod sweep;
 mod tasks;
@@ -463,6 +465,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "import-python" => import_python::run_default(args),
         "presence" => presence::run(args),
         "health" => health::run(args),
+        "status" => status::run(args),
         "review-policy" => review_policy::run(args),
         "sweep" => sweep::run(args),
         "timer" => timer::run(args),

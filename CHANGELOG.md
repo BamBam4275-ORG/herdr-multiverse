@@ -9,6 +9,52 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-12-06
+
+### Added
+
+- CLI: `multiverse status --json` prints the read-only, versioned fleet
+  status feed (schema v1 core: `fleet`, `halt`, `seats` from the stored
+  gauge, and `projects`). It never writes state, runs usage providers,
+  spawns `grok`, or emits paths or secrets. When Herdr is unreachable, its
+  fields are `null`, not `0`. The board's owed-reply, mail, last-cycle,
+  Nexus and seat-count helpers now live in a shared writer-free module.
+- State: add authoritative fleet grant transactions under `dispatch.lock`,
+  with atomic owner-only persistence, lane consumption, expiry/revoke history,
+  and idempotent notice progress. CLI and admission integration follow separately.
+
+### Changed
+
+- Lifecycle: added a combined regression for hub-first upgrade resume across a
+  partial failure and replacement operator halt, and documented the existing
+  manifest-aware `up` path in the architecture command map.
+
+### Fixed
+
+- CLI: a re-dispatch (`--into` / `--from-revise`) whose derived task id
+  already has a failed-to-start leftover now mints a `-N` collision suffix
+  instead of reusing the id and dying with `File exists (os error 17)`.
+  Rescue copies of diagnostic captures (`failed-start-pane.txt` and evidence
+  files) write a non-clobbering suffixed name when the destination already
+  exists, so `worktrees --prune` can proceed without overwriting the original.
+- Engine: an Antigravity dispatch no longer records `failed-to-start
+  reason=needs-attention` when the screen right after the brief reads as a
+  `menu` (Antigravity's generating footer shows `esc to cancel`). The
+  delivery check now re-reads a non-trust needs-attention screen up to four
+  more times, one poll apart, and records `started` when Herdr reports the
+  agent working or the brief is visible as accepted; a menu that persists
+  throughout is still `needs-attention`, and a trust dialog still fails fast.
+- Herdr: preserve `HERDR_SOCKET_PATH` when running Herdr subprocesses through
+  `mv-herdr` (including `live_seat_open_counts` and `live_open_count`), while
+  continuing to strip pane, tab, workspace, and other ambient `HERDR_*`
+  variables (`20261205-b-ea3454`).
+- Codex lanes can write the shared `packed-refs` transaction files needed by
+  Git rebase while other branches' loose refs and common Git metadata stay
+  read-only. The packed-ref database is shared across branches.
+- Codex permission profiles grant Cargo's shared build cache under
+  `CARGO_HOME/shared-build` (or `~/.cargo/shared-build` when unset), without
+  granting the rest of Cargo home.
+
 ## [0.1.29] - 2026-12-06
 
 ### Changed

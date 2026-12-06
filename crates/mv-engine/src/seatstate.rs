@@ -382,6 +382,87 @@ mod tests {
         );
     }
 
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(entries: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(entries.len());
+            for &(key, value) in entries {
+                saved.push((key, std::env::var(key).ok()));
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (key, previous) in self.saved.iter().rev() {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Backlog `20261205-b-ea3454`: `live_seat_open_counts` and
+    /// `live_open_count` must forward a caller's `HERDR_SOCKET_PATH`
+    /// through `mv_herdr::run::run` so counts come from the caller's custom
+    /// Herdr socket rather than silently falling back to the default socket.
+    #[test]
+    fn live_seat_open_counts_passes_herdr_socket_path_to_fake_herdr() {
+        let _lock = HERDR_BIN_PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let observed_socket = dir.path().join("observed-socket.txt");
+        let custom_socket = dir.path().join("custom-herdr.sock");
+        let custom_socket_str = custom_socket.to_string_lossy().into_owned();
+
+        let script = fake_herdr_script(&format!(
+            "printf '%s\\n' \"${{HERDR_SOCKET_PATH:-}}\" >> '{}'\n\
+             if [ \"${{HERDR_SOCKET_PATH:-}}\" = '{}' ]; then\n\
+               printf '%s' '{{\"result\": {{\"agents\": [{{\"name\": \"mv-builder-1-se\"}}, {{\"name\": \"mv-nexus-1-se\"}}]}}}}'\n\
+             else\n\
+               printf '%s' '{{\"result\": {{\"agents\": []}}}}'\n\
+             fi",
+            observed_socket.display(),
+            custom_socket_str
+        ));
+        let script_str = script.to_string_lossy().into_owned();
+        let _env_guard = EnvVarGuard::set(&[
+            ("HERDR_BIN_PATH", Some(&script_str)),
+            ("HERDR_SOCKET_PATH", Some(&custom_socket_str)),
+        ]);
+
+        let mut nexus_agents = HashSet::new();
+        nexus_agents.insert("mv-nexus-1-se".to_string());
+
+        let counts = live_seat_open_counts("se", &nexus_agents);
+        let total = live_open_count("se");
+
+        std::fs::remove_file(&script).ok();
+
+        assert_eq!(
+            counts,
+            Some(SeatOpenCounts {
+                workers: 1,
+                nexus: 1
+            })
+        );
+        assert_eq!(total, Some(2));
+
+        let recorded = std::fs::read_to_string(&observed_socket).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec![custom_socket_str.as_str(); 2]);
+    }
+
     #[test]
     fn seat_report_json_matches_the_wire_schema_and_escapes_names() {
         assert_eq!(

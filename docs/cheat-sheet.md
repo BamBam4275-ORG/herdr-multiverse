@@ -122,6 +122,29 @@ STATUS `stalled` / `waiting-on-shell` are display-only overlays on the
 table (see `workers.rs` module docs). `done` on STATUS is Herdr's idle
 state, not "the session ended".
 
+## `status --json` feed
+
+`multiverse status --json` prints one line of versioned JSON for status
+widgets and scripts (`crates/mv-cli/src/commands/status.rs`; schema v1 in
+`docs/proposals/status-feed.md` §4). It never writes: no reconcile, no
+`orchestrator-pass` stamp, no usage provider, no `grok` spawn, no token
+cache, no pane read. Plain `status` without `--json` exits 1, because there is no text view yet.
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `kind` | `1` and `multiverse.status`. A consumer refuses a version it does not know and ignores unknown fields |
+| `producer.herdr_ok` | Whether `herdr agent list` answered. When `false`, every Herdr-derived field (`fleet.workers`/`working`/`unrecognized`, `seats[].open`, `projects[].nexus.*`, `projects[].lanes.*`) is `null`, never `0` |
+| `fleet.halt` | `halted`, `kind` (`fleet_down` for `down`/`upgrade-prep`, `manual`, `unreadable`, which fails closed as halted), the reason (redacted and cut to 120 characters), and `since` |
+| `fleet.heavy_slots` | Always `null` in v1 |
+| `seats[].usage` | The stored gauge for the seat's pool only, or `null`. It never makes a live vendor read. `window` comes from the window length (`5h`, `weekly`); `stale` follows `accounts`' rule |
+| `seats[].available` | Config `available`, no future `unavailable_until`, and lent. The breaker and cap have their own fields |
+| `projects[].last_cycle_at` | The oldest of the Nexus mail look and the reconcile and backlog stamps, or `null` if any is missing |
+
+All timestamps are UTC RFC 3339 ending in `Z`. The feed emits names,
+counts, percentages, enums and timestamps only. It never emits a path, URL,
+credential, account identity, pane, brief or mail text, gauge label, or
+breaker evidence path. `blocked[]` (slice 2) is not emitted yet.
+
 ## Board legend
 
 Rendered by `crates/mv-board` (`accounts.rs`, `status_cards.rs`,

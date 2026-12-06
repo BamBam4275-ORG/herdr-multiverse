@@ -93,23 +93,26 @@
 //! gitdir, so the common `.git` entry a main-checkout launch relies on
 //! cannot by itself permit a commit from a writer lane. The common dir
 //! is `read` (card `20261124-b-8e8bb8`): only `objects`, the lane's
-//! private gitdir, and its task branch's loose ref/reflog and lock files
+//! private gitdir, its task branch's loose ref/reflog and lock files,
+//! and the shared `packed-refs`/`packed-refs.lock` transaction files
 //! get `write`. The branch is the worktree's checked-out
 //! `refs/heads/multiverse/*` ref (`git symbolic-ref HEAD`), so a
 //! `dispatch --into` round whose new task id is not the lane name still
 //! gets that lane's ref (card `20261204-b-50ab0a`). A reader, a detached
 //! HEAD, or a branch outside `refs/heads/multiverse/` gets no shared ref
-//! writes. Other refs, the main checkout's HEAD/index/reflog, and
-//! `packed-refs` stay readable but cannot be rewritten. Complement globs
-//! deny descendants of each granted ref/reflog file, preventing a lane
+//! writes. Other loose refs and the main checkout's HEAD/index/reflog
+//! stay readable but cannot be rewritten. Complement globs
+//! deny descendants of each granted Git file, preventing a lane
 //! from replacing it with a directory of additional branches. Other
 //! lanes' gitdirs that exist at launch stay listed as `deny`.
 //!
-//! Updating a packed task ref writes a loose ref; deleting a packed ref
-//! or packing refs requires an out-of-lane operation. Fetch must omit a
+//! Git rebase/ref transactions may lock `packed-refs` even when updating
+//! only the lane's branch. These two shared file grants necessarily allow
+//! rewriting the packed-ref database; filesystem permissions cannot limit
+//! the individual refs inside that file. Fetch must omit a
 //! destination refspec (`git fetch --no-tags --refmap= <remote> <branch>`
-//! writes the private FETCH_HEAD and shared objects); updating remote-tracking refs/tags
-//! and repository-wide maintenance that rewrites `packed-refs` is refused.
+//! writes the private FETCH_HEAD and shared objects); loose
+//! remote-tracking refs and tags remain read-only.
 //! `.git/hooks` is always `deny`, even
 //! when the directory does not exist yet, so a planted hook cannot run
 //! later unsandboxed. For the same reason (card `20261124-b-88f37b`) the
@@ -126,9 +129,11 @@
 //! wrong. Codex's buildx integration also writes activity
 //! beneath the user's Docker config, and Go's build/module caches are
 //! shared in the user's home, so the lane gets those exact directories
-//! in the same narrow override when home resolves. Plan time (before
-//! the worktree exists) gets `None`. Never combine this profile with
-//! `--sandbox`/`sandbox_mode`: Codex refuses both as overrides, and
+//! in the same narrow override when home resolves. Cargo's shared build
+//! cache gets `write` at `$CARGO_HOME/shared-build`, falling back to
+//! `$HOME/.cargo/shared-build` for an unset or empty `CARGO_HOME`.
+//! Plan time (before the worktree exists) gets `None`. Never combine this
+//! profile with `--sandbox`/`sandbox_mode`: Codex refuses both as overrides, and
 //! the legacy sandbox cannot deny a read.
 
 use std::collections::BTreeSet;
@@ -168,7 +173,7 @@ const LANE_STATE_TEMP_PREFIX: &str = ".tmp";
 const LANE_READ_ENTRIES: &[&str] = &[".venv"];
 
 /// HOME-level directories a HOME-direct project must not deny. Write
-/// grants under `$HOME` (buildx, Go caches) keep their ancestor
+/// grants under `$HOME` (buildx, Go and Cargo caches) keep their ancestor
 /// directories through the same `kept` filter.
 const HOME_TOOLCHAIN_ENTRIES: &[&str] = &[".cargo", ".rustup", ".codex"];
 
@@ -589,6 +594,7 @@ pub fn codex_worktree_permissions(
         project_root,
         task_id,
         mv_config::load::resolve_home_dir(),
+        std::env::var_os("CARGO_HOME").map(PathBuf::from),
     )
 }
 
@@ -597,6 +603,7 @@ fn permissions_table(
     project_root: &Path,
     task_id: &str,
     home: Option<PathBuf>,
+    cargo_home: Option<PathBuf>,
 ) -> Result<Option<String>, UnrepresentablePath> {
     if !worktree.exists() {
         return Ok(None);
@@ -609,6 +616,11 @@ fn permissions_table(
         .unwrap_or_else(|_| project_root.to_path_buf());
 
     let home = home.map(|h| h.canonicalize().unwrap_or(h));
+    // Match `mv_state::worktrees::cargo_cache_home`: an empty override
+    // falls back to HOME, and an unresolved HOME never becomes `/`.
+    let cargo_home = cargo_home
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
 
     let mut granted: Vec<PathBuf> = Vec::new();
     let mut read_only: Vec<PathBuf> = Vec::new();
@@ -669,11 +681,18 @@ fn permissions_table(
         common_gitdir = Some(common_dir.clone());
         read_only.push(common_dir.clone());
         if !is_reader && lane_gitdir != common_dir {
-            // Keep the common dir read-only, including future refs and
-            // gitdirs. Only this worktree's private metadata is writable.
+            // Keep the common dir read-only, including future loose refs
+            // and gitdirs; grant only the objects and transaction files.
             granted.push(lane_gitdir.clone());
             granted.push(common_dir.join("objects"));
             if let Some(head_ref) = git_head_branch(worktree) {
+                // Rebase's ref transaction also locks the shared packed
+                // refs. Do not grant their parent or any other branch.
+                for name in ["packed-refs", "packed-refs.lock"] {
+                    let file = common_dir.join(name);
+                    git_file_denies.extend(git_file_descendant_denies(&file));
+                    granted.push(file);
+                }
                 for prefix in ["", "logs/"] {
                     for suffix in ["", ".lock"] {
                         let file = common_dir.join(format!("{prefix}{head_ref}{suffix}"));
@@ -713,6 +732,11 @@ fn permissions_table(
                 kept.push(PathBuf::from(codex_home));
             }
         }
+    }
+
+    if let Some(cargo_home) = cargo_home {
+        let cargo_home = cargo_home.canonicalize().unwrap_or(cargo_home);
+        granted.push(cargo_home.join("shared-build"));
     }
 
     let granted = unique_paths(granted);
@@ -1169,7 +1193,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         init_repo(&project);
 
-        let permissions = permissions_table(&project, &project, TASK, None)
+        let permissions = permissions_table(&project, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         assert!(!permissions.contains(".docker/buildx"), "{permissions}");
@@ -1179,6 +1203,50 @@ mod tests {
         );
         assert!(!permissions.contains("go/pkg/mod"), "{permissions}");
         assert!(!permissions.contains("/.docker/"), "{permissions}");
+        assert!(!permissions.contains("shared-build"), "{permissions}");
+    }
+
+    #[test]
+    fn cargo_shared_build_is_writable_without_granting_the_cargo_home() {
+        let code = tempfile::tempdir().unwrap();
+        let home = code.path().canonicalize().unwrap();
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        add_worktrees(&project, &worktrees, &[TASK]);
+        let lane = worktrees.join(TASK);
+        let custom = home.join("custom-cargo");
+
+        for (resolved_home, cargo_home, expected) in [
+            (Some(home.clone()), None, home.join(".cargo")),
+            (
+                Some(home.clone()),
+                Some(PathBuf::new()),
+                home.join(".cargo"),
+            ),
+            (Some(home.clone()), Some(custom.clone()), custom.clone()),
+            (None, Some(custom.clone()), custom.clone()),
+        ] {
+            let permissions = permissions_table(&lane, &project, TASK, resolved_home, cargo_home)
+                .unwrap()
+                .unwrap();
+            let entries = parse(&permissions);
+            let shared = expected.join("shared-build");
+            assert_eq!(access(&entries, &shared).as_deref(), Some("write"));
+            assert_eq!(
+                effective(&entries, &shared.join("new-workspace/debug/deps/new.o")).as_deref(),
+                Some("write"),
+                "{permissions}"
+            );
+            for protected in [
+                &expected,
+                &expected.join("config.toml"),
+                &expected.join("registry"),
+            ] {
+                assert_ne!(effective(&entries, protected).as_deref(), Some("write"));
+            }
+        }
     }
 
     #[test]
@@ -1198,7 +1266,7 @@ mod tests {
             std::fs::create_dir_all(home.join(name)).unwrap();
         }
 
-        let permissions = permissions_table(&project, &project, TASK, Some(home.clone()))
+        let permissions = permissions_table(&project, &project, TASK, Some(home.clone()), None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1519,14 +1587,15 @@ mod tests {
 
         // Sibling denies at a `{` level are listed exactly. The only
         // remaining globs are descendant denies under the checked-out
-        // branch ref, which this table now grants even when the task
-        // id is not the lane name (card `20261204-b-50ab0a`).
+        // branch ref and shared packed-ref transaction files.
         assert!(
             entries
                 .iter()
                 .filter(|(key, _)| is_glob(key))
                 .all(|(key, _)| key.contains("/refs/heads/multiverse/")
-                    || key.contains("/logs/refs/heads/multiverse/")),
+                    || key.contains("/logs/refs/heads/multiverse/")
+                    || key.ends_with("/packed-refs/?**")
+                    || key.ends_with("/packed-refs.lock/?**")),
             "{permissions}"
         );
         for listed in [code_root.join("sibling"), worktrees.join("other")] {
@@ -1626,11 +1695,7 @@ mod tests {
                 Some("deny"),
                 "{permissions}"
             );
-            for protected in [
-                common.join("HEAD"),
-                common.join("ORIG_HEAD"),
-                common.join("packed-refs"),
-            ] {
+            for protected in [common.join("HEAD"), common.join("ORIG_HEAD")] {
                 assert_eq!(
                     effective(&entries, &protected).as_deref(),
                     Some("read"),
@@ -1641,6 +1706,8 @@ mod tests {
         let entries = parse(&writer);
         for written in [
             common.join("objects/ab/cdef"),
+            common.join("packed-refs"),
+            common.join("packed-refs.lock"),
             common.join("refs/heads/multiverse/lane"),
             common.join("logs/refs/heads/multiverse/lane"),
         ] {
@@ -1694,8 +1761,6 @@ mod tests {
             }
         }
         for name in [
-            "packed-refs",
-            "packed-refs.lock",
             "refs/tags/v1",
             "refs/tags/v1.lock",
             "refs/remotes/origin/main",
@@ -1730,6 +1795,80 @@ mod tests {
             .iter()
             .filter(|(_, access)| access != "deny")
             .all(|(key, _)| !has_codex_glob_metachar(key)));
+    }
+
+    #[test]
+    fn rebase_packed_ref_files_are_writable_only_in_a_fleet_writer_lane() {
+        let code = tempfile::tempdir().unwrap();
+        let project = code.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        init_repo(&project);
+        let worktrees = project.join(".multiverse/worktrees");
+        add_worktrees(&project, &worktrees, &[TASK, "other"]);
+        let lane = worktrees.join(TASK);
+        git(&project, &["pack-refs", "--all"]);
+        let common = project.canonicalize().unwrap().join(".git");
+        let permissions = codex_worktree_permissions(&lane, &project, TASK)
+            .unwrap()
+            .unwrap();
+        let entries = parse(&permissions);
+        for name in ["packed-refs", "packed-refs.lock"] {
+            let file = common.join(name);
+            assert_eq!(effective(&entries, &file).as_deref(), Some("write"));
+            assert!(denied(&entries, &file.join("child")), "{permissions}");
+        }
+        for name in [
+            "refs/heads/multiverse/other.lock",
+            "refs/heads/main.lock",
+            "config",
+            "HEAD",
+            "index",
+        ] {
+            assert_eq!(
+                effective(&entries, &common.join(name)).as_deref(),
+                Some("read")
+            );
+        }
+        let own_ref = common.join(format!("refs/heads/multiverse/{TASK}.lock"));
+        assert_eq!(effective(&entries, &own_ref).as_deref(), Some("write"));
+        let private = common.join("worktrees").join(TASK);
+        for name in [
+            "ORIG_HEAD",
+            "ORIG_HEAD.lock",
+            "rebase-merge/head-name",
+            "REBASE_HEAD",
+        ] {
+            assert_eq!(
+                effective(&entries, &private.join(name)).as_deref(),
+                Some("write")
+            );
+        }
+        for cwd in [&project, &lane] {
+            if cwd == &lane {
+                git(&lane, &["checkout", "--detach", "-q"]);
+            }
+            let entries = parse(
+                &codex_worktree_permissions(cwd, &project, TASK)
+                    .unwrap()
+                    .unwrap(),
+            );
+            for name in ["packed-refs", "packed-refs.lock"] {
+                assert_eq!(
+                    effective(&entries, &common.join(name)).as_deref(),
+                    Some("read")
+                );
+            }
+        }
+        git(&lane, &["checkout", "-q", "-b", "ordinary-branch"]);
+        let entries = parse(
+            &codex_worktree_permissions(&lane, &project, TASK)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            effective(&entries, &common.join("packed-refs.lock")).as_deref(),
+            Some("read")
+        );
     }
 
     /// Card `20261204-b-50ab0a`: a `dispatch --into` round's new task id

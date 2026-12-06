@@ -983,6 +983,20 @@ fn rebind_free_task_id(
     )))
 }
 
+/// Whether `project_root/.multiverse/routing.log` already names `task_id`
+/// as an exact `task=` field — a failed-to-start record, a dispatch, or
+/// any later result. Prefix matches (`task=foo` vs `task=foo-2`) are not
+/// records of `foo`.
+fn routing_log_names_task(project_root: &Path, task_id: &str) -> bool {
+    let Ok(log) = std::fs::read_to_string(project_root.join(".multiverse/routing.log")) else {
+        return false;
+    };
+    log.lines().any(|line| {
+        line.split('\t')
+            .any(|field| field.strip_prefix("task=").is_some_and(|id| id == task_id))
+    })
+}
+
 /// `AccountLookup` over a loaded [`Config`] — a newtype rather than `impl
 /// AccountLookup for Config` because both the trait and the type are
 /// foreign to this crate.
@@ -3845,29 +3859,86 @@ impl RealDispatchStore {
     /// exists in the shared checkout — pulled apart so
     /// [`DispatchStore::recheck_admission`] can also run it, early and
     /// read-only, under the fleet lock alone (card `20261105-b-28cb36`,
-    /// finding 5's remainder). `--into` never rebinds: it deliberately
-    /// reuses an *existing* lane's branch under a brand-new id, so there is
-    /// no collision to resolve. Calling this twice on the same free
-    /// candidate is idempotent (`rebind_free_task_id`'s own `taken(base)`
-    /// check returns it unchanged), which is what makes `prepare`'s own
-    /// later call, under the project lock, a safe authoritative re-check
-    /// rather than a second independent rebind.
+    /// finding 5's remainder). `--into` / `--from-revise` still reuse an
+    /// *existing* lane's branch under a brand-new id, but that id is taken
+    /// when a previous attempt already left a failed-to-start record or a
+    /// leftover task directory (card `20261205-b-7bc954`): `write_brief`
+    /// then dies with `File exists` if we reuse it. Calling this twice on
+    /// the same free candidate is idempotent (`rebind_free_task_id`'s own
+    /// `taken(base)` check returns it unchanged), which is what makes
+    /// `prepare`'s own later call, under the project lock, a safe
+    /// authoritative re-check rather than a second independent rebind.
     fn collision_rebind(&self, base: &str) -> Result<String, RunnerError> {
-        if self.into.is_some() {
-            return Ok(base.to_string());
-        }
-        if self.write_scope != "none" {
+        rebind_free_task_id(base, |candidate| self.task_id_taken(candidate))
+    }
+
+    /// Whether `candidate` is already in use as a task id: a writer's
+    /// owner branch (the non-`--into` path), a reader's task directory in
+    /// the shared checkout, or leftovers of a previous attempt at this
+    /// same derived id — a failed-to-start record, an evidence capture, or
+    /// a task directory inside the adopted `--into` lane. `--into` must
+    /// consult those leftovers: it deliberately does not treat the adopted
+    /// lane's *branch* as a collision, so without this check a second
+    /// `--into` / `--from-revise` of the same material reuses the id and
+    /// `write_brief`'s `create_new` fails with `File exists (os error 17)`.
+    fn task_id_taken(&self, candidate: &str) -> Result<bool, RunnerError> {
+        if self.write_scope != "none" && self.into.is_none() {
             let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
                 .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))?;
-            rebind_free_task_id(base, |candidate| {
-                worktrees
-                    .branch_exists(candidate)
-                    .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))
-            })
-        } else {
-            let tasks_dir = self.project_root.join(".multiverse/tasks");
-            rebind_free_task_id(base, |candidate| Ok(tasks_dir.join(candidate).exists()))
+            if worktrees
+                .branch_exists(candidate)
+                .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))?
+            {
+                return Ok(true);
+            }
         }
+        if self.write_scope == "none"
+            && self
+                .project_root
+                .join(".multiverse/tasks")
+                .join(candidate)
+                .exists()
+        {
+            return Ok(true);
+        }
+        Ok(self.task_id_has_leftovers(candidate))
+    }
+
+    /// Leftovers a previous dispatch of `candidate` left behind, even when
+    /// that id never got its own worktree branch (the `--into` /
+    /// `--from-revise` case: the new id lives inside the adopted lane).
+    fn task_id_has_leftovers(&self, candidate: &str) -> bool {
+        if self
+            .project_root
+            .join(".multiverse/tasks")
+            .join(candidate)
+            .exists()
+        {
+            return true;
+        }
+        if let Some(into) = &self.into {
+            if self
+                .project_root
+                .join(".multiverse/worktrees")
+                .join(into)
+                .join(".multiverse/tasks")
+                .join(candidate)
+                .exists()
+            {
+                return true;
+            }
+        }
+        let evidence = self.project_root.join(".multiverse/evidence");
+        for name in [
+            format!("{candidate}-failed-to-start.txt"),
+            format!("{candidate}-failed-start-pane.txt"),
+            format!("{candidate}-never-started-first-pane.txt"),
+        ] {
+            if evidence.join(name).exists() {
+                return true;
+            }
+        }
+        routing_log_names_task(&self.project_root, candidate)
     }
 
     fn append_routing(&self, line: &str) -> Result<(), RunnerError> {
@@ -4684,6 +4755,13 @@ impl DispatchStore for RealDispatchStore {
                 worktrees
                     .adopt(into, &mut observer)
                     .map_err(|e| RunnerError::Refused(format!("--into {into:?}: {e}")))?;
+                // Card `20261205-b-7bc954`: `--into` reuses the adopted
+                // lane's branch, but the *task id* is still a same-day hash
+                // of the goal. A previous failed-to-start of this same
+                // material left leftovers under that id; rebind here so
+                // admission sees the real id. Do not supersede: those
+                // leftovers are not a live predecessor pane to close.
+                self.task_id = self.collision_rebind(&self.task_id_base)?;
             }
         }
 
@@ -4763,8 +4841,10 @@ impl DispatchStore for RealDispatchStore {
             // free numeric suffix instead, under the project lock this
             // runs inside (`runner::dispatch` holds it through `prepare`),
             // the same way `unique_agent_name` already rebinds a colliding
-            // agent name. Does not apply to `--into`, which deliberately
-            // reuses an *existing* lane's branch under a brand-new id.
+            // agent name. `--into` reuses an *existing* lane's branch, but
+            // the new id still collides with a previous failed-to-start of
+            // the same material (card `20261205-b-7bc954`), so it rebinds
+            // too — against leftovers, not against the adopted branch.
             //
             // Authoritative re-check, not the only one: `recheck_admission`
             // (finding 5's remainder, card `20261105-b-28cb36`) already ran
@@ -4775,9 +4855,7 @@ impl DispatchStore for RealDispatchStore {
             // `prepare` call actually runs inside, is what makes that
             // earlier rebind safe to trust — idempotent in the common case,
             // a fresh answer if the candidate was claimed in between.
-            if self.into.is_none() {
-                self.task_id = self.collision_rebind(&self.task_id_base)?;
-            }
+            self.task_id = self.collision_rebind(&self.task_id_base)?;
 
             // Critic finding 1 / card 20261102-b-0a4062: `--into` continues
             // this task in an already-existing writer's lane (its worktree,
@@ -8101,6 +8179,120 @@ review_scope = "repo"
         assert_eq!(launch.cwd, existing.path);
         assert!(launch.cwd.join("earlier-work.txt").exists());
         assert_eq!(launch.task_id, "20261102-builder-bbbbbb");
+    }
+
+    /// Card `20261205-b-7bc954`: `--into` used to skip collision rebind, so
+    /// a leftover failed-to-start of the same derived id made `write_brief`
+    /// die with `File exists (os error 17)`. Leftovers in the adopted lane,
+    /// a routing-log failed-to-start, or an evidence capture all mint `-2`.
+    #[test]
+    fn into_rebinding_skips_a_failed_to_start_id_and_mints_a_suffix() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let worktrees = mv_state::worktrees::Worktrees::new(&project).unwrap();
+        let existing = worktrees.create("20261101-builder-aaaaaa", "HEAD").unwrap();
+        let colliding = "20261102-builder-bbbbbb";
+
+        let leftover = existing.path.join(".multiverse/tasks").join(colliding);
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("brief.md"), "previous attempt\n").unwrap();
+        std::fs::write(leftover.join("failed-start-pane.txt"), "agy not ready\n").unwrap();
+        // Adopt still requires a terminal occupant outcome. Failed-to-start
+        // writes the leftover dir *and* a routing-log `status=failed` result
+        // (`has_terminal_outcome_in`); without the log line, adopt refuses
+        // `missing terminal status` before rebind can mint `-2`.
+        std::fs::create_dir_all(project.join(".multiverse")).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            format!(
+                "2026-11-02T00:00:00Z\tevent=result\ttask={colliding}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\treason=not-ready-timeout\n"
+            ),
+        )
+        .unwrap();
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut store = store_for(&project, config_dir.path(), Role::Builder, colliding);
+        store.write_scope = "declared".into();
+        store.into = Some("20261101-builder-aaaaaa".into());
+        assert_eq!(
+            store.collision_rebind(colliding).unwrap(),
+            format!("{colliding}-2")
+        );
+        let launch = store.prepare().unwrap();
+        assert_eq!(launch.cwd, existing.path);
+        assert_eq!(launch.task_id, format!("{colliding}-2"));
+    }
+
+    #[test]
+    fn into_rebinding_skips_a_routing_log_or_evidence_failed_to_start() {
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let colliding = "20261102-builder-bbbbbb";
+        std::fs::create_dir_all(project.join(".multiverse")).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-06T00:00:00Z\tevent=result\ttask={colliding}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\treason=not-ready-timeout\n"
+            ),
+        )
+        .unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut store = store_for(&project, config_dir.path(), Role::Builder, colliding);
+        store.write_scope = "declared".into();
+        store.into = Some("20261101-builder-aaaaaa".into());
+        assert_eq!(
+            store.collision_rebind(colliding).unwrap(),
+            format!("{colliding}-2")
+        );
+
+        std::fs::remove_file(project.join(".multiverse/routing.log")).unwrap();
+        let evidence = project.join(".multiverse/evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(
+            evidence.join(format!("{colliding}-failed-start-pane.txt")),
+            "pane\n",
+        )
+        .unwrap();
+        assert_eq!(
+            store.collision_rebind(colliding).unwrap(),
+            format!("{colliding}-2")
+        );
+        assert_eq!(
+            store.collision_rebind(&format!("{colliding}-2")).unwrap(),
+            format!("{colliding}-2")
+        );
     }
 
     // --- card 20261105-b-50b425: a claude seat's trust args, from `prepare` -

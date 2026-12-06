@@ -7,6 +7,7 @@ pub mod activity;
 pub mod backlog;
 pub mod breaker_store;
 pub mod gauge;
+pub mod grant_store;
 pub mod halt;
 pub mod hostsleep_store;
 pub mod index;

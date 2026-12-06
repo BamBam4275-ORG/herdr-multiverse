@@ -6,8 +6,7 @@
 //! `mv_engine::mv_herdr::run::run` runner, so a transient spawn failure —
 //! Linux ETXTBSY on a binary still open for writing, a brief fd/process
 //! shortage — is retried rather than read as an unreachable Herdr; the
-//! reply is read with this file's hand-rolled JSON reader, since `mv-cli`
-//! does not depend on `serde_json`).
+//! reply is read with this file's hand-rolled JSON reader).
 //!
 //! A one-shot board reconciles settled tasks, closes confirmed idle panes,
 //! and expires stranded AWAITING tasks through `mv_state::tasks::reconcile_project`.
@@ -85,7 +84,6 @@ use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_core::time::now_utc;
 use mv_engine::{breaker, limits, usage};
-use mv_state::activity::{self, ActivityError, ProjectLog};
 use mv_state::backlog;
 use mv_state::index::{records as index_records, Selector};
 use mv_state::log::LogRecord;
@@ -94,13 +92,18 @@ use mv_state::tasks::{AgentPanes, ReconcileRequest, TaskStatus};
 
 use super::board::{BoardDataSource, BoardScope, BoardView};
 use super::doctor::state_dir_from_config;
+use super::fleet_facts::{
+    configured_projects, cycle_stamps, cycling_and_parked, interactive_account, last_mail_look,
+    mail_state, owed_asks, project_short, projects_in_declaration_order, seat_open_count,
+    worker_counts, LiveAgent, MailState, WorkerCounts,
+};
 use super::run_herdr;
 use crate::exit::Failure;
 
 // --- a minimal, read-only JSON reader, duplicated from
 // `commands::workers` rather than shared: that module's copy is private
-// to it, and neither `mv-herdr` nor `serde_json` is a dependency of this
-// crate (see the module doc above). ---
+// to it, and this reader predates `serde_json` becoming a runtime
+// dependency of this crate (card `20261204-b-b04f14`). ---
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Json {
@@ -370,13 +373,6 @@ fn utf8_len(first_byte: u8) -> usize {
 
 // --- Herdr access -------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveAgent {
-    pane_id: String,
-    name: String,
-    status: String,
-}
-
 /// One account's most recent quota reading — percent left on its primary
 /// window, and secondary (e.g. weekly) window if it has one, plus the
 /// per-window clocks `at_or_below` needs to reuse
@@ -457,7 +453,7 @@ impl QuotaReading {
 /// the same semantics every other direct-subprocess command in this crate
 /// (`doctor`, `workers`) already duplicates locally.
 #[cfg(not(test))]
-fn herdr_binary() -> String {
+pub(super) fn herdr_binary() -> String {
     match std::env::var("HERDR_BIN_PATH") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => "herdr".to_string(),
@@ -466,7 +462,7 @@ fn herdr_binary() -> String {
 
 /// Never resolves to a real binary under `cargo test`.
 #[cfg(test)]
-fn herdr_binary() -> String {
+pub(super) fn herdr_binary() -> String {
     "mv-cli-test-herdr-stub-should-never-exist".to_string()
 }
 
@@ -478,7 +474,7 @@ fn herdr_binary() -> String {
 /// (`cli.py:8375`) names the actual `DispatchError`, and a caller here
 /// needs that same text to print the matching banner rather than silently
 /// rendering a fleet with every agent missing.
-fn fetch_live_agents(binary: &str) -> Result<Vec<LiveAgent>, String> {
+pub(super) fn fetch_live_agents(binary: &str) -> Result<Vec<LiveAgent>, String> {
     // A spawn failure's text is `mv_herdr::error::HerdrError::MissingBinary`'s
     // own ("herdr binary ... could not be run: ...") — the wording this
     // function duplicated before it ran through the shared runner.
@@ -667,36 +663,6 @@ fn cwd_project_at(config: &Config, cwd: &Path) -> Option<Project> {
         })
         .max_by_key(|(path, _)| path.components().count())
         .map(|(_, project)| project)
-}
-
-/// A project's abbreviation for a merged board, derived the same way a
-/// missing `short` reads as "nothing configured yet" everywhere else in
-/// `board.py` / `cli.cmd_board`: `project.short or project.name`. An
-/// unconfigured short must not invent a four-character slug — MAIL,
-/// LAST CYCLE, and merged-view footers all print this label, and the
-/// fuzz config has no `short` so Python shows the full project name.
-fn project_short(project: &Project) -> String {
-    match &project.short {
-        Some(short) if !short.is_empty() => short.clone(),
-        _ => project.name.clone(),
-    }
-}
-
-/// Every configured project, in `config.toml`'s own declaration order
-/// rather than `config.projects`' alphabetical `BTreeMap` order — mirrors
-/// `commands::backlog`'s own `projects_in_declaration_order` (card
-/// `20261102-b-624f17`) and `commands::tasks`'s copy of the same fix: the
-/// `--all` board used to list every project alphabetically instead of
-/// matching Python's board, which iterates `config.projects` in file
-/// order. `project_order` already guarantees every key in `projects`
-/// appears exactly once (`mv_config::load::Config::project_order`'s own
-/// doc comment), so the lookup below cannot miss.
-fn projects_in_declaration_order(config: &Config) -> Vec<Project> {
-    config
-        .project_order
-        .iter()
-        .filter_map(|name| config.projects.get(name).cloned())
-        .collect()
 }
 
 // --- the real data source -------------------------------------------------
@@ -1205,15 +1171,7 @@ impl LiveSource {
                 unrecognized: Vec::new(),
             };
         };
-        let workers: Vec<_> = agents
-            .iter()
-            .filter(|agent| super::workers::is_dispatched_name(&self.config, &agent.name))
-            .collect();
-        let live = workers.len() as u32;
-        let working = workers
-            .iter()
-            .filter(|agent| agent.status == "working")
-            .count() as u32;
+        let WorkerCounts { live, working } = worker_counts(&self.config, agents);
         SeatsSnapshot {
             working: Some(working),
             live_agents: Some(live),
@@ -1258,18 +1216,6 @@ impl LiveSource {
         }
     }
 
-    fn configured_projects(&self) -> Vec<(&Project, PathBuf)> {
-        let mut projects: Vec<&Project> = self.config.projects.values().collect();
-        projects.sort_by(|a, b| a.name.cmp(&b.name));
-        projects
-            .into_iter()
-            .filter_map(|project| {
-                let path = project.path.value()?.to_owned();
-                Some((project, PathBuf::from(path)))
-            })
-            .collect()
-    }
-
     fn mail_entries(
         &self,
         view: &[Project],
@@ -1291,33 +1237,25 @@ impl LiveSource {
             })
             .map(|(project, root)| {
                 let label = project_short(project);
-                let state_dir = root.join(".multiverse");
-                let log = ProjectLog::open(project.name.clone(), &root);
                 let offline = !cycling.contains(&project.name);
-                match activity::read_cursor(&state_dir, &log) {
-                    Err(ActivityError::CursorAheadOfLog { cursor, high_water }) => MailEntry {
+                match mail_state(project, &root) {
+                    MailState::CursorAhead { cursor, high_water } => MailEntry {
                         project: format!("⚠ {label}"),
                         unread: 0,
                         last_look_age: Some(format!("cursor corrupt ({cursor}>{high_water})")),
                     },
-                    Err(_) => MailEntry {
+                    MailState::Unreadable => MailEntry {
                         project: label,
                         unread: 0,
                         last_look_age: Some("mail unreadable".into()),
                     },
-                    Ok(cursor) => {
-                        let unread = log
-                            .inbox_messages()
-                            .unwrap_or_default()
-                            .iter()
-                            .filter(|m| m.seq > cursor)
-                            .count() as u32;
+                    MailState::Unread(unread) => {
                         let last_look_age = if offline {
                             Some("offline (no live orchestrator)".into())
                         } else {
-                            match activity::read_marker(&state_dir) {
+                            match last_mail_look(&root) {
                                 None => None,
-                                Some((_, when)) => {
+                                Some(when) => {
                                     elapsed_compact(&when, now).or(Some("unknown".into()))
                                 }
                             }
@@ -1352,14 +1290,17 @@ impl LiveSource {
             })
             .map(|(project, root)| {
                 let label = project_short(project);
-                let state_dir = root.join(".multiverse");
-                let mail_secs = activity::read_marker(&state_dir)
-                    .and_then(|(_, when)| elapsed_secs(&when, now));
-                let (reconcile_stamp, backlog_stamp) = read_orchestrator_pass(&state_dir);
-                let reconcile_secs = reconcile_stamp
+                let stamps = cycle_stamps(&root);
+                let mail_secs = stamps
+                    .mail
+                    .as_deref()
+                    .and_then(|when| elapsed_secs(when, now));
+                let reconcile_secs = stamps
+                    .reconcile
                     .as_deref()
                     .and_then(|stamp| elapsed_secs(stamp, now));
-                let backlog_secs = backlog_stamp
+                let backlog_secs = stamps
+                    .backlog
                     .as_deref()
                     .and_then(|stamp| elapsed_secs(stamp, now));
                 let overdue = [mail_secs, reconcile_secs, backlog_secs]
@@ -1378,64 +1319,29 @@ impl LiveSource {
     }
 
     fn owed_replies(&self, view: &[Project], now: OffsetDateTime) -> Vec<OwedReply> {
-        let projects = self.configured_projects();
-        let shorts: HashMap<String, String> = projects
+        let shorts: HashMap<String, String> = configured_projects(&self.config)
             .iter()
             .map(|(project, _)| (project.name.clone(), project_short(project)))
             .collect();
-        let all_projects: Vec<(String, PathBuf)> = projects
-            .iter()
-            .map(|(project, root)| (project.name.clone(), root.clone()))
-            .collect();
-        let view_names: HashSet<String> = view.iter().map(|p| p.name.clone()).collect();
-        let mut replied: HashSet<(String, String, u64)> = HashSet::new();
-        for (name, root) in &all_projects {
-            let log = ProjectLog::open(name.clone(), root);
-            if let Ok(messages) = log.inbox_messages() {
-                for message in messages {
-                    if let Some(re_seq) = message.reply_to {
-                        replied.insert((message.from_project.clone(), name.clone(), re_seq));
-                    }
+        owed_asks(&self.config, view)
+            .into_iter()
+            .map(|ask| {
+                let wait_secs = elapsed_secs(&ask.when, now);
+                OwedReply {
+                    project: shorts
+                        .get(&ask.project)
+                        .cloned()
+                        .unwrap_or_else(|| ask.project.clone()),
+                    sender: shorts
+                        .get(&ask.from_project)
+                        .cloned()
+                        .unwrap_or_else(|| ask.from_project.clone()),
+                    seq: ask.seq,
+                    wait_text: wait_secs.map_or_else(|| "?".to_string(), compact_elapsed_u64),
+                    warn: wait_secs.is_some_and(|s| s >= 24 * 3600),
                 }
-            }
-        }
-        let mut owed = Vec::new();
-        for (name, root) in &all_projects {
-            if !view_names.contains(name) {
-                continue;
-            }
-            let log = ProjectLog::open(name.clone(), root);
-            let Ok(messages) = log.inbox_messages() else {
-                continue;
-            };
-            for message in messages {
-                if !message.ask {
-                    continue;
-                }
-                if activity::is_closed(&log, message.seq).unwrap_or(false) {
-                    continue;
-                }
-                if replied.contains(&(name.clone(), message.from_project.clone(), message.seq)) {
-                    continue;
-                }
-                let wait_secs = elapsed_secs(&message.when, now);
-                owed.push((
-                    message.when.clone(),
-                    OwedReply {
-                        project: shorts.get(name).cloned().unwrap_or_else(|| name.clone()),
-                        sender: shorts
-                            .get(&message.from_project)
-                            .cloned()
-                            .unwrap_or_else(|| message.from_project.clone()),
-                        seq: message.seq,
-                        wait_text: wait_secs.map_or_else(|| "?".to_string(), compact_elapsed_u64),
-                        warn: wait_secs.is_some_and(|s| s >= 24 * 3600),
-                    },
-                ));
-            }
-        }
-        owed.sort_by(|a, b| a.0.cmp(&b.0));
-        owed.into_iter().map(|(_, reply)| reply).collect()
+            })
+            .collect()
     }
 
     fn project_snapshot(
@@ -1662,27 +1568,6 @@ fn today_str(now: OffsetDateTime) -> String {
     )
 }
 
-/// Counts all open sessions attributed to `short` by name, including
-/// idle/done ones — the same "ends with `-{short}`, before a numeric
-/// dedup suffix" rule `mv_engine::seatstate::open_count_from_payload`
-/// applies to a `serde_json::Value` payload, re-expressed here over this
-/// file's own [`Json`]/[`LiveAgent`] so no `serde_json` dependency is
-/// needed to reuse it.
-fn seat_open_count(agents: &[LiveAgent], short: &str) -> u32 {
-    let suffix = format!("-{short}");
-    agents
-        .iter()
-        .filter(|agent| {
-            let base = agent
-                .name
-                .rsplit_once('-')
-                .filter(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
-                .map_or(agent.name.as_str(), |(base, _)| base);
-            agent.name.ends_with(&suffix) || base.ends_with(&suffix)
-        })
-        .count() as u32
-}
-
 /// Every `*.jsonl` under `dir`, recursively — the same depth-bounded
 /// walk `mv_engine::limits::read_and_record_codex_usage` uses for
 /// Codex's own sessions tree, duplicated here rather than shared: that
@@ -1726,9 +1611,8 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, i64, i64) {
 /// `mv_engine::usage::sum_assistant_tokens_since`'s own filter/parse
 /// (`type == "assistant"`, `message.usage`'s numeric fields summed,
 /// missing `timestamp_ms` kept rather than excluded) using this file's own
-/// hand-rolled `Json` reader in place of `serde_json::Value` — `mv-cli`
-/// does not depend on `serde_json` (module doc above), so this duplicates
-/// that parse rather than widening `Cargo.toml`.
+/// hand-rolled `Json` reader in place of `serde_json::Value`, written
+/// before `serde_json` was a runtime dependency of `mv-cli`.
 fn extract_assistant_token_messages(transcript_jsonl: &str) -> Vec<(Option<i64>, u64)> {
     transcript_jsonl
         .lines()
@@ -2077,44 +1961,6 @@ fn fenced_board_detail(status: &breaker::BreakerStatus, now: OffsetDateTime) -> 
     detail
 }
 
-fn interactive_account(config: &Config) -> Option<&Account> {
-    config.accounts.values().find(|account| account.interactive)
-}
-
-/// `cli.cmd_board`'s cycling/parked sets: a project is cycling only when
-/// Herdr answered, an interactive seat is configured, and exactly one
-/// orchestrator pane (`-orch-` / `-nexu-`) for that project is live.
-/// Parked when that pane's `agent_status` is `blocked`.
-fn cycling_and_parked<'a>(
-    view: &'a [Project],
-    agents: Option<&[LiveAgent]>,
-    seat: Option<&Account>,
-) -> (Vec<&'a Project>, HashSet<String>) {
-    let mut cycling = Vec::new();
-    let mut parked = HashSet::new();
-    let (Some(agents), Some(seat)) = (agents, seat) else {
-        return (cycling, parked);
-    };
-    for project in view {
-        let short = project_short(project);
-        let found = agents.iter().find(|agent| {
-            let name = agent.name.as_str();
-            let is_orch = name.contains("-orch-") || name.contains("-nexu-");
-            is_orch
-                && (name.starts_with(&format!("{short}-"))
-                    || name.starts_with(&format!("{}-", project.name)))
-                && name.ends_with(&format!("-{}", seat.short))
-        });
-        if let Some(agent) = found {
-            cycling.push(project);
-            if agent.status == "blocked" {
-                parked.insert(project.name.clone());
-            }
-        }
-    }
-    (cycling, parked)
-}
-
 /// `Ns`/`Nm`/`Nh` — `board.py`'s `_compact_elapsed`: a card's status line
 /// has room for "13m", not "13 min".
 fn compact_elapsed(seconds: i64) -> String {
@@ -2242,28 +2088,6 @@ fn card_corner_from_instant(
         }
     };
     (Some(clock), Some(age))
-}
-
-fn read_orchestrator_pass(state_dir: &Path) -> (Option<String>, Option<String>) {
-    let text = std::fs::read_to_string(state_dir.join("orchestrator-pass")).ok();
-    let Some(text) = text else {
-        return (None, None);
-    };
-    let mut reconcile = None;
-    let mut backlog = None;
-    for field in text.split_whitespace() {
-        if let Some((key, value)) = field.split_once('=') {
-            if value.is_empty() {
-                continue;
-            }
-            match key {
-                "reconcile" => reconcile = Some(value.to_string()),
-                "backlog" => backlog = Some(value.to_string()),
-                _ => {}
-            }
-        }
-    }
-    (reconcile, backlog)
 }
 
 #[cfg(test)]
@@ -2394,7 +2218,7 @@ fn resolve_tasks(
     resolve_tasks_with(root, agents, now, None)
 }
 
-fn resolve_tasks_with(
+pub(super) fn resolve_tasks_with(
     root: &Path,
     agents: Option<&[LiveAgent]>,
     now: OffsetDateTime,
@@ -2524,7 +2348,10 @@ fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
     }
     #[cfg(test)]
     LANE_GIT_PROBES.with(|count| count.set(count.get() + 1));
+    // `--no-optional-locks`: never refresh the lane's index stat cache, so
+    // this probe stays a pure read for `board --read-only` and `status`.
     let output = std::process::Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(&lane_root)
         .args(["status", "--porcelain"])
@@ -3103,6 +2930,7 @@ fn resolve_backlog(root: &Path, now: OffsetDateTime) -> Vec<BacklogItemSnapshot>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::fleet_facts::read_orchestrator_pass;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
 
     /// Card `20261110-b-e592db`: `LiveSource::load` reaches
