@@ -886,6 +886,233 @@ pub fn check_fleet_capacity(inputs: &FleetCapacityInputs) -> Result<(), Dispatch
     })
 }
 
+/// Active reservation summary derived from
+/// [`mv_state::grant_store::GrantState`] for one dispatching `(project, role)`
+/// at timestamp `now`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantCapacityView {
+    /// Total remaining lanes reserved by active grants belonging to *other*
+    /// projects (`grant.project != project`). Ordinary dispatch adds this to
+    /// `live_open` (`effective_open = live_open + other_project_remaining`).
+    pub other_project_remaining: u32,
+    /// Per-project active remaining lanes for other projects, used to subtract
+    /// a granted project's own reservation from its floor gap without
+    /// double-counting while preserving every other project's floor gap.
+    pub other_project_reserved: std::collections::BTreeMap<String, u32>,
+    /// Active grants matching `(project, role)` (project matches and
+    /// `grant.role` is either `None` or `Some(role)`), ordered by consumption
+    /// priority: highest specificity first, then earliest `expires_at`, then
+    /// grant `id`.
+    pub matching_grants: Vec<mv_state::grant_store::Grant>,
+}
+
+impl GrantCapacityView {
+    /// Adjust `inputs` for an ordinary (non-granted) dispatch: treat other
+    /// projects' active reservations as occupied capacity and subtract each
+    /// granted project's own reservation from its floor gap so granted
+    /// projects are not double-counted while all other floor gaps stay intact.
+    pub fn adjust_capacity_for_ordinary(
+        &self,
+        inputs: &FleetCapacityInputs,
+    ) -> FleetCapacityInputs {
+        let mut adjusted = inputs.clone();
+        adjusted.fleet_open = inputs
+            .fleet_open
+            .saturating_add(self.other_project_remaining);
+        adjusted.other_floor_gaps = inputs
+            .other_floor_gaps
+            .iter()
+            .filter_map(|(name, gap)| {
+                let reserved = self.other_project_reserved.get(name).copied().unwrap_or(0);
+                let remaining_gap = gap.saturating_sub(reserved);
+                (remaining_gap > 0).then(|| (name.clone(), remaining_gap))
+            })
+            .collect();
+        adjusted
+    }
+
+    /// Pick the highest-priority active grant matching `(project, role, seat)`.
+    /// When `requires_role_bypass` is `true`, only a grant that explicitly
+    /// names `role` (and `seat`, if specified) is eligible — a wildcard
+    /// `role: None` grant never bypasses `roles_allowed`.
+    pub fn matching_grant_for_seat(
+        &self,
+        seat: &str,
+        requires_role_bypass: bool,
+    ) -> Option<&mv_state::grant_store::Grant> {
+        self.matching_grants.iter().find(|grant| {
+            grant
+                .seat
+                .as_deref()
+                .is_none_or(|required| required == seat)
+                && (!requires_role_bypass || grant.role.is_some())
+        })
+    }
+
+    /// Build selector rules from this view:
+    /// - `roles_allowed` bypass is enabled ONLY for seats covered by an active
+    ///   grant that explicitly names the dispatched role.
+    /// - When ordinary capacity failed (`!ordinary_capacity_ok`) and every
+    ///   matching grant names a required `--seat`, seat selection is
+    ///   restricted to those targeted seats.
+    pub fn selector_rules(&self, ordinary_capacity_ok: bool) -> selector::GrantSelectorRules {
+        let mut bypass_roles_allowed_any_seat = false;
+        let mut bypass_roles_allowed_seats = std::collections::BTreeSet::new();
+        for grant in &self.matching_grants {
+            if grant.role.is_some() {
+                match &grant.seat {
+                    None => bypass_roles_allowed_any_seat = true,
+                    Some(seat) => {
+                        bypass_roles_allowed_seats.insert(seat.clone());
+                    }
+                }
+            }
+        }
+        let required_seats = if ordinary_capacity_ok
+            || self.matching_grants.is_empty()
+            || self.matching_grants.iter().any(|g| g.seat.is_none())
+        {
+            None
+        } else {
+            Some(
+                self.matching_grants
+                    .iter()
+                    .filter_map(|g| g.seat.clone())
+                    .collect(),
+            )
+        };
+        selector::GrantSelectorRules {
+            required_seats,
+            bypass_roles_allowed_any_seat,
+            bypass_roles_allowed_seats,
+        }
+    }
+}
+
+/// Project `state` at timestamp `now` into a [`GrantCapacityView`] for
+/// `(project, role)`.
+pub fn grant_capacity_view(
+    state: &mv_state::grant_store::GrantState,
+    project: &str,
+    role: &str,
+    now: i64,
+) -> GrantCapacityView {
+    let mut view = GrantCapacityView::default();
+    for grant in state.active_at(now) {
+        if grant.project != project {
+            view.other_project_remaining = view
+                .other_project_remaining
+                .saturating_add(grant.remaining_lanes);
+            let entry = view
+                .other_project_reserved
+                .entry(grant.project.clone())
+                .or_default();
+            *entry = entry.saturating_add(grant.remaining_lanes);
+        } else if grant
+            .role
+            .as_deref()
+            .is_none_or(|required| required == role)
+        {
+            view.matching_grants.push(grant.clone());
+        }
+    }
+    view.matching_grants.sort_by(|a, b| {
+        let rank = |g: &mv_state::grant_store::Grant| match (g.seat.is_some(), g.role.is_some()) {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => 3u8,
+        };
+        (rank(a), a.expires_at, &a.id).cmp(&(rank(b), b.expires_at, &b.id))
+    });
+    view
+}
+
+/// Result of checking fleet/project capacity against active operator grants at
+/// final admission for a concrete `(project, role, seat)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantCapacityDecision {
+    /// Admitted under ordinary fleet/project capacity (after counting other
+    /// projects' active reservations). No grant is consumed.
+    Ordinary,
+    /// Admitted with a matching active grant. `grant_id` must be consumed
+    /// atomically while the fleet lock is held. `bypassed_capacity` is `true`
+    /// when ordinary fleet/project capacity would have refused this dispatch.
+    Granted {
+        grant_id: String,
+        bypassed_capacity: bool,
+    },
+}
+
+fn check_ordinary_capacity_with_grants(
+    inputs: &FleetCapacityInputs,
+    view: &GrantCapacityView,
+) -> Result<(), DispatchError> {
+    let adjusted = view.adjust_capacity_for_ordinary(inputs);
+    match check_fleet_capacity(&adjusted) {
+        Ok(()) => Ok(()),
+        Err(DispatchError::FleetCapExceeded { cap, .. }) if view.other_project_remaining > 0 => {
+            Err(DispatchError::FleetCapExceededWithGrants {
+                running: inputs.fleet_open,
+                reserved: view.other_project_remaining,
+                cap,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Plan-time fleet/project capacity check aware of active operator grants.
+///
+/// Returns `Ok(true)` when ordinary capacity passes, `Ok(false)` when ordinary
+/// capacity failed but `view` has at least one active grant matching
+/// `(project, role)` (so seat selection must target a seat covered by it), or
+/// `Err(...)` when ordinary capacity failed and no matching grant exists.
+pub fn check_fleet_capacity_with_grants(
+    inputs: &FleetCapacityInputs,
+    view: &GrantCapacityView,
+) -> Result<bool, DispatchError> {
+    match check_ordinary_capacity_with_grants(inputs, view) {
+        Ok(()) => Ok(true),
+        Err(_) if !view.matching_grants.is_empty() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Final fleet-lock admission decision for a concrete `(project, role, seat)`.
+///
+/// - Ordinary dispatch counts `other_project_remaining` against
+///   `max_concurrent` and preserves other projects' floor gaps after
+///   subtracting reservations belonging to granted projects.
+/// - A matching active grant (matching `project`, optional `role`, optional
+///   `seat`, and — when `requires_role_bypass` is `true` — explicitly naming
+///   `role`) is selected for atomic consumption and allows bypassing fleet
+///   `max_concurrent`, project ceiling, and floor-borrowing refusals.
+/// - If `requires_role_bypass` is `true` and no active grant explicitly names
+///   `role` (and `seat`, if specified), admission is refused even when
+///   ordinary capacity is available.
+pub fn evaluate_final_admission_with_grants(
+    inputs: &FleetCapacityInputs,
+    view: &GrantCapacityView,
+    seat: &str,
+    requires_role_bypass: bool,
+) -> Result<GrantCapacityDecision, DispatchError> {
+    let ordinary = check_ordinary_capacity_with_grants(inputs, view);
+    if let Some(grant) = view.matching_grant_for_seat(seat, requires_role_bypass) {
+        return Ok(GrantCapacityDecision::Granted {
+            grant_id: grant.id.clone(),
+            bypassed_capacity: ordinary.is_err(),
+        });
+    }
+    if requires_role_bypass {
+        return Err(DispatchError::GrantRoleBypassMissing {
+            seat: seat.to_string(),
+        });
+    }
+    ordinary?;
+    Ok(GrantCapacityDecision::Ordinary)
+}
+
 /// Everything [`plan_dispatch`] needs about one dispatch request that
 /// does not come from a live store (concurrency, halt, routing log) —
 /// those are supplied separately so this struct stays plain data.
@@ -1036,6 +1263,27 @@ pub enum DispatchError {
     )]
     FleetCapExceeded { running: u32, cap: u32 },
 
+    /// Starting this batch would exceed `max_concurrent` once active operator
+    /// lane reservations held by other projects are counted as occupied.
+    #[error(
+        "workers {running}/{cap} (+ {reserved} reserved by active grants): {} effective slot(s) \
+         occupied and max_concurrent is {cap}; nothing was started",
+        running.saturating_add(*.reserved)
+    )]
+    FleetCapExceededWithGrants {
+        running: u32,
+        reserved: u32,
+        cap: u32,
+    },
+
+    /// The selected seat's `roles_allowed` does not include this role and no
+    /// active operator grant explicitly names both the role (and seat, if set).
+    #[error(
+        "dispatch refused: seat {seat:?} does not allow this role without an active operator \
+         grant explicitly naming the role"
+    )]
+    GrantRoleBypassMissing { seat: String },
+
     /// Starting this batch would exceed the project's own slot ceiling.
     #[error("project already has {open} agent(s) running and its ceiling is {ceiling}; nothing was started")]
     ProjectCeilingExceeded { open: u32, ceiling: u32 },
@@ -1100,6 +1348,7 @@ pub fn waited_note(waited_secs: f64) -> String {
 /// [`DispatchError::CapacityWaitTimedOut`] wrapping the refusal a
 /// synchronous `check_fleet_capacity` call would have raised, with how
 /// long was waited (card `20261122-b-4c82c5`).
+#[cfg(test)]
 fn wait_for_fleet_capacity(
     capacity: &mut dyn FnMut() -> FleetCapacityInputs,
     timeout: Option<f64>,
@@ -1108,10 +1357,32 @@ fn wait_for_fleet_capacity(
     sleeper: &mut dyn selector::Sleeper,
     on_wait: &mut dyn FnMut(&str),
 ) -> Result<f64, DispatchError> {
+    wait_for_fleet_capacity_with_grants(
+        capacity,
+        &|| GrantCapacityView::default(),
+        timeout,
+        already_waited,
+        poll_interval,
+        sleeper,
+        on_wait,
+    )
+    .map(|(waited, _, _)| waited)
+}
+
+fn wait_for_fleet_capacity_with_grants(
+    capacity: &mut dyn FnMut() -> FleetCapacityInputs,
+    grants: &dyn Fn() -> GrantCapacityView,
+    timeout: Option<f64>,
+    already_waited: f64,
+    poll_interval: f64,
+    sleeper: &mut dyn selector::Sleeper,
+    on_wait: &mut dyn FnMut(&str),
+) -> Result<(f64, bool, GrantCapacityView), DispatchError> {
     let mut waited = already_waited.max(0.0);
     loop {
-        match check_fleet_capacity(&capacity()) {
-            Ok(()) => return Ok(waited),
+        let view = grants();
+        match check_fleet_capacity_with_grants(&capacity(), &view) {
+            Ok(ordinary_ok) => return Ok((waited, ordinary_ok, view)),
             Err(err) => {
                 if let Some(timeout) = timeout {
                     if waited >= timeout {
@@ -1201,6 +1472,39 @@ pub fn plan_dispatch_with_quota(
     now: Instant,
     quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
 ) -> Result<Selection, DispatchError> {
+    plan_dispatch_with_quota_and_grants(
+        req,
+        routing,
+        accounts,
+        budget,
+        capacity,
+        chain_source,
+        halt,
+        breaker,
+        sleeper,
+        now,
+        quota,
+        &|| GrantCapacityView::default(),
+    )
+}
+
+/// Dispatch account selection with fresh passive quota evidence and active
+/// operator lane grant awareness on each attempt.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_dispatch_with_quota_and_grants(
+    req: &DispatchRequest,
+    routing: &dyn RoutingLookup,
+    accounts: &dyn AccountLookup,
+    budget: &dyn ReviewBudget,
+    capacity: &mut dyn FnMut() -> FleetCapacityInputs,
+    chain_source: &mut dyn FnMut() -> Vec<Seat>,
+    halt: &dyn HaltQuery,
+    breaker: &dyn BreakerQuery,
+    sleeper: &mut dyn selector::Sleeper,
+    now: Instant,
+    quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
+    grants: &dyn Fn() -> GrantCapacityView,
+) -> Result<Selection, DispatchError> {
     check_halt(
         halt,
         HaltCheck {
@@ -1217,9 +1521,10 @@ pub fn plan_dispatch_with_quota(
     // exemption below (`dispatch.py`'s `plan`: `False` is passed for
     // dry-run) — it plans and renders only, so it always takes the
     // no-wait path regardless of `--wait-for-seat`.
-    let waited = if req.wait_for_capacity && !req.dry_run {
-        wait_for_fleet_capacity(
+    let (waited, ordinary_capacity_ok, grant_view) = if req.wait_for_capacity && !req.dry_run {
+        wait_for_fleet_capacity_with_grants(
             capacity,
+            grants,
             req.capacity_timeout,
             req.already_waited,
             selector::DEFAULT_POLL_INTERVAL_SECS,
@@ -1227,8 +1532,9 @@ pub fn plan_dispatch_with_quota(
             &mut |_msg: &str| {},
         )?
     } else {
-        check_fleet_capacity(&capacity())?;
-        req.already_waited
+        let view = grants();
+        let ordinary_ok = check_fleet_capacity_with_grants(&capacity(), &view)?;
+        (req.already_waited, ordinary_ok, view)
     };
     check_reviewer_preconditions(
         req.role,
@@ -1254,6 +1560,9 @@ pub fn plan_dispatch_with_quota(
     let preference =
         selector::resolve_preference(&resolved_dispatch_prefer, &resolved_fleet_prefer);
     let active_preference = (!preference.is_empty()).then_some(&preference);
+
+    let grant_rules = grant_view.selector_rules(ordinary_capacity_ok);
+    let active_grant_rules = (!grant_rules.is_empty()).then_some(&grant_rules);
 
     let floors = QuotaFloors {
         reviewer_min_quota_percent: if req.role == req.reviewer_role {
@@ -1291,7 +1600,7 @@ pub fn plan_dispatch_with_quota(
         // A timed-out seat wait reports the whole dispatch's wait (card
         // `20261123-b-853616`), not only the seat-level part of it — the
         // same budget [`DispatchError::CapacityWaitTimedOut`] counts.
-        selector::select_or_wait_with_quota_and_preference(
+        selector::select_or_wait_with_quota_preference_and_grants(
             &params,
             breaker,
             chain_source,
@@ -1299,6 +1608,7 @@ pub fn plan_dispatch_with_quota(
             Instant::now,
             quota,
             active_preference,
+            active_grant_rules,
         )
         .map_err(|err| match err {
             WaitError::TimedOut { error, waited_secs } => {
@@ -1310,13 +1620,14 @@ pub fn plan_dispatch_with_quota(
             other => DispatchError::Wait(other),
         })
     } else {
-        Ok(selector::select_with_quota_and_preference(
+        Ok(selector::select_with_quota_preference_and_grants(
             req.chain,
             &params,
             breaker,
             now,
             quota().as_ref(),
             active_preference,
+            active_grant_rules,
         )?)
     }
 }
@@ -3227,5 +3538,469 @@ mod tests {
         // Cycles terminate safely.
         let cyc = resolve_reviewing_lane("example", cyc_a, &routing);
         assert_eq!(cyc.chain, vec![cyc_a.to_string(), cyc_b.to_string()]);
+    }
+
+    // --- operator lane grant cap math and admission ---
+
+    fn active_grant(
+        id: &str,
+        project: &str,
+        remaining: u32,
+        expires_at: i64,
+        seat: Option<&str>,
+        role: Option<&str>,
+    ) -> mv_state::grant_store::Grant {
+        mv_state::grant_store::Grant {
+            id: id.into(),
+            project: project.into(),
+            total_lanes: remaining,
+            consumed_lanes: 0,
+            remaining_lanes: remaining,
+            released_unused: 0,
+            created_at: 10,
+            expires_at,
+            finished_at: None,
+            seat: seat.map(str::to_string),
+            role: role.map(str::to_string),
+            operator: "operator".into(),
+            reason: "capacity grant".into(),
+            status: mv_state::grant_store::GrantStatus::Active,
+            notice: Default::default(),
+        }
+    }
+
+    fn grant_state_with(
+        grants: Vec<mv_state::grant_store::Grant>,
+    ) -> mv_state::grant_store::GrantState {
+        let mut state = mv_state::grant_store::GrantState::default();
+        for grant in grants {
+            state.active.insert(grant.id.clone(), grant);
+        }
+        state
+    }
+
+    #[test]
+    fn other_project_reservation_blocks_ordinary_work_for_last_lane_until_expiry() {
+        let state = grant_state_with(vec![active_grant(
+            "grant-b",
+            "project-b",
+            1,
+            100,
+            None,
+            None,
+        )]);
+        let inputs = FleetCapacityInputs {
+            max_concurrent: 4,
+            fleet_open: 3,
+            project_open: 0,
+            project_min_slots: 0,
+            project_max_slots: None,
+            other_floor_gaps: vec![],
+            batch_count: 1,
+        };
+
+        // Active grant at t=50 reserves the 4th lane: ordinary work for
+        // project-a is refused even though only 3 workers are live.
+        let view = grant_capacity_view(&state, "project-a", "builder", 50);
+        assert_eq!(view.other_project_remaining, 1);
+        let err =
+            evaluate_final_admission_with_grants(&inputs, &view, "seat-a", false).unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::FleetCapExceededWithGrants {
+                running: 3,
+                reserved: 1,
+                cap: 4
+            }
+        ));
+        assert!(err
+            .to_string()
+            .contains("workers 3/4 (+ 1 reserved by active grants)"));
+
+        // At exact expiry (t=100), grant is no longer active and ordinary work passes.
+        let expired_view = grant_capacity_view(&state, "project-a", "builder", 100);
+        assert_eq!(expired_view.other_project_remaining, 0);
+        assert_eq!(
+            evaluate_final_admission_with_grants(&inputs, &expired_view, "seat-a", false).unwrap(),
+            GrantCapacityDecision::Ordinary
+        );
+    }
+
+    #[test]
+    fn grant_allows_max_concurrent_overage_while_blocking_other_projects() {
+        let state = grant_state_with(vec![active_grant(
+            "grant-over",
+            "project-a",
+            6,
+            200,
+            None,
+            None,
+        )]);
+        let full_inputs = FleetCapacityInputs {
+            max_concurrent: 4,
+            fleet_open: 4,
+            project_open: 2,
+            project_min_slots: 0,
+            project_max_slots: Some(2),
+            other_floor_gaps: vec![("project-b".into(), 1)],
+            batch_count: 1,
+        };
+
+        // Matching granted dispatch for project-a bypasses max_concurrent (4/4),
+        // project ceiling (2/2), and floor borrowing.
+        let view_a = grant_capacity_view(&state, "project-a", "builder", 50);
+        assert_eq!(
+            evaluate_final_admission_with_grants(&full_inputs, &view_a, "seat-a", false).unwrap(),
+            GrantCapacityDecision::Granted {
+                grant_id: "grant-over".into(),
+                bypassed_capacity: true,
+            }
+        );
+
+        // Even at 0 live workers, project-b is blocked by project-a's 6-lane over-cap reservation.
+        let empty_inputs = FleetCapacityInputs {
+            max_concurrent: 4,
+            fleet_open: 0,
+            project_open: 0,
+            project_min_slots: 1,
+            project_max_slots: None,
+            other_floor_gaps: vec![],
+            batch_count: 1,
+        };
+        let view_b = grant_capacity_view(&state, "project-b", "builder", 50);
+        let err = evaluate_final_admission_with_grants(&empty_inputs, &view_b, "seat-a", false)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DispatchError::FleetCapExceededWithGrants {
+                running: 0,
+                reserved: 6,
+                cap: 4
+            }
+        ));
+    }
+
+    #[test]
+    fn other_projects_preserve_floor_gaps_after_subtracting_granted_reservations() {
+        // max_concurrent = 4, live_open = 1 (project-a).
+        // project-b has min_slots=1 (gap=1, no grant).
+        // project-c has min_slots=1 (gap=1, active grant remaining=2).
+        let state = grant_state_with(vec![active_grant(
+            "grant-c",
+            "project-c",
+            2,
+            200,
+            None,
+            None,
+        )]);
+        let view_a = grant_capacity_view(&state, "project-a", "builder", 50);
+        let inputs = FleetCapacityInputs {
+            max_concurrent: 4,
+            fleet_open: 1,
+            project_open: 1,
+            project_min_slots: 0,
+            project_max_slots: None,
+            other_floor_gaps: vec![("project-b".into(), 1), ("project-c".into(), 1)],
+            batch_count: 1,
+        };
+        // effective_open = 1 + 2 = 3; batch 1 would leave free_after = 0,
+        // while project-b still needs its 1 floor slot (project-c's 1 floor
+        // gap is already covered by its 2-lane grant, not double-counted).
+        let err =
+            evaluate_final_admission_with_grants(&inputs, &view_a, "seat-a", false).unwrap_err();
+        match err {
+            DispatchError::ProjectFloorBorrowRefused {
+                free_after,
+                max_concurrent,
+                needed_elsewhere,
+                limiting,
+            } => {
+                assert_eq!(free_after, 0);
+                assert_eq!(max_concurrent, 4);
+                assert_eq!(needed_elsewhere, 1);
+                assert_eq!(limiting, vec![("project-b".into(), 1)]);
+            }
+            other => panic!("expected ProjectFloorBorrowRefused, got {other:?}"),
+        }
+
+        // If project-c has only 1 reserved lane (covering its own gap=1),
+        // then effective_open = 1 + 1 = 2, free_after = 4 - 3 = 1 >= 1 (for
+        // project-b), so project-a IS admitted without double-counting project-c.
+        let state_one = grant_state_with(vec![active_grant(
+            "grant-c1",
+            "project-c",
+            1,
+            200,
+            None,
+            None,
+        )]);
+        let view_a1 = grant_capacity_view(&state_one, "project-a", "builder", 50);
+        assert_eq!(
+            evaluate_final_admission_with_grants(&inputs, &view_a1, "seat-a", false).unwrap(),
+            GrantCapacityDecision::Ordinary
+        );
+    }
+
+    #[test]
+    fn project_ceiling_bypass_requires_a_matching_grant_role_and_seat() {
+        let state = grant_state_with(vec![active_grant(
+            "grant-b-seat2",
+            "project-a",
+            1,
+            200,
+            Some("seat-b"),
+            Some("builder"),
+        )]);
+        let ceiling_hit = FleetCapacityInputs {
+            max_concurrent: 8,
+            fleet_open: 1,
+            project_open: 1,
+            project_min_slots: 0,
+            project_max_slots: Some(1),
+            other_floor_gaps: vec![],
+            batch_count: 1,
+        };
+
+        // Different role on the same project does NOT bypass project ceiling.
+        let scout_view = grant_capacity_view(&state, "project-a", "scout", 50);
+        assert!(matches!(
+            evaluate_final_admission_with_grants(&ceiling_hit, &scout_view, "seat-b", false),
+            Err(DispatchError::ProjectCeilingExceeded {
+                open: 1,
+                ceiling: 1
+            })
+        ));
+
+        // Wrong seat on the same project/role does NOT bypass project ceiling.
+        let builder_view = grant_capacity_view(&state, "project-a", "builder", 50);
+        assert!(matches!(
+            evaluate_final_admission_with_grants(&ceiling_hit, &builder_view, "seat-a", false),
+            Err(DispatchError::ProjectCeilingExceeded {
+                open: 1,
+                ceiling: 1
+            })
+        ));
+
+        // Exact matching (project, role, seat) bypasses project ceiling.
+        assert_eq!(
+            evaluate_final_admission_with_grants(&ceiling_hit, &builder_view, "seat-b", false)
+                .unwrap(),
+            GrantCapacityDecision::Granted {
+                grant_id: "grant-b-seat2".into(),
+                bypassed_capacity: true,
+            }
+        );
+    }
+
+    #[test]
+    fn roles_allowed_bypass_requires_explicit_role_grant_and_prefers_most_specific() {
+        let wildcard_only = grant_state_with(vec![active_grant(
+            "grant-any",
+            "project-a",
+            2,
+            200,
+            None,
+            None,
+        )]);
+        let roomy = FleetCapacityInputs {
+            max_concurrent: 4,
+            fleet_open: 0,
+            project_open: 0,
+            project_min_slots: 0,
+            project_max_slots: None,
+            other_floor_gaps: vec![],
+            batch_count: 1,
+        };
+        let view_wild = grant_capacity_view(&wildcard_only, "project-a", "builder", 50);
+        // Wildcard grant (role=None) NEVER bypasses roles_allowed, even with free slots.
+        assert!(matches!(
+            evaluate_final_admission_with_grants(&roomy, &view_wild, "seat-a", true),
+            Err(DispatchError::GrantRoleBypassMissing { .. })
+        ));
+
+        // When both wildcard and explicit role+seat grant exist, the explicit
+        // grant is selected first and authorizes the roles_allowed bypass.
+        let both = grant_state_with(vec![
+            active_grant("grant-wild", "project-a", 1, 150, None, None),
+            active_grant(
+                "grant-explicit-late",
+                "project-a",
+                1,
+                300,
+                Some("seat-a"),
+                Some("builder"),
+            ),
+            active_grant(
+                "grant-explicit-soon",
+                "project-a",
+                1,
+                180,
+                Some("seat-a"),
+                Some("builder"),
+            ),
+        ]);
+        let view_both = grant_capacity_view(&both, "project-a", "builder", 50);
+        assert_eq!(
+            evaluate_final_admission_with_grants(&roomy, &view_both, "seat-a", true).unwrap(),
+            GrantCapacityDecision::Granted {
+                grant_id: "grant-explicit-soon".into(),
+                bypassed_capacity: false,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_dispatch_with_grants_targets_granted_seat_and_preserves_halt_and_seat_safety() {
+        let mut seat_a = plain_seat("seat-a");
+        let mut seat_b = plain_seat("seat-b");
+        seat_b.roles_allowed = Some(vec!["scout".into()]);
+        let chain = [seat_a.clone(), seat_b.clone()];
+        let accounts = fake_accounts();
+        let routing = FakeRouting {
+            entries: HashMap::new(),
+        };
+        let budget = FakeBudget(0);
+        let req = DispatchRequest {
+            role: "builder",
+            reviewer_role: "critic",
+            nexus_role: "nexus",
+            project: "project-a",
+            task_id: "20261206-builder-111111",
+            task_len_chars: 10,
+            reviewing: &[],
+            explicit_exclude_vendor: &[],
+            dispatch_prefer: &[],
+            fleet_prefer: &[],
+            chain: &chain,
+            policy: FallbackPolicy::Warn,
+            review_policy: ReviewPolicy::default(),
+            fleet_min_quota_percent: Some(10.0),
+            wait_for_capacity: false,
+            capacity_timeout: None,
+            already_waited: 0.0,
+            force: false,
+            dry_run: false,
+            quota_park: None,
+        };
+        let state = grant_state_with(vec![active_grant(
+            "grant-seat-b",
+            "project-a",
+            1,
+            200,
+            Some("seat-b"),
+            Some("builder"),
+        )]);
+        let view = grant_capacity_view(&state, "project-a", "builder", 50);
+
+        // Fleet is full (4/4), but matching grant targets seat-b and explicitly
+        // names builder: seat-a is skipped and seat-b is selected.
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let sel = plan_dispatch_with_quota_and_grants(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut full_capacity,
+            &mut || chain.to_vec(),
+            &FakeHalt(Ok(None)),
+            &AlwaysOpenBreaker,
+            &mut sleeper,
+            Instant::now(),
+            &|| None,
+            &|| view.clone(),
+        )
+        .unwrap();
+        assert_eq!(sel.seat.name, "seat-b");
+
+        // Fleet halt still refuses even with an active grant.
+        let halted = FakeHalt(Ok(Some(FleetHalt {
+            reason: "maintenance".into(),
+            since: None,
+        })));
+        let err = plan_dispatch_with_quota_and_grants(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut full_capacity,
+            &mut || chain.to_vec(),
+            &halted,
+            &AlwaysOpenBreaker,
+            &mut sleeper,
+            Instant::now(),
+            &|| None,
+            &|| view.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DispatchError::FleetHaltActive { .. }));
+
+        // With grants absent (the fail-open fallback when grant-state.json is
+        // unreadable), ordinary caps still refuse a full fleet and a roomy
+        // fleet proceeds on seat-a without bypassing seat-b's roles_allowed.
+        let err = plan_dispatch_with_quota_and_grants(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut full_capacity,
+            &mut || chain.to_vec(),
+            &FakeHalt(Ok(None)),
+            &AlwaysOpenBreaker,
+            &mut sleeper,
+            Instant::now(),
+            &|| None,
+            &|| GrantCapacityView::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DispatchError::FleetCapExceeded { .. }));
+        let mut roomy_capacity = || FleetCapacityInputs {
+            max_concurrent: 4,
+            fleet_open: 0,
+            project_open: 0,
+            project_min_slots: 0,
+            project_max_slots: None,
+            other_floor_gaps: vec![],
+            batch_count: 1,
+        };
+        let ordinary_sel = plan_dispatch_with_quota_and_grants(
+            &req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut roomy_capacity,
+            &mut || chain.to_vec(),
+            &FakeHalt(Ok(None)),
+            &AlwaysOpenBreaker,
+            &mut sleeper,
+            Instant::now(),
+            &|| None,
+            &|| GrantCapacityView::default(),
+        )
+        .unwrap();
+        assert_eq!(ordinary_sel.seat.name, "seat-a");
+
+        // If seat-b is draining (below quota floor), grant does NOT override
+        // seat safety and does NOT fall back to non-granted seat-a.
+        seat_b.quota_primary_percent = Some(5.0);
+        seat_a.quota_primary_percent = Some(90.0);
+        let draining_chain = [seat_a, seat_b];
+        let mut draining_req = req.clone();
+        draining_req.chain = &draining_chain;
+        let err = plan_dispatch_with_quota_and_grants(
+            &draining_req,
+            &routing,
+            &accounts,
+            &budget,
+            &mut full_capacity,
+            &mut || draining_chain.to_vec(),
+            &FakeHalt(Ok(None)),
+            &AlwaysOpenBreaker,
+            &mut sleeper,
+            Instant::now(),
+            &|| None,
+            &|| view.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DispatchError::ChainExhausted(_)));
     }
 }

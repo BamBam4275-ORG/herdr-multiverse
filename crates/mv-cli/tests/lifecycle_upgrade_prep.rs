@@ -229,8 +229,8 @@ if [ "${{1:-}}" = "agent" ] && [ "${{2:-}}" = "prompt" ]; then
   if [ -f "$MANIFEST" ]; then
     MANIFEST_EXISTS=1
   fi
-  python3 - "$STATE" "$AGENT" "$WRAP_LIST" "$LOG" "$HALT_EXISTS" "$HALT_PREFIX" "$MANIFEST_EXISTS" <<'PY'
-import json, os, sys
+  python3 - "$STATE" "$AGENT" "$WRAP_LIST" "$LOG" "$HALT_EXISTS" "$HALT_PREFIX" "$MANIFEST_EXISTS" "$@" <<'PY'
+import json, os, subprocess, sys
 
 state_path, agent_name, wrap_list_path, log_path, h_ex, h_pre, m_ex = sys.argv[1:8]
 with open(state_path, "r", encoding="utf-8") as fh:
@@ -257,6 +257,29 @@ with open(wrap_list_path, "r", encoding="utf-8") as fh:
 if cwd and os.path.realpath(cwd) in wrap_dirs:
     mv_dir = os.path.join(cwd, ".multiverse")
     os.makedirs(mv_dir, exist_ok=True)
+    scenario = os.environ.get("MV_PROD_SCENARIO")
+    if scenario:
+        prompt_args = sys.argv[8:]
+        prompt = prompt_args[4] if prompt_args[2] == "--" else prompt_args[3]
+        with open(os.environ["MV_PROD_PROMPTS"], "a") as prompts:
+            prompts.write(json.dumps(dict(cwd=cwd, prompt=prompt)) + "\n")
+        with open(os.environ["MV_PROD_MANIFEST"]) as manifest_file:
+            current = json.load(manifest_file)
+        project = next(p for p in current["projects"] if os.path.realpath(p["path"]) == os.path.realpath(cwd))
+        if project["prod_stop"]["requested"] and scenario != "missing":
+            receipt = dict(attempt=current["created_at"], backup_verified=False, stopped=False)
+            command = os.environ["MV_PROD_COMMAND"]
+            if subprocess.run([command, "backup"]).returncode == 0:
+                receipt["backup_verified"] = True
+                receipt_path = os.path.join(mv_dir, "upgrade-prod-result.json")
+                with open(receipt_path, "w") as report:
+                    json.dump(receipt, report)
+                if scenario != "destructive":
+                    receipt["stopped"] = subprocess.run([command, "compose", "down"]).returncode == 0
+            if scenario == "stale":
+                receipt["attempt"] = "previous-attempt"
+            with open(os.path.join(mv_dir, "upgrade-prod-result.json"), "w") as report:
+                json.dump(receipt, report)
     with open(os.path.join(mv_dir, "PASSDOWN.md"), "w", encoding="utf-8") as fh:
         fh.write("## STATE\nWrapped cleanly.\n")
     with open(os.path.join(mv_dir, "passdown.state"), "w", encoding="utf-8") as fh:
@@ -1937,4 +1960,185 @@ fn ordinary_activity_nudge_still_refuses_unrelated_halt_without_waking_nexus() {
     assert_code(&output, 1);
     assert!(stderr(&output).contains("activity nudge refused"));
     assert!(!events.exists());
+}
+
+/// Exercise the backup/compose boundary through fake commands only. The fake
+/// Nexus deliberately writes wrapped even on failure, testing the independent
+/// receipt gate rather than relying on prompt compliance for readiness.
+#[test]
+fn upgrade_prod_backup_failure_falsifier_and_destructive_compose_refusal() {
+    for scenario in [
+        "backup-fails",
+        "destructive",
+        "compose-fails",
+        "missing",
+        "stale",
+    ] {
+        let sandbox = Sandbox::new();
+        configure_fleet(&sandbox, &[]);
+        assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+        let output = run_production_prep(&sandbox, scenario);
+        assert_code(&output, 1);
+        assert!(!stdout(&output).contains("Safe to shut down"));
+        assert!(workspace_is_open(&sandbox, "sandbox"));
+        assert!(halt_file(&sandbox).exists());
+        let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+        assert_eq!(manifest.state, ManifestState::Failed);
+        assert!(manifest.projects[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .contains("production stop"));
+        assert!(manifest.projects[0].prod_stop.requested);
+        assert!(!manifest.projects[0].prod_stop.stopped);
+        let commands = fs::read_to_string(sandbox.root.join("production.log")).unwrap_or_default();
+        assert!(!commands.contains("-v"), "{commands}");
+        if matches!(scenario, "backup-fails" | "destructive") {
+            assert_eq!(commands, "backup\n", "{scenario}");
+        }
+        // A new attempt must prompt again rather than accepting the fake's
+        // wrapped sidecar or any stale receipt left above.
+        let retry = run_production_prep(&sandbox, "success");
+        assert_code(&retry, 0);
+        assert!(stdout(&retry).contains("Safe to shut down"));
+    }
+}
+
+fn run_production_prep(sandbox: &Sandbox, scenario: &str) -> Output {
+    fs::write(
+        sandbox.project.join(manifest_store::PROD_STOP_REQUEST_FILE),
+        if scenario == "default" {
+            r#"{"requested":false}"#
+        } else {
+            r#"{"requested":true}"#
+        },
+    )
+    .unwrap();
+    let command = sandbox.root.join("production-command.sh");
+    fs::write(&command, r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$MV_PROD_COMMAND_LOG"
+if [ "$1" = "backup" ] && [ "$MV_PROD_SCENARIO" = "backup-fails" ]; then exit 1; fi
+if [ "$1" = "compose" ]; then
+  [ "$2" = "down" ] && [ "$#" -eq 2 ] || exit 99
+  [ "$MV_PROD_SCENARIO" != "compose-fails" ] || exit 1
+  python3 -c 'import json, os; assert json.load(open(os.environ["MV_PROD_RECEIPT"]))["backup_verified"]'
+fi
+"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let wrapper = write_observing_herdr_wrapper(
+        sandbox,
+        "production-herdr.sh",
+        &sandbox.root.join("production-events.log"),
+        &[sandbox.project.as_path()],
+    );
+    sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env_remove("HERDR_PANE_ID")
+        .env_remove("HERDR_SOCKET_PATH")
+        .env("HERDR_BIN_PATH", wrapper)
+        .env("MV_PROD_SCENARIO", scenario)
+        .env("MV_PROD_COMMAND", command)
+        .env("MV_PROD_COMMAND_LOG", sandbox.root.join("production.log"))
+        .env(
+            "MV_PROD_PROMPTS",
+            sandbox.root.join("production-prompts.jsonl"),
+        )
+        .env(
+            "MV_PROD_MANIFEST",
+            manifest_store::manifest_path(&state_dir(sandbox)),
+        )
+        .env(
+            "MV_PROD_RECEIPT",
+            sandbox.project.join(manifest_store::PROD_STOP_RECEIPT_FILE),
+        )
+        .args(["upgrade-prep", "sandbox", "--timeout", "1"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn upgrade_prod_opt_in_records_backup_before_down_and_survives_prep_retry() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    assert_code(&run_production_prep(&sandbox, "success"), 0);
+    let commands = fs::read_to_string(sandbox.root.join("production.log")).unwrap();
+    assert_eq!(commands, "backup\ncompose down\n");
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    let stop = manifest.projects[0].prod_stop;
+    assert!(stop.requested && stop.backup_verified && stop.stopped);
+    let prompts = fs::read_to_string(sandbox.root.join("production-prompts.jsonl")).unwrap();
+    let prompt: Value = serde_json::from_str(prompts.lines().next().unwrap()).unwrap();
+    let text = prompt["prompt"].as_str().unwrap();
+    assert!(text.contains("explicitly opted in"));
+    assert!(text.find("atomically record").unwrap() < text.find("`compose down`").unwrap());
+    assert!(!text.contains("compose down -v"));
+    assert_code(&run_production_prep(&sandbox, "success"), 0);
+    let retried = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(retried.projects[0].prod_stop, stop);
+    assert_eq!(
+        fs::read_to_string(sandbox.root.join("production.log")).unwrap(),
+        commands
+    );
+
+    // Bare up renders from canonical stopped flags even if the local copy
+    // predates the stop receipt. Only the recorded stack receives restart.
+    let log = mv_state::activity::ProjectLog::open("sandbox", &sandbox.project);
+    mv_state::activity::send_message(
+        &log,
+        "late-mail",
+        "example",
+        "sandbox",
+        "Mail after prep",
+        false,
+        None,
+        true,
+        &str::to_string,
+    )
+    .unwrap();
+    let (wrapper, _, _) = write_resume_wrapper(&sandbox, &[sandbox.project.as_path()]);
+    assert_code(
+        &cli_with_herdr(&sandbox, &wrapper, &["up", "--timeout", "1"]),
+        0,
+    );
+    let recovery: Value = serde_json::from_slice(
+        &fs::read(
+            sandbox
+                .project
+                .join(mv_engine::nexus_seed::UPGRADE_RECOVERY_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovery["prod_stop"]["stopped"], true);
+    assert_eq!(
+        recovery["pending_mail"],
+        serde_json::to_value(manifest.projects[0].pending_mail).unwrap()
+    );
+}
+
+#[test]
+fn upgrade_prod_default_project_receives_no_stop_instruction() {
+    let sandbox = Sandbox::new();
+    configure_fleet(&sandbox, &[]);
+    assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
+    assert_code(&run_production_prep(&sandbox, "default"), 0);
+    assert!(!sandbox.root.join("production.log").exists());
+    let prompts = fs::read_to_string(sandbox.root.join("production-prompts.jsonl")).unwrap();
+    let prompt: Value = serde_json::from_str(prompts.lines().next().unwrap()).unwrap();
+    assert!(prompt["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Leave production stacks running"));
+    assert!(!prompt["prompt"].as_str().unwrap().contains("compose down"));
+    let manifest = manifest_store::load(&state_dir(&sandbox)).unwrap().unwrap();
+    assert_eq!(
+        manifest.projects[0].prod_stop,
+        manifest_store::ProdStopState::default()
+    );
 }

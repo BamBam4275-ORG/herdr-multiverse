@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.30`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.31`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -40,7 +40,7 @@ What is on this tree today:
 - Seven crates (`mv-core`, `mv-config`, `mv-herdr`, `mv-state`,
   `mv-engine`, `mv-board`, `mv-cli`) and a `multiverse` binary, all with
   real implementations — none of the seven is a module-list stub.
-- Clap parsing for 32 top-level subcommands, exit codes 0/1/2/3, and `--yes`
+- Clap parsing for 35 top-level subcommands, exit codes 0/1/2/3, and `--yes`
   authorization on `dispatch` / `council`.
 - Crate unit/integration tests and verification commands, with current
   passing counts recorded in [`docs/install.md`](docs/install.md#verification-and-troubleshooting).
@@ -89,7 +89,8 @@ What is on this tree today:
   embedded prompts/skills, Nexus seeds, config loading and validation,
   comment-preserving config edits, a one-shot role-key config migrator, a
   fleet halt/sweep maintenance tick, an effective review-policy
-  inspector, and the conformance harness itself.
+  inspector, a read-only `status --json` fleet feed, and the conformance
+  harness itself.
 
 What is real but short of full Python parity, specifically:
 
@@ -121,9 +122,12 @@ What is real but short of full Python parity, specifically:
   degrade/fallback policy, the printed plan) is real and
   conformance-tested too. `--into` lane adoption, a bounded
   `lane_setup` timeout, and real breaker trial claims are all wired now;
-  the remaining scope cuts are agent-name minting's 32-char/blake2
-  budget (not ported byte-for-byte) and a partial task-id collision
-  rebind (`crates/mv-cli/src/commands/dispatch.rs`). Landing a dispatch's
+  agent names use the shared 32-char naming budget, and task-id collision
+  rebind handles both branch/task-dir collisions (with predecessor
+  supersede) and `--into` / `--from-revise` failed-to-start leftovers by
+  minting a `-N` suffix. The remaining scope cut is Python's
+  race-narrowing second dirty check immediately before closing a
+  superseded predecessor pane (`crates/mv-cli/src/commands/dispatch.rs`). Landing a dispatch's
   first prompt now confirms the brief was actually submitted, not just
   pasted: `confirm_submitted` treats a `Working` agent as landed only
   when the brief is no longer in the pane's own composer region

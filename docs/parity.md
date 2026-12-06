@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 32 (`config`, `down`, `import-python`, `onboard`, and `up` are Rust-only). Counts exclude clap's generated `help` command. Nested leaves match one-for-one except `config migrate`.
+Python top-level subcommands: 27. Rust top-level subcommands: 35 (`config`, `down`, `import-python`, `onboard`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `backlog retitle`, `config migrate`, `timer install`, `timer status`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -38,6 +38,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 32 (`config`, `dow
 | `accounts limit` | yes | yes |
 | `accounts prefer` | yes | yes |
 | `accounts reset` | yes | yes |
+| `accounts statusline` | — | yes (Rust-only) |
 | `accounts trip` | yes | yes |
 | `accounts usage` | yes | yes |
 | `activity` | yes | yes |
@@ -91,10 +92,16 @@ Python top-level subcommands: 27. Rust top-level subcommands: 32 (`config`, `dow
 | `seat` | yes | yes |
 | `seat show` | yes | yes |
 | `start` | yes | yes |
+| `status` | — | yes (Rust-only) |
 | `stop` | yes | yes |
 | `sweep` | yes | yes |
 | `tasks` | yes | yes |
+| `timer` | — | yes (Rust-only) |
+| `timer install` | — | yes (Rust-only) |
+| `timer status` | — | yes (Rust-only) |
+| `timer uninstall` | — | yes (Rust-only) |
 | `up` | — | yes (Rust-only) |
+| `upgrade-prep` | — | yes (Rust-only) |
 | `workers` | yes | yes |
 | `worktrees` | yes | yes |
 | `config` | — | yes (Rust-only) |
@@ -161,6 +168,21 @@ Rust about: Reset a pool breaker
 | `pool` | required | required |
 
 No flags besides global `--config` / `--help`.
+
+### `accounts statusline`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Install or remove a claude seat's usage statusLine
+
+No positionals. Requires one of `--install` or `--uninstall` (hidden internal `--emit` / `--state-dir` flags are written by `--install` for Claude Code to invoke, not user-facing).
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--install` | ACCOUNT | Set statusLine in the seat's settings.json to report its usage |
+| `--uninstall` | ACCOUNT | Remove the usage statusLine from the seat's settings.json |
+| `--dry-run` | flag | Print the settings.json diff; write nothing |
+| `--force` | flag | Replace or remove a statusLine Multiverse did not write |
 
 ### `accounts trip`
 
@@ -247,7 +269,7 @@ Rust about: Close a message thread
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
-| `--reason` | VAL, required | TEXT | Python required; Rust optional (defaults to `closed`). |
+| `--reason` | VAL, required | TEXT, required |  |
 
 ### `activity inbox`
 
@@ -320,7 +342,7 @@ Rust about: Update card progress
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--note` | VAL | TEXT |  |
-| `--phase` | VAL, required {finding, wait, working} | PHASE | Python required with choices working/finding/wait; Rust optional (defaults to working). |
+| `--phase` | VAL, required {finding, wait, working} | PHASE, required {working, finding, wait} |  |
 
 ### `add`
 
@@ -347,9 +369,7 @@ Rust about: Add a backlog card
 
 | Positional | Python | Rust |
 |---|---|---|
-| `title` | required, nargs=+ | required |
-
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+| `title` | required, nargs=+ | required, variadic (`<title>...`) |
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -367,7 +387,7 @@ Rust about: Annotate a backlog card
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -381,7 +401,7 @@ Rust about: Record an answer
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -393,9 +413,7 @@ Rust about: Record a question for the operator
 
 | Positional | Python | Rust |
 |---|---|---|
-| `question` | required, nargs=+ | required |
-
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+| `question` | required, nargs=+ | required, variadic (`<question>...`) |
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -414,7 +432,7 @@ Rust about: Complete a backlog card
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -442,12 +460,12 @@ Rust about: Mark a card as asked
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--option` | repeat TEXT | repeat TEXT |  |
-| `--recommend` | N, required | N | Python required 1-based int; Rust optional string parsed as a 1-based index at runtime. |
+| `--recommend` | N, required | N, required | Required integer on both sides (Rust parses `i64` in clap and validates 1-based range in handler). |
 
 ### `backlog reopen`
 
@@ -457,7 +475,7 @@ Rust about: Reopen a backlog card
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 No flags besides global `--config` / `--help`.
 
@@ -469,7 +487,7 @@ Rust about: Change card priority
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -494,7 +512,7 @@ Rust about: Show a backlog card
 |---|---|---|
 | `item` | required, nargs=+ | required |
 
-Python's cwd-scoped backlog writes take `nargs='+'` on the item/title positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single positional.
+Python's cwd-scoped backlog writes take `nargs='+'` on the item positional so a mistaken project-name token is explained in-handler rather than as argparse surplus. Rust takes a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens still reach the in-handler refusal.
 
 No flags besides global `--config` / `--help`.
 
@@ -638,6 +656,7 @@ Rust about: Halt dispatch, ask each project's Nexus to wrap, then close its work
 | `--reason` | TEXT, default `operator requested` | Reason recorded on the halt |
 | `--timeout` | SECONDS, default `1800` | Seconds to wait for each project to wrap (`0` means forever) |
 | `--dry-run` | flag | Show the plan without performing the operation |
+| `--for-upgrade` | flag | Prepare the fleet for a host or binary upgrade (alias for `multiverse upgrade-prep`) |
 
 ### `halt`
 
@@ -679,13 +698,13 @@ Rust about: Inspect project context
 
 | Positional | Python | Rust |
 |---|---|---|
-| `paths` | required, nargs=+ | optional, variadic |
+| `paths` | required, nargs=+ | required, variadic |
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--lines` | START:END | START:END | Parser accepts START:END, N, and N-M. |
 | `--match` | TEXT | TEXT |  |
-| `--reason` | VAL, required | TEXT | Python required; Rust optional (empty default). |
+| `--reason` | VAL, required | TEXT, required |  |
 
 ### `new`
 
@@ -837,6 +856,20 @@ keeps the configured-projects listing and adds a one-line hint.
 | `--dashboard` | flag | flag |  |
 | `--reseed` | flag | flag |  |
 
+### `status`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Print the read-only, versioned fleet status feed (v1: --json only)
+
+No positionals. Plain `status` without `--json` exits 1 (no text view yet).
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--json` | flag | Emit machine-readable JSON |
+
+Emits one line of schema v1 JSON (`schema_version: 1`, `kind: "multiverse.status"`, `generated_at`, `producer`, `fleet`, `seats`, `projects`) from typed structs (`crates/mv-cli/src/commands/status.rs`; schema in [`docs/proposals/status-feed.md`](proposals/status-feed.md)). Read-only: never reconciles, stamps `orchestrator-pass`, runs usage providers, spawns `grok`, touches the Claude token cache, or reads pane text. When Herdr is unreachable (`producer.herdr_ok: false`), every Herdr-derived field is `null`, never `0`. `blocked[]` (slice 2) is not emitted yet.
+
 ### `stop`
 
 Rust about: Stop project sessions
@@ -886,6 +919,43 @@ Rust about: Inspect or update project tasks
 | `--task` | TASK | TASK_ID |  |
 | `--yes` | flag | flag |  |
 
+### `timer`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Opt-in host timer (launchd or systemd --user) that runs `sweep --tick` outside any Nexus
+
+No flags besides global `--config` / `--help`.
+
+### `timer install`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Write and load the host timer; --dry-run prints the files and commands and writes nothing
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--interval-minutes` | N (1–1440, default `60`) | Minutes between ticks, 1-1440 |
+| `--dry-run` | flag | Show the plan without performing the operation |
+
+### `timer status`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Report whether the host timer is installed and loaded, and its last run
+
+No flags besides global `--config` / `--help`.
+
+### `timer uninstall`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Unload the host timer and remove exactly the files install wrote
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--dry-run` | flag | Show the plan without performing the operation |
+
 ### `up`
 
 Rust-only. Python has no matching subcommand.
@@ -900,6 +970,23 @@ Rust about: Start project Nexus sessions and clear a halt `down` set
 |---|---|---|
 | `--timeout` | SECONDS, default `1800` | Seconds to wait for each pending project's bring-up (`0` means forever) |
 | `--dry-run` | flag | Show the plan without performing the operation |
+
+### `upgrade-prep`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-resume manifest
+
+| Positional | Rust |
+|---|---|
+| `projects...` | optional, variadic (defaults to every configured project, including the hub) |
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--reason` | TEXT, default `operator requested` | Reason recorded on the halt |
+| `--timeout` | SECONDS, default `1800` | Seconds to wait for each project to wrap (`0` means forever) |
+| `--dry-run` | flag | Show the plan without performing the operation |
+| `--project` | repeat NAME | Project name to prepare; repeatable |
 
 ### `workers`
 
@@ -1017,13 +1104,13 @@ No remaining clap-surface gaps are carded. Board `--watch`/`--limit`/`--cards-pe
 
 Handlers already reject several of these at runtime; clap is looser than argparse.
 
-- `inspect --reason`, `activity close --reason`, and `activity update --phase` are required on Python and optional on Rust (`activity close` defaults the reason to `closed`; `activity update --phase` defaults to `working`; `inspect --reason` defaults to empty).
-- `backlog mark-asked --recommend` is required `int` on Python; Rust parses a string as a 1-based index in `commands::backlog` and errors if it is missing or non-numeric.
-- Cwd-scoped `backlog` writes (`add` / `done` / `reopen` / `annotate` / `reprioritize` / `show` / `ask` / `mark-asked` / `answer`) take `nargs='+'` on Python so a mistaken project-name token is explained in-handler. Rust takes a single positional.
-- `dispatch --column` is a closed, case-sensitive `{Explore, Execute, Review}` choice on both sides (`crates/mv-cli/src/args.rs:116`) — not free text as this page previously said; the accepted value is only looked up case-insensitively further downstream, as `column-{name}.md` (`crates/mv-engine/src/prompts.rs`).
+- `inspect --reason`, `activity close --reason`, and `activity update --phase` are required in clap on Rust, matching Python (`activity update --phase` also enforces `{working, finding, wait}` in clap, `crates/mv-cli/src/args.rs:335-345,647-651,701-710`).
+- `backlog mark-asked --recommend` is a required integer on both sides (`i64` in clap, `crates/mv-cli/src/args.rs:829-836`, with 1-based range checked in `commands::backlog`).
+- Cwd-scoped `backlog` writes: `backlog add` (`<title>...`), `backlog ask` (`<question>...`), and `backlog retitle` (`<item> <title>...`) accept multi-word variadic positionals (`num_args(1..)`, `crates/mv-cli/src/args.rs:716-718,780-784,792-794`). Single-card cwd-scoped commands (`done` / `reopen` / `annotate` / `reprioritize` / `show` / `mark-asked` / `answer`) take a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens (such as a leading project name) still reach the friendly in-handler refusal rather than a generic clap usage error.
+- `dispatch --column` is a closed, case-sensitive `{Explore, Execute, Review}` choice on both sides (`crates/mv-cli/src/args.rs:127`) — not free text as this page previously said; the accepted value is only looked up case-insensitively further downstream, as `column-{name}.md` (`crates/mv-engine/src/prompts.rs`).
 - Leftover host processes with cwd still inside a finished lane are report-only on both `--prune` and `tasks --reclaimable` (pid, command, cwd; operator ends them by hand). `sweep` reports the same class (`crates/mv-cli/src/commands/sweep.rs`'s `lane_process_notes`). Shared process-probe primitives live in `mv_engine::dockerreport` (`process_cwds`, `processes_under`, `protected`). `--reap` was removed (Mike's kill rule: never signal a pid found by a cwd scan).
 - `dispatch --role` / `backlog add --role` / `backlog ask --role`: Python argparse still lists the retired keys (and treats `orchestrator`/`council` as undispatchable on `dispatch`). Rust write surfaces accept current worker names only; unknown and retired names exit 3.
-- `notify --priority` is a closed, case-sensitive `{low, default, high, urgent}` choice on both sides (`crates/mv-cli/src/args.rs:242`) — not free text as this page previously said; Rust treats `urgent` as the bypass and every other value as normal (`commands::notify`).
+- `notify --priority` is a closed, case-sensitive `{low, default, high, urgent}` choice on both sides (`crates/mv-cli/src/args.rs:320`) — not free text as this page previously said; Rust treats `urgent` as the bypass and every other value as normal (`commands::notify`).
 - `backlog retitle <id> <title...>` is Rust-only. It updates a non-`done` card's title using existing `event=backlog` (`title=`) and `event=annotation` (`retitled from: <old>`) log records, so older readers continue folding the log unchanged.
 - `backlog add --source` / `backlog ask --source` widen only the source grammar to `[A-Za-z0-9][A-Za-z0-9._#-]{0,63}`. The routing-log codec splits on tabs and the first `=`, so `#` is stored literally with no quoting or format change and is covered by the existing CRC. Rust backlog history decoding accepts the same grammar and still accepts all old identifier sources and retired role names. This is an intentional divergence from frozen Python's identifier-only source validation; replay `backlog-source-reference` and `dispatch-read-only-input-pointers` against Rust only.
 - `config migrate` (`--dry-run`, `--backup`) is Rust-only. It rewrites retired role keys so an unmigrated Python `config.toml` can load.

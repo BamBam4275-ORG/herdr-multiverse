@@ -370,7 +370,7 @@ or an unknown project name).
 `.multiverse/passdown.state` is a one-line per-project sidecar, never
 parsed by the CLI beyond its exact text: `pending` (`down` asked this
 Nexus to wrap), `wrapped` (the Nexus wrote `.multiverse/PASSDOWN.md` and
-stopped its stack, or confirmed there is none), and `up` (the Nexus ran
+completed its wrap, leaving production running unless explicitly opted in), and `up` (the Nexus ran
 BRING-UP on the way back). `.multiverse/PASSDOWN.md` itself holds six
 prompt-enforced sections — `## STATE`, `## IN FLIGHT`, `## DECISIONS`,
 `## NEXT UP`, `## BRING-UP`, and `## GOTCHAS` — written and read by the
@@ -379,9 +379,10 @@ non-empty before accepting `wrapped`.
 
 The CLI never touches docker/compose, never commits or merges, and never
 force-closes a pane; the Nexus does the project-specific work — writing
-`PASSDOWN.md`, stopping its own remote stack with `compose down` (never
-`-v`) after a verified backup on the way down, and running `BRING-UP`'s
-checks on the way back up.
+`PASSDOWN.md`, leaving production running by default, and running `BRING-UP`'s
+checks on the way back up. A production stop requires explicit project opt-in
+and a recorded verified backup before `compose down` (never `-v` or any
+volume-removal option); only a stack recorded as stopped may be restarted.
 
 #### Upgrade prep (`multiverse upgrade-prep` / `multiverse down --for-upgrade`)
 
@@ -408,7 +409,8 @@ fleet for a host or binary upgrade using the durable lifecycle manifest at
    Ordinary `activity nudge` remains refused while halted. The prompt asks
    for one `Restart after upgrade:` annotation per unfinished card with a
    concrete next step, reusing identical notes, and a PASSDOWN with exact
-   BRING-UP checks. Production stacks remain running. Prep polls with a
+   BRING-UP checks. Production stacks remain running unless explicitly opted
+   in as described below. Prep polls with a
    live per-project progress view.
 4. Before closing each wrapped project, runs the existing `worktrees --rescue`
    sweep across every discovered lane to copy lane-only `.multiverse/`
@@ -428,6 +430,43 @@ fleet for a host or binary upgrade using the durable lifecycle manifest at
    retryable `failed` state with per-project failures and rescue reports,
    continues processing all other projects, never prints `Safe to shut down`,
    and exits `1`.
+
+Production stop is a per-project operator opt-in, not a config-wide default.
+Before prep, write `.multiverse/upgrade-prod-stop.json` in each selected
+project that should stop its own stack:
+
+```json
+{"requested": true}
+```
+
+Missing or `{"requested": false}` means leave production running. Invalid
+JSON, extra fields, or symlinks are refused before prep writes. The CLI does
+not execute backup or Compose commands. It supplies an opted-in Nexus with
+an attempt identifier and requires the Nexus to:
+
+1. Run and verify the project's backup.
+2. Atomically write `.multiverse/upgrade-prod-result.json` with the supplied
+   `attempt`, `backup_verified: true`, and `stopped: false` **before** stopping.
+3. Run only the project's `compose down`, never `-v` or a volume-removal
+   option. Refuse a destructive command rather than executing it.
+4. After successful down, atomically set `stopped: true`, record exact
+   startup/check commands in BRING-UP, then write `wrapped`.
+
+A failed backup or refused/failed compose command must leave `stopped: false`
+and must not confirm wrap. Even if a Nexus writes `wrapped`, a missing,
+stale, or unsuccessful receipt prevents workspace close and readiness,
+leaving the halt and failed manifest for retry. Each prompted retry retires
+old receipts. A confirmed stop is retained in the manifest across prep
+retries and is not repeated. Remove the request to opt out of future cycles;
+a recorded stop in an active cycle is retained for recovery.
+
+The manifest's `prod_stop` fields record `requested`, `backup_verified`, and
+`stopped`. Before resume seeds are rendered, the local recovery snapshot is
+refreshed from the manifest. Both home and project seeds restart production
+only when all three fields are true, overriding arbitrary PASSDOWN startup
+prose otherwise. Successful startup/checks precede `up`. Execution and the
+truth of the backup/stop receipt remain the Nexus's responsibility; the CLI
+validates the receipt's attempt and success flags, not the external stack.
 
 Exit codes stay in the standard `0`/`1`/`2`/`3` set (`0` ready or dry-run,
 `1` operational/prep failure or invalid `--timeout`, `2` CLI parse error,
@@ -477,7 +516,7 @@ replacement halt (even with the same reason and a different timestamp), is
 preserved and reported. The consumed manifest remains as a terminal record;
 later bare `up` uses ordinary fleet startup. Explicit `up PROJECT...` keeps
 its ordinary behavior and does not consume the upgrade manifest. Production
-stack stop/restart policy remains a follow-up slice.
+recovery still follows the recorded opt-in/verified-stop policy in its seed.
 
 ### Quota park
 

@@ -247,6 +247,69 @@ pub struct ProdStopState {
     pub stopped: bool,
 }
 
+/// Project-local operator opt-in. Missing means production stays running.
+pub const PROD_STOP_REQUEST_FILE: &str = ".multiverse/upgrade-prod-stop.json";
+
+/// Nexus-written backup/stop receipt for the current prep attempt.
+pub const PROD_STOP_RECEIPT_FILE: &str = ".multiverse/upgrade-prod-result.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProdStopRequest {
+    requested: bool,
+}
+
+/// Evidence reported by the Nexus, bound to one manifest preparation attempt.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProdStopReceipt {
+    /// Manifest creation timestamp supplied by the wrap prompt.
+    pub attempt: String,
+    /// True only after the backup was verified and recorded before stopping.
+    pub backup_verified: bool,
+    /// True only after a non-destructive compose down completed successfully.
+    pub stopped: bool,
+}
+
+fn read_prod_json<T: serde::de::DeserializeOwned>(
+    repository: &Path,
+    relative: &str,
+) -> io::Result<Option<T>> {
+    let reader = match open_regular(repository, Path::new(relative), "production stop record") {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    serde_json::from_reader(reader)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Read an explicit operator request without inferring it from PASSDOWN prose.
+pub fn prod_stop_requested(repository: &Path) -> io::Result<bool> {
+    Ok(
+        read_prod_json::<ProdStopRequest>(repository, PROD_STOP_REQUEST_FILE)?
+            .is_some_and(|request| request.requested),
+    )
+}
+
+/// Require a current, successful backup/stop receipt before claiming readiness.
+/// The CLI never runs project-specific backup or compose commands itself.
+pub fn confirmed_prod_stop(repository: &Path, attempt: &str) -> io::Result<ProdStopState> {
+    let receipt = read_prod_json::<ProdStopReceipt>(repository, PROD_STOP_RECEIPT_FILE)?
+        .ok_or_else(|| io::Error::other("missing production backup/stop receipt"))?;
+    if receipt.attempt != attempt || !receipt.backup_verified || !receipt.stopped {
+        return Err(io::Error::other(
+            "production backup/stop not confirmed for this prep attempt",
+        ));
+    }
+    Ok(ProdStopState {
+        requested: true,
+        backup_verified: true,
+        stopped: true,
+    })
+}
+
 /// Per-lane artifact rescue outcome recorded before closing a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1308,6 +1371,65 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn production_policy_and_receipts_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!prod_stop_requested(root).unwrap());
+        fs::create_dir(root.join(".multiverse")).unwrap();
+        let request = root.join(PROD_STOP_REQUEST_FILE);
+        fs::write(&request, r#"{"requested":true}"#).unwrap();
+        assert!(prod_stop_requested(root).unwrap());
+        for invalid in [
+            "{",
+            r#"{"requested":"true"}"#,
+            r#"{"requested":true,"command":"down"}"#,
+        ] {
+            fs::write(&request, invalid).unwrap();
+            assert!(prod_stop_requested(root).is_err());
+        }
+        assert!(confirmed_prod_stop(root, "current").is_err());
+        let receipt = root.join(PROD_STOP_RECEIPT_FILE);
+        for (attempt, backup_verified, stopped) in [
+            ("old", true, true),
+            ("current", false, true),
+            ("current", true, false),
+            ("current", false, false),
+        ] {
+            fs::write(
+                &receipt,
+                serde_json::to_vec(&ProdStopReceipt {
+                    attempt: attempt.into(),
+                    backup_verified,
+                    stopped,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(confirmed_prod_stop(root, "current").is_err());
+        }
+        fs::write(
+            &receipt,
+            serde_json::to_vec(&ProdStopReceipt {
+                attempt: "current".into(),
+                backup_verified: true,
+                stopped: true,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(confirmed_prod_stop(root, "current").unwrap().stopped);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&request).unwrap();
+            std::os::unix::fs::symlink(&receipt, &request).unwrap();
+            assert!(prod_stop_requested(root).is_err());
+            fs::remove_file(&receipt).unwrap();
+            std::os::unix::fs::symlink(&request, &receipt).unwrap();
+            assert!(confirmed_prod_stop(root, "current").is_err());
+        }
+    }
 
     fn sample_manifest(
         state_dir: &Path,

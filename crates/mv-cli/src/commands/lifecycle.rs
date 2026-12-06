@@ -46,8 +46,8 @@ use mv_config::load::{Account, Config, Project};
 use mv_engine::fleet_start::{close_workspace, FleetState};
 use mv_engine::mv_herdr::argv;
 use mv_engine::nexus_seed::{
-    capture_upgrade_recovery, resolve_passdown, PASSDOWN_FILE, PASSDOWN_STATE_FILE,
-    UPGRADE_RECOVERY_FILE, UPGRADE_WRAP_PROMPT, WRAP_PROMPT,
+    capture_upgrade_recovery, persist_upgrade_recovery, resolve_passdown, upgrade_wrap_prompt,
+    PASSDOWN_FILE, PASSDOWN_STATE_FILE, UPGRADE_RECOVERY_FILE, WRAP_PROMPT,
 };
 use mv_engine::runner::{deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, Timing};
 use mv_state::activity::HUB_PROJECT_NAME;
@@ -465,6 +465,7 @@ fn deliver_upgrade_wrap_prompt<H: Herdr>(
     path: &Path,
     seat_account: Option<&Account>,
     timing: &Timing,
+    prompt: &str,
 ) -> Result<(), String> {
     let account = seat_account.ok_or_else(|| "no interactive seat is configured".to_string())?;
     let (seat, short) = naming_parts(project, account);
@@ -489,7 +490,7 @@ fn deliver_upgrade_wrap_prompt<H: Herdr>(
         herdr,
         &name,
         &live.pane_id,
-        UPGRADE_WRAP_PROMPT,
+        prompt,
         account.kind.as_str(),
         live.state_change_seq,
         timing,
@@ -1033,8 +1034,8 @@ fn rescue_lanes_for_upgrade_close(project_root: &Path) -> Result<ProjectRescueOu
 /// settled workspaces hub-last, and print [`SAFE_TO_SHUT_DOWN_LINE`] only when
 /// every selected project completed without error.
 ///
-/// Deliberately deferred to later slices (card `e5a941`): hub-first manifest
-/// resume (Slice 5), and opt-in prod stop policy (Slice 6).
+/// Production stop remains project-owned: only an explicit request and a
+/// verified current-attempt receipt permit recording a stopped stack.
 pub(crate) fn run_upgrade_prep(args: &ArgMatches) -> Result<(), Failure> {
     run_upgrade_prep_with(args, "upgrade-prep-timeout")
 }
@@ -1066,6 +1067,16 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
         };
         targets.push((project, absolute_path(raw_path)));
     }
+
+    // Operator policy is project-local and strictly parsed before any writes.
+    let prod_requests: Vec<bool> = targets
+        .iter()
+        .map(|(_, path)| {
+            manifest_store::prod_stop_requested(path).map_err(|error| {
+                Failure::Operation(format!("invalid production stop request: {error}"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
 
     // Read-only check of any existing manifest before mutating anything (also
     // runs on `--dry-run`, without touching the lock file).
@@ -1222,7 +1233,10 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             restart_notes: Vec::new(),
             pending_asks: Vec::new(),
             pending_mail: None,
-            prod_stop: ProdStopState::default(),
+            prod_stop: ProdStopState {
+                requested: prod_requests[idx],
+                ..ProdStopState::default()
+            },
             failure: None,
             rescue_reports: Vec::new(),
             rescue_conflicts: Vec::new(),
@@ -1243,6 +1257,9 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             manifest.projects[idx].next_steps = prior.next_steps.clone();
             manifest.projects[idx].pending_asks = prior.pending_asks.clone();
             manifest.projects[idx].pending_mail = prior.pending_mail;
+            if prior.prod_stop.requested {
+                manifest.projects[idx].prod_stop = prior.prod_stop;
+            }
         }
         if let Err(error) = capture_upgrade_recovery(path, &mut manifest.projects[idx]) {
             let message = format!("could not snapshot upgrade recovery: {error}");
@@ -1314,8 +1331,24 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
         let mut wave_waiting: Vec<(usize, String, PathBuf)> = Vec::new();
         for &idx in wave {
             let (project, ref path) = targets[idx];
-            let already_wrapped = sidecar_value(path).as_deref() == Some("wrapped");
-            if let Err(error) = ensure_pending_sidecar(path) {
+            let stop = manifest.projects[idx].prod_stop;
+            let needs_stop = stop.requested && !stop.stopped;
+            let already_wrapped = !needs_stop && sidecar_value(path).as_deref() == Some("wrapped");
+            let pending = if needs_stop {
+                // Retire any old receipt before waking this attempt. A stale
+                // success must never authorize a new stop or readiness.
+                let receipt = path.join(manifest_store::PROD_STOP_RECEIPT_FILE);
+                match fs::remove_file(receipt) {
+                    Ok(()) => write_sidecar(path, "pending"),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        write_sidecar(path, "pending")
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                ensure_pending_sidecar(path)
+            };
+            if let Err(error) = pending {
                 let msg = format!("could not write passdown.state: {error}");
                 statuses[idx] = PrepStatus::SidecarError(msg.clone());
                 manifest.projects[idx].failure = Some(msg.clone());
@@ -1358,6 +1391,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                     path,
                     seat_account,
                     &timing,
+                    &upgrade_wrap_prompt(needs_stop, &manifest.created_at),
                 ) {
                     Ok(()) => {
                         statuses[idx] = PrepStatus::Waiting;
@@ -1426,6 +1460,23 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                 width = LABEL_WIDTH
             );
             flush_stdout();
+        }
+    }
+
+    // A wrapped sidecar alone cannot prove a requested production stop.
+    // Check even already-closed projects, before close or readiness claims.
+    for (idx, (_, path)) in targets.iter().enumerate() {
+        let stop = manifest.projects[idx].prod_stop;
+        if stop.requested && !stop.stopped {
+            match manifest_store::confirmed_prod_stop(path, &manifest.created_at) {
+                Ok(confirmed) => manifest.projects[idx].prod_stop = confirmed,
+                Err(error) => {
+                    let message = format!("production stop not confirmed: {error}");
+                    statuses[idx] = PrepStatus::Kept(message.clone());
+                    manifest.projects[idx].failure = Some(message);
+                    wrapped_indices.retain(|&wrapped| wrapped != idx);
+                }
+            }
         }
     }
 
@@ -1790,6 +1841,15 @@ fn run_upgrade_resume(
         let name = project.name.clone();
         let path = PathBuf::from(&project.path);
         let is_hub = project.hub;
+        if let Err(error) = persist_upgrade_recovery(&path, &manifest.projects[idx]) {
+            manifest.projects[idx].failure =
+                Some(format!("resume: could not save recovery: {error}"));
+            save_resume_manifest(state_dir, &mut manifest)?;
+            if is_hub {
+                break;
+            }
+            continue;
+        }
         let failure = match start_projects(config_path, std::slice::from_ref(&name), false) {
             Err(error) => Some(format!("resume: start failed: {error}")),
             Ok(())

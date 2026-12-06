@@ -1052,9 +1052,9 @@ work to its own lane branch — never main, never a merge — then:
    `BRING-UP` is the exact commands and checks the next Nexus needs to bring
    this project back up; "nothing to restart" is a valid body when there is
    no stack.
-2. After a verified backup, stop this project's own remote stack with
-   `compose down` — never `-v`. Say so in `BRING-UP` when there is no stack
-   to stop.
+2. Leave production running unless explicitly opted in by the operator. Record
+   a verified backup before `compose down`, never `-v` or volume-removal options.
+   Record a successful stop; BRING-UP restarts only a stack recorded as stopped.
 3. Replace `.multiverse/passdown.state` with the single line `wrapped`, then
    go idle. Do not close your own pane — the operator's `down` does that
    once it sees `wrapped` and a non-empty `PASSDOWN.md`.
@@ -1070,8 +1070,15 @@ either way.
 ## Upgrade preparation
 
 `multiverse upgrade-prep` delivers an upgrade-specific wrap request directly
-while the fleet halt is set. Do not dispatch or clear that halt. Leave
-production stacks running. For every unfinished card with a concrete next
+while the fleet halt is set. Do not dispatch or clear that halt. Production
+stays running by default. Only an operator request in
+`.multiverse/upgrade-prod-stop.json` (`{"requested":true}`) opts this project
+in. Follow the delivered prompt: verify the backup, atomically record its
+success in `.multiverse/upgrade-prod-result.json` using the supplied attempt,
+then run only this project's non-destructive `compose down`, never `-v` or
+volume-removal options. Set `stopped=true` only after successful down. A failed
+backup or refused/failed compose command leaves `stopped=false`; report it
+and do not write `wrapped`. For every unfinished card with a concrete next
 step, append one `Restart after upgrade:` annotation naming the next action
 and relevant original ask/mail `Project#SEQ` references; reuse an identical
 note. Write the six PASSDOWN sections above and list the cards in NEXT UP.
@@ -1084,7 +1091,9 @@ An ask that is also unread mail is one original message. Reuse its identity;
 do not send a replacement ask, create another card, or append another copy of
 a restart annotation. Acknowledge mail only after handling it through the
 normal inbox workflow. Once verified BRING-UP writes `up`, subsequent seeds
-omit this recovery. The operator's lifecycle command owns the fleet halt.
+omit this recovery. The operator's lifecycle command owns the fleet halt. Its production recovery
+policy overrides PASSDOWN prose: restart only a stack recorded with
+`requested`, `backup_verified`, and `stopped` all true; otherwise leave it alone.
 
 ## Quota park
 
@@ -1099,8 +1108,9 @@ a merge — then:
 1. Write `.multiverse/PASSDOWN.md` with the same six sections as a fleet
    wrap. `## STATE` names the reason (weekly quota park) and `resets_at`:
    the clock the prompt gave, or `unknown` when it gave none.
-2. After a verified backup, stop this project's own remote stack with
-   `compose down` — never `-v`.
+2. Leave production running unless explicitly opted in by the operator.
+   Record a verified backup before `compose down` — never `-v`. Record the
+   successful stop; BRING-UP restarts only a stack recorded as stopped.
 3. Replace `.multiverse/passdown.state` with the single line
    `quota-wrapped`, then go idle. Do not close your own pane — the hub
    closes the workspace once every agent in it is idle.

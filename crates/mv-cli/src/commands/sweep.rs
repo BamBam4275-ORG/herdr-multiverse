@@ -349,6 +349,57 @@ fn record_orchestrator_pass(project_root: &Path, now: OffsetDateTime) {
     );
 }
 
+/// Card `20261206-b-3b92a8` slice 4: once-per-sweep grant expiry, one line
+/// per due grant in ID order. Expiry releases only unused lanes; consumed
+/// lanes stay historical facts. A dry run reads the snapshot without calling
+/// [`mv_state::grant_store::LockedGrants::expire`], so the JSON is never
+/// rewritten. A fleet without `grant-state.json` reports nothing and touches
+/// nothing (not even `dispatch.lock`). Best-effort, like every other sweep
+/// leg: a lock or corrupt-state error is reported, never fatal to the pass.
+fn grant_expiry_lines(state_dir: &Path, now: OffsetDateTime, dry_run: bool) -> Vec<String> {
+    use mv_state::grant_store;
+
+    if !grant_store::store_path(state_dir).exists() {
+        return Vec::new();
+    }
+    let now = now.unix_timestamp();
+    let due = if dry_run {
+        grant_store::load(state_dir).map(|state| {
+            state
+                .active
+                .into_values()
+                .filter(|grant| grant.expires_at <= now)
+                .collect::<Vec<_>>()
+        })
+    } else {
+        grant_store::with_locked(state_dir, |store| Ok(store.expire(now)))
+    };
+    let (verb, release) = if dry_run {
+        ("would expire", "would release")
+    } else {
+        ("expired", "released")
+    };
+    match due {
+        Ok(grants) => grants
+            .iter()
+            .map(|grant| {
+                // A dry run's snapshot has not been finished yet, so its
+                // unused lanes are still `remaining_lanes`.
+                let unused = if dry_run {
+                    grant.remaining_lanes
+                } else {
+                    grant.released_unused
+                };
+                format!(
+                    "grant {} {verb} ({}): {release} {unused} unused, {} used",
+                    grant.id, grant.project, grant.consumed_lanes
+                )
+            })
+            .collect(),
+        Err(error) => vec![format!("grants: could not expire: {error}")],
+    }
+}
+
 /// Python's `needs a decision: <id> (done, <detail>, <hours>h)` suffix
 /// (`cli.py:12882-12899`), one line per dirty-done task, sorted by id.
 ///
@@ -527,6 +578,7 @@ fn tick_outcome(
         &agent_name,
         &live.pane_id,
         SWEEP_TICK_PROMPT,
+        kind,
         live.state_change_seq,
         timing,
     ) {
@@ -2558,6 +2610,16 @@ fn run_with(
     let lease_minutes = config.awaiting_lease_minutes;
     let overrides = lease_overrides(&config);
     let now = mv_core::time::now_utc();
+
+    // Card `20261206-b-3b92a8` slice 4: grant expiry is fleet maintenance,
+    // run once per pass after the sweep lock above (never per project), on
+    // bare and `--tick` sweeps alike and regardless of halt — releasing an
+    // expired reservation never starts work. The grant store takes the
+    // fleet `dispatch.lock` itself; dispatch never takes the sweep lock,
+    // so sweep-then-dispatch is the only order either lock is held in.
+    for line in grant_expiry_lines(&state_dir, now, dry_run) {
+        println!("{line}");
+    }
     let stale_only = args.get_flag("stale-only");
     let timing = Timing::default();
     let review_timeout_minutes = config.review_policy.timeout_minutes;
@@ -6750,5 +6812,158 @@ vendor = "grok"
         assert_eq!(notes, [format!("would re-deliver: {REDELIVER_TASK}")]);
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(!log.contains("event=started"), "{log}");
+    }
+
+    // --- grant expiry (card 20261206-b-3b92a8 slice 4) --------------------
+
+    /// Seeds `grant-state.json` through the store's own API: `due` expires
+    /// at Unix 1_000 with one of three lanes already consumed, `later` at
+    /// `later_expiry` with nothing used. Created at Unix 500 so both are
+    /// valid future expiries at creation time.
+    fn seed_grants(state_dir: &std::path::Path, later_expiry: i64) {
+        use mv_state::grant_store::{with_locked, NewGrant};
+        std::fs::create_dir_all(state_dir).unwrap();
+        let request = |id: &str, project: &str, lanes, expires_at| NewGrant {
+            id: id.into(),
+            project: project.into(),
+            lanes,
+            expires_at,
+            seat: None,
+            role: None,
+            operator: "operator".into(),
+            reason: "test reservation".into(),
+        };
+        with_locked(state_dir, |store| {
+            store.create(request("due", "sandbox", 3, 1_000), 500)?;
+            store.create(request("later", "other", 2, later_expiry), 500)?;
+            assert!(store.consume("due", "sandbox", None, None, 600).is_some());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn at(unix: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(unix).unwrap()
+    }
+
+    #[test]
+    fn grant_expiry_releases_only_unused_lanes_of_due_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_grants(dir.path(), 5_000);
+
+        let lines = grant_expiry_lines(dir.path(), at(1_000), false);
+        assert_eq!(
+            lines,
+            ["grant due expired (sandbox): released 2 unused, 1 used"]
+        );
+
+        let state = mv_state::grant_store::load(dir.path()).unwrap();
+        assert_eq!(state.active.keys().collect::<Vec<_>>(), ["later"]);
+        let expired = &state.history[0];
+        assert_eq!(
+            (
+                expired.id.as_str(),
+                expired.status,
+                expired.consumed_lanes,
+                expired.released_unused,
+                expired.remaining_lanes,
+            ),
+            ("due", mv_state::grant_store::GrantStatus::Expired, 1, 2, 0)
+        );
+        // Once expired, a second pass has nothing left to report.
+        assert!(grant_expiry_lines(dir.path(), at(1_000), false).is_empty());
+    }
+
+    #[test]
+    fn grant_expiry_dry_run_reports_without_rewriting_state() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_grants(dir.path(), 5_000);
+        let path = mv_state::grant_store::store_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let lines = grant_expiry_lines(dir.path(), at(6_000), true);
+        assert_eq!(
+            lines,
+            [
+                "grant due would expire (sandbox): would release 2 unused, 1 used",
+                "grant later would expire (other): would release 2 unused, 0 used",
+            ]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn grant_expiry_without_grant_state_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(grant_expiry_lines(dir.path(), at(1_000), false).is_empty());
+        assert!(grant_expiry_lines(dir.path(), at(1_000), true).is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn grant_expiry_reports_corrupt_state_instead_of_treating_it_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mv_state::grant_store::store_path(dir.path());
+        std::fs::write(&path, "{not json").unwrap();
+        for dry_run in [false, true] {
+            let lines = grant_expiry_lines(dir.path(), at(1_000), dry_run);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("grants: could not expire: "),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn bare_and_tick_sweeps_expire_due_grants_but_a_dry_run_does_not() {
+        let _state = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let project_root = dir.join("sandbox");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let config_path = write_sandbox_config(&dir.join("config"), &project_root);
+        let state_dir = state_dir_from_config(&config_path);
+        let config_arg = config_path.to_string_lossy().into_owned();
+        // `later` stays far in the future so a real-clock pass keeps it.
+        let far_future = mv_core::time::now_utc().unix_timestamp() + 86_400;
+
+        for flags in [vec![], vec!["--tick"]] {
+            let _ = std::fs::remove_file(mv_state::grant_store::store_path(&state_dir));
+            seed_grants(&state_dir, far_future);
+            let path = mv_state::grant_store::store_path(&state_dir);
+            let before = std::fs::read(&path).unwrap();
+
+            let mut dry = vec!["sweep", "--dry-run", "--config", config_arg.as_str()];
+            dry.extend(&flags);
+            run_with(
+                &matches(&dry),
+                &mut FakeAgents { panes: Vec::new() },
+                &mut NullHerdr,
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{flags:?}");
+
+            let mut real = vec!["sweep", "--config", config_arg.as_str()];
+            real.extend(&flags);
+            run_with(
+                &matches(&real),
+                &mut FakeAgents { panes: Vec::new() },
+                &mut NullHerdr,
+            )
+            .unwrap();
+            let state = mv_state::grant_store::load(&state_dir).unwrap();
+            assert_eq!(
+                state.active.keys().collect::<Vec<_>>(),
+                ["later"],
+                "{flags:?}"
+            );
+            assert_eq!(state.history.len(), 1, "{flags:?}");
+            assert_eq!(state.history[0].id, "due", "{flags:?}");
+            assert_eq!(state.history[0].released_unused, 2, "{flags:?}");
+        }
     }
 }

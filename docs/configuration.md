@@ -66,24 +66,50 @@ does not rewrite it except through an explicit, versioned migration (see
 The example file, [`config.example.toml`](../config.example.toml), is the
 intended fleet-wide schema:
 
-- Top-level knobs such as `max_concurrent`, quota floors, and `[board]`
-  settings (`refresh_seconds`, `dashboard_tab`, `color`). On the `multiverse`
-  hub, `multiverse start` opens an unfocused `board` tab and pane running
+- Top-level knobs: `max_concurrent` (integer >= 1, default `3`),
+  `awaiting_lease_minutes` (integer >= 1, default `60`),
+  `dispatch_min_quota_percent` (integer 0–100, default `5`),
+  `lend_interactive_to_workers` (boolean, default `false`),
+  `quota_wrap_percent_used` (integer 1–100, default `90`),
+  `quota_backup_accounts` (optional list of account names),
+  `host_disk_warn_gb` (integer >= 1, default `30`) and
+  `host_disk_critical_gb` (integer >= 1, default `15`; must be strictly less
+  than `host_disk_warn_gb`, otherwise a load-time config error, exit code 3
+  — host-wide free-disk thresholds checked by `multiverse sweep` and
+  `multiverse check --verbose`), `[dispatch_quota]`, and `[board]` settings
+  (`refresh_seconds`, `dashboard_tab`, `color`). On the `multiverse` hub,
+  `multiverse start` opens an unfocused `board` tab and pane running
   `board --all --read-only` once by default (no `--watch`); set
   `[board].dashboard_tab = true` or `dashboard_tab = ["multiverse"]` (or pass
   `multiverse start --dashboard`) to opt into `--watch`. Board colour is off
   by default until the terminal is confirmed — see
   [Board colour](#board-colour).
 - `[accounts.<name>]` — one seat per vendor login (`kind`,
-  `config_dir_var`, `config_dir`, `pool`, `available`, optional `short`,
-  `interactive`, `command`, `model`, `nexus_slots`, `usage_file`). `kind` must be one of
-  `claude`, `codex`, `grok`, `antigravity`, `local` — anything else, including a
-  mis-cased spelling, is a load-time config error (exit code 3) that
-  names the bad value and suggests the closest accepted one. `command` is required
-  for every `kind = "claude"` account, not only an `interactive` one — a
-  chain that reaches a `claude` seat with no `command` set loads fine but
-  refuses at dispatch time ("no command wrapper configured"). Codex, Grok,
-  and Antigravity don't use it. `nexus_slots` (default `0`) is how many Nexus panes
+  `config_dir_var`, `config_dir`, `pool`, `available`, optional `vendor`,
+  `short`, `interactive`, `command`, `model`, `health_url`,
+  `startup_grace_seconds`, `unavailable_reason`, `unavailable_until`,
+  `usage_warn_sessions_per_day`, `max_brief_chars`, `roles_allowed`,
+  `max_runtime_minutes`, `awaiting_lease_minutes_override`, `nexus_slots`,
+  `usage_file`). `kind` must be one of `claude`, `codex`, `grok`,
+  `antigravity`, `local` — anything else, including a mis-cased spelling, is
+  a load-time config error (exit code 3) that names the bad value and
+  suggests the closest accepted one. At load time, `command` is required only
+  when `interactive = true` and `kind = "claude"` (an empty `command` there
+  is a load-time config error, exit code 3). A non-interactive
+  `kind = "claude"` account without `command` loads without error, but
+  dispatch requires a launch wrapper for every `claude` seat and refuses if a
+  chain selects one ("no command wrapper configured"). Codex, Grok, and
+  Antigravity don't use `command`. Optional per-seat pacing and lifecycle
+  knobs: `startup_grace_seconds` (integer >= 0, unset by default; overrides
+  the launch readiness wait and missing-pane grace used by `dispatch`,
+  `tasks`, `board`, `accounts`, and `sweep`, with `0` disabling the extra
+  wait/grace), `usage_warn_sessions_per_day` (integer >= 1, default `60`;
+  trailing-24h session threshold for WARN lines in `accounts usage` and
+  `check`), `max_runtime_minutes` (integer >= 1, unset = uncapped; cap after
+  which `sweep` sends a running/stalled lane a wrap-up prompt), and
+  `awaiting_lease_minutes_override` (integer >= 1, unset = inherit top-level
+  `awaiting_lease_minutes`; per-seat lease before `sweep` expires an
+  `AWAITING` task as `failed`). `nexus_slots` (default `0`) is how many Nexus panes
   that seat hosts, one per started project whose `nexus` chain routes
   there; a seat's open-agent cap (set by `multiverse accounts limit`) now
   counts worker panes only, so a Nexus pane never eats a shared seat's
@@ -121,7 +147,8 @@ intended fleet-wide schema:
   override) and recording fresh readings into `gauge-state.json`. Read paths
   (`board`, `accounts`, `accounts usage --json`, and `accounts usage` under
   `MULTIVERSE_READ_ONLY=1`) never spawn `grok` and instead read from the
-  stored gauge (`gauge-state.json`) and the seat-usage file. Local reset
+  stored gauge (`gauge-state.json`) and the seat-usage file (`status --json`
+  reads `<state>/gauge-state.json` only and never spawns `grok` either). Local reset
   clocks (e.g. `"December 6, 15:03"` or `"Resets: Dec 6, 15:03"`) are
   converted to UTC. Readings whose reset has passed or whose observation is
   six hours old are treated as stale in `accounts`, on the board, and by
@@ -229,28 +256,53 @@ intended fleet-wide schema:
   `scout`, `builder`, `archivist`, `critic`, `seer`, `artisan`, `watcher`,
   plus `nexus` / `council` chains. Seven worker roles dispatch with
   `--role`; Council is its own subcommand; Nexus is seeded by `start`.
-- `[projects.<name>]` with `path` and `[projects.<name>.chains]` — ordered
-  account lists per role. `path` is required for every project except the
-  reserved `multiverse` hub project, whose `path` is optional and defaults
-  to `<state dir>/home` when omitted — `multiverse start multiverse` creates
+- `[projects.<name>]` with `path`, `[projects.<name>.chains]` (ordered
+  account lists per role), and optional `short` (2–4 char slug matching
+  `^[a-z][a-z0-9_-]{1,3}$`, unique across projects), `lane_setup` (shell
+  command run when preparing a worktree), `min_slots`, `max_slots`, and
+  `autostart`. `path` is required for every project except the reserved
+  `multiverse` hub project, whose `path` is optional and defaults to
+  `<state dir>/home` when omitted — `multiverse start multiverse` creates
   that directory if it does not exist yet. If no chain is configured for a
   role, loading that dispatch is a configuration error (exit code 3) naming
-  the role and project, not a silent default. `autostart` (boolean, default
-  `true`) is read-only — nothing writes it — and only changes what
-  `multiverse start --all` does: a project with `autostart = false` is
-  skipped, with one line naming it, while `multiverse start <name>` still
-  starts that project when named explicitly. A non-boolean value is a
-  configuration error (exit code 3).
+  the role and project, not a silent default. `min_slots` (integer >= 0,
+  default `0`) reserves a minimum number of concurrent worker slots for the
+  project; the sum of `min_slots` across all projects must not exceed
+  `max_concurrent` (load-time config error, exit code 3). `max_slots`
+  (optional integer >= 1) caps the project's concurrent worker slots and must
+  be `>= min_slots` when set. `autostart` (boolean, default `true`) is
+  read-only — nothing writes it — and only changes what `multiverse start
+  --all` does: a project with `autostart = false` is skipped, with one line
+  naming it, while `multiverse start <name>` still starts that project when
+  named explicitly. A non-boolean value is a configuration error (exit code 3).
 - Optional `[review_policy]`, `[secrets_scan]`, `[activity.pairs]`, and
   `[mail.pairs]`. Like every other section, `[activity]` and `[mail]` warn
   on any key other than `pairs` and suggest the closest match (a typo'd
   `piars`, say) rather than silently ignoring it — this is a warning, not
   a load-time error, since an unknown key here does not block loading the
-  way a bad `kind` or `vendor` value does above. An explicitly written
-  `review_policy.review_effort` outside the same known values as
-  `roles.<key>.effort` is the same kind of load warning described above —
-  the config still loads and the value is still passed through. An empty
-  string is still a load-time config error.
+  way a bad `kind` or `vendor` value does above. `[review_policy]` accepts:
+  - `require_cross_vendor_for` (list of non-empty strings, default
+    `["security", "auth", "migration", "deletion", "secrets", "release"]`;
+    unrecognized risk-area names emit a load warning)
+  - `rereview` (`"diff"` or `"full"`, default `"diff"`)
+  - `batch_low_risk` (boolean, default `true`)
+  - `batch_max_lanes` (integer >= 1, default `6`)
+  - `max_rereviews` (integer >= 0, default `2`)
+  - `review_scope` (`"diff"` or `"repo"`, default `"diff"`)
+  - `review_max_diff_lines` (integer >= 1, default `1500`)
+  - `review_effort` (non-empty string, default `"medium"`; an explicitly
+    written value outside the same known values as `roles.<key>.effort` emits
+    the same load warning and still passes through unchanged, while an empty
+    string is a load-time config error)
+  - `review_output` (`"terse"` or `"full"`, default `"terse"`)
+  - `review_timeout_minutes` (integer >= 1, default `30`)
+  - `review_min_quota_percent` (integer 0–100, default `20`)
+  - `review_run_tests` (boolean, default `false`)
+  - `review_risk_paths` (table mapping risk-area names to lists of path-glob
+    strings; when present, replaces the built-in default table for
+    `migration`, `auth`, `mcp`, `deletion`, `secrets`, and `release` rather
+    than merging)
+  - `review_budget_per_window` (integer >= 0, default `3`; `0` = unlimited)
 
 **Sweep stall wake.** A Claude lane can end its turn to wait on its own
 background shell, and Herdr reports it idle exactly like a finished lane.
@@ -703,8 +755,11 @@ consulted for it:
   workspace root (`-C <worktree>`) and temp directories.
 - `permissions.fleet.filesystem={...}` — `write` on the worktree, the
   shared git objects and the lane's own gitdir, `~/.docker/buildx`,
-  and Go's hardcoded caches `$HOME/Library/Caches/go-build` and
-  `$HOME/go/pkg/mod` (`crates/mv-engine/src/codex_worktree_permissions.rs`);
+  Go's hardcoded caches `$HOME/Library/Caches/go-build` and
+  `$HOME/go/pkg/mod`, and Cargo's shared build cache
+  `$CARGO_HOME/shared-build` (or `$HOME/.cargo/shared-build` when
+  `CARGO_HOME` is unset or empty, without granting the rest of Cargo home)
+  (`crates/mv-engine/src/codex_worktree_permissions.rs`);
   `deny` on every entry *beside* the path from the project's parent
   directory down to the worktree — sibling projects, the main checkout's
   own files and `.multiverse` state, and other lanes' worktrees — written
@@ -712,17 +767,23 @@ consulted for it:
   path's next component and the names kept there.
 - The common gitdir (`.git` in the main checkout) is `read`. A writer
   lane gets `write` only on shared `objects`, its private gitdir
-  (`.git/worktrees/<id>`), and its own loose branch ref
-  `refs/heads/multiverse/<task-id>` and reflog, including their lock
-  files. The ref grants require that branch to be checked out at launch;
-  a reader or a lane on a different or detached HEAD gets no shared ref
-  writes. Other branches, tags, `packed-refs`, and the main checkout's
-  HEAD/index/reflog cannot be rewritten. The common gitdir's `config`,
-  `config.worktree`, `info`, and `modules`, and the lane gitdir's
-  `config.worktree`, stay `read`. `.git/hooks` is always denied, so a
-  lane cannot plant a hook that later runs unsandboxed. Other lanes'
-  gitdirs that exist at launch are denied outright; later gitdirs
-  inherit the common gitdir's `read` boundary.
+  (`.git/worktrees/<id>`), its own loose branch ref
+  `refs/heads/multiverse/<task-id>` and reflog (including their `.lock`
+  files), and the shared `packed-refs` and `packed-refs.lock` transaction
+  files needed by Git rebase. The ref and `packed-refs` grants require a
+  `refs/heads/multiverse/*` branch to be checked out at launch; a reader
+  or a lane on a different or detached HEAD gets no shared ref writes.
+  Complement globs deny descendants of each granted Git file so a lane
+  cannot replace it with a directory of additional branches. Other loose
+  branches, tags, and the main checkout's HEAD/index/reflog stay readable
+  and cannot be rewritten; granting `packed-refs`/`packed-refs.lock`
+  necessarily allows rewriting the shared packed-ref database because
+  filesystem permissions cannot limit individual refs inside that file.
+  The common gitdir's `config`, `config.worktree`, `info`, and `modules`,
+  and the lane gitdir's `config.worktree`, stay `read`. `.git/hooks` is
+  always denied, so a lane cannot plant a hook that later runs
+  unsandboxed. Other lanes' gitdirs that exist at launch are denied
+  outright; later gitdirs inherit the common gitdir's `read` boundary.
 - For a writer lane, `write` on the project's `.multiverse` directory
   itself, so the lane-side commands its brief names keep working:
   `multiverse activity update` and `activity inbox --peek` append to
@@ -756,14 +817,12 @@ consulted for it:
   root gets complement globs for a reader; a new child of the project or
   its `.multiverse` created after launch stays writable to it.
 
-Avoid packing refs in the main checkout while Codex lanes are running:
-`git gc` or `git pack-refs --all` can pack a live lane's branch, after
-which each commit in that lane prints
-`error: Unable to create .git/packed-refs.lock: Operation not permitted`
-even though the commit lands. Plain `git pack-refs` (without `--all`)
-packs tags and already-packed refs, leaving branch refs that have never
-been packed loose; it does not unpack an already-packed lane ref
-([Git reference](https://git-scm.com/docs/git-pack-refs)).
+Git rebase and ref transactions in a Codex writer lane can lock
+`.git/packed-refs` through the shared `packed-refs`/`packed-refs.lock`
+grants above, while loose remote-tracking refs and tags remain read-only.
+A `git fetch` inside a lane still must omit a destination refspec
+(`git fetch --no-tags --refmap= <remote> <branch>` writes only the
+private `FETCH_HEAD` and shared `objects`).
 
 A profile with a `deny` entry is the only Codex setting that restricts
 reads: Codex's macOS Seatbelt policy then drops its blanket read allow, so

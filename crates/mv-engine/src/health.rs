@@ -227,7 +227,7 @@ pub fn classify_visible_text(tail_lines: &[&str], kind: &str) -> Option<PaneClas
     }
 
     // Step 3: DIALOG — a blocking prompt or menu awaiting a response.
-    if crate::runner::attention_reason(&joined).is_some()
+    if crate::runner::attention_reason_for(&joined, kind).is_some()
         || blocking_prompt::classify_prompt(&joined, kind).is_some()
     {
         return Some(PaneClass::Dialog);
@@ -699,6 +699,27 @@ mod tests {
         ] {
             assert_eq!(classify_text(text, "codex"), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn health_classification_is_vendor_aware_for_agy_generating_footer() {
+        let agy_generating = "● Ran (git status) (ctrl+o to expand)\n\
+             ⣾  Target scope strictly restricts modifications... 4s\n\
+             ─────────────────────────────────────────────────────────────────────────────\n\
+             >\n\
+             ─────────────────────────────────────────────────────────────────────────────\n\
+             esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000\n";
+        let agy_menu = "? Choose an option\n> Option A\n  Option B\nEsc to cancel\n";
+        for kind in ["antigravity", "agy"] {
+            assert_eq!(classify_text(agy_generating, kind), None, "kind={kind}");
+            assert_eq!(
+                classify_text(agy_menu, kind),
+                Some(PaneClass::Dialog),
+                "kind={kind}"
+            );
+        }
+        assert_eq!(classify_text(agy_menu, "claude"), Some(PaneClass::Dialog));
+        assert_eq!(classify_text(agy_menu, "codex"), Some(PaneClass::Dialog));
     }
 
     #[test]

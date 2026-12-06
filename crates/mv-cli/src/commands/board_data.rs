@@ -66,6 +66,11 @@
 //!   leaves `tokens_24h: None` (renders as the existing no-data case):
 //!   Python's own `usage.py` never computes a real number for it either
 //!   (no evidenced log source).
+//! - GRANTS and seat-targeted account grant lines come from the same
+//!   [`GrantReservations`] projection `workers`/`accounts` render (its
+//!   lock-scoped, non-expiring store read and public JSON fields). A store
+//!   that cannot be read renders as unknown (`?`), never as zero reserved
+//!   lanes, and the board still renders. Live workers never imply a grant.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -79,7 +84,9 @@ use mv_board::card::{
     BacklogItemSnapshot, BacklogStatus, DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome,
 };
 use mv_board::render::{BoardSnapshot, FleetHealth, FleetSnapshot, ProjectSnapshot};
-use mv_board::status_cards::{LastCycleEntry, MailEntry, OwedReply, SeatsSnapshot};
+use mv_board::status_cards::{
+    GrantEntry, GrantsSnapshot, LastCycleEntry, MailEntry, OwedReply, SeatsSnapshot,
+};
 use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_core::time::now_utc;
@@ -98,6 +105,7 @@ use super::fleet_facts::{
     worker_counts, LiveAgent, MailState, WorkerCounts,
 };
 use super::run_herdr;
+use super::workers::GrantReservations;
 use crate::exit::Failure;
 
 // --- a minimal, read-only JSON reader, duplicated from
@@ -998,6 +1006,9 @@ impl LiveSource {
             quota_windows,
             tokens_24h: self.tokens_24h(account, now),
             as_of: None,
+            // Filled by `fleet_health` from the shared grant read; stays
+            // unknown rather than none if that never happens.
+            grants: GrantsSnapshot::Unknown,
         }
     }
 
@@ -1190,9 +1201,26 @@ impl LiveSource {
         let as_of = clock_hhmm(now);
         let mut accounts: Vec<&Account> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
+        // One lock-scoped read per frame. A failed read is unknown for the
+        // GRANTS card and every account, but never fails the board. An
+        // absent store already means no grants (`grant_store::load`), and
+        // skipping the lock then keeps board reads from creating the state
+        // dir or `dispatch.lock` (`--read-only` leaves that tree unchanged).
+        let reservations = if mv_state::grant_store::store_path(&self.state_dir).exists() {
+            GrantReservations::load(&self.state_dir, now.unix_timestamp()).ok()
+        } else {
+            Some(GrantReservations::default())
+        };
         let accounts = accounts
             .iter()
-            .map(|account| self.account_snapshot(account, agents, &as_of, now))
+            .map(|account| {
+                let mut snapshot = self.account_snapshot(account, agents, &as_of, now);
+                let seat = reservations
+                    .as_ref()
+                    .map(|grants| grants.for_seat(Some(&account.name)));
+                snapshot.grants = grants_snapshot(seat.as_ref(), now);
+                snapshot
+            })
             .collect();
         // Built unconditionally — `seat_cap` is config, known regardless of
         // whether Herdr answered, and `board.py` keeps rendering the SEATS
@@ -1213,6 +1241,7 @@ impl LiveSource {
             owed_replies: self.owed_replies(view, now),
             mail: self.mail_entries(view, &cycling_names, now),
             last_cycle: self.last_cycle_entries(&cycling, &parked, now),
+            grants: grants_snapshot(reservations.as_ref(), now),
         }
     }
 
@@ -1930,6 +1959,50 @@ fn format_reset_eta(seconds: i64) -> String {
     } else {
         "under 1m".to_string()
     }
+}
+
+/// Board view of a [`GrantReservations`] projection, read back from its
+/// public JSON (the `workers --json` `grants` object) because its grant list
+/// is private to `workers`. `None` (the store could not be read) and any
+/// field that does not parse are `Unknown`, never an empty list.
+fn grants_snapshot(
+    reservations: Option<&GrantReservations>,
+    now: OffsetDateTime,
+) -> GrantsSnapshot {
+    let Some(reservations) = reservations else {
+        return GrantsSnapshot::Unknown;
+    };
+    let entries = serde_json::from_str::<serde_json::Value>(&reservations.json())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("reservations")?
+                .as_array()?
+                .iter()
+                .map(|grant| grant_entry(grant, now))
+                .collect::<Option<Vec<_>>>()
+        });
+    entries.map_or(GrantsSnapshot::Unknown, GrantsSnapshot::Known)
+}
+
+fn grant_entry(grant: &serde_json::Value, now: OffsetDateTime) -> Option<GrantEntry> {
+    let text = |key: &str| grant.get(key)?.as_str().map(str::to_owned);
+    let lanes = |key: &str| u32::try_from(grant.get(key)?.as_u64()?).ok();
+    let optional = |key: &str| match grant.get(key)? {
+        serde_json::Value::Null => Some(None),
+        value => value.as_str().map(|s| Some(s.to_owned())),
+    };
+    let expires_at = grant.get("expires_at")?.as_i64()?;
+    Some(GrantEntry {
+        id: text("id")?,
+        project: text("project")?,
+        remaining: lanes("remaining_lanes")?,
+        used: lanes("consumed_lanes")?,
+        total: lanes("total_lanes")?,
+        expires_in: format_reset_eta(expires_at - now.unix_timestamp()),
+        seat: optional("seat")?,
+        role: optional("role")?,
+    })
 }
 
 /// `board.py` `account_states`' FENCED branch (not `breaker::describe`).
@@ -5324,6 +5397,102 @@ short = "cl"
             reconcile: false,
             read_only: false,
             agent_fingerprint: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Slice 6 falsifier: the board must show grants from the store only,
+    /// and an unreadable store as unknown — never as zero reserved lanes.
+    #[test]
+    fn fleet_health_grants_come_from_the_store_and_unreadable_state_is_unknown() {
+        use mv_state::grant_store::{store_path, with_locked, NewGrant};
+        let dir = tempfile::tempdir().unwrap();
+        let source = live_source(one_account_config(""), dir.path());
+        let now = now_utc();
+        let at = now.unix_timestamp();
+        let busy = [LiveAgent {
+            pane_id: "w1:p1".into(),
+            name: "alpha-buil-cl".into(),
+            status: "working".into(),
+        }];
+
+        // Absent store: readable and empty, even with a live worker on the seat.
+        let health = source.fleet_health(&[], Some(&busy), now);
+        assert_eq!(health.grants, GrantsSnapshot::Known(vec![]));
+        assert_eq!(health.accounts[0].grants, GrantsSnapshot::Known(vec![]));
+        assert!(!store_path(dir.path()).exists());
+        assert!(!mv_state::grant_store::lock_path(dir.path()).exists());
+
+        with_locked(dir.path(), |store| {
+            for (id, seat) in [("grant-a", Some("anthropic-main")), ("grant-b", None)] {
+                store.create(
+                    NewGrant {
+                        id: id.into(),
+                        project: "alpha".into(),
+                        lanes: 3,
+                        expires_at: at + 5_400,
+                        seat: seat.map(str::to_owned),
+                        role: Some("builder".into()),
+                        operator: "private-operator".into(),
+                        reason: "private-reason".into(),
+                    },
+                    at - 60,
+                )?;
+            }
+            assert!(store
+                .consume(
+                    "grant-a",
+                    "alpha",
+                    Some("anthropic-main"),
+                    Some("builder"),
+                    at
+                )
+                .is_some());
+            Ok(())
+        })
+        .unwrap();
+        let seat_grant = GrantEntry {
+            id: "grant-a".into(),
+            project: "alpha".into(),
+            remaining: 2,
+            used: 1,
+            total: 3,
+            expires_in: "1h30m".into(),
+            seat: Some("anthropic-main".into()),
+            role: Some("builder".into()),
+        };
+        let project_grant = GrantEntry {
+            id: "grant-b".into(),
+            remaining: 3,
+            used: 0,
+            seat: None,
+            ..seat_grant.clone()
+        };
+        let health = source.fleet_health(&[], None, now);
+        assert_eq!(
+            health.grants,
+            GrantsSnapshot::Known(vec![seat_grant.clone(), project_grant])
+        );
+        assert_eq!(
+            health.accounts[0].grants,
+            GrantsSnapshot::Known(vec![seat_grant])
+        );
+
+        for bytes in [
+            "{broken",
+            r#"{"schema_version":2,"active":{},"history":[]}"#,
+        ] {
+            std::fs::write(store_path(dir.path()), bytes).unwrap();
+            let health = source.fleet_health(&[], Some(&busy), now);
+            assert_eq!(health.grants, GrantsSnapshot::Unknown, "{bytes}");
+            assert_eq!(
+                health.accounts[0].grants,
+                GrantsSnapshot::Unknown,
+                "{bytes}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(store_path(dir.path())).unwrap(),
+                bytes
+            );
         }
     }
 

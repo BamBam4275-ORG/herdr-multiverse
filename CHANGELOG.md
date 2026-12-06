@@ -9,6 +9,77 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-06
+
+### Added
+
+- CLI: `multiverse grant <project> [--lanes N] [--seat S] [--for 2h]
+  [--role R] [--reason TEXT]` reserves fleet lanes for one project in the
+  fleet grant store, then mails the project and nudges its live Nexus with
+  `You have a granted lane: dispatch <top READY card> now`. A Nexus pane
+  showing a dialog, menu, or trust prompt (or reported blocked) is never
+  typed into. `grant --list [PROJECT]` shows grants without changing them,
+  `grant --revoke ID` releases unused lanes without stopping running
+  workers, and `grant --notify ID` sends notices still pending (no READY
+  card yet, or the fleet was halted) or retries a failed one once. A
+  delivered or possibly-landed notice is never resent. Dispatch does not
+  consume grants yet; that comes in a later slice.
+- Dispatch: enforced active operator lane grant reservations in fleet/project
+  capacity math (`effective_open = live_open + other_project_remaining`),
+  preserving other projects' floor gaps after subtracting granted reservations,
+  allowing matching granted dispatches to bypass `max_concurrent` and project
+  ceilings (and `roles_allowed` only on explicit role/seat grant matches),
+  preserving all seat-health, per-seat cap, quota, breaker, halt, and Herdr
+  safety refusals, and consuming granted lanes atomically under `dispatch.lock`
+  without burning a lane on failed safety checks or launch preparation.
+- CLI: `sweep` now expires operator lane grants once per pass (bare and
+  `--tick`), releasing only unused lanes and printing one
+  `grant <id> expired (<project>): released <n> unused, <m> used` line per
+  due grant; `--dry-run` prints the `would expire` form without rewriting
+  `grant-state.json`, and an unreadable grant state is reported rather than
+  treated as no grants.
+- Board: operator lane grants now show on the board. A GRANTS status card
+  lists each active grant's project, remaining and used lanes, expiry,
+  seat and role, and account cards list grants targeted at that seat. The
+  data comes from the same grant projection `workers` and `accounts` use.
+  An unreadable grant store renders `?` and is never shown as zero. With no
+  active grants the STATUS row is unchanged, and an absent store is not
+  locked or created.
+- CLI: `workers` text and JSON now report active grant reservations separately
+  from live worker counts and configured caps. Account listings and usage show
+  seat-targeted grants; untargeted grants appear separately in the account listing.
+
+### Changed
+
+- Lifecycle: production stays running by default; upgrade prep accepts per-project opt-in, requires a current verified backup/stop receipt before readiness, and resumes only stacks recorded as stopped.
+- Dispatch: when `grant-state.json` is unreadable or corrupt, emit one stderr
+  warning (`warning: grant state unreadable (<err>); grants ignored, ordinary
+  caps enforced`), treat grants as absent for admission (no reservation, no
+  bypass, nothing consumed), and continue under ordinary fleet/seat/project
+  caps; grant consumption paths still refuse on unreadable grant state.
+- Docs: the status-feed proposal now records that `status --json` slice 1 is
+  built and specifies the planned `fleet.grants` field (shape, unknown vs
+  empty, staleness, reservation math, expiry, and the capacity-only operator
+  override that never answers a prompt). `ONBOARDING.md` gains an
+  "Operator lane grants (planned)" section; no `grant` command exists yet.
+
+### Fixed
+
+- `worktrees --prune`/`rescue`: a lane's own `.multiverse/*.lock` files
+  (`worktrees.lock`, `dispatch.lock`, `routing.log.lock`, …), left by a
+  prune, merge or dispatch that ran inside the lane, are no longer rescued.
+  Their stale pid conflicted with the project's own `worktrees.lock` that
+  the running prune holds, so every artifact-holding lane was kept as a
+  rescue conflict. `*.lock` files under `tasks/<task>/` are still rescued.
+- Engine: menu classification (`attention_reason_for`, `dialog_or_menu_reason`,
+  `visible`, `deliver_heartbeat`, `deliver_prompt_to`, sweep nudges, and health)
+  is now vendor-aware for Antigravity so its generating footer (`esc to cancel`
+  alongside a live spinner / `Generating...` status line or session telemetry
+  row) is no longer misclassified as an interactive `menu`. Real Antigravity
+  menus/dialogs and other vendors' `esc to cancel` menus remain classified as
+  `menu`.
+- Docs: sync `README.md`, `docs/parity.md`, `docs/configuration.md`, `docs/architecture.md`, and `docs/proposals/status-feed.md` with the current 35-subcommand CLI surface (including `status --json` slice 1), config loader keys, Codex `packed-refs`/`shared-build` grants, `mv-state::grant_store`, `--into` failed-start id rebinding, Council authorization ordering, plugin-action inventory, and read-only usage/cache behavior.
+
 ## [0.1.30] - 2026-12-06
 
 ### Added

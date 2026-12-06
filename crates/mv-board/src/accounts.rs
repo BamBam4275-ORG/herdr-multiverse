@@ -5,6 +5,7 @@ use crate::layout::{
     ljust_visible, pad_to, truncate, ACCOUNT_CARD_DETAIL_MIN_WIDTH, ACCOUNT_CARD_LIVE_MIN_WIDTH,
     ACCOUNT_CARD_MIN_WIDTH,
 };
+use crate::status_cards::GrantsSnapshot;
 
 /// An account's availability label — always exactly one of these, derived
 /// by the caller from the same checks a real dispatch makes (selector
@@ -68,6 +69,27 @@ pub struct AccountSnapshot {
     pub tokens_24h: Option<String>,
     /// Snapshot clock, printed on the card's own top-border corner.
     pub as_of: Option<String>,
+    /// Active grants targeted at this seat. Untargeted grants belong to a
+    /// project and appear only on the GRANTS status card; live workers are
+    /// never read as reservations. `Unknown` renders `?`, not none.
+    pub grants: GrantsSnapshot,
+}
+
+/// Detail lines for seat-targeted grants: none for a readable store with no
+/// grant on this seat, one `?` line when the grant state is unreadable.
+fn account_grant_lines(grants: &GrantsSnapshot) -> Vec<String> {
+    match grants {
+        GrantsSnapshot::Unknown => vec!["grants ? (state unreadable)".to_string()],
+        GrantsSnapshot::Known(entries) => entries
+            .iter()
+            .map(|g| {
+                format!(
+                    "grant {}: {} reserved · exp {}",
+                    g.project, g.remaining, g.expires_in
+                )
+            })
+            .collect(),
+    }
 }
 
 fn account_card_title(account: &AccountSnapshot) -> String {
@@ -155,6 +177,9 @@ fn account_card_lines(account: &AccountSnapshot, width: usize) -> Vec<String> {
             if !detail.is_empty() {
                 lines.push(box_text(detail, width));
             }
+        }
+        for grant in account_grant_lines(&account.grants) {
+            lines.push(box_text(&grant, width));
         }
         for window in &account.quota_windows {
             lines.push(box_text(window, width));
@@ -261,7 +286,34 @@ mod tests {
             quota_windows: vec!["5h: 40%".into()],
             tokens_24h: None,
             as_of: Some("14:32".into()),
+            grants: GrantsSnapshot::default(),
         }
+    }
+
+    #[test]
+    fn account_card_shows_seat_grants_and_unknown_grant_state() {
+        use crate::status_cards::GrantEntry;
+        let mut seat = account("claude");
+        let plain = render_account_cards(std::slice::from_ref(&seat), 40).join("\n");
+        assert!(!plain.contains("grant"), "{plain}");
+        seat.grants = GrantsSnapshot::Known(vec![GrantEntry {
+            id: "grant-a".into(),
+            project: "alpha".into(),
+            remaining: 2,
+            used: 1,
+            total: 3,
+            expires_in: "1h30m".into(),
+            seat: Some("claude".into()),
+            role: None,
+        }]);
+        let lines = render_account_cards(std::slice::from_ref(&seat), 40);
+        assert!(
+            lines.contains(&"│ grant alpha: 2 reserved · exp 1h30m  │".to_string()),
+            "{lines:?}"
+        );
+        seat.grants = GrantsSnapshot::Unknown;
+        let unknown = render_account_cards(&[seat], 40).join("\n");
+        assert!(unknown.contains("grants ? (state unreadable)"), "{unknown}");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! into the exact card/refusal text the conformance scenarios pin.
 //! [`RealEngine::dispatch`] (task `20261102-fixer-393efb`) is the live
 //! `--yes` path: it re-resolves the same plan through
-//! [`RealEngine::resolve`] and hands it to a [`RealDispatchStore`] —
+//! [`RealEngine::resolve_with`] and hands it to a [`RealDispatchStore`] —
 //! the production `mv_engine::runner::DispatchStore` over `mv-state`
 //! (worktrees, routing log, task dirs) and `mv_engine::brief` — which
 //! `mv_engine::runner::dispatch` then drives against the real
@@ -47,7 +47,7 @@
 //! Builder chain…", `Role::display_name()`/`Role::config_key()`) — release
 //! policy (operator decision, task `20261103-fixer-fa9c70`): no aliases,
 //! and old names are read from on-disk history and translated, never
-//! written or shown in new output, dry-run included. [`RealEngine::resolve`]
+//! written or shown in new output, dry-run included. [`RealEngine::resolve_with`]
 //! no longer branches on whether it is resolving for a preview or a real
 //! launch; the task id it mints, the predicted and real agent name
 //! ([`role_short`]), the routing log's `role=` field
@@ -239,6 +239,11 @@ pub struct Plan {
     /// always the path `result.md` would be at, named in the "no status"
     /// message either way.
     pub wait_outcome: Option<WaitOutcome>,
+    /// True once this dispatch invocation has already warned on stderr that
+    /// `grant-state.json` is unreadable, so [`RealEngine::dispatch`] and
+    /// [`RealDispatchStore::recheck_admission`] do not print a duplicate
+    /// warning after [`RealEngine::plan`].
+    pub grant_state_warned: bool,
 }
 
 /// What a `--wait`-settled dispatch learned about the agent's turn: its
@@ -453,7 +458,7 @@ fn check_cited_inputs(
 /// scope` section), so warn that the paths named never reach a reader.
 /// Returns the warning text
 /// rather than printing it, so the caller ([`RealEngine::plan`]) can print
-/// it exactly once even though [`RealEngine::resolve`] itself runs twice on
+/// it exactly once even though [`RealEngine::resolve_with`] itself runs twice on
 /// a real (non-dry-run) dispatch.
 fn check_read_only_flags(
     request: &Request,
@@ -937,7 +942,7 @@ fn no_project_message(target: &Path, config: &Config) -> String {
 /// `project_path + NUL + role + NUL + task` with SHA-256, keeps the first
 /// six hex characters, and prefixes the UTC date. `role_key` is the
 /// role's current config key on every path — a `--dry-run` card and a
-/// real dispatch mint the same shape of id (see [`RealEngine::resolve`]).
+/// real dispatch mint the same shape of id (see [`RealEngine::resolve_with`]).
 fn task_id_for(project_root: &Path, role_key: &str, task: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(project_root.as_os_str().as_encoded_bytes());
@@ -1905,6 +1910,54 @@ fn render_chain_exhausted(
     message
 }
 
+fn unix_now() -> i64 {
+    mv_core::time::now_utc().unix_timestamp()
+}
+
+fn unreadable_grant_state_warning(err: &impl std::fmt::Display) -> String {
+    format!("warning: grant state unreadable ({err}); grants ignored, ordinary caps enforced")
+}
+
+fn warn_unreadable_grant_state(err: &impl std::fmt::Display) {
+    eprintln!("{}", unreadable_grant_state_warning(err));
+}
+
+/// Read `grant-state.json` for plan-time checks without creating `dispatch.lock`
+/// when no grant state file exists yet (so `--dry-run` stays read-only on a
+/// clean state directory). Whenever `grant-state.json` exists — or `metadata`
+/// fails with anything other than `NotFound` — delegates to `grant_store::load`
+/// so reads are serialized under `dispatch.lock`. On a load error, emits one
+/// warning via `emit_warning` and returns empty grant state so ordinary
+/// fleet/seat/project caps still hold without blocking dispatch fleet-wide.
+fn load_grants_for_plan_with_warn(
+    state_dir: &Path,
+    warned: &std::cell::Cell<bool>,
+    mut emit_warning: impl FnMut(&str),
+) -> mv_state::grant_store::GrantState {
+    let path = mv_state::grant_store::store_path(state_dir);
+    match std::fs::metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            mv_state::grant_store::GrantState::default()
+        }
+        Ok(_) | Err(_) => match mv_state::grant_store::load(state_dir) {
+            Ok(state) => state,
+            Err(err) => {
+                if !warned.replace(true) {
+                    emit_warning(&unreadable_grant_state_warning(&err));
+                }
+                mv_state::grant_store::GrantState::default()
+            }
+        },
+    }
+}
+
+fn load_grants_for_plan(
+    state_dir: &Path,
+    warned: &std::cell::Cell<bool>,
+) -> mv_state::grant_store::GrantState {
+    load_grants_for_plan_with_warn(state_dir, warned, |msg| eprintln!("{msg}"))
+}
+
 fn to_engine_error(
     error: engine_dispatch::DispatchError,
     role_display: &str,
@@ -2452,6 +2505,9 @@ struct Resolved {
     /// far — the `already_waited` it was resolved with plus whatever this
     /// resolve's own plan-time waits slept (card `20261122-b-4c82c5`).
     waited: f64,
+    /// True if this dispatch has already warned on stderr about unreadable
+    /// `grant-state.json`.
+    grant_state_warned: bool,
 }
 
 /// [`selector::RealSleeper`], tallying how long it slept so
@@ -2534,11 +2590,13 @@ impl RealEngine {
     /// role's current name — task `20261103-fixer-fa9c70` (this file's
     /// module doc; previously the `--dry-run` card alone used the
     /// retired name, task `20261102-fixer-e1e2c3`).
+    #[cfg(test)]
     fn resolve(&self, request: &Request) -> Result<Resolved, EngineError> {
-        self.resolve_with(request, &[], 0.0)
+        let grant_state_warned = std::cell::Cell::new(false);
+        self.resolve_with(request, &[], 0.0, &grant_state_warned)
     }
 
-    /// [`RealEngine::resolve`], with every seat in `full_at_admission`
+    /// [`RealEngine::resolve_with`], with every seat in `full_at_admission`
     /// read as at its cap regardless of what the live count says now —
     /// [`RealEngine::dispatch`]'s chain fallthrough (card
     /// `20261122-b-e78b3b`). Pinned rather than dropped from the chain, so
@@ -2564,6 +2622,7 @@ impl RealEngine {
         request: &Request,
         full_at_admission: &[FullAtAdmission],
         already_waited: f64,
+        grant_state_warned: &std::cell::Cell<bool>,
     ) -> Result<Resolved, EngineError> {
         if request.from_revise.is_some() && !request.task.trim().is_empty() {
             return Err(EngineError::Refused(
@@ -2740,7 +2799,16 @@ impl RealEngine {
             // authoritative check and always takes the live listing (card
             // `20261123-b-a80bc1`): this plan-time pass cannot see a live
             // worker pane no task history accounts for.
-            if engine_dispatch::check_fleet_capacity(&inputs).is_err() {
+            let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
+            let view = engine_dispatch::grant_capacity_view(
+                &grant_state,
+                &project_name,
+                minted_role_key,
+                unix_now(),
+            );
+            let needs_live_recount =
+                engine_dispatch::check_fleet_capacity_with_grants(&inputs, &view).is_err();
+            if needs_live_recount {
                 let live_statuses = live_agent_statuses();
                 inputs.fleet_open =
                     fleet_open_counts(&config, &project_name, live_statuses.as_ref()).0;
@@ -2817,8 +2885,17 @@ impl RealEngine {
         // 20261123-b-03108f: later polls drop the admission pins too.
         let mut first_chain = Some(seats.clone());
         let mut chain_source = || first_chain.take().unwrap_or_else(|| read_chain(false));
+        let load_grant_view = || -> engine_dispatch::GrantCapacityView {
+            let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
+            engine_dispatch::grant_capacity_view(
+                &grant_state,
+                &project_name,
+                minted_role_key,
+                unix_now(),
+            )
+        };
         let mut sleeper = TallyingSleeper::default();
-        let selection = engine_dispatch::plan_dispatch_with_quota(
+        let selection = engine_dispatch::plan_dispatch_with_quota_and_grants(
             &req,
             &routing,
             &ConfigAccounts(&config),
@@ -2830,6 +2907,7 @@ impl RealEngine {
             &mut sleeper,
             Instant::now(),
             &|| Some(dispatch_quota_snapshot(&config, &config_dir)),
+            &load_grant_view,
         )
         .map_err(|e| to_engine_error(e, &role_display, &project_name))?;
         // `breaker` is an opaque `impl Trait` (closures capturing
@@ -2874,13 +2952,15 @@ impl RealEngine {
             exclusion_notes: exclusions.notes,
             scope_warning,
             waited: already_waited + sleeper.slept,
+            grant_state_warned: grant_state_warned.get(),
         })
     }
 }
 
 impl Engine for RealEngine {
     fn plan(&self, request: &Request) -> Result<Plan, EngineError> {
-        let resolved = self.resolve(request)?;
+        let grant_state_warned = std::cell::Cell::new(false);
+        let resolved = self.resolve_with(request, &[], 0.0, &grant_state_warned)?;
         if let Some(warning) = &resolved.scope_warning {
             eprintln!("{warning}");
         }
@@ -2905,6 +2985,7 @@ impl Engine for RealEngine {
             pane: String::new(),
             status_path: String::new(),
             wait_outcome: None,
+            grant_state_warned: resolved.grant_state_warned,
         })
     }
 
@@ -2914,10 +2995,10 @@ impl Engine for RealEngine {
     /// `DispatchPlanner.plan` just built. `_plan` (the `--dry-run` answer
     /// from a possibly-earlier moment) is intentionally not reused for the
     /// real launch: admission, the chosen seat, and even the chain's
-    /// shape can have moved on since, and [`resolve`](RealEngine::resolve)
+    /// shape can have moved on since, and [`resolve_with`](RealEngine::resolve_with)
     /// — plus `RealDispatchStore::recheck_admission` under the fleet lock
     /// — is what re-answers all of that against *now*, not then.
-    fn dispatch(&self, request: &Request, _plan: Plan) -> Result<Plan, EngineError> {
+    fn dispatch(&self, request: &Request, plan: Plan) -> Result<Plan, EngineError> {
         // Critic finding 9: a title is validated before anything is
         // created — `record_dispatch`'s routing-log line is tab-delimited,
         // so an embedded tab or newline would corrupt it or a later field.
@@ -2938,7 +3019,8 @@ impl Engine for RealEngine {
             .wait_for_seat_seconds
             .unwrap_or(selector::DEFAULT_SEAT_WAIT_TIMEOUT_SECS);
 
-        let resolved = self.resolve(request)?;
+        let grant_state_warned = std::cell::Cell::new(plan.grant_state_warned);
+        let resolved = self.resolve_with(request, &[], 0.0, &grant_state_warned)?;
         let role_display = resolved.role_display.clone();
         let minted_role_key = resolved.minted_role_key;
         let mut seat_name = resolved.selection.seat.name.clone();
@@ -2992,6 +3074,9 @@ impl Engine for RealEngine {
         let mut noted_fleet_wait = false;
         let attempt = loop {
             let attempt = runner::dispatch(&mut store, &mut herdr, &current_pane, &timing);
+            if store.grant_state_warned {
+                grant_state_warned.set(true);
+            }
             // Card `20261122-b-4c82c5`: selection saw a free fleet slot
             // (or waited for one), but by the time admission held the fleet
             // lock the fleet was full again — a sibling `--wait-for-seat`
@@ -3024,7 +3109,12 @@ impl Engine for RealEngine {
                 }
                 let pause = selector::DEFAULT_POLL_INTERVAL_SECS.min(wait_budget - waited);
                 thread::sleep(Duration::from_secs_f64(pause));
-                let next = self.resolve_with(request, &full_at_admission, waited + pause)?;
+                let next = self.resolve_with(
+                    request,
+                    &full_at_admission,
+                    waited + pause,
+                    &grant_state_warned,
+                )?;
                 waited = next.waited;
                 seat_name = next.selection.seat.name.clone();
                 store = RealDispatchStore::new(next, request);
@@ -3058,7 +3148,8 @@ impl Engine for RealEngine {
                         cap,
                     }),
                 }
-                let next = self.resolve_with(request, &full_at_admission, waited)?;
+                let next =
+                    self.resolve_with(request, &full_at_admission, waited, &grant_state_warned)?;
                 let action = if next.selection.seat.name == seat_name {
                     "waited for it to free (--wait-for-seat)".to_string()
                 } else {
@@ -3086,19 +3177,20 @@ impl Engine for RealEngine {
                 }
                 return Err(no_seat_admitted(&role_display, &full_at_admission, None));
             }
-            let next = match self.resolve_with(request, &full_at_admission, waited) {
-                Ok(next) => next,
-                Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
-                    return Err(halt)
-                }
-                Err(other) => {
-                    return Err(no_seat_admitted(
-                        &role_display,
-                        &full_at_admission,
-                        Some(other),
-                    ))
-                }
-            };
+            let next =
+                match self.resolve_with(request, &full_at_admission, waited, &grant_state_warned) {
+                    Ok(next) => next,
+                    Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
+                        return Err(halt)
+                    }
+                    Err(other) => {
+                        return Err(no_seat_admitted(
+                            &role_display,
+                            &full_at_admission,
+                            Some(other),
+                        ))
+                    }
+                };
             fallthrough_notes.push(format!(
                 "  seat {seat_name:?} reached its open-agent cap before admission \
                  ({open_now}/{cap} open); falling through to {:?}",
@@ -3257,6 +3349,7 @@ impl Engine for RealEngine {
                         .display()
                         .to_string(),
                     wait_outcome,
+                    grant_state_warned: grant_state_warned.get(),
                 })
             }
             // Critic finding 2 / the smoke finding's exit-code bug: a
@@ -3325,7 +3418,7 @@ pub(super) enum StoreGuard {
 }
 
 /// The production [`DispatchStore`]: everything [`PreparedLaunch`] needs,
-/// resolved once by [`RealEngine::resolve`] and carried here for
+/// resolved once by [`RealEngine::resolve_with`] and carried here for
 /// `mv_engine::runner::dispatch` to call back into while the fleet/project
 /// locks it manages are held. See this file's module doc and `result.md`
 /// for what is and is not ported to full Python parity.
@@ -3387,7 +3480,7 @@ pub(super) struct RealDispatchStore {
     /// can record `state=lane-setup-failed` instead of the generic
     /// `state=failed-to-start` (critic finding 8).
     lane_setup_failed: bool,
-    /// The pool and token [`RealEngine::resolve`]'s selection actually
+    /// The pool and token [`RealEngine::resolve_with`]'s selection actually
     /// claimed a half-open breaker trial under, if any — carried so
     /// [`release_trial`](DispatchStore::release_trial) can release the
     /// exact trial this dispatch holds on a failed start (card
@@ -3422,6 +3515,16 @@ pub(super) struct RealDispatchStore {
     /// `20261122-b-4c82c5`) rather than returning at once. `None` for
     /// every other refusal.
     admission_fleet_full: Option<String>,
+    /// Matching operator grant id verified by
+    /// [`recheck_admission`](DispatchStore::recheck_admission) while holding
+    /// `dispatch.lock`, to be consumed atomically inside
+    /// [`record_dispatch`](DispatchStore::record_dispatch) once preparation,
+    /// validation, and brief writing succeed (still under the same fleet lock)
+    /// so a failed launch never burns a lane.
+    admitted_grant_id: Option<String>,
+    /// True once this dispatch invocation has already printed the unreadable
+    /// `grant-state.json` warning to stderr, preventing duplicate warnings.
+    grant_state_warned: bool,
 }
 
 impl RealDispatchStore {
@@ -3492,7 +3595,16 @@ impl RealDispatchStore {
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
             admission_fleet_full: None,
+            admitted_grant_id: None,
+            grant_state_warned: resolved.grant_state_warned,
         }
+    }
+
+    fn seat_requires_role_bypass(&self) -> bool {
+        self.account
+            .roles_allowed
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&self.role))
     }
 
     /// Build a store for one council seat, already resolved by
@@ -3579,6 +3691,8 @@ impl RealDispatchStore {
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
             admission_fleet_full: None,
+            admitted_grant_id: None,
+            grant_state_warned: false,
         }
     }
 
@@ -4715,6 +4829,7 @@ impl DispatchStore for RealDispatchStore {
     /// `cli.py:3502-3525`, which this port's broader reconcile/reclaim pass
     /// below still skips under that flag.
     fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+        self.admitted_grant_id = None;
         match &self.into {
             None => {
                 self.task_id = self.collision_rebind(&self.task_id_base)?;
@@ -4774,6 +4889,22 @@ impl DispatchStore for RealDispatchStore {
                 &mut agents,
             );
         }
+        // Non-Council dispatch rechecks fleet halt and quota park before
+        // admitting or committing any grant (same boundary as
+        // `check_halt_before_pane_creation`).
+        if self.role != Role::Council {
+            let halt = RealHalt {
+                state_dir: &self.config_dir,
+            };
+            engine_dispatch::check_halt_before_pane_creation(&halt, self.force)
+                .map_err(|e| RunnerError::Refused(e.to_string()))?;
+            let quota_park =
+                engine_dispatch::read_quota_park(&self.project_root, &self.project_name)
+                    .map_err(|e| RunnerError::Refused(e.to_string()))?;
+            let _ = engine_dispatch::check_quota_park(quota_park.as_ref(), self.force)
+                .map_err(|e| RunnerError::Refused(e.to_string()))?;
+        }
+
         // Card 20261123-b-a80bc1: the same live count `plan_dispatch`'s
         // `capacity_source` and `workers N/CAP` use, asked fresh under the
         // fleet lock — never a conservative pass that skips the listing
@@ -4781,6 +4912,23 @@ impl DispatchStore for RealDispatchStore {
         // count and the seat-cap probe below.
         let listing = live_agent_listing();
         let live_statuses = listing.as_ref().and_then(checked_agent_statuses);
+        let grant_state = match mv_state::grant_store::load(&self.config_dir) {
+            Ok(state) => state,
+            Err(err) => {
+                if !self.grant_state_warned {
+                    warn_unreadable_grant_state(&err);
+                    self.grant_state_warned = true;
+                }
+                mv_state::grant_store::GrantState::default()
+            }
+        };
+        let now_unix = unix_now();
+        let grant_view = engine_dispatch::grant_capacity_view(
+            &grant_state,
+            &self.project_name,
+            self.role.config_key(),
+            now_unix,
+        );
         let (fleet_open, other_floor_gaps) =
             fleet_open_counts(&self.config, &self.project_name, live_statuses.as_ref());
         let project = &self.config.projects[&self.project_name];
@@ -4793,34 +4941,122 @@ impl DispatchStore for RealDispatchStore {
             other_floor_gaps,
             batch_count: 1,
         };
-        if let Err(e) = engine_dispatch::check_fleet_capacity(&capacity) {
-            let text = e.to_string();
-            self.admission_fleet_full = Some(text.clone());
-            return Err(RunnerError::Refused(text));
+        let requires_role_bypass = self.seat_requires_role_bypass();
+        let grant_decision = match engine_dispatch::evaluate_final_admission_with_grants(
+            &capacity,
+            &grant_view,
+            &self.account.name,
+            requires_role_bypass,
+        ) {
+            Ok(decision) => decision,
+            Err(e) => {
+                let text = e.to_string();
+                if matches!(
+                    e,
+                    engine_dispatch::DispatchError::FleetCapExceeded { .. }
+                        | engine_dispatch::DispatchError::FleetCapExceededWithGrants { .. }
+                        | engine_dispatch::DispatchError::ProjectCeilingExceeded { .. }
+                        | engine_dispatch::DispatchError::ProjectFloorBorrowRefused { .. }
+                ) {
+                    self.admission_fleet_full = Some(text.clone());
+                }
+                return Err(RunnerError::Refused(text));
+            }
+        };
+
+        if matches!(
+            grant_decision,
+            engine_dispatch::GrantCapacityDecision::Granted { .. }
+        ) && live_statuses.is_none()
+        {
+            return Err(RunnerError::Refused(
+                "dispatch refused: Herdr could not confirm live fleet/seat state; grant was not consumed"
+                    .into(),
+            ));
         }
 
         let quota = dispatch_quota_snapshot(&self.config, &self.config_dir);
-        let cap = quota.effective_cap(
-            &self.account.pool,
-            mv_engine::seatstate::get_cap(&self.config_dir, &self.account.name),
-        );
-        if let Some(cap) = cap {
-            let open_now = listing
+        let live_counts = listing
+            .as_ref()
+            .filter(|_| live_statuses.is_some())
+            .map(|result| open_counts_from_listing(&self.config, result));
+        let mut seat = seat_from_account(&self.account, &self.config_dir, &live_counts);
+        let cap = quota.effective_cap(&self.account.pool, seat.cap);
+        if cap.is_some() {
+            seat.open_count = live_counts
                 .as_ref()
-                .filter(|_| live_statuses.is_some())
-                .map(|result| open_counts_from_listing(&self.config, result))
                 .map(|counts| counts.get(&self.account.short).copied().unwrap_or(0));
-            if let Some(open_now) = open_now.filter(|open| *open >= cap) {
-                self.admission_seat_full = Some((open_now, cap));
-                return Err(RunnerError::Refused(format!(
-                    "seat {:?} is now at its open-agent cap ({open_now}/{cap} open)",
-                    self.account.name
-                )));
-            }
-            if open_now.is_none() {
-                warn_unknown_seat_count();
-            }
         }
+        let open_now = seat.open_count;
+        let admission_grant_rules = match &grant_decision {
+            engine_dispatch::GrantCapacityDecision::Granted { grant_id, .. }
+                if grant_state
+                    .active
+                    .get(grant_id)
+                    .and_then(|g| g.role.as_deref())
+                    == Some(self.role.config_key()) =>
+            {
+                Some(selector::GrantSelectorRules {
+                    required_seats: None,
+                    bypass_roles_allowed_any_seat: false,
+                    bypass_roles_allowed_seats: std::collections::BTreeSet::from([self
+                        .account
+                        .name
+                        .clone()]),
+                })
+            }
+            _ => None,
+        };
+        let floors = selector::QuotaFloors {
+            reviewer_min_quota_percent: if self.role == Role::Critic {
+                Some(self.config.review_policy.min_quota_percent as f64)
+            } else {
+                None
+            },
+            fleet_min_quota_percent: Some(self.config.dispatch_min_quota_percent as f64),
+        };
+        let select_params = selector::SelectParams {
+            role: self.role.config_key(),
+            reviewer_role: Role::Critic.config_key(),
+            nexus_role: Role::Nexus.config_key(),
+            exclude_vendors: &[],
+            task_len_chars: self.task_text.chars().count(),
+            floors,
+            policy: selector::FallbackPolicy::Degrade,
+            task_id: &self.task_id_base,
+            trial_token: self.trial.as_ref().map(|(_, token)| token.as_str()),
+            project: &self.project_name,
+        };
+        let breaker = real_breaker(&self.config_dir);
+        if let Err(skip) = selector::check_seat_with_quota_and_grants(
+            &seat,
+            &select_params,
+            &breaker,
+            Instant::now(),
+            Some(&quota),
+            admission_grant_rules.as_ref(),
+        ) {
+            if skip.cause == selector::Cause::AtCapacity {
+                if let (Some(open_now), Some(cap)) = (open_now, cap) {
+                    self.admission_seat_full = Some((open_now, cap));
+                    return Err(RunnerError::Refused(format!(
+                        "seat {:?} is now at its open-agent cap ({open_now}/{cap} open)",
+                        self.account.name
+                    )));
+                }
+            }
+            return Err(RunnerError::Refused(format!(
+                "seat {:?} cannot be admitted: {}",
+                self.account.name, skip.reason
+            )));
+        }
+        if cap.is_some() && open_now.is_none() {
+            warn_unknown_seat_count();
+        }
+        self.admitted_grant_id = match grant_decision {
+            engine_dispatch::GrantCapacityDecision::Granted { grant_id, .. } => Some(grant_id),
+            engine_dispatch::GrantCapacityDecision::Ordinary => None,
+        };
         Ok(())
     }
 
@@ -5102,6 +5338,58 @@ impl DispatchStore for RealDispatchStore {
             line.push_str(&format!("\ttitle={}", json_quote(title)));
         }
         line.push_str(&format!("\tbranch={}", self.branch));
+        if let Some(grant_id) = self.admitted_grant_id.clone() {
+            // Re-verify fleet halt right before consuming the reservation so a
+            // halt written during `prepare` never burns a lane.
+            self.check_halt_before_pane_creation()?;
+            let role_key = self.role.config_key();
+            let seat_name = self.account.name.as_str();
+            let project_name = self.project_name.as_str();
+            let requires_role_bypass = self.seat_requires_role_bypass();
+            let now_unix = unix_now();
+            mv_state::grant_store::with_locked(&self.config_dir, |grants| {
+                let grant = grants
+                    .snapshot()
+                    .active
+                    .get(&grant_id)
+                    .filter(|g| g.is_active(now_unix))
+                    .ok_or_else(|| {
+                        mv_state::grant_store::StoreError::Invalid(format!(
+                            "operator grant {grant_id:?} is no longer active at dispatch commit"
+                        ))
+                    })?;
+                if requires_role_bypass && grant.role.as_deref() != Some(role_key) {
+                    return Err(mv_state::grant_store::StoreError::Invalid(format!(
+                        "operator grant {grant_id:?} does not explicitly authorize role {role_key:?}"
+                    )));
+                }
+                if grants
+                    .consume(
+                        &grant_id,
+                        project_name,
+                        Some(seat_name),
+                        Some(role_key),
+                        now_unix,
+                    )
+                    .is_none()
+                {
+                    return Err(mv_state::grant_store::StoreError::Invalid(format!(
+                        "operator grant {grant_id:?} could not be consumed for \
+                         {project_name}/{role_key}/{seat_name}"
+                    )));
+                }
+                // Acquires the project lock while the fleet lock is already
+                // held (fleet -> project lock order). If the routing-log write
+                // fails, returning `Err` rolls back the in-memory consume so
+                // `grant-state.json` is never written.
+                self.append_routing(&line)
+                    .map_err(|err| mv_state::grant_store::StoreError::Invalid(err.to_string()))?;
+                Ok(())
+            })
+            .map_err(|err| RunnerError::Refused(format!("grant consumption: {err}")))?;
+            self.admitted_grant_id = None;
+            return Ok(());
+        }
         self.append_routing(&line)
     }
 
@@ -5373,6 +5661,7 @@ mod tests {
             pane: "w1:p1".into(),
             status_path: "/repo/.multiverse/tasks/20261102-builder-abc123/status".into(),
             wait_outcome: None,
+            grant_state_warned: false,
         }
     }
 
@@ -11261,5 +11550,743 @@ review_scope = "repo"
                 && !rereview_out.contains("+pub fn v1() {}"),
             "{rereview_out}"
         );
+    }
+
+    // --- operator lane grants (card 20261206-b-3b92a8 slice 3) -----------
+
+    fn write_fake_herdr_agents(agents_json: &str) -> tempfile::TempPath {
+        let script = tempfile::Builder::new()
+            .prefix("mv-cli-grant-herdr-")
+            .suffix(".sh")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n  \
+                 \"agent list\") printf '%s' '{{\"result\": {{\"agents\": {agents_json}}}}}' ;;\n  \
+                 \"pane layout\") printf '%s' '{{\"result\": {{\"panes\": []}}}}' ;;\n  \
+                 \"pane split\") printf '%s' '{{\"result\": {{\"pane_id\": \"w1:p9\"}}}}' ;;\n  \
+                 \"pane new\") printf '%s' '{{\"result\": {{\"pane_id\": \"w1:p9\"}}}}' ;;\n  \
+                 \"agent start\") printf '%s' '{{\"result\": {{\"ok\": true}}}}' ;;\n  \
+                 \"agent get\") printf '%s' '{{\"result\": {{\"agent\": {{\"pane_id\": \"w1:p9\", \"agent_status\": \"idle\", \"state_change_seq\": 1}}}}}}' ;;\n  \
+                 \"pane read\") printf '%s' '{{\"result\": {{\"text\": \"ready> \"}}}}' ;;\n  \
+                 \"agent prompt\") printf '%s' '{{\"result\": {{\"ok\": true}}}}' ;;\n  \
+                 *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    fn create_test_grant(
+        state_dir: &Path,
+        id: &str,
+        project: &str,
+        lanes: u32,
+        seat: Option<&str>,
+        role: Option<&str>,
+    ) {
+        let now = unix_now();
+        mv_state::grant_store::with_locked(state_dir, |grants| {
+            grants.create(
+                mv_state::grant_store::NewGrant {
+                    id: id.into(),
+                    project: project.into(),
+                    lanes,
+                    expires_at: now + 3600,
+                    seat: seat.map(str::to_string),
+                    role: role.map(str::to_string),
+                    operator: "operator".into(),
+                    reason: "slice 3 test".into(),
+                },
+                now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn write_grant_test_config(
+        config_dir: &Path,
+        max_concurrent: u32,
+        projects_toml: &str,
+        extra_accounts_toml: &str,
+    ) -> PathBuf {
+        let config_path = config_dir.join("config.toml");
+        let body = format!(
+            "max_concurrent = {max_concurrent}\n\
+             [accounts.seat-a]\n\
+             kind = \"codex\"\n\
+             short = \"sa\"\n\
+             config_dir_var = \"CODEX_HOME\"\n\
+             config_dir = \"{}\"\n\
+             pool = \"codex:a\"\n\
+             {extra_accounts_toml}\n\
+             {projects_toml}\n\
+             [roles.scout]\n\
+             write_scope = \"none\"\n\
+             skills = []\n\
+             [roles.scout.models]\n\
+             codex = \"gpt-test\"\n\
+             [roles.builder]\n\
+             write_scope = \"declared\"\n\
+             skills = []\n\
+             [roles.builder.models]\n\
+             codex = \"gpt-test\"\n",
+            config_dir.join("account-a").display(),
+        );
+        std::fs::write(&config_path, body).unwrap();
+        config_path
+    }
+
+    fn grant_dispatch_request(
+        project_path: &Path,
+        config_path: &Path,
+        role: &str,
+        dry_run: bool,
+    ) -> Request {
+        Request {
+            project_path: project_path.display().to_string(),
+            task: "execute slice 3 test task".into(),
+            role: Some(role.into()),
+            title: None,
+            into: None,
+            from_revise: None,
+            inputs: vec![],
+            scope: vec![],
+            reviewing: vec![],
+            commits: vec![],
+            exclude_vendor: vec![],
+            prefer: vec![],
+            column: None,
+            full: false,
+            wait: false,
+            timeout_seconds: 60.0,
+            wait_for_seat: false,
+            wait_for_seat_seconds: None,
+            no_reconcile: true,
+            force: false,
+            dry_run,
+            config_override: Some(config_path.display().to_string()),
+        }
+    }
+
+    #[test]
+    fn grant_other_project_reservation_blocks_ordinary_dispatch_at_plan_and_admission() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_b = std::fs::canonicalize(repo_b.path()).unwrap();
+        init_git_project(&project_a);
+        init_git_project(&project_b);
+
+        let projects = format!(
+            "[projects.project-a]\npath = \"{}\"\n[projects.project-a.chains]\nscout = [\"seat-a\"]\n\
+             [projects.project-b]\npath = \"{}\"\n[projects.project-b.chains]\nscout = [\"seat-a\"]\n",
+            project_a.display(),
+            project_b.display(),
+        );
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg_dir.path(), 1, &projects, "");
+        create_test_grant(state_dir, "grant-b-last", "project-b", 1, None, None);
+
+        // Plan-time ordinary dispatch for project-a is refused because project-b
+        // holds the last lane via its active reservation.
+        let req = grant_dispatch_request(&project_a, &config_path, "scout", true);
+        let err = RealEngine.plan(&req).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("workers 0/1 (+ 1 reserved by active grants)"),
+            "expected reservation block, got: {msg}"
+        );
+
+        // Direct final-admission recheck also refuses project-a and leaves
+        // project-b's reservation intact.
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            "project-a".into(),
+            project_a,
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261206-scout-111111".into(),
+            "ordinary work".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        let adm_err = store.recheck_admission().unwrap_err();
+        assert!(
+            adm_err
+                .to_string()
+                .contains("workers 0/1 (+ 1 reserved by active grants)"),
+            "{adm_err}"
+        );
+        assert!(store.admission_fleet_full.is_some());
+        let after = mv_state::grant_store::load(state_dir).unwrap();
+        assert_eq!(after.active["grant-b-last"].remaining_lanes, 1);
+    }
+
+    #[test]
+    fn grant_allows_overage_and_consumes_atomically_on_launch_but_not_on_dry_run() {
+        let script = write_fake_herdr_agents(
+            r#"[{"pane_id": "w1:p1", "agent_status": "working", "name": "other-worker"}]"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_b = std::fs::canonicalize(repo_b.path()).unwrap();
+        init_git_project(&project_a);
+        init_git_project(&project_b);
+        // One live worker in project-b fills max_concurrent = 1.
+        write_routing_log(
+            &project_b,
+            "2026-12-06T00:00:00+00:00\tevent=dispatch\ttask=20261206-scout-aaaaaa\t\
+             project=project-b\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+             reason=\tagent=other-worker\tbranch=main\n",
+        );
+
+        let projects = format!(
+            "[projects.project-a]\npath = \"{}\"\n[projects.project-a.chains]\nscout = [\"seat-a\"]\n\
+             [projects.project-b]\npath = \"{}\"\n[projects.project-b.chains]\nscout = [\"seat-a\"]\n",
+            project_a.display(),
+            project_b.display(),
+        );
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg_dir.path(), 1, &projects, "");
+        create_test_grant(state_dir, "grant-overage", "project-a", 1, None, None);
+
+        // --dry-run succeeds over max_concurrent=1 and NEVER consumes the lane.
+        let dry_req = grant_dispatch_request(&project_a, &config_path, "scout", true);
+        let plan = RealEngine.plan(&dry_req).unwrap();
+        assert_eq!(plan.seat, "seat-a");
+        let after_dry = mv_state::grant_store::load(state_dir).unwrap();
+        assert_eq!(after_dry.active["grant-overage"].remaining_lanes, 1);
+
+        // Real admission + prepare + record_dispatch consumes the lane atomically.
+        let live_req = grant_dispatch_request(&project_a, &config_path, "scout", false);
+        let resolved = RealEngine.resolve(&live_req).unwrap();
+        let mut store = RealDispatchStore::new(resolved, &live_req);
+        let _fleet = store.lock_fleet().unwrap();
+        store.recheck_admission().unwrap();
+        assert_eq!(store.admitted_grant_id.as_deref(), Some("grant-overage"));
+        let launch = {
+            let _proj = store.lock_project().unwrap();
+            store.prepare().unwrap()
+        };
+        store.record_dispatch(&launch).unwrap();
+        assert_eq!(store.admitted_grant_id, None);
+        drop(_fleet);
+
+        let after_launch = mv_state::grant_store::load(state_dir).unwrap();
+        assert!(after_launch.active.is_empty());
+        assert_eq!(after_launch.history.len(), 1);
+        assert_eq!(after_launch.history[0].id, "grant-overage");
+        assert_eq!(
+            after_launch.history[0].status,
+            mv_state::grant_store::GrantStatus::Exhausted
+        );
+        assert_eq!(after_launch.history[0].consumed_lanes, 1);
+        assert_eq!(after_launch.history[0].remaining_lanes, 0);
+    }
+
+    #[test]
+    fn grant_floor_gaps_and_project_ceiling_bypass_only_matching_role_and_seat() {
+        let script = write_fake_herdr_agents(
+            r#"[{"pane_id": "w1:p1", "agent_status": "working", "name": "a-worker"}]"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        let repo_c = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_b = std::fs::canonicalize(repo_b.path()).unwrap();
+        let project_c = std::fs::canonicalize(repo_c.path()).unwrap();
+        init_git_project(&project_a);
+        init_git_project(&project_b);
+        init_git_project(&project_c);
+        write_routing_log(
+            &project_a,
+            "2026-12-06T00:00:00+00:00\tevent=dispatch\ttask=20261206-scout-aaaaaa\t\
+             project=project-a\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+             reason=\tagent=a-worker\tbranch=main\n",
+        );
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let extra_accounts = format!(
+            "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:b\"\n",
+            cfg_dir.path().join("account-b").display(),
+        );
+        let projects = format!(
+            "[projects.project-a]\npath = \"{}\"\nmax_slots = 1\n\
+             [projects.project-a.chains]\nscout = [\"seat-a\", \"seat-b\"]\nbuilder = [\"seat-a\", \"seat-b\"]\n\
+             [projects.project-b]\npath = \"{}\"\nmin_slots = 1\n\
+             [projects.project-b.chains]\nscout = [\"seat-a\"]\n\
+             [projects.project-c]\npath = \"{}\"\nmin_slots = 1\n\
+             [projects.project-c.chains]\nscout = [\"seat-a\"]\n",
+            project_a.display(),
+            project_b.display(),
+            project_c.display(),
+        );
+        let config_path = write_grant_test_config(cfg_dir.path(), 4, &projects, &extra_accounts);
+        // project-c has a 2-lane grant, leaving project-b's 1 floor gap intact.
+        create_test_grant(state_dir, "grant-c", "project-c", 2, None, None);
+        // project-a has a grant specifically for builder on seat-b.
+        create_test_grant(
+            state_dir,
+            "grant-a-builder",
+            "project-a",
+            1,
+            Some("seat-b"),
+            Some("builder"),
+        );
+
+        // Non-matching scout on project-a does NOT bypass project-a's ceiling (1/1).
+        let scout_req = grant_dispatch_request(&project_a, &config_path, "scout", true);
+        let scout_err = RealEngine.plan(&scout_req).unwrap_err();
+        assert!(
+            format!("{scout_err:?}").contains("ceiling is 1"),
+            "{scout_err:?}"
+        );
+
+        // Matching builder on project-a bypasses project-a's ceiling and targets seat-b.
+        let builder_req = grant_dispatch_request(&project_a, &config_path, "builder", true);
+        let builder_plan = RealEngine.plan(&builder_req).unwrap();
+        assert_eq!(builder_plan.seat, "seat-b");
+
+        // Remove project-a ceiling to test floor-gap preservation for project-b:
+        // live_open=1 (project-a) + reserved=2 (project-c) = 3; batch 1 leaves
+        // free_after=0 while project-b still needs min_slots=1.
+        let projects_no_ceil = projects.replace("max_slots = 1\n", "");
+        let config_path2 =
+            write_grant_test_config(cfg_dir.path(), 4, &projects_no_ceil, &extra_accounts);
+        let floor_req = grant_dispatch_request(&project_a, &config_path2, "scout", true);
+        let floor_err = RealEngine.plan(&floor_req).unwrap_err();
+        let floor_msg = format!("{floor_err:?}");
+        assert!(
+            floor_msg.contains("other projects still need 1 slot(s)")
+                && floor_msg.contains("project-b"),
+            "{floor_msg}"
+        );
+    }
+
+    #[test]
+    fn grant_roles_allowed_bypass_requires_explicit_role_not_wildcard_or_force() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        init_git_project(&project_a);
+
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let config_path = cfg_dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "max_concurrent = 2\n\
+                 [accounts.seat-a]\n\
+                 kind = \"codex\"\n\
+                 short = \"sa\"\n\
+                 config_dir_var = \"CODEX_HOME\"\n\
+                 config_dir = \"{}\"\n\
+                 pool = \"codex:a\"\n\
+                 roles_allowed = [\"scout\"]\n\
+                 [projects.project-a]\n\
+                 path = \"{}\"\n\
+                 [projects.project-a.chains]\n\
+                 builder = [\"seat-a\"]\n\
+                 [roles.builder]\n\
+                 write_scope = \"declared\"\n\
+                 skills = []\n\
+                 [roles.builder.models]\n\
+                 codex = \"gpt-test\"\n",
+                cfg_dir.path().join("account-a").display(),
+                project_a.display(),
+            ),
+        )
+        .unwrap();
+
+        // Wildcard grant (role=None) + --force MUST NOT bypass roles_allowed.
+        create_test_grant(state_dir, "grant-wild", "project-a", 1, None, None);
+        let mut req = grant_dispatch_request(&project_a, &config_path, "builder", true);
+        req.force = true;
+        let err = RealEngine.plan(&req).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("roles_allowed"),
+            "wildcard grant must not bypass roles_allowed: {err:?}"
+        );
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-wild"].remaining_lanes,
+            1
+        );
+
+        // Explicit grant naming builder + seat-a DOES bypass roles_allowed.
+        create_test_grant(
+            state_dir,
+            "grant-explicit-builder",
+            "project-a",
+            1,
+            Some("seat-a"),
+            Some("builder"),
+        );
+        let plan = RealEngine.plan(&req).unwrap();
+        assert_eq!(plan.seat, "seat-a");
+    }
+
+    #[test]
+    fn grant_is_not_consumed_on_failed_safety_checks_or_failed_prepare() {
+        let script = write_fake_herdr_agents(
+            r#"[{"pane_id": "w1:p1", "agent_status": "working", "name": "other-scou-sa"}]"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        init_git_project(&project_a);
+        write_routing_log(
+            &project_a,
+            "2026-12-06T00:00:00+00:00\tevent=dispatch\ttask=20261206-scout-111111\t\
+             project=project-a\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+             reason=\tagent=other-scou-sa\tbranch=main\n",
+        );
+
+        let projects = format!(
+            "[projects.project-a]\npath = \"{}\"\n[projects.project-a.chains]\nscout = [\"seat-a\"]\n",
+            project_a.display(),
+        );
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg_dir.path(), 4, &projects, "");
+        create_test_grant(
+            state_dir,
+            "grant-safe",
+            "project-a",
+            1,
+            Some("seat-a"),
+            Some("scout"),
+        );
+
+        let make_store = |config_path: &Path| {
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+            let account = config.accounts["seat-a"].clone();
+            let mut store = RealDispatchStore::for_seat(
+                config,
+                state_dir.to_path_buf(),
+                "project-a".into(),
+                project_a.clone(),
+                Role::Scout,
+                account,
+                "gpt-test".into(),
+                "20261206-scout-222222".into(),
+                "safety check".into(),
+                "test".into(),
+                false,
+            );
+            store.no_reconcile = true;
+            store
+        };
+
+        // 1. Per-seat cap reached -> refused, grant untouched.
+        mv_engine::seatstate::set_cap(state_dir, "seat-a", Some(1)).unwrap();
+        let mut store = make_store(&config_path);
+        assert!(store.recheck_admission().is_err());
+        assert!(store.admission_seat_full.is_some());
+        assert_eq!(store.admitted_grant_id, None);
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-safe"].remaining_lanes,
+            1
+        );
+        mv_engine::seatstate::set_cap(state_dir, "seat-a", None).unwrap();
+
+        // 2. Quota hard ceiling -> refused, grant untouched.
+        let now = mv_core::time::now_utc();
+        mv_state::gauge::with_locked(state_dir, |gauges| {
+            gauges.insert(
+                "codex:a".into(),
+                mv_state::gauge::GaugeEntry {
+                    percent_left: Some(2.0),
+                    observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                    resets_at: Some(mv_core::time::format_seconds_utc(
+                        now + time::Duration::hours(2),
+                    )),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let mut store = make_store(&config_path);
+        let err = store.recheck_admission().unwrap_err();
+        assert!(err.to_string().contains("hard ceiling"), "{err}");
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-safe"].remaining_lanes,
+            1
+        );
+        mv_state::gauge::with_locked(state_dir, |gauges| {
+            gauges.remove("codex:a");
+        })
+        .unwrap();
+
+        // 3. Open pool breaker -> refused, grant untouched.
+        breaker::trip(
+            state_dir,
+            "codex:a",
+            now,
+            breaker::TripRequest {
+                vendor: "codex",
+                kind: breaker::BreakerKind::Rolling,
+                rule: "test-trip",
+                caller: "test",
+                evidence_path: None,
+                pane_text: None,
+                project_root: None,
+                manual: false,
+            },
+        )
+        .unwrap();
+        let mut store = make_store(&config_path);
+        let err = store.recheck_admission().unwrap_err();
+        assert!(err.to_string().contains("breaker open"), "{err}");
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-safe"].remaining_lanes,
+            1
+        );
+        breaker::reset(state_dir, "codex:a", now, "test").unwrap();
+
+        // 4. Active fleet halt -> refused, grant untouched.
+        std::fs::write(
+            state_dir.join("halt"),
+            "{\"reason\": \"maintenance\", \"since\": \"2026-12-06T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let mut store = make_store(&config_path);
+        let err = store.recheck_admission().unwrap_err();
+        assert!(err.to_string().contains("fleet halted"), "{err}");
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-safe"].remaining_lanes,
+            1
+        );
+        std::fs::remove_file(state_dir.join("halt")).unwrap();
+
+        // 5. Failed prepare() inside runner::dispatch (after recheck_admission
+        // succeeded) MUST NOT burn the grant lane!
+        let mut store = make_store(&config_path);
+        store.write_scope = "declared".into();
+        store.inputs = vec!["nonexistent-file-for-prepare-failure.md".into()];
+        let mut herdr = runner::ProcessHerdr;
+        let timing = runner::Timing {
+            readiness: Duration::from_millis(50),
+            prompt: Duration::from_millis(50),
+            poll: Duration::from_millis(10),
+        };
+        let err = runner::dispatch(&mut store, &mut herdr, "w1:p0", &timing).unwrap_err();
+        assert!(err.to_string().contains("--input"), "{err}");
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-safe"].remaining_lanes,
+            1,
+            "a failed launch during prepare must not burn a granted lane"
+        );
+    }
+
+    #[test]
+    fn grant_not_consumed_when_herdr_is_unreachable_or_grant_state_is_corrupt() {
+        let guard = StateDirEnvGuard::new();
+        let state_dir = guard._dir.path();
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        init_git_project(&project_a);
+
+        let projects = format!(
+            "[projects.project-a]\npath = \"{}\"\n[projects.project-a.chains]\nscout = [\"seat-a\"]\n",
+            project_a.display(),
+        );
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg_dir.path(), 1, &projects, "");
+        create_test_grant(state_dir, "grant-herdr", "project-a", 1, None, None);
+
+        // 1. Herdr connectivity failure refuses before consuming the grant.
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            "project-a".into(),
+            project_a.clone(),
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261206-scout-333333".into(),
+            "herdr down".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        let err = store.recheck_admission().unwrap_err();
+        assert!(err.to_string().contains("Herdr could not confirm"), "{err}");
+        assert_eq!(
+            mv_state::grant_store::load(state_dir).unwrap().active["grant-herdr"].remaining_lanes,
+            1
+        );
+
+        // 2. Grant CONSUMPTION path still refuses on corrupt grant-state.json
+        //    (never burns a lane or appends to routing.log on unreadable state).
+        std::fs::write(mv_state::grant_store::store_path(state_dir), "{corrupt").unwrap();
+        store.admitted_grant_id = Some("grant-herdr".into());
+        let launch = store.prepare().unwrap();
+        let consume_err = store.record_dispatch(&launch).unwrap_err();
+        assert!(
+            consume_err.to_string().contains("grant consumption:"),
+            "{consume_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mv_state::grant_store::store_path(state_dir)).unwrap(),
+            "{corrupt",
+            "corrupt grant-state.json must not be overwritten on consumption refusal"
+        );
+        assert!(
+            !project_a.join(".multiverse/routing.log").exists(),
+            "routing.log must not be written when grant consumption fails"
+        );
+
+        // 3. When fleet is full under ordinary caps, corrupt grant-state.json
+        //    ignores grants (no bypass) and refuses via ordinary fleet cap.
+        write_routing_log(
+            &project_a,
+            "2026-12-06T00:00:00+00:00\tevent=dispatch\ttask=20261206-scout-111111\t\
+             project=project-a\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+             reason=\tagent=proj-scou-sa\tbranch=main\n",
+        );
+        let req = grant_dispatch_request(&project_a, &config_path, "scout", true);
+        let plan_err = RealEngine.plan(&req).unwrap_err();
+        assert!(
+            format!("{plan_err:?}").contains("max_concurrent is 1"),
+            "{plan_err:?}"
+        );
+        let adm_err = store.recheck_admission().unwrap_err();
+        assert!(
+            adm_err.to_string().contains("max_concurrent is 1"),
+            "{adm_err}"
+        );
+        assert_eq!(store.admitted_grant_id, None);
+    }
+
+    #[test]
+    fn ordinary_dispatch_proceeds_under_ordinary_caps_with_corrupt_grant_state() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+        std::fs::write(mv_state::grant_store::store_path(state_dir), "{corrupt").unwrap();
+
+        // Warning format matches fleet policy and deduplicates to a single warning.
+        let warned = std::cell::Cell::new(false);
+        let mut warnings = Vec::new();
+        let state_first = load_grants_for_plan_with_warn(state_dir, &warned, |msg| {
+            warnings.push(msg.to_string());
+        });
+        let state_second = load_grants_for_plan_with_warn(state_dir, &warned, |msg| {
+            warnings.push(msg.to_string());
+        });
+        assert!(state_first.active.is_empty() && state_second.active.is_empty());
+        assert_eq!(warnings.len(), 1, "must warn exactly once: {warnings:?}");
+        assert!(
+            warnings[0].starts_with("warning: grant state unreadable (")
+                && warnings[0].ends_with("); grants ignored, ordinary caps enforced"),
+            "unexpected warning format: {}",
+            warnings[0]
+        );
+
+        let repo_a = tempfile::tempdir().unwrap();
+        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        init_git_project(&project_a);
+
+        let projects = format!(
+            "[projects.project-a]\npath = \"{}\"\n[projects.project-a.chains]\n\
+             scout = [\"seat-a\"]\nbuilder = [\"seat-a\"]\n",
+            project_a.display(),
+        );
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg_dir.path(),
+            2,
+            &projects,
+            "roles_allowed = [\"scout\"]\n",
+        );
+
+        // Ordinary dispatch within ordinary caps proceeds at plan, admission,
+        // and launch without touching grant-state.json or consuming any grant.
+        let scout_req = grant_dispatch_request(&project_a, &config_path, "scout", true);
+        let plan = RealEngine.plan(&scout_req).unwrap();
+        assert_eq!(plan.seat, "seat-a");
+        assert!(plan.grant_state_warned);
+
+        let live_req = grant_dispatch_request(&project_a, &config_path, "scout", false);
+        let resolved = RealEngine.resolve(&live_req).unwrap();
+        assert!(resolved.grant_state_warned);
+        let mut store = RealDispatchStore::new(resolved, &live_req);
+        let _fleet = store.lock_fleet().unwrap();
+        store.recheck_admission().unwrap();
+        assert_eq!(store.admitted_grant_id, None);
+        let launch = {
+            let _proj = store.lock_project().unwrap();
+            store.prepare().unwrap()
+        };
+        store.record_dispatch(&launch).unwrap();
+        drop(_fleet);
+        assert_eq!(
+            std::fs::read_to_string(mv_state::grant_store::store_path(state_dir)).unwrap(),
+            "{corrupt",
+            "ordinary dispatch must leave corrupt grant-state.json untouched"
+        );
+        assert!(project_a.join(".multiverse/routing.log").exists());
+
+        // roles_allowed is still enforced (no grant bypass on corrupt state).
+        let builder_req = grant_dispatch_request(&project_a, &config_path, "builder", true);
+        let builder_err = RealEngine.plan(&builder_req).unwrap_err();
+        assert!(
+            format!("{builder_err:?}").contains("roles_allowed"),
+            "{builder_err:?}"
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut builder_store = RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            "project-a".into(),
+            project_a.clone(),
+            Role::Builder,
+            account,
+            "gpt-test".into(),
+            "20261206-builder-444444".into(),
+            "role restricted".into(),
+            "test".into(),
+            false,
+        );
+        builder_store.no_reconcile = true;
+        let role_err = builder_store.recheck_admission().unwrap_err();
+        assert!(
+            role_err.to_string().contains("does not allow this role"),
+            "{role_err}"
+        );
+        assert!(builder_store.grant_state_warned);
     }
 }

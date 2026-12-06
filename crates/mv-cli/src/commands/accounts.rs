@@ -13,6 +13,7 @@ use mv_state::nudge_memory;
 use mv_state::tasks::{sweep_tasks, SUPERSEDED_MERGED, SUPERSEDED_REDISPATCHED};
 
 use super::doctor::{project_path, state_dir_from_config};
+use super::workers::GrantReservations;
 use crate::exit::Failure;
 
 /// Everything the `accounts` subcommands need from configured seats, pool
@@ -257,6 +258,7 @@ struct UsageRow {
     status: Option<String>,
     /// The WARN line's trailing message (session-volume warning), if any.
     warn: Option<String>,
+    grants: GrantReservations,
 }
 
 impl LiveConfig {
@@ -411,7 +413,7 @@ impl LiveConfig {
     /// `render_usage_text`/`render_usage_json` cannot drift apart.
     /// `probe_grok`: spawn `grok usage --json` for Grok seats only on the
     /// plain write path (`!json && !read_only`).
-    fn usage_rows(&self, json: bool) -> Vec<UsageRow> {
+    fn usage_rows(&self, json: bool, grants: &GrantReservations) -> Vec<UsageRow> {
         let mut accounts: Vec<_> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         let now = mv_core::time::now_utc();
@@ -519,6 +521,7 @@ impl LiveConfig {
                     usage,
                     status,
                     warn,
+                    grants: grants.for_seat(Some(&account.name)),
                 }
             })
             .collect()
@@ -526,7 +529,8 @@ impl LiveConfig {
 }
 
 /// [`UsageRow`] rendered as `accounts usage`'s historical plain-text
-/// table — byte-identical to the pre-`--json` output.
+/// table, with separate detail for seat-targeted grants. Without grants it
+/// remains byte-identical to the pre-`--json` output.
 fn render_usage_text(rows: &[UsageRow]) -> Vec<String> {
     let mut lines = vec![format!("{:<18} USAGE", "ACCOUNT")];
     for row in rows {
@@ -538,6 +542,9 @@ fn render_usage_text(rows: &[UsageRow]) -> Vec<String> {
         match &row.usage {
             Some(usage) => lines.push(format!("{:<18} {usage}{suffix}", row.account)),
             None => lines.push(format!("{:<18} unknown{suffix}", row.account)),
+        }
+        for detail in row.grants.text_lines() {
+            lines.push(format!("{:<18} {detail}", ""));
         }
         if let Some(warn) = &row.warn {
             lines.push(format!("{:<18} WARN: {warn}", ""));
@@ -580,11 +587,12 @@ fn render_usage_json(rows: &[UsageRow]) -> String {
         .iter()
         .map(|row| {
             format!(
-                "{{\"account\": {}, \"gauge\": {}, \"pool\": {}, \"status\": {}, \"usage\": {}, \"warn\": {}}}",
+                "{{\"account\": {}, \"gauge\": {}, \"grants\": {}, \"pool\": {}, \"status\": {}, \"usage\": {}, \"warn\": {}}}",
                 super::workers::json_escape(&row.account),
                 row.gauge
                     .as_ref()
                     .map_or_else(|| "null".to_owned(), render_usage_gauge_json),
+                row.grants.json(),
                 super::workers::json_escape(&row.pool),
                 row.status
                     .as_deref()
@@ -673,6 +681,8 @@ fn project_roots(config: &Config) -> Vec<PathBuf> {
 
 impl AccountsSource for LiveConfig {
     fn list(&self) -> Result<Vec<String>, Failure> {
+        let grants =
+            GrantReservations::load(&self.state_dir, mv_core::time::now_utc().unix_timestamp())?;
         let mut lines = vec![format!(
             "{:<18} {:<16} {:<12} CONFIG DIR",
             "ACCOUNT", "POOL", "STATE"
@@ -760,6 +770,10 @@ impl AccountsSource for LiveConfig {
                 account.config_dir_var,
                 account.config_dir.as_raw()
             ));
+
+            for detail in grants.for_seat(Some(&account.name)).text_lines() {
+                lines.push(format!("{:<18} {detail}", ""));
+            }
 
             // Evidence only, never an automatic trip (card
             // `20261118-b-75220a` step 1) — an operator decides by hand.
@@ -853,6 +867,7 @@ impl AccountsSource for LiveConfig {
                 ));
             }
         }
+        lines.extend(grants.for_seat(None).text_lines());
         Ok(lines)
     }
 
@@ -906,7 +921,9 @@ impl AccountsSource for LiveConfig {
         if let Some(name) = detail {
             return self.usage_detail(name, json);
         }
-        let rows = self.usage_rows(json);
+        let grants =
+            GrantReservations::load(&self.state_dir, mv_core::time::now_utc().unix_timestamp())?;
+        let rows = self.usage_rows(json, &grants);
         Ok(if json {
             vec![render_usage_json(&rows)]
         } else {
@@ -3042,6 +3059,108 @@ mod tests {
         let err = live.limit("ghost-seat", None).unwrap_err();
         assert_eq!(err.code(), 3);
         assert!(err.to_string().contains("unknown seat"));
+    }
+
+    #[test]
+    fn grant_reservations_are_seat_targeted_and_do_not_change_account_caps_or_usage() {
+        let _guard = HerdrEnvGuard::unreachable();
+        let dir = tempfile::tempdir().unwrap();
+        let live = two_seat_live_config(dir.path());
+        seatstate::set_cap(dir.path(), "scout-1", Some(2)).unwrap();
+        let before_list = live.list().unwrap();
+        let before_json: serde_json::Value =
+            serde_json::from_str(&live.usage(None, true).unwrap()[0]).unwrap();
+        let now = mv_core::time::now_utc().unix_timestamp();
+        mv_state::grant_store::with_locked(dir.path(), |store| {
+            for (id, seat, expiry) in [
+                ("grant-seat", Some("scout-1"), now + 3600),
+                ("grant-any", None, now + 3600),
+                ("grant-expired", Some("scout-2"), now),
+            ] {
+                store.create(
+                    mv_state::grant_store::NewGrant {
+                        id: id.into(),
+                        project: "sandbox".into(),
+                        lanes: 4,
+                        expires_at: expiry,
+                        seat: seat.map(str::to_owned),
+                        role: None,
+                        operator: "private-operator".into(),
+                        reason: "private-reason".into(),
+                    },
+                    now - 60,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let path = mv_state::grant_store::store_path(dir.path());
+        let bytes = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let listing = live.list().unwrap();
+        for line in before_list {
+            assert!(
+                listing.contains(&line),
+                "changed existing account line: {line}"
+            );
+        }
+        assert_eq!(
+            listing
+                .iter()
+                .filter(|line| line.contains("grant grant-seat:"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            listing
+                .iter()
+                .filter(|line| line.contains("grant grant-any:"))
+                .count(),
+            1
+        );
+        assert!(!listing.iter().any(|line| line.contains("grant-expired")));
+        let seat_grant_index = listing
+            .iter()
+            .position(|line| line.contains("grant grant-seat:"))
+            .unwrap();
+        let other_seat_index = listing
+            .iter()
+            .position(|line| line.starts_with("scout-2"))
+            .unwrap();
+        assert!(seat_grant_index < other_seat_index);
+        let json = live.usage(None, true).unwrap().remove(0);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for (index, before) in before_json.as_array().unwrap().iter().enumerate() {
+            for key in ["account", "gauge", "pool", "status", "usage", "warn"] {
+                assert_eq!(value[index][key], before[key], "changed {key}");
+            }
+        }
+        assert_eq!(value[0]["grants"]["reserved_lanes"], 4);
+        assert_eq!(value[0]["grants"]["reservations"][0]["id"], "grant-seat");
+        assert_eq!(value[1]["grants"]["reserved_lanes"], 0);
+        assert_eq!(value[1]["grants"]["reservations"], serde_json::json!([]));
+        assert!(!json.contains("private-"));
+        assert!(!json.contains("grant-any"));
+        let usage = live.usage(None, false).unwrap();
+        assert!(usage.iter().any(|line| line.contains("grant grant-seat:")));
+        assert!(!usage.iter().any(|line| line.contains("grant-expired")));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn grant_reservations_corruption_is_not_silently_hidden_by_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = two_seat_live_config(dir.path());
+        std::fs::write(mv_state::grant_store::store_path(dir.path()), "{broken").unwrap();
+        for result in [live.list(), live.usage(None, true), live.usage(None, false)] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert!(error.to_string().contains("cannot read grant reservations"));
+        }
     }
 
     fn two_seat_live_config(state_dir: &Path) -> LiveConfig {

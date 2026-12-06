@@ -437,41 +437,6 @@ pub fn waiting_on_agy_task(text: &str) -> bool {
         }
 }
 
-/// Python's `_DIALOG_MENU_MARKERS`, verbatim: the fixed vocabulary an open
-/// `AskUserQuestion` picker's own footer shows, however Herdr classifies the
-/// pane's `agent_status` (card `20261102-b-5b1325` — such a pane reads
-/// `done`, not `blocked`, so [`crate::runner::attention_reason`] alone
-/// never catches it).
-const DIALOG_MENU_MARKERS: &[&str] = &[
-    "enter to select",
-    "esc to cancel",
-    "enter confirm",
-    "esc not now",
-    "↑/↓ choose",
-];
-
-/// Python's `_DIALOG_MENU_TAIL_LINES`: only the pane's last few non-blank
-/// lines are scanned, so a pane that merely scrolled past this vocabulary
-/// earlier is not mistaken for one still parked on it.
-const DIALOG_MENU_TAIL_LINES: usize = 6;
-
-/// Whether `text`'s last few non-blank lines show an open question-menu
-/// footer — Python's `dialog_or_menu_reason`'s own menu-tail-line scan.
-/// Only [`crate::blocking_prompt::dialog_region`] is scanned, so a menu
-/// footer that has scrolled above the last turn-end or composer is idle.
-fn menu_reason(text: &str) -> bool {
-    let region = crate::blocking_prompt::dialog_region(text);
-    let tail: Vec<&str> = region
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let start = tail.len().saturating_sub(DIALOG_MENU_TAIL_LINES);
-    let joined = tail[start..].join("\n").to_lowercase();
-    DIALOG_MENU_MARKERS
-        .iter()
-        .any(|marker| joined.contains(marker))
-}
-
 /// One task's outcome from [`nudge_idle_lanes_to_finish`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishNudge {
@@ -677,11 +642,8 @@ fn safe_pane_text(
     kind: &str,
 ) -> Option<String> {
     let name = task.agent.as_deref().unwrap_or(pane);
-    let text = visible(herdr, name, pane).ok()?;
+    let text = visible(herdr, name, pane, kind).ok()?;
     if crate::runner::dialog_or_menu_reason(&text, kind).is_some() {
-        return None;
-    }
-    if menu_reason(&text) {
         return None;
     }
     Some(text)
@@ -3110,11 +3072,44 @@ mod tests {
     }
 
     #[test]
-    fn menu_reason_only_matches_an_open_menu_in_the_pane_tail() {
-        let menu = "earlier scrollback\n\n? Pick one\n> option a\n  option b\n\n\
-                    Enter to select · Esc to cancel";
-        assert!(menu_reason(menu));
-        assert!(!menu_reason("just some ordinary working output"));
+    fn safe_pane_text_is_vendor_aware_for_agy_generating_vs_real_menus() {
+        let t = task("t1", "agy-main", "w1:p1", 1);
+        let agy_generating = "● Ran (git status) (ctrl+o to expand)\n\
+             ⣾  Checking diff... 4s\n\
+             ─────────────────────────────────────────────────────────────────────────────\n\
+             >\n\
+             ─────────────────────────────────────────────────────────────────────────────\n\
+             esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000\n";
+        let mut agy_herdr = FakeHerdr {
+            pane_text: agy_generating,
+            prompts: Vec::new(),
+        };
+        assert!(
+            safe_pane_text(&mut agy_herdr, &t, "w1:p1", "antigravity").is_some(),
+            "generating agy footer must not be rejected as a menu"
+        );
+        assert!(
+            safe_pane_text(&mut agy_herdr, &t, "w1:p1", "agy").is_some(),
+            "generating agy footer must not be rejected as a menu for kind=agy"
+        );
+        assert!(
+            safe_pane_text(&mut agy_herdr, &t, "w1:p1", "codex").is_none(),
+            "non-agy kind still rejects esc to cancel as a menu"
+        );
+
+        let agy_real_menu = "? Pick one\n> option a\n  option b\n\nEsc to cancel\n";
+        let mut menu_herdr = FakeHerdr {
+            pane_text: agy_real_menu,
+            prompts: Vec::new(),
+        };
+        assert!(
+            safe_pane_text(&mut menu_herdr, &t, "w1:p1", "antigravity").is_none(),
+            "real agy menu must still be rejected"
+        );
+        assert!(
+            safe_pane_text(&mut menu_herdr, &t, "w1:p1", "claude").is_none(),
+            "claude esc-to-cancel menu must still be rejected"
+        );
     }
 
     #[test]

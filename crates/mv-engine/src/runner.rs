@@ -1120,20 +1120,131 @@ const DIALOG_MENU_MARKERS: &[&str] = &[
 /// earlier is not mistaken for one still parked on it.
 const DIALOG_MENU_TAIL_LINES: usize = 6;
 
+/// Whether `c` is a non-empty Unicode Braille pattern used by Antigravity's
+/// live generating spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷`, etc.).
+fn is_braille_spinner(c: char) -> bool {
+    ('\u{2801}'..='\u{28FF}').contains(&c)
+}
+
+/// Whether `line` is Antigravity's active progress/generating status line
+/// above the composer — e.g. `⣾  Target scope ... 4s` (braille spinner
+/// followed by status text) or a `Generating...` / `Generating…` line.
+fn is_agy_generating_status_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if is_braille_spinner(first) {
+        let rest = chars.as_str();
+        return rest.starts_with(char::is_whitespace) && !rest.trim().is_empty();
+    }
+    let lower = trimmed.to_lowercase();
+    let body = lower
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start();
+    let rest_after_gen = body
+        .strip_prefix("generating...")
+        .or_else(|| body.strip_prefix("generating…"));
+    if let Some(after) = rest_after_gen {
+        let after = after.trim();
+        return after.is_empty()
+            || after
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'm' | 'h' | '(' | ')' | ' '));
+    }
+    false
+}
+
+/// Whether `line` is Antigravity's two-column generating footer row
+/// (`esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000`):
+/// starts with `esc to cancel`, followed by a column gap (at least two
+/// spaces) and right-hand session telemetry (separated by ` · ` or naming
+/// `AI Credits:`), never a `·`-prefixed menu hint like
+/// `Esc to cancel · ↑/↓ to navigate`.
+fn is_agy_generating_footer_row(line: &str) -> bool {
+    let lower = line.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("esc to cancel") else {
+        return false;
+    };
+    if !rest.starts_with("  ") {
+        return false;
+    }
+    let right = rest.trim_start();
+    !right.is_empty()
+        && !right.starts_with('·')
+        && (right.contains(" · ") || right.contains("ai credits:"))
+}
+
+/// Whether an `esc to cancel` line in an Antigravity pane tail is the live
+/// generating footer rather than a real interactive menu/dialog footer
+/// (backlog `20261206-b-5d8b7b`).
+fn is_agy_generating_cancel_line(line: &str, tail: &[&str]) -> bool {
+    if is_agy_generating_footer_row(line) {
+        return true;
+    }
+    let lower = line.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("esc to cancel") else {
+        return false;
+    };
+    let footer_shaped = rest.is_empty() || {
+        let right = rest.trim_start();
+        rest.starts_with("  ")
+            && !right.starts_with('·')
+            && !right.contains("enter")
+            && !right.contains("navigate")
+            && !right.contains("select")
+            && !right.contains("confirm")
+    };
+    footer_shaped
+        && tail
+            .iter()
+            .any(|other| is_agy_generating_status_line(other))
+}
+
 /// Whether `text`'s last few non-blank lines show an open question-menu
 /// footer — Python's `dialog_or_menu_reason` menu-tail scan
-/// (`tasks.py:1884-1893`). `text` is already the candidate dialog region
+/// (`tasks.py:1884-1893`), vendor-aware for Antigravity (backlog
+/// `20261206-b-5d8b7b`). `text` is already the candidate dialog region
 /// (or a short stub with no turn-end/composer).
-fn menu_reason(text: &str) -> bool {
+///
+/// Antigravity 1.5.25 shows `esc to cancel` in its footer the whole time it
+/// is generating; when `kind` is Antigravity (`"antigravity"` / `"agy"`),
+/// ignore an `esc to cancel` line that matches Antigravity's generating
+/// footer shape or pairs with a live spinner / `Generating...` line, while
+/// still treating any real menu marker or non-generating `esc to cancel`
+/// menu (and all other vendors' `esc to cancel` menus) as a menu.
+fn menu_reason_for(text: &str, kind: &str) -> bool {
     let tail: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
     let start = tail.len().saturating_sub(DIALOG_MENU_TAIL_LINES);
-    let joined = tail[start..].join("\n").to_lowercase();
-    DIALOG_MENU_MARKERS
-        .iter()
-        .any(|marker| joined.contains(marker))
+    let tail = &tail[start..];
+    if !is_antigravity_kind(kind) {
+        let joined = tail.join("\n").to_lowercase();
+        return DIALOG_MENU_MARKERS
+            .iter()
+            .any(|marker| joined.contains(marker));
+    }
+    tail.iter().any(|line| {
+        let lower = line.to_lowercase();
+        DIALOG_MENU_MARKERS.iter().any(|&marker| {
+            if !lower.contains(marker) {
+                return false;
+            }
+            if marker == "esc to cancel" {
+                !is_agy_generating_cancel_line(line, tail)
+            } else {
+                true
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+fn menu_reason(text: &str) -> bool {
+    menu_reason_for(text, "")
 }
 
 /// [`attention_reason`]'s reason for a folder/workspace trust dialog —
@@ -1216,16 +1327,25 @@ fn region_has_shaped_dialog(region: &str, needles: &[&str]) -> bool {
 
 /// Scan already-cut dialog-region text. Tests use this on the whole pane
 /// as the revert check for card `20261122-b-8ad25a`.
-fn attention_reason_in(region: &str) -> Option<&'static str> {
+fn attention_reason_in(region: &str, kind: &str) -> Option<&'static str> {
     if region_has_shaped_dialog(region, TRUST_NEEDLES) {
         Some(TRUST_DIALOG)
     } else if region_has_shaped_dialog(region, APPROVAL_NEEDLES) {
         Some("approval dialog or menu")
-    } else if menu_reason(region) {
+    } else if menu_reason_for(region, kind) {
         Some("menu")
     } else {
         None
     }
+}
+
+/// Vendor-aware [`attention_reason`]: suppresses Antigravity's generating
+/// footer (`esc to cancel` alongside a spinner / `Generating...` line or
+/// session telemetry row) when `kind` is `"antigravity"` or `"agy"`
+/// (backlog `20261206-b-5d8b7b`), while preserving real Antigravity
+/// dialogs/menus and every other vendor's `esc to cancel` menu detection.
+pub fn attention_reason_for(text: &str, kind: &str) -> Option<&'static str> {
+    attention_reason_in(blocking_prompt::dialog_region(text), kind)
 }
 
 /// Return a reason to leave the pane open for a human. Never send keystrokes
@@ -1233,8 +1353,12 @@ fn attention_reason_in(region: &str) -> Option<&'static str> {
 /// [`blocking_prompt::dialog_region`] is read, and only a dialog shape
 /// matches — a report that merely mentions "Do you trust" above an idle
 /// composer is not a live dialog (card `20261122-b-8ad25a`).
+///
+/// Callers that know the account's vendor `kind` should prefer
+/// [`attention_reason_for`] so Antigravity's generating footer is not
+/// misclassified as an interactive menu.
 pub fn attention_reason(text: &str) -> Option<&'static str> {
-    attention_reason_in(blocking_prompt::dialog_region(text))
+    attention_reason_for(text, "")
 }
 
 /// The vendor-specific half of Python's `tasks.dialog_or_menu_reason`
@@ -1262,7 +1386,7 @@ pub fn dialog_or_menu_reason(text: &str, kind: &str) -> Option<String> {
     if let Some(reason) = vendor_dialog_reason(text, kind) {
         return Some(reason);
     }
-    match attention_reason(text) {
+    match attention_reason_for(text, kind) {
         Some("menu") => Some("menu".into()),
         Some(other) => Some(format!("dialog ({other})")),
         None => None,
@@ -1382,19 +1506,20 @@ fn pause(start: Instant, budget: Duration, poll: Duration) -> bool {
 
 /// `pub(crate)` (card `20261102-b-b4ede0`) so `crate::sweep_nudges` can
 /// reuse this exact dialog-or-unreadable gate — the same read, the same
-/// [`attention_reason`] classification — before it ever sends a canned
+/// [`attention_reason_for`] classification — before it ever sends a canned
 /// nudge into a pane, rather than re-deriving a second copy of it.
 pub(crate) fn visible(
     herdr: &mut impl Herdr,
     agent: &str,
     pane: &str,
+    kind: &str,
 ) -> Result<String, RunnerError> {
     let result = checked(
         herdr,
         argv::pane_read(pane, Some("visible"), None),
         COMMAND_TIMEOUT,
     )?;
-    if let Some(reason) = attention_reason(&result.stdout) {
+    if let Some(reason) = attention_reason_for(&result.stdout, kind) {
         return Err(attention(agent, pane, reason));
     }
     if result.stdout.trim().is_empty() {
@@ -1419,7 +1544,7 @@ fn refuse_if_parked_on_dialog(
     pane: &str,
     kind: &str,
 ) -> Result<(), RunnerError> {
-    let text = visible(herdr, agent, pane)?;
+    let text = visible(herdr, agent, pane, kind)?;
     if let Some(reason) = vendor_dialog_reason(&text, kind) {
         return Err(attention(agent, pane, reason));
     }
@@ -1461,13 +1586,23 @@ pub fn wait_ready(
     pane: &str,
     timing: &Timing,
 ) -> Result<u64, RunnerError> {
+    wait_ready_for(herdr, agent, pane, "", timing)
+}
+
+fn wait_ready_for(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    kind: &str,
+    timing: &Timing,
+) -> Result<u64, RunnerError> {
     let start = Instant::now();
     let mut detected = false;
     let mut readable = false;
     loop {
         // Read even a not-yet-detected agent's pane: startup can be parked at
         // a trust dialog before Herdr gives it a usable agent state.
-        let screen = visible(herdr, agent, pane);
+        let screen = visible(herdr, agent, pane, kind);
         if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
             return Err(error);
         }
@@ -1541,6 +1676,7 @@ fn wait_for_trust_dialog_to_clear(
     herdr: &mut impl Herdr,
     name: &str,
     pane: &str,
+    kind: &str,
     timing: &Timing,
     dialog: RunnerError,
 ) -> Result<u64, RunnerError> {
@@ -1549,7 +1685,7 @@ fn wait_for_trust_dialog_to_clear(
         if !pause(start, timing.readiness, timing.poll) {
             return Err(dialog);
         }
-        match visible(herdr, name, pane) {
+        match visible(herdr, name, pane, kind) {
             Err(error @ RunnerError::NeedsAttention { .. }) if !is_trust_dialog(&error) => {
                 return Err(error);
             }
@@ -1615,7 +1751,8 @@ const CODEX_UPDATE_WAIT: Duration = Duration::from_secs(120);
 fn wait_for_codex_update(herdr: &mut impl Herdr, agent: &str, pane: &str, timing: &Timing) -> bool {
     let start = Instant::now();
     loop {
-        let still_updating = visible(herdr, agent, pane).is_ok_and(|text| update_screen(&text));
+        let still_updating =
+            visible(herdr, agent, pane, "codex").is_ok_and(|text| update_screen(&text));
         if !still_updating {
             return true;
         }
@@ -1646,7 +1783,8 @@ fn retry_agent_start(
     while !result.ok() {
         let codex_updating = launch.kind == "codex"
             && matches!(result.error_code(), Some(HerdrErrorCode::AgentNotReady))
-            && visible(herdr, &launch.agent_name, pane).is_ok_and(|text| update_screen(&text));
+            && visible(herdr, &launch.agent_name, pane, &launch.kind)
+                .is_ok_and(|text| update_screen(&text));
         if codex_updating {
             if !wait_for_codex_update(herdr, &launch.agent_name, pane, timing) {
                 return Err(RunnerError::Refused(format!(
@@ -1857,7 +1995,7 @@ fn deliver_agy_brief(
     let name = task.launch.agent_name.as_str();
     let pane = task.pane.as_str();
     for _ in 0..2 {
-        visible(herdr, name, pane)?;
+        visible(herdr, name, pane, &task.launch.kind)?;
         match herdr.call(
             &argv::agent_prompt(name, prompt, false, None),
             Duration::from_secs(120),
@@ -1928,7 +2066,10 @@ fn confirm_agy_delivered(
         let accepted = screen
             .as_deref()
             .is_some_and(|text| agy_prompt_accepted(text, prompt));
-        match screen.as_deref().and_then(attention_reason) {
+        match screen
+            .as_deref()
+            .and_then(|text| attention_reason_for(text, "antigravity"))
+        {
             Some(TRUST_DIALOG) => return Err(attention(name, pane, TRUST_DIALOG)),
             _ if accepted => return Ok(true),
             Some(reason) => {
@@ -1993,7 +2134,7 @@ fn confirm_submitted(
                 // `nudge_stuck_composer` decides on Enter from its own fresh
                 // read once the budget runs out.
                 if state == AgentState::Working {
-                    let text = visible(herdr, name, pane)?;
+                    let text = visible(herdr, name, pane, kind)?;
                     if !prompt_still_in_composer(&text, prompt, kind) {
                         return Ok(true);
                     }
@@ -2007,7 +2148,7 @@ fn confirm_submitted(
                     // catches a billing/model-switch dialog that replaced
                     // the brief entirely, which would otherwise read as
                     // "no longer contains `prompt`" and pass for landed.
-                    let text = visible(herdr, name, pane)?;
+                    let text = visible(herdr, name, pane, kind)?;
                     if let Some(reason) = vendor_dialog_reason(&text, kind) {
                         return Err(attention(name, pane, reason));
                     }
@@ -2081,7 +2222,7 @@ pub fn deliver_prompt_to(
     let mut attempts = 0;
     while attempts < 2 {
         attempts += 1;
-        visible(herdr, name, pane)?;
+        visible(herdr, name, pane, kind)?;
         let accepted = match herdr.call(
             &argv::agent_prompt(name, prompt, false, None),
             Duration::from_secs(120),
@@ -2131,7 +2272,8 @@ pub fn deliver_prompt_to(
                 // for a human to clear it, then re-send once from the top of
                 // this loop against the post-dialog sequence.
                 trust_resend_left = false;
-                baseline_seq = wait_for_trust_dialog_to_clear(herdr, name, pane, timing, dialog)?;
+                baseline_seq =
+                    wait_for_trust_dialog_to_clear(herdr, name, pane, kind, timing, dialog)?;
                 attempts -= 1;
             }
             other => return other,
@@ -2335,10 +2477,11 @@ pub fn deliver_heartbeat(
     name: &str,
     pane: &str,
     prompt: &str,
+    kind: &str,
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<Heartbeat, RunnerError> {
-    visible(herdr, name, pane)?;
+    visible(herdr, name, pane, kind)?;
     let sent = herdr.call(
         &argv::agent_prompt(name, prompt, false, None),
         Duration::from_secs(120),
@@ -2702,7 +2845,7 @@ fn start_agent_in_pane<S: DispatchStore>(
             // Release before any screen/readiness wait, including startup
             // errors that may be recoverable trust dialogs.
             drop(fleet.take());
-            let screen = visible(herdr, &launch.agent_name, pane);
+            let screen = visible(herdr, &launch.agent_name, pane, &launch.kind);
             if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
                 return Err(error);
             }
@@ -2736,16 +2879,16 @@ fn wait_ready_or_trust_cleared(
     timing: &Timing,
     kind: &str,
 ) -> Result<u64, RunnerError> {
-    let seq = match wait_ready(herdr, agent, pane, timing) {
+    let seq = match wait_ready_for(herdr, agent, pane, kind, timing) {
         Err(dialog) if is_trust_dialog(&dialog) => {
-            wait_for_trust_dialog_to_clear(herdr, agent, pane, timing, dialog)?
+            wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?
         }
         other => other?,
     };
     if is_antigravity_kind(kind) {
         match wait_agy_interactive_ready(herdr, agent, pane, timing) {
             Err(dialog) if is_trust_dialog(&dialog) => {
-                wait_for_trust_dialog_to_clear(herdr, agent, pane, timing, dialog)?;
+                wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?;
                 wait_agy_interactive_ready(herdr, agent, pane, timing)?;
             }
             other => other?,
@@ -2767,7 +2910,7 @@ fn wait_agy_interactive_ready(
 ) -> Result<(), RunnerError> {
     let start = Instant::now();
     loop {
-        match visible(herdr, agent, pane) {
+        match visible(herdr, agent, pane, "antigravity") {
             Err(error @ RunnerError::NeedsAttention { .. }) => return Err(error),
             Ok(text) if agy_idle_prompt_visible(&text) => return Ok(()),
             Ok(_) | Err(_) => {}
@@ -3114,8 +3257,9 @@ fn finalize_dispatch_attempt<T>(
     let attempt = match attempt {
         Err(error) if !matches!(error, RunnerError::NeedsAttention { .. }) => {
             if let (Some(agent), Some(pane)) = (&owned_agent, &owned_pane) {
+                let kind = dispatched.as_ref().map_or("", |l| l.kind.as_str());
                 if let Err(dialog @ RunnerError::NeedsAttention { .. }) =
-                    visible(herdr, agent, pane)
+                    visible(herdr, agent, pane, kind)
                 {
                     Err(dialog)
                 } else {
@@ -3153,8 +3297,8 @@ fn finalize_dispatch_attempt<T>(
                 _ => None,
             };
             if let Some(text) = visible_text {
-                parked_on_trust_dialog =
-                    is_trust_dialog(error) && attention_reason(text) == Some(TRUST_DIALOG);
+                parked_on_trust_dialog = is_trust_dialog(error)
+                    && attention_reason_for(text, &launch.kind) == Some(TRUST_DIALOG);
             }
             // Card `20261204-b-693616`: save the pane's visible text into the
             // task directory before any failure teardown (including a breaker
@@ -3738,10 +3882,10 @@ mod tests {
         /// Antigravity's TUI (card `20261204-b-5c4414`).
         drop_prompts: usize,
         /// Card `20261206-b-f80020`: the next `agent prompt` leaves the
-        /// agent `idle` at its old sequence with Antigravity's generating
-        /// footer ([`AGY_GENERATING`], which reads as a `menu`) on screen,
-        /// and Herdr reports `working` only after this many more
-        /// `pane read`s. `usize::MAX` keeps the menu up for good.
+        /// agent `idle` at its old sequence with a real Antigravity menu
+        /// ([`AGY_MENU`]) on screen, and Herdr reports `working` only after
+        /// this many more `pane read`s. `usize::MAX` keeps the menu up for
+        /// good.
         agy_menu_after_prompt: Option<usize>,
         /// With `agy_menu_after_prompt`, also echo the brief above that
         /// footer, wrapped as the observed pane wrapped it.
@@ -4022,9 +4166,9 @@ mod tests {
                             .chunks(60)
                             .map(|row| format!("  {}", row.iter().collect::<String>()))
                             .collect();
-                        format!("> {}\n\n{AGY_GENERATING}", wrapped.join("\n").trim_start())
+                        format!("> {}\n\n{AGY_MENU}", wrapped.join("\n").trim_start())
                     } else {
-                        AGY_GENERATING.to_owned()
+                        AGY_MENU.to_owned()
                     };
                     self.edit(|state| state["text"][&pane] = json!(screen));
                     return Ok(CommandResult {
@@ -6788,8 +6932,9 @@ mod tests {
          > Yes, I trust this folder\n  No, I don't trust this folder\n";
 
     // Sanitized Antigravity 1.5.25 screen a few seconds after it accepted
-    // a brief (card `20261206-b-f80020`, task f420d2's pane capture): the
-    // generating footer's `esc to cancel` is a `DIALOG_MENU_MARKERS` entry.
+    // a brief (card `20261206-b-f80020`, task f420d2's pane capture): its
+    // generating footer contains `esc to cancel` alongside session telemetry
+    // and a live braille spinner above the composer.
     const AGY_GENERATING: &str = "● Explored 1 file (brief.md) (ctrl+o to expand)
 
   I've read the task brief and will now inspect the layout.
@@ -6801,6 +6946,14 @@ mod tests {
 ─────────────────────────────────────────────────────────────────────────────
 esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000
 ";
+
+    const AGY_MENU: &str = "? Select a mode\n\
+         > Auto mode\n  Review mode\n\n\
+         Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+
+    const AGY_MENU_ESC_ONLY: &str = "? Search commands\n\
+         > /model\n  /help\n\n\
+         Esc to cancel\n";
 
     fn agy_fixture() -> (Sandbox, Store, Fake) {
         let (sandbox, mut store, mut fake) = fixture();
@@ -7159,9 +7312,128 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     // --- Card `20261206-b-f80020`: a `menu` read right after an
     // Antigravity brief is re-checked before it becomes failed-to-start. ---
 
+    // --- Backlog `20261206-b-5d8b7b`: Antigravity's generating footer
+    // (`esc to cancel` with spinner/`Generating...` or session telemetry)
+    // is not a menu for Antigravity, while real Antigravity menus/dialogs
+    // and other vendors' `esc to cancel` menus remain menus. ---
+
     #[test]
-    fn agy_generating_footer_reads_as_a_menu() {
-        assert_eq!(attention_reason(AGY_GENERATING), Some("menu"));
+    fn agy_generating_screen_has_no_attention_reason_for_antigravity() {
+        let narrow_generating = "Generating...\n\
+             ────────────────────────────────────────\n\
+             >\n\
+             ────────────────────────────────────────\n\
+             esc to cancel\n";
+        let narrow_spinner = "⠋ Thinking about the diff... 2s\n\
+             ────────────────────────────────────────\n\
+             >\n\
+             ────────────────────────────────────────\n\
+             esc to cancel\n";
+        let footer_only = "─────────────────────────────────────────────────────────────────────────────\n\
+             >\n\
+             ─────────────────────────────────────────────────────────────────────────────\n\
+             esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000\n";
+
+        for screen in [
+            AGY_GENERATING,
+            narrow_generating,
+            narrow_spinner,
+            footer_only,
+        ] {
+            for kind in ["antigravity", "agy"] {
+                assert_eq!(
+                    attention_reason_for(screen, kind),
+                    None,
+                    "generating agy screen must not classify as attention for kind={kind}: {screen:?}"
+                );
+                assert_eq!(
+                    dialog_or_menu_reason(screen, kind),
+                    None,
+                    "generating agy screen must not classify as dialog/menu for kind={kind}: {screen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_agy_menu_and_dialog_screens_still_classify_as_attention() {
+        let confirm_or_cancel_after_spinner = "⣾  Running command... 2s\n\
+             Run this shell command?\n\
+             > 1. Yes\n  2. No\n\
+             Press enter to confirm or esc to cancel\n";
+        let nav_hint_after_spinner = "⠋ Working... 1s\n\
+             ? Pick a file\n\
+             > a.rs\n  b.rs\n\
+             Esc to cancel · ↑/↓ to navigate\n";
+        let menu_above_generating_footer = "? Pick one\n\
+             > Option A\n  Option B\n\
+             Enter to select\n\
+             esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000\n";
+
+        for screen in [
+            AGY_MENU,
+            AGY_MENU_ESC_ONLY,
+            confirm_or_cancel_after_spinner,
+            nav_hint_after_spinner,
+            menu_above_generating_footer,
+        ] {
+            for kind in ["antigravity", "agy"] {
+                assert_eq!(
+                    attention_reason_for(screen, kind),
+                    Some("menu"),
+                    "real agy menu must classify as menu for kind={kind}: {screen:?}"
+                );
+                assert_eq!(
+                    dialog_or_menu_reason(screen, kind).as_deref(),
+                    Some("menu"),
+                    "real agy menu must classify as menu for kind={kind}: {screen:?}"
+                );
+            }
+        }
+        for kind in ["antigravity", "agy"] {
+            assert_eq!(attention_reason_for(AGY_TRUST, kind), Some(TRUST_DIALOG));
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_esc_to_cancel_menus_are_unchanged() {
+        let claude_menu = "? Which approach?\n\
+             > Option A\n  Option B\n\
+             Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+        let codex_cancel_only = "Select an action\n\
+             › 1. Continue\n  2. Abort\n\
+             Press enter to confirm or esc to cancel\n";
+        let codex_fixture = include_str!(
+            "../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+        );
+
+        assert_eq!(attention_reason_for(claude_menu, "claude"), Some("menu"));
+        assert_eq!(
+            dialog_or_menu_reason(claude_menu, "claude").as_deref(),
+            Some("menu")
+        );
+        assert_eq!(
+            attention_reason_for(codex_cancel_only, "codex"),
+            Some("menu")
+        );
+        assert_eq!(
+            dialog_or_menu_reason(codex_cancel_only, "codex").as_deref(),
+            Some("menu")
+        );
+        assert_eq!(attention_reason_for(codex_fixture, "codex"), Some("menu"));
+        assert!(
+            dialog_or_menu_reason(codex_fixture, "codex").is_some(),
+            "codex loopback approval fixture must still classify as dialog/menu"
+        );
+        // Non-Antigravity kinds keep matching `esc to cancel` unconditionally,
+        // even on the Antigravity footer shape.
+        for kind in ["claude", "codex", "grok", ""] {
+            assert_eq!(
+                attention_reason_for(AGY_GENERATING, kind),
+                Some("menu"),
+                "non-agy kind={kind:?} must keep esc-to-cancel menu detection"
+            );
+        }
     }
 
     #[test]
@@ -8268,8 +8540,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             seq: 5,
             prompt_calls: 0,
         };
-        let outcome =
-            deliver_heartbeat(&mut fake, "demo-nexus", "w1:p1", "tick", 1, &timing()).unwrap();
+        let outcome = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            1,
+            &timing(),
+        )
+        .unwrap();
         assert_eq!(outcome, Heartbeat::Landed);
         assert_eq!(fake.prompt_calls, 1);
     }
@@ -8288,8 +8568,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             seq: 1,
             prompt_calls: 0,
         };
-        let outcome =
-            deliver_heartbeat(&mut fake, "demo-nexus", "w1:p1", "tick", 1, &timing()).unwrap();
+        let outcome = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            1,
+            &timing(),
+        )
+        .unwrap();
         assert_eq!(
             outcome,
             Heartbeat::Unconfirmed {
@@ -8309,8 +8597,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             seq: 1,
             prompt_calls: 0,
         };
-        let error =
-            deliver_heartbeat(&mut fake, "demo-nexus", "w1:p1", "tick", 0, &timing()).unwrap_err();
+        let error = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
         assert!(matches!(error, RunnerError::NeedsAttention { .. }));
         assert_eq!(
             fake.prompt_calls, 0,
@@ -8328,8 +8624,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             seq: 1,
             prompt_calls: 0,
         };
-        let error =
-            deliver_heartbeat(&mut fake, "demo-nexus", "w1:p1", "tick", 0, &timing()).unwrap_err();
+        let error = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
         assert!(matches!(error, RunnerError::NeedsAttention { .. }));
         assert_eq!(fake.prompt_calls, 1);
     }
@@ -8656,7 +8960,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         // Revert check: whole-pane shape scan still fires, so restoring
         // whole-pane search in attention_reason fails the None asserts.
         assert_eq!(
-            attention_reason_in(CLAUDE_IDLE_TRUST_PROSE),
+            attention_reason_in(CLAUDE_IDLE_TRUST_PROSE, ""),
             Some(TRUST_DIALOG)
         );
         let lower = CLAUDE_IDLE_TRUST_PROSE.to_lowercase();
@@ -8780,8 +9084,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             seq: 1,
             prompt_calls: 0,
         };
-        let error =
-            deliver_heartbeat(&mut fake, "demo-nexus", "w1:p1", "tick", 0, &timing()).unwrap_err();
+        let error = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "claude",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
         match error {
             RunnerError::NeedsAttention { reason, .. } => assert_eq!(reason, "menu"),
             other => panic!("{other}"),
@@ -8790,5 +9102,76 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             fake.prompt_calls, 0,
             "an open AskUserQuestion picker must never receive the tick text"
         );
+    }
+
+    #[test]
+    fn deliver_heartbeat_and_prompt_do_not_misclassify_agy_generating_as_menu() {
+        let mut fake = HeartbeatFake {
+            text: AGY_GENERATING,
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Working,
+            seq: 5,
+            prompt_calls: 0,
+        };
+        let outcome = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "antigravity",
+            1,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(outcome, Heartbeat::Landed);
+        assert_eq!(fake.prompt_calls, 1);
+
+        // Real Antigravity menu is still refused by deliver_heartbeat.
+        let mut menu_fake = HeartbeatFake {
+            text: AGY_MENU_ESC_ONLY,
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Idle,
+            seq: 1,
+            prompt_calls: 0,
+        };
+        let err = deliver_heartbeat(
+            &mut menu_fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "antigravity",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RunnerError::NeedsAttention { reason, .. } if reason == "menu"),
+            "{err}"
+        );
+        assert_eq!(menu_fake.prompt_calls, 0);
+
+        // `deliver_prompt_to` also passes `kind` through `visible`: an
+        // Antigravity generating screen is not refused as `menu`.
+        let mut prompt_fake = HeartbeatFake {
+            text: AGY_GENERATING,
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Working,
+            seq: 5,
+            prompt_calls: 0,
+        };
+        deliver_prompt_to(
+            &mut prompt_fake,
+            "demo-nexus",
+            "w1:p1",
+            "Read brief.md and execute it.",
+            "antigravity",
+            1,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(prompt_fake.prompt_calls, 1);
     }
 }

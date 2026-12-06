@@ -21,6 +21,7 @@ mod check;
 mod directives;
 mod doctor;
 mod fleet_facts;
+mod grant;
 mod halt;
 mod health;
 mod import_python;
@@ -476,6 +477,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "inspect" => inspect::run(args),
         "directives" => directives::run(args),
         "workers" => workers::run(args),
+        "grant" => grant::run(args),
         "config" => migrate::run_default(args),
         _ => unreachable!("clap only accepts commands in the routing table"),
     }

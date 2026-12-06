@@ -354,6 +354,7 @@ pub fn command() -> Command {
                 .subcommand(Command::new("show").about("Show project directives").arg(projects())),
         )
         .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only").arg(json()).arg(read_only()))
+        .subcommand(grant())
         .subcommand(
             group("config", "Manage the configuration file")
                 .subcommand(
@@ -365,6 +366,39 @@ pub fn command() -> Command {
                             "Write a timestamped backup, then migrate in place",
                         )),
                 ),
+        )
+}
+
+/// `grant`: reserve fleet lanes for one project. `--list`, `--revoke`, and
+/// `--notify` are separate modes; the create-only flags conflict with all
+/// three. Values are validated in `commands::grant`, not here.
+fn grant() -> Command {
+    const CREATE_ONLY: [&str; 5] = ["lanes", "seat", "for", "role", "reason"];
+    Command::new("grant")
+        .about("Reserve fleet lanes for a project and tell its Nexus; --list, --revoke, or --notify manage grants")
+        .arg(
+            positional("project", false, "Project name or path (with --list, only that project's grants)")
+                .required_unless_present_any(["list", "revoke", "notify"]),
+        )
+        .arg(value("lanes", "N", "Lanes to reserve, a positive whole number (default 1)").allow_hyphen_values(true))
+        .arg(value("seat", "SEAT", "Only dispatches on this seat may use the grant"))
+        .arg(value("for", "DURATION", "How long the grant lasts, e.g. 30m, 2h, 1h30m, 1d (default 2h, at most 30d)").allow_hyphen_values(true))
+        .arg(role())
+        .arg(value("reason", "TEXT", "Why the lanes are granted (redacted before it is stored)"))
+        .arg(
+            flag("list", "List grants without changing them")
+                .conflicts_with_all(CREATE_ONLY)
+                .conflicts_with_all(["revoke", "notify"]),
+        )
+        .arg(
+            value("revoke", "GRANT_ID", "Revoke a grant, releasing its unused lanes; running workers are not stopped")
+                .conflicts_with_all(CREATE_ONLY)
+                .conflicts_with_all(["project", "notify"]),
+        )
+        .arg(
+            value("notify", "GRANT_ID", "Send a grant's pending notices, or retry a failed one once")
+                .conflicts_with_all(CREATE_ONLY)
+                .conflicts_with("project"),
         )
 }
 
@@ -1243,6 +1277,14 @@ mod tests {
         ],
         &["directives", "show", "one", "two"],
         &["workers", "--json", "--read-only"],
+        &[
+            "grant", "project", "--lanes", "2", "--seat", "seat", "--for", "2h", "--role",
+            "builder", "--reason", "release",
+        ],
+        &["grant", "--list"],
+        &["grant", "--list", "project"],
+        &["grant", "--revoke", "20261206-grant-abc123"],
+        &["grant", "--notify", "20261206-grant-abc123"],
     ];
 
     // Commands wired to a real handler no longer return the generic "not
@@ -1264,6 +1306,9 @@ mod tests {
         // Refuses on the missing scratch config before resolving HOME,
         // the binary, or any launchctl/systemctl call.
         ("timer", 3),
+        // Loads config before validating anything else or touching grant
+        // state, so the missing scratch config refuses every mode.
+        ("grant", 3),
     ];
 
     /// Commands whose outcome (and so exit code) genuinely depends on
@@ -1465,7 +1510,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 35);
+        assert_eq!(expected.len(), 36);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

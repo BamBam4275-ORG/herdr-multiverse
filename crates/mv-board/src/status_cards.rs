@@ -1,4 +1,6 @@
-//! The STATUS row: SEATS, OWED REPLIES, MAIL, and NEXUS LAST PASS.
+//! The STATUS row: SEATS, OWED REPLIES, MAIL, and NEXUS LAST PASS, plus a
+//! GRANTS card whenever operator lane grants are active or their state is
+//! unreadable. With no active grants the row is exactly the four cards.
 
 use crate::accounts::{AccountSnapshot, AccountState};
 use crate::layout::{
@@ -56,6 +58,36 @@ pub struct LastCycleEntry {
     pub backlog_at: Option<String>,
     pub overdue: bool,
     pub parked: bool,
+}
+
+/// One active operator lane grant, already resolved by the caller from the
+/// authoritative grant store. `expires_in` is preformatted (`"1h20m"`), the
+/// same way [`LastCycleEntry`]'s clock fields are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantEntry {
+    pub id: String,
+    pub project: String,
+    pub remaining: u32,
+    pub used: u32,
+    pub total: u32,
+    pub expires_in: String,
+    pub seat: Option<String>,
+    pub role: Option<String>,
+}
+
+/// Fleet grant reservations for the GRANTS card and account details.
+/// `Unknown` means the grant state could not be read; it renders `?`, never
+/// as zero reserved lanes. An absent store is `Known(vec![])`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantsSnapshot {
+    Known(Vec<GrantEntry>),
+    Unknown,
+}
+
+impl Default for GrantsSnapshot {
+    fn default() -> Self {
+        GrantsSnapshot::Known(Vec::new())
+    }
 }
 
 fn section_card(title: &str, lines: &[String], width: usize) -> Vec<String> {
@@ -217,8 +249,47 @@ fn last_cycle_card_lines(cycles: &[LastCycleEntry], width: usize) -> Vec<String>
     section_card(title, &lines, width)
 }
 
-/// Render all four STATUS cards, wrapping to further rows of the same
-/// column count once `width` cannot hold them all at
+/// `None` when there is nothing to report: no active grant and a readable
+/// store. Reserved lanes come only from grants, never from live workers.
+fn grants_card_lines(grants: &GrantsSnapshot, width: usize) -> Option<Vec<String>> {
+    let narrow = width.saturating_sub(4) < 28;
+    let entries = match grants {
+        GrantsSnapshot::Unknown => {
+            let line = if narrow {
+                "? unreadable"
+            } else {
+                "? reserved · grant state unreadable"
+            };
+            return Some(section_card("GRANTS (?)", &[line.to_string()], width));
+        }
+        GrantsSnapshot::Known(entries) if entries.is_empty() => return None,
+        GrantsSnapshot::Known(entries) => entries,
+    };
+    let reserved: u64 = entries.iter().map(|g| u64::from(g.remaining)).sum();
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|g| {
+            if narrow {
+                return format!("{}  {} left", g.project, g.remaining);
+            }
+            let mut line = format!(
+                "{}  {} left · {}/{} used · exp {}",
+                g.project, g.remaining, g.used, g.total, g.expires_in
+            );
+            if let Some(seat) = &g.seat {
+                line.push_str(&format!(" · {seat}"));
+            }
+            if let Some(role) = &g.role {
+                line.push_str(&format!(" · {role}"));
+            }
+            line
+        })
+        .collect();
+    Some(section_card(&format!("GRANTS ({reserved})"), &lines, width))
+}
+
+/// Render the four STATUS cards (five with GRANTS), wrapping to further
+/// rows of the same column count once `width` cannot hold them all at
 /// [`SECTION_CARD_MIN_WIDTH`] — `board.py`'s `_card_row_dims`.
 pub fn render_status_cards(
     seats: &SeatsSnapshot,
@@ -226,19 +297,22 @@ pub fn render_status_cards(
     mail: &[MailEntry],
     last_cycle: &[LastCycleEntry],
     accounts: &[AccountSnapshot],
+    grants: &GrantsSnapshot,
     total_width: usize,
 ) -> Vec<String> {
+    let show_grants = !matches!(grants, GrantsSnapshot::Known(entries) if entries.is_empty());
     let (cols, per_card) = card_row_dims(
-        4,
+        if show_grants { 5 } else { 4 },
         total_width,
         SECTION_CARD_MIN_WIDTH.min(total_width.max(1)),
     );
-    let blocks = [
+    let mut blocks = vec![
         seats_card_lines(seats, accounts, per_card),
         owed_reply_card_lines(owed_replies, per_card),
         mail_card_lines(mail, per_card),
         last_cycle_card_lines(last_cycle, per_card),
     ];
+    blocks.extend(grants_card_lines(grants, per_card));
     let mut out = Vec::new();
     // Group the four cards into rows of `cols` cards each, stretch every
     // card in a row to that row's tallest card so their bottom borders
@@ -335,7 +409,15 @@ mod tests {
             parked: false,
         }];
         for width in [20usize, 24, 40, 80, 120, 200] {
-            let lines = render_status_cards(&seats(), &replies, &mail, &cycles, &[], width);
+            let lines = render_status_cards(
+                &seats(),
+                &replies,
+                &mail,
+                &cycles,
+                &[],
+                &GrantsSnapshot::default(),
+                width,
+            );
             for line in &lines {
                 assert!(cell_width(line) <= width.max(SECTION_CARD_MIN_WIDTH) * 4 + 4);
             }
@@ -441,7 +523,15 @@ mod tests {
             wait_text: "1h".into(),
             warn: false,
         }];
-        let lines = render_status_cards(&seats, &replies, &[], &[], &[], 200);
+        let lines = render_status_cards(
+            &seats,
+            &replies,
+            &[],
+            &[],
+            &[],
+            &GrantsSnapshot::default(),
+            200,
+        );
         for line in &lines {
             assert!(!line.contains('\u{1b}'), "{line:?}");
             assert!(!line.contains('\u{07}'), "{line:?}");
@@ -470,7 +560,8 @@ mod tests {
             unread: 0,
             last_look_age: Some("offline (no live orchestrator)".into()),
         }];
-        let lines = render_status_cards(&seats, &[], &mail, &[], &[], 80);
+        let lines =
+            render_status_cards(&seats, &[], &mail, &[], &[], &GrantsSnapshot::default(), 80);
         let bottoms: Vec<&String> = lines.iter().filter(|l| l.contains('└')).collect();
         assert!(
             !bottoms.is_empty(),
@@ -482,5 +573,81 @@ mod tests {
             "first status row should close SEATS, OWED, and MAIL together, got {:?}",
             bottoms[0]
         );
+    }
+
+    fn grant(project: &str, remaining: u32, seat: Option<&str>) -> GrantEntry {
+        GrantEntry {
+            id: format!("grant-{project}"),
+            project: project.into(),
+            remaining,
+            used: 1,
+            total: remaining + 1,
+            expires_in: "1h30m".into(),
+            seat: seat.map(str::to_owned),
+            role: Some("builder".into()),
+        }
+    }
+
+    #[test]
+    fn no_active_grants_keeps_the_four_card_status_row_unchanged() {
+        let lines = render_status_cards(
+            &seats(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &GrantsSnapshot::Known(vec![]),
+            120,
+        );
+        assert!(lines.iter().all(|l| !l.contains("GRANTS")), "{lines:?}");
+        assert_eq!(lines[0].matches('┌').count(), 4, "{lines:?}");
+    }
+
+    #[test]
+    fn unreadable_grant_state_renders_unknown_never_zero() {
+        let lines =
+            render_status_cards(&seats(), &[], &[], &[], &[], &GrantsSnapshot::Unknown, 120);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("GRANTS (?)"), "{rendered}");
+        assert!(rendered.contains("? unreadable"), "{rendered}");
+        assert!(!rendered.contains("GRANTS (0)"), "{rendered}");
+        let wide = grants_card_lines(&GrantsSnapshot::Unknown, 60).unwrap();
+        assert!(
+            wide.iter()
+                .any(|l| l.contains("? reserved · grant state unreadable")),
+            "{wide:?}"
+        );
+    }
+
+    #[test]
+    fn grants_card_golden_render() {
+        let grants = GrantsSnapshot::Known(vec![
+            grant("alpha", 2, Some("seat-a")),
+            grant("beta", 3, None),
+        ]);
+        let lines = grants_card_lines(&grants, 60).expect("active grants render a card");
+        let golden = [
+            "┌─ GRANTS (5) ─────────────────────────────────────────────┐",
+            "│ alpha  2 left · 1/3 used · exp 1h30m · seat-a · builder  │",
+            "│ beta  3 left · 1/4 used · exp 1h30m · builder            │",
+            "└──────────────────────────────────────────────────────────┘",
+        ];
+        assert_eq!(lines, golden);
+        let narrow = grants_card_lines(&grants, SECTION_CARD_MIN_WIDTH).unwrap();
+        assert!(
+            narrow.iter().any(|l| l.contains("alpha  2 left")),
+            "{narrow:?}"
+        );
+        let row = render_status_cards(&seats(), &[], &[], &[], &[], &grants, 120);
+        assert_eq!(row[0].matches('┌').count(), 5, "{row:?}");
+        for width in [20usize, 40, 80, 120, 200] {
+            let row = render_status_cards(&seats(), &[], &[], &[], &[], &grants, width);
+            for line in &row {
+                assert!(
+                    cell_width(line) <= width.max(SECTION_CARD_MIN_WIDTH),
+                    "{line:?}"
+                );
+            }
+        }
     }
 }

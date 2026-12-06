@@ -68,11 +68,11 @@ remaining module-list-only stub.
 
 | Crate | Modules (`src/*.rs`) | Notes |
 |---|---|---|
-| `mv-core` | `atomic`, `crc32`, `error`, `exit`, `id`, `lock`, `redact`, `secure_open`, `time` | Implemented |
+| `mv-core` | `atomic`, `crc32`, `error`, `exit`, `id`, `lock`, `proc`, `redact`, `secure_open`, `time` | Implemented |
 | `mv-config` | `edit`, `error`, `load`, `migrate`, `placeholder`, `roles`, `roster` | Implemented |
 | `mv-herdr` | `argv`, `envelope`, `error`, `run`, `shapes`, plus `bin/fake-herdr.rs` | Implemented |
-| `mv-state` | `activity`, `backlog`, `breaker_store`, `gauge`, `halt`, `hostsleep_store`, `index`, `log`, `mail`, `notify`, `notify_episodes`, `nudge_memory`, `pane_watch_store`, `paths`, `scratch`, `seatstate_store`, `tasks`, `worktrees` | Implemented |
-| `mv-engine` | `blocking_prompt`, `breaker`, `brief`, `codex_trust`, `codex_worktree_permissions`, `council`, `directives`, `dispatch`, `dockerreport`, `fleet_start`, `gateway`, `grok_usage`, `health`, `hostdisk`, `hostsleep`, `lane_diff`, `limits`, `nexus_seed`, `prompts`, `risk_paths`, `runner`, `seatstate`, `selector`, `skills`, `sweep_nudges`, `trust`, `usage` | Implemented as libraries. `runner`/`council`/`fleet_start` are all now called from `mv-cli` (`dispatch --yes`, `council --yes`/`--dry-run`, `start`/`stop`) — see [Commands](#commands) below |
+| `mv-state` | `activity`, `backlog`, `breaker_store`, `gauge`, `grant_store`, `halt`, `hostsleep_store`, `index`, `lifecycle`, `log`, `mail`, `notify`, `notify_episodes`, `nudge_memory`, `pane_watch_store`, `paths`, `scratch`, `seatstate_store`, `tasks`, `worktrees` | Implemented (`grant_store` persists fleet reservations in `<state>/grant-state.json` under `dispatch.lock`; CLI and admission integration follow separately) |
+| `mv-engine` | `blocking_prompt`, `breaker`, `brief`, `codex_trust`, `codex_worktree_permissions`, `council`, `directives`, `dispatch`, `dockerreport`, `fleet_start`, `gateway`, `grok_trust`, `grok_usage`, `health`, `hostdisk`, `hostsleep`, `lane_diff`, `limits`, `nexus_seed`, `prompts`, `risk_paths`, `runner`, `seatstate`, `selector`, `skills`, `sweep_nudges`, `trust`, `usage` | Implemented as libraries. `runner`/`council`/`fleet_start` are all now called from `mv-cli` (`dispatch --yes`, `council --yes`/`--dry-run`, `start`/`stop`) — see [Commands](#commands) below |
 | `mv-board` | `accounts`, `card`, `columns`, `layout`, `render`, `status_cards`, `watch` | Implemented |
 | `mv-cli` | `args`, `commands`, `exit`, `main` | Parsing, authorization, and exit mapping implemented. Every command handler calls real library code, each with its own documented scope cuts short of full Python parity (see the table below and each handler's own module doc) |
 
@@ -80,9 +80,13 @@ remaining module-list-only stub.
 
 `multiverse` requires a subcommand. Global `--config PATH` is accepted on
 the root command and on every leaf. `dispatch` and `council` refuse to run
-without `--yes` or `--dry-run` (exit 1, naming the flag) before they reach
-their handler. Unknown `--role` values, including the retired names and
-`nexus`, exit 3. Usage errors from clap exit 2. Help and `--version` exit 0.
+without `--yes` or `--dry-run` (exit 1, naming the flag) in
+`commands::authorization` before reaching their main execution handlers:
+`dispatch` returns the generic refusal immediately, while `council`
+deliberately seats the real council and prints its roster via
+`council::refuse_without_yes` before refusing. Unknown `--role` values,
+including the retired names and `nexus`, exit 3. Usage errors from clap
+exit 2. Help and `--version` exit 0.
 
 `--role` accepts the worker keys `scout`, `builder`, `archivist`, `critic`,
 `seer`, `council`, `artisan`, `watcher`. Nexus is launched by `start`, not
@@ -98,11 +102,12 @@ binding — see each one's own module doc for the complete list.
 
 | Command | Purpose | Status |
 |---|---|---|
-| `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (agent names use the shared naming budget, and a task-id collision rebind supersedes its predecessor; see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: Python's race-narrowing second dirty check immediately before the predecessor's pane close) |
+| `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (agent names use the shared naming budget, a task-id collision rebind supersedes its predecessor, and `--into` / `--from-revise` rebind failed-to-start leftovers in task dirs, evidence captures, or the routing log with a `-N` suffix; see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: Python's race-narrowing second dirty check immediately before the predecessor's pane close) |
 | `halt on\|off\|status` | Fleet halt | Real |
 | `scratch open\|read\|close` | Isolated scratch panes | Real |
 | `start` | Start or focus Nexus for the current or selected projects | Real: opens a live Nexus pane through `mv-engine::fleet_start`, bare `start` resolves the registered project for `cwd` (including the `multiverse` hub from its home dir), focusing its open Nexus pane or starting it when closed (and falling back to the project listing plus a hint outside any registered project), and `--reseed` on an already-open project now re-points its live session (dialog/blocked detection, agent-identity-by-name matching, retry-with-probe landing confirmation). Also ported: the project-level concurrency lock around check-then-create, the Claude deny-list launch wrapper (`mv-engine::trust::claude_orchestrator_launch`), the `--dashboard` tab, the seed's per-role dispatch-availability table (each configured chain walked through the same selector a real dispatch uses), and Python's agent-naming budget (with the current `nexu` role code; a lookup also matches Python's `orch` panes) (`commands::start`'s own module doc) |
-| `down` | Halt dispatch, ask each project's Nexus to wrap, then close its workspace | Real, Rust-only: thin CLI orchestration over `halt on` (reason prefixed `fleet down: `), a wrap prompt delivered to each open project's live Nexus through the same `deliver_prompt_to` path `start --reseed` uses, and a poll of `.multiverse/passdown.state` until it reads `wrapped` behind a non-empty `.multiverse/PASSDOWN.md`. Closes a wrapped workspace only once every live agent in it — not only the Nexus — is idle or done. Never runs `docker`/`compose`/`sync-public`, never commits or merges, never passes `--force` to a close; a project with no open Nexus is skipped with a warning, never started as a side effect (see `commands::lifecycle`'s own module doc) |
+| `down` | Halt dispatch, ask each project's Nexus to wrap, then close its workspace | Real, Rust-only: thin CLI orchestration over `halt on` (reason prefixed `fleet down: `), a wrap prompt delivered to each open project's live Nexus through the same `deliver_prompt_to` path `start --reseed` uses, and a poll of `.multiverse/passdown.state` until it reads `wrapped` behind a non-empty `.multiverse/PASSDOWN.md`. Closes a wrapped workspace only once every live agent in it — not only the Nexus — is idle or done. Never runs `docker`/`compose`/`sync-public`, never commits or merges, never passes `--force` to a close; a project with no open Nexus is skipped with a warning, never started as a side effect. `--for-upgrade` delegates to `upgrade-prep` (see `commands::lifecycle`'s own module doc) |
+| `upgrade-prep` | Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-resume manifest | Real, Rust-only: halts dispatch, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), and writes `<state_dir>/lifecycle/upgrade-resume.json` (`--reason`, `--timeout`, `--dry-run`, repeatable `--project`, and positional `projects...`; `down --for-upgrade` is an alias; see `commands::lifecycle`'s own module doc) |
 | `up` | Start project Nexus sessions and confirm bring-up | Real, Rust-only: bare `up` detects an active upgrade manifest, reopens only its previously open, autostart-enabled projects through `start` in-process, and requires the hub's `up` confirmation before opening other projects. Failed resume retains the manifest and halt for retry; success consumes the manifest and clears only the prep-owned halt with its original reason and timestamp. Explicit project names or no active manifest use ordinary startup, waiting on pending PASSDOWNs and clearing only a `fleet down: ` halt. See [upgrade lifecycle](install.md#upgrade-prep-multiverse-upgrade-prep--multiverse-down---for-upgrade) and `commands::lifecycle`. |
 | `projects` | List configured projects | Real |
 | `stop` | Stop project sessions | Real |
@@ -112,7 +117,7 @@ binding — see each one's own module doc for the complete list.
 | `tasks` | Inspect or update project tasks | Real for listing/reconcile/`--close-stranded`/`--reclaimable`/`--supersede`/`--acknowledge` (each a dry run by default, `--yes` to write); the listing also runs Python's `converge_stale` pass through `mv_state::tasks::sweep_project_with_tasks` — auto-supersede first, with no elapsed-time gate, then lease-expire the remaining AWAITING tasks (`commands::tasks`'s own module doc) |
 | `board` | One-shot text board; `--watch` redraws it on an interval as the interactive view | Real |
 | `council` | Ask Council; execution requires `--yes` | Real: a missing `--yes` seats the roster and prints it before refusing; `--yes` convenes every seated seat through `mv-engine::council::convene` against `ProcessHerdr` and prints a per-seat result line before the tally; seating reads one live `agent list` for capped seats' open counts, and `accounts prefer` reorders the council chain (see `commands::council`'s own module doc for the remaining scope cut: no post-start grace-window credit on that open count) |
-| `accounts` | List accounts, or `trip` / `reset` / `limit` / `usage` / `lend` / `prefer` | Real |
+| `accounts` | List accounts, or `trip` / `reset` / `limit` / `usage` / `lend` / `prefer` / `statusline` | Real (`statusline` manages a Claude seat's `settings.json` usage `statusLine` via `--install ACCOUNT`, `--uninstall ACCOUNT`, `--dry-run`, and `--force`) |
 | `seat show` | Inspect an account seat | Real |
 | `worktrees` | Inspect, prune, rescue, restore, or merge task worktrees | Real |
 | `check` | Readiness (exit 0 ready, 3 needs configuration) | Real |
@@ -120,8 +125,10 @@ binding — see each one's own module doc for the complete list.
 | `import-python` | Copy a standalone Python install's config and fleet state into this install's config/state directories | Real: copies only, never moves or deletes the source; refuses to overwrite an existing destination file without `--force` |
 | `presence` | Operator presence (exit 2 if unknown) | Real: reads macOS's HID idle timer (`ioreg -c IOHIDSystem`) and reports active/away/unknown with exit 0/1/2; any probe failure, including a non-macOS host, reports `unknown` (`commands::presence`'s own module doc) |
 | `health` | Fleet health | Real |
+| `status` | Read-only, versioned fleet status feed (v1: `--json` only) | Real, Rust-only (slice 1): prints one line of schema v1 JSON (`fleet`, `halt`, `seats` from the stored gauge only, and `projects`; `heavy_slots` is `null`; `blocked[]` is slice 2 and not emitted yet). Never writes state, runs usage providers, spawns `grok`, touches the Claude token cache, or reads pane text; Herdr-derived fields are `null` (never `0`) when Herdr is unreachable. Shares writer-free fleet facts with `board` via `commands::fleet_facts`. Plain `status` without `--json` exits 1 (`commands::status`) |
 | `review-policy` | Effective review policy | Real |
 | `sweep` | Inspect and maintain fleet state | Real |
+| `timer` | `install` / `uninstall` / `status` for the opt-in host `sweep --tick` timer | Real, Rust-only: manages a launchd or `systemd --user` periodic unit running `sweep --tick` outside any Nexus (`install` takes `--interval-minutes N` from 1–1440, default 60, and `--dry-run`; `uninstall` takes `--dry-run`; `status` reports installed/loaded state and last run) |
 | `notify` | Queue or flush operator notifications | Real |
 | `inspect` | Inspect project context | Real |
 | `result` | Read a task result | Real |
@@ -144,9 +151,12 @@ are refused together with each other, with `--peek`, or with `--as-nexus`.
 Plugin actions in `herdr-plugin.toml` invoke the same binary:
 `multiverse-doctor`, `multiverse-check`, `multiverse-accounts`,
 `multiverse-tasks`, `multiverse-board`, `multiverse-start`,
-`multiverse-workers`, `multiverse-import-python`, and the `dashboard` pane
-(`board --all --watch --read-only`). `multiverse-start` runs the same
-`start` handler as the CLI.
+`multiverse-workers`, `multiverse-import-python`, `multiverse-dashboard`
+(opens or focuses the `dashboard` pane), `multiverse-inspect-task` (runs
+`tasks --read-only --for-pane` for the focused pane),
+`multiverse-reclaim-preview` (runs `tasks --read-only --reclaimable`),
+and the `dashboard` pane (`board --all --watch --read-only`).
+`multiverse-start` runs the same `start` handler as the CLI.
 `dispatch` and `council` are deliberately absent from the action list.
 See [`docs/install.md`](install.md) for the install path.
 

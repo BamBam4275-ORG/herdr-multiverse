@@ -5775,6 +5775,23 @@ fn is_rescue_excluded(name: &std::ffi::OsStr) -> bool {
     matches!(name.to_str(), Some(".gitignore" | "worktrees" | "input"))
 }
 
+/// Whether `relative` is a `*.lock` file directly at the lane's
+/// `.multiverse/` root — `worktrees.lock`, `dispatch.lock`,
+/// `routing.log.lock` and the like, left behind by a prune, merge or
+/// dispatch that once ran inside the lane. A lock file is coordination
+/// state, never a writer's output, and its diagnostic pid differs from the
+/// project's own copy — which the running prune itself holds — so rescuing
+/// it used to keep every such lane as a rescue conflict on
+/// `.multiverse/worktrees.lock` (card `20261206-b-8c756a`). Only the root
+/// is excluded: a `*.lock` a task wrote under `tasks/<task>/` is still an
+/// artifact and still rescued.
+fn is_state_root_lock(name: &std::ffi::OsStr, relative: &Path) -> bool {
+    relative.components().count() == 1
+        && name
+            .to_str()
+            .is_some_and(|n| n.len() > ".lock".len() && n.ends_with(".lock"))
+}
+
 /// Whether `relative` (from the lane's `.multiverse/` root) is a
 /// regenerable cache inside `.multiverse/tasks/<task>/` — a venv, a
 /// `__pycache__`, `*.egg-info`, and the rest of the built-in list.
@@ -5812,7 +5829,7 @@ enum RescueSkip {
 }
 
 fn rescue_skip(name: &std::ffi::OsStr, relative: &Path) -> RescueSkip {
-    if is_rescue_excluded(name) {
+    if is_rescue_excluded(name) || is_state_root_lock(name, relative) {
         RescueSkip::Excluded
     } else if is_task_regenerable_cache(relative) {
         RescueSkip::Regenerable
@@ -11469,6 +11486,72 @@ pub(crate) mod tests {
             fs::read_to_string(dest_dir.join("failed-start-pane-2.txt")).unwrap(),
             "lane pane capture\n"
         );
+    }
+
+    /// Card `20261206-b-8c756a`: a lane whose own `.multiverse/` holds the
+    /// lock files a prune, merge or dispatch left behind inside it, beside
+    /// a real task artifact. The stale pids differ from the project's own
+    /// `worktrees.lock`, which the running prune itself holds.
+    fn plant_lane_state_root_locks(store: &Worktrees, task: &str) -> Lane {
+        let lane = store.create(task, "HEAD").unwrap();
+        let state = lane.path.join(".multiverse");
+        let task_dir = state.join("tasks").join(task);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("status"), "done\n").unwrap();
+        fs::write(task_dir.join("result.md"), "findings\n").unwrap();
+        fs::write(task_dir.join("output.lock"), "task artifact\n").unwrap();
+        fs::write(state.join("worktrees.lock"), "1\n").unwrap();
+        fs::write(state.join("dispatch.lock"), "1\n").unwrap();
+        fs::write(state.join("routing.log.lock"), "").unwrap();
+        fs::create_dir_all(store.project.join(".multiverse")).unwrap();
+        fs::write(store.project.join(".multiverse/worktrees.lock"), "2\n").unwrap();
+        lane
+    }
+
+    #[test]
+    fn prune_skips_a_lanes_state_root_lock_files_and_rescues_its_artifacts() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261206-builder-dead03";
+        let lane = plant_lane_state_root_locks(&store, task);
+
+        let preview = store.prune(&mut Observer::idle(), true, true).unwrap();
+        assert!(
+            matches!(&preview[0], PruneOutcome::WouldRemove { .. }),
+            "expected WouldRemove, got {:?}",
+            preview[0]
+        );
+
+        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Removed { .. }),
+            "expected Removed, got {:?}",
+            outcomes[0]
+        );
+        assert!(!lane.path.exists());
+        let project_state = repo.0.join(".multiverse");
+        let project_task = project_state.join("tasks").join(task);
+        assert_eq!(
+            fs::read_to_string(project_task.join("result.md")).unwrap(),
+            "findings\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project_task.join("output.lock")).unwrap(),
+            "task artifact\n",
+            "a *.lock under tasks/<task>/ is an artifact and is still rescued"
+        );
+        assert!(!project_state.join("dispatch.lock").exists());
+        assert!(!project_state.join("routing.log.lock").exists());
+        // The project's own lock holds the pruning process's pid, not the
+        // lane's stale copy, and its flock was released when prune returned.
+        let main_lock = project_state.join("worktrees.lock");
+        assert_eq!(
+            fs::read_to_string(&main_lock).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        let file = File::open(&main_lock).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("prune released the worktree lock");
     }
 
     /// Card `20261122-b-4961e4`: a pip venv inside the task dir (with a

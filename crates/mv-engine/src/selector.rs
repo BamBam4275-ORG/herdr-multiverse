@@ -672,17 +672,67 @@ pub enum Cause {
     LowQuota,
     /// At or below the fleet-wide quota floor (`fleet_min_quota_percent`).
     Draining,
+    /// Capacity requires an active operator grant whose `--seat` target does
+    /// not include this seat.
+    GrantSeatMismatch,
 }
 
 /// Causes that reflect deliberate configuration rather than an outage —
 /// `_CHAIN_EXHAUSTED_BY_DESIGN_CAUSES` (`accounts.py:343`). Notably,
 /// `NoModel`/`NoCommand`/`Draining` are *not* in this set despite also
 /// never being a real candidate.
-const BY_DESIGN_CAUSES: [Cause; 3] = [
+const BY_DESIGN_CAUSES: [Cause; 4] = [
     Cause::VendorExcluded,
     Cause::RoleNotAllowed,
     Cause::BriefTooLong,
+    Cause::GrantSeatMismatch,
 ];
+
+/// Explicit operator-grant selector rules for one dispatch attempt.
+///
+/// A grant is a capacity override, never a seat-health, quota, or breaker
+/// override. The only eligibility check it may bypass is `roles_allowed`, and
+/// only when an active grant for the dispatching project explicitly names the
+/// dispatched role (and seat, when the grant specifies one). When fleet or
+/// project capacity requires a grant and every matching grant targets specific
+/// seats, only those seats are eligible candidates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantSelectorRules {
+    /// When `Some(seats)`, only seats whose `name` is in `seats` may be
+    /// selected. Seats outside this set are skipped with
+    /// [`Cause::GrantSeatMismatch`].
+    pub required_seats: Option<std::collections::BTreeSet<String>>,
+    /// When `true`, any seat in the chain may bypass `seat.roles_allowed`
+    /// because an active grant for `(project, role)` with `seat: None`
+    /// explicitly names this role.
+    pub bypass_roles_allowed_any_seat: bool,
+    /// Specific seats that may bypass `seat.roles_allowed` because an active
+    /// grant for `(project, role, seat)` explicitly names both the role and
+    /// that seat.
+    pub bypass_roles_allowed_seats: std::collections::BTreeSet<String>,
+}
+
+impl GrantSelectorRules {
+    /// Whether `seat_name` may bypass `roles_allowed` under these explicit
+    /// grant rules.
+    pub fn allows_role_bypass(&self, seat_name: &str) -> bool {
+        self.bypass_roles_allowed_any_seat || self.bypass_roles_allowed_seats.contains(seat_name)
+    }
+
+    /// Whether `seat_name` is permitted by the grant's target seat restriction.
+    pub fn allows_seat_target(&self, seat_name: &str) -> bool {
+        self.required_seats
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(seat_name))
+    }
+
+    /// True when neither seat restriction nor role bypass is active.
+    pub fn is_empty(&self) -> bool {
+        self.required_seats.is_none()
+            && !self.bypass_roles_allowed_any_seat
+            && self.bypass_roles_allowed_seats.is_empty()
+    }
+}
 
 /// One chain entry that could not be used, carrying enough detail to
 /// build a [`ChainExhaustedError`] message and to drive
@@ -946,7 +996,16 @@ fn evaluate_candidate(
     task_id: &str,
     trial_token: Option<&str>,
     now: Instant,
+    grant_rules: Option<&GrantSelectorRules>,
 ) -> Result<(), Skip> {
+    if grant_rules.is_some_and(|rules| !rules.allows_seat_target(&seat.name)) {
+        return Err(Skip {
+            seat: seat.name.clone(),
+            cause: Cause::GrantSeatMismatch,
+            reason: "not targeted by active operator grant".to_string(),
+            returns_soon: false,
+        });
+    }
     if exclude_vendors.iter().any(|v| v == &seat.vendor) {
         return Err(Skip {
             seat: seat.name.clone(),
@@ -972,7 +1031,8 @@ fn evaluate_candidate(
         });
     }
     if let Some(allowed) = &seat.roles_allowed {
-        if !allowed.iter().any(|r| r == role) {
+        let bypass = grant_rules.is_some_and(|rules| rules.allows_role_bypass(&seat.name));
+        if !allowed.iter().any(|r| r == role) && !bypass {
             return Err(Skip {
                 seat: seat.name.clone(),
                 cause: Cause::RoleNotAllowed,
@@ -1645,6 +1705,73 @@ pub fn select_with_quota(
     select_with_quota_and_preference(chain, params, breaker, now, quota, None)
 }
 
+/// Single-seat eligibility and safety check mirroring
+/// [`select_with_quota_preference_and_grants`], used at final admission under
+/// the fleet lock to verify a selected seat still passes every quota, breaker,
+/// cap, availability, and role-eligibility rule before any grant is consumed.
+pub fn check_seat_with_quota_and_grants(
+    seat: &Seat,
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
+    now: Instant,
+    quota: Option<&QuotaSnapshot>,
+    grant_rules: Option<&GrantSelectorRules>,
+) -> Result<(), Skip> {
+    if grant_rules.is_some_and(|rules| !rules.allows_seat_target(&seat.name)) {
+        return Err(Skip {
+            seat: seat.name.clone(),
+            cause: Cause::GrantSeatMismatch,
+            reason: "not targeted by active operator grant".to_string(),
+            returns_soon: false,
+        });
+    }
+    let quota = quota.filter(|q| q.policy.enabled);
+    if let Some(q) = quota {
+        if let Some(until) = q.rate_limited_until(&seat.pool) {
+            return Err(Skip {
+                seat: seat.name.clone(),
+                cause: Cause::Draining,
+                reason: format!(
+                    "rate limited until {}: skipped",
+                    mv_core::time::format_seconds_utc(until)
+                ),
+                returns_soon: false,
+            });
+        }
+        if q.headroom(&seat.pool)
+            .is_some_and(|h| h.used_percent >= f64::from(q.policy.hard_ceiling_percent))
+        {
+            return Err(Skip {
+                seat: seat.name.clone(),
+                cause: Cause::Draining,
+                reason: format!(
+                    "quota hard ceiling {}% used: skipped until window resets",
+                    q.policy.hard_ceiling_percent
+                ),
+                returns_soon: false,
+            });
+        }
+    }
+    let mut capped = seat.clone();
+    if let Some(q) = quota {
+        capped.cap = q.effective_cap(&seat.pool, seat.cap);
+    }
+    evaluate_candidate(
+        &capped,
+        params.role,
+        params.reviewer_role,
+        params.nexus_role,
+        params.exclude_vendors,
+        params.task_len_chars,
+        params.floors,
+        breaker,
+        params.task_id,
+        params.trial_token,
+        now,
+        grant_rules,
+    )
+}
+
 /// Dispatch selection with optional quota pacing and ordered seat preference.
 ///
 /// Preferred seats present in `chain` move to the front in their requested
@@ -1659,6 +1786,20 @@ pub fn select_with_quota_and_preference(
     now: Instant,
     quota: Option<&QuotaSnapshot>,
     preference: Option<&SeatPreference>,
+) -> Result<Selection, ChainExhaustedError> {
+    select_with_quota_preference_and_grants(chain, params, breaker, now, quota, preference, None)
+}
+
+/// Dispatch selection with optional quota pacing, ordered seat preference, and
+/// explicit operator-grant selector rules.
+pub fn select_with_quota_preference_and_grants(
+    chain: &[Seat],
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
+    now: Instant,
+    quota: Option<&QuotaSnapshot>,
+    preference: Option<&SeatPreference>,
+    grant_rules: Option<&GrantSelectorRules>,
 ) -> Result<Selection, ChainExhaustedError> {
     let active_pref = preference.filter(|p| !p.is_empty());
     let (mut ordered, preferred_count) = match active_pref {
@@ -1711,6 +1852,7 @@ pub fn select_with_quota_and_preference(
                 params.task_id,
                 params.trial_token,
                 now,
+                grant_rules,
             )
             .is_ok()
             {
@@ -1732,6 +1874,15 @@ pub fn select_with_quota_and_preference(
             && ordered[pos + 1..]
                 .iter()
                 .any(|(later_orig, _)| *later_orig < *orig_idx);
+        if grant_rules.is_some_and(|rules| !rules.allows_seat_target(&seat.name)) {
+            skipped.push(Skip {
+                seat: seat.name.clone(),
+                cause: Cause::GrantSeatMismatch,
+                reason: "not targeted by active operator grant".to_string(),
+                returns_soon: false,
+            });
+            continue;
+        }
         if let Some(q) = quota {
             if let Some(until) = q.rate_limited_until(&seat.pool) {
                 skipped.push(Skip {
@@ -1777,6 +1928,7 @@ pub fn select_with_quota_and_preference(
             params.task_id,
             params.trial_token,
             now,
+            grant_rules,
         );
         let skip = match candidate {
             Ok(()) => {
@@ -1895,7 +2047,11 @@ fn should_keep_waiting(err: &ChainExhaustedError) -> bool {
         return false;
     }
     let entries = wait_entries(err);
-    !entries.is_empty() && entries.iter().all(|s| s.cause == Cause::AtCapacity)
+    !entries.is_empty()
+        && entries.iter().any(|s| s.cause == Cause::AtCapacity)
+        && entries
+            .iter()
+            .all(|s| matches!(s.cause, Cause::AtCapacity | Cause::GrantSeatMismatch))
 }
 
 /// Knobs for [`select_or_wait`] beyond the chain-walk request itself.
@@ -1972,11 +2128,29 @@ pub fn select_or_wait_with_quota(
 pub fn select_or_wait_with_quota_and_preference(
     params: &SelectParams,
     breaker: &dyn BreakerQuery,
+    chain: impl FnMut() -> Vec<Seat>,
+    opts: WaitOptions,
+    now: impl FnMut() -> Instant,
+    quota: &dyn Fn() -> Option<QuotaSnapshot>,
+    preference: Option<&SeatPreference>,
+) -> Result<Selection, WaitError> {
+    select_or_wait_with_quota_preference_and_grants(
+        params, breaker, chain, opts, now, quota, preference, None,
+    )
+}
+
+/// Re-read quota evidence with each live chain poll while honoring seat
+/// preference and explicit operator-grant selector rules.
+#[allow(clippy::too_many_arguments)]
+pub fn select_or_wait_with_quota_preference_and_grants(
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
     mut chain: impl FnMut() -> Vec<Seat>,
     opts: WaitOptions,
     mut now: impl FnMut() -> Instant,
     quota: &dyn Fn() -> Option<QuotaSnapshot>,
     preference: Option<&SeatPreference>,
+    grant_rules: Option<&GrantSelectorRules>,
 ) -> Result<Selection, WaitError> {
     if let Some(timeout) = opts.timeout {
         if !timeout.is_finite() || timeout < 0.0 {
@@ -1987,13 +2161,14 @@ pub fn select_or_wait_with_quota_and_preference(
     let mut waited = 0.0_f64;
     loop {
         let current_chain = chain();
-        match select_with_quota_and_preference(
+        match select_with_quota_preference_and_grants(
             &current_chain,
             params,
             breaker,
             now(),
             quota().as_ref(),
             preference,
+            grant_rules,
         ) {
             Ok(selection) => return Ok(selection),
             Err(err) => {
@@ -3296,7 +3471,8 @@ mod tests {
             &breaker,
             "t1",
             None,
-            Instant::now()
+            Instant::now(),
+            None,
         )
         .is_ok());
 
@@ -3318,6 +3494,7 @@ mod tests {
             "t1",
             None,
             Instant::now(),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.cause, Cause::Draining);
@@ -3859,5 +4036,231 @@ mod tests {
 
         std::fs::write(fleet_prefer_path(dir.path()), b"{not json").unwrap();
         assert!(load_fleet_prefer(dir.path()).is_empty());
+    }
+
+    // --- operator lane grant selector rules ---
+
+    #[test]
+    fn grant_rules_bypass_roles_allowed_only_for_explicit_role_and_seat() {
+        let mut seat_a = seat("seat-a", "pool-a");
+        seat_a.roles_allowed = Some(vec!["scout".into()]);
+        let mut seat_b = seat("seat-b", "pool-b");
+        seat_b.roles_allowed = Some(vec!["scout".into()]);
+        let chain = [seat_a, seat_b];
+        let p = params(&[], FallbackPolicy::Degrade);
+        let breaker = FakeBreaker::new();
+
+        // No grant rules -> both seats refused as RoleNotAllowed.
+        let err = select_with_quota_preference_and_grants(
+            &chain,
+            &p,
+            &breaker,
+            Instant::now(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.skipped.iter().all(|s| s.cause == Cause::RoleNotAllowed));
+
+        // Explicit role+seat grant bypasses ONLY seat-b, leaving seat-a skipped.
+        let rules_seat_b = GrantSelectorRules {
+            required_seats: None,
+            bypass_roles_allowed_any_seat: false,
+            bypass_roles_allowed_seats: std::collections::BTreeSet::from(["seat-b".into()]),
+        };
+        let sel = select_with_quota_preference_and_grants(
+            &chain,
+            &p,
+            &breaker,
+            Instant::now(),
+            None,
+            None,
+            Some(&rules_seat_b),
+        )
+        .unwrap();
+        assert_eq!(sel.seat.name, "seat-b");
+        assert_eq!(sel.skipped.len(), 1);
+        assert_eq!(sel.skipped[0].seat, "seat-a");
+        assert_eq!(sel.skipped[0].cause, Cause::RoleNotAllowed);
+
+        // Explicit role grant without seat allows any seat in the chain.
+        let rules_any = GrantSelectorRules {
+            required_seats: None,
+            bypass_roles_allowed_any_seat: true,
+            bypass_roles_allowed_seats: Default::default(),
+        };
+        let sel_any = select_with_quota_preference_and_grants(
+            &chain,
+            &p,
+            &breaker,
+            Instant::now(),
+            None,
+            None,
+            Some(&rules_any),
+        )
+        .unwrap();
+        assert_eq!(sel_any.seat.name, "seat-a");
+    }
+
+    #[test]
+    fn grant_required_seats_skips_non_target_without_triggering_early_stop_and_keeps_safety_checks()
+    {
+        let seat_a = seat("seat-a", "pool-a");
+        let mut seat_b = seat("seat-b", "pool-b");
+        seat_b.roles_allowed = Some(vec!["scout".into()]);
+        let rules = GrantSelectorRules {
+            required_seats: Some(std::collections::BTreeSet::from(["seat-b".into()])),
+            bypass_roles_allowed_any_seat: false,
+            bypass_roles_allowed_seats: std::collections::BTreeSet::from(["seat-b".into()]),
+        };
+        let breaker = FakeBreaker::new();
+
+        // Even under Warn policy, skipping seat-a (GrantSeatMismatch) does not
+        // stop before reaching the granted seat-b.
+        let sel = select_with_quota_preference_and_grants(
+            &[seat_a.clone(), seat_b.clone()],
+            &params(&[], FallbackPolicy::Warn),
+            &breaker,
+            Instant::now(),
+            None,
+            None,
+            Some(&rules),
+        )
+        .unwrap();
+        assert_eq!(sel.seat.name, "seat-b");
+        assert_eq!(sel.skipped[0].cause, Cause::GrantSeatMismatch);
+
+        // Per-seat cap is still enforced on seat-b (never falls back to seat-a).
+        let mut capped_b = seat_b.clone();
+        capped_b.cap = Some(1);
+        capped_b.open_count = Some(1);
+        let err = select_with_quota_preference_and_grants(
+            &[seat_a.clone(), capped_b],
+            &params(&[], FallbackPolicy::Degrade),
+            &breaker,
+            Instant::now(),
+            None,
+            None,
+            Some(&rules),
+        )
+        .unwrap_err();
+        assert_eq!(err.skipped[0].cause, Cause::GrantSeatMismatch);
+        assert_eq!(err.skipped[1].cause, Cause::AtCapacity);
+
+        // Open breaker on seat-b is still enforced.
+        let mut open_breaker = FakeBreaker::new();
+        open_breaker.statuses.insert(
+            "pool-b".into(),
+            BreakerStatus {
+                open: true,
+                half_open: false,
+                reset_at: ResetAt::NoAutomaticReset,
+                reset_display: None,
+                trial_claimed_by: None,
+            },
+        );
+        let err = check_seat_with_quota_and_grants(
+            &seat_b,
+            &params(&[], FallbackPolicy::Degrade),
+            &open_breaker,
+            Instant::now(),
+            None,
+            Some(&rules),
+        )
+        .unwrap_err();
+        assert_eq!(err.cause, Cause::Unavailable);
+
+        // Fleet quota floor is still enforced on seat-b.
+        let mut draining_b = seat_b.clone();
+        draining_b.quota_primary_percent = Some(5.0);
+        let mut floor_params = params(&[], FallbackPolicy::Degrade);
+        floor_params.floors.fleet_min_quota_percent = Some(10.0);
+        let err = check_seat_with_quota_and_grants(
+            &draining_b,
+            &floor_params,
+            &breaker,
+            Instant::now(),
+            None,
+            Some(&rules),
+        )
+        .unwrap_err();
+        assert_eq!(err.cause, Cause::Draining);
+
+        // Quota hard ceiling and rate limit are still enforced on seat-b.
+        let now = time::OffsetDateTime::now_utc();
+        let mut gauges = mv_state::gauge::GaugeMap::new();
+        gauges.insert(
+            "pool-b".into(),
+            mv_state::gauge::GaugeEntry {
+                percent_left: Some(2.0),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                ..Default::default()
+            },
+        );
+        let quota = QuotaSnapshot {
+            policy: mv_config::load::DispatchQuota::default(),
+            gauges,
+            breakers: Default::default(),
+            now,
+        };
+        let err = check_seat_with_quota_and_grants(
+            &seat_b,
+            &params(&[], FallbackPolicy::Degrade),
+            &breaker,
+            Instant::now(),
+            Some(&quota),
+            Some(&rules),
+        )
+        .unwrap_err();
+        assert_eq!(err.cause, Cause::Draining);
+    }
+
+    #[test]
+    fn select_or_wait_keeps_waiting_when_granted_seat_is_at_capacity() {
+        let seat_a = seat("seat-a", "pool-a");
+        let mut seat_b_full = seat("seat-b", "pool-b");
+        seat_b_full.cap = Some(1);
+        seat_b_full.open_count = Some(1);
+        let mut seat_b_free = seat_b_full.clone();
+        seat_b_free.open_count = Some(0);
+
+        let rules = GrantSelectorRules {
+            required_seats: Some(std::collections::BTreeSet::from(["seat-b".into()])),
+            ..Default::default()
+        };
+        let mut calls = 0usize;
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut waited_msgs = Vec::new();
+        let opts = WaitOptions {
+            timeout: Some(60.0),
+            poll_interval: 10.0,
+            sleeper: &mut sleeper,
+            on_wait: &mut |msg| waited_msgs.push(msg.to_string()),
+        };
+        let sel = select_or_wait_with_quota_preference_and_grants(
+            &params(&[], FallbackPolicy::Degrade),
+            &FakeBreaker::new(),
+            || {
+                calls += 1;
+                if calls == 1 {
+                    vec![seat_a.clone(), seat_b_full.clone()]
+                } else {
+                    vec![seat_a.clone(), seat_b_free.clone()]
+                }
+            },
+            opts,
+            Instant::now,
+            &|| None,
+            None,
+            Some(&rules),
+        )
+        .unwrap();
+        assert_eq!(sel.seat.name, "seat-b");
+        assert_eq!(calls, 2);
+        assert_eq!(sleeper.calls.len(), 1);
     }
 }

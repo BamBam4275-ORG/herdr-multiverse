@@ -3,6 +3,8 @@
 //! live sessions, including idle/done panes; the seats line follows Python's
 //! `open_agent_counts` (working/blocked, plus unrecorded startup grace).
 //! Unreachable Herdr renders unknown counts and still exits successfully.
+//! Active grants are a separate reservation snapshot; they never inflate
+//! live occupancy or configured caps. Projection reads do not expire grants.
 //! Historical role names remain readable while current live role labels use
 //! the current vocabulary.
 //!
@@ -821,6 +823,85 @@ fn render(config: &Config, agents: Option<&[LiveAgent]>) -> String {
     render_with_stalled(config, agents, &HashSet::new())
 }
 
+/// Time-aware reservation projection shared by worker and account reports.
+/// It contains only authoritative active grants, never inferred live capacity.
+#[derive(Default)]
+pub(super) struct GrantReservations {
+    grants: Vec<mv_state::grant_store::Grant>,
+}
+
+impl GrantReservations {
+    pub(super) fn load(state_dir: &Path, now: i64) -> Result<Self, Failure> {
+        let state = mv_state::grant_store::load(state_dir).map_err(|error| {
+            Failure::Operation(format!("cannot read grant reservations: {error}"))
+        })?;
+        Ok(Self {
+            grants: state.active_at(now).cloned().collect(),
+        })
+    }
+
+    /// An untargeted grant belongs to the project, not to every account.
+    pub(super) fn for_seat(&self, seat: Option<&str>) -> Self {
+        Self {
+            grants: self
+                .grants
+                .iter()
+                .filter(|grant| grant.seat.as_deref() == seat)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn reserved_lanes(&self) -> u64 {
+        self.grants
+            .iter()
+            .map(|grant| u64::from(grant.remaining_lanes))
+            .sum()
+    }
+
+    pub(super) fn text_lines(&self) -> Vec<String> {
+        if self.grants.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![format!(
+            "grants: {} active, {} reserved lanes remaining",
+            self.grants.len(),
+            self.reserved_lanes()
+        )];
+        for grant in &self.grants {
+            let expiry = time::OffsetDateTime::from_unix_timestamp(grant.expires_at)
+                .map(mv_core::time::format_seconds_utc)
+                .unwrap_or_else(|_| grant.expires_at.to_string());
+            lines.push(mv_board::layout::sanitize_title(&format!(
+                "  grant {}: project {}, remaining {}, used {}/{}, expires {}, seat {}, role {} (active)",
+                grant.id, grant.project, grant.remaining_lanes, grant.consumed_lanes,
+                grant.total_lanes, expiry, grant.seat.as_deref().unwrap_or("any"),
+                grant.role.as_deref().unwrap_or("any")
+            )));
+        }
+        lines
+    }
+
+    /// Public capacity fields only: no operator, reason, or notice payload.
+    /// Stable ID order comes from the store's BTreeMap; keys are alphabetical.
+    pub(super) fn json(&self) -> String {
+        let grants = self.grants.iter().map(|grant| format!(
+            "{{\"consumed_lanes\": {}, \"expires_at\": {}, \"id\": {}, \"project\": {}, \"remaining_lanes\": {}, \"role\": {}, \"seat\": {}, \"status\": \"active\", \"total_lanes\": {}}}",
+            grant.consumed_lanes, grant.expires_at, json_escape(&grant.id),
+            json_escape(&grant.project), grant.remaining_lanes,
+            grant.role.as_deref().map_or_else(|| "null".to_owned(), json_escape),
+            grant.seat.as_deref().map_or_else(|| "null".to_owned(), json_escape),
+            grant.total_lanes
+        )).collect::<Vec<_>>();
+        format!(
+            "{{\"active_count\": {}, \"reservations\": [{}], \"reserved_lanes\": {}}}",
+            self.grants.len(),
+            grants.join(", "),
+            self.reserved_lanes()
+        )
+    }
+}
+
 /// Structured form of `workers`' report: the live table rows (`None` only
 /// when Herdr was unreachable — an empty, reachable fleet is `Some(vec![])`
 /// and still renders a table) plus the four summary lines' own numbers.
@@ -839,6 +920,7 @@ struct WorkersReport {
     /// Herdr was unreachable.
     projects: Vec<(String, Option<u32>, u32)>,
     orchestrator_count: Option<u32>,
+    grants: GrantReservations,
 }
 
 /// Builds the full `workers` report. Takes already-fetched live agents
@@ -1025,6 +1107,7 @@ fn build_report(
         seats,
         projects,
         orchestrator_count,
+        grants: GrantReservations::default(),
     }
 }
 
@@ -1032,7 +1115,8 @@ fn build_report(
 /// always read: `render_table`'s block (only when Herdr was reachable),
 /// a blank line, then the four `workers`/`seats`/`projects`/`nexus
 /// sessions` summary lines, each number a bare `?` for "unknown" (Herdr
-/// unreachable) — never the `--json` renderer's `null`.
+/// unreachable) — never the `--json` renderer's `null`. Active grants append
+/// a separate section, leaving the historical output unchanged when absent.
 fn render_text(report: &WorkersReport) -> String {
     let mut sections = Vec::new();
     if let Some(rows) = &report.rows {
@@ -1089,6 +1173,10 @@ fn render_text(report: &WorkersReport) -> String {
     sections.push(format!(
         "{worker_line}\n{seat_line}\n{project_line}\n{orchestrator_line}"
     ));
+    let grants = report.grants.text_lines();
+    if !grants.is_empty() {
+        sections.push(grants.join("\n"));
+    }
     sections.join("\n\n")
 }
 
@@ -1222,7 +1310,8 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
         "null".to_owned()
     };
     format!(
-        "{{\"halted\": {halted}, \"max_concurrent\": {}, \"nexus_sessions\": {}, \"projects\": [{}], \"seats\": [{}], \"worker_count\": {}, \"workers\": {workers}}}",
+        "{{\"grants\": {}, \"halted\": {halted}, \"max_concurrent\": {}, \"nexus_sessions\": {}, \"projects\": [{}], \"seats\": [{}], \"worker_count\": {}, \"workers\": {workers}}}",
+        report.grants.json(),
         report.max_concurrent,
         json_opt_u32(report.orchestrator_count),
         projects.join(", "),
@@ -1366,6 +1455,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
     let state_dir = state_dir_from_config(&config_path);
     let halt_state = mv_state::halt::read_halt_state(&state_dir);
+    let grants = GrantReservations::load(&state_dir, mv_core::time::now_utc().unix_timestamp())?;
 
     let binary = herdr_binary();
     let agents = fetch_live_agents(&binary);
@@ -1386,7 +1476,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     if !read_only_mode(args) {
         auto_reconcile_unrecorded(&config, agents.as_deref());
     }
-    let report = build_report(&config, agents.as_deref(), &stalled, &pane_texts);
+    let mut report = build_report(&config, agents.as_deref(), &stalled, &pane_texts);
+    report.grants = grants;
     if args.get_flag("json") {
         println!("{}", render_json(&report, &halt_state));
     } else {
@@ -2528,6 +2619,149 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         let escaped = json_escape("a\"b\\c\nd\u{7}e");
         let parsed: serde_json::Value = serde_json::from_str(&escaped).unwrap();
         assert_eq!(parsed, "a\"b\\c\nd\u{7}e");
+    }
+
+    fn reservation_fixture(state_dir: &Path) {
+        use mv_state::grant_store::{with_locked, NewGrant};
+        with_locked(state_dir, |store| {
+            for (id, seat, expiry) in [
+                ("grant-z", None, 200),
+                ("grant-a", Some("seat-b"), 200),
+                ("grant-expired", Some("seat-b"), 100),
+                ("grant-revoked", None, 200),
+                ("grant-exhausted", None, 200),
+            ] {
+                store.create(
+                    NewGrant {
+                        id: id.into(),
+                        project: "sandbox".into(),
+                        lanes: 5,
+                        expires_at: expiry,
+                        seat: seat.map(str::to_owned),
+                        role: Some("builder".into()),
+                        operator: "private-operator".into(),
+                        reason: "private-reason".into(),
+                    },
+                    50,
+                )?;
+            }
+            assert!(store
+                .consume("grant-a", "sandbox", Some("seat-b"), Some("builder"), 60)
+                .is_some());
+            store.revoke("grant-revoked", 60);
+            for _ in 0..5 {
+                store.consume("grant-exhausted", "sandbox", None, Some("builder"), 60);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn grant_reservations_preserve_live_counts_and_config_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        reservation_fixture(dir.path());
+        let config = config();
+        let agents = [LiveAgent {
+            name: "sandbox-scou-sb".into(),
+            status: "working".into(),
+            ..Default::default()
+        }];
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            at: None,
+            reason: None,
+        };
+        for live in [Some(&[][..]), Some(&agents[..]), None] {
+            let mut report = build_report(&config, live, &HashSet::new(), &HashMap::new());
+            let before: serde_json::Value =
+                serde_json::from_str(&render_json(&report, &halt)).unwrap();
+            report.grants = GrantReservations::load(dir.path(), 100).unwrap();
+            let json = render_json(&report, &halt);
+            let after: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for key in [
+                "worker_count",
+                "workers",
+                "max_concurrent",
+                "seats",
+                "projects",
+                "nexus_sessions",
+            ] {
+                assert_eq!(after[key], before[key], "reservation changed {key}");
+            }
+            assert_eq!(after["max_concurrent"], 3);
+            assert_eq!(after["grants"]["reserved_lanes"], 9);
+            assert_eq!(after["grants"]["active_count"], 2);
+            let reservations = after["grants"]["reservations"].as_array().unwrap();
+            assert_eq!(
+                reservations[0],
+                serde_json::json!({
+                    "consumed_lanes": 1, "expires_at": 200, "id": "grant-a",
+                    "project": "sandbox", "remaining_lanes": 4, "role": "builder",
+                    "seat": "seat-b", "status": "active", "total_lanes": 5
+                })
+            );
+            assert_eq!(reservations[1]["id"], "grant-z");
+            assert_eq!(reservations[1]["seat"], serde_json::Value::Null);
+            assert!(!json.contains("private-"));
+            assert!(!json.contains('\n'));
+            let text = render_text(&report);
+            assert!(
+                text.contains("grants: 2 active, 9 reserved lanes remaining"),
+                "{text}"
+            );
+            assert!(text.contains("remaining 4, used 1/5"), "{text}");
+            assert!(!text.contains("grant-expired"));
+            assert!(!text.contains("grant-revoked"));
+            assert!(!text.contains("grant-exhausted"));
+            if live.is_some_and(|agents| agents.is_empty()) {
+                assert!(text.contains("workers 0/3"), "{text}");
+                assert_eq!(after["workers"], serde_json::json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn grant_projection_excludes_expiry_boundary_without_rewriting_store() {
+        let dir = tempfile::tempdir().unwrap();
+        reservation_fixture(dir.path());
+        let path = mv_state::grant_store::store_path(dir.path());
+        let bytes = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let grants = GrantReservations::load(dir.path(), 200).unwrap();
+        assert!(grants.text_lines().is_empty());
+        assert_eq!(
+            grants.json(),
+            "{\"active_count\": 0, \"reservations\": [], \"reserved_lanes\": 0}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn grant_projection_missing_is_empty_but_corrupt_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mv_state::grant_store::store_path(dir.path());
+        assert!(GrantReservations::load(dir.path(), 100)
+            .unwrap()
+            .text_lines()
+            .is_empty());
+        assert!(!path.exists());
+        for bytes in [
+            "{broken",
+            r#"{"schema_version":2,"active":{},"history":[]}"#,
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = GrantReservations::load(dir.path(), 100)
+                .err()
+                .expect("must not invent zero grants");
+            assert_eq!(error.code(), 1);
+            assert!(error.to_string().contains("cannot read grant reservations"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
     }
 
     /// Proof for Scout finding `20261117-scout-c950ad`#4: `--json` carries

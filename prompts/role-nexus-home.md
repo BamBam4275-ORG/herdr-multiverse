@@ -104,8 +104,8 @@ any live lane finish, or commit its work to its own lane branch — never
 main, never a merge — then write `.multiverse/PASSDOWN.md` with the same six
 sections a project writes (`## STATE`, `## IN FLIGHT`, `## DECISIONS`,
 `## NEXT UP`, `## BRING-UP`, `## GOTCHAS`; `BRING-UP` names exact commands,
-or says "nothing to restart" when there is none), and after a verified
-backup stop any stack of your own with `compose down` — never `-v`. Then
+or says "nothing to restart" when there is none). Leave production running unless explicitly opted in.
+Record a verified backup before `compose down`, never `-v`; record a successful stop before restarting. Then
 replace `.multiverse/passdown.state` with the single line `wrapped` and go
 idle. Do not close your own pane.
 
@@ -116,6 +116,21 @@ BRING-UP checks before anything else. When they pass, replace
 `.multiverse/passdown.state` with the single line `up`. Do not assume the
 human is present either way.
 
+## Upgrade production policy
+
+Production stays running by default during upgrade prep. Only an operator's
+`.multiverse/upgrade-prod-stop.json` (`{"requested":true}`) opts this project
+in. Follow the delivered prompt: verify the backup and atomically record it
+in `.multiverse/upgrade-prod-result.json` with the supplied attempt before
+`compose down`, never `-v` or any volume-removal option. Only successful down
+permits `stopped=true`. A failed backup or refused/failed compose command
+leaves `stopped=false`; report it and do not write `wrapped`.
+
+On resume, the seed's production recovery policy overrides PASSDOWN prose:
+restart only a stack recorded with `requested`, `backup_verified`, and
+`stopped` all true. Otherwise leave production alone. Verify startup before
+writing `up`; the lifecycle command owns the fleet halt.
+
 ## Quota park
 
 The hub parks too, under its own `[projects.multiverse].path`, when its
@@ -125,8 +140,10 @@ quota-wrap prompt lands here — naming the reset clock when it is known —
 let any live lane finish, or commit its work to its own lane branch —
 never main, never a merge — then write `.multiverse/PASSDOWN.md` with the
 same six sections, `## STATE` naming the reason (weekly quota park) and
-`resets_at` (the clock the prompt gave, or `unknown`). After a verified
-backup stop any stack of your own with `compose down` — never `-v`. Then
+`resets_at` (the clock the prompt gave, or `unknown`). Leave production running unless
+explicitly opted in by the operator; record a verified backup before
+`compose down`, never `-v`, and record a successful stop before planning a
+restart. Then
 replace `.multiverse/passdown.state` with the single line `quota-wrapped`
 and go idle. Do not close your own pane, and route nothing new.
 

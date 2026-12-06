@@ -21,7 +21,7 @@ use crate::layout::truncate;
 
 pub use crate::columns::{BoardColumn, CardsPerRow, StatusFilter};
 use crate::status_cards::{
-    render_status_cards, LastCycleEntry, MailEntry, OwedReply, SeatsSnapshot,
+    render_status_cards, GrantsSnapshot, LastCycleEntry, MailEntry, OwedReply, SeatsSnapshot,
 };
 
 /// A bright, dark-terminal-readable 3-entry palette. Red/bright-blue and
@@ -71,6 +71,9 @@ pub struct FleetHealth {
     pub owed_replies: Vec<OwedReply>,
     pub mail: Vec<MailEntry>,
     pub last_cycle: Vec<LastCycleEntry>,
+    /// Active operator lane grants for the GRANTS status card, resolved by
+    /// the caller; `Unknown` when the grant state could not be read.
+    pub grants: GrantsSnapshot,
 }
 
 /// Inputs for `render`: one project's board.
@@ -125,6 +128,7 @@ fn render_status(health: &FleetHealth, width: usize) -> Vec<String> {
         &health.mail,
         &health.last_cycle,
         &health.accounts,
+        &health.grants,
         width,
     )
 }
@@ -509,6 +513,7 @@ mod tests {
                 quota_windows: vec![],
                 tokens_24h: None,
                 as_of: None,
+                grants: GrantsSnapshot::default(),
             }],
             accounts_running: None,
             accounts_capacity: None,
@@ -516,6 +521,7 @@ mod tests {
             owed_replies: vec![],
             mail: vec![],
             last_cycle: vec![],
+            grants: GrantsSnapshot::default(),
         };
 
         for width in [40usize, 80, 200] {
@@ -737,6 +743,56 @@ mod tests {
         }
     }
 
+    /// Snapshot-to-render: grant state reaches the STATUS row through
+    /// `FleetHealth` alone; rendering reads nothing else.
+    #[test]
+    fn render_carries_fleet_grant_state_into_the_status_row() {
+        use crate::status_cards::GrantEntry;
+        let options = RenderOptions {
+            width: 200,
+            height: None,
+            limit: 10,
+            color: false,
+            cards_per_row: CardsPerRow::Auto,
+            statuses: StatusFilter::all(),
+        };
+        let seats = SeatsSnapshot {
+            working: Some(0),
+            live_agents: Some(0),
+            open_seats: Some(2),
+            seat_cap: 2,
+            unrecognized: vec![],
+        };
+        let mut snapshot = BoardSnapshot {
+            project: project("alpha", vec![]),
+            fleet_health: FleetHealth {
+                seats: Some(seats),
+                ..FleetHealth::default()
+            },
+        };
+        let absent = render(&snapshot, &options).join("\n");
+        assert!(!absent.contains("GRANTS"), "{absent}");
+        snapshot.fleet_health.grants = GrantsSnapshot::Known(vec![GrantEntry {
+            id: "grant-a".into(),
+            project: "alpha".into(),
+            remaining: 2,
+            used: 0,
+            total: 2,
+            expires_in: "45m".into(),
+            seat: None,
+            role: None,
+        }]);
+        let active = render(&snapshot, &options).join("\n");
+        assert!(active.contains("GRANTS (2)"), "{active}");
+        assert!(
+            active.contains("alpha  2 left · 0/2 used · exp 45m"),
+            "{active}"
+        );
+        snapshot.fleet_health.grants = GrantsSnapshot::Unknown;
+        let unknown = render(&snapshot, &options).join("\n");
+        assert!(unknown.contains("GRANTS (?)"), "{unknown}");
+    }
+
     #[test]
     fn render_never_emits_the_not_a_lane_diagnostic() {
         let snapshot = BoardSnapshot {
@@ -756,6 +812,7 @@ mod tests {
                     quota_windows: vec![],
                     tokens_24h: None,
                     as_of: None,
+                    grants: GrantsSnapshot::default(),
                 }],
                 accounts_running: None,
                 accounts_capacity: None,
@@ -763,6 +820,7 @@ mod tests {
                 owed_replies: vec![],
                 mail: vec![],
                 last_cycle: vec![],
+                grants: GrantsSnapshot::default(),
             },
         };
         let options = RenderOptions {
