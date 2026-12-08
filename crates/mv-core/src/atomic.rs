@@ -1,4 +1,4 @@
-//! Atomic file writes: same-directory temp file, fsync, mode, rename,
+//! Atomic file writes: same-directory temp file, mode, fsync, rename,
 //! directory fsync.
 //!
 //! Every store in the Python original duplicates this shape under a
@@ -6,10 +6,11 @@
 //! `limits._atomic_write_gauge_store`, `mail._write_file_fsync` +
 //! `_fsync_dir`, `accounts._append`'s file-creation branch): write to a
 //! temp file in the target's own directory so the rename is same-filesystem
-//! and therefore atomic, fsync the temp file's contents, set its mode,
-//! rename it over the destination, then fsync the directory so the rename
-//! itself — a new directory entry — survives a crash (POSIX does not make
-//! fsyncing a file imply anything about the directory entry that names it).
+//! and therefore atomic, set its mode on the open temp descriptor, fsync
+//! the temp file's contents and metadata, rename it over the destination,
+//! then fsync the directory so the rename itself — a new directory entry —
+//! survives a crash (POSIX does not make fsyncing a file imply anything
+//! about the directory entry that names it).
 
 use std::fs::{self, File};
 use std::io;
@@ -17,15 +18,40 @@ use std::path::Path;
 
 use tempfile::NamedTempFile;
 
-/// Write `contents` to `path` durably and atomically: temp file in the same
-/// directory, fsync, `chmod 0600`, rename over `path`, then fsync the
-/// directory so the rename survives a crash.
+/// Write `contents` to `path` durably and atomically at mode `0600`: temp
+/// file in the same directory, `fchmod 0600`, fsync, rename over `path`,
+/// then fsync the directory so the rename survives a crash.
 ///
 /// `path`'s parent directory must already exist — this function does not
 /// create it, the same way none of the Python `_atomic_write` variants it
 /// mirrors do; callers that need the directory created (`ensure_state_dir`
 /// and friends) do so first.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_with_mode(path, contents, 0o600)
+}
+
+/// Write `contents` to `path` durably and atomically with Unix permission
+/// bits `mode`: temp file in the same directory, `fchmod` on the open temp
+/// descriptor, fsync, rename over `path`, then fsync the directory.
+///
+/// Setting `mode` on the open temp file before fsync and rename makes the
+/// mode part of the atomic commit: no reader ever observes the published
+/// inode with a transient `0600` mode, and a crash between rename and a
+/// follow-up `chmod` cannot leave `path` with the wrong permissions. On
+/// non-Unix targets `mode` is ignored.
+pub fn write_atomic_with_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    write_atomic_with_mode_hook(path, contents, mode, |_| Ok(()))
+}
+
+fn write_atomic_with_mode_hook<F>(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    before_persist: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&NamedTempFile) -> io::Result<()>,
+{
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -35,8 +61,9 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 
     let mut tmp = NamedTempFile::new_in(dir)?;
     io::Write::write_all(&mut tmp, contents)?;
+    set_file_mode(tmp.as_file(), mode)?;
     tmp.as_file().sync_all()?;
-    set_owner_read_write_only(tmp.as_file())?;
+    before_persist(&tmp)?;
     tmp.persist(path).map_err(|e| e.error)?;
 
     fsync_dir(dir)?;
@@ -44,7 +71,8 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// fsync `dir` so a create, rename, or unlink inside it is durable once this
-/// returns. Pairs with [`write_atomic`], which calls this after its rename.
+/// returns. Pairs with [`write_atomic`] and [`write_atomic_with_mode`],
+/// which call this after their rename.
 pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -85,13 +113,13 @@ fn open_new_owner_read_write_only(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn set_owner_read_write_only(file: &File) -> io::Result<()> {
+fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
+    file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_owner_read_write_only(_file: &File) -> io::Result<()> {
+fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
@@ -150,6 +178,61 @@ mod tests {
     fn rejects_a_path_with_no_parent() {
         let err = write_atomic(Path::new(""), b"x").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn write_atomic_with_mode_rejects_a_path_with_no_parent() {
+        let err = write_atomic_with_mode(Path::new(""), b"x", 0o700).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Card `20261206-b-c52281`: the target mode must be applied on the
+    /// open temp file *before* `persist` (rename), so the published inode
+    /// already carries it from the instant it appears at `path`.
+    /// Falsifier: move `set_file_mode` after `tmp.persist(path)` and the
+    /// `before_persist` observation sees `0o600` instead of the target
+    /// mode.
+    #[test]
+    #[cfg(unix)]
+    fn write_atomic_with_mode_sets_mode_before_persist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target");
+        write_atomic(&path, b"old").unwrap();
+
+        for target_mode in [0o700, 0o644, 0o444] {
+            let mut observed_pre_persist = None;
+            write_atomic_with_mode_hook(&path, b"new", target_mode, |tmp| {
+                // Before persist, the temp inode already has `target_mode`
+                // on both the open fd and its directory entry.
+                let fd_mode = tmp.as_file().metadata()?.permissions().mode() & 0o7777;
+                let path_mode = fs::metadata(tmp.path())?.permissions().mode() & 0o7777;
+                assert_eq!(fd_mode, path_mode);
+                observed_pre_persist = Some(fd_mode);
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(
+                observed_pre_persist,
+                Some(target_mode),
+                "temp file mode before persist did not match {target_mode:o}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            let published_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                published_mode, target_mode,
+                "published inode mode was {published_mode:o}, expected {target_mode:o}"
+            );
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "target")
+            .collect();
+        assert!(leftovers.is_empty(), "leftover entries: {leftovers:?}");
     }
 
     #[test]

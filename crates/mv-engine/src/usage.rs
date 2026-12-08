@@ -1,9 +1,10 @@
 //! Configured usage providers and vendor parsers feeding the gauge store.
 //!
 //! [`normalize_usage_provider`] maps generic JSON into a gauge;
-//! [`refresh_usage_provider`] explicitly runs file/command/HTTP providers and
-//! persists the result. Reads never call providers. Refresh call sites belong
-//! to later slices; builtin vendor readers remain unchanged.
+//! [`refresh_usage_provider`] and [`refresh_configured_usage_providers`]
+//! explicitly run file/command/HTTP providers and persist the result on write
+//! paths (`status --write`, `sweep --tick`, and `dispatch` seat selection).
+//! Reads never call providers; builtin vendor readers remain unchanged.
 //!
 //! Claude: a seat's live weekly and five-hour usage comes from Claude
 //! Code's statusLine stdin JSON (`rate_limits.seven_day` /
@@ -449,19 +450,81 @@ pub enum UsageRefresh {
     Failed(UsageProviderError),
 }
 
+/// Fixed error kind recorded by [`refresh_usage_provider`] on failure, or
+/// `None` when absent or unrecognized. Never echoes arbitrary text.
+pub fn usage_provider_last_error(entry: &mv_state::gauge::GaugeEntry) -> Option<&'static str> {
+    match entry.extra.get("last_error").and_then(Value::as_str) {
+        Some("timeout") => Some("timeout"),
+        Some("http_status") => Some("http_status"),
+        Some("parse") => Some("parse"),
+        Some("auth_missing") => Some("auth_missing"),
+        Some("spawn") => Some("spawn"),
+        _ => None,
+    }
+}
+
 /// Refresh one configured pool into `<state_dir>/gauge-state.json`, under the
 /// existing atomic store lock. This is an explicit write API: read surfaces
 /// must not call it. `min_interval_s` throttles attempts, including failures.
+/// Provider execution runs outside `gauge-state.lock`; the lock is acquired
+/// only to re-read, re-check `min_interval_s`, apply the result, and store.
 /// Failure updates only source/error/attempt metadata, retaining every old
 /// gauge field and its old `observed_at`. Never persist a provider payload,
-/// command, URL, auth reference or error message. Later slices own wiring
-/// into status write, sweep tick and dispatch selection.
+/// command, URL, auth reference or error message. Called only from
+/// `status --write`, `sweep --tick`, and non-dry-run `dispatch` seat selection.
 pub fn refresh_usage_provider(
     account: &mv_config::load::Account,
     state_dir: &Path,
     now: OffsetDateTime,
 ) -> std::io::Result<UsageRefresh> {
     refresh_usage_provider_with(account, state_dir, now, fetch_usage_provider)
+}
+
+/// Refresh every configured seat-usage provider in `accounts` (deterministic
+/// account-name order, at most once per pool) into
+/// `<state_dir>/gauge-state.json`. Unconfigured seats are untouched, and
+/// `state_dir` is created only when at least one seat configures a provider.
+/// Call only from write paths (`status --write`, `sweep --tick`, and
+/// non-dry-run `dispatch` seat selection).
+pub fn refresh_configured_usage_providers<'a>(
+    accounts: impl IntoIterator<Item = &'a mv_config::load::Account>,
+    state_dir: &Path,
+    now: OffsetDateTime,
+) {
+    let mut configured: Vec<&mv_config::load::Account> = accounts
+        .into_iter()
+        .filter(|account| account.usage.is_some())
+        .collect();
+    if configured.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(state_dir);
+    configured.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen_pools = std::collections::HashSet::new();
+    for account in configured {
+        if !seen_pools.insert(account.pool.as_str()) {
+            continue;
+        }
+        let _ = refresh_usage_provider(account, state_dir, now);
+    }
+}
+
+fn usage_provider_throttled(
+    entry: Option<&mv_state::gauge::GaugeEntry>,
+    min_interval_s: u32,
+    now: OffsetDateTime,
+) -> bool {
+    let Some(entry) = entry else {
+        return false;
+    };
+    let last_attempt = entry
+        .extra
+        .get("provider_attempted_at")
+        .and_then(Value::as_str)
+        .or(entry.observed_at.as_deref());
+    last_attempt
+        .and_then(|stamp| mv_core::time::parse_flexible(stamp).ok())
+        .is_some_and(|stamp| (now - stamp).whole_seconds() < i64::from(min_interval_s))
 }
 
 fn refresh_usage_provider_with(
@@ -473,22 +536,18 @@ fn refresh_usage_provider_with(
     let Some(provider) = &account.usage else {
         return Ok(UsageRefresh::Builtin);
     };
+    let current = mv_state::gauge::load(state_dir);
+    if usage_provider_throttled(current.get(&account.pool), provider.min_interval_s, now) {
+        return Ok(UsageRefresh::Throttled);
+    }
+    let reading = fetch(provider).and_then(|payload| {
+        normalize_usage_provider(&payload, &provider.map, &account.vendor, now)
+    });
     mv_state::gauge::with_locked(state_dir, |gauges| {
-        let entry = gauges.entry(account.pool.clone()).or_default();
-        let last_attempt = entry
-            .extra
-            .get("provider_attempted_at")
-            .and_then(Value::as_str)
-            .or(entry.observed_at.as_deref());
-        if last_attempt
-            .and_then(|stamp| mv_core::time::parse_flexible(stamp).ok())
-            .is_some_and(|stamp| (now - stamp).whole_seconds() < i64::from(provider.min_interval_s))
-        {
+        if usage_provider_throttled(gauges.get(&account.pool), provider.min_interval_s, now) {
             return UsageRefresh::Throttled;
         }
-        let reading = fetch(provider).and_then(|payload| {
-            normalize_usage_provider(&payload, &provider.map, &account.vendor, now)
-        });
+        let entry = gauges.entry(account.pool.clone()).or_default();
         let outcome = match reading {
             Ok(mut reading) => {
                 reading.extra = std::mem::take(&mut entry.extra);
@@ -1235,6 +1294,15 @@ pub const GROK_USAGE_PATH_ENV: &str = "MULTIVERSE_GROK_USAGE";
 /// empty uses the bare `grok` token in production (never invoked under tests).
 pub const GROK_BIN_ENV: &str = "MULTIVERSE_GROK_BIN";
 
+/// Card `20261207-b-5f828f`: test-only timeout override (milliseconds) for
+/// [`run_grok_usage_command`] when called through the default `grok` probe.
+/// Compiled only under `test` or the `test-support` feature — enabled solely
+/// from `mv-cli`'s `[dev-dependencies]`, so release builds never read it and
+/// keep the production 2s timeout. Unset, blank, zero, or unparseable values
+/// fall back to the production 2s timeout.
+#[cfg(any(test, feature = "test-support"))]
+pub const GROK_USAGE_TIMEOUT_OVERRIDE_ENV: &str = "MULTIVERSE_TEST_GROK_TIMEOUT_MS";
+
 const GROK_MAX_AGE: time::Duration = time::Duration::hours(6);
 const GROK_USAGE_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 const GROK_USAGE_STDOUT_LIMIT: u64 = 1 << 20;
@@ -1619,6 +1687,29 @@ pub fn run_grok_usage_command(
     (!stdout.trim().is_empty()).then_some(stdout)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn grok_usage_timeout_from_env(value: Option<&std::ffi::OsStr>) -> Duration {
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(GROK_USAGE_CMD_TIMEOUT)
+}
+
+fn grok_usage_cmd_timeout() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        grok_usage_timeout_from_env(std::env::var_os(GROK_USAGE_TIMEOUT_OVERRIDE_ENV).as_deref())
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        GROK_USAGE_CMD_TIMEOUT
+    }
+}
+
 fn default_grok_command_output(
     config_dir_var: Option<&str>,
     config_dir: Option<&str>,
@@ -1638,7 +1729,7 @@ fn default_grok_command_output(
         Path::new(&binary),
         config_dir_var,
         config_dir,
-        GROK_USAGE_CMD_TIMEOUT,
+        grok_usage_cmd_timeout(),
     )
 }
 
@@ -3144,5 +3235,266 @@ scale = "percent"
         let timed_out = run_grok_usage_command(&slow_script, None, None, Duration::from_millis(80));
         assert_eq!(timed_out, None);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn grok_usage_timeout_override_defaults_to_production_and_accepts_positive_ms() {
+        use std::ffi::OsStr;
+
+        assert_eq!(GROK_USAGE_CMD_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(grok_usage_timeout_from_env(None), GROK_USAGE_CMD_TIMEOUT);
+        for fallback in ["", "   ", "0", "-5", "abc", "2s"] {
+            assert_eq!(
+                grok_usage_timeout_from_env(Some(OsStr::new(fallback))),
+                GROK_USAGE_CMD_TIMEOUT,
+                "fallback for {fallback:?}"
+            );
+        }
+        assert_eq!(
+            grok_usage_timeout_from_env(Some(OsStr::new("15000"))),
+            Duration::from_millis(15_000)
+        );
+        assert_eq!(
+            grok_usage_timeout_from_env(Some(OsStr::new(" 20000 "))),
+            Duration::from_millis(20_000)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_configured_usage_providers_dedupes_pools_skips_builtins_and_maps_last_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let count_file = dir.path().join("provider-calls");
+        let provider_script = dir.path().join("fake-provider");
+        std::fs::write(
+            &provider_script,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\nprintf '%s\\n' '{{\"used\":0.38,\"window\":300}}'\n",
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&provider_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut builtin = capacity_account();
+        builtin.name = "builtin-seat".into();
+        builtin.kind = "codex".into();
+        builtin.vendor = "codex".into();
+        builtin.pool = "codex:builtin".into();
+        builtin.usage = None;
+        let now = time::macros::datetime!(2026-12-06 12:00:00 UTC);
+        refresh_configured_usage_providers([&builtin], &state, now);
+        assert!(
+            !state.exists(),
+            "builtin-only fleet must not create state dir or gauge-state.json"
+        );
+
+        let provider = mv_config::load::UsageProvider {
+            kind: mv_config::load::UsageKind::Command,
+            path: None,
+            argv: vec![provider_script.to_str().unwrap().to_owned()],
+            url: None,
+            auth_env: None,
+            auth_file: None,
+            timeout_ms: 2000,
+            min_interval_s: 0,
+            map: mv_config::load::UsageMap {
+                pct_used: Some("/used".into()),
+                pct_left: None,
+                scale: mv_config::load::UsageScale::Unit,
+                resets_at: None,
+                window: Some("/window".into()),
+                rows: None,
+                aggregate: mv_config::load::UsageAggregate::Max,
+            },
+        };
+        let mut seat_a = builtin.clone();
+        seat_a.name = "seat-a".into();
+        seat_a.pool = "shared:pool".into();
+        seat_a.usage = Some(provider.clone());
+        let mut seat_b = seat_a.clone();
+        seat_b.name = "seat-b".into();
+        seat_b.usage = Some(provider);
+
+        refresh_configured_usage_providers([&builtin, &seat_b, &seat_a], &state, now);
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "shared pool must refresh at most once per call even with min_interval_s = 0"
+        );
+        let gauges = mv_state::gauge::load(&state);
+        assert_eq!(gauges["shared:pool"].percent_left, Some(62.0));
+        assert!(!gauges.contains_key("codex:builtin"));
+        assert_eq!(usage_provider_last_error(&gauges["shared:pool"]), None);
+
+        let mut err_entry = mv_state::gauge::GaugeEntry::default();
+        for kind in ["timeout", "http_status", "parse", "auth_missing", "spawn"] {
+            err_entry.extra.insert("last_error".into(), kind.into());
+            assert_eq!(usage_provider_last_error(&err_entry), Some(kind));
+        }
+        err_entry
+            .extra
+            .insert("last_error".into(), "secret bearer leaked".into());
+        assert_eq!(usage_provider_last_error(&err_entry), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_provider_fetch_does_not_block_concurrent_gauge_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let started_marker = dir.path().join("provider-started");
+        let payload_path = dir.path().join("capacity.json");
+        std::fs::write(&payload_path, capacity_fixture().to_string()).unwrap();
+        let script = capacity_script(
+            dir.path(),
+            &format!(
+                "touch '{}'\nsleep 1.5\ncat '{}'",
+                started_marker.display(),
+                payload_path.display()
+            ),
+        );
+        let mut provider = capacity_provider(&payload_path);
+        provider.kind = mv_config::load::UsageKind::Command;
+        provider.path = None;
+        provider.argv = vec![script.to_str().unwrap().into()];
+        provider.timeout_ms = 5000;
+        let mut account = capacity_account();
+        account.usage = Some(provider);
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+
+        let state_dir = dir.path().to_path_buf();
+        let refresh_account = account.clone();
+        let handle =
+            std::thread::spawn(move || refresh_usage_provider(&refresh_account, &state_dir, now));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !started_marker.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "slow fake provider never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let writer_start = Instant::now();
+        mv_state::gauge::with_locked(dir.path(), |gauges| {
+            gauges.insert(
+                "other:pool".to_owned(),
+                mv_state::gauge::GaugeEntry {
+                    vendor: Some("other".to_owned()),
+                    percent_left: Some(88.0),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let writer_elapsed = writer_start.elapsed();
+        assert!(
+            writer_elapsed < Duration::from_secs(1),
+            "concurrent gauge writer waited {writer_elapsed:?} for slow provider"
+        );
+
+        assert_eq!(handle.join().unwrap().unwrap(), UsageRefresh::Updated);
+        let gauges = mv_state::gauge::load(dir.path());
+        assert_eq!(gauges[&account.pool].percent_left, Some(25.0));
+        assert_eq!(gauges["other:pool"].percent_left, Some(88.0));
+    }
+
+    #[test]
+    fn usage_provider_rechecks_min_interval_under_lock_after_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut account = capacity_account();
+        account.usage = Some(capacity_provider(&dir.path().join("unused.json")));
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+
+        let outcome = refresh_usage_provider_with(&account, dir.path(), now, |_provider| {
+            // Simulate a concurrent refresh completing while our fetch was in flight.
+            mv_state::gauge::with_locked(dir.path(), |gauges| {
+                let mut entry = mv_state::gauge::GaugeEntry {
+                    vendor: Some(account.vendor.clone()),
+                    percent_left: Some(77.0),
+                    observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                    ..Default::default()
+                };
+                entry.extra.insert(
+                    "provider_attempted_at".into(),
+                    Value::from(mv_core::time::format_seconds_utc(now)),
+                );
+                gauges.insert(account.pool.clone(), entry);
+            })
+            .unwrap();
+            Ok(capacity_fixture())
+        })
+        .unwrap();
+
+        assert_eq!(outcome, UsageRefresh::Throttled);
+        let gauges = mv_state::gauge::load(dir.path());
+        assert_eq!(
+            gauges[&account.pool].percent_left,
+            Some(77.0),
+            "re-checked throttle under lock must keep the concurrent writer's entry"
+        );
+    }
+
+    #[test]
+    fn usage_provider_refresh_quarantines_corrupt_gauge_store_and_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload_path = dir.path().join("capacity.json");
+        std::fs::write(&payload_path, capacity_fixture().to_string()).unwrap();
+        let mut account = capacity_account();
+        account.usage = Some(capacity_provider(&payload_path));
+        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+        let gauge_path = mv_state::gauge::store_path(dir.path());
+        let quarantined = |dir: &Path| -> Vec<Vec<u8>> {
+            let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("gauge-state.json.corrupt-"))
+                })
+                .map(|path| std::fs::read(path).unwrap())
+                .collect();
+            found.sort();
+            found
+        };
+
+        // Already corrupt before refresh: quarantined, and the refresh lands.
+        let corrupt = b"{corrupt gauge-state json";
+        std::fs::write(&gauge_path, corrupt).unwrap();
+        assert_eq!(
+            refresh_usage_provider(&account, dir.path(), now).unwrap(),
+            UsageRefresh::Updated
+        );
+        assert_eq!(quarantined(dir.path()), vec![corrupt.to_vec()]);
+        assert_eq!(
+            mv_state::gauge::load(dir.path())[&account.pool].percent_left,
+            Some(25.0)
+        );
+
+        // Corrupted mid-fetch (between pre-check and locked store): the locked
+        // write quarantines the new bytes too and still applies the reading.
+        std::fs::remove_file(&gauge_path).unwrap();
+        let mid_fetch_corrupt = b"truncated-mid-fetch{";
+        let outcome = refresh_usage_provider_with(&account, dir.path(), now, |_provider| {
+            std::fs::write(&gauge_path, mid_fetch_corrupt).unwrap();
+            Ok(capacity_fixture())
+        })
+        .unwrap();
+        assert_eq!(outcome, UsageRefresh::Updated);
+        let mut expected = vec![corrupt.to_vec(), mid_fetch_corrupt.to_vec()];
+        expected.sort();
+        assert_eq!(quarantined(dir.path()), expected);
+        assert_eq!(
+            mv_state::gauge::load(dir.path())[&account.pool].percent_left,
+            Some(25.0)
+        );
     }
 }

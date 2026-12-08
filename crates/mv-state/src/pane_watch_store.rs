@@ -7,7 +7,7 @@
 //! either: they track Herdr's own bookkeeping, not the pane's content, and
 //! sit still for the entire length of a long-running command even though
 //! the agent is plainly busy — flagging that as stalled is exactly the
-//! false positive card `20261115-b-59e017` found, and Mike's rule closes
+//! false positive card `20261115-b-59e017` found, and an operator rule closes
 //! stalled lanes, so a false positive there is dangerous, not just noisy.
 //! What this store watches instead is a hash of the pane's own content
 //! (the caller's `herdr pane read <pane> --lines N`), which only moves

@@ -259,205 +259,307 @@ struct UsageRow {
     /// The WARN line's trailing message (session-volume warning), if any.
     warn: Option<String>,
     grants: GrantReservations,
+    /// `mv_engine::usage::usage_provider_source`: `builtin:<vendor>` or
+    /// `provider:<kind>`.
+    source: String,
+    /// [`SeatGaugeView::provider_error`]: the configured provider's stored
+    /// failure kind, or `None` when it last succeeded or none is configured.
+    last_error: Option<&'static str>,
 }
 
-impl LiveConfig {
-    /// A `kind = "claude"` seat's gauge without a live pane: `stored` (the
-    /// pool's persisted entry), superseded by the pool's statusLine sidecar
-    /// ([`mv_engine::usage::read_claude_usage_sidecar`]) when that is at
-    /// least as new. See [`limits::claude_statusline_gauge`] for the
-    /// weekly-primary shape, the UTC reset clocks and the newer-evidence
-    /// rule. Recorded into the store unless `read_only`, so DRAINING and the
-    /// board see the same reading, the way a codex seat's rollout is. Any
-    /// other seat, or a missing or malformed sidecar, leaves `stored` as it
-    /// was. That is never an error.
-    fn claude_statusline_gauge(
-        &self,
-        account: &Account,
-        stored: Option<GaugeEntry>,
-        read_only: bool,
-    ) -> Option<GaugeEntry> {
-        let stored = stored.filter(|entry| claude_gauge_matches_account(account, entry));
-        if account.kind != "claude" {
-            return stored;
-        }
-        let Some(reading) =
-            mv_engine::usage::read_claude_usage_sidecar(&self.state_dir, &account.pool)
-        else {
-            return stored;
-        };
-        if !read_only {
-            let _ = mv_state::gauge::with_locked(&self.state_dir, |map| {
-                let previous = map
-                    .get(&account.pool)
-                    .filter(|entry| claude_gauge_matches_account(account, entry));
-                if let Some(entry) = limits::claude_statusline_gauge(&reading, previous) {
-                    map.insert(account.pool.clone(), entry);
-                }
-            });
-        }
-        limits::claude_statusline_gauge(&reading, stored.as_ref()).or(stored)
-    }
+/// One seat's read-only normalized gauge view, shared by `accounts`,
+/// `accounts usage`, `board`, and `dispatch`. Never spawns a usage provider,
+/// `curl`, or `grok`, and never writes `gauge-state.json`.
+pub(crate) struct SeatGaugeView {
+    /// Entry suitable for human display and active quota checks.
+    pub(crate) display: Option<GaugeEntry>,
+    /// Raw entry preserving stale observations for machine views
+    /// (`accounts usage --json`) that report `stale: true`.
+    pub(crate) raw: Option<GaugeEntry>,
+    /// The stored `last_error` kind (`timeout`, `http_status`, `parse`,
+    /// `auth_missing`, `spawn`) of the seat's configured
+    /// `[accounts.<name>.usage]` provider's most recent failed refresh, so
+    /// `accounts usage` and the board can flag an `unknown` or stale
+    /// percent. Always `None` for a builtin-source seat. Read from
+    /// `gauge-state.json` only; never triggers a refresh.
+    pub(crate) provider_error: Option<&'static str>,
+}
 
-    /// A `kind = "claude"` / `vendor = "claude"` seat opts into a pool
-    /// gauge with an explicit per-account `usage_file`, falling back
-    /// to the pool's statusLine sidecar / stored gauge when the file is
-    /// missing, malformed, or `"unavailable"`. Returns `(fresh_for_display,
-    /// raw_for_json)` with the same staleness semantics as
-    /// [`Self::grok_seat_gauges`]: stale file readings are omitted from
-    /// human `accounts` / `accounts usage` lines and DRAINING while staying
-    /// visible to `accounts usage --json` with `stale: true`. Fresh readings
-    /// are persisted into `mv_state::gauge` unless `read_only`, obeying the
-    /// newer-evidence rule so `selector::QuotaSnapshot::load` sees them too.
-    fn claude_seat_gauges(
-        &self,
-        account: &Account,
-        stored: Option<GaugeEntry>,
-        now: time::OffsetDateTime,
-        read_only: bool,
-    ) -> (Option<GaugeEntry>, Option<GaugeEntry>) {
-        let reading = read_claude_seat_usage_raw(
-            &self.state_dir,
-            account.usage_file.as_deref().map(Path::new),
-        );
-        if let Some(reading) = reading {
-            if !entry_is_stale(&reading, now) {
-                if !read_only {
-                    record_claude_seat_usage(&self.state_dir, &account.pool, &reading);
-                }
-                let merged = merge_claude_seat_gauge(&reading, stored.as_ref()).or(stored);
-                let display = merged
-                    .as_ref()
-                    .filter(|entry| !entry_is_stale(entry, now))
-                    .cloned();
-                return (display, merged);
-            }
-            let fallback = self.claude_statusline_gauge(account, stored, read_only);
-            if let Some(entry) = fallback
-                .as_ref()
-                .filter(|entry| !entry_is_stale(entry, now))
-            {
-                return (Some(entry.clone()), Some(entry.clone()));
-            }
-            return (None, Some(reading));
-        }
-        let g = self.claude_statusline_gauge(account, stored, read_only);
-        (g.clone(), g)
-    }
-
-    /// A `kind = "grok"` / `vendor = "grok"` seat's gauge from `grok usage
-    /// --json` (only when `probe_live` — write paths such as plain `accounts
-    /// usage` without `MULTIVERSE_READ_ONLY=1`) or Home's
-    /// `seat-usage/grok.json` (or `usage_file`), merged with `stored`
-    /// (`gauge-state.json`), returning `(fresh_for_display, raw_for_json)`.
-    /// Read paths (`accounts`, `accounts usage --json`, and `MULTIVERSE_READ_ONLY=1`)
-    /// pass `probe_live = false` so they never spawn `grok` (card
-    /// `20261204-b-a2324e`). Stale readings are omitted from human `accounts`
-    /// / `accounts usage` lines and DRAINING, while remaining visible to
-    /// `accounts usage --json` with `stale: true`. Fresh readings are
-    /// persisted into `mv_state::gauge` unless `read_only`, obeying the
-    /// newer-evidence rule so `sweep.rs` `quota_window` sees them.
-    fn grok_seat_gauges(
-        &self,
-        account: &Account,
-        stored: Option<GaugeEntry>,
-        now: time::OffsetDateTime,
-        read_only: bool,
-        probe_live: bool,
-    ) -> (Option<GaugeEntry>, Option<GaugeEntry>) {
-        let reading = if probe_live {
-            usage::read_grok_usage_raw(
-                &self.state_dir,
-                account.usage_file.as_deref().map(Path::new),
-                Some(&account.config_dir_var),
-                account.config_dir.value(),
-                now,
-            )
-        } else {
-            let path = usage::grok_usage_path(
-                &self.state_dir,
-                account.usage_file.as_deref().map(Path::new),
-            );
-            usage::read_grok_usage_raw_with(|| None, &path, now, mv_core::time::local_datetime)
+/// Whether `entry` has at least one fresh window (primary or secondary) under
+/// [`gauge_is_stale`].
+pub(crate) fn entry_has_fresh_window(entry: &GaugeEntry, now: time::OffsetDateTime) -> bool {
+    let primary_fresh = entry.percent_left.is_some() && !entry_is_stale(entry, now);
+    let secondary_fresh = entry.percent_left_secondary.is_some()
+        && !{
+            let resets_at = entry
+                .resets_at_secondary
+                .as_deref()
+                .and_then(breaker::parse_stored_timestamp);
+            let observed_at =
+                limits::secondary_observed_at(entry).and_then(breaker::parse_stored_timestamp);
+            gauge_is_stale(resets_at, observed_at, entry.window_minutes_secondary, now)
         };
+    primary_fresh || secondary_fresh
+}
+
+/// Fresh, post-manual-reset `(primary, secondary)` percents left for `entry`,
+/// applying the exact same staleness and manual-reset tombstone checks as
+/// [`draining_detail`]. Used by dispatch seat selection so floor checks agree
+/// with `accounts` and `board`.
+pub(crate) fn fresh_window_percents(
+    entry: &GaugeEntry,
+    state_dir: &Path,
+    pool: &str,
+    now: time::OffsetDateTime,
+) -> (Option<f64>, Option<f64>) {
+    let reset_at = manual_reset_at(state_dir, pool);
+    let observed_at = entry
+        .observed_at
+        .as_deref()
+        .and_then(breaker::parse_stored_timestamp);
+    let observed_at_secondary =
+        limits::secondary_observed_at(entry).and_then(breaker::parse_stored_timestamp);
+    let resets_at = entry
+        .resets_at
+        .as_deref()
+        .and_then(breaker::parse_stored_timestamp);
+    let resets_at_secondary = entry
+        .resets_at_secondary
+        .as_deref()
+        .and_then(breaker::parse_stored_timestamp);
+    let primary = (!gauge_reading_is_before_reset(observed_at, reset_at)
+        && !gauge_is_stale(resets_at, observed_at, entry.window_minutes, now))
+    .then_some(entry.percent_left)
+    .flatten();
+    let secondary = (!gauge_reading_is_before_reset(observed_at_secondary, reset_at)
+        && !gauge_is_stale(
+            resets_at_secondary,
+            observed_at_secondary,
+            entry.window_minutes_secondary,
+            now,
+        ))
+    .then_some(entry.percent_left_secondary)
+    .flatten();
+    (primary, secondary)
+}
+
+/// Read one seat's normalized gauge without side effects.
+///
+/// - Seats with `[accounts.<name>.usage]` read only their normalized pool
+///   entry from `stored_gauges` (`gauge-state.json`). Providers refresh only
+///   on write paths (`status --write`, `sweep --tick`, and non-dry-run
+///   `dispatch` seat selection).
+/// - Unconfigured seats read their builtin passive source merged with
+///   `stored_gauges` without ever spawning `grok` or writing
+///   `gauge-state.json`.
+pub(crate) fn read_seat_gauge(
+    account: &Account,
+    state_dir: &Path,
+    stored_gauges: &GaugeMap,
+    now: time::OffsetDateTime,
+) -> SeatGaugeView {
+    if account.usage.is_some() {
+        let stored = stored_gauges.get(&account.pool).cloned();
+        let display = stored
+            .as_ref()
+            .filter(|entry| entry_has_fresh_window(entry, now))
+            .cloned();
+        let provider_error = stored
+            .as_ref()
+            .and_then(mv_engine::usage::usage_provider_last_error);
+        return SeatGaugeView {
+            display,
+            raw: stored,
+            provider_error,
+        };
+    }
+    if account.kind == "antigravity" {
+        if let Some(g) = usage::antigravity_gauge(state_dir, now) {
+            return SeatGaugeView {
+                display: Some(g.clone()),
+                raw: Some(g),
+                provider_error: None,
+            };
+        }
+        let stored = stored_gauges.get(&account.pool).cloned();
+        let display = stored
+            .as_ref()
+            .filter(|entry| !entry_is_stale(entry, now))
+            .cloned();
+        return SeatGaugeView {
+            display,
+            raw: stored,
+            provider_error: None,
+        };
+    }
+    if account.kind == "grok" || account.vendor == "grok" {
+        let stored = stored_gauges.get(&account.pool).cloned();
+        let path = usage::grok_usage_path(state_dir, account.usage_file.as_deref().map(Path::new));
+        let reading =
+            usage::read_grok_usage_raw_with(|| None, &path, now, mv_core::time::local_datetime);
         if let Some(reading) = reading {
             if !reading.is_stale(now) {
-                if !read_only {
-                    limits::record_grok_usage(&self.state_dir, &account.pool, &reading);
-                }
                 let merged = limits::grok_seat_gauge(&reading, stored.as_ref()).or(stored);
                 let display = merged
                     .as_ref()
                     .filter(|entry| !entry_is_stale(entry, now))
                     .cloned();
-                return (display, merged);
+                return SeatGaugeView {
+                    display,
+                    raw: merged,
+                    provider_error: None,
+                };
             }
             if let Some(entry) = stored.as_ref().filter(|entry| !entry_is_stale(entry, now)) {
-                return (Some(entry.clone()), Some(entry.clone()));
+                return SeatGaugeView {
+                    display: Some(entry.clone()),
+                    raw: Some(entry.clone()),
+                    provider_error: None,
+                };
             }
             let stale = limits::grok_seat_gauge(&reading, stored.as_ref())
                 .or(stored)
                 .or_else(|| Some(reading.into_gauge_entry()));
-            return (None, stale);
+            return SeatGaugeView {
+                display: None,
+                raw: stale,
+                provider_error: None,
+            };
         }
         let display = stored
             .as_ref()
             .filter(|entry| !entry_is_stale(entry, now))
             .cloned();
-        (display, stored)
+        return SeatGaugeView {
+            display,
+            raw: stored,
+            provider_error: None,
+        };
     }
+    if account.kind == "claude" || account.vendor == "claude" {
+        let stored = stored_gauges
+            .get(&account.pool)
+            .cloned()
+            .filter(|entry| claude_gauge_matches_account(account, entry));
+        let statusline_or_stored = |stored: Option<GaugeEntry>| {
+            if account.kind != "claude" {
+                return stored;
+            }
+            match usage::read_claude_usage_sidecar(state_dir, &account.pool) {
+                Some(reading) => {
+                    limits::claude_statusline_gauge(&reading, stored.as_ref()).or(stored)
+                }
+                None => stored,
+            }
+        };
+        let reading =
+            read_claude_seat_usage_raw(state_dir, account.usage_file.as_deref().map(Path::new));
+        if let Some(reading) = reading {
+            if !entry_is_stale(&reading, now) {
+                let merged = merge_claude_seat_gauge(&reading, stored.as_ref()).or(stored);
+                let display = merged
+                    .as_ref()
+                    .filter(|entry| !entry_is_stale(entry, now))
+                    .cloned();
+                return SeatGaugeView {
+                    display,
+                    raw: merged,
+                    provider_error: None,
+                };
+            }
+            let fallback = statusline_or_stored(stored);
+            if let Some(entry) = fallback
+                .as_ref()
+                .filter(|entry| !entry_is_stale(entry, now))
+            {
+                return SeatGaugeView {
+                    display: Some(entry.clone()),
+                    raw: Some(entry.clone()),
+                    provider_error: None,
+                };
+            }
+            return SeatGaugeView {
+                display: None,
+                raw: Some(reading),
+                provider_error: None,
+            };
+        }
+        let g = statusline_or_stored(stored);
+        return SeatGaugeView {
+            display: g.clone(),
+            raw: g,
+            provider_error: None,
+        };
+    }
+    if account.kind == "codex" || matches!(account.vendor.as_str(), "codex" | "chatgpt") {
+        let stored = stored_gauges.get(&account.pool).cloned();
+        let rollout = account
+            .config_dir
+            .value()
+            .and_then(|dir| limits::read_codex_usage_with_observed(Path::new(dir)))
+            .map(|(reading, observed_at)| GaugeEntry {
+                vendor: Some("codex".into()),
+                percent_left: Some(reading.primary_percent_left),
+                percent_left_secondary: reading.secondary_percent_left,
+                label: Some("primary window".into()),
+                label_secondary: reading
+                    .secondary_percent_left
+                    .map(|_| "secondary window".into()),
+                resets_at: reading.resets_at,
+                resets_at_secondary: reading.resets_at_secondary,
+                observed_at,
+                ..Default::default()
+            });
+        let entry = match (rollout, stored) {
+            (Some(rollout), Some(stored)) => {
+                let stored_at = stored
+                    .observed_at
+                    .as_deref()
+                    .and_then(breaker::parse_stored_timestamp);
+                let rollout_at = rollout
+                    .observed_at
+                    .as_deref()
+                    .and_then(breaker::parse_stored_timestamp);
+                if stored_at > rollout_at {
+                    Some(stored)
+                } else {
+                    Some(rollout)
+                }
+            }
+            (Some(rollout), None) => Some(rollout),
+            (None, stored) => stored,
+        };
+        return SeatGaugeView {
+            display: entry.clone(),
+            raw: entry,
+            provider_error: None,
+        };
+    }
+    let stored = stored_gauges.get(&account.pool).cloned();
+    SeatGaugeView {
+        display: stored.clone(),
+        raw: stored,
+        provider_error: None,
+    }
+}
 
+impl LiveConfig {
     /// The structured form of [`AccountsSource::usage`]'s bare (no
-    /// `--detail`) listing — the same gauge/grok-summary/breaker-suffix
-    /// computation the text table has always used, kept exactly once so
-    /// `render_usage_text`/`render_usage_json` cannot drift apart.
-    /// `probe_grok`: spawn `grok usage --json` for Grok seats only on the
-    /// plain write path (`!json && !read_only`).
-    fn usage_rows(&self, json: bool, grants: &GrantReservations) -> Vec<UsageRow> {
+    /// `--detail`) listing — computed once from the shared read-only
+    /// [`read_seat_gauge`] view so `accounts`, `accounts usage`, `board`, and
+    /// `dispatch` agree and reads never spawn a provider or write
+    /// `gauge-state.json`.
+    fn usage_rows(&self, grants: &GrantReservations) -> Vec<UsageRow> {
         let mut accounts: Vec<_> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
+        let stored_gauges = mv_state::gauge::load(&self.state_dir);
         let now = mv_core::time::now_utc();
         accounts
             .into_iter()
             .map(|account| {
-                let read_only =
-                    std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
-                let (gauge, json_gauge) = if account.kind == "antigravity" {
-                    let g = usage::antigravity_gauge(&self.state_dir, now);
-                    (g.clone(), g)
-                } else if account.kind == "grok" || account.vendor == "grok" {
-                    let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
-                    self.grok_seat_gauges(account, stored, now, read_only, !json && !read_only)
-                } else if account.kind == "claude" || account.vendor == "claude" {
-                    let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
-                    self.claude_seat_gauges(account, stored, now, read_only)
-                } else if matches!(account.vendor.as_str(), "codex" | "chatgpt") {
-                    let g = account.config_dir.value().and_then(|dir| {
-                        let (reading, observed_at) = if read_only {
-                            limits::read_codex_usage_with_observed(Path::new(dir))?
-                        } else {
-                            let reading = limits::read_and_record_codex_usage(
-                                Path::new(dir),
-                                &self.state_dir,
-                                &account.pool,
-                            )?;
-                            let observed_at = mv_state::gauge::load(&self.state_dir)
-                                .remove(&account.pool)
-                                .and_then(|entry| entry.observed_at);
-                            (reading, observed_at)
-                        };
-                        Some(GaugeEntry {
-                            percent_left: Some(reading.primary_percent_left),
-                            label: Some("primary window".into()),
-                            resets_at: reading.resets_at,
-                            observed_at,
-                            ..Default::default()
-                        })
-                    });
-                    (g.clone(), g)
-                } else {
-                    (None, None)
-                };
+                let view = read_seat_gauge(account, &self.state_dir, &stored_gauges, now);
+                let last_error = view.provider_error;
+                let (gauge, json_gauge) = (view.display, view.raw);
                 let grok_summary = (account.vendor == "grok")
                     .then(|| account.config_dir.value())
                     .flatten()
@@ -472,7 +574,7 @@ impl LiveConfig {
 
                 let mut pieces = Vec::new();
                 if let Some(gauge) = gauge.as_ref() {
-                    if account.vendor == "claude" {
+                    if account.usage.is_none() && account.vendor == "claude" {
                         if let Some(piece) = format_claude_usage_piece(gauge) {
                             pieces.push(piece);
                         }
@@ -522,6 +624,8 @@ impl LiveConfig {
                     status,
                     warn,
                     grants: grants.for_seat(Some(&account.name)),
+                    source: mv_engine::usage::usage_provider_source(account),
+                    last_error,
                 }
             })
             .collect()
@@ -529,16 +633,22 @@ impl LiveConfig {
 }
 
 /// [`UsageRow`] rendered as `accounts usage`'s historical plain-text
-/// table, with separate detail for seat-targeted grants. Without grants it
-/// remains byte-identical to the pre-`--json` output.
+/// table, with separate detail for seat-targeted grants. Without grants or
+/// a stored provider error it remains byte-identical to the pre-`--json`
+/// output; a failed configured provider appends `· provider error: <kind>`.
 fn render_usage_text(rows: &[UsageRow]) -> Vec<String> {
     let mut lines = vec![format!("{:<18} USAGE", "ACCOUNT")];
     for row in rows {
-        let suffix = row
+        let provider = row
+            .last_error
+            .map(|kind| format!(" · provider error: {kind}"))
+            .unwrap_or_default();
+        let status = row
             .status
             .as_deref()
             .map(|status| format!(" · {status}"))
             .unwrap_or_default();
+        let suffix = format!("{provider}{status}");
         match &row.usage {
             Some(usage) => lines.push(format!("{:<18} {usage}{suffix}", row.account)),
             None => lines.push(format!("{:<18} unknown{suffix}", row.account)),
@@ -581,19 +691,23 @@ fn render_usage_gauge_json(gauge: &UsageGaugeJson) -> String {
 /// [`UsageRow`] rendered as one line of JSON: an array of objects,
 /// alphabetical keys, matching `mv_engine::health::problems_json`'s own
 /// shape convention (one object per listed row, `null` for "no data", and
-/// a structured `gauge` object per pool for StatusWidget).
+/// a structured `gauge` object per pool for StatusWidget). `source` and
+/// `last_error` mirror `status --json`'s per-seat usage fields.
 fn render_usage_json(rows: &[UsageRow]) -> String {
     let items: Vec<String> = rows
         .iter()
         .map(|row| {
             format!(
-                "{{\"account\": {}, \"gauge\": {}, \"grants\": {}, \"pool\": {}, \"status\": {}, \"usage\": {}, \"warn\": {}}}",
+                "{{\"account\": {}, \"gauge\": {}, \"grants\": {}, \"last_error\": {}, \"pool\": {}, \"source\": {}, \"status\": {}, \"usage\": {}, \"warn\": {}}}",
                 super::workers::json_escape(&row.account),
                 row.gauge
                     .as_ref()
                     .map_or_else(|| "null".to_owned(), render_usage_gauge_json),
                 row.grants.json(),
+                row.last_error
+                    .map_or_else(|| "null".to_owned(), super::workers::json_escape),
                 super::workers::json_escape(&row.pool),
+                super::workers::json_escape(&row.source),
                 row.status
                     .as_deref()
                     .map_or_else(|| "null".to_owned(), super::workers::json_escape),
@@ -679,6 +793,25 @@ fn project_roots(config: &Config) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Fail-open single-shot `herdr agent list` for [`LiveConfig::list`], using
+/// the same listing timeout and envelope check as
+/// [`seatstate::live_seat_open_counts`]. Returns `None` when Herdr is
+/// unreachable or reports an error so every capped seat resolves to unknown
+/// (never 0) without retrying per row.
+fn fetch_live_agent_list_payload() -> Option<serde_json::Value> {
+    let result = mv_engine::mv_herdr::run::run(
+        &mv_engine::mv_herdr::argv::agent_list(),
+        Some(std::time::Duration::from_secs_f64(
+            mv_engine::mv_herdr::argv::LISTING_TIMEOUT_SECONDS,
+        )),
+    )
+    .ok()?;
+    if !result.ok() {
+        return None;
+    }
+    result.payload
+}
+
 impl AccountsSource for LiveConfig {
     fn list(&self) -> Result<Vec<String>, Failure> {
         let grants =
@@ -705,27 +838,14 @@ impl AccountsSource for LiveConfig {
         // on `accounts` itself (only on report commands like `tasks`), so
         // `MULTIVERSE_READ_ONLY` is the only gate, same as `usage` below.
         let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
-        let mut gauges = mv_state::gauge::load(&self.state_dir);
+        let stored_gauges = mv_state::gauge::load(&self.state_dir);
         let now = mv_core::time::now_utc();
-        // Card `20261203-b-fb7134`: a claude seat's statusLine sidecar feeds
-        // its pool's gauge here too, so the quota line and DRAINING state
-        // need no live pane. Card `20261204-b-3dbed8`: an antigravity seat
-        // reads Home's seat-usage file the same way — missing or stale is
-        // no gauge, never an error.
+        let mut seat_gauges: BTreeMap<String, GaugeEntry> = BTreeMap::new();
         for account in &accounts {
-            let stored = gauges.remove(&account.pool);
-            let entry = if account.kind == "antigravity" {
-                usage::antigravity_gauge(&self.state_dir, now)
-            } else if account.kind == "grok" || account.vendor == "grok" {
-                self.grok_seat_gauges(account, stored, now, read_only, false)
-                    .0
-            } else if account.kind == "claude" || account.vendor == "claude" {
-                self.claude_seat_gauges(account, stored, now, read_only).0
-            } else {
-                stored
-            };
-            if let Some(entry) = entry {
-                gauges.insert(account.pool.clone(), entry);
+            if let Some(entry) =
+                read_seat_gauge(account, &self.state_dir, &stored_gauges, now).display
+            {
+                seat_gauges.insert(account.name.clone(), entry);
             }
         }
         // Card `20261115-b-234610`: a busy Nexus pane must never inflate a
@@ -741,18 +861,49 @@ impl AccountsSource for LiveConfig {
         let evidence_roots: Vec<&Path> = project_root_bufs.iter().map(PathBuf::as_path).collect();
         let fleet_prefer = selector::load_fleet_prefer(&self.state_dir);
 
+        // Backlog `20261206-b-210f69`: resolve seat caps once and fetch
+        // Herdr's `agent list` at most once per `accounts` invocation, sharing
+        // that snapshot across every main row and same-vendor sibling row
+        // instead of calling `live_seat_open_counts` per row (up to C^2 calls
+        // for C capped seats of one vendor). Uncapped fleets still make zero
+        // Herdr calls; an unreachable or malformed listing leaves every capped
+        // seat's count `None` (unknown, never 0).
+        let caps: BTreeMap<&str, Option<u32>> = accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.name.as_str(),
+                    seatstate::get_cap(&self.state_dir, &account.name),
+                )
+            })
+            .collect();
+        let live_agent_payload = caps
+            .values()
+            .any(Option::is_some)
+            .then(fetch_live_agent_list_payload)
+            .flatten();
+        let live_counts: BTreeMap<&str, Option<seatstate::SeatOpenCounts>> = accounts
+            .iter()
+            .filter_map(|account| {
+                caps.get(account.name.as_str()).copied().flatten()?;
+                let counts = live_agent_payload.as_ref().and_then(|payload| {
+                    seatstate::seat_open_counts_from_payload(payload, &account.short, &nexus_agents)
+                });
+                Some((account.name.as_str(), counts))
+            })
+            .collect();
+
         for account in accounts {
             if !read_only {
                 breaker::pool_status_persisting(&self.state_dir, &account.pool);
             }
-            let cap = seatstate::get_cap(&self.state_dir, &account.name);
-            let counts =
-                cap.and_then(|_| seatstate::live_seat_open_counts(&account.short, &nexus_agents));
+            let cap = caps.get(account.name.as_str()).copied().flatten();
+            let counts = live_counts.get(account.name.as_str()).copied().flatten();
             let live_open_count = counts.map(|c| c.workers);
-            let state = account_state(
+            let state = account_state_with_gauge(
                 &self.config,
                 &self.state_dir,
-                &gauges,
+                seat_gauges.get(&account.name),
                 account,
                 live_open_count,
                 &selector::HttpLocalLivenessProbe,
@@ -787,7 +938,7 @@ impl AccountsSource for LiveConfig {
                 ));
             }
 
-            if let Some(entry) = gauges.get(&account.pool) {
+            if let Some(entry) = seat_gauges.get(&account.name) {
                 for detail in quota_lines(entry) {
                     lines.push(format!("{:<18} ⛁ quota: {detail}", ""));
                 }
@@ -848,15 +999,15 @@ impl AccountsSource for LiveConfig {
                 if !read_only {
                     breaker::pool_status_persisting(&self.state_dir, &sibling.pool);
                 }
-                let sibling_cap = seatstate::get_cap(&self.state_dir, &sibling.name);
-                let sibling_live_open_count = sibling_cap.and_then(|_| {
-                    seatstate::live_seat_open_counts(&sibling.short, &nexus_agents)
-                        .map(|c| c.workers)
-                });
-                let sibling_state = account_state(
+                let sibling_live_open_count = live_counts
+                    .get(sibling.name.as_str())
+                    .copied()
+                    .flatten()
+                    .map(|c| c.workers);
+                let sibling_state = account_state_with_gauge(
                     &self.config,
                     &self.state_dir,
-                    &gauges,
+                    seat_gauges.get(&sibling.name),
                     sibling,
                     sibling_live_open_count,
                     &selector::HttpLocalLivenessProbe,
@@ -923,7 +1074,7 @@ impl AccountsSource for LiveConfig {
         }
         let grants =
             GrantReservations::load(&self.state_dir, mv_core::time::now_utc().unix_timestamp())?;
-        let rows = self.usage_rows(json, &grants);
+        let rows = self.usage_rows(&grants);
         Ok(if json {
             vec![render_usage_json(&rows)]
         } else {
@@ -1523,18 +1674,6 @@ fn read_claude_seat_usage_raw(state_dir: &Path, configured: Option<&Path>) -> Op
     parse_claude_seat_usage(&text)
 }
 
-/// The fresh Claude pool gauge explicitly selected by a per-account
-/// `usage_file`, or `None` when not configured, missing, malformed,
-/// `"unavailable"`, or stale under [`entry_is_stale`].
-pub(crate) fn claude_seat_gauge(
-    state_dir: &Path,
-    configured: Option<&Path>,
-    now: time::OffsetDateTime,
-) -> Option<GaugeEntry> {
-    let entry = read_claude_seat_usage_raw(state_dir, configured)?;
-    (!entry_is_stale(&entry, now)).then_some(entry)
-}
-
 /// Discard gateway gauges left on an independent subscription by older
 /// releases. The summary shape identifies both legacy and current pool
 /// readings; a newer gateway observation must not mask its own sidecar.
@@ -1579,14 +1718,6 @@ fn merge_claude_seat_gauge(
     selector::copy_gauge_v1_metadata(reading, &mut entry);
     entry.observed_at = reading.observed_at.clone();
     Some(entry)
-}
-
-fn record_claude_seat_usage(state_dir: &Path, pool: &str, reading: &GaugeEntry) {
-    let _ = mv_state::gauge::with_locked(state_dir, |map| {
-        if let Some(entry) = merge_claude_seat_gauge(reading, map.get(pool)) {
-            map.insert(pool.to_owned(), entry);
-        }
-    });
 }
 
 // --- Claude usage statusLine (card `20261203-b-fb7134`) -----------------
@@ -1795,6 +1926,28 @@ pub(crate) fn account_state(
     live_open_count: Option<u32>,
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
 ) -> String {
+    account_state_with_gauge(
+        config,
+        state_dir,
+        gauges.get(&account.pool),
+        account,
+        live_open_count,
+        local_liveness_probe,
+    )
+}
+
+/// Same as [`account_state`], but accepts the seat's already-resolved
+/// [`read_seat_gauge`] display entry so callers with per-account views never
+/// overwrite siblings that share a pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn account_state_with_gauge(
+    config: &Config,
+    state_dir: &Path,
+    gauge: Option<&GaugeEntry>,
+    account: &Account,
+    live_open_count: Option<u32>,
+    local_liveness_probe: &dyn selector::LocalLivenessProbe,
+) -> String {
     if !account.available {
         return "unavailable".to_owned();
     }
@@ -1849,7 +2002,7 @@ pub(crate) fn account_state(
     }
     if config.dispatch_min_quota_percent > 0 {
         if let Some(detail) = draining_detail(
-            gauges.get(&account.pool),
+            gauge,
             config.dispatch_min_quota_percent as f64,
             mv_core::time::now_utc(),
             manual_reset_at(state_dir, &account.pool),
@@ -2955,6 +3108,144 @@ mod tests {
         );
     }
 
+    /// Card `20261206-b-cf7898`: a configured provider's stored `last_error`
+    /// reaches `accounts usage` (a `provider error: <kind>` marker in text,
+    /// `source`/`last_error` in `--json`) through [`read_seat_gauge`], with no
+    /// marker once the error clears, no marker on a builtin seat, and no
+    /// provider spawn or `gauge-state.json` write on either read.
+    #[test]
+    fn usage_surfaces_a_stored_provider_error_without_spawning_or_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let sentinel = state.path().join("provider-ran");
+        let provider = state.path().join("fake-provider");
+        std::fs::write(
+            &provider,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nprintf '%s\\n' '{{\"left\":11}}'\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let content = format!(
+            r#"
+[accounts.provider-seat]
+kind = "claude"
+vendor = "claude"
+pool = "claude:provider"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = "<<PLACEHOLDER: path>>"
+
+[accounts.provider-seat.usage]
+kind = "command"
+argv = ["{}"]
+min_interval_s = 0
+
+[accounts.provider-seat.usage.map]
+pct_left = "/left"
+scale = "percent"
+
+[accounts.codex-seat]
+kind = "codex"
+vendor = "codex"
+pool = "codex:seat"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+"#,
+            provider.display()
+        );
+        let live = LiveConfig {
+            config: load::load_config_str(&content, Path::new("config.toml")).unwrap(),
+            state_dir: state.path().to_path_buf(),
+        };
+
+        // A failed refresh keeps the old (now stale) percent and records
+        // only the error kind and source.
+        let now = mv_core::time::now_utc();
+        mv_state::gauge::with_locked(state.path(), |map| {
+            let mut entry = GaugeEntry {
+                vendor: Some("claude".into()),
+                percent_left: Some(30.0),
+                window_minutes: Some(300),
+                observed_at: Some(mv_core::time::format_seconds_utc(
+                    now - time::Duration::days(2),
+                )),
+                ..Default::default()
+            };
+            entry.extra.insert("last_error".into(), "timeout".into());
+            entry
+                .extra
+                .insert("source".into(), "provider:command".into());
+            map.insert("claude:provider".into(), entry);
+        })
+        .unwrap();
+        let store = mv_state::gauge::store_path(state.path());
+        let before = std::fs::read(&store).unwrap();
+
+        let text = live.usage(None, false).unwrap();
+        assert!(
+            text.contains(&format!(
+                "{:<18} unknown · provider error: timeout",
+                "provider-seat"
+            )),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|line| line.starts_with("codex-seat ") && !line.contains("provider error")),
+            "{text:?}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&live.usage(None, true).unwrap()[0]).unwrap();
+        let row = |name: &str| {
+            json.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["account"] == name)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("provider-seat")["last_error"], "timeout", "{json}");
+        assert_eq!(row("provider-seat")["source"], "provider:command", "{json}");
+        assert_eq!(row("provider-seat")["gauge"]["stale"], true, "{json}");
+        assert_eq!(row("codex-seat")["last_error"], serde_json::Value::Null);
+        assert_eq!(row("codex-seat")["source"], "builtin:codex");
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+
+        // The next successful refresh clears `last_error`: no marker.
+        mv_state::gauge::with_locked(state.path(), |map| {
+            map.get_mut("claude:provider")
+                .unwrap()
+                .extra
+                .remove("last_error");
+        })
+        .unwrap();
+        let before_cleared = std::fs::read(&store).unwrap();
+        let text = live.usage(None, false).unwrap();
+        assert!(
+            !text.iter().any(|line| line.contains("provider error")),
+            "{text:?}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&live.usage(None, true).unwrap()[0]).unwrap();
+        let provider_row = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["account"] == "provider-seat")
+            .unwrap();
+        assert_eq!(provider_row["last_error"], serde_json::Value::Null);
+        assert_eq!(provider_row["source"], "provider:command");
+
+        assert!(
+            !sentinel.exists(),
+            "accounts usage must never spawn a provider"
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), before_cleared);
+    }
+
     /// `accounts usage --detail ACCOUNT --json` for a non-grok seat: no
     /// table source exists, so `by_day`/`by_project` stay `null` together
     /// with a `reason` naming why — never a partial pair.
@@ -3242,10 +3533,11 @@ pool = "codex:seat"
 
     /// Card `20261203-b-fb7134`: a claude seat with no pane and no stored
     /// gauge shows the weekly `% used` from its pool's statusLine sidecar,
-    /// with the reset clock in UTC, and the reading is recorded for
-    /// DRAINING and the board.
+    /// `accounts usage` reads a Claude seat's statusLine sidecar without a
+    /// live pane, formats the weekly reset clock in UTC, and never writes
+    /// `gauge-state.json`.
     #[test]
-    fn claude_seat_usage_reads_the_statusline_sidecar_without_a_pane_and_records_it() {
+    fn claude_seat_usage_reads_the_statusline_sidecar_without_writing_gauge_state() {
         let state = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let observed = time::macros::datetime!(2026-12-03 09:00:00 UTC);
@@ -3256,19 +3548,29 @@ pool = "codex:seat"
                 && line.contains("42% used · resets 2026-12-05T09:00Z · weekly limit")),
             "{lines:?}"
         );
-        let stored = &mv_state::gauge::load(state.path())["claude:seat"];
-        assert_eq!(stored.percent_left, Some(58.0));
+        assert!(
+            !mv_state::gauge::store_path(state.path()).exists(),
+            "accounts usage must never write gauge-state.json"
+        );
+        let view = read_seat_gauge(
+            &live.config.accounts["claude-seat"],
+            state.path(),
+            &GaugeMap::new(),
+            observed,
+        );
+        let entry = view.display.expect("sidecar gauge view");
+        assert_eq!(entry.percent_left, Some(58.0));
         assert_eq!(
-            stored.resets_at.as_deref(),
+            entry.resets_at.as_deref(),
             Some("2026-12-05T09:00:00+00:00")
         );
-        assert_eq!(stored.percent_left_secondary, Some(80.0));
+        assert_eq!(entry.percent_left_secondary, Some(80.0));
         assert_eq!(
-            stored.resets_at_secondary.as_deref(),
+            entry.resets_at_secondary.as_deref(),
             Some("2026-12-03T11:00:00+00:00")
         );
         assert_eq!(
-            stored.observed_at.as_deref(),
+            entry.observed_at.as_deref(),
             Some("2026-12-03T09:00:00+00:00")
         );
     }
@@ -3502,10 +3804,10 @@ vendor = "grok"
         assert_eq!(row["gauge"]["stale"], false);
         assert!(row["gauge"]["observed_at"].is_string());
 
-        let stored = &mv_state::gauge::load(state.path())["grok:seat"];
-        assert_eq!(stored.percent_left, Some(86.0));
-        assert_eq!(stored.label.as_deref(), Some("weekly limit"));
-        assert_eq!(stored.resets_at.as_deref(), Some(reset_utc.as_str()));
+        assert!(
+            !mv_state::gauge::store_path(state.path()).exists(),
+            "accounts / accounts usage must never write gauge-state.json"
+        );
     }
 
     #[test]
@@ -3666,21 +3968,21 @@ vendor = "grok"
             );
         }
 
-        // Write path: plain `accounts usage` without MULTIVERSE_READ_ONLY=1
-        // refreshes via `grok usage --json` and records the new reading.
-        let write_usage = live.usage(None, false).unwrap();
+        // Slice 5c: plain `accounts usage` without MULTIVERSE_READ_ONLY=1 is
+        // also a read path — it must never spawn `grok` or write gauge-state.json.
+        let plain_usage = live.usage(None, false).unwrap();
         assert!(
-            sentinel.exists(),
-            "plain `accounts usage` (write path) must spawn MULTIVERSE_GROK_BIN"
+            !sentinel.exists(),
+            "plain `accounts usage` must never spawn MULTIVERSE_GROK_BIN"
         );
         assert!(
-            write_usage
+            plain_usage
                 .iter()
-                .any(|line| line.starts_with("grok-seat") && line.contains("91% left")),
-            "plain `accounts usage` should report refreshed reading: {write_usage:?}"
+                .any(|line| line.starts_with("grok-seat") && line.contains("77% left")),
+            "plain `accounts usage` should read stored gauge: {plain_usage:?}"
         );
         let stored = &mv_state::gauge::load(state.path())["grok:seat"];
-        assert_eq!(stored.percent_left, Some(91.0));
+        assert_eq!(stored.percent_left, Some(77.0));
     }
 
     fn claude_seat_usage_live_config(state_dir: &Path, payload: Option<&str>) -> LiveConfig {
@@ -3783,14 +4085,15 @@ vendor = "claude"
         assert_eq!(row["gauge"]["observed_at"], checked_rfc3339);
         assert_eq!(row["gauge"]["stale"], false);
 
-        // `source` must never leak into any output or persisted gauge file.
-        let stored_text =
-            std::fs::read_to_string(mv_state::gauge::store_path(state.path())).unwrap();
+        // `source` must never leak into any output, and read paths never write gauge-state.json.
+        assert!(
+            !mv_state::gauge::store_path(state.path()).exists(),
+            "accounts / accounts usage must never write gauge-state.json"
+        );
         for text in listing
             .iter()
             .chain(usage_lines.iter())
             .chain(json_lines.iter())
-            .chain(std::iter::once(&stored_text))
         {
             assert!(
                 !text.contains("internal.example.invalid") && !text.contains("claude-probe"),
@@ -3798,15 +4101,24 @@ vendor = "claude"
             );
         }
 
-        // Persisted gauge feeds quota-aware selector pacing through existing plumbing.
+        // The shared read-only gauge view feeds quota-aware selector pacing directly.
         let policy = mv_config::load::DispatchQuota {
             enabled: true,
             ..Default::default()
         };
-        let snapshot = selector::QuotaSnapshot::load(policy, state.path());
+        let mut snapshot = selector::QuotaSnapshot::load(policy, state.path());
+        let entry = read_seat_gauge(
+            &live.config.accounts["claude-seat"],
+            state.path(),
+            &snapshot.gauges,
+            now,
+        )
+        .display
+        .expect("read_seat_gauge sees claude usage_file");
+        snapshot.gauges.insert("claude:seat".to_owned(), entry);
         let headroom = snapshot
             .headroom("claude:seat")
-            .expect("selector pacing sees persisted claude gauge");
+            .expect("selector pacing sees normalized claude gauge");
         assert_eq!(headroom.used_percent, 0.0);
         assert!(headroom.pace.is_some(), "weekly window enables pacing");
     }
@@ -3833,7 +4145,7 @@ vendor = "claude"
         );
 
         // Exhausted seat with `with_room: 0` uses `next_capacity_at` fallback
-        // and trips the pool's gauge-exhausted fence (`0% left`).
+        // and reports DRAINING without writing `gauge-state.json`.
         let exhausted_state = tempfile::tempdir().unwrap();
         let next_cap = mv_core::time::format_seconds_utc(now + time::Duration::hours(12));
         let exhausted = format!(
@@ -3842,10 +4154,14 @@ vendor = "claude"
         let live = claude_seat_usage_live_config(exhausted_state.path(), Some(&exhausted));
         let listing = live.list().unwrap();
         assert!(
-            listing.iter().any(|line| line.starts_with("claude-seat")
-                && line.contains("FENCED")
-                && line.contains("tripped by gauge exhausted")),
-            "exhausted seat should fence via gauge-exhausted: {listing:?}"
+            listing
+                .iter()
+                .any(|line| line.starts_with("claude-seat") && line.contains("DRAINING")),
+            "exhausted seat should read DRAINING without writing gauge-state.json: {listing:?}"
+        );
+        assert!(
+            !mv_state::gauge::store_path(exhausted_state.path()).exists(),
+            "accounts listing must never write gauge-state.json"
         );
         let json_lines = live.usage(None, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
@@ -4185,13 +4501,14 @@ vendor = "claude"
         let json_lines = live.usage(None, true).unwrap();
         let listing = live.list().unwrap();
 
-        let stored_text =
-            std::fs::read_to_string(mv_state::gauge::store_path(state.path())).unwrap();
+        assert!(
+            !mv_state::gauge::store_path(state.path()).exists(),
+            "accounts / accounts usage must never write gauge-state.json"
+        );
         for text in listing
             .iter()
             .chain(usage_lines.iter())
             .chain(json_lines.iter())
-            .chain(std::iter::once(&stored_text))
         {
             assert!(
                 !text.contains("provider.example.invalid")
@@ -4200,25 +4517,33 @@ vendor = "claude"
             );
         }
 
-        let stored = &mv_state::gauge::load(state.path())["claude:seat"];
+        let gauge = read_seat_gauge(
+            &live.config.accounts["claude-seat"],
+            state.path(),
+            &GaugeMap::new(),
+            now,
+        )
+        .display
+        .expect("normalized gauge");
         assert_eq!(
-            stored.extra[selector::GAUGE_EXTRA_PROJECTED_THRESHOLD_AT],
+            gauge.extra[selector::GAUGE_EXTRA_PROJECTED_THRESHOLD_AT],
             projected
         );
         assert_eq!(
-            stored.extra[selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL],
+            gauge.extra[selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL],
             rate_limited_until
         );
-        assert_eq!(stored.extra[selector::GAUGE_EXTRA_RATE_PER_HOUR], 0.04);
-        assert_eq!(stored.extra[selector::GAUGE_EXTRA_IN_FLIGHT], 2);
-        assert_eq!(stored.extra[selector::GAUGE_EXTRA_HEADROOM]["weekly"], 0.27);
+        assert_eq!(gauge.extra[selector::GAUGE_EXTRA_RATE_PER_HOUR], 0.04);
+        assert_eq!(gauge.extra[selector::GAUGE_EXTRA_IN_FLIGHT], 2);
+        assert_eq!(gauge.extra[selector::GAUGE_EXTRA_HEADROOM]["weekly"], 0.27);
         assert_eq!(
-            stored.extra[selector::GAUGE_EXTRA_PROJECTION_WARNINGS][0],
+            gauge.extra[selector::GAUGE_EXTRA_PROJECTION_WARNINGS][0],
             "weekly projected to reach threshold before reset"
         );
 
-        let snapshot =
+        let mut snapshot =
             selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path());
+        snapshot.gauges.insert("claude:seat".to_owned(), gauge);
         assert!(snapshot.rate_limited_until("claude:seat").is_some());
         assert!(snapshot
             .headroom("claude:seat")
@@ -4235,7 +4560,14 @@ vendor = "claude"
         std::fs::write(claude_seat_usage_path(state.path(), None), cleared_payload).unwrap();
         live.usage(None, false).unwrap();
 
-        let refreshed = &mv_state::gauge::load(state.path())["claude:seat"];
+        let refreshed = read_seat_gauge(
+            &live.config.accounts["claude-seat"],
+            state.path(),
+            &snapshot.gauges,
+            now,
+        )
+        .display
+        .expect("refreshed normalized gauge");
         assert!(
             !refreshed
                 .extra
@@ -4246,8 +4578,9 @@ vendor = "claude"
             "cleared reading must remove stale v1 keys: {:?}",
             refreshed.extra
         );
-        let snapshot2 =
+        let mut snapshot2 =
             selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path());
+        snapshot2.gauges.insert("claude:seat".to_owned(), refreshed);
         assert!(snapshot2.rate_limited_until("claude:seat").is_none());
         assert!(snapshot2
             .headroom("claude:seat")
@@ -4483,6 +4816,98 @@ vendor = "claude"
             .statusline(&statusline_request("no-such-seat", false, true, false))
             .is_err());
         assert!(!home.path().join("settings.json").exists());
+    }
+
+    /// Backlog `20261206-b-696f73`: each `accounts statusline` seat refusal
+    /// exits with an exact code and leading text — 3 for a seat selection
+    /// or seat config question, 1 for a file the command cannot change —
+    /// for install and uninstall alike, writing nothing.
+    #[test]
+    fn statusline_seat_refusals_carry_their_exact_exit_codes() {
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings.json");
+        let mut live = claude_statusline_live_config(
+            state.path(),
+            home.path(),
+            None,
+            mv_core::time::now_utc(),
+        );
+        for uninstall in [false, true] {
+            let cases = [
+                ("no-such-seat", 3, "unknown seat \"no-such-seat\""),
+                (
+                    "codex-seat",
+                    3,
+                    "codex-seat is a kind = \"codex\" seat; the usage statusLine is for \
+                     kind = \"claude\" seats only",
+                ),
+            ];
+            for (seat, code, prefix) in cases {
+                let error = live
+                    .statusline(&statusline_request(seat, uninstall, false, false))
+                    .unwrap_err();
+                assert_eq!(error.code(), code, "{error}");
+                assert!(error.to_string().starts_with(prefix), "{error}");
+            }
+        }
+
+        // A foreign statusLine without --force: the file is refused (1).
+        let foreign = "{\n  \"statusLine\": {\"type\": \"command\", \"command\": \"~/bin/x\"}\n}\n";
+        std::fs::write(&settings, foreign).unwrap();
+        for uninstall in [false, true] {
+            let error = live
+                .statusline(&statusline_request("cs", uninstall, false, false))
+                .unwrap_err();
+            assert_eq!(error.code(), 1, "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("{}: ", settings.display())),
+                "{error}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), foreign);
+
+        // `config_dir` names something other than a directory (3).
+        let not_a_dir = home.path().join("plain-file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        live.config
+            .accounts
+            .get_mut("claude-seat")
+            .unwrap()
+            .config_dir =
+            mv_config::placeholder::MaybePlaceholder::parse(not_a_dir.to_str().unwrap());
+        let error = live
+            .statusline(&statusline_request("claude-seat", false, false, false))
+            .unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "config error: claude-seat's config_dir {} is not a directory",
+                not_a_dir.display()
+            )
+        );
+
+        // `config_dir` is still a template placeholder (3).
+        live.config
+            .accounts
+            .get_mut("claude-seat")
+            .unwrap()
+            .config_dir =
+            mv_config::placeholder::MaybePlaceholder::parse("<<PLACEHOLDER: config dir>>");
+        let error = live
+            .statusline(&statusline_request("cs", true, false, false))
+            .unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("config error: claude-seat's config_dir is still a placeholder"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), foreign);
     }
 
     /// `LiveConfig::prefer` used to always return `unconfigured()`
@@ -5092,6 +5517,353 @@ health_url = "http://192.0.2.1:1234/v1/models"
             1,
             "exactly one `agent list` call for one capped seat: {log:?}"
         );
+    }
+
+    fn four_codex_pools_live_config(state_dir: &Path) -> LiveConfig {
+        let content = r#"
+[accounts.codex-1]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "codex:p1"
+short = "c1"
+
+[accounts.codex-2]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "codex:p2"
+short = "c2"
+
+[accounts.codex-3]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "codex:p3"
+short = "c3"
+
+[accounts.codex-4]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "codex:p4"
+short = "c4"
+"#;
+        let config =
+            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        LiveConfig {
+            config,
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+
+    /// Backlog `20261206-b-210f69`: four capped same-vendor seats on distinct
+    /// pools (each printing 3 sibling rows) previously cost 4 + 4*3 = 16
+    /// `herdr agent list` calls. One shared fetch per `accounts` run must
+    /// produce the exact same main and sibling rows in a single `agent list`
+    /// call.
+    #[test]
+    fn listing_four_capped_same_vendor_seats_calls_herdr_agent_list_once() {
+        let marker = tempfile::NamedTempFile::new().unwrap();
+        let script = tempfile::Builder::new()
+            .prefix("mv-cli-fake-herdr-")
+            .suffix(".sh")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 printf '%s' '{{\"result\": {{\"agents\": [\
+                   {{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c1\"}},\
+                   {{\"pane_id\": \"w1:p2\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c2\"}},\
+                   {{\"pane_id\": \"w1:p3\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c3\"}},\
+                   {{\"pane_id\": \"w1:p4\", \"agent_status\": \"idle\", \"name\": \"mv-scout-2-c3\"}}\
+                 ]}}}}'\n",
+                marker.path().display()
+            ),
+        )
+        .unwrap();
+        chmod_script(&script);
+        let _guard = HerdrEnvGuard::set(&script);
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = four_codex_pools_live_config(dir.path());
+        seatstate::set_cap(dir.path(), "codex-1", Some(1)).unwrap();
+        seatstate::set_cap(dir.path(), "codex-2", Some(2)).unwrap();
+        seatstate::set_cap(dir.path(), "codex-3", Some(2)).unwrap();
+        seatstate::set_cap(dir.path(), "codex-4", Some(1)).unwrap();
+
+        let lines = live.list().unwrap();
+        let expected = vec![
+            format!(
+                "{:<18} {:<16} {:<12} CONFIG DIR",
+                "ACCOUNT", "POOL", "STATE"
+            ),
+            format!(
+                "{:<18} {:<16} {:<12} CODEX_HOME=<<PLACEHOLDER: path>>  ← placeholder",
+                "codex-1", "codex:p1", "at cap: 1/1 open agents"
+            ),
+            format!("{:<18} ⛁ open: 1/1", ""),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-2 on codex:p2 — available",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-3 on codex:p3 — at cap: 2/2 open agents",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-4 on codex:p4 — available",
+                ""
+            ),
+            format!(
+                "{:<18} {:<16} {:<12} CODEX_HOME=<<PLACEHOLDER: path>>  ← placeholder",
+                "codex-2", "codex:p2", "available"
+            ),
+            format!("{:<18} ⛁ open: 1/2", ""),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-1 on codex:p1 — at cap: 1/1 open agents",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-3 on codex:p3 — at cap: 2/2 open agents",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-4 on codex:p4 — available",
+                ""
+            ),
+            format!(
+                "{:<18} {:<16} {:<12} CODEX_HOME=<<PLACEHOLDER: path>>  ← placeholder",
+                "codex-3", "codex:p3", "at cap: 2/2 open agents"
+            ),
+            format!("{:<18} ⛁ open: 2/2", ""),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-1 on codex:p1 — at cap: 1/1 open agents",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-2 on codex:p2 — available",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-4 on codex:p4 — available",
+                ""
+            ),
+            format!(
+                "{:<18} {:<16} {:<12} CODEX_HOME=<<PLACEHOLDER: path>>  ← placeholder",
+                "codex-4", "codex:p4", "available"
+            ),
+            format!("{:<18} ⛁ open: 0/1", ""),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-1 on codex:p1 — at cap: 1/1 open agents",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-2 on codex:p2 — available",
+                ""
+            ),
+            format!(
+                "{:<18} ↳ same vendor (codex): codex-3 on codex:p3 — at cap: 2/2 open agents",
+                ""
+            ),
+        ];
+        assert_eq!(lines, expected);
+
+        let log = std::fs::read_to_string(marker.path()).unwrap();
+        assert_eq!(
+            log.lines().filter(|l| *l == "agent list").count(),
+            1,
+            "4 capped same-vendor seats must share one `agent list` call: {log:?}"
+        );
+    }
+
+    /// Backlog `20261206-b-210f69`: when Herdr is unreachable, `accounts`
+    /// still makes only one `agent list` attempt across all capped same-vendor
+    /// seats and reports every main and sibling count as unknown — never 0.
+    #[test]
+    fn listing_four_capped_same_vendor_seats_with_unreachable_herdr_shows_unknown_once() {
+        let marker = tempfile::NamedTempFile::new().unwrap();
+        let script = tempfile::Builder::new()
+            .prefix("mv-cli-fake-herdr-fail-")
+            .suffix(".sh")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 echo 'herdr: socket unavailable' >&2\n\
+                 exit 1\n",
+                marker.path().display()
+            ),
+        )
+        .unwrap();
+        chmod_script(&script);
+        let _guard = HerdrEnvGuard::set(&script);
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = four_codex_pools_live_config(dir.path());
+        seatstate::set_cap(dir.path(), "codex-1", Some(1)).unwrap();
+        seatstate::set_cap(dir.path(), "codex-2", Some(2)).unwrap();
+        seatstate::set_cap(dir.path(), "codex-3", Some(2)).unwrap();
+        seatstate::set_cap(dir.path(), "codex-4", Some(1)).unwrap();
+
+        let lines = live.list().unwrap();
+        for (seat, pool, cap) in [
+            ("codex-1", "codex:p1", 1),
+            ("codex-2", "codex:p2", 2),
+            ("codex-3", "codex:p3", 2),
+            ("codex-4", "codex:p4", 1),
+        ] {
+            assert!(
+                lines.iter().any(|l| l.starts_with(seat)
+                    && l.contains(pool)
+                    && l.contains("open: unknown (Herdr unreachable)")),
+                "main row for {seat} must report unknown: {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|l| l.trim_start()
+                    == format!("⛁ open: unknown (cap: {cap}; Herdr unreachable)")),
+                "open line for {seat} must report unknown with cap {cap}: {lines:#?}"
+            );
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| {
+                    l.contains("↳ same vendor (codex):")
+                        && l.ends_with("— open: unknown (Herdr unreachable)")
+                })
+                .count(),
+            12,
+            "all 12 sibling rows must report unknown: {lines:#?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("0/") || l.contains("at cap")),
+            "unreachable Herdr must never fabricate 0 or at-cap counts: {lines:#?}"
+        );
+
+        let log = std::fs::read_to_string(marker.path()).unwrap();
+        assert_eq!(
+            log.lines().filter(|l| *l == "agent list").count(),
+            1,
+            "unreachable Herdr must be probed only once across 4 capped same-vendor seats: {log:?}"
+        );
+    }
+
+    /// Backlog `20261207-b-476076`: each main row resolves its STATE from
+    /// `seat_gauges.get(&account.name)` and each same-vendor sibling row from
+    /// `seat_gauges.get(&sibling.name)`. Two capped seats of one vendor with
+    /// different stored gauges — one draining, one healthy — must each show
+    /// their own seat's state on both their main row and the other seat's
+    /// sibling row, whichever seat sorts first. Reading the main account's
+    /// gauge for a sibling row would print the wrong state here.
+    #[test]
+    fn capped_same_vendor_main_and_sibling_rows_show_their_own_gauge_state() {
+        let script = tempfile::Builder::new()
+            .prefix("mv-cli-fake-herdr-")
+            .suffix(".sh")
+            .tempfile()
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             printf '%s' '{\"result\": {\"agents\": [\
+               {\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c1\"},\
+               {\"pane_id\": \"w1:p2\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c2\"}\
+             ]}}'\n",
+        )
+        .unwrap();
+        chmod_script(&script);
+        let _guard = HerdrEnvGuard::set(&script);
+
+        let content = r#"
+dispatch_min_quota_percent = 10
+
+[accounts.codex-1]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "codex:p1"
+short = "c1"
+
+[accounts.codex-2]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "codex:p2"
+short = "c2"
+"#;
+        let observed_at = mv_core::time::format_seconds_utc(
+            mv_core::time::now_utc() - time::Duration::minutes(5),
+        );
+        let draining = "DRAINING — 1% left (floor 10%)";
+        // Each name order: the draining seat sorts first, then second.
+        for (draining_pool, healthy_pool) in [("codex:p1", "codex:p2"), ("codex:p2", "codex:p1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let live = LiveConfig {
+                config: load::load_config_str(content, Path::new("config.toml"))
+                    .expect("valid fixture"),
+                state_dir: dir.path().to_path_buf(),
+            };
+            seatstate::set_cap(dir.path(), "codex-1", Some(2)).unwrap();
+            seatstate::set_cap(dir.path(), "codex-2", Some(2)).unwrap();
+            mv_state::gauge::with_locked(dir.path(), |map| {
+                for (pool, percent_left) in [(draining_pool, 1.0), (healthy_pool, 90.0)] {
+                    map.insert(
+                        pool.to_owned(),
+                        GaugeEntry {
+                            percent_left: Some(percent_left),
+                            observed_at: Some(observed_at.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
+            })
+            .unwrap();
+
+            let state_of = |pool: &str| {
+                if pool == draining_pool {
+                    draining
+                } else {
+                    "available"
+                }
+            };
+            let lines = live.list().unwrap();
+            for (seat, pool, other_seat, other_pool) in [
+                ("codex-1", "codex:p1", "codex-2", "codex:p2"),
+                ("codex-2", "codex:p2", "codex-1", "codex:p1"),
+            ] {
+                let main = format!(
+                    "{:<18} {:<16} {:<12} CODEX_HOME=<<PLACEHOLDER: path>>  ← placeholder",
+                    seat,
+                    pool,
+                    state_of(pool)
+                );
+                assert!(
+                    lines.contains(&main),
+                    "main row for {seat} must show its own gauge state ({draining_pool} draining): {lines:#?}"
+                );
+                let sibling = format!(
+                    "{:<18} ↳ same vendor (codex): {other_seat} on {other_pool} — {}",
+                    "",
+                    state_of(other_pool)
+                );
+                assert!(
+                    lines.contains(&sibling),
+                    "sibling row for {other_seat} under {seat} must show {other_seat}'s own gauge state ({draining_pool} draining): {lines:#?}"
+                );
+            }
+        }
     }
 
     #[test]

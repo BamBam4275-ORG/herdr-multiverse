@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -125,6 +126,55 @@ fn lock_path(path: &Path) -> PathBuf {
     path.with_extension("lock")
 }
 
+/// Suffix for a quarantined corrupt store: `<UTC YYYYMMDDTHHMMSSZ>`, plus a
+/// `-<n>` counter when an earlier quarantine already took that second, so a
+/// rename never replaces an earlier quarantined file.
+fn quarantine_path(path: &Path, now: time::OffsetDateTime) -> PathBuf {
+    let now = now.to_offset(time::UtcOffset::UTC);
+    let stamp = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+    );
+    let mut base = path.as_os_str().to_owned();
+    base.push(format!(".corrupt-{stamp}"));
+    let mut candidate = PathBuf::from(&base);
+    let mut n = 1u32;
+    while candidate.symlink_metadata().is_ok() {
+        let mut next = base.clone();
+        next.push(format!("-{n}"));
+        candidate = PathBuf::from(next);
+        n += 1;
+    }
+    candidate
+}
+
+/// Read the store for a locked writer. A missing file is an empty map; an
+/// unparseable one is renamed aside to `gauge-state.json.corrupt-<stamp>`
+/// (bytes kept, never deleted), reported once on stderr, and replaced by an
+/// empty map so the write still lands. Must be called under the store lock.
+fn read_or_quarantine(path: &Path) -> Result<GaugeMap, support::StoreError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(GaugeMap::new()),
+        Err(err) => return Err(err.into()),
+    };
+    if let Ok(map) = serde_json::from_slice(&bytes) {
+        return Ok(map);
+    }
+    let quarantined = quarantine_path(path, mv_core::time::now_utc());
+    fs::rename(path, &quarantined)?;
+    eprintln!(
+        "warning: gauge-state.json did not parse; moved it to {} and started an empty gauge store",
+        quarantined.display()
+    );
+    Ok(GaugeMap::new())
+}
+
 /// Load the gauge store, failing open (empty map) on a missing or
 /// unparseable file.
 pub fn load(config_dir: &Path) -> GaugeMap {
@@ -146,16 +196,18 @@ pub fn save(config_dir: &Path, map: &GaugeMap) -> Result<(), support::StoreError
 
 /// Read-modify-write under the store's advisory lock; see
 /// [`crate::breaker_store::with_locked`] for the same pattern.
+///
+/// A missing file starts as an empty map. An unparseable `gauge-state.json` is
+/// quarantined (see `read_or_quarantine`) and `f` runs against an empty map,
+/// so one corrupt file never freezes later gauge writes; an unreadable file
+/// still returns an error without invoking `f`.
 pub fn with_locked<T>(
     config_dir: &Path,
     f: impl FnOnce(&mut GaugeMap) -> T,
 ) -> Result<T, support::StoreError> {
     let path = store_path(config_dir);
     let _lock = support::acquire(&lock_path(&path))?;
-    let mut map: GaugeMap = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut map = read_or_quarantine(&path)?;
     let result = f(&mut map);
     let bytes = serde_json::to_vec_pretty(&map).expect("GaugeMap always serializes");
     support::write_atomic(&path, &bytes)?;
@@ -177,6 +229,116 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(store_path(dir.path()), b"not json at all").unwrap();
         assert!(load(dir.path()).is_empty());
+    }
+
+    fn quarantined_files(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("gauge-state.json.corrupt-"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn pool_entry(percent_left: f64) -> GaugeEntry {
+        GaugeEntry {
+            vendor: Some("codex".to_string()),
+            percent_left: Some(percent_left),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn with_locked_quarantines_corrupt_store_and_still_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        let corrupt = b"{corrupt gauge-state bytes\n\xff";
+        fs::write(&path, corrupt).unwrap();
+        assert!(load(dir.path()).is_empty(), "load stays fail-open");
+
+        let mut seen_empty = false;
+        with_locked(dir.path(), |map| {
+            seen_empty = map.is_empty();
+            map.insert("pool".to_string(), pool_entry(42.0));
+        })
+        .unwrap();
+        assert!(seen_empty, "writer must start from an empty map");
+
+        let quarantined = quarantined_files(dir.path());
+        assert_eq!(quarantined.len(), 1, "exactly one quarantine file");
+        assert_eq!(
+            fs::read(&quarantined[0]).unwrap(),
+            corrupt,
+            "quarantined bytes must be byte-identical to the corrupt store"
+        );
+        assert_eq!(load(dir.path())["pool"].percent_left, Some(42.0));
+
+        // A later fire-and-forget writer (the `let _ = with_locked(..)` shape
+        // the vendor gauge writers use) updates normally.
+        let _ = with_locked(dir.path(), |map| {
+            map.entry("pool".to_string()).or_default().percent_left = Some(17.0);
+            map.insert("other".to_string(), pool_entry(88.0));
+        });
+        let gauges = load(dir.path());
+        assert_eq!(gauges["pool"].percent_left, Some(17.0));
+        assert_eq!(gauges["other"].percent_left, Some(88.0));
+        assert_eq!(quarantined_files(dir.path()), quarantined);
+    }
+
+    #[test]
+    fn a_second_corruption_gets_a_second_distinct_quarantine_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        let first = b"first corrupt store";
+        let second = b"{\"second\": corrupt";
+
+        fs::write(&path, first).unwrap();
+        let _ = with_locked(dir.path(), |map| {
+            map.insert("pool".to_string(), pool_entry(10.0));
+        });
+        fs::write(&path, second).unwrap();
+        let _ = with_locked(dir.path(), |map| {
+            map.insert("pool".to_string(), pool_entry(20.0));
+        });
+
+        let quarantined = quarantined_files(dir.path());
+        assert_eq!(quarantined.len(), 2, "two distinct quarantine files");
+        let mut contents: Vec<Vec<u8>> = quarantined.iter().map(|p| fs::read(p).unwrap()).collect();
+        contents.sort();
+        let mut expected = vec![first.to_vec(), second.to_vec()];
+        expected.sort();
+        assert_eq!(contents, expected, "both corrupt payloads are kept intact");
+        assert_eq!(load(dir.path())["pool"].percent_left, Some(20.0));
+    }
+
+    #[test]
+    fn quarantine_name_never_reuses_an_existing_file_in_the_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        let now = time::macros::datetime!(2026-12-06 19:26:43 UTC);
+
+        let first = quarantine_path(&path, now);
+        assert_eq!(
+            first.file_name().unwrap(),
+            "gauge-state.json.corrupt-20261206T192643Z"
+        );
+        fs::write(&first, b"first").unwrap();
+        let second = quarantine_path(&path, now);
+        assert_eq!(
+            second.file_name().unwrap(),
+            "gauge-state.json.corrupt-20261206T192643Z-1"
+        );
+        fs::write(&second, b"second").unwrap();
+        let third = quarantine_path(&path, now);
+        assert_eq!(
+            third.file_name().unwrap(),
+            "gauge-state.json.corrupt-20261206T192643Z-2"
+        );
     }
 
     #[test]

@@ -94,7 +94,7 @@ A seat is one vendor login, declared as one `[accounts.<name>]` table:
 
 ```toml
 [accounts.claude-personal]
-kind = "claude"                  # which CLI: claude, codex, or grok
+kind = "claude"                  # which CLI: claude, codex, grok, antigravity, or local
 config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "/home/you/.claude-personal"   # absolute; `~` is not expanded
 pool = "claude:personal"         # quota pool: two logins means two pools
@@ -232,6 +232,46 @@ multiverse check             # placeholders, chains, and what each would pick
 A healthy seat shows `available`. Other states are explained in the
 [Board legend](#seats-card). `multiverse accounts usage` shows the last
 usage gauge read for each pool.
+
+### Configured usage providers
+
+An account table may declare `[accounts.<name>.usage]` (validated by
+`mv-config` on load, with normalization and explicit refresh in
+`mv-engine::usage`):
+
+- **`kind = "file"`** — reads a JSON file at an absolute `path` (forbids
+  `argv`, `url`, `auth_env`, `auth_file`).
+- **`kind = "command"`** — runs `argv` directly with no shell (forbids
+  `path`, `url`, `auth_env`, `auth_file`).
+- **`kind = "http-json"`** — fetches an `http://` or `https://` `url`
+  (forbids `path`, `argv`) via bounded `curl` (`-q` to ignore `.curlrc`,
+  HTTP/HTTPS only, no redirects, 1 MiB output cap, stderr discarded).
+  Optional bearer auth uses either `auth_env` (environment variable name)
+  or `auth_file` (absolute path to an owner-only regular file,
+  `mode & 0o077 == 0`, checked at config load and re-checked on the opened
+  file at refresh time); the two are mutually exclusive. The
+  `Authorization: Bearer <token>` header is passed **only** on `curl`'s
+  stdin (`--header @-`), never on argv, and `auth_env` is removed from
+  `curl`'s environment.
+- **Timing and mapping:** `timeout_ms` (default `5000`, integer `1`–`20000`),
+  `min_interval_s` (default `300`, minimum `0`, throttling both successes
+  and failures), and `[accounts.<name>.usage.map]` with RFC 6901 JSON
+  Pointers: exactly one of `pct_used` or `pct_left`, `scale = "unit" |
+  "percent"`, optional `resets_at` (RFC 3339 or Unix seconds), `window`
+  (positive integer minutes), `rows` (array pointer), and `aggregate =
+  "max" | "min"` (default `"max"`). Validation errors never echo invalid
+  values, and refresh failures record only fixed error kinds (`timeout`,
+  `parse`, `spawn`, `http_status`, `auth_missing`) while preserving prior
+  gauge readings.
+
+**When providers run:** configured providers refresh only from
+`status --write`, `sweep --tick` and non-dry-run `dispatch` seat selection,
+at most once per `min_interval_s` per pool, keeping the prior reading on
+failure. Read paths (`accounts`, `accounts usage`, `board`, `board --watch`,
+`status --json`, `workers`, `dispatch --dry-run`) never spawn a provider,
+`curl` or `grok` and never write `<state>/gauge-state.json`: they all read
+the same stored, normalized gauge. Seats without a `usage` table keep their
+builtin vendor readers, and `usage_file` works unchanged.
 
 ### Host readiness
 
@@ -414,6 +454,13 @@ identical chains for the same seats. Only seats you have are named:
   takes one seat per vendor.
 - Nexus names the interactive seat.
 
+`--seat SEAT` on either command also writes `seat = "SEAT"` into the new
+`[projects.<name>]` table, pinning every role (Nexus and Critic included)
+to that one seat; see
+[Single-seat projects](configuration.md#single-seat-projects). An unknown
+seat exits 2 before anything is written. `new` registers into and starts
+from the config file you named with the global `--config <path>`, if any.
+
 This replaced an older vendor-family order inherited from the Python CLI
 (card `20261123-b-4700bb`). For example, with a ChatGPT seat `seat-a`, a
 Grok seat `seat-b`, Claude only on the interactive seat `seat-i`, and
@@ -443,7 +490,8 @@ afterwards to see which seat each role would pick.
 
 - **Fleet-wide:** edit `[projects.<name>.chains]` in `config.toml`.
 - **Per project:** a project's own `.multiverse/roster.toml` may override
-  chains, and nothing else:
+  `[chains]` (and optionally declare `[lane_setup] regenerable` paths for
+  `worktrees --merge`), and nothing else:
 
   ```toml
   # <project>/.multiverse/roster.toml
@@ -465,13 +513,13 @@ config.example.toml (Projects and account chains, roster overrides) -->
 ## Model choice
 
 A role's models are set per kind of seat, in `[roles.<key>.models]`. The
-key is the account's `kind` (`claude`, `codex`, `grok`, `antigravity`). The value is the
+key is the account's `kind` (`claude`, `codex`, `grok`, `antigravity`, `local`). The value is the
 exact model id that vendor's CLI accepts:
 
 ```toml
 [roles.builder]
 write_scope = "declared"
-effort = "high"                       # low / medium / high / max
+effort = "high"                       # minimal / low / medium / high / xhigh / max
 
 [roles.builder.models]
 claude = "<capable-tier model id>"
@@ -521,6 +569,10 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), writes the upgrade-resume manifest, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
+| `multiverse status --json` / `--write` | Prints schema v1 fleet status JSON (`--json`) or atomically writes `$HERDR_PLUGIN_STATE_DIR/status/status.json` (`--write`, mode `0600`). Plain `status` prints each project's seat, queue, and Critic review mode | Feeding widgets or scripts (`blocked[]`, `fleet.grants`, `fleet.heavy_slots`, seats, projects) |
+| `multiverse heavy run -- <command>...` / `multiverse heavy status` | Runs a heavy command once it holds the FIFO slot set by [`[heavy]`](configuration.md#heavy-heavy-job-slots); `status` shows holders and waiters | Before a build or test suite that should not overlap another on the same host |
+| `multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R] [--reason TEXT] [--card CARD_ID] [--brief PATH]` | Reserves fleet lanes for a project and notifies its Nexus (`--list`, `--revoke`, `--notify`) | Giving one project temporary capacity past `max_concurrent` / `max_slots` |
+| `multiverse timer install [--interval-minutes N] [--status-interval-seconds N]` | Installs opt-in host timer for `sweep --tick` and (with `--status-interval-seconds`, 10–3600) `status --write --trigger timer --interval-seconds N` | Waking a quota-parked fleet or refreshing `status.json` periodically |
 
 `multiverse onboard` prints a shorter version of this list when it
 finishes; [`docs/cheat-sheet.md`](cheat-sheet.md) keeps the two in step.
@@ -637,6 +689,7 @@ Its `projects:` line marks the built-in hub `(home hub)` (see
 | `window: n/a (no usage gauge)` | A Claude seat with no usage reading recorded yet. It is not a billing warning; a subscription seat has no window to show until something records one |
 | `window: n/a (not reported)` | A non-Claude seat with no usage reading |
 | `tok 24h n/a` | No 24-hour token count yet |
+| `provider error: <kind>` | The last refresh of a configured `[accounts.<name>.usage]` provider failed with this kind (`timeout`, `http_status`, `parse`, `auth_missing`, `spawn`) |
 
 ### Seats card
 
@@ -761,19 +814,26 @@ lanes stay on record.
 live occupancy and configured caps. `accounts` shows seat-targeted grants
 under that seat and untargeted grants separately. `accounts usage` shows
 only seat-targeted grants, including a per-row `grants` object with
-`--json`. These views exclude due grants without expiring them or rewriting
-the grant JSON. An unreadable grant store is an error, not zero reservations.
-`multiverse board` adds a `GRANTS` status card when grants are active (or
-`GRANTS (?)` if the grant store is unreadable) and lists seat-targeted
-grants on each matching seat card; an absent store reads as empty without
-creating `dispatch.lock`.
+`--json`; it also appends `· provider error: <kind>` to a row whose
+configured provider last failed, and `--json` emits per-row `source` and
+`last_error` keys. These views read `grant-state.json` from a lock-free atomic
+snapshot (without taking or creating `dispatch.lock`) and exclude due
+grants without expiring them or rewriting the grant JSON. An unreadable
+grant store is an error, not zero reservations. `multiverse board` adds a
+`GRANTS` status card when grants are active (or `GRANTS (?)` if the grant
+store is unreadable) and lists seat-targeted grants on each matching seat
+card; an absent store reads as empty without creating `dispatch.lock`.
 
-`status --json` emits `fleet.grants`: `reserved` (remaining lanes over
-active grants) and `entries`, one per unfinished grant, in ID order. A due grant awaiting sweep appears with `state: "expired"` and
-reserves nothing. A missing grant store is `{"reserved": 0, "entries": []}`.
-Corrupt or unsupported state, a read error, or a fleet lock still busy
-after 500 ms is `"grants": null`, meaning unknown. The command still exits
-0 in that case. Herdr being unreachable does not null grants. Reasons,
+`status --json` (and `status --write`, which writes the same document
+atomically to `$HERDR_PLUGIN_STATE_DIR/status/status.json` at mode `0600`)
+emits `fleet.grants`: `reserved` (remaining lanes over active grants) and
+`entries`, one per unfinished grant, in ID order. A due grant awaiting
+sweep appears with `state: "expired"` and reserves nothing. Grants are
+read from an atomic snapshot without taking or creating `dispatch.lock`,
+even while dispatch holds it. A missing grant store is
+`{"reserved": 0, "entries": []}`. Corrupt or unsupported state or a read
+error is `"grants": null`, meaning unknown. The command still exits 0 in
+that case. Herdr being unreachable does not null grants. Reasons,
 operators and notice state are never emitted.
 
 ### Dispatch admission
@@ -835,4 +895,5 @@ crates/mv-cli/src/commands/accounts.rs (list, usage_rows),
 crates/mv-cli/src/commands/board_data.rs (grants_snapshot),
 crates/mv-board/src/status_cards.rs (GrantsSnapshot, grants_card_lines),
 crates/mv-board/src/accounts.rs (account_grant_lines),
-crates/mv-cli/src/commands/status.rs (Fleet, grants, GRANT_LOCK_TIMEOUT) -->
+crates/mv-cli/src/commands/status.rs (Fleet, grants),
+crates/mv-state/src/grant_store.rs (load_snapshot) -->

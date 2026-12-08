@@ -68,7 +68,7 @@ file there is its job (see [Migrating from Python](migrating-from-python.md)).
 | Location | Multiverse use |
 |---|---|
 | `$HERDR_PLUGIN_CONFIG_DIR/config.toml` | Fleet configuration — accounts, roles, and projects |
-| `$HERDR_PLUGIN_STATE_DIR` | Fleet runtime locks, caches, breakers, seat state, gauges, notifications, directives, and halt state as their modules land |
+| `$HERDR_PLUGIN_STATE_DIR` | Fleet runtime locks, caches, breakers, seat state, gauges, grants (`grant-state.json`), status snapshot (`status/status.json`, mode `0600`), notifications, directives, lifecycle manifest, and halt state |
 | Each project's `.multiverse/` | Task briefs/results/status, routing history, backlog, worktrees, Nexus seeds, and an optional `roster.toml` chain override |
 | Plugin checkout `bin/` and `target/` | Installed executable and optional build artifacts; no user config or fleet state |
 
@@ -178,8 +178,9 @@ refuses to overwrite anything already at the destination unless run with
 `herdr-plugin.toml` registers two `[[events]]` hooks —
 `pane.agent_status_changed` and `pane.exited` — both running
 `scripts/reconcile-event.sh`. Herdr 0.9.5 has no interval event, so these
-hooks only wake `multiverse tasks --reconcile` sooner for the pane's project;
-they never infer completion from Herdr's agent status label.
+hooks only wake `multiverse tasks --reconcile` sooner for the pane's project
+and refresh the fleet status snapshot; they never infer completion from
+Herdr's agent status label.
 
 When either event fires, the hook:
 
@@ -195,7 +196,12 @@ When either event fires, the hook:
   that is still unrecorded — non-task panes, already-recorded tasks, and
   panes with no terminal status file exit 0 without writing;
 - debounces rapid repeat wakes per task in `$HERDR_PLUGIN_STATE_DIR/reconcile-event/`
-  (default 5 seconds, overridable with `MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS`).
+  (default 5 seconds, overridable with `MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS`);
+- after reconcile (under that same debounce, still with `MULTIVERSE_READ_ONLY`
+  unset), runs `multiverse status --write --trigger event` to atomically
+  refresh `$HERDR_PLUGIN_STATE_DIR/status/status.json` (mode `0600`). The
+  snapshot refresh runs even if reconcile fails, while preserving reconcile's
+  exit status.
 
 The manifest omits automatic `[[startup]]` and `[[link_handlers]]` hooks and
 quota-consuming `dispatch`/`council` shortcuts. Other CLI reports remain
@@ -528,7 +534,10 @@ Home included — one project at a time, not a fleet down. The trigger is
 (`quota-session:<pool>`) and parks nothing.
 
 `multiverse sweep --tick` (not halted, not `MULTIVERSE_READ_ONLY=1`)
-does the work. For each live Nexus whose `.multiverse/passdown.state` is
+does the quota-park work. A non-dry-run, non-read-only `sweep --tick` also
+expires due operator lane grants and atomically refreshes
+`$HERDR_PLUGIN_STATE_DIR/status/status.json` (`trigger: "tick"`), including
+during a fleet halt. For each live Nexus whose `.multiverse/passdown.state` is
 not already a fleet `pending`/`wrapped` or a quota park, the tick writes
 `quota-pending` and delivers the quota wrap prompt. Later ticks close a
 `quota-wrapped` project once every agent in it is idle or done. After 30
@@ -570,58 +579,80 @@ the home Nexus runs it once per cycle (it is the last line of the home
 seed's checking list), but a fully parked fleet has no Nexus left to do
 so. `multiverse timer` installs an opt-in host timer that runs
 `sweep --tick` outside any Nexus, so the fleet still wakes at a reset.
-Nothing installs it automatically.
+Optionally pass `--status-interval-seconds N` (10–3600) to install a second
+unit alongside it that runs
+`multiverse status --write --trigger timer --interval-seconds N` every
+`N` seconds to keep `$HERDR_PLUGIN_STATE_DIR/status/status.json` fresh
+between pane events and ticks. Nothing installs either job automatically.
 
 ```sh
 CONFIG="$(herdr plugin config-dir multiverse)/config.toml"
 export MULTIVERSE_STATE_DIR=/absolute/plugin/state/dir   # printed by `doctor`
 multiverse timer install --config "$CONFIG" --dry-run    # print, write nothing
-multiverse timer install --config "$CONFIG"              # every 60 minutes
+multiverse timer install --config "$CONFIG"              # sweep --tick every 60 minutes
 multiverse timer install --config "$CONFIG" --interval-minutes 30
+multiverse timer install --config "$CONFIG" --status-interval-seconds 60
 multiverse timer status --config "$CONFIG"
 multiverse timer uninstall --config "$CONFIG"
 ```
 
 - **macOS:** writes the user LaunchAgent
   `~/Library/LaunchAgents/multiverse.sweep-tick.plist` and loads it with
-  `launchctl bootstrap gui/<uid>`. `StartInterval` is the interval;
-  `RunAtLoad` is off, so the first tick is one interval after install or
-  login.
+  `launchctl bootstrap gui/<uid>`. With `--status-interval-seconds N`, also
+  writes and loads `~/Library/LaunchAgents/multiverse.status-write.plist`.
+  `StartInterval` is the interval; `RunAtLoad` is off, so the first run is
+  one interval after install or login.
 - **Linux:** writes `multiverse-sweep-tick.service` (oneshot) and
   `multiverse-sweep-tick.timer` (`OnActiveSec`/`OnUnitActiveSec`) under
   `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`), then
   runs `systemctl --user daemon-reload`, `enable` and `restart` on the
-  timer. If `systemctl --user` does not answer, it writes nothing and
-  prints a crontab line to add with `crontab -e` instead. Cron can only
-  express an interval that divides an hour, or whole hours that divide a
-  day.
+  timer. With `--status-interval-seconds N`, also writes and enables
+  `multiverse-status-write.service` (oneshot, with
+  `UnsetEnvironment=MULTIVERSE_READ_ONLY`) and
+  `multiverse-status-write.timer` (`OnActiveSec=<N>s`,
+  `OnUnitActiveSec=<N>s`, `AccuracySec=1s`). If `systemctl --user` does not
+  answer, it writes nothing and prints crontab line(s) to add with
+  `crontab -e` instead. Cron can only express a minute interval that divides
+  an hour, or whole hours that divide a day; for `--status-interval-seconds`,
+  that requires a multiple of 60 whose minute value cron can express.
 
-The job runs the absolute path of the `multiverse` binary that ran
-`install`. Run `install` from the plugin's own `bin/multiverse` (or a
-symlink to it, which is resolved) so the job uses the plugin install. Its
-environment is what the plugin wrapper sets for every managed action:
-absolute `MULTIVERSE_CONFIG` and `MULTIVERSE_STATE_DIR`, resolved the same
-way every command resolves them. Export the plugin's state directory first,
-as above. Otherwise the state directory falls back to the config file's
-directory, and the tick reads the wrong halt, gauges and park records.
-The job also gets your shell's `PATH` and, when set, `HERDR_BIN_PATH`,
-because launchd and systemd do not give a job your login `PATH` and the
-tick must find `herdr`. `MULTIVERSE_READ_ONLY` is never set, because a
-read-only tick parks and resumes nothing. Output appends to
-`<state dir>/sweep-tick.log`.
+Without `--status-interval-seconds`, `install` writes and loads only the
+sweep-tick unit and leaves any existing status job untouched.
+
+The job runs `MULTIVERSE_INVOCATION` when set, otherwise the absolute path of
+the invoking `multiverse` binary without canonicalizing it (so on macOS,
+installing through a `PATH` symlink follows that symlink when you relink to a
+new release; on Linux the kernel resolves `current_exe`, so install through
+`MULTIVERSE_INVOCATION` or rerun `install` after upgrading). Both units carry
+the fleet environment the plugin wrapper sets for managed actions: absolute
+`MULTIVERSE_CONFIG` and `MULTIVERSE_STATE_DIR`, resolved the same way every
+command resolves them. Export the plugin's state directory first, as above.
+Otherwise the state directory falls back to the config file's directory, and
+the jobs read and write the wrong halt, gauges, park records, and status
+snapshot. Both units also get `HERDR_BIN_PATH` (when set) and a minimal
+`PATH` (the program's directory, `herdr`'s directory, then standard system
+directories), because launchd and systemd do not give a job your login
+`PATH` and the jobs must find `herdr`. `MULTIVERSE_READ_ONLY` is never set
+(and systemd's status service explicitly unsets it), because otherwise
+`status --write` refuses with exit 1 before refreshing providers or
+writing. Output appends to
+`<state dir>/sweep-tick.log` and, for the status job,
+`<state dir>/status-write.log`.
 
 `--dry-run` prints every file and command and writes nothing. `install`
 and `uninstall` refuse under `MULTIVERSE_READ_ONLY=1`, so the plugin's
 report actions can never install a timer. The manifest has no timer action.
 Reinstalling replaces the files and reloads the job, which is how to change
-the interval. `uninstall` unloads the job and removes exactly the files
-`install` wrote. Each one carries a "Written by `multiverse timer install`"
-marker; a same-named file without it is refused and never deleted.
-`uninstall` keeps the log and any directory it created. `status` reports
-whether the files are installed, whether launchd or systemd has the job
-loaded, and the last run (the log's modification time, or `never`).
-After a plugin reinstall moves `bin/multiverse`, run `install` again from
-the new install.
+the interval. `uninstall` unloads and removes both the sweep-tick and
+status-write units (checking every present file before touching any). Each
+file carries a "Written by `multiverse timer install`" marker; a same-named
+file without it is refused and never deleted. `uninstall` keeps the logs and
+any directory it created. `status` reports whether each unit is installed
+and loaded, the sweep tick's last run (the log's modification time, or
+`never`), the status snapshot's last write (`<state dir>/status/status.json`
+mtime, or `never written`), and ends with the `backup tick: needed|not needed`
+verdict. After a plugin reinstall moves `bin/multiverse` (without a stable
+symlink or `MULTIVERSE_INVOCATION`), run `install` again from the new install.
 
 Disable new plugin invocations before removal:
 

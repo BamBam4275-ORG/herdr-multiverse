@@ -93,6 +93,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: scripts/build.sh
       - name: Verify plugin and fresh-export boundaries
+        env:
+          MV_TEST_PLUGIN_REQUIRE_CLI: "1"
+          MULTIVERSE_TEST_BIN: target/release/multiverse
         run: |
           python3 -B scripts/test_plugin.py
           python3 -B scripts/release/test_export.py

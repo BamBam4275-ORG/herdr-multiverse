@@ -254,6 +254,14 @@ def _run_step(
             f"step {step_index}: exit {proc.returncode}, expected {expect['exit']}\n"
             f"  stdout: {proc.stdout!r}\n  stderr: {proc.stderr!r}"
         )
+    # For a command whose exit code is legitimately host-dependent (e.g.
+    # `presence`): pin the contract's set rather than omitting `exit`.
+    if "exit_in" in expect and proc.returncode not in expect["exit_in"]:
+        failures.append(
+            f"step {step_index}: exit {proc.returncode}, expected one of "
+            f"{expect['exit_in']}\n"
+            f"  stdout: {proc.stdout!r}\n  stderr: {proc.stderr!r}"
+        )
 
     for stream_name, raw in (("stdout", proc.stdout), ("stderr", proc.stderr)):
         actual = normalize_text(raw, sandbox.paths).rstrip()

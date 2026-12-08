@@ -1,0 +1,2574 @@
+//! Transactional project rename: `multiverse projects rename <old> <new>
+//! [--path <new-dir>] [--dry-run] [--wait <dur>]`.
+//!
+//! Renames a registered project across config, fleet state, standing
+//! directives, optional repo directory (with `git worktree repair`), and the
+//! Herdr workspace tab label without rewriting append-only project logs
+//! (`routing.log`). Instead, `<old>` is recorded in
+//! `[projects.<new>].previous_names` so readers attach pre-rename history to
+//! `<new>` and report clear `renamed to <new>` messages on old-name lookups.
+//!
+//! # Locking
+//!
+//! A non-dry-run rename reads, plans, backs up, applies, and (on failure)
+//! rolls back every store while holding that store's own lock, acquired in
+//! this one global order and released in reverse:
+//!
+//! 1. lifecycle lock (`<state>/lifecycle/upgrade-resume.lock`) — manifest
+//!    and each project's `.multiverse/upgrade-recovery.json` sidecar
+//!    (upgrade prep/resume hold it across their own sidecar writes);
+//! 2. config lock (`<config.toml>.lock`);
+//! 3. fleet lock (`<state>/dispatch.lock`) — `grant-state.json`, dispatch;
+//! 4. breaker lock (`<state>/breaker-state.json.lock`);
+//! 5. hub episode lock (`<hub>/.multiverse/notify-state.json.lock`);
+//! 6. fleet notify rate lock (`<state>/notify-state.json.lock`) —
+//!    `notify-state.json` and `notify-outbox.jsonl`;
+//! 7. with `--path` only, the project's routing-log lock
+//!    (`<old root>/.multiverse/routing.log.lock`), so no mail append can
+//!    interleave with the repo move.
+//!
+//! Existing nested holders agree with this order: dispatch takes breaker
+//! after the fleet lock, sweep takes the fleet notify lock (picker push)
+//! and the hub routing log while holding the hub episode lock, and upgrade
+//! prep/resume take the routing log while holding the lifecycle lock.
+//!
+//! Mail writers do not take the config lock. A sender that resolved the
+//! old config before the rename can still append an `<old>`-addressed row
+//! afterwards; without `--path` that row lands in the same routing log and
+//! alias-aware readers attach it to `<new>` (no loss). With `--path`, a
+//! routing-log handle opened for the old root refuses to append once the
+//! root has moved (`ProjectLog`'s moved-root check), so the sender fails
+//! loudly instead of writing into an orphaned directory.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mv_config::edit;
+use mv_config::load::{self, Config};
+use mv_config::roles::Role;
+use mv_core::atomic::{fsync_dir, write_atomic};
+use mv_core::lock;
+use mv_herdr::argv;
+use mv_state::activity::HUB_PROJECT_NAME;
+use mv_state::{
+    breaker_store, grant_store, heavy_store, lifecycle, notify, notify_episodes, tasks,
+};
+use serde_json::Value;
+use toml_edit::DocumentMut;
+
+use super::{rename_workspace, FleetState};
+use crate::directives;
+use crate::runner::{naming, Herdr};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const LISTING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Input parameters for a project rename operation.
+#[derive(Debug, Clone)]
+pub struct RenameRequest {
+    pub config_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub new_path: Option<PathBuf>,
+    pub dry_run: bool,
+    pub wait: Option<Duration>,
+}
+
+/// Typed failure so `mv-cli` maps config/lookup issues to exit 3 and
+/// operational refusals / rollback failures to exit 1.
+#[derive(Debug, thiserror::Error)]
+pub enum RenameError {
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    Refused(String),
+}
+
+/// Result of a dry-run or applied rename.
+#[derive(Debug, Clone)]
+pub struct RenameOutcome {
+    pub dry_run: bool,
+    pub plan_lines: Vec<String>,
+    pub backup_dir: Option<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+/// Deterministic failure-injection points for testing rollback without
+/// touching production behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailPoint {
+    AfterConfigWrite,
+    AfterStateWrite(usize),
+    AfterDirectiveMove,
+    AfterRepoMove,
+    /// Run the real `git worktree repair` for the first registered worktree
+    /// only (mutating its pointer files), then fail.
+    DuringWorktreeRepair,
+    AfterWorktreeRepair,
+}
+
+#[derive(Debug, Clone)]
+struct FileUpdate {
+    label: String,
+    path: PathBuf,
+    new_bytes: Vec<u8>,
+    original_mode: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct DirectiveMove {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeRecord {
+    /// Path to `.git/worktrees/<id>/gitdir` under the old repo root.
+    admin_gitdir_rel: PathBuf,
+    /// Worktree root path after moving the repo (`old -> new` for internal
+    /// worktrees, unchanged for external worktrees).
+    post_move_wt_dir: PathBuf,
+    /// Original `<wt>/.git` file path (before move) for backup/rollback.
+    pre_move_wt_git_file: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct RepoMove {
+    from: PathBuf,
+    to: PathBuf,
+    worktrees: Vec<WorktreeRecord>,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceRename {
+    workspace_id: String,
+    old_label: String,
+    new_label: String,
+}
+
+#[derive(Debug, Clone)]
+struct RenamePlan {
+    config_update: FileUpdate,
+    state_updates: Vec<FileUpdate>,
+    directive_move: Option<DirectiveMove>,
+    repo_move: Option<RepoMove>,
+    workspace_rename: Option<WorkspaceRename>,
+    plan_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BackedUpFile {
+    original_path: PathBuf,
+    backup_path: PathBuf,
+    original_mode: Option<u32>,
+}
+
+/// Run `projects rename` end-to-end with no injected failure.
+pub fn execute_rename(
+    request: &RenameRequest,
+    herdr: &mut impl Herdr,
+) -> Result<RenameOutcome, RenameError> {
+    execute_rename_with_hook(request, herdr, None)
+}
+
+/// Run `projects rename`, optionally injecting a failure at `fail_at` to test
+/// byte-identical rollback from backup.
+pub fn execute_rename_with_hook(
+    request: &RenameRequest,
+    herdr: &mut impl Herdr,
+    fail_at: Option<FailPoint>,
+) -> Result<RenameOutcome, RenameError> {
+    execute_rename_inner(request, herdr, fail_at, &|| {}, &|| {})
+}
+
+/// Every lock an applying rename holds, in the module doc's global order.
+/// Fields drop in declaration order, so they release in reverse.
+struct RenameLocks {
+    _routing: Option<lock::LockGuard>,
+    _notify: lock::LockGuard,
+    _episodes: Option<lock::LockGuard>,
+    _breaker: lock::LockGuard,
+    _fleet: lock::LockGuard,
+    _config: lock::LockGuard,
+    _lifecycle: lifecycle::LifecycleLock,
+}
+
+/// `after_plan` runs once the plan is built under every store lock and
+/// before backup; `after_repo_move` runs immediately after `fs::rename`
+/// moves the repository directory and before worktree repair — both are
+/// test seams for deterministic concurrent-writer checks.
+fn execute_rename_inner(
+    request: &RenameRequest,
+    herdr: &mut impl Herdr,
+    fail_at: Option<FailPoint>,
+    after_plan: &dyn Fn(),
+    after_repo_move: &dyn Fn(),
+) -> Result<RenameOutcome, RenameError> {
+    if !request.config_path.is_file() {
+        return Err(RenameError::Config(format!(
+            "no config file found at {}; run `multiverse doctor`",
+            request.config_path.display()
+        )));
+    }
+    let canonical_config = fs::canonicalize(&request.config_path).map_err(|error| {
+        RenameError::Config(format!(
+            "cannot resolve {}: {error}",
+            request.config_path.display()
+        ))
+    })?;
+
+    // Step 1: initial validation & wait-for-idle loop (without holding locks).
+    let initial_config =
+        load::load_config(&canonical_config).map_err(|e| RenameError::Config(e.to_string()))?;
+    validate_names_and_paths(&initial_config, request)?;
+
+    let project_root = initial_config
+        .projects
+        .get(&request.old_name)
+        .and_then(|p| p.path.value())
+        .map(PathBuf::from);
+    wait_for_no_running_lanes(
+        &initial_config,
+        &request.state_dir,
+        &request.old_name,
+        project_root.as_deref(),
+        request.wait,
+        request.dry_run,
+        herdr,
+    )?;
+
+    if request.dry_run {
+        // Planning only reads; no lock files, quarantines, or writes.
+        let plan = build_plan(&canonical_config, &initial_config, request, herdr)?;
+        return Ok(RenameOutcome {
+            dry_run: true,
+            plan_lines: plan.plan_lines,
+            backup_dir: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    // Step 2: take every store lock in the module doc's global order, then
+    // reload and re-verify so a concurrent writer cannot slip in between
+    // check, plan, backup, and apply.
+    let lock_err = |what: &str, e: &dyn std::fmt::Display| {
+        RenameError::Refused(format!("could not acquire {what} lock: {e}"))
+    };
+    let lifecycle_lock =
+        lifecycle::acquire_lock(&request.state_dir).map_err(|e| lock_err("lifecycle", &e))?;
+    let mut config_lock_path = canonical_config.as_os_str().to_owned();
+    config_lock_path.push(".lock");
+    let config_lock = lock::acquire_default(Path::new(&config_lock_path), "config rename")
+        .map_err(|e| lock_err("config", &e))?;
+    let fleet_lock = lock::acquire_default(&grant_store::lock_path(&request.state_dir), "fleet")
+        .map_err(|e| lock_err("fleet", &e))?;
+
+    let config =
+        load::load_config(&canonical_config).map_err(|e| RenameError::Config(e.to_string()))?;
+    validate_names_and_paths(&config, request)?;
+    let locked_project_root = config
+        .projects
+        .get(&request.old_name)
+        .and_then(|p| p.path.value())
+        .map(PathBuf::from);
+
+    let breaker_lock =
+        breaker_store::acquire_lock(&request.state_dir).map_err(|e| lock_err("breaker", &e))?;
+    let episodes_lock = match hub_root(&config) {
+        Some(hub) if hub.is_dir() => Some(
+            notify_episodes::lock_blocking(&hub).map_err(|e| lock_err("hub notify episode", &e))?,
+        ),
+        _ => None,
+    };
+    let notify_lock =
+        notify::lock_rate_state(&request.state_dir).map_err(|e| lock_err("notify", &e))?;
+    let routing_lock = match (&request.new_path, &locked_project_root) {
+        (Some(_), Some(root)) if root.is_dir() => Some(
+            lock::acquire(
+                &root.join(".multiverse").join("routing.log.lock"),
+                "activity",
+                mv_state::activity::LOCK_TIMEOUT,
+            )
+            .map_err(|e| lock_err("project routing log", &e))?,
+        ),
+        _ => None,
+    };
+    let _locks = RenameLocks {
+        _routing: routing_lock,
+        _notify: notify_lock,
+        _episodes: episodes_lock,
+        _breaker: breaker_lock,
+        _fleet: fleet_lock,
+        _config: config_lock,
+        _lifecycle: lifecycle_lock,
+    };
+
+    let running = find_running_lanes(
+        &config,
+        &request.state_dir,
+        &request.old_name,
+        locked_project_root.as_deref(),
+        herdr,
+    )?;
+    if !running.is_empty() {
+        return Err(RenameError::Refused(format!(
+            "cannot rename project {:?}: running lane(s) detected: {} (retry with --wait <dur>)",
+            request.old_name,
+            running.join(", ")
+        )));
+    }
+
+    let plan = build_plan(&canonical_config, &config, request, herdr)?;
+    after_plan();
+
+    // Step 3: write timestamped backup under state_dir BEFORE changing anything.
+    let (backup_dir, backups, worktree_backups) = create_backup(
+        &request.state_dir,
+        &request.old_name,
+        &request.new_name,
+        &plan,
+    )?;
+
+    // Step 4: apply all filesystem/state changes; roll back from backup on ANY error.
+    let mut applied = AppliedSteps::default();
+    if let Err(apply_err) = apply_plan(&plan, fail_at, &mut applied, after_repo_move) {
+        let rollback_errors = rollback(&plan, &backups, &worktree_backups, &applied);
+        let rollback_note = if rollback_errors.is_empty() {
+            "all changes were rolled back from backup".to_string()
+        } else {
+            format!(
+                "rollback encountered errors: {}",
+                rollback_errors.join("; ")
+            )
+        };
+        return Err(RenameError::Refused(format!(
+            "rename failed: {apply_err}; {rollback_note} (backup kept at {})",
+            backup_dir.display()
+        )));
+    }
+
+    // Step 5: rename Herdr workspace label if open. Failure is a warning, NEVER a rollback.
+    let mut warnings = Vec::new();
+    if let Some(ws) = &plan.workspace_rename {
+        if let Err(err) = rename_workspace(herdr, &ws.workspace_id, &ws.new_label) {
+            warnings.push(format!(
+                "Herdr workspace {} ({}) could not be renamed to {}: {err}",
+                ws.workspace_id, ws.old_label, ws.new_label
+            ));
+        }
+    }
+
+    Ok(RenameOutcome {
+        dry_run: false,
+        plan_lines: plan.plan_lines,
+        backup_dir: Some(backup_dir),
+        warnings,
+    })
+}
+
+fn hub_root(config: &Config) -> Option<PathBuf> {
+    config
+        .projects
+        .get(HUB_PROJECT_NAME)
+        .and_then(|p| p.path.value())
+        .map(PathBuf::from)
+}
+
+fn validate_names_and_paths(config: &Config, request: &RenameRequest) -> Result<(), RenameError> {
+    let old = request.old_name.as_str();
+    let new = request.new_name.as_str();
+
+    if !config.projects.contains_key(old) {
+        if let Some(current) = config.renamed_to(old) {
+            return Err(RenameError::Config(format!(
+                "project {old} was renamed to {current}; use {current} instead"
+            )));
+        }
+        let mut known: Vec<&str> = config.projects.keys().map(String::as_str).collect();
+        known.sort_unstable();
+        let known_str = if known.is_empty() {
+            "(none)".to_string()
+        } else {
+            known.join(", ")
+        };
+        return Err(RenameError::Config(format!(
+            "no such project: {old}; configured: {known_str} (see `multiverse projects`)"
+        )));
+    }
+    if old == HUB_PROJECT_NAME {
+        return Err(RenameError::Refused(format!(
+            "cannot rename the built-in hub project {HUB_PROJECT_NAME:?}"
+        )));
+    }
+    if !mv_core::id::is_valid_identifier(new) {
+        return Err(RenameError::Refused(format!(
+            "invalid project name {new:?}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$"
+        )));
+    }
+    if new == HUB_PROJECT_NAME {
+        return Err(RenameError::Refused(format!(
+            "cannot rename a project to the reserved hub name {HUB_PROJECT_NAME:?}"
+        )));
+    }
+    if new == old {
+        return Err(RenameError::Refused(format!(
+            "project is already named {old:?}"
+        )));
+    }
+    if config.projects.contains_key(new) {
+        return Err(RenameError::Refused(format!(
+            "project {new:?} already exists in config"
+        )));
+    }
+    if let Some(owner) = config.renamed_to(new) {
+        if owner != old {
+            return Err(RenameError::Refused(format!(
+                "project name {new:?} is already a historical alias (previous_names) for project {owner:?}"
+            )));
+        }
+    }
+
+    // Directives target collision / symlink safety check.
+    let dir_root = directives::directives_root(&request.state_dir);
+    let old_dir_file = directives::directives_path(&dir_root, old)
+        .map_err(|e| RenameError::Refused(e.to_string()))?;
+    let new_dir_file = directives::directives_path(&dir_root, new)
+        .map_err(|e| RenameError::Refused(e.to_string()))?;
+    if let Ok(meta) = fs::symlink_metadata(&old_dir_file) {
+        if meta.file_type().is_symlink() {
+            return Err(RenameError::Refused(format!(
+                "refusing symlinked directive file {}",
+                old_dir_file.display()
+            )));
+        }
+        if fs::symlink_metadata(&new_dir_file).is_ok() {
+            return Err(RenameError::Refused(format!(
+                "directive file for {new:?} already exists at {}",
+                new_dir_file.display()
+            )));
+        }
+    }
+
+    // Validate `--path <new-dir>` if requested.
+    if let Some(raw_target) = &request.new_path {
+        let project = &config.projects[old];
+        let old_raw = project.path.value().ok_or_else(|| {
+            RenameError::Config(format!("project {old:?} has an unfilled path placeholder"))
+        })?;
+        let old_path = fs::canonicalize(old_raw).map_err(|e| {
+            RenameError::Refused(format!(
+                "project {old:?} directory {old_raw:?} cannot be resolved: {e}"
+            ))
+        })?;
+        if !old_path.is_dir() {
+            return Err(RenameError::Refused(format!(
+                "project {old:?} path {} is not a directory",
+                old_path.display()
+            )));
+        }
+        let target = resolve_new_dir(raw_target)?;
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err(RenameError::Refused(format!(
+                "target path {} already exists",
+                target.display()
+            )));
+        }
+        if target.starts_with(&old_path) {
+            return Err(RenameError::Refused(format!(
+                "cannot move {} into a subdirectory of itself ({})",
+                old_path.display(),
+                target.display()
+            )));
+        }
+        let target_parent = target.parent().ok_or_else(|| {
+            RenameError::Refused(format!(
+                "target path {} has no parent directory",
+                target.display()
+            ))
+        })?;
+        let parent_meta = fs::metadata(target_parent).map_err(|e| {
+            RenameError::Refused(format!(
+                "target parent directory {} does not exist or is unreadable: {e}",
+                target_parent.display()
+            ))
+        })?;
+        if !parent_meta.is_dir() {
+            return Err(RenameError::Refused(format!(
+                "target parent {} is not a directory",
+                target_parent.display()
+            )));
+        }
+        let old_meta = fs::metadata(&old_path).map_err(|e| {
+            RenameError::Refused(format!("cannot stat {}: {e}", old_path.display()))
+        })?;
+        check_same_filesystem(old_meta.dev(), parent_meta.dev(), &old_path, &target)?;
+
+        for (other_name, other_project) in &config.projects {
+            if other_name == old {
+                continue;
+            }
+            if let Some(other_raw) = other_project.path.value() {
+                let other_resolved =
+                    fs::canonicalize(other_raw).unwrap_or_else(|_| PathBuf::from(other_raw));
+                if other_resolved == target {
+                    return Err(RenameError::Refused(format!(
+                        "target path {} is already registered to project {other_name:?}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Separate helper so cross-device refusal is directly unit-testable on a
+/// single-mount host.
+pub(crate) fn check_same_filesystem(
+    old_dev: u64,
+    target_parent_dev: u64,
+    old_path: &Path,
+    target_path: &Path,
+) -> Result<(), RenameError> {
+    if old_dev != target_parent_dev {
+        return Err(RenameError::Refused(format!(
+            "cannot move {} to {}: paths are on different filesystems (cross-device rename refused)",
+            old_path.display(),
+            target_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a `--path <new-dir>` argument: expand `~`, resolve against cwd,
+/// canonicalize the existing parent directory, and join the final component.
+fn resolve_new_dir(raw: &Path) -> Result<PathBuf, RenameError> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') {
+        return Err(RenameError::Refused("--path must not be empty".into()));
+    }
+    let home = load::home_dir_from_env();
+    let expanded = if raw_str == "~" {
+        home
+    } else if let Some(rest) = raw_str.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        raw.to_path_buf()
+    };
+    let cwd = std::env::current_dir()
+        .map_err(|e| RenameError::Refused(format!("cannot read current directory: {e}")))?;
+    let abs = load::resolve_config_path(&expanded, &cwd);
+    let file_name = abs.file_name().ok_or_else(|| {
+        RenameError::Refused(format!("--path {} must name a directory", raw.display()))
+    })?;
+    let parent = abs.parent().ok_or_else(|| {
+        RenameError::Refused(format!("--path {} has no parent directory", raw.display()))
+    })?;
+    let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+        RenameError::Refused(format!(
+            "target parent directory {} does not exist or is unreadable: {e}",
+            parent.display()
+        ))
+    })?;
+    Ok(canonical_parent.join(file_name))
+}
+
+fn wait_for_no_running_lanes(
+    config: &Config,
+    state_dir: &Path,
+    project_name: &str,
+    project_root: Option<&Path>,
+    wait: Option<Duration>,
+    dry_run: bool,
+    herdr: &mut impl Herdr,
+) -> Result<(), RenameError> {
+    let deadline = wait.map(|d| Instant::now() + d);
+    loop {
+        // Fail closed: a source that cannot be read never reads as idle.
+        let running = find_running_lanes(config, state_dir, project_name, project_root, herdr)?;
+        if running.is_empty() {
+            return Ok(());
+        }
+        if dry_run {
+            return Err(RenameError::Refused(format!(
+                "cannot rename project {project_name:?}: running lane(s) detected: {} (retry with --wait <dur>)",
+                running.join(", ")
+            )));
+        }
+        match deadline {
+            Some(end) if Instant::now() < end => {
+                let remaining = end.saturating_duration_since(Instant::now());
+                thread::sleep(POLL_INTERVAL.min(remaining));
+            }
+            Some(_) => {
+                return Err(RenameError::Refused(format!(
+                    "timed out waiting for running lane(s) of {project_name:?} to finish: {}",
+                    running.join(", ")
+                )));
+            }
+            None => {
+                return Err(RenameError::Refused(format!(
+                    "cannot rename project {project_name:?}: running lane(s) detected: {} (retry with --wait <dur>)",
+                    running.join(", ")
+                )));
+            }
+        }
+    }
+}
+
+/// Detect any running or in-flight worker lane for `project_name`.
+///
+/// Checks three sources:
+/// 1. Project routing log + status files (`mv_state::tasks::sweep_tasks`):
+///    any task that is neither recorded nor has a terminal status file.
+/// 2. Live Herdr worker agents (`herdr agent list`, excluding Nexus sessions):
+///    any worker attributed to `project_name` whose status is not settled or
+///    whose task is not terminal.
+/// 3. Live heavy-slot tickets (`heavy_store::snapshot`) naming `project_name`.
+///
+/// Fails closed: a Herdr transport failure, a nonzero or protocol-error
+/// reply, a payload without a `result.agents` array, or an unreadable heavy
+/// slot directory is an error, never "no lanes running" — the rename
+/// promises to refuse while lanes run, so an unknown answer refuses too.
+pub fn find_running_lanes(
+    config: &Config,
+    state_dir: &Path,
+    project_name: &str,
+    project_root: Option<&Path>,
+    herdr: &mut impl Herdr,
+) -> Result<Vec<String>, RenameError> {
+    let mut running = Vec::new();
+    let mut terminal_panes = std::collections::HashSet::new();
+    let mut terminal_agents = std::collections::HashSet::new();
+    let mut reported_tasks = std::collections::HashSet::new();
+
+    if let Some(root) = project_root {
+        if root.exists() {
+            for task in tasks::sweep_tasks(root) {
+                let is_terminal = task.recorded || task.file_status.is_some();
+                if is_terminal {
+                    if let Some(pane) = task.pane {
+                        terminal_panes.insert(pane);
+                    }
+                    if let Some(agent) = task.agent {
+                        terminal_agents.insert(agent);
+                    }
+                } else {
+                    reported_tasks.insert(task.task_id.clone());
+                    let detail = match &task.pane {
+                        Some(pane) => format!("task {} (pane {pane})", task.task_id),
+                        None => format!("task {} (no terminal status)", task.task_id),
+                    };
+                    running.push(detail);
+                }
+            }
+        }
+    }
+
+    let unavailable = |detail: String| {
+        RenameError::Refused(format!(
+            "cannot verify that project {project_name:?} has no running lanes: {detail}; refusing rename"
+        ))
+    };
+    {
+        let result = herdr
+            .call(&argv::agent_list(), LISTING_TIMEOUT)
+            .map_err(|e| unavailable(format!("`herdr agent list` failed: {e}")))?;
+        if !result.ok() {
+            return Err(unavailable(format!(
+                "`herdr agent list` returned exit {}: {}",
+                result.returncode,
+                result.message()
+            )));
+        }
+        let agents = result
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("result"))
+            .and_then(|r| r.get("agents"))
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                unavailable("`herdr agent list` reply has no result.agents array".to_string())
+            })?;
+        {
+            let canonical_wt_root = project_root
+                .and_then(|r| fs::canonicalize(r).ok())
+                .map(|r| r.join(".multiverse").join("worktrees"));
+            for agent in &agents {
+                let name = agent
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let pane_id = agent
+                    .get("pane_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let status = agent
+                    .get("agent_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let cwd = agent
+                    .get("foreground_cwd")
+                    .or_else(|| agent.get("cwd"))
+                    .and_then(Value::as_str);
+
+                if is_nexus_agent(config, project_name, name) {
+                    continue;
+                }
+                let in_project_worktree = canonical_wt_root.as_ref().is_some_and(|wt_root| {
+                    cwd.and_then(|c| fs::canonicalize(c).ok())
+                        .is_some_and(|c| c.starts_with(wt_root))
+                });
+                let named_worker = is_project_worker_name(config, project_name, name);
+                if !in_project_worktree && !named_worker {
+                    continue;
+                }
+
+                let settled_status = matches!(status, "idle" | "done");
+                let known_terminal =
+                    terminal_panes.contains(pane_id) || terminal_agents.contains(name);
+                if settled_status && known_terminal {
+                    continue;
+                }
+                let label = if name.is_empty() { pane_id } else { name };
+                let entry = format!("agent {label} ({status})");
+                if !running
+                    .iter()
+                    .any(|r| r.contains(pane_id) && !pane_id.is_empty())
+                {
+                    running.push(entry);
+                }
+            }
+        }
+    }
+
+    let snap = heavy_store::snapshot(state_dir)
+        .map_err(|e| unavailable(format!("cannot read heavy-slot state: {e}")))?;
+    {
+        for pool in snap.pools {
+            let tickets = pool
+                .holders
+                .into_iter()
+                .map(|h| h.ticket)
+                .chain(pool.waiting.into_iter().map(|w| w.ticket));
+            for record in tickets {
+                if record.project.as_deref() == Some(project_name) {
+                    let id = record.task_id.unwrap_or(record.request_id);
+                    if !reported_tasks.contains(&id) {
+                        running.push(format!("heavy-slot job {id} (pool {})", pool.pool));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(running)
+}
+
+fn is_nexus_agent(config: &Config, project_name: &str, agent_name: &str) -> bool {
+    if agent_name == project_name {
+        return true;
+    }
+    let Some(project) = config.projects.get(project_name) else {
+        return false;
+    };
+    let short = project.short.as_deref().unwrap_or("");
+    config
+        .nexus_account(project_name)
+        .into_iter()
+        .any(|account| {
+            [
+                super::nexus_agent_name(project_name, &account.short, short),
+                super::nexus_legacy_agent_name(project_name, &account.short, short),
+            ]
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|candidate| candidate == agent_name)
+        })
+}
+
+fn is_project_worker_name(config: &Config, project_name: &str, agent_name: &str) -> bool {
+    if agent_name.is_empty() {
+        return false;
+    }
+    let Some(project) = config.projects.get(project_name) else {
+        return false;
+    };
+    let short = project.short.as_deref().unwrap_or("");
+    for (role, accounts) in &project.chains {
+        if *role == Role::Nexus {
+            continue;
+        }
+        let role_codes = [
+            &role.config_key()[..role.config_key().len().min(4)],
+            &role.legacy_config_key()[..role.legacy_config_key().len().min(4)],
+        ];
+        for account_name in accounts {
+            let Some(account) = config.accounts.get(account_name) else {
+                continue;
+            };
+            for role_code in role_codes {
+                if let Ok(base) =
+                    naming::agent_name(project_name, role_code, None, &account.short, short)
+                {
+                    if agent_name == base
+                        || agent_name
+                            .strip_prefix(&base)
+                            .and_then(|s| s.strip_prefix('-'))
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_plan(
+    canonical_config: &Path,
+    config: &Config,
+    request: &RenameRequest,
+    herdr: &mut impl Herdr,
+) -> Result<RenamePlan, RenameError> {
+    let old = request.old_name.as_str();
+    let new = request.new_name.as_str();
+    let mut plan_lines = Vec::new();
+
+    // Optional repo move + worktree discovery.
+    let (repo_move, old_canonical_root, new_canonical_root) =
+        if let Some(raw_target) = &request.new_path {
+            let old_raw = config.projects[old].path.value().expect("validated above");
+            let from = fs::canonicalize(old_raw)
+                .map_err(|e| RenameError::Refused(format!("cannot resolve {old_raw:?}: {e}")))?;
+            let to = resolve_new_dir(raw_target)?;
+            let worktrees = discover_worktrees(&from, &to)?;
+            plan_lines.push(format!(
+                "move repo: {} -> {} ({} registered worktree(s) to repair)",
+                from.display(),
+                to.display(),
+                worktrees.len()
+            ));
+            (
+                Some(RepoMove {
+                    from: from.clone(),
+                    to: to.clone(),
+                    worktrees,
+                }),
+                Some(from),
+                Some(to),
+            )
+        } else {
+            let existing = config.projects[old]
+                .path
+                .value()
+                .map(|raw| fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw)));
+            (None, existing, None)
+        };
+
+    // 1. config.toml update.
+    let config_text = fs::read_to_string(canonical_config).map_err(|e| {
+        RenameError::Refused(format!(
+            "could not read {}: {e}",
+            canonical_config.display()
+        ))
+    })?;
+    let mut doc: DocumentMut = config_text.parse().map_err(|e| {
+        RenameError::Config(format!(
+            "could not parse {}: {e}",
+            canonical_config.display()
+        ))
+    })?;
+    let new_path_str = new_canonical_root
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let config_changes = edit::rename_project(&mut doc, old, new, new_path_str.as_deref())
+        .map_err(|e| RenameError::Config(e.to_string()))?;
+    let new_config_text = doc.to_string();
+    // Validate edited config before touching anything!
+    load::load_config_str(&new_config_text, canonical_config).map_err(|e| {
+        RenameError::Config(format!(
+            "refusing rename: edited config would not reload cleanly: {e}"
+        ))
+    })?;
+    plan_lines.extend(config_changes);
+    let config_update = FileUpdate {
+        label: "config.toml".to_string(),
+        path: canonical_config.to_path_buf(),
+        new_bytes: new_config_text.into_bytes(),
+        original_mode: read_file_mode(canonical_config),
+    };
+
+    // 2. Fleet state files.
+    let mut state_updates = Vec::new();
+
+    // 2a. grant-state.json
+    let grant_path = grant_store::store_path(&request.state_dir);
+    if grant_path.is_file() {
+        let mut grants = grant_store::load_snapshot(&request.state_dir)
+            .map_err(|e| RenameError::Refused(format!("cannot load grant-state.json: {e}")))?;
+        let count = grant_store::rename_project_in_state(&mut grants, old, new);
+        if count > 0 {
+            let bytes = grant_store::serialize_state(&grants).map_err(|e| {
+                RenameError::Refused(format!("cannot serialize grant-state.json: {e}"))
+            })?;
+            plan_lines.push(format!(
+                "rewrite {}: update {count} grant(s) ({old} -> {new})",
+                grant_path.display()
+            ));
+            state_updates.push(FileUpdate {
+                label: "grant-state.json".to_string(),
+                original_mode: read_file_mode(&grant_path),
+                path: grant_path,
+                new_bytes: bytes,
+            });
+        }
+    }
+
+    // 2b. fleet notify-state.json — raw JSON, so unmodelled keys survive.
+    let notify_state_path = request.state_dir.join("notify-state.json");
+    if let Some(text) = read_optional_text(&notify_state_path)? {
+        let renamed = notify::rename_project_in_state_text(&text, old, new).map_err(|e| {
+            RenameError::Refused(format!(
+                "cannot rewrite {}: {e}",
+                notify_state_path.display()
+            ))
+        })?;
+        if let Some(bytes) = renamed {
+            plan_lines.push(format!(
+                "rewrite {}: rename rate-limit key {old} -> {new}",
+                notify_state_path.display()
+            ));
+            state_updates.push(FileUpdate {
+                label: "notify-state.json".to_string(),
+                original_mode: read_file_mode(&notify_state_path),
+                path: notify_state_path,
+                new_bytes: bytes,
+            });
+        }
+    }
+
+    // 2c. fleet notify-outbox.jsonl — line by line; untouched lines stay
+    // byte-identical, and an unparseable row naming the project refuses.
+    let outbox_path = request.state_dir.join("notify-outbox.jsonl");
+    if let Some(text) = read_optional_text(&outbox_path)? {
+        let renamed = notify::rename_project_in_outbox_text(
+            &text,
+            old,
+            new,
+            old_canonical_root.as_deref(),
+            new_canonical_root.as_deref(),
+        )
+        .map_err(|e| {
+            RenameError::Refused(format!("cannot rewrite {}: {e}", outbox_path.display()))
+        })?;
+        if let Some((bytes, count)) = renamed {
+            plan_lines.push(format!(
+                "rewrite {}: update {count} queued notification(s) ({old} -> {new})",
+                outbox_path.display()
+            ));
+            state_updates.push(FileUpdate {
+                label: "notify-outbox.jsonl".to_string(),
+                original_mode: read_file_mode(&outbox_path),
+                path: outbox_path,
+                new_bytes: bytes,
+            });
+        }
+    }
+
+    // 2d. hub <hub>/.multiverse/notify-state.json (picker episodes). Pure
+    // read: a corrupt table is left exactly as it is (never quarantined
+    // here) — it holds nothing this rename could carry over, and the next
+    // sweep recovers it under its own lock.
+    if let Some(hub) = hub_root(config) {
+        let ep_path = notify_episodes::state_path(&hub);
+        match fs::read_to_string(&ep_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => plan_lines.push(format!(
+                "leave untouched: {} is unreadable ({e}); no picker episodes renamed",
+                ep_path.display()
+            )),
+            Ok(text) => match notify_episodes::rename_project_in_table_text(&text, old, new) {
+                Ok(None) => {}
+                Ok(Some((bytes, count))) => {
+                    plan_lines.push(format!(
+                        "rewrite {}: rename {count} picker episode(s) ({old} -> {new})",
+                        ep_path.display()
+                    ));
+                    state_updates.push(FileUpdate {
+                        label: "hub-notify-episodes.json".to_string(),
+                        original_mode: read_file_mode(&ep_path),
+                        path: ep_path,
+                        new_bytes: bytes,
+                    });
+                }
+                Err(
+                    e @ (notify_episodes::EpisodeRenameError::Collision(_)
+                    | notify_episodes::EpisodeRenameError::UnsafeSpan(_)),
+                ) => {
+                    return Err(RenameError::Refused(format!(
+                        "cannot rewrite {}: {e}",
+                        ep_path.display()
+                    )));
+                }
+                Err(e) => plan_lines.push(format!(
+                    "leave untouched: {} is not a valid episode table ({e}); no picker episodes renamed",
+                    ep_path.display()
+                )),
+            },
+        }
+    }
+
+    // 2e. breaker-state.json (only when `--path` moves the repo directory).
+    // Parsed strictly (the store's own loader fails open to an empty map);
+    // entries keep unknown fields through `BreakerEntry::extra`.
+    if let (Some(old_root), Some(new_root)) = (&old_canonical_root, &new_canonical_root) {
+        let breaker_path = breaker_store::store_path(&request.state_dir);
+        if let Some(text) = read_optional_text(&breaker_path)? {
+            match serde_json::from_str::<breaker_store::BreakerMap>(&text) {
+                Err(e) => plan_lines.push(format!(
+                    "leave untouched: {} is not valid breaker state ({e}); no paths rewritten",
+                    breaker_path.display()
+                )),
+                Ok(mut map) => {
+                    let count = breaker_store::rewrite_project_paths(&mut map, old_root, new_root);
+                    if count > 0 {
+                        let bytes = breaker_store::serialize_breaker_map(&map);
+                        plan_lines.push(format!(
+                            "rewrite {}: update {count} path reference(s) ({} -> {})",
+                            breaker_path.display(),
+                            old_root.display(),
+                            new_root.display()
+                        ));
+                        state_updates.push(FileUpdate {
+                            label: "breaker-state.json".to_string(),
+                            original_mode: read_file_mode(&breaker_path),
+                            path: breaker_path,
+                            new_bytes: bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2f. lifecycle/upgrade-resume.json
+    let manifest_path = lifecycle::manifest_path(&request.state_dir);
+    if manifest_path.is_file() {
+        if let Some(mut manifest) = lifecycle::load(&request.state_dir)
+            .map_err(|e| RenameError::Refused(format!("cannot load lifecycle manifest: {e}")))?
+        {
+            if lifecycle::rename_project_in_manifest(
+                &mut manifest,
+                old,
+                new,
+                new_canonical_root.as_deref(),
+            ) {
+                let bytes =
+                    lifecycle::serialize_manifest(&request.state_dir, &manifest).map_err(|e| {
+                        RenameError::Refused(format!("cannot serialize lifecycle manifest: {e}"))
+                    })?;
+                plan_lines.push(format!(
+                    "rewrite {}: update project snapshot ({old} -> {new}, previous_names += {old})",
+                    manifest_path.display()
+                ));
+                state_updates.push(FileUpdate {
+                    label: "upgrade-resume.json".to_string(),
+                    original_mode: read_file_mode(&manifest_path),
+                    path: manifest_path,
+                    new_bytes: bytes,
+                });
+            }
+        }
+    }
+
+    // 2g. <project>/.multiverse/upgrade-recovery.json — the seed's private
+    // copy of this project's manifest entry. Written at its pre-move
+    // location; a `--path` move then carries it along with the repo.
+    if let Some(root) = &old_canonical_root {
+        let sidecar = root.join(crate::nexus_seed::UPGRADE_RECOVERY_FILE);
+        if fs::symlink_metadata(&sidecar).is_ok_and(|m| !m.file_type().is_file()) {
+            return Err(RenameError::Refused(format!(
+                "refusing non-regular upgrade recovery file {}",
+                sidecar.display()
+            )));
+        }
+        if let Some(text) = read_optional_text(&sidecar)? {
+            match serde_json::from_str::<lifecycle::ProjectSnapshot>(&text) {
+                Err(e) => plan_lines.push(format!(
+                    "leave untouched: {} is not a valid recovery snapshot ({e})",
+                    sidecar.display()
+                )),
+                Ok(mut snapshot) => {
+                    if lifecycle::rename_project_in_snapshot(
+                        &mut snapshot,
+                        old,
+                        new,
+                        new_canonical_root.as_deref(),
+                    ) {
+                        // Same bytes `nexus_seed::persist_upgrade_recovery` writes.
+                        let bytes = serde_json::to_vec_pretty(&snapshot).map_err(|e| {
+                            RenameError::Refused(format!(
+                                "cannot serialize {}: {e}",
+                                sidecar.display()
+                            ))
+                        })?;
+                        plan_lines.push(format!(
+                            "rewrite {}: update recovery snapshot ({old} -> {new}, previous_names += {old})",
+                            sidecar.display()
+                        ));
+                        state_updates.push(FileUpdate {
+                            label: "upgrade-recovery.json".to_string(),
+                            original_mode: read_file_mode(&sidecar),
+                            path: sidecar,
+                            new_bytes: bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Standing directives move (<directives_root>/<old>.md -> <new>.md).
+    let dir_root = directives::directives_root(&request.state_dir);
+    let old_directive = directives::directives_path(&dir_root, old)
+        .map_err(|e| RenameError::Refused(e.to_string()))?;
+    let new_directive = directives::directives_path(&dir_root, new)
+        .map_err(|e| RenameError::Refused(e.to_string()))?;
+    let directive_move = if old_directive.is_file() {
+        plan_lines.push(format!(
+            "move directive: {} -> {}",
+            old_directive.display(),
+            new_directive.display()
+        ));
+        Some(DirectiveMove {
+            from: old_directive,
+            to: new_directive,
+        })
+    } else {
+        None
+    };
+
+    // 4. Herdr workspace label check.
+    let workspace_rename = match FleetState::fetch(herdr, false) {
+        Ok(fleet) => fleet.workspace_id_by_label(old).map(|workspace_id| {
+            plan_lines.push(format!(
+                "herdr workspace rename: {workspace_id} ({old} -> {new})"
+            ));
+            WorkspaceRename {
+                workspace_id,
+                old_label: old.to_string(),
+                new_label: new.to_string(),
+            }
+        }),
+        Err(_) => None,
+    };
+
+    plan_lines.push(format!(
+        "leave untouched: append-only .multiverse/routing.log and cursors (resolved via previous_names = [\"{old}\"])"
+    ));
+
+    Ok(RenamePlan {
+        config_update,
+        state_updates,
+        directive_move,
+        repo_move,
+        workspace_rename,
+        plan_lines,
+    })
+}
+
+/// Inventory every registered linked worktree before anything is backed up.
+/// Each `.git/worktrees/<id>` admin entry must be a real directory with a
+/// regular `gitdir` file naming the checkout's `.git` pointer (absolute, or
+/// relative to the admin entry as `worktree.useRelativePaths` writes it);
+/// anything else refuses the rename instead of being skipped, so backup and
+/// rollback cover every pointer `git worktree repair` could rewrite. A
+/// checkout whose directory is gone (prunable) is recorded and left alone.
+fn discover_worktrees(
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<Vec<WorktreeRecord>, RenameError> {
+    let wt_admin_dir = old_root.join(".git").join("worktrees");
+    if !wt_admin_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let refuse = |detail: String| {
+        RenameError::Refused(format!(
+            "cannot move repo with an unrecognised worktree registration: {detail}"
+        ))
+    };
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&wt_admin_dir).map_err(|e| {
+        RenameError::Refused(format!("could not read {}: {e}", wt_admin_dir.display()))
+    })? {
+        let entry = entry.map_err(|e| {
+            RenameError::Refused(format!("could not read {}: {e}", wt_admin_dir.display()))
+        })?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .expect("read_dir entries have a file name")
+            .to_os_string();
+        let is_dir = fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_dir());
+        if !is_dir {
+            return Err(refuse(format!("{} is not a directory", entry.display())));
+        }
+        let gitdir_file = entry.join("gitdir");
+        let is_regular = fs::symlink_metadata(&gitdir_file).is_ok_and(|m| m.file_type().is_file());
+        if !is_regular {
+            return Err(refuse(format!(
+                "{} is missing or not a regular file",
+                gitdir_file.display()
+            )));
+        }
+        let raw = fs::read_to_string(&gitdir_file).map_err(|e| {
+            RenameError::Refused(format!("could not read {}: {e}", gitdir_file.display()))
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(refuse(format!("{} is empty", gitdir_file.display())));
+        }
+        let pointer = Path::new(trimmed);
+        let wt_git_file = if pointer.is_absolute() {
+            pointer.to_path_buf()
+        } else {
+            entry.join(pointer)
+        };
+        let Some(wt_dir) = wt_git_file.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(refuse(format!(
+                "{} names no worktree directory",
+                gitdir_file.display()
+            )));
+        };
+        if let Ok(meta) = fs::symlink_metadata(&wt_git_file) {
+            if !meta.file_type().is_file() {
+                return Err(refuse(format!(
+                    "{} is not a regular `.git` pointer file",
+                    wt_git_file.display()
+                )));
+            }
+        }
+        let canonical_wt_dir = fs::canonicalize(wt_dir).unwrap_or_else(|_| wt_dir.to_path_buf());
+        let post_move_wt_dir = match canonical_wt_dir.strip_prefix(old_root) {
+            Ok(rel) => new_root.join(rel),
+            Err(_) => canonical_wt_dir.clone(),
+        };
+        out.push(WorktreeRecord {
+            admin_gitdir_rel: PathBuf::from(".git")
+                .join("worktrees")
+                .join(name)
+                .join("gitdir"),
+            post_move_wt_dir,
+            pre_move_wt_git_file: canonical_wt_dir.join(".git"),
+        });
+    }
+    Ok(out)
+}
+
+fn create_backup(
+    state_dir: &Path,
+    old_name: &str,
+    new_name: &str,
+    plan: &RenamePlan,
+) -> Result<(PathBuf, Vec<BackedUpFile>, Vec<BackedUpFile>), RenameError> {
+    let backups_root = state_dir.join("backups");
+    fs::create_dir_all(&backups_root).map_err(|e| {
+        RenameError::Refused(format!(
+            "could not create backup root {}: {e}",
+            backups_root.display()
+        ))
+    })?;
+    let _ = fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700));
+
+    let now = mv_core::time::now_utc();
+    let stamp = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+    );
+    let base_name = format!("rename-{old_name}-to-{new_name}-{stamp}");
+    let mut backup_dir = backups_root.join(&base_name);
+    let mut suffix = 1u32;
+    while backup_dir.exists() {
+        backup_dir = backups_root.join(format!("{base_name}-{suffix}"));
+        suffix += 1;
+    }
+    fs::create_dir_all(&backup_dir).map_err(|e| {
+        RenameError::Refused(format!(
+            "could not create backup dir {}: {e}",
+            backup_dir.display()
+        ))
+    })?;
+    let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
+
+    let mut backed_up = Vec::new();
+    let mut manifest_entries = BTreeMap::new();
+    let mut seq = 0usize;
+
+    let mut backup_one =
+        |label: &str, src: &Path, mode: Option<u32>| -> Result<BackedUpFile, RenameError> {
+            seq += 1;
+            let bytes = fs::read(src).map_err(|e| {
+                RenameError::Refused(format!("could not read {} for backup: {e}", src.display()))
+            })?;
+            let file_name = format!("{seq:02}-{label}");
+            let dst = backup_dir.join(&file_name);
+            write_atomic(&dst, &bytes).map_err(|e| {
+                RenameError::Refused(format!(
+                    "could not write backup file {}: {e}",
+                    dst.display()
+                ))
+            })?;
+            manifest_entries.insert(file_name, src.to_string_lossy().into_owned());
+            Ok(BackedUpFile {
+                original_path: src.to_path_buf(),
+                backup_path: dst,
+                original_mode: mode,
+            })
+        };
+
+    backed_up.push(backup_one(
+        &plan.config_update.label,
+        &plan.config_update.path,
+        plan.config_update.original_mode,
+    )?);
+    for update in &plan.state_updates {
+        backed_up.push(backup_one(
+            &update.label,
+            &update.path,
+            update.original_mode,
+        )?);
+    }
+    if let Some(dir_move) = &plan.directive_move {
+        let mode = read_file_mode(&dir_move.from);
+        backed_up.push(backup_one("directive.md", &dir_move.from, mode)?);
+    }
+
+    // Back up worktree pointer files so rollback restores them byte-identically too.
+    let mut worktree_backups = Vec::new();
+    if let Some(repo_move) = &plan.repo_move {
+        for (idx, wt) in repo_move.worktrees.iter().enumerate() {
+            let admin_file = repo_move.from.join(&wt.admin_gitdir_rel);
+            if admin_file.is_file() {
+                let mode = read_file_mode(&admin_file);
+                worktree_backups.push(backup_one(
+                    &format!("wt-admin-{idx}.gitdir"),
+                    &admin_file,
+                    mode,
+                )?);
+            }
+            if wt.pre_move_wt_git_file.is_file() {
+                let mode = read_file_mode(&wt.pre_move_wt_git_file);
+                worktree_backups.push(backup_one(
+                    &format!("wt-checkout-{idx}.git"),
+                    &wt.pre_move_wt_git_file,
+                    mode,
+                )?);
+            }
+        }
+    }
+
+    let manifest_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "old_name": old_name,
+        "new_name": new_name,
+        "created_at": mv_core::time::format_seconds_utc(now),
+        "files": manifest_entries,
+    }))
+    .expect("backup manifest always serializes");
+    let mut manifest_bytes = manifest_json;
+    manifest_bytes.push(b'\n');
+    write_atomic(&backup_dir.join("manifest.json"), &manifest_bytes)
+        .map_err(|e| RenameError::Refused(format!("could not write backup manifest: {e}")))?;
+    let _ = fsync_dir(&backup_dir);
+
+    Ok((backup_dir, backed_up, worktree_backups))
+}
+
+#[derive(Debug, Default)]
+struct AppliedSteps {
+    written_paths: std::collections::HashSet<PathBuf>,
+    directive_moved: bool,
+    repo_moved: bool,
+    worktrees_repaired: bool,
+}
+
+fn apply_plan(
+    plan: &RenamePlan,
+    fail_at: Option<FailPoint>,
+    applied: &mut AppliedSteps,
+    after_repo_move: &dyn Fn(),
+) -> Result<(), String> {
+    // 1. Write config.toml
+    write_file_preserving_mode(&plan.config_update)?;
+    applied
+        .written_paths
+        .insert(plan.config_update.path.clone());
+    if fail_at == Some(FailPoint::AfterConfigWrite) {
+        return Err("injected failure after config.toml write".to_string());
+    }
+
+    // 2. Write fleet state files
+    for (idx, update) in plan.state_updates.iter().enumerate() {
+        write_file_preserving_mode(update)?;
+        applied.written_paths.insert(update.path.clone());
+        if fail_at == Some(FailPoint::AfterStateWrite(idx)) {
+            return Err(format!("injected failure after {} write", update.label));
+        }
+    }
+
+    // 3. Move standing directives file
+    if let Some(dir_move) = &plan.directive_move {
+        fs::rename(&dir_move.from, &dir_move.to).map_err(|e| {
+            format!(
+                "could not move {} to {}: {e}",
+                dir_move.from.display(),
+                dir_move.to.display()
+            )
+        })?;
+        applied.directive_moved = true;
+        if let Some(parent) = dir_move.to.parent() {
+            let _ = fsync_dir(parent);
+        }
+        if fail_at == Some(FailPoint::AfterDirectiveMove) {
+            return Err("injected failure after directive move".to_string());
+        }
+    }
+
+    // 4. Move repo dir + repair git worktrees
+    if let Some(repo_move) = &plan.repo_move {
+        fs::rename(&repo_move.from, &repo_move.to).map_err(|e| {
+            format!(
+                "could not move repo {} to {}: {e}",
+                repo_move.from.display(),
+                repo_move.to.display()
+            )
+        })?;
+        applied.repo_moved = true;
+        if let Some(parent) = repo_move.to.parent() {
+            let _ = fsync_dir(parent);
+        }
+        after_repo_move();
+        if fail_at == Some(FailPoint::AfterRepoMove) {
+            return Err("injected failure after repo move".to_string());
+        }
+        // Set before git runs: a repair that fails part-way may already have
+        // rewritten some pointer files, and rollback must restore them all.
+        applied.worktrees_repaired = true;
+        if fail_at == Some(FailPoint::DuringWorktreeRepair) {
+            repair_git_worktrees(
+                &repo_move.to,
+                &repo_move.worktrees[..1.min(repo_move.worktrees.len())],
+            )?;
+            return Err("injected failure during git worktree repair".to_string());
+        }
+        repair_git_worktrees(&repo_move.to, &repo_move.worktrees)?;
+        if fail_at == Some(FailPoint::AfterWorktreeRepair) {
+            return Err("injected failure after git worktree repair".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+fn repair_git_worktrees(repo_root: &Path, worktrees: &[WorktreeRecord]) -> Result<(), String> {
+    if worktrees.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).arg("worktree").arg("repair");
+    for wt in worktrees {
+        if wt.post_move_wt_dir.exists() {
+            cmd.arg(&wt.post_move_wt_dir);
+        }
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("could not run `git worktree repair`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "`git worktree repair` failed (exit {:?}): {stderr}",
+            output.status.code()
+        ));
+    }
+    Ok(())
+}
+
+fn rollback(
+    plan: &RenamePlan,
+    backups: &[BackedUpFile],
+    worktree_backups: &[BackedUpFile],
+    applied: &AppliedSteps,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+
+    // Reverse step 4: move repo back if it was moved, then restore worktree pointer files.
+    if applied.repo_moved {
+        if let Some(repo_move) = &plan.repo_move {
+            if fs::symlink_metadata(&repo_move.from).is_ok() {
+                errors.push(format!(
+                    "could not move repo back from {} to {}: the old path exists again",
+                    repo_move.to.display(),
+                    repo_move.from.display()
+                ));
+            } else if let Err(e) = fs::rename(&repo_move.to, &repo_move.from) {
+                errors.push(format!(
+                    "could not move repo back from {} to {}: {e}",
+                    repo_move.to.display(),
+                    repo_move.from.display()
+                ));
+            }
+            if applied.worktrees_repaired {
+                for wb in worktree_backups {
+                    if let Err(e) = restore_backed_up_file(wb) {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // Reverse step 3: move directive back only if it was actually moved.
+    if applied.directive_moved {
+        if let Some(dir_move) = &plan.directive_move {
+            if dir_move.to.exists() && !dir_move.from.exists() {
+                if let Err(e) = fs::rename(&dir_move.to, &dir_move.from) {
+                    errors.push(format!(
+                        "could not move directive back from {} to {}: {e}",
+                        dir_move.to.display(),
+                        dir_move.from.display()
+                    ));
+                }
+            } else if dir_move.to.exists() {
+                let _ = fs::remove_file(&dir_move.to);
+            }
+        }
+    }
+
+    // Reverse steps 2 & 1: restore only files that were actually written.
+    for entry in backups.iter().rev() {
+        if applied.written_paths.contains(&entry.original_path) {
+            if let Err(e) = restore_backed_up_file(entry) {
+                errors.push(e);
+            }
+        }
+    }
+
+    errors
+}
+
+fn restore_backed_up_file(entry: &BackedUpFile) -> Result<(), String> {
+    let bytes = fs::read(&entry.backup_path)
+        .map_err(|e| format!("could not read backup {}: {e}", entry.backup_path.display()))?;
+    write_atomic(&entry.original_path, &bytes)
+        .map_err(|e| format!("could not restore {}: {e}", entry.original_path.display()))?;
+    if let Some(mode) = entry.original_mode {
+        let _ = fs::set_permissions(&entry.original_path, fs::Permissions::from_mode(mode));
+    }
+    Ok(())
+}
+
+fn write_file_preserving_mode(update: &FileUpdate) -> Result<(), String> {
+    write_atomic(&update.path, &update.new_bytes)
+        .map_err(|e| format!("could not write {}: {e}", update.path.display()))?;
+    if let Some(mode) = update.original_mode {
+        let _ = fs::set_permissions(&update.path, fs::Permissions::from_mode(mode));
+    }
+    Ok(())
+}
+
+/// Read a UTF-8 state file, `None` when it does not exist. Any other read
+/// failure refuses the rename rather than planning against unknown bytes.
+fn read_optional_text(path: &Path) -> Result<Option<String>, RenameError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(RenameError::Refused(format!(
+            "cannot read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_file_mode(path: &Path) -> Option<u32> {
+    fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::RunnerError;
+    use mv_herdr::argv::HerdrCommand;
+    use mv_herdr::envelope::CommandResult;
+
+    /// How the fake answers `herdr agent list`.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum AgentList {
+        Ok,
+        TransportError,
+        Nonzero,
+        Malformed,
+    }
+
+    struct FakeHerdr {
+        workspaces: Vec<Value>,
+        agents: Vec<Value>,
+        agent_list: AgentList,
+        fail_rename: bool,
+        renamed: Vec<(String, String)>,
+    }
+
+    impl FakeHerdr {
+        fn empty() -> Self {
+            Self {
+                workspaces: Vec::new(),
+                agents: Vec::new(),
+                agent_list: AgentList::Ok,
+                fail_rename: false,
+                renamed: Vec::new(),
+            }
+        }
+    }
+
+    impl Herdr for FakeHerdr {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let group = command.argv.get(1).map(String::as_str).unwrap_or("");
+            let action = command.argv.get(2).map(String::as_str).unwrap_or("");
+            match (group, action) {
+                ("workspace", "list") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(serde_json::json!({
+                        "result": { "workspaces": self.workspaces }
+                    })),
+                    protocol_error: None,
+                }),
+                ("pane", "list") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(serde_json::json!({ "result": { "panes": [] } })),
+                    protocol_error: None,
+                }),
+                ("agent", "list") => match self.agent_list {
+                    AgentList::TransportError => Err(RunnerError::Io(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "socket unavailable",
+                    ))),
+                    AgentList::Nonzero => Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 1,
+                        stdout: String::new(),
+                        stderr: "server busy".into(),
+                        payload: None,
+                        protocol_error: None,
+                    }),
+                    AgentList::Malformed => Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: Some(serde_json::json!({ "result": { "agents": "nope" } })),
+                        protocol_error: None,
+                    }),
+                    AgentList::Ok => Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: Some(serde_json::json!({ "result": { "agents": self.agents } })),
+                        protocol_error: None,
+                    }),
+                },
+                ("workspace", "rename") => {
+                    if self.fail_rename {
+                        return Ok(CommandResult {
+                            argv: command.argv.clone(),
+                            returncode: 1,
+                            stdout: String::new(),
+                            stderr: "herdr workspace rename refused".into(),
+                            payload: None,
+                            protocol_error: None,
+                        });
+                    }
+                    let id = command.argv.get(3).cloned().unwrap_or_default();
+                    let label = command.argv.get(4).cloned().unwrap_or_default();
+                    self.renamed.push((id, label));
+                    Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    })
+                }
+                _ => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                }),
+            }
+        }
+    }
+
+    fn init_git_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["config", "user.name", "Test"]);
+        fs::write(dir.join("README.md"), "hello\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+    }
+
+    #[test]
+    fn cross_device_check_refuses_different_devices() {
+        let err = check_same_filesystem(1, 2, Path::new("/a"), Path::new("/b")).unwrap_err();
+        assert!(matches!(err, RenameError::Refused(_)));
+        assert!(err.to_string().contains("different filesystems"));
+        assert!(check_same_filesystem(7, 7, Path::new("/a"), Path::new("/b")).is_ok());
+    }
+
+    fn add_worktree(repo: &Path, branch: &str, dir: &Path) {
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "add", "-q", "-b", branch])
+            .arg(dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    /// Bytes and permission bits of every worktree pointer file: each
+    /// `.git/worktrees/*/gitdir` under `repo` plus each linked checkout's
+    /// `.git` file, keyed by path.
+    fn pointer_files(repo: &Path, checkouts: &[&Path]) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+        let mut out = BTreeMap::new();
+        let mut record = |path: PathBuf| {
+            let bytes = fs::read(&path).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            out.insert(path, (bytes, mode));
+        };
+        for entry in fs::read_dir(repo.join(".git/worktrees")).unwrap() {
+            record(entry.unwrap().path().join("gitdir"));
+        }
+        for checkout in checkouts {
+            record(checkout.join(".git"));
+        }
+        record(repo.join(".git/config"));
+        out
+    }
+
+    #[test]
+    fn injected_failure_midway_restores_every_file_byte_identically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        init_git_repo(&repo);
+
+        // One worktree inside the repo (moves with it) and one outside it
+        // (stays put, but its pointers name the repo), so repo move + repair
+        // rollback covers both kinds of pointer.
+        let wt = repo.join(".multiverse/worktrees/lane1");
+        add_worktree(&repo, "multiverse/lane1", &wt);
+        let external = tmp.path().join("external-lane");
+        add_worktree(&repo, "multiverse/external", &external);
+        // A distinctive mode must survive restore too.
+        fs::set_permissions(external.join(".git"), fs::Permissions::from_mode(0o640)).unwrap();
+
+        let config_path = config_dir.join("config.toml");
+        let config_bytes = format!(
+            "# keep comment\n[projects.alpha]\npath = {:?}\n",
+            repo.to_string_lossy()
+        );
+        fs::write(&config_path, &config_bytes).unwrap();
+
+        // Seed grant-state.json and directive.
+        grant_store::with_locked(&state_dir, |g| {
+            g.create(
+                grant_store::NewGrant {
+                    id: "g-1".into(),
+                    project: "alpha".into(),
+                    lanes: 1,
+                    expires_at: mv_core::time::now_utc().unix_timestamp() + 3600,
+                    seat: None,
+                    role: None,
+                    operator: "op".into(),
+                    reason: "test".into(),
+                    card: None,
+                    brief: None,
+                },
+                mv_core::time::now_utc().unix_timestamp(),
+            )
+        })
+        .unwrap();
+        let dir_root = state_dir.join("directives");
+        fs::create_dir_all(&dir_root).unwrap();
+        let old_dir_file = dir_root.join("alpha.md");
+        fs::write(&old_dir_file, "stand fast\n").unwrap();
+
+        let grant_before = fs::read(grant_store::store_path(&state_dir)).unwrap();
+        let config_before = fs::read(&config_path).unwrap();
+        let dir_before = fs::read(&old_dir_file).unwrap();
+        let pointers_before = pointer_files(&repo, &[&wt, &external]);
+        assert_eq!(pointers_before.len(), 5, "{pointers_before:?}");
+
+        let target_repo = tmp.path().join("beta");
+        let req = RenameRequest {
+            config_path: config_path.clone(),
+            state_dir: state_dir.clone(),
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: Some(target_repo.clone()),
+            dry_run: false,
+            wait: None,
+        };
+
+        for fail_point in [
+            FailPoint::AfterConfigWrite,
+            FailPoint::AfterStateWrite(0),
+            FailPoint::AfterDirectiveMove,
+            FailPoint::AfterRepoMove,
+            FailPoint::DuringWorktreeRepair,
+            FailPoint::AfterWorktreeRepair,
+        ] {
+            let mut herdr = FakeHerdr::empty();
+            let err = execute_rename_with_hook(&req, &mut herdr, Some(fail_point)).unwrap_err();
+            assert!(
+                matches!(err, RenameError::Refused(_)),
+                "fail_point {fail_point:?}: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("all changes were rolled back from backup"),
+                "fail_point {fail_point:?}: {err}"
+            );
+            assert_eq!(fs::read(&config_path).unwrap(), config_before);
+            assert_eq!(
+                fs::read(grant_store::store_path(&state_dir)).unwrap(),
+                grant_before
+            );
+            assert_eq!(fs::read(&old_dir_file).unwrap(), dir_before);
+            assert!(!dir_root.join("beta.md").exists());
+            assert!(repo.is_dir(), "fail_point {fail_point:?}");
+            assert!(!target_repo.exists(), "fail_point {fail_point:?}");
+            assert_eq!(
+                pointer_files(&repo, &[&wt, &external]),
+                pointers_before,
+                "fail_point {fail_point:?}: worktree pointers must be byte- and mode-identical"
+            );
+        }
+
+        // Sanity check that the repair failpoints really mutate pointers
+        // before failing: a successful rename rewrites the external
+        // checkout's `.git`, which the assertions above saw restored.
+        let mut herdr = FakeHerdr::empty();
+        execute_rename(&req, &mut herdr).unwrap();
+        assert_ne!(
+            fs::read(external.join(".git")).unwrap(),
+            pointers_before[&external.join(".git")].0
+        );
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&external)
+            .args(["status", "--short"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn unrecognised_worktree_registration_refuses_before_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        init_git_repo(&repo);
+        // Admin entry with no `gitdir` file.
+        fs::create_dir_all(repo.join(".git/worktrees/broken")).unwrap();
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[projects.alpha]\npath = {:?}\n", repo.to_string_lossy()),
+        )
+        .unwrap();
+        let req = RenameRequest {
+            config_path,
+            state_dir: state_dir.clone(),
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: Some(tmp.path().join("beta")),
+            dry_run: false,
+            wait: None,
+        };
+        let err = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+        assert!(err.to_string().contains("unrecognised worktree"), "{err}");
+        assert!(repo.is_dir());
+        assert!(!state_dir.join("backups").exists(), "refused before backup");
+    }
+
+    fn lane_fixture() -> (tempfile::TempDir, RenameRequest) {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[projects.alpha]\npath = {:?}\n", repo.to_string_lossy()),
+        )
+        .unwrap();
+        let req = RenameRequest {
+            config_path,
+            state_dir,
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: None,
+            dry_run: false,
+            wait: None,
+        };
+        (tmp, req)
+    }
+
+    #[test]
+    fn lane_discovery_fails_closed_when_herdr_listing_is_unavailable() {
+        for mode in [
+            AgentList::TransportError,
+            AgentList::Nonzero,
+            AgentList::Malformed,
+        ] {
+            for dry_run in [false, true] {
+                let (_tmp, mut req) = lane_fixture();
+                req.dry_run = dry_run;
+                let config_before = fs::read(&req.config_path).unwrap();
+                let mut herdr = FakeHerdr {
+                    agent_list: mode,
+                    ..FakeHerdr::empty()
+                };
+                let err = execute_rename(&req, &mut herdr).unwrap_err();
+                assert!(
+                    matches!(&err, RenameError::Refused(m) if m.contains("cannot verify")),
+                    "{mode:?}: {err}"
+                );
+                assert_eq!(fs::read(&req.config_path).unwrap(), config_before);
+            }
+        }
+        // Control: the same fixture renames when the listing works.
+        let (_tmp, req) = lane_fixture();
+        execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+    }
+
+    #[test]
+    fn lane_discovery_fails_closed_when_heavy_state_is_unreadable() {
+        let (_tmp, req) = lane_fixture();
+        // `heavy/` exists but is a file, so listing its pools fails.
+        fs::write(heavy_store::heavy_dir(&req.state_dir), "not a directory").unwrap();
+        let config_before = fs::read(&req.config_path).unwrap();
+        let err = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read heavy-slot state"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&req.config_path).unwrap(), config_before);
+    }
+
+    /// Every rewritten store's own writer runs while the rename is paused
+    /// right after planning. Each must either wait for the rename and then
+    /// land on top of the renamed bytes, or (the sweep's non-blocking hub
+    /// lock) skip — never write between plan and apply only to be
+    /// overwritten by the rename's stale replacement bytes.
+    #[test]
+    fn concurrent_store_writers_are_serialized_not_lost() {
+        use std::sync::mpsc;
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        let hub = tmp.path().join("hub");
+        for dir in [&config_dir, &state_dir, &repo, &hub.join(".multiverse")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n\n[projects.alpha]\npath = {:?}\n",
+                hub.to_string_lossy(),
+                repo.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let now = mv_core::time::now_utc();
+        let new_grant = |id: &str, project: &str| grant_store::NewGrant {
+            id: id.into(),
+            project: project.into(),
+            lanes: 1,
+            expires_at: now.unix_timestamp() + 3600,
+            seat: None,
+            role: None,
+            operator: "op".into(),
+            reason: "test".into(),
+            card: None,
+            brief: None,
+        };
+        grant_store::with_locked(&state_dir, |g| {
+            g.create(new_grant("g-alpha", "alpha"), now.unix_timestamp())
+        })
+        .unwrap();
+        fs::write(
+            state_dir.join("notify-state.json"),
+            r#"{"fleet_sends": [], "projects": {"alpha": {"sends": [], "titles": {}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            state_dir.join("notify-outbox.jsonl"),
+            "{\"message\": \"m\", \"priority\": \"default\", \"project\": \"alpha\", \"queued_at\": \"2026-12-06T10:00:00Z\", \"title\": \"t\"}\n",
+        )
+        .unwrap();
+        breaker_store::with_locked(&state_dir, |map| {
+            map.insert("codex:seed".into(), breaker_store::BreakerEntry::default());
+        })
+        .unwrap();
+        let stamp = mv_core::time::format_seconds_utc(now);
+        fs::write(
+            notify_episodes::state_path(&hub),
+            format!("{{\"picker_blocked|alpha|q\": {{\"first_seen\": \"{stamp}\", \"alerted\": false}}}}"),
+        )
+        .unwrap();
+
+        let req = RenameRequest {
+            config_path,
+            state_dir: state_dir.clone(),
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: None,
+            dry_run: false,
+            wait: None,
+        };
+
+        type Writer = Box<dyn FnOnce() -> String + Send>;
+        let writers: Vec<(&str, Writer)> = vec![
+            ("grant", {
+                let dir = state_dir.clone();
+                Box::new(move || {
+                    let now = mv_core::time::now_utc();
+                    grant_store::with_locked(&dir, |g| {
+                        g.create(
+                            grant_store::NewGrant {
+                                id: "g-gamma".into(),
+                                project: "gamma".into(),
+                                lanes: 1,
+                                expires_at: now.unix_timestamp() + 3600,
+                                seat: None,
+                                role: None,
+                                operator: "op".into(),
+                                reason: "concurrent".into(),
+                                card: None,
+                                brief: None,
+                            },
+                            now.unix_timestamp(),
+                        )
+                    })
+                    .map(|_| "wrote".to_string())
+                    .unwrap_or_else(|e| e.to_string())
+                })
+            }),
+            ("notify-state", {
+                let dir = state_dir.clone();
+                Box::new(move || {
+                    let _guard = notify::lock_rate_state(&dir).unwrap();
+                    let path = dir.join("notify-state.json");
+                    let mut value: Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    value["fleet_sends"] = serde_json::json!(["2026-12-06T11:00:00Z"]);
+                    fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+                    "wrote".to_string()
+                })
+            }),
+            ("outbox", {
+                let outbox = state_dir.join("notify-outbox.jsonl");
+                Box::new(move || {
+                    let record = serde_json::from_value(serde_json::json!({
+                        "project": "gamma",
+                        "title": "concurrent",
+                        "message": "queued during rename",
+                        "priority": "default",
+                        "queued_at": "2026-12-06T11:00:00Z"
+                    }))
+                    .unwrap();
+                    notify::enqueue(&outbox, record)
+                        .map(|_| "wrote".to_string())
+                        .unwrap_or_else(|e| e.to_string())
+                })
+            }),
+            ("breaker", {
+                let dir = state_dir.clone();
+                Box::new(move || {
+                    breaker_store::with_locked(&dir, |map| {
+                        map.insert(
+                            "codex:concurrent".into(),
+                            breaker_store::BreakerEntry::default(),
+                        );
+                    })
+                    .map(|_| "wrote".to_string())
+                    .unwrap_or_else(|e| e.to_string())
+                })
+            }),
+            ("episodes", {
+                let hub = hub.clone();
+                Box::new(move || {
+                    match notify_episodes::report_picker_episode(
+                        &hub,
+                        "gamma",
+                        "q",
+                        mv_core::time::now_utc(),
+                    ) {
+                        Some(_) => "wrote".to_string(),
+                        None => "skipped".to_string(),
+                    }
+                })
+            }),
+            ("lifecycle", {
+                let dir = state_dir.clone();
+                Box::new(move || {
+                    match lifecycle::acquire_lock_with_timeout(&dir, Duration::from_millis(200)) {
+                        Ok(_) => "acquired".to_string(),
+                        Err(_) => "busy".to_string(),
+                    }
+                })
+            }),
+        ];
+
+        let pending = Mutex::new(Some(writers));
+        let spawned = Mutex::new(Vec::new());
+        let early = Mutex::new(Vec::new());
+        let hook = || {
+            let writers = pending.lock().unwrap().take().expect("hook runs once");
+            let mut receivers = Vec::new();
+            for (name, writer) in writers {
+                let (tx, rx) = mpsc::channel();
+                let handle = thread::spawn(move || {
+                    let outcome = writer();
+                    let _ = tx.send(outcome.clone());
+                    outcome
+                });
+                spawned.lock().unwrap().push((name, handle));
+                receivers.push((name, rx));
+            }
+            // Give every writer a chance to finish while the rename is
+            // paused after planning. Under the rename's locks only the
+            // non-blocking ones can.
+            for (name, rx) in receivers {
+                if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(500)) {
+                    early.lock().unwrap().push((name, outcome));
+                }
+            }
+        };
+
+        let outcome = execute_rename_inner(&req, &mut FakeHerdr::empty(), None, &hook, &|| {});
+        let results: BTreeMap<&str, String> = spawned
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(name, handle)| (name, handle.join().unwrap()))
+            .collect();
+        outcome.unwrap();
+        let early = early.into_inner().unwrap();
+
+        // Blocking writers waited for the rename instead of slipping in.
+        for name in ["grant", "notify-state", "outbox", "breaker"] {
+            assert!(
+                !early.iter().any(|(n, _)| *n == name),
+                "{name} wrote between plan and apply: {early:?}"
+            );
+            assert_eq!(results[name], "wrote", "{name}: {results:?}");
+        }
+        assert_eq!(results["lifecycle"], "busy", "lifecycle lock must be held");
+
+        // Both the rename and every writer's own change survive.
+        let grants = grant_store::load(&state_dir).unwrap();
+        assert_eq!(grants.active["g-alpha"].project, "beta");
+        assert_eq!(grants.active["g-gamma"].project, "gamma");
+
+        let state: Value =
+            serde_json::from_slice(&fs::read(state_dir.join("notify-state.json")).unwrap())
+                .unwrap();
+        assert!(state["projects"].get("beta").is_some(), "{state}");
+        assert_eq!(
+            state["fleet_sends"],
+            serde_json::json!(["2026-12-06T11:00:00Z"])
+        );
+
+        let outbox = fs::read_to_string(state_dir.join("notify-outbox.jsonl")).unwrap();
+        assert!(outbox.contains("\"project\": \"beta\""), "{outbox}");
+        assert!(outbox.contains("queued during rename"), "{outbox}");
+
+        let breakers = breaker_store::load(&state_dir);
+        assert!(breakers.contains_key("codex:seed") && breakers.contains_key("codex:concurrent"));
+
+        let episodes: Value =
+            serde_json::from_slice(&fs::read(notify_episodes::state_path(&hub)).unwrap()).unwrap();
+        assert!(
+            episodes.get("picker_blocked|beta|q").is_some(),
+            "{episodes}"
+        );
+        match results["episodes"].as_str() {
+            "skipped" => {}
+            _ => assert!(
+                episodes.get("picker_blocked|gamma|q").is_some(),
+                "episode writer reported a write that the rename overwrote: {episodes}"
+            ),
+        }
+    }
+
+    /// `--dry-run` with a corrupt hub episode table must not quarantine it.
+    #[test]
+    fn dry_run_never_quarantines_a_malformed_hub_episode_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        let hub = tmp.path().join("hub");
+        for dir in [&config_dir, &state_dir, &repo, &hub.join(".multiverse")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n\n[projects.alpha]\npath = {:?}\n",
+                hub.to_string_lossy(),
+                repo.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let ep_path = notify_episodes::state_path(&hub);
+        fs::write(&ep_path, "{\"picker_blocked|alpha|q\": corrupt").unwrap();
+        fs::set_permissions(&ep_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let listing = || {
+            let mut names: Vec<_> = fs::read_dir(hub.join(".multiverse"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let names_before = listing();
+        let meta_before = fs::metadata(&ep_path).unwrap();
+        let bytes_before = fs::read(&ep_path).unwrap();
+
+        let req = RenameRequest {
+            config_path,
+            state_dir,
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: None,
+            dry_run: true,
+            wait: None,
+        };
+        let outcome = execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+        assert!(
+            outcome
+                .plan_lines
+                .iter()
+                .any(|l| l.starts_with("leave untouched:") && l.contains("notify-state.json")),
+            "{:?}",
+            outcome.plan_lines
+        );
+        assert_eq!(listing(), names_before);
+        assert_eq!(fs::read(&ep_path).unwrap(), bytes_before);
+        let meta_after = fs::metadata(&ep_path).unwrap();
+        assert_eq!(
+            meta_after.permissions().mode(),
+            meta_before.permissions().mode()
+        );
+        assert_eq!(
+            meta_after.modified().unwrap(),
+            meta_before.modified().unwrap()
+        );
+    }
+
+    #[test]
+    fn herdr_failure_after_file_changes_warns_without_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[projects.alpha]\npath = {:?}\n", repo.to_string_lossy()),
+        )
+        .unwrap();
+
+        let mut herdr = FakeHerdr {
+            workspaces: vec![serde_json::json!({
+                "workspace_id": "w99",
+                "label": "alpha"
+            })],
+            fail_rename: true,
+            ..FakeHerdr::empty()
+        };
+        let req = RenameRequest {
+            config_path: config_path.clone(),
+            state_dir,
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: None,
+            dry_run: false,
+            wait: None,
+        };
+        let outcome = execute_rename(&req, &mut herdr).unwrap();
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(outcome.warnings[0].contains("w99"));
+        assert!(outcome.backup_dir.is_some());
+        let reloaded = load::load_config(&config_path).unwrap();
+        assert!(reloaded.projects.contains_key("beta"));
+        assert_eq!(reloaded.renamed_to("alpha"), Some("beta"));
+    }
+
+    /// Deterministic race for re-critic finding 1: pause right after `--path`
+    /// moves the repository, attempt a stale `ProjectLog` append from another
+    /// thread while the rename still holds its locks, then inject a later
+    /// `DuringWorktreeRepair` failure. The stale writer must refuse without
+    /// recreating the old root, and rollback must restore the repository and
+    /// every backed-up file byte-identically.
+    #[test]
+    fn stale_mail_append_after_repo_move_does_not_recreate_old_root_or_block_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let repo = tmp.path().join("alpha");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        init_git_repo(&repo);
+
+        let wt = repo.join(".multiverse/worktrees/lane1");
+        add_worktree(&repo, "multiverse/lane1", &wt);
+        let external = tmp.path().join("external-lane");
+        add_worktree(&repo, "multiverse/external", &external);
+        fs::set_permissions(external.join(".git"), fs::Permissions::from_mode(0o640)).unwrap();
+
+        // Seed routing.log and open a stale handle BEFORE the rename moves `repo`.
+        let stale = mv_state::activity::ProjectLog::open("alpha", &repo);
+        mv_state::activity::send_message(
+            &stale,
+            "20000101-fixer-000001",
+            "multiverse",
+            "alpha",
+            "before rename",
+            false,
+            None,
+            true,
+            &|s| s.to_string(),
+        )
+        .unwrap();
+
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "# keep comment\n[projects.alpha]\npath = {:?}\n",
+                repo.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        grant_store::with_locked(&state_dir, |g| {
+            g.create(
+                grant_store::NewGrant {
+                    id: "g-race".into(),
+                    project: "alpha".into(),
+                    lanes: 1,
+                    expires_at: mv_core::time::now_utc().unix_timestamp() + 3600,
+                    seat: None,
+                    role: None,
+                    operator: "op".into(),
+                    reason: "race".into(),
+                    card: None,
+                    brief: None,
+                },
+                mv_core::time::now_utc().unix_timestamp(),
+            )
+        })
+        .unwrap();
+        let dir_root = state_dir.join("directives");
+        fs::create_dir_all(&dir_root).unwrap();
+        let old_dir_file = dir_root.join("alpha.md");
+        fs::write(&old_dir_file, "stand fast\n").unwrap();
+
+        let config_before = fs::read(&config_path).unwrap();
+        let grant_before = fs::read(grant_store::store_path(&state_dir)).unwrap();
+        let dir_before = fs::read(&old_dir_file).unwrap();
+        let routing_before = fs::read(repo.join(".multiverse/routing.log")).unwrap();
+        let pointers_before = pointer_files(&repo, &[&wt, &external]);
+        let repo_meta_before = fs::metadata(&repo).unwrap();
+        let repo_id_before = (repo_meta_before.dev(), repo_meta_before.ino());
+
+        let target_repo = tmp.path().join("beta");
+        let req = RenameRequest {
+            config_path: config_path.clone(),
+            state_dir: state_dir.clone(),
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: Some(target_repo.clone()),
+            dry_run: false,
+            wait: None,
+        };
+
+        let stale_holder = std::sync::Mutex::new(Some(stale));
+        let stale_outcome: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let old_root_absent_after_stale = std::sync::atomic::AtomicBool::new(false);
+
+        let after_repo_move = || {
+            assert!(
+                fs::symlink_metadata(&repo).is_err(),
+                "old root must be gone right after repo move"
+            );
+            assert!(target_repo.is_dir(), "moved repo must exist at target path");
+
+            let stale = stale_holder
+                .lock()
+                .unwrap()
+                .take()
+                .expect("after_repo_move runs once");
+            // Run the stale writer on an independent thread (no shared
+            // thread-local HELD_LOCKS with the rename thread).
+            let err = thread::spawn(move || {
+                mv_state::activity::send_message(
+                    &stale,
+                    "20000101-fixer-000002",
+                    "multiverse",
+                    "alpha",
+                    "stale append after move",
+                    false,
+                    None,
+                    true,
+                    &|s| s.to_string(),
+                )
+            })
+            .join()
+            .unwrap()
+            .expect_err("stale append must refuse after repo move");
+
+            *stale_outcome.lock().unwrap() = Some(err.to_string());
+            let absent = fs::symlink_metadata(&repo).is_err();
+            old_root_absent_after_stale.store(absent, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                absent,
+                "stale writer recreated old root {}; rollback would refuse",
+                repo.display()
+            );
+            assert_eq!(
+                fs::read(target_repo.join(".multiverse/routing.log")).unwrap(),
+                routing_before,
+                "stale writer must not append to moved routing.log either"
+            );
+        };
+
+        let err = execute_rename_inner(
+            &req,
+            &mut FakeHerdr::empty(),
+            Some(FailPoint::DuringWorktreeRepair),
+            &|| {},
+            &after_repo_move,
+        )
+        .unwrap_err();
+
+        let stale_msg = stale_outcome
+            .into_inner()
+            .unwrap()
+            .expect("after_repo_move hook must have run");
+        assert!(
+            stale_msg.contains("was moved or replaced"),
+            "unexpected stale error: {stale_msg}"
+        );
+        assert!(old_root_absent_after_stale.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(
+            err.to_string()
+                .contains("all changes were rolled back from backup"),
+            "rollback must succeed cleanly: {err}"
+        );
+        assert!(repo.is_dir());
+        assert!(!target_repo.exists());
+        let repo_meta_after = fs::metadata(&repo).unwrap();
+        assert_eq!(
+            (repo_meta_after.dev(), repo_meta_after.ino()),
+            repo_id_before,
+            "original repo inode must be restored at old path"
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(
+            fs::read(grant_store::store_path(&state_dir)).unwrap(),
+            grant_before
+        );
+        assert_eq!(fs::read(&old_dir_file).unwrap(), dir_before);
+        assert!(!dir_root.join("beta.md").exists());
+        assert_eq!(
+            fs::read(repo.join(".multiverse/routing.log")).unwrap(),
+            routing_before
+        );
+        assert_eq!(
+            pointer_files(&repo, &[&wt, &external]),
+            pointers_before,
+            "worktree pointers must be restored byte- and mode-identically"
+        );
+    }
+}

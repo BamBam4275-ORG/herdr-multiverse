@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.32`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.33`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -40,16 +40,17 @@ What is on this tree today:
 - Seven crates (`mv-core`, `mv-config`, `mv-herdr`, `mv-state`,
   `mv-engine`, `mv-board`, `mv-cli`) and a `multiverse` binary, all with
   real implementations — none of the seven is a module-list stub.
-- Clap parsing for 35 top-level subcommands, exit codes 0/1/2/3, and `--yes`
+- Clap parsing for 37 top-level subcommands, exit codes 0/1/2/3, and `--yes`
   authorization on `dispatch` / `council`.
-- Crate unit/integration tests and verification commands, with current
-  passing counts recorded in [`docs/install.md`](docs/install.md#verification-and-troubleshooting).
+- Crate unit/integration tests and verification commands; see
+  [`docs/install.md`](docs/install.md#verification-and-troubleshooting)
+  for how to run them.
 - A conformance harness under `conformance/` that replays
   identical CLI invocations through this binary and the frozen Python
   reference and diffs exit code, stdout/stderr, and the resulting
   `.multiverse/` files; see the same
   [verification reference](docs/install.md#verification-and-troubleshooting)
-  for the current scenario count and how to run it.
+  for how to run it.
 - `conformance/diff_fuzz.py`, a seeded differential fuzzer: random
   write sequences plus a fixed battery of read probes after each
   write (`board`, `tasks`, `dispatch --dry-run` for Scout / Builder /
@@ -86,14 +87,25 @@ What is on this tree today:
   dialog; see [`docs/install.md`](docs/install.md#actions-and-their-effects)
   for the first-run case.
 - A Herdr client, `fake-herdr`, routing log, task/brief rendering,
-  embedded prompts/skills, Nexus seeds, config loading and validation,
-  comment-preserving config edits, a one-shot role-key config migrator, a
-  fleet halt/sweep maintenance tick, an effective review-policy
-  inspector, a read-only `status --json` fleet feed, and the conformance
-  harness itself.
-
-What is real but short of full Python parity, specifically:
-
+  embedded prompts/skills, Nexus seeds, config loading and validation
+  (including `[accounts.<name>.usage]` provider configs for `file`,
+  `command`, and `http-json` with `auth_env`/`auth_file` and curl-stdin
+  auth in `mv-engine::usage`, refreshed by `status --write`, `sweep --tick`
+  and non-dry-run `dispatch`), comment-preserving config edits, a one-shot role-key config
+  migrator, a fleet halt/sweep maintenance tick, an opt-in host `timer`
+  (`sweep --tick` plus optional `--status-interval-seconds` status writer),
+  operator lane grants (`grant`, including `--card`/`--brief`), an
+  effective review-policy inspector, a versioned `status --json` /
+  `status --write` fleet feed (`fleet.grants`, `blocked[]`, and atomic
+  snapshot at `$HERDR_PLUGIN_STATE_DIR/status/status.json`), and the
+  conformance harness itself.
+- Fleet lifecycle and housekeeping commands: `down` / `up`,
+  `upgrade-prep` (alias `down --for-upgrade`) with a resumable upgrade
+  manifest that bare `up` consumes, `projects rename` (transactional, with
+  an optional `--path` move and `previous_names` aliases), single-seat
+  projects (`add` / `new --seat`), and `heavy run` / `heavy status`, a FIFO
+  slot queue for heavy local or remote build commands configured by
+  `[heavy]` and reported as `status --json`'s `fleet.heavy_slots`.
 - `multiverse start` opens a live Nexus pane through
   `mv-engine::fleet_start`, not a placeholder, and `--reseed` on an
   already-open project now re-points that live session (dialog/blocked
@@ -101,21 +113,22 @@ What is real but short of full Python parity, specifically:
   confirmation) rather than only rewriting the seed file. The
   project-level concurrency lock around check-then-create, the Claude
   deny-list launch wrapper (`mv-engine::trust::claude_orchestrator_launch`),
-  and the dashboard tab (`--dashboard`) are all ported now; the remaining
-  scope cuts are the per-role dispatch-availability table in the seed
-  (rendered empty rather than claiming availability it hasn't checked)
-  and Python's exact agent-naming scheme (seats are named
-  `<project>-nexus` instead); see
-  `crates/mv-cli/src/commands/start.rs`'s own module doc for the
-  complete list.
+  the dashboard tab (`--dashboard`), the seed's per-role
+  dispatch-availability table, and Python's agent-naming budget (with the
+  current `nexu` role code and legacy `orch` matching) are all ported; see
+  `crates/mv-cli/src/commands/start.rs`'s own module doc for details.
+  No Python-parity scope cuts remain for `start`.
+
+What is real but short of full Python parity, specifically:
+
 - `multiverse council --yes` seats a real roster and convenes it through
   `mv-engine::council::convene` against the real Herdr runner, not a
   refusal — a missing `--yes` seats the roster and prints it before
-  refusing, rather than refusing generically. Scope cuts: no live
-  `agent list` probe while seating (a capped seat always reads as full),
-  `accounts prefer` reordering isn't applied to the council chain, and a
-  convened council's per-seat result lines aren't rendered, only the
-  aggregate tally (`crates/mv-cli/src/commands/council.rs`).
+  refusing, rather than refusing generically. Seating reads one live
+  `agent list` for capped seats' open counts, `accounts prefer` reorders
+  the council chain, and a convened council prints per-seat result lines
+  before the tally. Remaining scope cut: no post-start grace-window credit
+  on that open count (`crates/mv-cli/src/commands/council.rs`).
 - `multiverse dispatch --yes` drives the real
   `mv-engine::runner::dispatch` against the real Herdr runner, not a
   refusal; `--dry-run`'s planner (seat selection, breaker state,
@@ -232,10 +245,10 @@ commands are ready for production.
 5. Plugin actions (`multiverse-doctor`, `multiverse-board`,
    `multiverse-start`, and the rest listed in
    [`docs/install.md`](docs/install.md)) invoke the same binary.
-   `multiverse-start` opens a live Nexus pane (see [Status](#status)
-   above for its scope cuts), and `dispatch`/`council` are deliberately
-   absent from the plugin action menu — both spend subscription quota,
-   which a manifest action should never do silently. See
+   `multiverse-start` opens a live Nexus pane, and `dispatch`/`council`
+   are deliberately absent from the plugin action menu — both spend
+   subscription quota, which a manifest action should never do silently.
+   See
    [Status](#status) above for the exact gaps before treating a plugin
    install as a complete port of the Python fleet.
 
@@ -245,16 +258,21 @@ commands are ready for production.
   vendor, the nine roles, chains, model choice, a day-one cheat sheet,
   and a legend for every word the board prints. `multiverse check` links
   its notes to it.
-- [`docs/install.md`](docs/install.md): installing, plugin actions, and
-  troubleshooting.
+- [`docs/cheat-sheet.md`](docs/cheat-sheet.md): the day-one commands and
+  the words `board`, `workers`, `check`, and `status` print.
+- [`docs/install.md`](docs/install.md): installing, plugin actions,
+  upgrades (`upgrade-prep` / `up`), and troubleshooting.
 - [`docs/configuration.md`](docs/configuration.md): file locations,
-  environment variables, roster overrides, and migrations.
+  environment variables, single-seat projects, `[heavy]` slots, roster
+  overrides, and migrations.
 - [`docs/roles.md`](docs/roles.md): the full contract for each role.
 - [`docs/architecture.md`](docs/architecture.md): the crates and how they
   depend on each other.
 - [`docs/migrating-from-python.md`](docs/migrating-from-python.md):
   upgrading from the Python reference.
 - [`docs/parity.md`](docs/parity.md): Python/Rust parity status.
+- [`docs/release/publishing-checklist.md`](docs/release/publishing-checklist.md):
+  how a release is gated, exported, and published.
 
 ## Configuration
 
@@ -300,6 +318,41 @@ place, preserving comments, with a timestamped backup. See
 environment variables, roster overrides, and the migration command.
 Upgrading from the Python reference? See
 [`docs/migrating-from-python.md`](docs/migrating-from-python.md).
+
+### Single-seat projects
+
+A project can run on one seat only, on its own queue, with its own cap on
+that seat:
+
+```toml
+[seats.seat-a]
+max_lanes = 4                 # operator ceiling on seat-a, all projects
+
+[projects.solo-app]
+path = "<<PLACEHOLDER: absolute path to the project root>>"
+seat = "seat-a"               # every role, Nexus and Critic included
+max_lanes = 2                 # own queue (the default once `seat` is set)
+seat_caps = { seat-a = 1 }    # this project's own ceiling on seat-a
+```
+
+`multiverse add <path> --seat seat-a` or `multiverse new <name> --seat
+seat-a` writes the `seat` line for you; an unknown seat exits 2 and writes
+nothing.
+
+Every role for `solo-app` then dispatches to `seat-a` and never falls back
+to another seat; `--prefer` and `accounts prefer` do not move it. When the
+seat is full, dispatch refuses with a message naming the seat and its cap
+(exit 1), or waits under `--wait-for-seat`. Own-queue lanes count against
+the project's `max_lanes`, not the fleet's `max_concurrent`. They still
+count toward the seat's limit across every project. `start`, `up`, and
+the other Nexus commands open the project's Nexus on `seat-a` too, even when
+it is not the interactive seat, and a quota park waits for `seat-a`'s reset
+rather than resuming on a backup seat. A pinned project's
+Critic reviews on the same seat, flagged `single_vendor_review`, unless
+`borrow_critic = true`. `multiverse workers` and `status --json` show the
+counts, and plain `multiverse status` prints each project's seat and
+queue. The full reference is
+[Single-seat projects](docs/configuration.md#single-seat-projects).
 
 ## Roles
 
@@ -367,14 +420,16 @@ shape.
 - Multiverse does not receive or proxy Claude/Codex/Grok API keys. It
   starts the native vendor CLIs, which own their own authentication — but
   it can still inherit environment variables and reach any repository,
-  process, or network resource available to your user.
+  process, or network resource available to your user. Configured
+  `[accounts.<name>.usage]` HTTP providers accept only `auth_env` or
+  owner-only `auth_file` references (never inline secrets) and pass bearer
+  tokens only on `curl`'s stdin, never on argv or in logs.
 - Read-only actions (`multiverse-doctor`, `multiverse-board`, status
   inspection) only inspect config, task records, and pane state.
   Write-capable actions create or update task records, open panes,
   create worktrees, send prompts to vendor CLIs, or run tests/builds —
   see the [Roles](#roles) table for which role does which. `start` opens
-  a real pane; see [Status](#status) for its scope cuts short of full
-  Python parity.
+  a real pane.
 - Council is explicit because it can start several vendor processes at
   once and consume multiple quota pools simultaneously. `dispatch` and
   `council` require `--yes` (or `--dry-run`) before either reaches its
@@ -407,8 +462,9 @@ owns its own authentication.
 Task briefs, results, and status files under each project's `.multiverse/`
 directory, plus any files a dispatched role's write scope names (typically
 an isolated git worktree). See [Security and permissions](#security-and-permissions).
-`dispatch --yes` and `start` both perform these writes for real today,
-each with scope cuts short of full Python parity — see [Status](#status).
+`dispatch --yes` and `start` both perform these writes for real today;
+see [Status](#status) for `dispatch`'s remaining scope cut short of full
+Python parity.
 
 **How do I update/uninstall?**
 Use Herdr's own plugin update/uninstall flow

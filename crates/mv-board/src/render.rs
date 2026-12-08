@@ -21,7 +21,8 @@ use crate::layout::truncate;
 
 pub use crate::columns::{BoardColumn, CardsPerRow, StatusFilter};
 use crate::status_cards::{
-    render_status_cards, GrantsSnapshot, LastCycleEntry, MailEntry, OwedReply, SeatsSnapshot,
+    render_status_cards_with_review, GrantsSnapshot, LastCycleEntry, MailEntry, OwedReply,
+    ReviewEntry, SeatsSnapshot,
 };
 
 /// A bright, dark-terminal-readable 3-entry palette. Red/bright-blue and
@@ -74,6 +75,9 @@ pub struct FleetHealth {
     /// Active operator lane grants for the GRANTS status card, resolved by
     /// the caller; `Unknown` when the grant state could not be read.
     pub grants: GrantsSnapshot,
+    /// Pinned projects' Critic-review policy and borrowed Critics for the
+    /// REVIEW status card; empty (no card) when no project in view has one.
+    pub review: Vec<ReviewEntry>,
 }
 
 /// Inputs for `render`: one project's board.
@@ -122,13 +126,14 @@ fn render_status(health: &FleetHealth, width: usize) -> Vec<String> {
     let Some(seats) = &health.seats else {
         return Vec::new();
     };
-    render_status_cards(
+    render_status_cards_with_review(
         seats,
         &health.owed_replies,
         &health.mail,
         &health.last_cycle,
         &health.accounts,
         &health.grants,
+        &health.review,
         width,
     )
 }
@@ -514,6 +519,7 @@ mod tests {
                 tokens_24h: None,
                 as_of: None,
                 grants: GrantsSnapshot::default(),
+                provider_error: None,
             }],
             accounts_running: None,
             accounts_capacity: None,
@@ -522,6 +528,7 @@ mod tests {
             mail: vec![],
             last_cycle: vec![],
             grants: GrantsSnapshot::default(),
+            review: vec![],
         };
 
         for width in [40usize, 80, 200] {
@@ -794,6 +801,45 @@ mod tests {
     }
 
     #[test]
+    fn render_carries_pinned_project_review_policy_into_the_status_row() {
+        let options = RenderOptions {
+            width: 260,
+            height: None,
+            limit: 10,
+            color: false,
+            cards_per_row: CardsPerRow::Auto,
+            statuses: StatusFilter::all(),
+        };
+        let mut snapshot = BoardSnapshot {
+            project: project("project-a", vec![]),
+            fleet_health: FleetHealth {
+                seats: Some(SeatsSnapshot {
+                    working: Some(0),
+                    live_agents: Some(0),
+                    open_seats: Some(2),
+                    seat_cap: 2,
+                    unrecognized: vec![],
+                }),
+                ..FleetHealth::default()
+            },
+        };
+        let absent = render(&snapshot, &options).join("\n");
+        assert!(!absent.contains("REVIEW"), "{absent}");
+        snapshot.fleet_health.review = vec![ReviewEntry {
+            project: "project-a".into(),
+            seat: Some("seat-a".into()),
+            single_vendor_review: true,
+            borrowed_critics: vec![],
+        }];
+        let pinned = render(&snapshot, &options).join("\n");
+        assert!(pinned.contains("REVIEW"), "{pinned}");
+        assert!(
+            pinned.contains("project-a  seat-a · single-vendor review"),
+            "{pinned}"
+        );
+    }
+
+    #[test]
     fn render_never_emits_the_not_a_lane_diagnostic() {
         let snapshot = BoardSnapshot {
             project: project("alpha", vec![]),
@@ -813,6 +859,7 @@ mod tests {
                     tokens_24h: None,
                     as_of: None,
                     grants: GrantsSnapshot::default(),
+                    provider_error: None,
                 }],
                 accounts_running: None,
                 accounts_capacity: None,
@@ -821,6 +868,7 @@ mod tests {
                 mail: vec![],
                 last_cycle: vec![],
                 grants: GrantsSnapshot::default(),
+                review: vec![],
             },
         };
         let options = RenderOptions {

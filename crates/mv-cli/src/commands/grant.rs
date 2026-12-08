@@ -158,6 +158,9 @@ fn resolve_project(config: &Config, token: &str) -> Result<(String, PathBuf), Fa
     let cwd = std::env::current_dir().ok();
     let project =
         super::backlog::resolve_named_project(config, cwd.as_deref(), token).ok_or_else(|| {
+            if let Some(err) = super::renamed_project_error(config, token) {
+                return err;
+            }
             let mut known: Vec<&str> = config.projects.keys().map(String::as_str).collect();
             known.sort_unstable();
             Failure::Config(format!(
@@ -299,11 +302,11 @@ fn resolve_open_card(project_root: &Path, token: &str) -> Result<String, Failure
     Ok(item.item)
 }
 
-/// `--brief`: a non-empty, single-line path bounded in length. Does not
-/// require the file to exist on disk so repo-relative or pending brief paths
-/// are accepted.
+/// `--brief`: a non-empty, single-line path bounded in length, free of every
+/// C0 control character and DEL. Does not require the file to exist on disk
+/// so repo-relative or pending brief paths are accepted.
 fn normalize_brief(raw: &str) -> Result<String, Failure> {
-    if raw.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+    if raw.chars().any(|c| c.is_ascii_control()) {
         return Err(Failure::Operation(
             "--brief must be a single-line path without control characters".into(),
         ));
@@ -1007,8 +1010,8 @@ fn send_mail(project: &str, root: &Path, id: &str, text: &str) -> MailOutcome {
     }
 }
 
-/// Find the project's live Nexus the way `activity nudge` does (the
-/// interactive seat's naming) and hand it to [`nudge_nexus`].
+/// Find the project's live Nexus the way `activity nudge` does (its Nexus
+/// seat's naming, [`Config::nexus_account`]) and hand it to [`nudge_nexus`].
 fn nudge_live(config: &Config, project: &str, root: &Path, text: &str) -> NudgeOutcome {
     let mut herdr = ProcessHerdr;
     let fleet = match FleetState::fetch(&mut herdr, true) {
@@ -1017,9 +1020,9 @@ fn nudge_live(config: &Config, project: &str, root: &Path, text: &str) -> NudgeO
             return NudgeOutcome::NotTyped(format!("could not reach Herdr: {message}"));
         }
     };
-    let interactive = config.accounts.values().find(|account| account.interactive);
-    let seat = interactive.map(|a| a.short.as_str()).unwrap_or("");
-    let kind = interactive.map(|a| a.kind.as_str()).unwrap_or("");
+    let nexus = config.nexus_account(project);
+    let seat = nexus.map(|a| a.short.as_str()).unwrap_or("");
+    let kind = nexus.map(|a| a.kind.as_str()).unwrap_or("");
     let short = config
         .projects
         .get(project)
@@ -1377,6 +1380,18 @@ mod tests {
                 .code(),
             1
         );
+        // Every C0 control character and DEL is refused, not only NUL/CR/LF,
+        // including one `trim` would otherwise strip from the end.
+        for brief in ["a\tb", "a\u{1b}[31mb", "a\u{7f}b", "docs/job.md\t"] {
+            let err = validate_request(&config, &parse(&["demo", "--brief", brief]).unwrap())
+                .unwrap_err();
+            assert_eq!(err.code(), 1, "{brief:?}");
+            assert_eq!(
+                err.to_string(),
+                "--brief must be a single-line path without control characters",
+                "{brief:?}"
+            );
+        }
     }
 
     // -- store-backed reporting ----------------------------------------

@@ -25,9 +25,30 @@
 #   GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL
 #
 # Optional environment:
-#   MV_PRIVATE_NAMES   inherited by the private-names check below exactly
-#                       as scripts/check-private-names.sh already defines
-#                       it: unset skips that check.
+#   MV_PRIVATE_NAMES        inherited by the private-names check below exactly
+#                           as scripts/check-private-names.sh already defines
+#                           it: unset skips that check.
+#   MV_EXPORT_VERIFY        unset or 'local' (default) runs every check
+#                           locally; 'remote' streams the exported commit over
+#                           ssh to run cargo build, cargo test, and conformance
+#                           (plus gitleaks when an eligible binary is on the
+#                           remote PATH) on a remote host while keeping light
+#                           checks local.
+#   MV_EXPORT_VERIFY_HOST   ssh destination (e.g. build-host); required when
+#                           MV_EXPORT_VERIFY=remote.
+#   MV_EXPORT_VERIFY_DIR    remote base directory (e.g. /srv/verify); required
+#                           when MV_EXPORT_VERIFY=remote. Each run extracts to
+#                           <dir>/<export-id> and removes it afterward.
+#   MV_EXPORT_VERIFY_CARGO_HOME
+#                           optional remote CARGO_HOME override (e.g.
+#                           /var/cache/cargo-home) when MV_EXPORT_VERIFY=remote;
+#                           unset leaves the remote host's own environment and
+#                           cargo config untouched.
+#   MV_EXPORT_VERIFY_TARGET_DIR
+#                           optional remote CARGO_TARGET_DIR override (e.g.
+#                           /var/cache/cargo-target) when MV_EXPORT_VERIFY=remote;
+#                           unset leaves the remote host's own environment and
+#                           cargo config untouched.
 #
 # Exit status: 0 export produced and every check passed, 1 a verification
 # step failed, 2 usage/setup error.
@@ -46,6 +67,74 @@ if [ -z "${GIT_AUTHOR_NAME:-}" ] || [ -z "${GIT_AUTHOR_EMAIL:-}" ] ||
     echo "export-fresh: GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL must all be set" >&2
     exit 2
 fi
+
+VERIFY_MODE=${MV_EXPORT_VERIFY:-}
+REMOTE_HOST=""
+REMOTE_BASE=""
+REMOTE_CARGO_HOME=""
+REMOTE_TARGET_DIR=""
+case "$VERIFY_MODE" in
+    ''|local)
+        VERIFY_MODE=local
+        ;;
+    remote)
+        REMOTE_HOST=${MV_EXPORT_VERIFY_HOST:-}
+        REMOTE_BASE=${MV_EXPORT_VERIFY_DIR:-}
+        REMOTE_CARGO_HOME=${MV_EXPORT_VERIFY_CARGO_HOME:-}
+        REMOTE_TARGET_DIR=${MV_EXPORT_VERIFY_TARGET_DIR:-}
+        if [ -z "$REMOTE_HOST" ] || [ -z "$REMOTE_BASE" ]; then
+            echo "export-fresh: MV_EXPORT_VERIFY=remote requires MV_EXPORT_VERIFY_HOST and MV_EXPORT_VERIFY_DIR" >&2
+            exit 2
+        fi
+        case "$REMOTE_HOST" in
+            *[![:space:]]*) ;;
+            *)
+                echo "export-fresh: MV_EXPORT_VERIFY_HOST must not be blank" >&2
+                exit 2
+                ;;
+        esac
+        case "$REMOTE_BASE" in
+            *[![:space:]]*) ;;
+            *)
+                echo "export-fresh: MV_EXPORT_VERIFY_DIR must not be blank" >&2
+                exit 2
+                ;;
+        esac
+        if [ -n "$REMOTE_CARGO_HOME" ]; then
+            case "$REMOTE_CARGO_HOME" in
+                *[![:space:]]*) ;;
+                *)
+                    echo "export-fresh: MV_EXPORT_VERIFY_CARGO_HOME must not be blank" >&2
+                    exit 2
+                    ;;
+            esac
+        fi
+        if [ -n "$REMOTE_TARGET_DIR" ]; then
+            case "$REMOTE_TARGET_DIR" in
+                *[![:space:]]*) ;;
+                *)
+                    echo "export-fresh: MV_EXPORT_VERIFY_TARGET_DIR must not be blank" >&2
+                    exit 2
+                    ;;
+            esac
+        fi
+        while [ "${REMOTE_BASE%/}" != "$REMOTE_BASE" ]; do
+            REMOTE_BASE=${REMOTE_BASE%/}
+        done
+        if [ -z "$REMOTE_BASE" ]; then
+            echo "export-fresh: MV_EXPORT_VERIFY_DIR must not be '/'" >&2
+            exit 2
+        fi
+        if ! command -v ssh >/dev/null 2>&1; then
+            echo "export-fresh: MV_EXPORT_VERIFY=remote requires ssh on PATH" >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "export-fresh: unsupported MV_EXPORT_VERIFY='$VERIFY_MODE' (expected unset, 'local', or 'remote')" >&2
+        exit 2
+        ;;
+esac
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 PLUGIN_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)
@@ -75,6 +164,66 @@ version_ge() {
     [ "$have_minor" -gt "$want_minor" ] 2>/dev/null && return 0
     [ "$have_minor" -lt "$want_minor" ] 2>/dev/null && return 1
     [ "$have_patch" -ge "$want_patch" ] 2>/dev/null
+}
+
+# Pure POSIX sh single-quoting, no external tools.
+sh_quote() {
+    _sq_in=$1
+    _sq_out="'"
+    while :; do
+        case "$_sq_in" in
+            *"'"*)
+                _sq_out="${_sq_out}${_sq_in%%"'"*}'\\''"
+                _sq_in=${_sq_in#*"'"}
+                ;;
+            *)
+                _sq_out="${_sq_out}${_sq_in}'"
+                break
+                ;;
+        esac
+    done
+    printf '%s' "$_sq_out"
+}
+
+# Pure POSIX sh snippet run inside remote `sh -c` to unset every exported
+# HERDR_* variable without depending on non-POSIX shell extensions or external
+# utilities.
+UNSET_HERDR_SH='for _v in $(export -p | while IFS= read -r _l; do case "$_l" in ("export HERDR_"*) _n=${_l#"export "}; _n=${_n%%=*}; case "$_n" in (*[!A-Za-z0-9_]*) ;; (*) printf "%s\n" "$_n" ;; esac ;; esac; done); do unset "$_v"; done'
+
+REMOTE_ARCHIVE=""
+REMOTE_UPLOADED=0
+REMOTE_WORK=""
+REMOTE_WORK_Q=""
+REMOTE_CARGO_EXPORTS=""
+EXPORT_ID=""
+
+# Returns nonzero when the remote <export-id> directory could not be removed
+# (any nonzero ssh status, including a 255 transport failure). The normal
+# path turns that into a failed "remote cleanup" check; the EXIT trap only
+# runs on an abnormal exit that has already failed, so it stays best-effort.
+cleanup_remote_work() {
+    if [ -n "$REMOTE_ARCHIVE" ]; then
+        rm -f "$REMOTE_ARCHIVE"
+        REMOTE_ARCHIVE=""
+    fi
+    if [ "$REMOTE_UPLOADED" -eq 1 ]; then
+        REMOTE_UPLOADED=0
+        _rm_script="rm -rf -- $REMOTE_WORK_Q"
+        if ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_rm_script")" </dev/null; then
+            :
+        else
+            _rm_status=$?
+            echo "export-fresh: could not remove remote directory $REMOTE_WORK on $REMOTE_HOST (ssh exit $_rm_status)" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+run_remote_step() {
+    _step_cmd=$1
+    _inner="$UNSET_HERDR_SH; ${REMOTE_CARGO_EXPORTS}cd -- $REMOTE_WORK_Q && CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 $_step_cmd"
+    ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_inner")" </dev/null
 }
 
 note "== exporting tracked tree at HEAD =="
@@ -125,25 +274,78 @@ ok "single commit on main ($(git -C "$OUT_DIR" rev-parse --short HEAD))"
 BEFORE_STATUS=$(git -C "$OUT_DIR" status --porcelain --untracked-files=no)
 BEFORE_TREE=$(git -C "$OUT_DIR" rev-parse HEAD^{tree})
 
-note "== cargo build --locked =="
-if (cd "$OUT_DIR" && cargo build --locked); then
-    ok "cargo build --locked"
-else
-    bad "cargo build --locked"
-fi
+if [ "$VERIFY_MODE" = remote ]; then
+    EXPORT_COMMIT=$(git -C "$OUT_DIR" rev-parse --short HEAD)
+    EXPORT_ID="mv-export-${EXPORT_COMMIT}-$$"
+    REMOTE_WORK="$REMOTE_BASE/$EXPORT_ID"
+    REMOTE_WORK_Q=$(sh_quote "$REMOTE_WORK")
+    REMOTE_CARGO_EXPORTS=""
+    if [ -n "$REMOTE_CARGO_HOME" ]; then
+        REMOTE_CARGO_EXPORTS="${REMOTE_CARGO_EXPORTS}export CARGO_HOME=$(sh_quote "$REMOTE_CARGO_HOME"); "
+    fi
+    if [ -n "$REMOTE_TARGET_DIR" ]; then
+        REMOTE_CARGO_EXPORTS="${REMOTE_CARGO_EXPORTS}export CARGO_TARGET_DIR=$(sh_quote "$REMOTE_TARGET_DIR"); "
+    fi
 
-note "== cargo test --workspace --locked =="
-if (cd "$OUT_DIR" && cargo test --workspace --locked); then
-    ok "cargo test --workspace --locked"
-else
-    bad "cargo test --workspace --locked"
-fi
+    REMOTE_ARCHIVE=$(mktemp "${TMPDIR:-/tmp}/multiverse-remote-export.XXXXXX")
+    REMOTE_UPLOADED=0
+    trap 'cleanup_remote_work || :' 0
+    trap 'exit 1' HUP INT TERM
 
-note "== conformance/run_all.py =="
-if (cd "$OUT_DIR" && python3 conformance/run_all.py); then
-    ok "conformance/run_all.py"
+    if ! git -C "$OUT_DIR" archive --output="$REMOTE_ARCHIVE" HEAD; then
+        echo "export-fresh: could not archive export commit for remote verify" >&2
+        exit 1
+    fi
+    REMOTE_UPLOADED=1
+    UNPACK_SCRIPT="rm -rf -- $REMOTE_WORK_Q && mkdir -p -- $REMOTE_WORK_Q && cd -- $REMOTE_WORK_Q && tar -x"
+    if ! ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$UNPACK_SCRIPT")" < "$REMOTE_ARCHIVE"; then
+        echo "export-fresh: could not stream export to $REMOTE_HOST:$REMOTE_WORK" >&2
+        exit 1
+    fi
+    rm -f "$REMOTE_ARCHIVE"
+    REMOTE_ARCHIVE=""
+
+    note "== cargo build --locked =="
+    if run_remote_step "cargo build --locked"; then
+        ok "cargo build --locked"
+    else
+        bad "cargo build --locked"
+    fi
+
+    note "== cargo test --workspace --locked =="
+    if run_remote_step "cargo test --workspace --locked"; then
+        ok "cargo test --workspace --locked"
+    else
+        bad "cargo test --workspace --locked"
+    fi
+
+    note "== conformance/run_all.py =="
+    if run_remote_step "python3 conformance/run_all.py"; then
+        ok "conformance/run_all.py"
+    else
+        bad "conformance/run_all.py"
+    fi
 else
-    bad "conformance/run_all.py"
+    note "== cargo build --locked =="
+    if (cd "$OUT_DIR" && cargo build --locked); then
+        ok "cargo build --locked"
+    else
+        bad "cargo build --locked"
+    fi
+
+    note "== cargo test --workspace --locked =="
+    if (cd "$OUT_DIR" && cargo test --workspace --locked); then
+        ok "cargo test --workspace --locked"
+    else
+        bad "cargo test --workspace --locked"
+    fi
+
+    note "== conformance/run_all.py =="
+    if (cd "$OUT_DIR" && python3 conformance/run_all.py); then
+        ok "conformance/run_all.py"
+    else
+        bad "conformance/run_all.py"
+    fi
 fi
 
 note "== private-names check =="
@@ -158,28 +360,77 @@ note "== gitleaks dir scan =="
 # upstream continuously and will drift ahead of this pin between bumps, so
 # an exact match here reproduces the very failure this pin exists to fix
 # (see 20261115-b-d23447). A minimum still refuses anything older than what
-# .gitleaks.toml has actually been verified against.
+# .gitleaks.toml has actually been verified against. Never fall back to Docker.
 . "$SCRIPT_DIR/gitleaks-version.sh"
-if command -v gitleaks >/dev/null 2>&1; then
-    found_version=$(gitleaks version 2>/dev/null)
-    found_version=${found_version#v}
-    if ! version_ge "$found_version" "$GITLEAKS_VERSION"; then
-        echo "export-fresh: local gitleaks is v${found_version:-unknown}, this export requires >= v$GITLEAKS_VERSION -- install that version or newer (https://github.com/gitleaks/gitleaks/releases) or run with Docker instead." >&2
-        bad "gitleaks dir scan"
-    elif gitleaks dir "$OUT_DIR" --config "$OUT_DIR/.gitleaks.toml" -v; then
-        ok "gitleaks dir scan"
+gitleaks_done=0
+if [ "$VERIFY_MODE" = remote ]; then
+    # The probe always prints exactly one marker line, 'present <version>' or
+    # 'absent', and exits 0. Only that proven answer may fall back to local
+    # gitleaks: any nonzero ssh status (255 is a transport failure) or an
+    # unrecognized reply fails the scan instead of being read as 'absent'.
+    _gl_probe="$UNSET_HERDR_SH; if command -v gitleaks >/dev/null 2>&1; then printf 'present %s\\n' \"\$(gitleaks version 2>/dev/null)\"; else printf 'absent\\n'; fi"
+    if _gl_reply=$(ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_gl_probe")" </dev/null); then
+        _gl_status=0
     else
+        _gl_status=$?
+    fi
+    if [ "$_gl_status" -ne 0 ]; then
+        gitleaks_done=1
+        echo "export-fresh: could not probe for gitleaks on $REMOTE_HOST (ssh exit $_gl_status); not falling back to local gitleaks" >&2
+        bad "gitleaks dir scan"
+    else
+        case "$_gl_reply" in
+            absent)
+                ;;
+            "present "*)
+                remote_gitleaks_version=${_gl_reply#present }
+                remote_gitleaks_version=${remote_gitleaks_version#v}
+                if [ -n "$remote_gitleaks_version" ] && version_ge "$remote_gitleaks_version" "$GITLEAKS_VERSION"; then
+                    gitleaks_done=1
+                    _gl_scan="$UNSET_HERDR_SH; cd -- $REMOTE_WORK_Q && gitleaks dir . --config .gitleaks.toml -v"
+                    if ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_gl_scan")" </dev/null; then
+                        ok "gitleaks dir scan"
+                    else
+                        bad "gitleaks dir scan"
+                    fi
+                else
+                    echo "export-fresh: remote gitleaks on $REMOTE_HOST is v${remote_gitleaks_version:-unknown} (< v$GITLEAKS_VERSION); falling back to local gitleaks" >&2
+                fi
+                ;;
+            *)
+                gitleaks_done=1
+                echo "export-fresh: unrecognized gitleaks probe reply from $REMOTE_HOST; not falling back to local gitleaks" >&2
+                bad "gitleaks dir scan"
+                ;;
+        esac
+    fi
+fi
+if [ "$gitleaks_done" -eq 0 ]; then
+    if command -v gitleaks >/dev/null 2>&1; then
+        found_version=$(gitleaks version 2>/dev/null || true)
+        found_version=${found_version#v}
+        if ! version_ge "$found_version" "$GITLEAKS_VERSION"; then
+            echo "export-fresh: local gitleaks is v${found_version:-unknown}, this export requires >= v$GITLEAKS_VERSION -- install gitleaks >= v$GITLEAKS_VERSION (https://github.com/gitleaks/gitleaks/releases), then retry." >&2
+            bad "gitleaks dir scan"
+        elif gitleaks dir "$OUT_DIR" --config "$OUT_DIR/.gitleaks.toml" -v; then
+            ok "gitleaks dir scan"
+        else
+            bad "gitleaks dir scan"
+        fi
+    else
+        echo "export-fresh: gitleaks is not installed -- install gitleaks >= v$GITLEAKS_VERSION (https://github.com/gitleaks/gitleaks/releases), then retry." >&2
         bad "gitleaks dir scan"
     fi
-elif command -v docker >/dev/null 2>&1; then
-    if docker run --rm -v "$OUT_DIR:/export:ro" "zricethezav/gitleaks:v$GITLEAKS_VERSION" dir /export --config /export/.gitleaks.toml -v; then
-        ok "gitleaks dir scan"
+fi
+
+if [ "$VERIFY_MODE" = remote ]; then
+    note "== remote cleanup =="
+    if cleanup_remote_work; then
+        ok "remote cleanup"
     else
-        bad "gitleaks dir scan"
+        bad "remote cleanup"
     fi
-else
-    echo "export-fresh: gitleaks is not installed and docker is not available -- install gitleaks >= v$GITLEAKS_VERSION (https://github.com/gitleaks/gitleaks/releases) or Docker, then retry." >&2
-    bad "gitleaks dir scan"
+    trap - 0 HUP INT TERM
 fi
 
 note "== tracked tree unchanged by checks =="

@@ -72,14 +72,27 @@ fact.
   `scripts/check-private-names.sh` with no `MV_PRIVATE_NAMES` set, so that
   job is a structural no-op in CI by design — the check only has teeth
   when an operator exports `MV_PRIVATE_NAMES` locally, or when
-  `export-fresh.sh` inherits it (see below).
-- **Secrets** — `export-fresh.sh`'s gitleaks step: if `docker` is on
-  `PATH`, it runs
-  `docker run --rm -v "$OUT_DIR:/export:ro" zricethezav/gitleaks:v8.30.1 dir /export -v`
-  against the exported tree; if Docker is unavailable it prints "docker
-  not available, skipping gitleaks scan" and continues. `scripts/release/README.md`
-  states this plainly: "a successful export with a skipped check does not
-  prove that check passed."
+  `export-fresh.sh` inherits it (see below). Two local wrappers resolve
+  the list for you: the opt-in pre-push hook (`scripts/hooks/pre-push`)
+  and the release gate (`scripts/ci/gate.sh`, section 5) both fall back to
+  `~/.config/multiverse/private-names.txt` when `MV_PRIVATE_NAMES` is
+  unset. The hook prints one skip line when neither exists; the gate
+  refuses to run without a non-empty list, so a gated release can never
+  skip this check.
+- **Secrets** — `export-fresh.sh`'s gitleaks step scans the exported
+  tree with `.gitleaks.toml`. It requires a `gitleaks` binary at or above
+  the version pinned in `scripts/release/gitleaks-version.sh` (`8.30.1`
+  today) and never invokes Docker. In local mode it uses `gitleaks` on the
+  local `PATH`; in remote verification mode it first checks over `ssh` for
+  an eligible `gitleaks` binary on the remote `PATH` (scanning the
+  streamed tree there), falling back to local `gitleaks` only when that
+  probe ran successfully and proved the remote host has none or an older
+  version; an `ssh` failure on the probe (including a `255` transport
+  failure) fails the scan instead. An older or missing `gitleaks` fails
+  the export with an install message rather than skipping the scan. CI's
+  `secrets` job runs the same pinned version over the full git history
+  (`gitleaks git --redact`), and the opt-in pre-push hook scans the
+  commits being pushed.
 - **History** — `export-fresh.sh` never ships any dev-repo commit history.
   It runs `git archive --output=... HEAD` (tracked files at `HEAD` only;
   untracked and gitignored paths can never leak in, by construction of
@@ -101,14 +114,19 @@ fact.
 - **`.github/workflows/ci.yml`** (push to `main`, and every PR): `fmt`
   and `clippy` run on both `ubuntu-latest` and `macos-latest`; `clippy` and
   `rustdoc` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`)
-  run with warnings denied; `test` runs `cargo test --workspace --all-features --locked`
-  on both OSes; `release-build` runs `scripts/build.sh`, then
-  `python3 -B scripts/test_plugin.py` and `python3 -B scripts/release/test_export.py`
-  as release-boundary regressions on every PR, not just at release time;
+  run with warnings denied; `test` runs `cargo test --workspace --all-features --locked --no-fail-fast`
+  on both OSes; `release-build` runs `scripts/build.sh`, then (with
+  `MV_TEST_PLUGIN_REQUIRE_CLI=1` and `MULTIVERSE_TEST_BIN` pointing at the
+  built binary) `python3 -B scripts/test_plugin.py` and
+  `python3 -B scripts/release/test_export.py` as release-boundary
+  regressions on every PR, not just at release time;
   `msrv` builds with `RUSTUP_TOOLCHAIN` pinned to the `rust-version` in
   `Cargo.toml` to catch MSRV drift; `deny` runs `cargo-deny-action`; and
   `private-names` runs `scripts/check-private-names.sh` (a no-op gate in
-  CI, per section 2). GitHub Actions are pinned to full commit SHAs with a
+  CI, per section 2); and `secrets` downloads the gitleaks release pinned
+  in `scripts/release/gitleaks-version.sh`, verifies it against both the
+  pinned SHA-256 and the release's own checksums file, and runs
+  `gitleaks git --redact --config .gitleaks.toml`. GitHub Actions are pinned to full commit SHAs with a
   version comment (e.g. `actions/checkout@<sha> # v7.0.1`), not floating
   tags.
 - **`.github/workflows/conformance.yml`**: `python3 -B -m unittest discover -s conformance -p 'test_*.py'`
@@ -176,21 +194,85 @@ fact.
    `README.md` is still present in `changelog.d/` at `HEAD`, in case this
    step is skipped. No script performs the `[Unreleased]` → dated-version
    move itself; it stays a hand edit.
-2. From the dev repo, with all four `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
-   variables exported, run:
+2. Produce a gate receipt for the merged version-bump commit. On a clean
+   checkout of that commit, run `scripts/ci/gate.sh` with
+   `MV_GATE_KEY_FILE` (a minisign secret key with no group or other
+   permissions), `MV_GATE_RECEIPT_DIR`, `MV_GATE_HOST_ROLE`, and a
+   private-names list (section 2) set. It refuses a dirty or untracked
+   tree, runs `cargo build --workspace --locked`, the `AGENTS.md` required
+   checks, `MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py`,
+   `python3 scripts/release/test_export.py`, and
+   `scripts/check-private-names.sh` in a fixed order, and only if all pass
+   writes `<commit>/receipt.json` and its `.minisig` under the receipt
+   directory. `scripts/ci/verify-gate.sh <commit> [public-key]` checks the
+   signature, schema, check order, any artifact hashes, the receipt's age
+   (`MV_GATE_MAX_AGE_HOURS`, default 72), and how long the run took
+   (`MV_GATE_MAX_RUN_HOURS`, default 24). Its default public key path is
+   `docs/release/keys/gate.pub`, and no key is committed there yet, so
+   pass the public key path as the second argument when you run it by
+   hand.
+3. From the dev repo, with all four `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
+   variables exported (and `MV_GATE_RECEIPT_DIR` still set), run:
 
    ```sh
-   sh scripts/release/sync-public.sh <public-clone> <version>
+   MV_REQUIRE_GATE=1 sh scripts/release/sync-public.sh <public-clone> <version>
    ```
+
+   With `MV_REQUIRE_GATE=1`, `sync-public.sh` refuses to create the
+   release tag unless `verify-gate.sh` accepts a receipt for the source
+   `HEAD`. Without it, the receipt is not checked. `sync-public.sh` (like
+   the pre-push hook) calls `verify-gate.sh` without a key argument, so
+   until a public key is committed at `docs/release/keys/gate.pub`,
+   `MV_REQUIRE_GATE=1` refuses every release with `public key file is
+   missing`. Verify the receipt by hand with the explicit key and run
+   `sync-public.sh` without `MV_REQUIRE_GATE` until then.
 
    (version without a `v` prefix). This refuses if the public clone is
    dirty, not on `main`, behind or diverged from its own `origin/main`, or
-   if a `v<version>` tag already exists there; and it refuses (before any
-   check runs) if both manifest versions in the fresh export don't exactly
-   match `<version>`.
-3. Review the commit and tag `sync-public.sh` created in the public clone
+   if a `v<version>` tag already exists there; and it refuses (after the
+   fresh export's checks pass, before replacing the public clone's tree) if
+   both manifest versions in the fresh export don't exactly match
+   `<version>`.
+
+   When running from a source-only workstation where heavy Rust builds and
+   full test suites must stay off the local machine, opt into remote
+   verification instead of building locally:
+
+   ```sh
+   MV_EXPORT_VERIFY=remote \
+   MV_EXPORT_VERIFY_HOST=build-host \
+   MV_EXPORT_VERIFY_DIR=/srv/verify \
+   sh scripts/release/sync-public.sh <public-clone> <version>
+   ```
+
+   All three `MV_EXPORT_VERIFY`, `MV_EXPORT_VERIFY_HOST`, and
+   `MV_EXPORT_VERIFY_DIR` variables are required in remote mode (missing
+   `HOST` or `DIR` exits `2` before exporting). Optional
+   `MV_EXPORT_VERIFY_CARGO_HOME` (e.g. `/var/cache/cargo-home`) and
+   `MV_EXPORT_VERIFY_TARGET_DIR` (e.g. `/var/cache/cargo-target`) export
+   `CARGO_HOME` and `CARGO_TARGET_DIR` on the remote host only when set;
+   otherwise the remote host's own Cargo environment and config are left
+   untouched (remote commands never create `<MV_EXPORT_VERIFY_DIR>/target`
+   and never unset `CARGO_BUILD_BUILD_DIR`). `export-fresh.sh` streams a
+   `git archive` of the export's single commit over `ssh` into
+   `<MV_EXPORT_VERIFY_DIR>/<export-id>`, runs `cargo build --locked`,
+   `cargo test --workspace --locked`, and `python3 conformance/run_all.py`
+   there with `HERDR_*` unset, `CARGO_BUILD_JOBS=4`, and
+   `RUST_TEST_THREADS=4`, runs `gitleaks` remotely against the streamed
+   tree if an eligible `gitleaks` binary is on the remote `PATH` (falling
+   back to local `gitleaks` only when the `ssh` probe proved the remote
+   binary missing or older, or refusing without ever invoking Docker; a
+   failed probe is `FAIL: gitleaks dir scan`), and removes `<export-id>`
+   afterward as the `remote cleanup` check — a failed removal is
+   `FAIL: remote cleanup` and an overall `FAIL`, naming the directory to
+   remove by hand. The light checks (`changelog.d`
+   fragments, `check-private-names.sh`, and tracked-tree-unchanged) remain
+   local, and `sync-public.sh` does not create or use a local Cargo build
+   cache. Leaving `MV_EXPORT_VERIFY` unset preserves the default local
+   verification flow.
+4. Review the commit and tag `sync-public.sh` created in the public clone
    before publishing anything — it only prepares them locally.
-4. From the public clone, run the printed command yourself:
+5. From the public clone, run the printed command yourself:
 
    ```sh
    git push origin main v<version>
@@ -198,15 +280,15 @@ fact.
 
    Treat this push as the one deliberate, human-run step in the whole
    flow (see section 7) — nothing in this repo runs it automatically.
-5. Tag the dev repo `v<version>-source` so the private history has a
+6. Tag the dev repo `v<version>-source` so the private history has a
    matching marker for exactly what tree was published.
-6. If the project is also distributed as an installable plugin/package,
+7. If the project is also distributed as an installable plugin/package,
    reinstall from the new tag (e.g. `herdr plugin install <owner>/<repo>
    --ref v<version> --yes`), then re-link whatever symlink or `PATH` entry
    points at the installed binary — each install can resolve to a
    different install root — and confirm with the tool's own
    `--version` output.
-7. Pushing the tag triggers `.github/workflows/release.yml` automatically,
+8. Pushing the tag triggers `.github/workflows/release.yml` automatically,
    which builds, attests, and publishes the GitHub Release with assets
    and `SHA256SUMS`.
 
@@ -240,7 +322,7 @@ GitHub repository settings, set by hand, outside of version control.
   and rebase merges are all allowed; "delete branch on merge" is off.
 - **Repository push**: the one release-flow step GitHub itself requires a
   human (or a credential outside the automation) for — `git push origin
-  main v<version>` against the public clone (section 5, step 4).
+  main v<version>` against the public clone (section 5, step 5).
 
 ## 7. Gotchas we hit
 
@@ -284,10 +366,16 @@ GitHub repository settings, set by hand, outside of version control.
   notes for that cycle record running gitleaks through a separate,
   checksum-verified Docker shim instead of skipping outright — a reminder
   that a green export with Docker absent is not evidence gitleaks ran.
-  Homebrew's locally-installed gitleaks (a newer version than the pinned
-  `v8.21.2` image) was also observed to flag the redaction module's own
-  test placeholders as false positives — a locally-installed scanner can
-  disagree with the pinned one used by the script.
+  Homebrew's locally-installed gitleaks (a newer version than the
+  `v8.21.2` image pinned at the time) was also observed to flag the
+  redaction module's own test placeholders as false positives — a
+  locally-installed scanner can disagree with the pinned one used by the
+  script. Both are fixed now: the pin lives in
+  `scripts/release/gitleaks-version.sh` as a minimum version checked
+  against `.gitleaks.toml`, the Docker fallback has been removed (avoiding
+  broken default-context Docker calls when no local Docker VM is running),
+  and `export-fresh.sh` fails with an install message instead of skipping
+  when no eligible `gitleaks` binary is available (section 2).
 - **Every plugin reinstall changes the install root.** Reinstalling from
   a new release tag resolves to a new install directory each time, so
   anything that hardcoded the previous install's path (a symlink, a
@@ -306,17 +394,18 @@ GitHub repository settings, set by hand, outside of version control.
   release; `verify-version` currently only catches a mismatch after the
   tag has already been pushed.
 - Don't let the only secrets scan silently no-op when Docker is absent.
-  `export-fresh.sh` prints a one-line notice and continues; a missing
-  scanner should either fail the export or be much louder than a note
-  easy to miss in long build output.
+  This is done now: `export-fresh.sh` fails when no usable scanner is
+  available, and CI's `secrets` job scans the full history on every push
+  to `main` and every PR.
 - Enable branch protection on `main` (and decide whether it should
   require review from `CODEOWNERS`) before or at first publish, rather
   than leaving it as an open gap discovered later — it was still unset as
   of the state recorded in section 6.
 - Run the private-names check in CI with a deny list actually populated,
-  rather than relying entirely on an operator remembering to export
-  `MV_PRIVATE_NAMES` locally before every push; as configured today, CI's
-  `private-names` job always passes regardless of what the tree contains.
+  rather than relying on an operator's local list; as configured today,
+  CI's `private-names` job always passes regardless of what the tree
+  contains. The local gate (`scripts/ci/gate.sh`) and
+  `MV_REQUIRE_GATE=1` close most of this gap for a gated release.
 - Treat the final `git push origin main v<version>` as deliberately
   human-only, and say so up front in the docs for anyone adopting this
   flow, rather than having an operator discover it only when an

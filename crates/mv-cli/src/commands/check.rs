@@ -104,6 +104,36 @@ struct OpenSnapshot {
     counts: BTreeMap<String, u32>,
     by_short: BTreeMap<String, u32>,
     panes: BTreeSet<String>,
+    live_nexus: BTreeSet<String>,
+}
+
+/// Configured projects that currently have a live Nexus pane in `agents`.
+fn live_nexus_projects(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeSet<String> {
+    let mut live = BTreeSet::new();
+    for (name, project) in &config.projects {
+        if agents.iter().any(|agent| agent.name == Some(name.as_str())) {
+            live.insert(name.clone());
+            continue;
+        }
+        let short = project.short.as_deref().unwrap_or("");
+        let found = config.accounts.values().any(|account| {
+            [
+                mv_engine::fleet_start::nexus_agent_name(name, &account.short, short),
+                mv_engine::fleet_start::nexus_legacy_agent_name(name, &account.short, short),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|nexus| {
+                agents
+                    .iter()
+                    .any(|agent| agent.name == Some(nexus.as_str()))
+            })
+        });
+        if found {
+            live.insert(name.clone());
+        }
+    }
+    live
 }
 
 fn any_capped_seat(config: &Config, state_dir: &Path) -> bool {
@@ -174,6 +204,7 @@ fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
             .iter()
             .filter_map(|agent| agent["pane_id"].as_str().map(str::to_owned))
             .collect(),
+        live_nexus: live_nexus_projects(config, &refs),
     })
 }
 
@@ -640,13 +671,28 @@ fn unavailable_until_instant(raw: Option<&str>) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(secs))
 }
 
+/// Per-seat normalized gauge display entries keyed by **account name**, never
+/// by pool, so sibling accounts that share a pool keep independent views.
+#[derive(Default)]
+struct SeatGauges(BTreeMap<String, mv_state::gauge::GaugeEntry>);
+
+impl SeatGauges {
+    fn get(&self, account_name: &str) -> Option<&mv_state::gauge::GaugeEntry> {
+        self.0.get(account_name)
+    }
+
+    fn insert(&mut self, account_name: String, entry: mv_state::gauge::GaugeEntry) {
+        self.0.insert(account_name, entry);
+    }
+}
+
 fn check_seat(
     account: &Account,
     config: &Config,
     role: Role,
     state_dir: &Path,
     live_open: Option<&BTreeMap<String, u32>>,
-    gauges: &mv_state::gauge::GaugeMap,
+    seat_gauges: &SeatGauges,
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
 ) -> selector::Seat {
     let has_model = config
@@ -657,7 +703,17 @@ fn check_seat(
     let cap = mv_engine::seatstate::get_cap(state_dir, &account.name);
     let open_count =
         cap.and_then(|_| live_open.map(|counts| counts.get(&account.short).copied().unwrap_or(0)));
-    let gauge = gauges.get(&account.pool);
+    let (quota_primary_percent, quota_secondary_percent) = seat_gauges
+        .get(&account.name)
+        .map(|entry| {
+            super::accounts::fresh_window_percents(
+                entry,
+                state_dir,
+                &account.pool,
+                mv_core::time::now_utc(),
+            )
+        })
+        .unwrap_or((None, None));
     selector::Seat {
         name: account.name.clone(),
         vendor: account.vendor.clone(),
@@ -676,8 +732,8 @@ fn check_seat(
         has_command: !account.command.trim().is_empty(),
         cap,
         open_count,
-        quota_primary_percent: gauge.and_then(|entry| entry.percent_left),
-        quota_secondary_percent: gauge.and_then(|entry| entry.percent_left_secondary),
+        quota_primary_percent,
+        quota_secondary_percent,
         local_alive: (account.vendor == "local")
             .then(|| local_liveness_probe.probe(&account.name, &account.health_url)),
     }
@@ -715,7 +771,7 @@ fn check_chain_rows(
     config_path: &Path,
     state_dir: &Path,
     live_open: Option<&BTreeMap<String, u32>>,
-    gauges: &mv_state::gauge::GaugeMap,
+    seat_gauges: &SeatGauges,
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
 ) -> (Vec<String>, bool) {
     let breaker = CheckBreaker {
@@ -735,9 +791,9 @@ fn check_chain_rows(
         for role in roles {
             let chain = &project.chains[&role];
             // `start.rs`'s `launch_project` never runs the dispatch
-            // selector for the Nexus pane: `run`'s `seat_account =
-            // config.accounts.values().find(|account| account.interactive)`
-            // opens whichever account is marked `interactive = true`
+            // selector for the Nexus pane: `run`'s
+            // `config.nexus_account(name)` opens the project's `seat` pin,
+            // else whichever account is marked `interactive = true`,
             // outright, ignoring the breaker, seat caps, `lent`,
             // `roles_allowed`, and quota floors `selector::select` enforces
             // for worker dispatch. Running the Nexus chain through that
@@ -747,7 +803,7 @@ fn check_chain_rows(
             // resolves it: by the presence of an interactive account, not
             // by the worker chain's availability rules.
             let resolved = if role == Role::Nexus {
-                if config.accounts.values().any(|account| account.interactive) {
+                if config.nexus_account(&project.name).is_some() {
                     continue;
                 }
                 unresolved_chain = true;
@@ -763,7 +819,7 @@ fn check_chain_rows(
                                 role,
                                 state_dir,
                                 live_open,
-                                gauges,
+                                seat_gauges,
                                 local_liveness_probe,
                             )
                         })
@@ -1339,6 +1395,44 @@ fn print_config_load_error(message: &str) {
     }
 }
 
+/// Read-only per-seat normalized gauge map for `check`, keyed by account name
+/// so seats sharing a pool never overwrite each other's view. Built from the
+/// same [`super::accounts::read_seat_gauge`] view used by `accounts`, `board`,
+/// and `dispatch`. Never spawns a usage provider or writes `gauge-state.json`.
+fn check_gauges(
+    config: &Config,
+    state_dir: &Path,
+    stored_gauges: &mv_state::gauge::GaugeMap,
+    now: time::OffsetDateTime,
+) -> SeatGauges {
+    let mut gauges = SeatGauges::default();
+    for account in config.accounts.values() {
+        if let Some(entry) =
+            super::accounts::read_seat_gauge(account, state_dir, stored_gauges, now).display
+        {
+            gauges.insert(account.name.clone(), entry);
+        }
+    }
+    gauges
+}
+
+fn format_usage_provider_diagnostics(
+    diagnostics: &[super::doctor::UsageProviderDiagnostic],
+) -> Option<String> {
+    if diagnostics.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["usage providers:".to_string()];
+    for diag in diagnostics {
+        let status = if diag.has_issue { "warning" } else { "ok" };
+        lines.push(format!(
+            "  {} ({}): {status} \u{2014} {}",
+            diag.account, diag.kind, diag.summary
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 /// Builds and prints the full readiness report (config/state summary,
 /// fenced/draining accounts, placeholders, chain rows, per-project
 /// scratch/seed advisories), then exits `NEEDS_CONFIG` if anything it
@@ -1357,6 +1451,15 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
     let config = mv_config::load::load_config(&config_path).map_err(|error| {
         print_config_load_error(&error.to_string());
+        if super::doctor::has_raw_usage_providers(&config_path) {
+            let state_dir = state_dir_from_config(&config_path);
+            let stored_gauges = mv_state::gauge::load(&state_dir);
+            let raw_diags =
+                super::doctor::diagnose_raw_usage_providers(&config_path, &stored_gauges);
+            if let Some(block) = format_usage_provider_diagnostics(&raw_diags) {
+                println!("\n{block}");
+            }
+        }
         Failure::Reported(NEEDS_CONFIG)
     })?;
 
@@ -1396,30 +1499,22 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         );
         blocks.push("chains:\n  (no projects configured)".into());
     }
-    let mut gauges = mv_state::gauge::load(&state_dir);
+    let stored_gauges = mv_state::gauge::load(&state_dir);
     let now = mv_core::time::now_utc();
-    for account in config.accounts.values() {
-        if account.kind == "antigravity" {
-            match mv_engine::usage::antigravity_gauge(&state_dir, now) {
-                Some(entry) => {
-                    gauges.insert(account.pool.clone(), entry);
-                }
-                None => {
-                    gauges.remove(&account.pool);
-                }
-            }
-        }
-    }
+    let seat_gauges = check_gauges(&config, &state_dir, &stored_gauges, now);
     // One `agent list` for seat caps, chain select, and per-project open
     // slots — Python's cmd_check uses AccountSelector's cached listing for
     // caps plus a second listing for project_open_agents when a log still
     // holds an unrecorded task. Sharing one listing never exceeds that.
     let needs_listing = needs_live_open_counts(&config) || any_capped_seat(&config, &state_dir);
+    let any_manual_start = config.projects.values().any(|project| !project.autostart);
     let mut live_panes = None;
+    let mut live_nexus: Option<BTreeSet<String>> = None;
     let (open_counts, live_by_short) = if needs_listing {
         match fetch_live_open_counts(&config) {
             Ok(snapshot) => {
                 live_panes = Some(snapshot.panes);
+                live_nexus = Some(snapshot.live_nexus);
                 (Some(snapshot.counts), Some(snapshot.by_short))
             }
             Err(message) => {
@@ -1429,6 +1524,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             }
         }
     } else {
+        if any_manual_start {
+            live_nexus = fetch_live_open_counts(&config)
+                .ok()
+                .map(|snapshot| snapshot.live_nexus);
+        }
         (
             Some(
                 config
@@ -1447,10 +1547,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 .as_ref()
                 .map(|counts| counts.get(&account.short).copied().unwrap_or(0))
         });
-        let state = super::accounts::account_state(
+        let state = super::accounts::account_state_with_gauge(
             &config,
             &state_dir,
-            &gauges,
+            seat_gauges.get(&account.name),
             account,
             count,
             &selector::HttpLocalLivenessProbe,
@@ -1461,6 +1561,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         {
             blocks.push(format!("{}: {state}", account.name));
         }
+    }
+    let usage_diags = super::doctor::diagnose_configured_usage_providers(&config, &stored_gauges);
+    if let Some(block) = format_usage_provider_diagnostics(&usage_diags) {
+        blocks.push(block);
     }
     let mut placeholders = Vec::new();
     for account in config.accounts.values() {
@@ -1497,7 +1601,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         &config_path,
         &state_dir,
         live_by_short.as_ref(),
-        &gauges,
+        &seat_gauges,
         &selector::HttpLocalLivenessProbe,
     );
     if unresolved_chain {
@@ -1543,8 +1647,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             None => "?".to_string(),
             Some(counts) => counts.get(&project.name).copied().unwrap_or(0).to_string(),
         };
+        let dormant_note = if !project.autostart
+            && live_nexus
+                .as_ref()
+                .is_some_and(|live| !live.contains(&project.name))
+        {
+            "  dormant (manual start)"
+        } else {
+            ""
+        };
         project_lines.push(format!(
-            "  {}: {short}  slots: {open_display} open, floor {}, ceiling {ceiling}{}",
+            "  {}: {short}  slots: {open_display} open, floor {}, ceiling {ceiling}{dormant_note}{}",
             project.name,
             project.min_slots,
             hub_project_note(&project.name)
@@ -1980,7 +2093,7 @@ mod tests {
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let (rows, unresolved) = check_chain_rows(
             &config,
             Path::new("config.toml"),
@@ -2026,7 +2139,7 @@ mod tests {
         mv_engine::seatstate::set_cap(dir.path(), "primary", Some(1)).unwrap();
         let mut live = BTreeMap::new();
         live.insert("pr".to_string(), 1);
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let (rows, unresolved) = check_chain_rows(
             &config,
             Path::new("config.toml"),
@@ -2045,8 +2158,8 @@ mod tests {
 
     /// Card `20261109-b-58959c`: an interactive-only Nexus seat at its own
     /// cap is exactly what `start` launches without hesitation (`start.rs`'s
-    /// `seat_account` is picked by `account.interactive` alone, never by
-    /// cap, breaker, `lent`, or `roles_allowed`), so `check` must not route
+    /// `seat_account` is picked by the `seat` pin or `account.interactive`
+    /// alone, never by cap, breaker, `lent`, or `roles_allowed`), so `check` must not route
     /// it through the worker-dispatch selector and report a false
     /// `ChainExhaustedError`. This fails on main (`unresolved` is `true`
     /// there) and passes once Nexus resolves the way `start` resolves it.
@@ -2073,7 +2186,7 @@ mod tests {
         mv_engine::seatstate::set_cap(dir.path(), "nexus-seat", Some(1)).unwrap();
         let mut live = BTreeMap::new();
         live.insert("pc".to_string(), 1);
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let (rows, unresolved) = check_chain_rows(
             &config,
             Path::new("config.toml"),
@@ -2104,7 +2217,7 @@ mod tests {
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let (rows, unresolved) = check_chain_rows(
             &config,
             Path::new("config.toml"),
@@ -2145,7 +2258,7 @@ mod tests {
         mv_engine::seatstate::set_cap(dir.path(), "primary", Some(1)).unwrap();
         let mut live = BTreeMap::new();
         live.insert("pr".to_string(), 0);
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let (rows, unresolved) = check_chain_rows(
             &config,
             Path::new("config.toml"),
@@ -2183,11 +2296,14 @@ mod tests {
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
-        let mut gauges = mv_state::gauge::GaugeMap::new();
-        gauges
-            .entry("codex:primary".to_string())
-            .or_default()
-            .percent_left = Some(5.0);
+        let mut gauges = SeatGauges::default();
+        gauges.insert(
+            "primary".to_string(),
+            mv_state::gauge::GaugeEntry {
+                percent_left: Some(5.0),
+                ..Default::default()
+            },
+        );
         let (rows, unresolved) = check_chain_rows(
             &config,
             Path::new("config.toml"),
@@ -2238,7 +2354,7 @@ mod tests {
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let probe = FakeLocalProbe(Err(
             "local seat health check failed at http://127.0.0.1:1234/v1/models (timed out)"
                 .to_string(),
@@ -2289,7 +2405,7 @@ mod tests {
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let probe = FakeLocalProbe(Err(
             "local seat health check failed at http://127.0.0.1:1234/v1/models (timed out)"
                 .to_string(),
@@ -2333,7 +2449,7 @@ mod tests {
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
-        let gauges = mv_state::gauge::GaugeMap::new();
+        let gauges = SeatGauges::default();
         let probe = FakeLocalProbe(Ok(()));
         let (rows, unresolved) = check_chain_rows(
             &config,
@@ -2788,5 +2904,182 @@ mod tests {
         let (file, anchor) = UPGRADE_DOCS.split_once('#').unwrap();
         assert_eq!(file, "docs/install.md");
         assert!(anchors.contains(anchor), "{anchor} not in {anchors:?}");
+    }
+
+    /// Backlog `20261206-b-b8f7f3`: `check_gauges` uses
+    /// `accounts::read_seat_gauge` so an `antigravity` seat with a configured
+    /// `[accounts.<name>.usage]` provider keeps its stored provider gauge
+    /// rather than letting `antigravity_gauge` overwrite or remove it.
+    #[test]
+    fn check_gauges_matches_read_seat_gauge_for_antigravity_provider_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path();
+        let now = mv_core::time::now_utc();
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(2));
+        let observed = mv_core::time::format_seconds_utc(now);
+
+        let toml = r#"
+[accounts.ag]
+kind = "antigravity"
+short = "ag"
+config_dir_var = "ANTIGRAVITY_HOME"
+config_dir = "/tmp"
+pool = "antigravity:main"
+
+[accounts.ag.usage]
+kind = "command"
+argv = ["/nonexistent-sentinel-must-not-run"]
+
+[accounts.ag.usage.map]
+pct_left = "/left"
+scale = "percent"
+"#;
+        let config = load_config_str(toml, Path::new("config.toml")).unwrap();
+        let account = &config.accounts["ag"];
+
+        let mut stored = mv_state::gauge::GaugeMap::new();
+        stored.insert(
+            "antigravity:main".to_string(),
+            mv_state::gauge::GaugeEntry {
+                vendor: Some("antigravity".to_string()),
+                percent_left: Some(5.0),
+                observed_at: Some(observed),
+                resets_at: Some(reset.clone()),
+                window_minutes: Some(300),
+                ..Default::default()
+            },
+        );
+
+        // Case 1: no builtin antigravity.json — old code removed the pool entry!
+        let from_check = check_gauges(&config, state_dir, &stored, now);
+        let from_accounts =
+            super::super::accounts::read_seat_gauge(account, state_dir, &stored, now).display;
+        assert_eq!(from_check.get("ag"), from_accounts.as_ref());
+        assert_eq!(from_check.get("ag").and_then(|e| e.percent_left), Some(5.0));
+
+        // Case 2: conflicting fresh builtin antigravity.json (90% left) —
+        // provider seat must still read the stored 5% gauge, matching accounts.
+        let ag_path = state_dir.join(mv_engine::usage::ANTIGRAVITY_USAGE_RELATIVE);
+        fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ag_path,
+            format!(r#"{{"models":[{{"left_pct":90,"reset_utc":"{reset}"}}]}}"#),
+        )
+        .unwrap();
+        let from_check_with_file = check_gauges(&config, state_dir, &stored, now);
+        let from_accounts_with_file =
+            super::super::accounts::read_seat_gauge(account, state_dir, &stored, now).display;
+        assert_eq!(
+            from_check_with_file.get("ag"),
+            from_accounts_with_file.as_ref()
+        );
+        assert_eq!(
+            from_check_with_file.get("ag").and_then(|e| e.percent_left),
+            Some(5.0)
+        );
+    }
+
+    /// Backlog `20261206-b-485d35` (Critic `20261206-critic-f36f6f` F1):
+    /// two accounts sharing one pool (one with a configured command provider
+    /// reading a stored fresh 5% gauge, one builtin reading 90%) keep
+    /// independent per-seat views in both name orders so neither overwrites
+    /// the other in `check_gauges` or `check_chain_rows`.
+    #[test]
+    fn check_gauges_and_chain_rows_keep_per_seat_views_on_shared_pool_in_both_orders() {
+        let now = mv_core::time::now_utc();
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(2));
+        let observed = mv_core::time::format_seconds_utc(now);
+
+        for (provider_name, builtin_name) in [("ag_a", "ag_z"), ("ag_z", "ag_a")] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = dir.path();
+            let sandbox = dir.path().join("sandbox");
+            fs::create_dir_all(&sandbox).unwrap();
+
+            let toml = format!(
+                "dispatch_min_quota_percent = 20\n\n\
+                 [accounts.{provider_name}]\n\
+                 kind = \"antigravity\"\n\
+                 short = \"ap\"\n\
+                 config_dir_var = \"ANTIGRAVITY_HOME\"\n\
+                 config_dir = \"/tmp\"\n\
+                 pool = \"antigravity:main\"\n\n\
+                 [accounts.{provider_name}.usage]\n\
+                 kind = \"command\"\n\
+                 argv = [\"/nonexistent-sentinel-must-not-run\"]\n\n\
+                 [accounts.{provider_name}.usage.map]\n\
+                 pct_left = \"/left\"\n\
+                 scale = \"percent\"\n\n\
+                 [accounts.{builtin_name}]\n\
+                 kind = \"antigravity\"\n\
+                 short = \"ab\"\n\
+                 config_dir_var = \"ANTIGRAVITY_HOME\"\n\
+                 config_dir = \"/tmp\"\n\
+                 pool = \"antigravity:main\"\n\n\
+                 [projects.sandbox]\n\
+                 path = {:?}\n\n\
+                 [projects.sandbox.chains]\n\
+                 scout = [{provider_name:?}]\n\
+                 builder = [{builtin_name:?}]\n",
+                sandbox.to_str().unwrap(),
+            );
+            let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
+
+            let mut stored = mv_state::gauge::GaugeMap::new();
+            stored.insert(
+                "antigravity:main".to_string(),
+                mv_state::gauge::GaugeEntry {
+                    vendor: Some("antigravity".to_string()),
+                    percent_left: Some(5.0),
+                    observed_at: Some(observed.clone()),
+                    resets_at: Some(reset.clone()),
+                    window_minutes: Some(300),
+                    ..Default::default()
+                },
+            );
+            let ag_path = state_dir.join(mv_engine::usage::ANTIGRAVITY_USAGE_RELATIVE);
+            fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+            fs::write(
+                &ag_path,
+                format!(r#"{{"models":[{{"left_pct":90,"reset_utc":"{reset}"}}]}}"#),
+            )
+            .unwrap();
+
+            let seat_gauges = check_gauges(&config, state_dir, &stored, now);
+            assert_eq!(
+                seat_gauges.get(provider_name).and_then(|e| e.percent_left),
+                Some(5.0),
+                "provider seat {provider_name} must keep its 5% reading when builtin is {builtin_name}"
+            );
+            assert_eq!(
+                seat_gauges.get(builtin_name).and_then(|e| e.percent_left),
+                Some(90.0),
+                "builtin seat {builtin_name} must keep its 90% reading when provider is {provider_name}"
+            );
+
+            let (rows, unresolved) = check_chain_rows(
+                &config,
+                Path::new("config.toml"),
+                state_dir,
+                None,
+                &seat_gauges,
+                &selector::HttpLocalLivenessProbe,
+            );
+            assert!(
+                unresolved,
+                "provider-only scout chain must be unresolved ({provider_name}/{builtin_name}): {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| {
+                    row.contains("sandbox/Scout:")
+                        && row.contains("UNRESOLVED: ChainExhaustedError")
+                }),
+                "scout chain must be unresolved ({provider_name}/{builtin_name}): {rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|row| row.contains("sandbox/Builder:")),
+                "builtin-only builder chain must stay resolved ({provider_name}/{builtin_name}): {rows:?}"
+            );
+        }
     }
 }

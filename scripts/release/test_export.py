@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Fast release regressions; build/conformance/scan commands are fixtures."""
 
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -110,6 +112,196 @@ class ExportFixture(unittest.TestCase):
             env=self.env, text=True, capture_output=True, check=False,
         )
 
+    def install_failing_docker(self):
+        """Install a fake `docker` binary in its own dir and return
+        `(docker_dir, marker_path)`. If `docker` is ever invoked, it records
+        its arguments to `marker_path` and exits 99."""
+        docker_dir = self.work / "docker-tools"
+        docker_dir.mkdir(exist_ok=True)
+        marker = self.work / "docker-invoked.log"
+        docker = docker_dir / "docker"
+        docker.write_text(
+            '#!/bin/sh\n'
+            f'printf "docker %s\\n" "$*" >> "{marker}"\n'
+            'echo "docker must never be invoked by export-fresh.sh: $*" >&2\n'
+            'exit 99\n'
+        )
+        docker.chmod(0o755)
+        return docker_dir, marker
+
+    def install_fake_ssh(
+        self,
+        fail_local_heavy=True,
+        remote_gitleaks_version=None,
+        remote_ambient_env=None,
+    ):
+        """Install a fake `ssh` on PATH that logs argv and stdin and runs
+        the remote command locally in a temp dir with remote stand-ins for
+        `cargo`, `python3`, and optionally `gitleaks`. When `fail_local_heavy`
+        is True, replace local `cargo` and conformance `python3` with
+        stand-ins that fail loudly if invoked locally.
+
+        Setting `FAKE_SSH_FAIL_ON` in `self.env` simulates a transport
+        failure on one call: an all-digit value matches the 1-based call
+        index, anything else matches a substring of the remote command. The
+        matching call is still logged (with `transport_failed`), but exits
+        255 without running the remote command."""
+        ssh_dir = self.work / "ssh-bin"
+        ssh_dir.mkdir(exist_ok=True)
+        remote_tools = self.work / "remote-tools"
+        remote_tools.mkdir(exist_ok=True)
+        remote_home = self.work / "remote-home"
+        remote_home.mkdir(exist_ok=True)
+        ssh_stdin_dir = self.work / "ssh-stdin"
+        ssh_stdin_dir.mkdir(exist_ok=True)
+        ssh_log = self.work / "ssh-calls.jsonl"
+        remote_check_log = self.work / "remote-checks.jsonl"
+
+        for name in ("dirname", "find", "mkdir", "mktemp", "rm", "sh", "tar"):
+            link = remote_tools / name
+            if not link.exists():
+                link.symlink_to(shutil.which(name))
+
+        remote_tool_helper = remote_tools / "_remote_tool.py"
+        remote_tool_helper.write_text(
+            "import json, os, pathlib, sys\n"
+            "tool = sys.argv[1]\n"
+            "args = sys.argv[2:]\n"
+            "cmd = f'{tool} ' + ' '.join(args) if args else tool\n"
+            "readme = pathlib.Path('README.md')\n"
+            "herdr_vars = sorted(k for k in os.environ if k.startswith('HERDR_'))\n"
+            "target_dir = os.environ.get('CARGO_TARGET_DIR', '')\n"
+            "if tool in ('cargo', 'python3') and target_dir:\n"
+            "    p = pathlib.Path(target_dir)\n"
+            "    p.mkdir(parents=True, exist_ok=True)\n"
+            "    (p / 'cached-artifact').write_text('incremental\\n')\n"
+            "record = {\n"
+            "    'cmd': cmd,\n"
+            "    'cwd': os.getcwd(),\n"
+            "    'readme': readme.read_text() if readme.exists() else None,\n"
+            "    'cargo_home': os.environ.get('CARGO_HOME', ''),\n"
+            "    'cargo_target_dir': target_dir,\n"
+            "    'cargo_build_build_dir': os.environ.get('CARGO_BUILD_BUILD_DIR', ''),\n"
+            "    'cargo_build_jobs': os.environ.get('CARGO_BUILD_JOBS', ''),\n"
+            "    'rust_test_threads': os.environ.get('RUST_TEST_THREADS', ''),\n"
+            "    'herdr_vars': herdr_vars,\n"
+            "}\n"
+            "with open(os.environ['REMOTE_CHECK_LOG'], 'a') as fh:\n"
+            "    fh.write(json.dumps(record) + '\\n')\n"
+            "if os.environ.get('FAIL_REMOTE_CHECK') == cmd:\n"
+            "    sys.exit(1)\n"
+        )
+        for name in ("cargo", "python3"):
+            tool = remote_tools / name
+            tool.write_text(
+                '#!/bin/sh\n'
+                f'exec "$REAL_PYTHON" "{remote_tool_helper}" "{name}" "$@"\n'
+            )
+            tool.chmod(0o755)
+
+        remote_gitleaks = remote_tools / "gitleaks"
+        if remote_gitleaks_version is not None:
+            remote_gitleaks.write_text(
+                '#!/bin/sh\n'
+                f'if [ "$1" = version ]; then printf "{remote_gitleaks_version}\\n"; exit 0; fi\n'
+                f'exec "$REAL_PYTHON" "{remote_tool_helper}" "gitleaks" "$@"\n'
+            )
+            remote_gitleaks.chmod(0o755)
+        elif remote_gitleaks.exists():
+            remote_gitleaks.unlink()
+
+        ssh_helper = ssh_dir / "_fake_ssh.py"
+        ssh_helper.write_text(
+            "import json, os, pathlib, subprocess, sys\n"
+            "argv = sys.argv[1:]\n"
+            "stdin_bytes = sys.stdin.buffer.read()\n"
+            "log_path = pathlib.Path(os.environ['SSH_LOG'])\n"
+            "stdin_dir = pathlib.Path(os.environ['SSH_STDIN_DIR'])\n"
+            "call_idx = len(log_path.read_text().splitlines()) + 1 if log_path.exists() else 1\n"
+            "stdin_file = stdin_dir / f'call-{call_idx}.stdin'\n"
+            "stdin_file.write_bytes(stdin_bytes)\n"
+            "i = 0\n"
+            "while i < len(argv):\n"
+            "    if argv[i] == '--':\n"
+            "        i += 1\n"
+            "        break\n"
+            "    if argv[i] == '-o':\n"
+            "        i += 2\n"
+            "        continue\n"
+            "    if argv[i].startswith('-'):\n"
+            "        i += 1\n"
+            "        continue\n"
+            "    break\n"
+            "host = argv[i] if i < len(argv) else ''\n"
+            "remote_cmd = ' '.join(argv[i + 1:])\n"
+            "fail_on = os.environ.get('FAKE_SSH_FAIL_ON', '')\n"
+            "transport_failed = bool(fail_on) and (\n"
+            "    call_idx == int(fail_on) if fail_on.isdigit() else fail_on in remote_cmd\n"
+            ")\n"
+            "with open(log_path, 'a') as fh:\n"
+            "    fh.write(json.dumps({\n"
+            "        'argv': argv,\n"
+            "        'host': host,\n"
+            "        'remote_cmd': remote_cmd,\n"
+            "        'stdin_len': len(stdin_bytes),\n"
+            "        'stdin_file': str(stdin_file),\n"
+            "        'transport_failed': transport_failed,\n"
+            "    }) + '\\n')\n"
+            "if transport_failed:\n"
+            "    sys.stderr.write(f'ssh: connect to host {host}: Connection refused\\n')\n"
+            "    sys.exit(255)\n"
+            "remote_env = dict(os.environ)\n"
+            "remote_env['PATH'] = os.environ['REMOTE_TOOLS_DIR']\n"
+            "remote_env['HOME'] = os.environ['REMOTE_HOME']\n"
+            "for k in ('CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR'):\n"
+            "    remote_env.pop(k, None)\n"
+            "ambient = os.environ.get('REMOTE_AMBIENT_ENV_JSON')\n"
+            "if ambient:\n"
+            "    remote_env.update(json.loads(ambient))\n"
+            "proc = subprocess.run(\n"
+            "    ['/bin/sh', '-c', remote_cmd],\n"
+            "    input=stdin_bytes,\n"
+            "    cwd=os.environ['REMOTE_HOME'],\n"
+            "    env=remote_env,\n"
+            ")\n"
+            "sys.exit(proc.returncode)\n"
+        )
+        fake_ssh = ssh_dir / "ssh"
+        fake_ssh.write_text(
+            '#!/bin/sh\n'
+            f'exec "$REAL_PYTHON" "{ssh_helper}" "$@"\n'
+        )
+        fake_ssh.chmod(0o755)
+
+        if fail_local_heavy:
+            local_cargo = self.tools_dir / "cargo"
+            local_cargo.write_text(
+                '#!/bin/sh\n'
+                'echo "local cargo must not be invoked in remote mode: $*" >&2\n'
+                'exit 99\n'
+            )
+            local_cargo.chmod(0o755)
+            local_py = self.tools_dir / "python3"
+            local_py.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = - ]; then exec "$REAL_PYTHON" "$@"; fi\n'
+                'echo "local python3 heavy step must not be invoked in remote mode: $*" >&2\n'
+                'exit 99\n'
+            )
+            local_py.chmod(0o755)
+
+        self.env["PATH"] = f"{ssh_dir}:{self.env['PATH']}"
+        self.env["SSH_LOG"] = str(ssh_log)
+        self.env["SSH_STDIN_DIR"] = str(ssh_stdin_dir)
+        self.env["REMOTE_TOOLS_DIR"] = str(remote_tools)
+        self.env["REMOTE_HOME"] = str(remote_home)
+        self.env["REMOTE_CHECK_LOG"] = str(remote_check_log)
+        if remote_ambient_env is not None:
+            self.env["REMOTE_AMBIENT_ENV_JSON"] = json.dumps(remote_ambient_env)
+        else:
+            self.env.pop("REMOTE_AMBIENT_ENV_JSON", None)
+        return ssh_log, remote_check_log, remote_home
+
 
 class ExportTests(ExportFixture):
     """export-fresh.sh against the fixture source checkout."""
@@ -147,17 +339,22 @@ class ExportTests(ExportFixture):
         self.assertEqual(list(self.work.glob("multiverse-export.*")), [])
 
     def test_wrong_local_gitleaks_version_refused(self):
-        """A local gitleaks older than the pinned minimum fails the export
-        and names both the found and required versions."""
+        """A local gitleaks older than the pinned minimum fails the export,
+        names both the found and required versions, and never invokes docker."""
+        docker_dir, docker_marker = self.install_failing_docker()
         gitleaks = self.scanner_dir / "gitleaks"
         gitleaks.write_text(
             '#!/bin/sh\nif [ "$1" = version ]; then printf "8.18.1\\n"; exit 0; fi\nexit 1\n'
         )
         gitleaks.chmod(0o755)
+        self.env["PATH"] = f"{self.tools_dir}:{self.scanner_dir}:{docker_dir}"
         result = self.export()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(docker_marker.exists(), "docker must never be invoked")
         self.assertIn("8.18.1", result.stderr)
         self.assertIn("8.30.1", result.stderr)
+        self.assertNotIn("docker", result.stderr.lower())
+        self.assertIn("FAIL: gitleaks dir scan", result.stdout)
         self.assertIn("overall: FAIL", result.stdout)
 
     def test_newer_local_gitleaks_version_accepted(self):
@@ -181,34 +378,32 @@ class ExportTests(ExportFixture):
             f"gitleaks dir {self.output} --config {self.output}/.gitleaks.toml -v",
         )
 
-    def test_uses_docker_when_local_gitleaks_absent(self):
-        """With no local gitleaks binary on PATH but docker available, the
-        export falls back to the containerized scanner."""
-        docker_dir = self.work / "docker-tools"
-        docker_dir.mkdir()
-        docker = docker_dir / "docker"
-        docker.write_text(
-            '#!/bin/sh\n'
-            'printf "gitleaks %s\\n" "$*" >> "$CHECK_LOG"\n'
-            '[ "${FAIL_CHECK:-}" != gitleaks ]\n'
-        )
-        docker.chmod(0o755)
+    def test_missing_gitleaks_refuses_and_never_invokes_docker(self):
+        """With no gitleaks binary on PATH -- even when docker IS on PATH --
+        the export never invokes docker and fails with an install message
+        naming the pinned minimum version."""
+        docker_dir, docker_marker = self.install_failing_docker()
         self.env["PATH"] = f"{self.tools_dir}:{docker_dir}"
         result = self.export()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(
-            (self.work / "checks.log").read_text().splitlines()[-1],
-            f"gitleaks run --rm -v {self.output}:/export:ro zricethezav/gitleaks:v8.30.1 "
-            "dir /export --config /export/.gitleaks.toml -v",
-        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(docker_marker.exists(), "docker must never be invoked")
+        self.assertIn("FAIL: gitleaks dir scan", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        self.assertIn("install", result.stderr.lower())
+        self.assertIn("8.30.1", result.stderr)
+        self.assertNotIn("docker", result.stderr.lower())
 
     def test_scanner_missing_export_fails(self):
-        """With neither gitleaks nor docker on PATH, the export fails
-        outright rather than silently skipping the secrets scan."""
+        """With no gitleaks on PATH, the export fails outright with an install
+        message naming the minimum version rather than silently skipping the
+        secrets scan."""
         self.env["PATH"] = str(self.tools_dir)
         result = self.export()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("install", result.stderr.lower())
+        self.assertIn("8.30.1", result.stderr)
+        self.assertNotIn("docker", result.stderr.lower())
+        self.assertIn("FAIL: gitleaks dir scan", result.stdout)
         self.assertIn("overall: FAIL", result.stdout)
 
     def test_leftover_changelog_fragment_refuses_export(self):
@@ -655,6 +850,579 @@ class SyncTests(ExportFixture):
         self.assertEqual(third_target, f"{xdg_cache}/multiverse/sync-public/{first_target_rel}")
         self.assertNotIn("//", third_build)
         self.assertNotIn("//", third_target)
+
+    def test_remote_mode_sync_skips_local_cache_and_runs_heavy_checks_over_ssh(self):
+        """In remote verify mode, sync-public.sh runs the heavy checks over
+        ssh without invoking local cargo, creating a local build cache, or
+        creating <dir>/target on the remote host, and still prepares the
+        public clone commit and tag cleanly."""
+        host_cargo_home = self.work / "host-sync-cargo-home"
+        host_cargo_target = self.work / "host-sync-cargo-target"
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_ambient_env={
+                "CARGO_HOME": str(host_cargo_home),
+                "CARGO_TARGET_DIR": str(host_cargo_target),
+            },
+        )
+        remote_dir = self.work / "remote sync verify's dir"
+        xdg_cache = self.work / "xdg-cache"
+        self.env["XDG_CACHE_HOME"] = str(xdg_cache)
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["HERDR_BIN_PATH"] = "/must/not/reach/remote"
+        self.env["HERDR_SOCKET_PATH"] = "/must/not/reach/remote"
+
+        result = self.sync("0.2.0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.output, "rev-list", "--count", "HEAD"), "2")
+        self.assertEqual(self.git(self.output, "log", "-1", "--format=%s"), "release: v0.2.0")
+        self.assertEqual(self.git(self.output, "cat-file", "-t", "v0.2.0"), "tag")
+        self.assertEqual(result.stdout.splitlines()[-1], "git push origin main v0.2.0")
+
+        # No local Cargo build cache directory created or used.
+        self.assertFalse((xdg_cache / "multiverse").exists())
+        self.assertFalse((self.work / ".cache/multiverse").exists())
+
+        # Heavy checks ran over ssh with HERDR_* unset and remote host env untouched.
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(
+            [rec["cmd"] for rec in remote_records],
+            ["cargo build --locked", "cargo test --workspace --locked", "python3 conformance/run_all.py"],
+        )
+        for rec in remote_records:
+            self.assertEqual(rec["herdr_vars"], [])
+            self.assertEqual(rec["cargo_build_jobs"], "4")
+            self.assertEqual(rec["rust_test_threads"], "4")
+            self.assertEqual(rec["cargo_home"], str(host_cargo_home))
+            self.assertEqual(rec["cargo_target_dir"], str(host_cargo_target))
+            self.assertEqual(rec["readme"], "public source\n")
+
+        # Remote <export-id> cleaned up; nothing created <dir>/target.
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        self.assertFalse((remote_dir / "target").exists())
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        self.assertEqual(len(ssh_calls), 6)
+        self.assertTrue(all(call["host"] == "build-host" for call in ssh_calls))
+        for call in ssh_calls:
+            self.assertNotIn("CARGO_TARGET_DIR", call["remote_cmd"])
+            self.assertNotIn("CARGO_HOME", call["remote_cmd"])
+            self.assertNotIn("CARGO_BUILD_BUILD_DIR", call["remote_cmd"])
+
+    def test_remote_mode_sync_failure_keeps_clone_unchanged(self):
+        """A failing remote check during sync-public.sh aborts with FAIL,
+        cleans up the remote export dir, creates no local build cache or
+        remote target dir, and leaves the public clone untouched."""
+        _, _, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote-sync-fail"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["FAIL_REMOTE_CHECK"] = "cargo test --workspace --locked"
+
+        result = self.sync("0.2.0")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL: cargo test --workspace --locked", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        self.assert_unchanged()
+        self.assertFalse((self.work / ".cache/multiverse").exists())
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        self.assertFalse((remote_dir / "target").exists())
+
+
+class RemoteVerifyTests(ExportFixture):
+    """Opt-in remote verify mode (MV_EXPORT_VERIFY=remote) for export-fresh.sh."""
+
+    def test_remote_mode_runs_heavy_steps_via_ssh_and_not_locally(self):
+        """Remote mode streams the export commit via ssh, runs the three
+        heavy checks remotely with HERDR_* unset and resource caps, leaves the
+        remote host's own Cargo environment untouched (never setting a target
+        dir or unsetting CARGO_BUILD_BUILD_DIR, and never creating
+        <dir>/target), removes the temporary remote export dir, and falls back
+        to local gitleaks when none is on the remote PATH."""
+        host_cargo_home = self.work / "host-cargo-home"
+        host_cargo_target = self.work / "host-cargo-target"
+        host_cargo_build = self.work / "host-cargo-build"
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_ambient_env={
+                "CARGO_HOME": str(host_cargo_home),
+                "CARGO_TARGET_DIR": str(host_cargo_target),
+                "CARGO_BUILD_BUILD_DIR": str(host_cargo_build),
+            },
+        )
+        remote_dir = self.work / "remote verify's dir"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["HERDR_BIN_PATH"] = "/must/not/reach/remote"
+        self.env["HERDR_SOCKET_PATH"] = "/must/not/reach/remote"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for expected in (
+            "PASS: cargo build --locked",
+            "PASS: cargo test --workspace --locked",
+            "PASS: conformance/run_all.py",
+            "PASS: check-private-names.sh",
+            "PASS: gitleaks dir scan",
+            "PASS: remote cleanup",
+            "PASS: tracked tree unchanged by checks",
+            f"overall: PASS -- export at {self.output}",
+        ):
+            self.assertIn(expected, result.stdout)
+
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        # unpack, cargo build, cargo test, conformance, remote gitleaks probe, cleanup
+        self.assertEqual(len(ssh_calls), 6)
+        self.assertTrue(all(call["host"] == "build-host" for call in ssh_calls))
+        # Remote commands must never set CARGO_TARGET_DIR/CARGO_HOME or unset
+        # CARGO_BUILD_BUILD_DIR unless explicitly overridden via env vars.
+        for call in ssh_calls:
+            self.assertNotIn("CARGO_TARGET_DIR", call["remote_cmd"])
+            self.assertNotIn("CARGO_HOME", call["remote_cmd"])
+            self.assertNotIn("CARGO_BUILD_BUILD_DIR", call["remote_cmd"])
+            self.assertNotIn("/target", call["remote_cmd"])
+        # First call streams the git archive on stdin; later calls pass empty stdin.
+        self.assertGreater(ssh_calls[0]["stdin_len"], 0)
+        with tarfile.open(ssh_calls[0]["stdin_file"], "r:") as tf:
+            self.assertIn("README.md", tf.getnames())
+            self.assertEqual(tf.extractfile("README.md").read(), b"public source\n")
+        for call in ssh_calls[1:]:
+            self.assertEqual(call["stdin_len"], 0)
+
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(
+            [rec["cmd"] for rec in remote_records],
+            ["cargo build --locked", "cargo test --workspace --locked", "python3 conformance/run_all.py"],
+        )
+        remote_cwds = {rec["cwd"] for rec in remote_records}
+        self.assertEqual(len(remote_cwds), 1)
+        remote_work = Path(next(iter(remote_cwds)))
+        self.assertEqual(remote_work.parent.resolve(), remote_dir.resolve())
+        self.assertFalse(remote_work.exists(), "remote <export-id> dir must be removed after checks")
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        self.assertFalse((remote_dir / "target").exists())
+
+        for rec in remote_records:
+            self.assertEqual(rec["readme"], "public source\n")
+            self.assertEqual(rec["cargo_build_jobs"], "4")
+            self.assertEqual(rec["rust_test_threads"], "4")
+            self.assertEqual(rec["cargo_home"], str(host_cargo_home))
+            self.assertEqual(rec["cargo_target_dir"], str(host_cargo_target))
+            self.assertEqual(rec["cargo_build_build_dir"], str(host_cargo_build))
+            self.assertEqual(rec["herdr_vars"], [])
+
+        # Local checks log only has light checks (private-names and local gitleaks fallback).
+        local_logs = (self.work / "checks.log").read_text().splitlines()
+        self.assertEqual(len(local_logs), 2)
+        self.assertTrue(local_logs[0].startswith("private-names "))
+        self.assertTrue(local_logs[1].startswith("gitleaks dir "))
+        self.assertEqual(list(self.work.glob("multiverse-remote-export.*")), [])
+
+    def test_remote_mode_cargo_home_and_target_dir_overrides(self):
+        """When optional MV_EXPORT_VERIFY_CARGO_HOME and
+        MV_EXPORT_VERIFY_TARGET_DIR are set, remote build/test/conformance
+        commands export CARGO_HOME and CARGO_TARGET_DIR (without unsetting
+        CARGO_BUILD_BUILD_DIR or creating <dir>/target)."""
+        host_cargo_home = self.work / "host-default-cargo-home"
+        host_cargo_target = self.work / "host-default-target"
+        host_cargo_build = self.work / "host-default-build"
+        override_cargo_home = self.work / "override cargo's home"
+        override_target_dir = self.work / "override target's dir"
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_ambient_env={
+                "CARGO_HOME": str(host_cargo_home),
+                "CARGO_TARGET_DIR": str(host_cargo_target),
+                "CARGO_BUILD_BUILD_DIR": str(host_cargo_build),
+            },
+        )
+        remote_dir = self.work / "remote-override-verify"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["MV_EXPORT_VERIFY_CARGO_HOME"] = str(override_cargo_home)
+        self.env["MV_EXPORT_VERIFY_TARGET_DIR"] = str(override_target_dir)
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        # Calls 1..3 are cargo build, cargo test, conformance.
+        for call in ssh_calls[1:4]:
+            self.assertIn("export CARGO_HOME=", call["remote_cmd"])
+            self.assertIn("export CARGO_TARGET_DIR=", call["remote_cmd"])
+            self.assertNotIn("CARGO_BUILD_BUILD_DIR", call["remote_cmd"])
+        # Unpack, gitleaks probe, and cleanup must not set Cargo vars or <dir>/target.
+        for call in (ssh_calls[0], ssh_calls[4], ssh_calls[5]):
+            self.assertNotIn("CARGO_TARGET_DIR", call["remote_cmd"])
+            self.assertNotIn("CARGO_HOME", call["remote_cmd"])
+
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(len(remote_records), 3)
+        for rec in remote_records:
+            self.assertEqual(rec["cargo_home"], str(override_cargo_home))
+            self.assertEqual(rec["cargo_target_dir"], str(override_target_dir))
+            self.assertEqual(rec["cargo_build_build_dir"], str(host_cargo_build))
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        self.assertFalse((remote_dir / "target").exists())
+        self.assertTrue((override_target_dir / "cached-artifact").exists())
+
+    def test_remote_mode_runs_gitleaks_remotely_when_remote_binary_qualifies(self):
+        """In remote mode, when a gitleaks binary at or above the pinned
+        minimum is on the remote PATH, gitleaks scans the streamed tree on the
+        remote host with the same PASS line without needing local gitleaks or
+        docker."""
+        docker_dir, docker_marker = self.install_failing_docker()
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_gitleaks_version="8.30.1",
+        )
+        # Drop local scanner_dir from PATH and expose failing docker instead.
+        ssh_dir = self.work / "ssh-bin"
+        self.env["PATH"] = f"{ssh_dir}:{self.tools_dir}:{docker_dir}"
+        remote_dir = self.work / "remote-gitleaks-pass"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["HERDR_BIN_PATH"] = "/must/not/reach/remote"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(docker_marker.exists(), "docker must never be invoked")
+        self.assertIn("PASS: gitleaks dir scan", result.stdout)
+        self.assertIn(f"overall: PASS -- export at {self.output}", result.stdout)
+
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(
+            [rec["cmd"] for rec in remote_records],
+            [
+                "cargo build --locked",
+                "cargo test --workspace --locked",
+                "python3 conformance/run_all.py",
+                "gitleaks dir . --config .gitleaks.toml -v",
+            ],
+        )
+        # Remote gitleaks ran in the exact streamed export tree with HERDR_* unset.
+        self.assertEqual(len({rec["cwd"] for rec in remote_records}), 1)
+        self.assertEqual(remote_records[-1]["readme"], "public source\n")
+        self.assertEqual(remote_records[-1]["herdr_vars"], [])
+        # Local checks log only has private-names (gitleaks ran remotely).
+        local_logs = (self.work / "checks.log").read_text().splitlines()
+        self.assertEqual(len(local_logs), 1)
+        self.assertTrue(local_logs[0].startswith("private-names "))
+        # Streamed directory cleaned up after remote gitleaks finished.
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        # unpack, cargo build, cargo test, conformance, probe, remote gitleaks, cleanup
+        self.assertEqual(len(ssh_calls), 7)
+
+    def test_remote_mode_remote_gitleaks_failure_does_not_fall_back_to_local(self):
+        """When remote gitleaks is eligible and its scan fails, export-fresh.sh
+        reports FAIL: gitleaks dir scan and does not fall back to local
+        gitleaks."""
+        _, remote_check_log, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_gitleaks_version="9.0.0",
+        )
+        remote_dir = self.work / "remote-gitleaks-fail"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["FAIL_REMOTE_CHECK"] = "gitleaks dir . --config .gitleaks.toml -v"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL: gitleaks dir scan", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(remote_records[-1]["cmd"], "gitleaks dir . --config .gitleaks.toml -v")
+        local_logs = (self.work / "checks.log").read_text().splitlines()
+        self.assertEqual(len(local_logs), 1)
+        self.assertTrue(local_logs[0].startswith("private-names "))
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+    def test_remote_mode_old_remote_gitleaks_falls_back_to_local(self):
+        """When the remote host only has an older gitleaks binary, remote mode
+        falls back to an eligible local gitleaks binary."""
+        _, remote_check_log, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_gitleaks_version="8.18.1",
+        )
+        remote_dir = self.work / "remote-gitleaks-old"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS: gitleaks dir scan", result.stdout)
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(
+            [rec["cmd"] for rec in remote_records],
+            ["cargo build --locked", "cargo test --workspace --locked", "python3 conformance/run_all.py"],
+        )
+        local_logs = (self.work / "checks.log").read_text().splitlines()
+        self.assertEqual(len(local_logs), 2)
+        self.assertTrue(local_logs[1].startswith("gitleaks dir "))
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+    def test_remote_mode_no_gitleaks_anywhere_refuses_and_never_invokes_docker(self):
+        """When neither remote nor local PATH has an eligible gitleaks binary,
+        remote mode refuses with FAIL: gitleaks dir scan and an install message
+        naming the minimum version, never invokes docker, and still cleans up."""
+        docker_dir, docker_marker = self.install_failing_docker()
+        _, _, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_gitleaks_version=None,
+        )
+        ssh_dir = self.work / "ssh-bin"
+        self.env["PATH"] = f"{ssh_dir}:{self.tools_dir}:{docker_dir}"
+        remote_dir = self.work / "remote-gitleaks-missing"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(docker_marker.exists(), "docker must never be invoked")
+        self.assertIn("FAIL: gitleaks dir scan", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        self.assertIn("install", result.stderr.lower())
+        self.assertIn("8.30.1", result.stderr)
+        self.assertNotIn("docker", result.stderr.lower())
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+    def test_remote_mode_missing_host_or_dir_refused(self):
+        """MV_EXPORT_VERIFY=remote without HOST or DIR (or with invalid
+        values) refuses with exit 2 and never calls ssh or creates output."""
+        ssh_log, _, _ = self.install_fake_ssh(fail_local_heavy=True)
+        cases = [
+            ("missing_both", {"MV_EXPORT_VERIFY": "remote"}),
+            ("missing_dir", {"MV_EXPORT_VERIFY": "remote", "MV_EXPORT_VERIFY_HOST": "build-host"}),
+            ("missing_host", {"MV_EXPORT_VERIFY": "remote", "MV_EXPORT_VERIFY_DIR": "/srv/verify"}),
+            ("blank_host", {"MV_EXPORT_VERIFY": "remote", "MV_EXPORT_VERIFY_HOST": "   ", "MV_EXPORT_VERIFY_DIR": "/srv/verify"}),
+            ("root_dir", {"MV_EXPORT_VERIFY": "remote", "MV_EXPORT_VERIFY_HOST": "build-host", "MV_EXPORT_VERIFY_DIR": "/"}),
+            ("blank_cargo_home", {"MV_EXPORT_VERIFY": "remote", "MV_EXPORT_VERIFY_HOST": "build-host", "MV_EXPORT_VERIFY_DIR": "/srv/verify", "MV_EXPORT_VERIFY_CARGO_HOME": "   "}),
+            ("blank_target_dir", {"MV_EXPORT_VERIFY": "remote", "MV_EXPORT_VERIFY_HOST": "build-host", "MV_EXPORT_VERIFY_DIR": "/srv/verify", "MV_EXPORT_VERIFY_TARGET_DIR": "   "}),
+            ("invalid_mode", {"MV_EXPORT_VERIFY": "bogus"}),
+        ]
+        tracked_keys = (
+            "MV_EXPORT_VERIFY",
+            "MV_EXPORT_VERIFY_HOST",
+            "MV_EXPORT_VERIFY_DIR",
+            "MV_EXPORT_VERIFY_CARGO_HOME",
+            "MV_EXPORT_VERIFY_TARGET_DIR",
+        )
+        for label, extra in cases:
+            with self.subTest(case=label):
+                saved = {k: self.env.get(k) for k in tracked_keys}
+                for k in saved:
+                    self.env.pop(k, None)
+                self.env.update(extra)
+                try:
+                    result = self.export()
+                finally:
+                    for k, v in saved.items():
+                        if v is None:
+                            self.env.pop(k, None)
+                        else:
+                            self.env[k] = v
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertTrue(result.stderr.strip(), "refusal must print a clear message")
+                self.assertFalse(ssh_log.exists(), "ssh must not be invoked on invalid config")
+                self.assertFalse(self.output.exists(), "output dir must not be created on setup error")
+
+    def test_remote_cargo_test_failure_yields_fail_and_cleans_up(self):
+        """A failing remote `cargo test --workspace --locked` produces the
+        same FAIL check line and overall FAIL status as local mode, still
+        removes the remote <export-id> working directory, and never creates
+        <dir>/target."""
+        _, _, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote-fail"
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+        self.env["FAIL_REMOTE_CHECK"] = "cargo test --workspace --locked"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("PASS: cargo build --locked", result.stdout)
+        self.assertIn("FAIL: cargo test --workspace --locked", result.stdout)
+        self.assertIn("PASS: conformance/run_all.py", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        self.assertFalse((remote_dir / "target").exists())
+
+    def enable_remote_mode(self, remote_dir):
+        """Point export-fresh.sh at the fake ssh host and `remote_dir`."""
+        self.env["MV_EXPORT_VERIFY"] = "remote"
+        self.env["MV_EXPORT_VERIFY_HOST"] = "build-host"
+        self.env["MV_EXPORT_VERIFY_DIR"] = str(remote_dir)
+
+    def install_recording_local_gitleaks(self):
+        """Replace the local fixture `gitleaks` with an eligible one that
+        records every invocation, `version` included, and return the
+        record's path."""
+        marker = self.work / "local-gitleaks-invoked.log"
+        gitleaks = self.scanner_dir / "gitleaks"
+        gitleaks.write_text(
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$*" >> "{marker}"\n'
+            'if [ "$1" = version ]; then printf "8.30.1\\n"; fi\n'
+        )
+        gitleaks.chmod(0o755)
+        return marker
+
+    def test_remote_gitleaks_probe_transport_failure_fails_without_local_fallback(self):
+        """An ssh transport failure (exit 255) on the remote gitleaks probe
+        is not proof the remote host lacks gitleaks: the scan fails, overall
+        FAIL, and the eligible local gitleaks is never invoked.
+
+        Revert mutation: restoring the probe to `ssh ... || true` (an empty
+        reply read as 'absent') runs the local gitleaks and passes overall,
+        failing this test."""
+        ssh_log, _, _ = self.install_fake_ssh(
+            fail_local_heavy=True,
+            remote_gitleaks_version="8.30.1",
+        )
+        local_gitleaks = self.install_recording_local_gitleaks()
+        remote_dir = self.work / "remote-probe-transport-failure"
+        self.enable_remote_mode(remote_dir)
+        self.env["FAKE_SSH_FAIL_ON"] = "command -v gitleaks"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL: gitleaks dir scan", result.stdout)
+        self.assertNotIn("PASS: gitleaks dir scan", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        self.assertIn("ssh exit 255", result.stderr)
+        self.assertFalse(local_gitleaks.exists(), "local gitleaks must not run after a failed probe")
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        failed = [call for call in ssh_calls if call["transport_failed"]]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("command -v gitleaks", failed[0]["remote_cmd"])
+        self.assertFalse(any("gitleaks dir" in call["remote_cmd"] for call in ssh_calls))
+        self.assertIn("PASS: remote cleanup", result.stdout)
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+    def test_remote_unpack_transport_failure_stops_before_heavy_steps(self):
+        """An ssh transport failure (exit 255) while streaming the export
+        fails the run (exit 1, never overall PASS) before any remote build,
+        test, or conformance step, and only the best-effort trap cleanup
+        follows.
+
+        Revert mutation: ignoring the unpack ssh status (`ssh ... || true`
+        or dropping its `exit 1`) runs the heavy steps over ssh, failing
+        the call-count and no-build-heading assertions."""
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote-unpack-transport-failure"
+        self.enable_remote_mode(remote_dir)
+        self.env["FAKE_SSH_FAIL_ON"] = "tar -x"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("overall: PASS", result.stdout)
+        self.assertNotIn("== cargo build --locked ==", result.stdout)
+        self.assertIn("could not stream export to build-host:", result.stderr)
+        self.assertFalse(remote_check_log.exists(), "no remote check may run after a failed unpack")
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        # failed unpack, then the EXIT trap's best-effort cleanup
+        self.assertEqual(len(ssh_calls), 2)
+        self.assertTrue(ssh_calls[0]["transport_failed"])
+        self.assertIn("tar -x", ssh_calls[0]["remote_cmd"])
+        self.assertIn("rm -rf", ssh_calls[1]["remote_cmd"])
+        self.assertNotIn("tar -x", ssh_calls[1]["remote_cmd"])
+        self.assertEqual(list(self.work.glob("multiverse-remote-export.*")), [])
+
+    def test_remote_heavy_step_transport_failure_fails_that_check(self):
+        """An ssh transport failure (exit 255) on the remote
+        `cargo test --workspace --locked` step fails that check and the
+        run, while the other heavy steps and the cleanup still pass.
+
+        Revert mutation: discarding run_remote_step's ssh status (e.g.
+        `... </dev/null || :`) reports PASS for the step that never ran,
+        failing this test."""
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote-step-transport-failure"
+        self.enable_remote_mode(remote_dir)
+        self.env["FAKE_SSH_FAIL_ON"] = "cargo test"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("PASS: cargo build --locked", result.stdout)
+        self.assertIn("FAIL: cargo test --workspace --locked", result.stdout)
+        self.assertIn("PASS: conformance/run_all.py", result.stdout)
+        self.assertIn("PASS: remote cleanup", result.stdout)
+        self.assertIn("overall: FAIL", result.stdout)
+        remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(
+            [rec["cmd"] for rec in remote_records],
+            ["cargo build --locked", "python3 conformance/run_all.py"],
+        )
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        self.assertEqual([call["transport_failed"] for call in ssh_calls].count(True), 1)
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+    def test_remote_cleanup_transport_failure_fails_overall(self):
+        """When only the final cleanup ssh fails (exit 255), every check
+        still passes but `FAIL: remote cleanup` makes overall FAIL, the
+        error names the <export-id> left behind, and the EXIT trap does not
+        retry it.
+
+        Revert mutation: restoring cleanup_remote_work to only warn (with
+        the normal path ignoring its status) prints overall PASS while
+        <export-id> stays behind, failing this test."""
+        ssh_log, _, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote-cleanup-transport-failure"
+        self.enable_remote_mode(remote_dir)
+        # unpack, cargo build, cargo test, conformance, gitleaks probe, cleanup
+        self.env["FAKE_SSH_FAIL_ON"] = "6"
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for expected in (
+            "PASS: cargo build --locked",
+            "PASS: cargo test --workspace --locked",
+            "PASS: conformance/run_all.py",
+            "PASS: check-private-names.sh",
+            "PASS: gitleaks dir scan",
+            "FAIL: remote cleanup",
+            "PASS: tracked tree unchanged by checks",
+            f"overall: FAIL -- export at {self.output}",
+        ):
+            self.assertIn(expected, result.stdout)
+        self.assertNotIn("overall: PASS", result.stdout)
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        self.assertEqual(len(ssh_calls), 6)
+        self.assertTrue(ssh_calls[5]["transport_failed"])
+        self.assertIn("rm -rf", ssh_calls[5]["remote_cmd"])
+        self.assertNotIn("tar -x", ssh_calls[5]["remote_cmd"])
+        left_behind = list(remote_dir.iterdir())
+        self.assertEqual(len(left_behind), 1)
+        self.assertTrue(left_behind[0].name.startswith("mv-export-"))
+        self.assertIn(f"could not remove remote directory {left_behind[0]}", result.stderr)
+        self.assertIn("ssh exit 255", result.stderr)
+
+    def test_default_mode_unchanged_with_ssh_on_path(self):
+        """When MV_EXPORT_VERIFY is unset, export-fresh.sh runs all checks
+        locally and never invokes ssh, keeping default behavior unchanged."""
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(fail_local_heavy=False)
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(ssh_log.exists(), "default mode must never call ssh")
+        self.assertFalse(remote_check_log.exists(), "default mode must never run remote checks")
+        log_lines = (self.work / "checks.log").read_text().splitlines()
+        self.assertEqual(log_lines[:3], [
+            "cargo build --locked",
+            "cargo test --workspace --locked",
+            "python3 conformance/run_all.py",
+        ])
+        self.assertEqual(len(log_lines), 5)
+        self.assertIn(f"overall: PASS -- export at {self.output}", result.stdout)
 
 
 if __name__ == "__main__":

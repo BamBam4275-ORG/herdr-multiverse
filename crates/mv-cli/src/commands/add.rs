@@ -1,16 +1,27 @@
-//! `multiverse add <path> [--name NAME] [--dry-run]`: register an existing
-//! project by appending a `[projects.<name>]` table to `config.toml`.
+//! `multiverse add <path> [--name NAME] [--seat SEAT] [--dry-run]`: register
+//! an existing project by appending a `[projects.<name>]` table to
+//! `config.toml`.
+//!
+//! `--seat` pins the new project to one configured seat by writing
+//! `seat = "<seat>"` into that table, and nothing else: `queue` already
+//! defaults to `"own"` (with `max_lanes` 2) once `seat` is set, so neither is
+//! written. A seat that names no configured account is refused (exit 2)
+//! before anything is read from the project path or written
+//! ([`require_configured_seat`]).
 //!
 //! Validation (duplicate name/path checks) goes through the real
-//! `mv_config::load::Config` merged in from `main` partway through this
-//! task. The actual *write* still renders plain text rather than using
-//! `mv_config::edit`'s `toml_edit`-based appender: that appender needs a
-//! `toml_edit::DocumentMut` in the caller's own code, and `toml_edit` is
-//! not a declared `mv-cli` dependency (unlike `mv-config` itself, which
-//! `mv-cli` already depends on for reading). Adding it was judged outside
-//! this task's scope — see `result.md`'s undecided-calls list — so this
-//! keeps the same "append, never rewrite" *content* discipline as a
-//! plain-text append, without `toml_edit`'s comment-preserving round-trip.
+//! `mv_config::load::Config`. The write goes through
+//! [`mv_config::edit::append_project`] on a `toml_edit::DocumentMut` of the
+//! file's current text (card `20261206-b-699b5b`), not a hand-escaped text
+//! append: `toml_edit` keeps every comment and the formatting of everything
+//! it does not touch, quotes the key and path itself, and places the new
+//! table under the existing `projects` table however that was spelled
+//! (`[projects.x]` headers, or `projects.x.path` dotted keys). A config
+//! whose `projects` is an inline table is refused rather than rewritten.
+//! The edited text is re-parsed with [`mv_config::load::load_config_str`]
+//! before anything is written, so a refusal at any step leaves
+//! `config.toml` byte-identical.
+//!
 //! The write itself goes through [`mv_core::atomic::write_atomic`] (same
 //! temp-file-plus-rename helper `mv_config::migrate::migrate_file` uses for
 //! its own live-config write) rather than an in-place `OpenOptions::append`,
@@ -24,12 +35,14 @@
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+use mv_config::edit;
 use mv_config::load::Config;
+use toml_edit::{DocumentMut, Item, Table};
 
 use super::doctor::{project_path, resolve_config_path};
 use super::onboard::recommended_chain_lines;
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
-use crate::exit::{Failure, NEEDS_CONFIG};
+use crate::exit::{Failure, NEEDS_CONFIG, UNKNOWN};
 
 /// Same fix as `start.rs`'s `print_config_load_error` (card
 /// `20261102-b-5c41bb`): this file owns only this call site, so it keeps
@@ -43,46 +56,25 @@ fn print_config_load_error(message: &str) {
     }
 }
 
-/// Escapes `s` for use inside a TOML basic string (`"…"`): backslash,
-/// double quote, and any control byte — a basic string cannot contain a
-/// literal newline, tab, or other control character any more than it can
-/// contain an unescaped quote. Shared by `toml_quote_key`'s quoted branch
-/// and by `register`'s `path = "…"` value, since a project directory's
-/// name can legally contain any of these on a real filesystem.
-fn toml_escape_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+/// Refuses a `--seat` value that names no configured seat, with exit 2 —
+/// the code a bad flag value gets from argument parsing, since the set of
+/// valid seats is only known once the config is loaded. Every seat is an
+/// `[accounts.<name>]` table (a `[seats.<name>]` table must itself name
+/// one), so the accounts are the whole set.
+pub(crate) fn require_configured_seat(config: &Config, seat: &str) -> Result<(), Failure> {
+    if config.accounts.contains_key(seat) {
+        return Ok(());
+    }
+    let known: Vec<&str> = config.accounts.keys().map(String::as_str).collect();
+    eprintln!(
+        "error: --seat {seat:?} is not a configured seat; known seats: {}",
+        if known.is_empty() {
+            "(none)".to_owned()
+        } else {
+            known.join(", ")
         }
-    }
-    out
-}
-
-/// Bare TOML keys allow `[A-Za-z0-9_-]`; quote anything else. Spec-cli.md
-/// §7 (commit `4dc61bb`) flags exactly this as a port-breaking regression
-/// in the Python original: "`add` not quoting/escaping a project name that
-/// the config reload then couldn't parse back."
-fn toml_quote_key(name: &str) -> String {
-    let is_bare = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if is_bare {
-        name.to_string()
-    } else {
-        format!("\"{}\"", toml_escape_string(name))
-    }
+    );
+    Err(Failure::Reported(UNKNOWN))
 }
 
 /// Append a `[projects.<name>]` table naming `canonical_path` to
@@ -96,30 +88,47 @@ fn toml_quote_key(name: &str) -> String {
 /// the same seats. This is an intentional break from the Python original's
 /// `_cmd_add_locked` vendor-family ordering (card `20261123-b-4700bb`).
 ///
-/// The write rereads `config_path`'s current bytes, appends the block in
-/// memory, and rewrites the whole file through
-/// [`mv_core::atomic::write_atomic`] — a same-directory temp file, fsync,
-/// rename, directory fsync — rather than opening `config_path` and
-/// appending to it directly, so a crash partway through never leaves the
-/// live file holding a truncated block.
+/// The write rereads `config_path`'s current text, adds the table with
+/// [`append_project_table`], re-parses the result with
+/// [`mv_config::load::load_config_str`], and only then rewrites the whole
+/// file through [`mv_core::atomic::write_atomic`] — a same-directory temp
+/// file, fsync, rename, directory fsync — so a crash partway through never
+/// leaves the live file holding a truncated block, and a refusal at any
+/// step leaves it byte-identical.
 ///
-/// Returns the rendered block (for `--dry-run` display) without writing
-/// when `dry_run` is true.
+/// `seat`, when set, is written as `seat = "<seat>"` right after `path`;
+/// the caller validates it first with [`require_configured_seat`].
+///
+/// Returns the rendered block (for `--dry-run` display) without reading or
+/// writing `config_path` when `dry_run` is true.
 pub(crate) fn register(
     config_path: &Path,
     config: &Config,
     canonical_path: &Path,
     name: &str,
+    seat: Option<&str>,
     dry_run: bool,
 ) -> Result<String, Failure> {
-    register_with_chains(
+    register_block(
         config_path,
         config,
         canonical_path,
         name,
         recommended_chain_lines(config),
+        seat,
         dry_run,
     )
+}
+
+/// Sidecar lock `add` holds around the load/validate/append write.
+/// Onboard's first-project write takes the same lock on the same path
+/// (`<config>.lock`) so the two cannot interleave.
+pub(crate) fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, Failure> {
+    let mut lock_path = config_path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    mv_core::lock::acquire_default(Path::new(&lock_path), "config add").map_err(|error| {
+        Failure::AccountSelection(format!("{error}; retry when the other add finishes"))
+    })
 }
 
 /// [`register`] with the chain table body supplied by the caller rather
@@ -133,6 +142,82 @@ pub(crate) fn register_with_chains(
     chains: Option<String>,
     dry_run: bool,
 ) -> Result<String, Failure> {
+    register_block(
+        config_path,
+        config,
+        canonical_path,
+        name,
+        chains,
+        None,
+        dry_run,
+    )
+}
+
+fn register_block(
+    config_path: &Path,
+    config: &Config,
+    canonical_path: &Path,
+    name: &str,
+    chains: Option<String>,
+    seat: Option<&str>,
+    dry_run: bool,
+) -> Result<String, Failure> {
+    reject_duplicate_project(config, canonical_path, name)?;
+    let Some(chains) = chains else {
+        return Err(Failure::AccountSelection(
+            "No role can be served by any available account, so a chain table \
+             would be empty.\nCheck `multiverse accounts` and your roles' \
+             `models` tables."
+                .into(),
+        ));
+    };
+    let block = write_project_table(
+        config_path,
+        config,
+        canonical_path,
+        name,
+        seat,
+        Some(&chains),
+        dry_run,
+    )?;
+    if dry_run {
+        println!("Would append to {}:{block}", config_path.display());
+    } else {
+        println!("Added to {}:{block}", config_path.display());
+    }
+    Ok(block)
+}
+
+/// Like [`register_with_chains`], but `None` omits the chain table
+/// instead of refusing. Used by onboard when the operator declines the
+/// recommended chains. Does not print; the caller previews the returned
+/// block, which is the same table rendered on its own so quotes and
+/// escapes match the bytes that land in the file.
+pub(crate) fn register_project(
+    config_path: &Path,
+    config: &Config,
+    canonical_path: &Path,
+    name: &str,
+    chains: Option<&str>,
+    dry_run: bool,
+) -> Result<String, Failure> {
+    reject_duplicate_project(config, canonical_path, name)?;
+    write_project_table(
+        config_path,
+        config,
+        canonical_path,
+        name,
+        None,
+        chains,
+        dry_run,
+    )
+}
+
+fn reject_duplicate_project(
+    config: &Config,
+    canonical_path: &Path,
+    name: &str,
+) -> Result<(), Failure> {
     if config.projects.contains_key(name) {
         println!("config error: a project named {name:?} is already configured.");
         return Err(Failure::Reported(NEEDS_CONFIG));
@@ -148,24 +233,30 @@ pub(crate) fn register_with_chains(
         );
         return Err(Failure::Reported(NEEDS_CONFIG));
     }
+    Ok(())
+}
 
-    let Some(chains) = chains else {
-        return Err(Failure::AccountSelection(
-            "No role can be served by any available account, so a chain table \
-             would be empty.\nCheck `multiverse accounts` and your roles' \
-             `models` tables."
-                .into(),
-        ));
-    };
-    let key = toml_quote_key(name);
-    let mut block = format!(
-        "\n[projects.{key}]\npath = \"{}\"\n",
-        toml_escape_string(&canonical_path.display().to_string())
-    );
-    block.push_str(&format!("\n[projects.{key}.chains]\n{chains}"));
+/// Preview, re-parse through [`mv_config::load::load_config_str`], then
+/// atomically replace `config_path`. Callers print the returned block.
+fn write_project_table(
+    config_path: &Path,
+    config: &Config,
+    canonical_path: &Path,
+    name: &str,
+    seat: Option<&str>,
+    chains: Option<&str>,
+    dry_run: bool,
+) -> Result<String, Failure> {
+    let path_value = canonical_path.display().to_string();
+    // The displayed block is the same table rendered on its own, so the
+    // preview and the `Added to` echo show exactly what lands in the file.
+    let mut preview = DocumentMut::new();
+    append_project_table(&mut preview, name, &path_value, seat, chains).map_err(|message| {
+        Failure::Operation(format!("could not render the project block: {message}"))
+    })?;
+    let block = preview.to_string();
 
     if dry_run {
-        println!("Would append to {}:{block}", config_path.display());
         return Ok(block);
     }
 
@@ -181,12 +272,59 @@ pub(crate) fn register_with_chains(
     })?;
     let config_path = resolved.as_path();
     let original_mode = file_mode(config_path)?;
-    let mut new_contents = std::fs::read(config_path).map_err(|error| {
+    let text = std::fs::read_to_string(config_path).map_err(|error| {
         Failure::Operation(format!("could not read {}: {error}", config_path.display()))
     })?;
-    new_contents.extend_from_slice(block.as_bytes());
+    let mut doc: DocumentMut = text.parse().map_err(|error| {
+        println!(
+            "config error: could not parse {}: {error}",
+            config_path.display()
+        );
+        Failure::Reported(NEEDS_CONFIG)
+    })?;
+    if doc.get("projects").is_some_and(Item::is_inline_table) {
+        println!(
+            "config error: `projects` in {} is an inline table, so a [projects.{name}] \
+             table cannot be added to it without rewriting that line.\nRewrite it as \
+             one [projects.<name>] table per project, then add this project again.",
+            config_path.display()
+        );
+        return Err(Failure::Reported(NEEDS_CONFIG));
+    }
+    append_project_table(&mut doc, name, &path_value, seat, chains).map_err(|message| {
+        println!("config error: {message}");
+        Failure::Reported(NEEDS_CONFIG)
+    })?;
+    let new_contents = doc.to_string();
 
-    mv_core::atomic::write_atomic(config_path, &new_contents).map_err(|error| {
+    // Validate before writing: the edited text must load, hold exactly the
+    // projects it held before plus this one, and name this one at this path.
+    let reloaded = mv_config::load::load_config_str(&new_contents, config_path);
+    let valid = match &reloaded {
+        Ok(reloaded) => {
+            reloaded
+                .projects
+                .keys()
+                .filter(|key| key.as_str() != name)
+                .eq(config.projects.keys())
+                && reloaded.projects.get(name).and_then(project_path) == Some(canonical_path)
+                && reloaded.placement(name).seat.as_deref() == seat
+        }
+        Err(_) => false,
+    };
+    if !valid {
+        let reason = match reloaded {
+            Err(error) => error.to_string(),
+            Ok(_) => format!("project {name:?} did not read back at {path_value}"),
+        };
+        println!(
+            "config error: refusing to write {}: the edited config would not load back: {reason}",
+            config_path.display()
+        );
+        return Err(Failure::Reported(NEEDS_CONFIG));
+    }
+
+    mv_core::atomic::write_atomic(config_path, new_contents.as_bytes()).map_err(|error| {
         Failure::Operation(format!(
             "could not write {}: {error}",
             config_path.display()
@@ -194,8 +332,67 @@ pub(crate) fn register_with_chains(
     })?;
     restore_file_mode(config_path, original_mode)?;
 
-    println!("Added to {}:{block}", config_path.display());
     Ok(block)
+}
+
+/// Adds `[projects.<name>]` (`path = <path>`, then `seat = <seat>` when
+/// pinned) and, when `chains` is `Some`, its `[projects.<name>.chains]`
+/// table (`chains`, rendered TOML lines, comments included) to `doc`
+/// through [`edit::append_project`],
+/// which refuses an existing `projects.<name>` and a non-table
+/// `projects`. A missing `projects` parent is created implicit, so it
+/// prints no empty `[projects]` header of its own. Each new table is
+/// preceded by a blank line, the same shape the hand-written append
+/// produced.
+fn append_project_table(
+    doc: &mut DocumentMut,
+    name: &str,
+    path: &str,
+    seat: Option<&str>,
+    chains: Option<&str>,
+) -> Result<(), String> {
+    let chains_table = match chains {
+        Some(chains) => {
+            let chains_doc: DocumentMut = format!("[chains]\n{chains}")
+                .parse()
+                .map_err(|error| format!("the chain table is not valid TOML: {error}"))?;
+            if !chains_doc
+                .trailing()
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                return Err("the chain table ends in a comment with no key to attach it to".into());
+            }
+            let Some(Item::Table(mut chains_table)) = chains_doc.into_table().remove("chains")
+            else {
+                return Err("the chain table did not parse as a table".into());
+            };
+            chains_table.set_position(None);
+            chains_table.decor_mut().set_prefix("\n");
+            Some(chains_table)
+        }
+        None => None,
+    };
+
+    let root = doc.as_table_mut();
+    if !root.contains_key("projects") {
+        let mut projects = Table::new();
+        projects.set_implicit(true);
+        root.insert("projects", Item::Table(projects));
+    }
+    let mut fields = vec![("path", path)];
+    fields.extend(seat.map(|seat| ("seat", seat)));
+    edit::append_project(doc, name, &fields).map_err(|error| error.to_string())?;
+    let project = doc["projects"][name]
+        .as_table_mut()
+        .ok_or_else(|| format!("projects.{name} was not added as a table"))?;
+    project.decor_mut().set_prefix("\n");
+    if let Some(chains_table) = chains_table {
+        project.insert("chains", Item::Table(chains_table));
+    }
+    Ok(())
 }
 
 /// `config_path`'s current permission mode, read before [`write_atomic`]
@@ -267,21 +464,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let _lock = if args.get_flag("dry-run") {
         None
     } else {
-        let mut lock_path = config_path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        Some(
-            mv_core::lock::acquire_default(Path::new(&lock_path), "config add").map_err(
-                |error| {
-                    Failure::AccountSelection(format!("{error}; retry when the other add finishes"))
-                },
-            )?,
-        )
+        Some(lock_config(&config_path)?)
     };
     let config = mv_config::load::load_config(&config_path).map_err(|error| {
         print_config_load_error(&error.to_string());
         Failure::Reported(NEEDS_CONFIG)
     })?;
 
+    let seat = args.get_one::<String>("seat").map(String::as_str);
+    if let Some(seat) = seat {
+        require_configured_seat(&config, seat)?;
+    }
     let raw_path = args.get_one::<String>("path").expect("path is required");
     let dry_run = args.get_flag("dry-run");
     let canonical = canonicalize_project_path(raw_path)?;
@@ -309,7 +502,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             Failure::Operation("could not derive a project name from the path".into())
         })?;
 
-    register(&config_path, &config, &canonical, &name, dry_run)?;
+    register(&config_path, &config, &canonical, &name, seat, dry_run)?;
     Ok(())
 }
 
@@ -379,11 +572,11 @@ mod tests {
         );
     }
 
-    /// Scout finding `da3b15` item 4: `register`'s write must produce the
-    /// same bytes a plain-text append always did — old bytes, comments
-    /// included, untouched, with the rendered block tacked on at the
-    /// end — even though it now goes through a read-whole-file-then-
-    /// atomic-rewrite path rather than `OpenOptions::append`.
+    /// Scout finding `da3b15` item 4, as amended by card `20261206-b-699b5b`:
+    /// every old byte, comments included, survives untouched. The block
+    /// now goes through `toml_edit`, which keeps the document's trailing
+    /// comment at the end of the file, so the block lands just before
+    /// that comment rather than after it.
     #[test]
     fn register_appends_the_block_byte_identically_to_a_config_with_comments() {
         let dir = tempfile::tempdir().unwrap();
@@ -406,10 +599,16 @@ codex = \"m\"
         std::fs::write(&config_path, toml).unwrap();
         let config = mv_config::load::load_config_str(toml, &config_path).unwrap();
 
-        let block = register(&config_path, &config, &project_dir, "newrepo", false).unwrap();
+        let block = register(&config_path, &config, &project_dir, "newrepo", None, false).unwrap();
 
-        let expected = format!("{toml}{block}");
-        assert_eq!(std::fs::read(&config_path).unwrap(), expected.as_bytes());
+        let trailing = "# trailing comment, must survive untouched\n";
+        let head = toml.strip_suffix(trailing).unwrap();
+        let expected = format!("{head}{block}{trailing}");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            expected,
+            "old bytes untouched, block before the document's trailing comment"
+        );
     }
 
     /// Scout finding `da3b15` item 4, proof (2): modeled on
@@ -444,7 +643,7 @@ codex = \"m\"
 
         let before = std::fs::metadata(&config_path).unwrap();
 
-        let block = register(&config_path, &config, &project_dir, "newrepo", false).unwrap();
+        let block = register(&config_path, &config, &project_dir, "newrepo", None, false).unwrap();
 
         let after = std::fs::metadata(&config_path).unwrap();
         assert_ne!(
@@ -491,7 +690,7 @@ codex = \"m\"
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let config = mv_config::load::load_config_str(toml, &link).unwrap();
 
-        let block = register(&link, &config, &project_dir, "newrepo", false).unwrap();
+        let block = register(&link, &config, &project_dir, "newrepo", None, false).unwrap();
 
         assert!(
             std::fs::symlink_metadata(&link)
@@ -535,6 +734,7 @@ codex = "m"
             &config,
             &project_dir,
             "projx",
+            None,
             true,
         )
         .unwrap();
@@ -556,6 +756,7 @@ codex = "m"
             &config,
             &project_dir,
             "newrepo",
+            None,
             true,
         )
     }
@@ -844,5 +1045,182 @@ claude = "m"
         let err = dry_run_block(toml).unwrap_err();
         assert_eq!(err.code(), 3);
         assert!(err.to_string().contains("No role can be served"), "{err}");
+    }
+    /// Card `20261206-b-699b5b` fixtures: one seat and one role, so the
+    /// recommended chain table is non-empty and every config below loads.
+    const SEAT: &str = "[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n";
+    const ROLE: &str = "[roles.scout]\n[roles.scout.models]\ncodex = \"m\"\n";
+
+    /// Writes `toml` to a temp `config.toml`, makes a `newrepo` project
+    /// directory beside it, and runs a real (non-dry-run) [`register`]
+    /// against the config `toml` loads as.
+    fn register_into(toml: &str) -> (tempfile::TempDir, PathBuf, Result<String, Failure>) {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("newrepo");
+        std::fs::create_dir(&project_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, toml).unwrap();
+        let config = mv_config::load::load_config_str(toml, &config_path).unwrap();
+        let result = register(&config_path, &config, &project_dir, "newrepo", None, false);
+        (dir, config_path, result)
+    }
+
+    /// Every `#` comment line in `before` still appears in `after`.
+    fn assert_comments_kept(before: &str, after: &str) {
+        for line in before.lines().filter(|line| line.contains('#')) {
+            let comment = &line[line.find('#').unwrap()..];
+            assert!(after.contains(comment), "lost {comment:?}:\n{after}");
+        }
+    }
+
+    /// Reloads `config_path` and checks `newrepo` and every name in
+    /// `others` are registered, `newrepo` at its own directory.
+    fn assert_reloads_with(config_path: &Path, others: &[&str]) -> String {
+        let text = std::fs::read_to_string(config_path).unwrap();
+        let reloaded = mv_config::load::load_config_str(&text, config_path)
+            .unwrap_or_else(|error| panic!("written config must load: {error}\n{text}"));
+        let project_dir = config_path.parent().unwrap().join("newrepo");
+        assert_eq!(
+            reloaded.projects.get("newrepo").and_then(project_path),
+            Some(project_dir.as_path()),
+            "{text}"
+        );
+        for other in others {
+            assert!(reloaded.projects.contains_key(*other), "{other}:\n{text}");
+        }
+        assert_eq!(reloaded.projects.len(), others.len() + 1, "{text}");
+        assert!(
+            reloaded.projects["newrepo"]
+                .chains
+                .contains_key(&mv_config::roles::Role::Scout),
+            "{text}"
+        );
+        text
+    }
+
+    /// An inline `projects = { ... }` table cannot take a new header table
+    /// without rewriting it; the raw append wrote a second definition of
+    /// `projects` the loader could not parse. Now refused, file untouched.
+    #[test]
+    fn register_refuses_an_inline_projects_table_and_leaves_the_file_byte_identical() {
+        let toml = format!(
+            "# inline projects, must survive\nprojects = {{ other = {{ path = \"/tmp\" }} }}\n\n{SEAT}\n{ROLE}"
+        );
+        let (_dir, config_path, result) = register_into(&toml);
+        assert_eq!(result.unwrap_err().code(), NEEDS_CONFIG);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
+    }
+
+    /// Dotted `projects.<x>.path` keys define the `projects` table at the
+    /// root; the new project joins it as a header table and both load.
+    #[test]
+    fn register_adds_beside_dotted_project_keys_and_keeps_comments() {
+        let toml = format!(
+            "# dotted projects, must survive\nprojects.other.path = \"/tmp\" # inline note\n\n{SEAT}\n{ROLE}# end of file\n"
+        );
+        let (_dir, config_path, result) = register_into(&toml);
+        result.unwrap();
+        let text = assert_reloads_with(&config_path, &["other"]);
+        assert_comments_kept(&toml, &text);
+        assert!(
+            text.contains("projects.other.path = \"/tmp\" # inline note"),
+            "{text}"
+        );
+    }
+
+    /// A config whose last section is not `projects` (and whose earlier
+    /// sections include a project with its own chains): the new project
+    /// joins the `projects` table and none of its keys land in, or take
+    /// keys from, the trailing section.
+    #[test]
+    fn register_keeps_a_trailing_section_intact_and_its_keys_its_own() {
+        let toml = format!(
+            "{SEAT}\n# projects\n[projects.other]\npath = \"/tmp\"\n\n[projects.other.chains]\nscout = [\"seat\"]\n\n# roles last\n{ROLE}# trailing comment\n"
+        );
+        let (_dir, config_path, result) = register_into(&toml);
+        result.unwrap();
+        let text = assert_reloads_with(&config_path, &["other"]);
+        assert_comments_kept(&toml, &text);
+        let doc: DocumentMut = text.parse().unwrap();
+        assert_eq!(
+            doc["roles"]["scout"]["models"]
+                .as_table()
+                .unwrap()
+                .iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            ["codex"],
+            "{text}"
+        );
+    }
+
+    /// Comments throughout a config, including inline ones and one inside
+    /// an existing project table, all survive the write.
+    #[test]
+    fn register_preserves_every_comment_in_the_config() {
+        let toml = format!(
+            "# top\n{SEAT}# after seat\n\n[projects.other] # header note\n# inside other\npath = \"/tmp\" # path note\n\n{ROLE}# bottom\n"
+        );
+        let (_dir, config_path, result) = register_into(&toml);
+        result.unwrap();
+        let text = assert_reloads_with(&config_path, &["other"]);
+        assert_comments_kept(&toml, &text);
+    }
+
+    /// A duplicate key the in-memory config already knows is refused by
+    /// the config check, and one only the file knows (a stale config) is
+    /// refused by `mv_config::edit` — both in the existing error style,
+    /// with the file left byte-identical.
+    #[test]
+    fn register_refuses_a_duplicate_key_and_leaves_the_file_byte_identical() {
+        let toml = format!("# keep\n{SEAT}\n[projects.newrepo]\npath = \"/tmp\"\n\n{ROLE}");
+        let (_dir, config_path, result) = register_into(&toml);
+        assert_eq!(result.unwrap_err().code(), NEEDS_CONFIG);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
+
+        // Stale config: the caller's view has no `newrepo`, the file does.
+        let stale = format!("{SEAT}\n{ROLE}");
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("newrepo");
+        std::fs::create_dir(&project_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, &toml).unwrap();
+        let config = mv_config::load::load_config_str(&stale, &config_path).unwrap();
+        let err =
+            register(&config_path, &config, &project_dir, "newrepo", None, false).unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
+    }
+
+    /// A project name that is not a bare TOML key is quoted by `toml_edit`
+    /// and reads back under the same name.
+    #[test]
+    fn register_quotes_a_name_that_is_not_a_bare_key() {
+        let toml = format!("{SEAT}\n{ROLE}");
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("newrepo");
+        std::fs::create_dir(&project_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, &toml).unwrap();
+        let config = mv_config::load::load_config_str(&toml, &config_path).unwrap();
+        register(
+            &config_path,
+            &config,
+            &project_dir,
+            "my.repo \"x\"",
+            None,
+            false,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        let reloaded = mv_config::load::load_config_str(&text, &config_path).unwrap();
+        assert_eq!(
+            reloaded
+                .projects
+                .get("my.repo \"x\"")
+                .and_then(project_path),
+            Some(project_dir.as_path()),
+            "{text}"
+        );
     }
 }

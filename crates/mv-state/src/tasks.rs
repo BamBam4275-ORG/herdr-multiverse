@@ -86,6 +86,43 @@ pub fn status_values_markdown() -> String {
         .join(", ")
 }
 
+/// Some agents finished from inside their task directory and repeated the
+/// relative task path. Read that nested copy only when the canonical entry
+/// is missing; invalid, stale, empty or unreadable canonical files still win.
+/// Nested entries must be regular files, never symlinks to other outcomes.
+/// This compatibility lookup never writes or moves either file.
+fn task_read_path(path: &Path) -> PathBuf {
+    if !matches!(std::fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    {
+        return path.to_path_buf();
+    }
+    let Some(task_dir) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let Some(task_id) = task_dir.file_name().and_then(|name| name.to_str()) else {
+        return path.to_path_buf();
+    };
+    if !mv_core::id::is_valid_identifier(task_id)
+        || task_dir.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("tasks"))
+        || task_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            != Some(std::ffi::OsStr::new(".multiverse"))
+    {
+        return path.to_path_buf();
+    }
+    let Some(file) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let nested = task_dir.join(".multiverse/tasks").join(task_id).join(file);
+    if std::fs::symlink_metadata(&nested).is_ok_and(|meta| meta.file_type().is_file()) {
+        nested
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Read a task's status file.
 ///
 /// `None` means "still running" — the file is absent, unreadable, or
@@ -94,8 +131,9 @@ pub fn status_values_markdown() -> String {
 /// overwrite can expose to a reader for one read (`runner.py:703-722`
 /// notes the same race on the Python side).
 pub fn read_status(status_path: &Path) -> Option<TaskStatus> {
+    let status_path = task_read_path(status_path);
     for _attempt in 0..3 {
-        match std::fs::read_to_string(status_path) {
+        match std::fs::read_to_string(&status_path) {
             Ok(text) => {
                 if let Some(status) = TaskStatus::parse(&text) {
                     return Some(status);
@@ -118,11 +156,12 @@ pub fn read_status(status_path: &Path) -> Option<TaskStatus> {
 /// `mv_engine::runner::wait_for_result`) should use this instead of
 /// [`read_status`] (`critic-history-compat.md` finding 6).
 pub fn read_status_since(status_path: &Path, since: std::time::SystemTime) -> Option<TaskStatus> {
-    let modified = std::fs::metadata(status_path).ok()?.modified().ok()?;
+    let status_path = task_read_path(status_path);
+    let modified = std::fs::metadata(&status_path).ok()?.modified().ok()?;
     if modified < since {
         return None;
     }
-    read_status(status_path)
+    read_status(&status_path)
 }
 
 fn offset_to_system_time(when: OffsetDateTime) -> Option<std::time::SystemTime> {
@@ -205,8 +244,9 @@ fn read_status_verbose_maybe_since(
     path: &Path,
     since: Option<std::time::SystemTime>,
 ) -> StatusRead {
+    let path = task_read_path(path);
     if let Some(since) = since {
-        match std::fs::metadata(path)
+        match std::fs::metadata(&path)
             .ok()
             .and_then(|meta| meta.modified().ok())
         {
@@ -215,7 +255,7 @@ fn read_status_verbose_maybe_since(
             None => return StatusRead::Absent,
         }
     }
-    read_status_verbose(path)
+    read_status_verbose(&path)
 }
 
 /// Like [`read_writer_status`], but keeps an unrecognized status file's raw
@@ -307,8 +347,9 @@ pub enum StatusRead {
 /// instead of discarding them, and keeps "never written" distinct from
 /// "written, not one of the three tokens".
 pub fn read_status_verbose(status_path: &Path) -> StatusRead {
+    let status_path = task_read_path(status_path);
     for _attempt in 0..3 {
-        match std::fs::read_to_string(status_path) {
+        match std::fs::read_to_string(&status_path) {
             Ok(text) => {
                 return match TaskStatus::parse(&text) {
                     Some(status) => StatusRead::Terminal(status),
@@ -1127,7 +1168,7 @@ struct TaskEvents {
 fn task_events(root: &Path) -> HashMap<String, TaskEvents> {
     let log_path = root.join(".multiverse/routing.log");
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
-    let Ok(records) = crate::index::records(&log_path, crate::index::Selector::Tasks) else {
+    let Ok(records) = read_task_index_records(&log_path) else {
         return by_task;
     };
     for record in &records {
@@ -1223,17 +1264,25 @@ fn task_events(root: &Path) -> HashMap<String, TaskEvents> {
 /// both the pane *and* the name currently match what the log says
 /// belongs there.
 pub fn current_pane_agents(root: &Path) -> HashMap<String, HashSet<String>> {
+    current_pane_agents_from(&sweep_tasks(root))
+}
+
+/// Like [`current_pane_agents`], folding an already-loaded [`SweepTask`]
+/// snapshot instead of re-reading `routing.log`. Recording an outcome
+/// changes neither `pane` nor `agent`, so a caller that already holds the
+/// pass's snapshot can reuse it directly.
+pub fn current_pane_agents_from(tasks: &[SweepTask]) -> HashMap<String, HashSet<String>> {
     // Every agent recorded on a pane, not just one: Herdr can reuse a pane
     // id, so a finished task and a live recorded lane may share it, and a
     // single-valued map would keep whichever task came last and could list
     // the live lane as an orphan.
     let mut panes: HashMap<String, HashSet<String>> = HashMap::new();
-    for task in sweep_tasks(root) {
-        if let Some(pane) = task.pane {
+    for task in tasks {
+        if let Some(pane) = task.pane.as_deref().filter(|pane| !pane.is_empty()) {
             panes
-                .entry(pane)
+                .entry(pane.to_owned())
                 .or_default()
-                .insert(task.agent.unwrap_or_default());
+                .insert(task.agent.clone().unwrap_or_default());
         }
     }
     panes
@@ -1574,7 +1623,7 @@ pub fn has_usable_result(root: &Path, task_id: &str) -> bool {
         .join(".multiverse/tasks")
         .join(task_id)
         .join("result.md");
-    std::fs::read_to_string(path)
+    std::fs::read_to_string(task_read_path(&path))
         .map(|text| !text.trim().is_empty())
         .unwrap_or(false)
 }
@@ -1711,7 +1760,37 @@ pub fn reconcile_project(
             ..ReconcileOutcome::default()
         };
     }
-    let live_status = live.unwrap_or_default();
+    let mut tasks = sweep_tasks(root);
+    reconcile_project_inner(root, req, agents, live.unwrap_or_default(), &mut tasks)
+}
+
+/// Like [`reconcile_project`], reusing a [`sweep_tasks`] snapshot the caller
+/// already loaded and updating newly recorded tasks in place so callers with
+/// `expire_stale: false` can render from the same snapshot without folding
+/// `routing.log` a second time.
+pub fn reconcile_project_with_tasks(
+    root: &Path,
+    req: ReconcileRequest<'_>,
+    agents: &mut impl AgentPanes,
+    tasks: &mut [SweepTask],
+) -> ReconcileOutcome {
+    let live = agents.list_checked();
+    if req.require_live && live.is_none() {
+        return ReconcileOutcome {
+            herdr_down: true,
+            ..ReconcileOutcome::default()
+        };
+    }
+    reconcile_project_inner(root, req, agents, live.unwrap_or_default(), tasks)
+}
+
+fn reconcile_project_inner(
+    root: &Path,
+    req: ReconcileRequest<'_>,
+    agents: &mut impl AgentPanes,
+    live_status: Vec<LiveAgentStatus>,
+    tasks: &mut [SweepTask],
+) -> ReconcileOutcome {
     // Feeds `auto_supersede`/`expire_awaiting`'s own `is_awaiting` gate
     // below, not a same-occupant check by itself: `None` when the pane id
     // is gone from the listing, `Some(name)` (possibly empty) when it is
@@ -1725,12 +1804,20 @@ pub fn reconcile_project(
             .find(|current| current.pane_id == pane)
             .map(|current| current.name.clone().unwrap_or_default())
     };
-    let tasks = sweep_tasks(root);
     let mut lane_probe_cache = LaneProbeCache::new();
 
-    let mut recorded_ids = Vec::new();
-    let mut recorded_panes: Vec<(String, Option<AgentState>, Option<String>)> = Vec::new();
-    for task in &tasks {
+    struct PendingOutcome {
+        task_idx: usize,
+        task_id: String,
+        status: TaskStatus,
+        state: &'static str,
+        pane: Option<String>,
+    }
+
+    // Phase A (no lock): select candidates and determine their outcome state
+    // using the exact same predicates as before.
+    let mut pending: Vec<PendingOutcome> = Vec::new();
+    for (task_idx, task) in tasks.iter().enumerate() {
         if let Some(only) = req.only_task {
             if task.task_id != only {
                 continue;
@@ -1748,26 +1835,76 @@ pub fn reconcile_project(
         // the missing-evidence annotation instead of inventing a fourth
         // terminal status, or (the old behavior) leaving it unrecorded
         // forever with no command able to clear it.
-        let wrote = if status == TaskStatus::Done && !has_usable_result_for(root, task) {
-            append_outcome_if_absent(
-                root,
-                &task.task_id,
-                status,
-                DONE_WITHOUT_RESULT,
-                task.pane.as_deref(),
-            )
+        let state = if status == TaskStatus::Done && !has_usable_result_for(root, task) {
+            DONE_WITHOUT_RESULT
         } else {
-            record_reconciled(root, &task.task_id, status, task.pane.as_deref())
+            "reconciled"
         };
-        if wrote {
-            recorded_ids.push(task.task_id.clone());
-            if let Some(pane) = task.pane.as_deref() {
-                let first = live_status
-                    .iter()
-                    .find(|agent| agent.pane_id == pane)
-                    .and_then(|agent| agent.status);
-                recorded_panes.push((pane.to_string(), first, task.agent.clone()));
+        pending.push(PendingOutcome {
+            task_idx,
+            task_id: task.task_id.clone(),
+            status,
+            state,
+            pane: task.pane.clone(),
+        });
+    }
+
+    // Phase B (one lock hold): fold the log once for every pending candidate,
+    // append all missing lines in one batched write leg, then release the lock
+    // before mutating in-memory tasks.
+    let written_indices: Vec<usize> = if pending.is_empty() {
+        Vec::new()
+    } else {
+        let log = ProjectLog::new(root);
+        if let Ok(lock) = log.lock() {
+            let pending_ids: HashSet<&str> =
+                pending.iter().map(|item| item.task_id.as_str()).collect();
+            let mut already_recorded = recorded_among(root, &pending_ids);
+            let mut batch_indices = Vec::new();
+            let mut batch_lines = Vec::new();
+            for (pending_idx, item) in pending.iter().enumerate() {
+                if already_recorded.contains(item.task_id.as_str()) {
+                    continue;
+                }
+                already_recorded.insert(item.task_id.clone());
+                let when = mv_core::time::now_stamp();
+                let line = format_outcome_line(
+                    &when,
+                    &item.task_id,
+                    item.status,
+                    item.state,
+                    item.pane.as_deref(),
+                );
+                batch_indices.push(pending_idx);
+                batch_lines.push(line);
             }
+            if !batch_lines.is_empty() && lock.append_lines(&batch_lines).is_ok() {
+                batch_indices
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    };
+
+    let mut recorded_ids = Vec::new();
+    let mut recorded_panes: Vec<(String, Option<AgentState>, Option<String>)> = Vec::new();
+    for pending_idx in written_indices {
+        let item = &pending[pending_idx];
+        let task = &mut tasks[item.task_idx];
+        task.recorded = true;
+        task.status = Some(item.status);
+        task.file_status = None;
+        task.unrecognized_status = None;
+        task.outcome_state = Some(item.state.to_string());
+        recorded_ids.push(task.task_id.clone());
+        if let Some(pane) = task.pane.as_deref() {
+            let first = live_status
+                .iter()
+                .find(|agent| agent.pane_id == pane)
+                .and_then(|agent| agent.status);
+            recorded_panes.push((pane.to_string(), first, task.agent.clone()));
         }
     }
 
@@ -1883,6 +2020,74 @@ pub fn reconcile_settled(
     .recorded
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOCKED_RECORD_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_task_index_records(log_path: &Path) -> std::io::Result<Vec<crate::index::IndexedRecord>> {
+    #[cfg(test)]
+    if crate::log::any_lock_held_on_thread() {
+        LOCKED_RECORD_FOLDS.with(|count| count.set(count.get() + 1));
+    }
+    index_records(log_path, Selector::Tasks)
+}
+
+fn is_usable_result_fields(fields: &BTreeMap<String, String>) -> bool {
+    fields.get("status").map(String::as_str) != Some("none")
+        && fields.contains_key("status")
+        && fields.contains_key("state")
+        && fields.contains_key("revisions")
+}
+
+/// Forward-fold equivalent of [`has_recorded_result`] for a batch of task ids
+/// under one held [`ProjectLog::lock`]: reads `routing.log` once and returns
+/// the subset of `pending_ids` whose latest relevant event is a usable
+/// `event=result` (resetting to unrecorded on `event=dispatch`, skipping
+/// `status=none` and lines missing `status`/`state`/`revisions`).
+fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
+    let mut recorded = HashSet::new();
+    if pending_ids.is_empty() {
+        return recorded;
+    }
+    let log_path = root.join(".multiverse/routing.log");
+    let Ok(records) = read_task_index_records(&log_path) else {
+        return recorded;
+    };
+    for record in &records {
+        let task_id = record.entry.task.as_str();
+        if !pending_ids.contains(task_id) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&record.bytes);
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let (_, fields) = crate::log::split_fields(line);
+        match fields.get("event").map(String::as_str) {
+            Some("dispatch") => {
+                recorded.remove(task_id);
+            }
+            Some("result") if is_usable_result_fields(&fields) => {
+                recorded.insert(record.entry.task.clone());
+            }
+            _ => {}
+        }
+    }
+    recorded
+}
+
+fn format_outcome_line(
+    when: &str,
+    task_id: &str,
+    status: TaskStatus,
+    state: &str,
+    pane: Option<&str>,
+) -> String {
+    let pane = pane.unwrap_or("");
+    format!(
+        "{when}\tevent=result\ttask={task_id}\tstatus={status}\tstate={state}\trevisions=0\tpane={pane}"
+    )
+}
+
 /// Whether `root`'s routing log already has a *usable* `event=result` line
 /// for `task_id` — Python's `accounts._has_recorded_result`. Only read
 /// inside [`append_outcome_if_absent`]'s lock; a caller elsewhere sees a
@@ -1899,7 +2104,7 @@ pub fn reconcile_settled(
 /// would lose an outcome permanently.
 fn has_recorded_result(root: &Path, task_id: &str) -> bool {
     let log_path = root.join(".multiverse/routing.log");
-    let Ok(records) = index_records(&log_path, Selector::Tasks) else {
+    let Ok(records) = read_task_index_records(&log_path) else {
         return false;
     };
     for record in records.iter().rev() {
@@ -1914,13 +2119,7 @@ fn has_recorded_result(root: &Path, task_id: &str) -> bool {
             Some("result") => {}
             _ => continue,
         }
-        if fields.get("status").map(String::as_str) == Some("none") {
-            continue;
-        }
-        if fields.contains_key("status")
-            && fields.contains_key("state")
-            && fields.contains_key("revisions")
-        {
+        if is_usable_result_fields(&fields) {
             return true;
         }
     }
@@ -1952,10 +2151,7 @@ fn append_outcome_if_absent(
         return false;
     }
     let when = mv_core::time::now_stamp();
-    let pane = pane.unwrap_or("");
-    let line = format!(
-        "{when}\tevent=result\ttask={task_id}\tstatus={status}\tstate={state}\trevisions=0\tpane={pane}"
-    );
+    let line = format_outcome_line(&when, task_id, status, state, pane);
     lock.append(&line).is_ok()
 }
 
@@ -2691,6 +2887,7 @@ fn awaiting_result_path(root: &Path, task_id: &str, lane_task_id: &str) -> Optio
         .join(".multiverse/tasks")
         .join(task_id)
         .join("result.md");
+    let lane_result = task_read_path(&lane_result);
     if lane_result.is_file() {
         return Some(lane_result);
     }
@@ -2698,6 +2895,7 @@ fn awaiting_result_path(root: &Path, task_id: &str, lane_task_id: &str) -> Optio
         .join(".multiverse/tasks")
         .join(task_id)
         .join("result.md");
+    let main_result = task_read_path(&main_result);
     if main_result.is_file() {
         return Some(main_result);
     }
@@ -4070,6 +4268,172 @@ mod tests {
     }
 
     #[test]
+    fn main_checkout_task_reads_canonical_done_without_a_lane() {
+        // Revert mutation: remove task_read_path's canonical-entry early return.
+        let root = temp_dir("main-checkout-canonical-status");
+        let task = "20250101-builder-a00001";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        let canonical = task_dir.join("status");
+        let nested = task_dir.join(".multiverse/tasks").join(task).join("status");
+        write(&canonical, "done");
+        write(&nested, "failed");
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\trole=builder\taccount=seat\tagent=project-buil-ts\n"
+            ),
+        );
+
+        assert!(!root.join(".multiverse/worktrees").exists());
+        assert_eq!(task_read_path(&canonical), canonical);
+        assert_eq!(read_status(&canonical), Some(TaskStatus::Done));
+        assert_eq!(
+            read_status_verbose(&canonical),
+            StatusRead::Terminal(TaskStatus::Done)
+        );
+        assert_eq!(
+            read_status_since(&canonical, UNIX_EPOCH),
+            Some(TaskStatus::Done)
+        );
+        assert_eq!(
+            read_writer_status_verbose(
+                &root,
+                TaskRef {
+                    task_id: task,
+                    lane_task_id: task,
+                },
+                Some(OffsetDateTime::UNIX_EPOCH),
+            ),
+            StatusRead::Terminal(TaskStatus::Done)
+        );
+        let tasks = sweep_tasks(&root);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].file_status, Some(TaskStatus::Done));
+        assert!(!tasks[0].recorded);
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), "done");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "failed");
+        assert!(!root.join(".multiverse/worktrees").exists());
+    }
+
+    #[test]
+    fn nested_status_is_read_by_plain_verbose_and_since_readers() {
+        // Revert mutation: return only the canonical path from task_read_path.
+        let root = temp_dir("nested-status");
+        let canonical = root.join(".multiverse/tasks/task/status");
+        let nested = root.join(".multiverse/tasks/task/.multiverse/tasks/task/status");
+        write(&nested, "blocked\n");
+        let before = SystemTime::now() - std::time::Duration::from_secs(10);
+        let after = SystemTime::now() + std::time::Duration::from_secs(10);
+        assert_eq!(read_status(&canonical), Some(TaskStatus::Blocked));
+        assert_eq!(
+            read_status_verbose(&canonical),
+            StatusRead::Terminal(TaskStatus::Blocked)
+        );
+        assert_eq!(
+            read_status_since(&canonical, before),
+            Some(TaskStatus::Blocked)
+        );
+        assert_eq!(read_status_since(&canonical, after), None);
+        assert_eq!(
+            read_status_verbose_maybe_since(&canonical, Some(before)),
+            StatusRead::Terminal(TaskStatus::Blocked)
+        );
+        assert_eq!(
+            read_status_verbose_maybe_since(&canonical, Some(after)),
+            StatusRead::Absent
+        );
+        assert!(!canonical.exists());
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "blocked\n");
+    }
+
+    #[test]
+    fn canonical_status_wins_even_when_invalid_stale_or_unreadable() {
+        // Revert mutation: remove task_read_path's canonical-entry early return.
+        let root = temp_dir("nested-status-precedence");
+        let canonical = root.join(".multiverse/tasks/task/status");
+        let nested = root.join(".multiverse/tasks/task/.multiverse/tasks/task/status");
+        write(&nested, "done\n");
+        write(&canonical, "failed\n");
+        assert_eq!(read_status(&canonical), Some(TaskStatus::Failed));
+        assert_eq!(
+            read_status_verbose(&canonical),
+            StatusRead::Terminal(TaskStatus::Failed)
+        );
+        let since = SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&canonical)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(since - std::time::Duration::from_secs(10)),
+            )
+            .unwrap();
+        assert_eq!(read_status_since(&canonical, since), None);
+        assert_eq!(
+            read_status_verbose_maybe_since(&canonical, Some(since)),
+            StatusRead::Absent
+        );
+        write(&canonical, "donedone\n");
+        assert_eq!(read_status(&canonical), None);
+        assert_eq!(
+            read_status_verbose(&canonical),
+            StatusRead::Unrecognized("donedone".into())
+        );
+        std::fs::remove_file(&canonical).unwrap();
+        std::fs::create_dir(&canonical).unwrap();
+        assert_eq!(read_status(&canonical), None);
+        assert_eq!(read_status_verbose(&canonical), StatusRead::Absent);
+    }
+
+    #[test]
+    fn nested_result_is_used_only_when_the_canonical_file_is_missing() {
+        // Revert mutation: read only the canonical result in has_usable_result.
+        let root = temp_dir("nested-result");
+        let lane = root.join(".multiverse/worktrees/owner");
+        let canonical = lane.join(".multiverse/tasks/task/result.md");
+        let nested = lane.join(".multiverse/tasks/task/.multiverse/tasks/task/result.md");
+        write(&nested, "nested findings\n");
+        assert!(has_usable_result(&lane, "task"));
+        assert_eq!(
+            awaiting_result_path(&root, "task", "owner"),
+            Some(nested.clone())
+        );
+        assert!(!canonical.exists());
+        write(&canonical, "");
+        assert!(!has_usable_result(&lane, "task"));
+        assert_eq!(
+            awaiting_result_path(&root, "task", "owner"),
+            Some(canonical.clone())
+        );
+        write(&canonical, "canonical findings\n");
+        assert!(has_usable_result(&lane, "task"));
+        assert_eq!(
+            std::fs::read_to_string(&nested).unwrap(),
+            "nested findings\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_result_symlinks_are_ignored_in_lane_and_main_checkout() {
+        // Revert mutation: replace the nested symlink_metadata regular-file check with is_file.
+        let root = temp_dir("nested-result-symlinks");
+        let outside = temp_dir("foreign-result");
+        let target = outside.join("result.md");
+        write(&target, "unrelated findings\n");
+        let lane = root.join(".multiverse/worktrees/owner");
+        for parent in [lane.as_path(), root.as_ref()] {
+            let canonical = parent.join(".multiverse/tasks/task/result.md");
+            let nested = parent.join(".multiverse/tasks/task/.multiverse/tasks/task/result.md");
+            std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &nested).unwrap();
+            assert!(!canonical.exists());
+            assert!(!has_usable_result(parent, "task"));
+            assert_eq!(awaiting_result_path(&root, "task", "owner"), None);
+        }
+    }
+
+    #[test]
     fn reads_each_terminal_status_whitespace_and_case_insensitively() {
         let dir = temp_dir("terminal");
         let path = dir.join("status");
@@ -4559,6 +4923,96 @@ mod tests {
         assert_eq!(report.in_progress_before, 1);
         assert_eq!(report.recorded, 1);
         assert_eq!(report.reclaimed, 0);
+    }
+
+    #[test]
+    fn sweep_records_nested_lane_status_and_result_as_reconciled() {
+        // Revert mutation: return only the canonical path from task_read_path.
+        let root = temp_dir("sweep-nested-lane");
+        let task = "20250101-builder-aaaaaa";
+        write(&root.join(".multiverse/routing.log"), &format!(
+            "2020-01-01T00:00:00Z\tevent=dispatch\ttask={task}\trole=builder\tbranch=multiverse/{task}\n\
+             2020-01-01T00:01:00Z\tevent=started\ttask={task}\tpane=w1:p1\n"
+        ));
+        let canonical = root
+            .join(".multiverse/worktrees")
+            .join(task)
+            .join(".multiverse/tasks")
+            .join(task);
+        let nested = canonical.join(".multiverse/tasks").join(task);
+        write(&nested.join("status"), "done");
+        write(&nested.join("result.md"), "# Result\nCompleted.\n");
+        let mut agents = FakeAgents::new(&[]);
+        let report = sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+        assert_eq!(report.recorded, 1);
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains(&format!(
+                "event=result\ttask={task}\tstatus=done\tstate=reconciled"
+            )),
+            "{log}"
+        );
+        assert!(!canonical.join("status").exists());
+        assert!(!canonical.join("result.md").exists());
+    }
+
+    #[cfg(unix)]
+    fn assert_sweep_ignores_nested_status_symlink(root: &Path, target: &Path) {
+        let task = "20250101-builder-aaaaaa";
+        let now = now_utc();
+        let when = format_seconds_utc(now);
+        let log = format!(
+            "{when}\tevent=dispatch\ttask={task}\trole=builder\tbranch=multiverse/{task}\n\
+             {when}\tevent=started\ttask={task}\tpane=w1:p1\n"
+        );
+        let log_path = root.join(".multiverse/routing.log");
+        write(&log_path, &log);
+        let canonical = root
+            .join(".multiverse/worktrees")
+            .join(task)
+            .join(".multiverse/tasks")
+            .join(task);
+        let nested = canonical.join(".multiverse/tasks").join(task);
+        write(&nested.join("result.md"), "# Result\nCompleted.\n");
+        write(target, "done\n");
+        std::os::unix::fs::symlink(target, nested.join("status")).unwrap();
+        let status_path = canonical.join("status");
+        assert!(!status_path.exists());
+        assert_eq!(read_status(&status_path), None);
+        assert_eq!(read_status_verbose(&status_path), StatusRead::Absent);
+        assert_eq!(read_status_since(&status_path, UNIX_EPOCH), None);
+        assert_eq!(
+            read_status_verbose_maybe_since(&status_path, Some(UNIX_EPOCH)),
+            StatusRead::Absent
+        );
+
+        let mut agents = FakeAgents::new(&[]);
+        let report = sweep_project(root, false, 60, &HashMap::new(), now, &mut agents);
+        assert_eq!(report.recorded, 0);
+        assert_eq!(report.expired, 0);
+        assert_eq!(report.in_progress_after, 1);
+        assert_eq!(report.awaiting_partial.len(), 1);
+        assert_eq!(report.awaiting_partial[0].task_id, task);
+        assert_eq!(std::fs::read_to_string(log_path).unwrap(), log);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "done\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_ignores_nested_status_symlink_to_another_tasks_done_status() {
+        // Revert mutation: replace the nested symlink_metadata regular-file check with is_file.
+        let root = temp_dir("nested-status-other-task");
+        let target = root.join(".multiverse/tasks/20250101-builder-bbbbbb/status");
+        assert_sweep_ignores_nested_status_symlink(&root, &target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_ignores_nested_status_symlink_outside_the_task_directory() {
+        // Revert mutation: replace the nested symlink_metadata regular-file check with is_file.
+        let root = temp_dir("nested-status-outside-task");
+        let outside = temp_dir("foreign-status");
+        assert_sweep_ignores_nested_status_symlink(&root, &outside.join("status"));
     }
 
     #[test]
@@ -7123,5 +7577,512 @@ mod tests {
         assert!(outcome.recorded.is_empty());
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(!log.contains("state=reconciled"));
+    }
+
+    // -- Batched reconcile write leg (Slice 2) ----------------------------
+
+    fn reset_locked_record_folds() {
+        LOCKED_RECORD_FOLDS.with(|count| count.set(0));
+    }
+
+    fn locked_record_folds() -> usize {
+        LOCKED_RECORD_FOLDS.with(std::cell::Cell::get)
+    }
+
+    fn seed_unrecorded_candidates(root: &Path, count: usize) -> Vec<String> {
+        let mut log = String::new();
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let task_id = format!("20260101-scout-{i:06x}");
+            let pane = if i % 3 == 0 {
+                format!("w1:p{i}")
+            } else {
+                String::new()
+            };
+            log.push_str(&format!(
+                "2026-01-01T00:{:02}:00+00:00\tevent=dispatch\ttask={task_id}\tbranch=\trole=scout\tagent=lane-{i}\n",
+                i % 60
+            ));
+            if !pane.is_empty() {
+                log.push_str(&format!(
+                    "2026-01-01T00:{:02}:01+00:00\tevent=started\ttask={task_id}\tpane={pane}\n",
+                    i % 60
+                ));
+            }
+            let (status, has_result) = match i % 4 {
+                0 => ("done", true),
+                1 => ("done", false),
+                2 => ("failed", false),
+                _ => ("blocked", true),
+            };
+            write(
+                &root.join(format!(".multiverse/tasks/{task_id}/status")),
+                status,
+            );
+            if has_result {
+                write(
+                    &root.join(format!(".multiverse/tasks/{task_id}/result.md")),
+                    "# Result\ncompleted.\n",
+                );
+            }
+            ids.push(task_id);
+        }
+        write(&root.join(".multiverse/routing.log"), &log);
+        ids
+    }
+
+    #[test]
+    fn recorded_among_matches_has_recorded_result_over_generated_histories() {
+        let root = temp_dir("recorded-among-prop");
+        let log_path = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+
+        let task_ids = [
+            "20260101-scout-000001",
+            "20260101-scout-000002",
+            "20260101-scout-000003",
+            "20260101-scout-000004",
+            "20260101-scout-000005",
+            "20260101-scout-000006",
+        ];
+
+        // Deterministic xorshift64 over 300 generated histories.
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for case in 0..300 {
+            let mut bytes = Vec::new();
+            let line_count = (next_u64() % 40) as usize;
+            for step in 0..line_count {
+                let id = task_ids[(next_u64() as usize) % task_ids.len()];
+                let when = format!("2026-01-01T00:{:02}:{:02}+00:00", step / 60, step % 60);
+                match next_u64() % 12 {
+                    0 | 1 => {
+                        bytes.extend_from_slice(
+                            format!("{when}\tevent=dispatch\ttask={id}\tbranch=\trole=scout\n")
+                                .as_bytes(),
+                        );
+                    }
+                    2 | 3 => {
+                        let status = ["done", "blocked", "failed"][(next_u64() as usize) % 3];
+                        let state = ["reconciled", DONE_WITHOUT_RESULT][(next_u64() as usize) % 2];
+                        bytes.extend_from_slice(
+                            format!(
+                                "{when}\tevent=result\ttask={id}\tstatus={status}\tstate={state}\trevisions=0\tpane=\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    4 => {
+                        bytes.extend_from_slice(
+                            format!(
+                                "{when}\tevent=result\ttask={id}\tstatus=none\tstate=reconciled\trevisions=0\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    5 => {
+                        // Missing `revisions`.
+                        bytes.extend_from_slice(
+                            format!(
+                                "{when}\tevent=result\ttask={id}\tstatus=done\tstate=reconciled\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    6 => {
+                        // Missing `state`.
+                        bytes.extend_from_slice(
+                            format!("{when}\tevent=result\ttask={id}\tstatus=done\trevisions=0\n")
+                                .as_bytes(),
+                        );
+                    }
+                    7 => {
+                        // Missing `status`.
+                        bytes.extend_from_slice(
+                            format!(
+                                "{when}\tevent=result\ttask={id}\tstate=reconciled\trevisions=0\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    8 => {
+                        // Non-dispatch/non-result task event.
+                        bytes.extend_from_slice(
+                            format!("{when}\tevent=started\ttask={id}\tpane=w1:p1\n").as_bytes(),
+                        );
+                    }
+                    9 => {
+                        // Supersede does not count as event=result in has_recorded_result.
+                        bytes.extend_from_slice(
+                            format!(
+                                "{when}\tevent=supersede\ttask={id}\tstatus=done\tstate=landed\trevisions=0\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    10 => {
+                        // Damaged line (bare tokens / invalid envelope).
+                        bytes.extend_from_slice(
+                            format!("corrupted\tgarbage\ttask={id}\tv=99\n").as_bytes(),
+                        );
+                    }
+                    _ => {
+                        // Invalid UTF-8 bytes in a line referencing a task id.
+                        bytes.extend_from_slice(when.as_bytes());
+                        bytes.extend_from_slice(b"\tevent=result\ttask=");
+                        bytes.extend_from_slice(id.as_bytes());
+                        bytes.extend_from_slice(b"\tstatus=done\tstate=\xff\xfe\trevisions=0\n");
+                    }
+                }
+            }
+            std::fs::write(&log_path, &bytes).unwrap();
+
+            // Check both the full id set and a random subset.
+            let all_ids: HashSet<&str> = task_ids.iter().copied().collect();
+            let got_all = recorded_among(&root, &all_ids);
+            for &id in &task_ids {
+                assert_eq!(
+                    got_all.contains(id),
+                    has_recorded_result(&root, id),
+                    "case {case}: mismatch on task {id} for full set"
+                );
+            }
+
+            let subset: HashSet<&str> = task_ids
+                .iter()
+                .copied()
+                .filter(|_| next_u64().is_multiple_of(2))
+                .collect();
+            let got_subset = recorded_among(&root, &subset);
+            for &id in &subset {
+                assert_eq!(
+                    got_subset.contains(id),
+                    has_recorded_result(&root, id),
+                    "case {case}: mismatch on task {id} for subset"
+                );
+            }
+            for id in &got_subset {
+                assert!(
+                    subset.contains(id.as_str()),
+                    "case {case}: recorded_among returned unexpected id {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_reconcile_uses_one_locked_fold_and_one_append_and_matches_per_candidate_output() {
+        let batched_root = temp_dir("reconcile-batched-20");
+        let baseline_root = temp_dir("reconcile-baseline-20");
+        let expected_ids = seed_unrecorded_candidates(&batched_root, 20);
+        let baseline_ids = seed_unrecorded_candidates(&baseline_root, 20);
+        assert_eq!(expected_ids, baseline_ids);
+
+        // Baseline: run the single-shot per-candidate path on the identical fixture.
+        let baseline_tasks = sweep_tasks(&baseline_root);
+        for task in &baseline_tasks {
+            let status = task.file_status.unwrap();
+            let state =
+                if status == TaskStatus::Done && !has_usable_result_for(&baseline_root, task) {
+                    DONE_WITHOUT_RESULT
+                } else {
+                    "reconciled"
+                };
+            assert!(append_outcome_if_absent(
+                &baseline_root,
+                &task.task_id,
+                status,
+                state,
+                task.pane.as_deref(),
+            ));
+        }
+
+        // Batched path: count locked index::records folds and append_lines calls.
+        reset_locked_record_folds();
+        crate::log::reset_append_lines_calls();
+        let mut agents = FakeAgents::new(&[]);
+        let written = reconcile_settled(&batched_root, None, &mut agents);
+        let folds = locked_record_folds();
+        let appends = crate::log::append_lines_calls();
+
+        assert_eq!(written, expected_ids);
+        assert_eq!(
+            folds, 1,
+            "20 candidates must fold routing.log exactly once under the lock, got {folds}"
+        );
+        assert_eq!(
+            appends, 1,
+            "20 candidates must call append_lines exactly once under the lock, got {appends}"
+        );
+
+        // Compare result lines modulo the leading timestamp column.
+        let strip_timestamp = |log: &str| -> Vec<String> {
+            log.lines()
+                .filter(|line| line.contains("\tevent=result\t"))
+                .map(|line| {
+                    line.split_once('\t')
+                        .map_or("", |(_, rest)| rest)
+                        .to_string()
+                })
+                .collect()
+        };
+        let batched_log =
+            std::fs::read_to_string(batched_root.join(".multiverse/routing.log")).unwrap();
+        let baseline_log =
+            std::fs::read_to_string(baseline_root.join(".multiverse/routing.log")).unwrap();
+        assert_eq!(
+            strip_timestamp(&batched_log),
+            strip_timestamp(&baseline_log),
+            "batched result lines must match per-candidate path apart from timestamps"
+        );
+
+        // Idempotence: a second reconcile appends nothing and takes no locked fold/append.
+        reset_locked_record_folds();
+        crate::log::reset_append_lines_calls();
+        let second = reconcile_settled(&batched_root, None, &mut agents);
+        assert!(second.is_empty());
+        assert_eq!(locked_record_folds(), 0);
+        assert_eq!(crate::log::append_lines_calls(), 0);
+        assert_eq!(
+            std::fs::read_to_string(batched_root.join(".multiverse/routing.log")).unwrap(),
+            batched_log
+        );
+
+        // Stale in-memory snapshot idempotence: even if a caller passes stale
+        // unrecorded tasks into reconcile_project_with_tasks, Phase B folds once,
+        // sees all 20 already recorded, and makes 0 append_lines calls.
+        let mut stale_tasks = baseline_tasks;
+        reset_locked_record_folds();
+        crate::log::reset_append_lines_calls();
+        let empty = HashMap::new();
+        let stale_outcome = reconcile_project_with_tasks(
+            &batched_root,
+            ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: false,
+                lease_minutes: 60,
+                lease_overrides: &empty,
+                now: now_utc(),
+                require_live: false,
+            },
+            &mut agents,
+            &mut stale_tasks,
+        );
+        assert!(stale_outcome.recorded.is_empty());
+        assert_eq!(locked_record_folds(), 1);
+        assert_eq!(crate::log::append_lines_calls(), 0);
+        assert_eq!(
+            std::fs::read_to_string(batched_root.join(".multiverse/routing.log")).unwrap(),
+            batched_log
+        );
+    }
+
+    #[test]
+    fn batched_reconcile_recovers_cleanly_after_mid_batch_crash_without_duplicates() {
+        let root = temp_dir("reconcile-mid-batch-crash");
+        let ids = seed_unrecorded_candidates(&root, 20);
+        let initial_tasks = sweep_tasks(&root);
+
+        // Simulate a crash after the first 10 complete lines were written,
+        // leaving all 20 status files on disk.
+        {
+            let log = ProjectLog::new(&root);
+            let lock = log.lock().unwrap();
+            let partial_lines: Vec<String> = initial_tasks[..10]
+                .iter()
+                .map(|task| {
+                    let status = task.file_status.unwrap();
+                    let state = if status == TaskStatus::Done && !has_usable_result_for(&root, task)
+                    {
+                        DONE_WITHOUT_RESULT
+                    } else {
+                        "reconciled"
+                    };
+                    format_outcome_line(
+                        "2026-01-01T01:00:00+00:00",
+                        &task.task_id,
+                        status,
+                        state,
+                        task.pane.as_deref(),
+                    )
+                })
+                .collect();
+            lock.append_lines(&partial_lines).unwrap();
+        }
+
+        // Rerun reconcile: must complete only the remaining 10 with no duplicates.
+        let mut agents = FakeAgents::new(&[]);
+        let recovered = reconcile_settled(&root, None, &mut agents);
+        assert_eq!(recovered, ids[10..].to_vec());
+
+        let log_text = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        let mut result_counts: HashMap<String, usize> = HashMap::new();
+        for line in log_text.lines() {
+            let parsed = crate::log::parse(line).unwrap();
+            if parsed.event() == "result" {
+                let id = parsed.fields.get("task").unwrap().clone();
+                *result_counts.entry(id).or_default() += 1;
+            }
+        }
+        assert_eq!(result_counts.len(), 20);
+        for id in &ids {
+            assert_eq!(
+                result_counts.get(id).copied(),
+                Some(1),
+                "task {id} must have exactly one result line after mid-batch recovery"
+            );
+        }
+
+        // Another rerun appends nothing.
+        assert!(reconcile_settled(&root, None, &mut agents).is_empty());
+    }
+
+    #[test]
+    fn concurrent_threads_reconcile_each_outcome_once() {
+        let root = temp_dir("reconcile-concurrent-threads");
+        let ids = seed_unrecorded_candidates(&root, 20);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = root.to_path_buf();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut agents = FakeAgents::new(&[]);
+                barrier.wait();
+                reconcile_settled(&path, None, &mut agents)
+            }));
+        }
+        let mut combined = Vec::new();
+        for handle in handles {
+            combined.extend(handle.join().unwrap());
+        }
+        combined.sort();
+        assert_eq!(
+            combined, ids,
+            "the two racing threads together must record every task exactly once"
+        );
+
+        let log_text = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        let mut result_counts: HashMap<String, usize> = HashMap::new();
+        for line in log_text.lines() {
+            let parsed = crate::log::parse(line).unwrap();
+            if parsed.event() == "result" {
+                let id = parsed.fields.get("task").unwrap().clone();
+                *result_counts.entry(id).or_default() += 1;
+            }
+        }
+        assert_eq!(result_counts.len(), 20);
+        for id in &ids {
+            assert_eq!(result_counts.get(id).copied(), Some(1), "task {id}");
+        }
+    }
+
+    #[test]
+    fn reconcile_process_worker() {
+        let Some(root) = std::env::var_os("MV_STATE_RECONCILE_TEST_PROJECT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let barrier = root.join("start");
+        let start = std::time::Instant::now();
+        while !barrier.exists() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "reconcile worker barrier timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut agents = FakeAgents::new(&[]);
+        let _ = reconcile_settled(&root, None, &mut agents);
+    }
+
+    #[test]
+    fn concurrent_processes_reconcile_each_outcome_once() {
+        let root = temp_dir("reconcile-concurrent-procs");
+        let ids = seed_unrecorded_candidates(&root, 20);
+        let executable = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for _ in 0..2 {
+            children.push(
+                std::process::Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "tasks::tests::reconcile_process_worker",
+                        "--nocapture",
+                    ])
+                    .env("MV_STATE_RECONCILE_TEST_PROJECT", root.as_os_str())
+                    .env_remove("HERDR_PANE_ID")
+                    .env_remove("HERDR_SOCKET_PATH")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        std::fs::write(root.join("start"), b"go").unwrap();
+        for child in &mut children {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "reconcile worker failed: {status}");
+        }
+
+        let log_text = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        let mut result_counts: HashMap<String, usize> = HashMap::new();
+        for line in log_text.lines() {
+            let parsed = crate::log::parse(line).unwrap();
+            if parsed.event() == "result" {
+                let id = parsed.fields.get("task").unwrap().clone();
+                *result_counts.entry(id).or_default() += 1;
+            }
+        }
+        assert_eq!(result_counts.len(), 20);
+        for id in &ids {
+            assert_eq!(
+                result_counts.get(id).copied(),
+                Some(1),
+                "concurrent processes must append task {id} exactly once"
+            );
+        }
+        assert!(
+            crate::index::read_index(&root.join(".multiverse/routing.log"))
+                .unwrap()
+                .is_some(),
+            "sidecar index must remain trusted after concurrent batched reconcile"
+        );
+    }
+
+    #[test]
+    fn current_pane_agents_from_matches_current_pane_agents_across_reconcile() {
+        let root = temp_dir("current-pane-agents-from");
+        let _ids = seed_unrecorded_candidates(&root, 6);
+        let mut tasks = sweep_tasks(&root);
+        let expected_before = current_pane_agents(&root);
+        assert_eq!(current_pane_agents_from(&tasks), expected_before);
+
+        let empty = HashMap::new();
+        let mut agents = FakeAgents::new(&[]);
+        let outcome = reconcile_project_with_tasks(
+            &root,
+            ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: false,
+                lease_minutes: 60,
+                lease_overrides: &empty,
+                now: now_utc(),
+                require_live: false,
+            },
+            &mut agents,
+            &mut tasks,
+        );
+        assert_eq!(outcome.recorded.len(), 6);
+        assert_eq!(current_pane_agents_from(&tasks), current_pane_agents(&root));
+        assert_eq!(current_pane_agents_from(&tasks), expected_before);
     }
 }

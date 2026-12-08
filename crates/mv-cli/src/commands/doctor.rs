@@ -16,11 +16,12 @@
 //! label doctor's own checklist line wants, which `mv_config::load` itself
 //! does not track.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 
-use mv_config::load::Project;
+use mv_config::load::{Config, Project, UsageKind};
 
 use crate::exit::{Failure, ERROR};
 
@@ -252,6 +253,431 @@ pub(crate) fn project_path(project: &Project) -> Option<&Path> {
     project.path.value().map(Path::new)
 }
 
+/// Read-only diagnostic summary for one configured `[accounts.<name>.usage]`
+/// table, shared by `doctor` and `check`.
+///
+/// Inspects only filesystem metadata, `PATH` resolution, environment-variable
+/// presence (never value), and the fixed `last_error` kind in
+/// `gauge-state.json`. Never spawns a provider or `curl`, never reads
+/// `auth_file` or `path` contents, and never writes `gauge-state.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsageProviderDiagnostic {
+    pub(crate) account: String,
+    pub(crate) kind: &'static str,
+    pub(crate) summary: String,
+    pub(crate) fixes: Vec<String>,
+    pub(crate) has_issue: bool,
+}
+
+struct UsageProviderSpec<'a> {
+    account: &'a str,
+    pool: &'a str,
+    kind: UsageKind,
+    path: Option<&'a str>,
+    argv0: Option<&'a str>,
+    auth_env: Option<&'a str>,
+    auth_file: Option<&'a str>,
+    /// True only in the raw-TOML fallback when an auth field is present but
+    /// fails basic shape validation (reported without echoing its raw value).
+    invalid_auth_ref: bool,
+}
+
+struct OwnedUsageProviderSpec {
+    account: String,
+    pool: String,
+    kind: UsageKind,
+    path: Option<String>,
+    argv0: Option<String>,
+    auth_env: Option<String>,
+    auth_file: Option<String>,
+    invalid_auth_ref: bool,
+}
+
+impl OwnedUsageProviderSpec {
+    fn as_spec(&self) -> UsageProviderSpec<'_> {
+        UsageProviderSpec {
+            account: &self.account,
+            pool: &self.pool,
+            kind: self.kind,
+            path: self.path.as_deref(),
+            argv0: self.argv0.as_deref(),
+            auth_env: self.auth_env.as_deref(),
+            auth_file: self.auth_file.as_deref(),
+            invalid_auth_ref: self.invalid_auth_ref,
+        }
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn is_safe_absolute_path(path: &str) -> bool {
+    path.starts_with('/') && !path.chars().any(char::is_control)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn command_resolvable(program: &str, path_env: Option<&OsStr>) -> bool {
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        return is_executable_file(Path::new(program));
+    }
+    path_env.is_some_and(|paths| {
+        std::env::split_paths(paths).any(|dir| is_executable_file(&dir.join(program)))
+    })
+}
+
+fn usage_kind_label(kind: UsageKind) -> &'static str {
+    match kind {
+        UsageKind::File => "file",
+        UsageKind::Command => "command",
+        UsageKind::HttpJson => "http-json",
+    }
+}
+
+fn diagnose_spec(
+    spec: &UsageProviderSpec<'_>,
+    stored_gauges: &mv_state::gauge::GaugeMap,
+    path_env: Option<&OsStr>,
+    lookup_env: &dyn Fn(&str) -> Option<OsString>,
+) -> UsageProviderDiagnostic {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut parts = Vec::new();
+    let mut fixes = Vec::new();
+    let mut has_issue = false;
+
+    match spec.kind {
+        UsageKind::HttpJson => {
+            if command_resolvable("curl", path_env) {
+                parts.push("curl on PATH".to_string());
+            } else {
+                parts.push("curl missing from PATH".to_string());
+                fixes.push("Install `curl` and ensure it is on PATH.".to_string());
+                has_issue = true;
+            }
+            if spec.invalid_auth_ref {
+                parts.push("auth reference invalid".to_string());
+                fixes.push(
+                    "Fix `auth_env` or `auth_file` in `[accounts.<name>.usage]` (never inline credentials)."
+                        .to_string(),
+                );
+                has_issue = true;
+            } else if spec.auth_env.is_some() && spec.auth_file.is_some() {
+                parts.push("conflicting auth_env and auth_file".to_string());
+                fixes.push("Configure at most one of `auth_env` or `auth_file`.".to_string());
+                has_issue = true;
+            } else if let Some(var_name) = spec.auth_env {
+                // Only inspect presence/non-emptiness; never store or print the value.
+                let is_set_and_non_empty = lookup_env(var_name)
+                    .map(|val| !val.to_str().is_some_and(|s| s.trim().is_empty()));
+                match is_set_and_non_empty {
+                    Some(true) => parts.push(format!("auth_env {var_name} set")),
+                    Some(false) => {
+                        parts.push(format!("auth_env {var_name} empty"));
+                        fixes.push(format!(
+                            "Set {var_name} to a non-empty token before running refresh paths."
+                        ));
+                        has_issue = true;
+                    }
+                    None => {
+                        parts.push(format!("auth_env {var_name} unset"));
+                        fixes.push(format!(
+                            "Export {var_name} in the environment before running refresh paths."
+                        ));
+                        has_issue = true;
+                    }
+                }
+            } else if let Some(auth_path) = spec.auth_file {
+                // Inspect metadata only — never open or read `auth_file`.
+                match std::fs::metadata(auth_path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        parts.push("auth_file missing".to_string());
+                        fixes.push(format!(
+                            "Create {auth_path} with owner-only permissions (`chmod 600`)."
+                        ));
+                        has_issue = true;
+                    }
+                    Err(_) => {
+                        parts.push("auth_file unreadable".to_string());
+                        fixes.push(format!(
+                            "Ensure {auth_path} exists and is readable only by its owner (`chmod 600`)."
+                        ));
+                        has_issue = true;
+                    }
+                    Ok(meta) if !meta.is_file() => {
+                        parts.push("auth_file is not a regular file".to_string());
+                        fixes.push(
+                            "Point `auth_file` at a regular file with owner-only permissions (`chmod 600`)."
+                                .to_string(),
+                        );
+                        has_issue = true;
+                    }
+                    Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+                        let mode = meta.permissions().mode() & 0o777;
+                        parts.push(format!("auth_file not owner-only (mode {mode:04o})"));
+                        fixes.push(format!(
+                            "Restrict auth_file permissions: `chmod 600 {auth_path}`."
+                        ));
+                        has_issue = true;
+                    }
+                    Ok(meta) if meta.permissions().mode() & 0o400 == 0 => {
+                        let mode = meta.permissions().mode() & 0o777;
+                        parts.push(format!("auth_file not owner-readable (mode {mode:04o})"));
+                        fixes.push(format!(
+                            "Make auth_file owner-readable: `chmod 600 {auth_path}`."
+                        ));
+                        has_issue = true;
+                    }
+                    Ok(_) => parts.push("auth_file exists (owner-only)".to_string()),
+                }
+            } else {
+                parts.push("auth=none".to_string());
+            }
+        }
+        UsageKind::Command => match spec.argv0 {
+            Some(program) if command_resolvable(program, path_env) => {
+                parts.push(format!("argv[0] ({program}) resolvable"));
+            }
+            Some(program) => {
+                parts.push(format!("argv[0] ({program}) not resolvable"));
+                fixes.push(format!(
+                    "Ensure `{program}` exists and is executable (or on PATH)."
+                ));
+                has_issue = true;
+            }
+            None => {
+                parts.push("argv[0] missing".to_string());
+                fixes.push(
+                    "Configure a non-empty `argv` array for this command usage provider."
+                        .to_string(),
+                );
+                has_issue = true;
+            }
+        },
+        UsageKind::File => match spec.path {
+            Some(file_path) => match std::fs::metadata(file_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    parts.push("path missing".to_string());
+                    fixes.push(format!(
+                        "Ensure usage file {file_path} exists and is readable."
+                    ));
+                    has_issue = true;
+                }
+                Err(_) => {
+                    parts.push("path unreadable".to_string());
+                    fixes.push(format!("Ensure usage file {file_path} is readable."));
+                    has_issue = true;
+                }
+                Ok(meta) if !meta.is_file() => {
+                    parts.push("path is not a regular file".to_string());
+                    fixes.push("Point `path` at a regular JSON file.".to_string());
+                    has_issue = true;
+                }
+                Ok(_) => match std::fs::File::open(file_path) {
+                    // Open only to test OS read permission; never read contents.
+                    Ok(_file) => parts.push("path readable".to_string()),
+                    Err(_) => {
+                        parts.push("path unreadable".to_string());
+                        fixes.push(format!("Ensure usage file {file_path} is readable."));
+                        has_issue = true;
+                    }
+                },
+            },
+            None => {
+                parts.push("path missing".to_string());
+                fixes
+                    .push("Configure an absolute `path` for this file usage provider.".to_string());
+                has_issue = true;
+            }
+        },
+    }
+
+    let last_error = stored_gauges
+        .get(spec.pool)
+        .and_then(mv_engine::usage::usage_provider_last_error);
+    match last_error {
+        Some(kind) => {
+            parts.push(format!("last_error={kind}"));
+            fixes.push(format!(
+                "Last provider refresh failed ({kind}); fix the underlying issue and refresh (e.g. `multiverse status --write`)."
+            ));
+            has_issue = true;
+        }
+        None => parts.push("last_error=none".to_string()),
+    }
+
+    UsageProviderDiagnostic {
+        account: spec.account.to_string(),
+        kind: usage_kind_label(spec.kind),
+        summary: parts.join(", "),
+        fixes,
+        has_issue,
+    }
+}
+
+fn diagnose_configured_usage_providers_with(
+    config: &Config,
+    stored_gauges: &mv_state::gauge::GaugeMap,
+    path_env: Option<&OsStr>,
+    lookup_env: &dyn Fn(&str) -> Option<OsString>,
+) -> Vec<UsageProviderDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for account in config.accounts.values() {
+        let Some(provider) = account.usage.as_ref() else {
+            continue;
+        };
+        let spec = UsageProviderSpec {
+            account: &account.name,
+            pool: &account.pool,
+            kind: provider.kind,
+            path: provider.path.as_deref(),
+            argv0: provider.argv.first().map(String::as_str),
+            auth_env: provider.auth_env.as_deref(),
+            auth_file: provider.auth_file.as_deref(),
+            invalid_auth_ref: false,
+        };
+        diagnostics.push(diagnose_spec(&spec, stored_gauges, path_env, lookup_env));
+    }
+    diagnostics
+}
+
+/// Diagnose every `[accounts.<name>.usage]` table on a loaded config.
+pub(crate) fn diagnose_configured_usage_providers(
+    config: &Config,
+    stored_gauges: &mv_state::gauge::GaugeMap,
+) -> Vec<UsageProviderDiagnostic> {
+    let path_env = std::env::var_os("PATH");
+    diagnose_configured_usage_providers_with(config, stored_gauges, path_env.as_deref(), &|name| {
+        std::env::var_os(name)
+    })
+}
+
+/// Best-effort raw TOML extractor for `[accounts.<name>.usage]` tables when
+/// `mv_config::load::load_config` fails (for example, because `auth_file` has
+/// group-readable permissions, which `mv-config` rejects with a deliberately
+/// generic message so invalid values never leak). Never stores or echoes
+/// unknown kinds or malformed auth references.
+fn extract_raw_usage_providers(config_path: &Path) -> Vec<OwnedUsageProviderSpec> {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(accounts) = doc.get("accounts").and_then(|item| item.as_table()) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(&str, &toml_edit::Table)> = accounts
+        .iter()
+        .filter_map(|(name, item)| item.as_table().map(|table| (name, table)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut specs = Vec::new();
+    for (account_name, account_table) in entries {
+        let Some(usage) = account_table.get("usage").and_then(|item| item.as_table()) else {
+            continue;
+        };
+        let Some(kind) = usage
+            .get("kind")
+            .and_then(|item| item.as_str())
+            .and_then(|k| match k {
+                "file" => Some(UsageKind::File),
+                "command" => Some(UsageKind::Command),
+                "http-json" => Some(UsageKind::HttpJson),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let pool = account_table
+            .get("pool")
+            .and_then(|item| item.as_str())
+            .unwrap_or(account_name)
+            .to_string();
+        let path = usage
+            .get("path")
+            .and_then(|item| item.as_str())
+            .filter(|s| is_safe_absolute_path(s))
+            .map(str::to_string);
+        let argv0 = usage
+            .get("argv")
+            .and_then(|item| item.as_array())
+            .and_then(|arr| arr.get(0))
+            .and_then(|item| item.as_str())
+            .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+            .map(str::to_string);
+        let mut invalid_auth_ref = false;
+        let auth_env = match usage.get("auth_env") {
+            Some(item) => match item.as_str().filter(|s| is_valid_env_var_name(s)) {
+                Some(name) => Some(name.to_string()),
+                None => {
+                    invalid_auth_ref = true;
+                    None
+                }
+            },
+            None => None,
+        };
+        let auth_file = match usage.get("auth_file") {
+            Some(item) => match item.as_str().filter(|s| is_safe_absolute_path(s)) {
+                Some(path) => Some(path.to_string()),
+                None => {
+                    invalid_auth_ref = true;
+                    None
+                }
+            },
+            None => None,
+        };
+        specs.push(OwnedUsageProviderSpec {
+            account: account_name.to_string(),
+            pool,
+            kind,
+            path,
+            argv0,
+            auth_env,
+            auth_file,
+            invalid_auth_ref,
+        });
+    }
+    specs
+}
+
+pub(crate) fn has_raw_usage_providers(config_path: &Path) -> bool {
+    !extract_raw_usage_providers(config_path).is_empty()
+}
+
+/// Diagnose `[accounts.<name>.usage]` tables directly from a raw `config.toml`
+/// when `load_config` rejected the file (e.g., group-readable `auth_file`).
+pub(crate) fn diagnose_raw_usage_providers(
+    config_path: &Path,
+    stored_gauges: &mv_state::gauge::GaugeMap,
+) -> Vec<UsageProviderDiagnostic> {
+    let path_env = std::env::var_os("PATH");
+    extract_raw_usage_providers(config_path)
+        .iter()
+        .map(|owned| {
+            diagnose_spec(
+                &owned.as_spec(),
+                stored_gauges,
+                path_env.as_deref(),
+                &|name| std::env::var_os(name),
+            )
+        })
+        .collect()
+}
+
 /// `multiverse doctor`: no arguments, exit 0 pass / 1 fail.
 ///
 /// Matches `conformance/scenarios/doctor-missing-accounts.json` after
@@ -360,6 +786,30 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         issues += 1;
     } else {
         lines.push("\u{2713} accounts configured".to_string());
+    }
+
+    let stored_gauges = mv_state::gauge::load(&state_dir);
+    let usage_diagnostics = match &config {
+        Some(config) => diagnose_configured_usage_providers(config, &stored_gauges),
+        None if config_exists => diagnose_raw_usage_providers(&config_path, &stored_gauges),
+        None => Vec::new(),
+    };
+    for diag in usage_diagnostics {
+        if diag.has_issue {
+            lines.push(format!(
+                "\u{2717} usage provider {} ({}): {}",
+                diag.account, diag.kind, diag.summary
+            ));
+            for fix in diag.fixes {
+                lines.push(format!("  Fix: {fix}"));
+            }
+            issues += 1;
+        } else {
+            lines.push(format!(
+                "\u{2713} usage provider {} ({}): {}",
+                diag.account, diag.kind, diag.summary
+            ));
+        }
     }
 
     if let Some(config) = &config {
@@ -630,5 +1080,340 @@ mod tests {
         closer.join().unwrap();
 
         assert_eq!(probe, Some((0, "herdr 0.9.5\n".to_string())));
+    }
+
+    #[test]
+    fn usage_provider_diagnostics_report_http_json_curl_auth_env_and_never_leak_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_curl = bin_dir.join("curl");
+        std::fs::write(&fake_curl, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let toml = r#"
+[accounts.api]
+kind = "local"
+config_dir_var = "LOCAL_HOME"
+config_dir = "/tmp"
+pool = "api:main"
+
+[accounts.api.usage]
+kind = "http-json"
+url = "https://example.invalid/capacity"
+auth_env = "API_SECRET_TOKEN"
+
+[accounts.api.usage.map]
+pct_left = "/left"
+scale = "percent"
+"#;
+        let config = mv_config::load::load_config_str(toml, Path::new("config.toml")).unwrap();
+        let gauges = mv_state::gauge::GaugeMap::new();
+        let secret = "CANARY_ENV_TOKEN_987654321";
+
+        let ok = diagnose_configured_usage_providers_with(
+            &config,
+            &gauges,
+            Some(bin_dir.as_os_str()),
+            &|name| (name == "API_SECRET_TOKEN").then(|| OsString::from(secret)),
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].kind, "http-json");
+        assert!(!ok[0].has_issue, "{:?}", ok[0]);
+        assert!(ok[0].summary.contains("curl on PATH"), "{}", ok[0].summary);
+        assert!(
+            ok[0].summary.contains("auth_env API_SECRET_TOKEN set"),
+            "{}",
+            ok[0].summary
+        );
+        assert!(
+            ok[0].summary.contains("last_error=none"),
+            "{}",
+            ok[0].summary
+        );
+        assert!(!ok[0].summary.contains(secret));
+        assert!(ok[0].fixes.iter().all(|f| !f.contains(secret)));
+
+        let missing = diagnose_configured_usage_providers_with(
+            &config,
+            &gauges,
+            Some(OsStr::new("")),
+            &|_| None,
+        );
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].has_issue);
+        assert!(
+            missing[0].summary.contains("curl missing from PATH"),
+            "{}",
+            missing[0].summary
+        );
+        assert!(
+            missing[0]
+                .summary
+                .contains("auth_env API_SECRET_TOKEN unset"),
+            "{}",
+            missing[0].summary
+        );
+        assert!(!missing[0].summary.contains(secret));
+
+        let empty = diagnose_configured_usage_providers_with(
+            &config,
+            &gauges,
+            Some(bin_dir.as_os_str()),
+            &|name| (name == "API_SECRET_TOKEN").then(|| OsString::from("   ")),
+        );
+        assert!(empty[0].has_issue);
+        assert!(
+            empty[0].summary.contains("auth_env API_SECRET_TOKEN empty"),
+            "{}",
+            empty[0].summary
+        );
+    }
+
+    #[test]
+    fn usage_provider_diagnostics_flag_group_readable_and_missing_auth_file_without_reading_contents(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_curl = bin_dir.join("curl");
+        std::fs::write(&fake_curl, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let token_path = dir.path().join("token");
+        let secret = "CANARY_FILE_SECRET_11223344";
+        std::fs::write(&token_path, secret).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let toml = format!(
+            "[accounts.api]\n\
+             kind = \"local\"\n\
+             config_dir_var = \"LOCAL_HOME\"\n\
+             config_dir = \"/tmp\"\n\
+             pool = \"api:file\"\n\n\
+             [accounts.api.usage]\n\
+             kind = \"http-json\"\n\
+             url = \"https://example.invalid/capacity\"\n\
+             auth_file = {:?}\n\n\
+             [accounts.api.usage.map]\n\
+             pct_left = \"/left\"\n\
+             scale = \"percent\"\n",
+            token_path.to_str().unwrap()
+        );
+        let config = mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap();
+        let gauges = mv_state::gauge::GaugeMap::new();
+
+        let ok = diagnose_configured_usage_providers_with(
+            &config,
+            &gauges,
+            Some(bin_dir.as_os_str()),
+            &|_| None,
+        );
+        assert!(!ok[0].has_issue, "{:?}", ok[0]);
+        assert!(
+            ok[0].summary.contains("auth_file exists (owner-only)"),
+            "{}",
+            ok[0].summary
+        );
+        assert!(!ok[0].summary.contains(secret));
+
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let group_readable = diagnose_configured_usage_providers_with(
+            &config,
+            &gauges,
+            Some(bin_dir.as_os_str()),
+            &|_| None,
+        );
+        assert!(group_readable[0].has_issue);
+        assert!(
+            group_readable[0]
+                .summary
+                .contains("auth_file not owner-only (mode 0640)"),
+            "{}",
+            group_readable[0].summary
+        );
+        assert!(!group_readable[0].summary.contains(secret));
+        assert!(group_readable[0].fixes.iter().all(|f| !f.contains(secret)));
+
+        std::fs::remove_file(&token_path).unwrap();
+        let missing = diagnose_configured_usage_providers_with(
+            &config,
+            &gauges,
+            Some(bin_dir.as_os_str()),
+            &|_| None,
+        );
+        assert!(missing[0].has_issue);
+        assert!(
+            missing[0].summary.contains("auth_file missing"),
+            "{}",
+            missing[0].summary
+        );
+    }
+
+    #[test]
+    fn usage_provider_diagnostics_check_command_file_and_last_error_allowlist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("provider-cmd");
+        std::fs::write(&script, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let payload_file = dir.path().join("usage.json");
+        let payload_secret = "CANARY_FILE_PAYLOAD_556677";
+        std::fs::write(&payload_file, format!(r#"{{"note":"{payload_secret}"}}"#)).unwrap();
+
+        let toml = format!(
+            "[accounts.cmd]\n\
+             kind = \"local\"\n\
+             config_dir_var = \"LOCAL_HOME\"\n\
+             config_dir = \"/tmp\"\n\
+             pool = \"cmd:pool\"\n\
+             [accounts.cmd.usage]\n\
+             kind = \"command\"\n\
+             argv = [{:?}]\n\
+             [accounts.cmd.usage.map]\n\
+             pct_left = \"/left\"\n\
+             scale = \"percent\"\n\n\
+             [accounts.file]\n\
+             kind = \"local\"\n\
+             config_dir_var = \"LOCAL_HOME\"\n\
+             config_dir = \"/tmp\"\n\
+             pool = \"file:pool\"\n\
+             [accounts.file.usage]\n\
+             kind = \"file\"\n\
+             path = {:?}\n\
+             [accounts.file.usage.map]\n\
+             pct_left = \"/left\"\n\
+             scale = \"percent\"\n",
+            script.to_str().unwrap(),
+            payload_file.to_str().unwrap()
+        );
+        let config = mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap();
+        let mut gauges = mv_state::gauge::GaugeMap::new();
+        let mut cmd_entry = mv_state::gauge::GaugeEntry::default();
+        cmd_entry
+            .extra
+            .insert("last_error".into(), serde_json::Value::from("timeout"));
+        gauges.insert("cmd:pool".into(), cmd_entry);
+
+        let mut file_entry = mv_state::gauge::GaugeEntry::default();
+        file_entry.extra.insert(
+            "last_error".into(),
+            serde_json::Value::from("bearer CANARY_POISON_ERR"),
+        );
+        gauges.insert("file:pool".into(), file_entry);
+
+        let diags = diagnose_configured_usage_providers_with(&config, &gauges, None, &|_| None);
+        assert_eq!(diags.len(), 2);
+
+        let cmd = diags.iter().find(|d| d.account == "cmd").unwrap();
+        assert_eq!(cmd.kind, "command");
+        assert!(cmd.summary.contains("resolvable"), "{}", cmd.summary);
+        assert!(
+            cmd.summary.contains("last_error=timeout"),
+            "{}",
+            cmd.summary
+        );
+        assert!(cmd.has_issue);
+
+        let file = diags.iter().find(|d| d.account == "file").unwrap();
+        assert_eq!(file.kind, "file");
+        assert!(file.summary.contains("path readable"), "{}", file.summary);
+        assert!(
+            file.summary.contains("last_error=none"),
+            "poisoned last_error must be ignored: {}",
+            file.summary
+        );
+        assert!(!file.has_issue);
+        assert!(!file.summary.contains(payload_secret));
+        assert!(!file.summary.contains("CANARY_POISON_ERR"));
+
+        // Non-executable argv[0] and missing file must both be flagged.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&payload_file).unwrap();
+        let broken = diagnose_configured_usage_providers_with(&config, &gauges, None, &|_| None);
+        let cmd_broken = broken.iter().find(|d| d.account == "cmd").unwrap();
+        assert!(cmd_broken.summary.contains("not resolvable"));
+        let file_broken = broken.iter().find(|d| d.account == "file").unwrap();
+        assert!(file_broken.summary.contains("path missing"));
+        assert!(file_broken.has_issue);
+    }
+
+    #[test]
+    fn raw_usage_provider_fallback_flags_group_readable_auth_file_without_echoing_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        let file_secret = "CANARY_RAW_FILE_SECRET";
+        let inlined_secret = "sk-CANARY-INLINED-TOKEN";
+        std::fs::write(&token_path, file_secret).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[accounts.a_file]\n\
+                 kind = \"local\"\n\
+                 config_dir_var = \"LOCAL_HOME\"\n\
+                 config_dir = \"/tmp\"\n\
+                 [accounts.a_file.usage]\n\
+                 kind = \"http-json\"\n\
+                 url = \"https://example.invalid/capacity\"\n\
+                 auth_file = {:?}\n\
+                 [accounts.a_file.usage.map]\n\
+                 pct_left = \"/left\"\n\
+                 scale = \"percent\"\n\n\
+                 [accounts.b_bad]\n\
+                 kind = \"local\"\n\
+                 config_dir_var = \"LOCAL_HOME\"\n\
+                 config_dir = \"/tmp\"\n\
+                 [accounts.b_bad.usage]\n\
+                 kind = \"http-json\"\n\
+                 url = \"https://example.invalid/capacity\"\n\
+                 auth_env = {:?}\n\
+                 [accounts.b_bad.usage.map]\n\
+                 pct_left = \"/left\"\n\
+                 scale = \"percent\"\n",
+                token_path.to_str().unwrap(),
+                inlined_secret
+            ),
+        )
+        .unwrap();
+
+        assert!(mv_config::load::load_config(&config_path).is_err());
+        let gauges = mv_state::gauge::GaugeMap::new();
+        let diags = diagnose_raw_usage_providers(&config_path, &gauges);
+        assert_eq!(diags.len(), 2);
+
+        let a_file = &diags[0];
+        assert_eq!(a_file.account, "a_file");
+        assert!(a_file.has_issue);
+        assert!(
+            a_file
+                .summary
+                .contains("auth_file not owner-only (mode 0640)"),
+            "{}",
+            a_file.summary
+        );
+        assert!(!a_file.summary.contains(file_secret));
+        assert!(a_file.fixes.iter().all(|f| !f.contains(file_secret)));
+
+        let b_bad = &diags[1];
+        assert_eq!(b_bad.account, "b_bad");
+        assert!(b_bad.has_issue);
+        assert!(
+            b_bad.summary.contains("auth reference invalid"),
+            "{}",
+            b_bad.summary
+        );
+        assert!(!b_bad.summary.contains(inlined_secret));
+        assert!(b_bad.fixes.iter().all(|f| !f.contains(inlined_secret)));
     }
 }

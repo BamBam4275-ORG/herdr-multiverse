@@ -427,7 +427,7 @@ fn scan_with(
     let hub_names = config
         .projects
         .get(mv_state::activity::HUB_PROJECT_NAME)
-        .zip(config.accounts.values().find(|account| account.interactive))
+        .zip(config.nexus_account(mv_state::activity::HUB_PROJECT_NAME))
         .map(|(hub, account)| {
             [
                 crate::fleet_start::nexus_agent_name(

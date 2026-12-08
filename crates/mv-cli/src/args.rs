@@ -215,7 +215,28 @@ pub fn command() -> Command {
                 .arg(dry_run())
                 .arg(many("projects", "Project names (defaults to every configured project, including the hub)")),
         )
-        .subcommand(Command::new("projects").about("List configured projects").arg(flag("names", "Print only project names")))
+        .subcommand(
+            Command::new("projects")
+                .about("List or manage configured projects")
+                .arg(flag("names", "Print only project names"))
+                .subcommand(
+                    Command::new("rename")
+                        .about("Rename a registered project (and optionally move its repo directory)")
+                        .arg(positional("old", true, "Current registered project name"))
+                        .arg(positional("new", true, "New project name"))
+                        .arg(value(
+                            "path",
+                            "NEW_DIR",
+                            "Move the project directory to NEW_DIR and repair git worktrees",
+                        ))
+                        .arg(dry_run())
+                        .arg(value(
+                            "wait",
+                            "DUR",
+                            "Wait up to DUR (e.g. 30s, 5m) for running lanes to finish before renaming",
+                        )),
+                ),
+        )
         .subcommand(
             Command::new("stop").about("Stop project sessions (all configured projects by default)")
                 .arg(many("projects", "Project names (defaults to all configured projects)"))
@@ -224,12 +245,16 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("add").about("Register an existing project")
                 .arg(positional("path", true, "Project directory"))
-                .arg(value("name", "NAME", "Configured project name")).arg(dry_run()),
+                .arg(value("name", "NAME", "Configured project name"))
+                .arg(value("seat", "SEAT", "Pin the project to this configured seat (writes seat = \"SEAT\")"))
+                .arg(dry_run()),
         )
         .subcommand(
             Command::new("new").about("Create, register, and start a project")
                 .arg(positional("name", true, "New project name"))
-                .arg(value("path", "PATH", "New project directory")).arg(yes()).arg(dry_run()),
+                .arg(value("path", "PATH", "New project directory"))
+                .arg(value("seat", "SEAT", "Pin the project to this configured seat (writes seat = \"SEAT\")"))
+                .arg(yes()).arg(dry_run()),
         )
         .subcommand(
             Command::new("onboard")
@@ -296,6 +321,9 @@ pub fn command() -> Command {
                 .arg(flag("write", "Write <state>/status/status.json atomically (mode 0600)"))
                 .arg(value("trigger", "SOURCE", "Snapshot producer trigger")
                     .value_parser(["command", "event", "tick", "timer"])
+                    .requires("write").hide(true))
+                .arg(value("interval-seconds", "N", "Periodic producer's interval, recorded as producer.interval_s")
+                    .value_parser(clap::value_parser!(u32).range(1..))
                     .requires("write").hide(true)),
         )
         .subcommand(Command::new("review-policy").about("Show effective review policy").arg(value("lane", "TASK_ID", "Resolve policy for this lane")))
@@ -313,6 +341,10 @@ pub fn command() -> Command {
                             value("interval-minutes", "N", "Minutes between ticks, 1-1440")
                                 .value_parser(clap::value_parser!(u32).range(1..=1440))
                                 .default_value("60"),
+                        )
+                        .arg(
+                            value("status-interval-seconds", "N", "Also install a second job running `status --write --trigger timer` every N seconds, 10-3600")
+                                .value_parser(clap::value_parser!(u32).range(10..=3600)),
                         )
                         .arg(dry_run()),
                 )
@@ -361,6 +393,7 @@ pub fn command() -> Command {
                 .subcommand(Command::new("show").about("Show project directives").arg(projects())),
         )
         .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only").arg(json()).arg(read_only()))
+        .subcommand(heavy())
         .subcommand(grant())
         .subcommand(
             group("config", "Manage the configuration file")
@@ -374,6 +407,24 @@ pub fn command() -> Command {
                         )),
                 ),
         )
+}
+
+fn heavy() -> Command {
+    group("heavy", "Serialize heavy commands through FIFO job slots")
+        .subcommand(Command::new("run")
+            .about("Hold a slot until the wrapped command and its inheriting descendants exit")
+            .after_help("Use the slot for targeted checks as well as full suites. Run long waits in the background and wait for that job. Busy/timeout exits 1, usage exits 2, configuration exits 3; child exit codes pass through (signals: 128+n). Descendants that daemonize retain the slot until they exit. State must be on a local filesystem. [heavy]: local_slots=0|1 (default 1), build_host=SSH alias, remote_slots=0|1 (default 1), host_lock=absolute path (default off), default_wait=30m. With --pool remote (or --pool auto when build_host is set), the wrapper admits against the remote pool and exports MULTIVERSE_HEAVY_HOST=<alias> to the child without running ssh itself.")
+            .arg(value("pool", "POOL", "Pool to admit against; auto selects remote when configured").value_parser(["local", "remote", "auto"]).default_value("local"))
+            .arg(value("task", "ID", "Optional task ID for status attribution"))
+            .arg(value("label", "TEXT", "Short display label; redacted before storing"))
+            .arg(value("wait", "DURATION", "Maximum queue wait, e.g. 30m or 1h30m (default [heavy] default_wait)").conflicts_with("no-wait"))
+            .arg(flag("no-wait", "Refuse immediately if the slot is busy (exit 1)"))
+            .arg(Arg::new("command").value_name("CMD").required(true).num_args(1..).last(true).value_parser(clap::value_parser!(std::ffi::OsString)).help("Command and arguments after --; default label uses only executable and first non-flag argument")))
+        .subcommand(Command::new("status")
+            .about("Read holder and FIFO waiter snapshots without creating state")
+            .after_help("Lock-free snapshots may be stale immediately. A read-only lock probe can delay an admission attempt by one poll interval.")
+            .arg(json())
+            .arg(value("pool", "POOL", "Restrict status to one pool").value_parser(["local", "remote"])))
 }
 
 /// `grant`: reserve fleet lanes for one project. `--list`, `--revoke`, and
@@ -1035,9 +1086,37 @@ mod tests {
         ],
         &["up", "one", "two", "--timeout", "60", "--dry-run"],
         &["projects", "--names"],
+        &[
+            "projects",
+            "rename",
+            "alpha",
+            "beta",
+            "--path",
+            "/tmp/beta",
+            "--dry-run",
+            "--wait",
+            "30s",
+        ],
         &["stop", "one", "two", "--force"],
-        &["add", "project", "--name", "name", "--dry-run"],
-        &["new", "name", "--path", "project", "--yes", "--dry-run"],
+        &[
+            "add",
+            "project",
+            "--name",
+            "name",
+            "--seat",
+            "seat",
+            "--dry-run",
+        ],
+        &[
+            "new",
+            "name",
+            "--path",
+            "project",
+            "--seat",
+            "seat",
+            "--yes",
+            "--dry-run",
+        ],
         &[
             "onboard",
             "--non-interactive",
@@ -1170,6 +1249,13 @@ mod tests {
         &["review-policy", "--lane", "lane"],
         &["sweep", "--dry-run", "--tick", "--stale-only", "--verbose"],
         &["timer", "install", "--interval-minutes", "30", "--dry-run"],
+        &[
+            "timer",
+            "install",
+            "--status-interval-seconds",
+            "30",
+            "--dry-run",
+        ],
         &["timer", "uninstall", "--dry-run"],
         &["timer", "status"],
         &[
@@ -1304,6 +1390,7 @@ mod tests {
             "--brief",
             "docs/brief.md",
         ],
+        &["heavy", "status", "--json"],
         &["grant", "--list"],
         &["grant", "--list", "project"],
         &["grant", "--revoke", "20261206-grant-abc123"],
@@ -1332,6 +1419,7 @@ mod tests {
         // Loads config before validating anything else or touching grant
         // state, so the missing scratch config refuses every mode.
         ("grant", 3),
+        ("heavy", 3),
     ];
 
     /// Commands whose outcome (and so exit code) genuinely depends on
@@ -1533,7 +1621,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 36);
+        assert_eq!(expected.len(), 37);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

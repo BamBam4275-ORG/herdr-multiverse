@@ -120,17 +120,103 @@ held another project's pushes, and a third project's suite flaked as collateral.
   no `timeout`. Use something like `perl -e 'alarm 600; exec @ARGV' -- <cmd>`,
   or a trap that kills the hogs after the deadline. A plan to stop manually is
   not a cap.
-- **Check `uptime` first.** If the 1-minute load average is already above 16,
-  do not start — the machine is already carrying more than this task should
-  add to it.
+- **Preflight: check `uptime`, CPU count, and available RAM on the load host.**
+  Let N be its CPU count (`getconf _NPROCESSORS_ONLN` or `sysctl -n hw.ncpu`).
+  Start unless the 5-minute load > 3*N or available RAM < 6 GB.
+  Never stop or refuse on the 1-minute load. On Linux, read the 5-minute
+  load from field 2 of `/proc/loadavg` and available RAM from `MemAvailable`
+  in `/proc/meminfo` (kB * 1024). On macOS, use field 3 of
+  `sysctl -n vm.loadavg` and (free+inactive pages) * page size from `vm_stat`.
+  RAM thresholds use GB = 1,000,000,000 bytes.
 - **Kill the hogs in a trap on exit**, so a crash or cancellation does not
   leave them running after your session ends.
-- **Inside the hog trap, check the 1-minute load average every 30s.** Stop
-  the hogs (and the run) as soon as it passes 24; report what was captured
-  up to then. A check only before starting is not enough — on 2026-10-11
-  the host still hit load 34 mid-run because other workers' suites ran
-  concurrently. macOS-safe background loop:
-  `( while sleep 30; do set -- $(sysctl -n vm.loadavg); awk -v l="$2" 'BEGIN{exit !(l+0>24)}' && kill $HOG_PIDS && break; done ) &`
+- **During the run, check every 30s; abort ONLY if** the 5-minute load > 4*N
+  sustained for 5+ minutes, available RAM < 3 GB, or a responsiveness probe
+  takes > 15 s twice in a row. Use `ssh <host> true` for remote hosts or a
+  timed local `ls /`. Reset the sustained-load timer whenever load recovers;
+  reset the slow-probe count after a fast probe. Stop the hogs and the run,
+  then report what was captured. One POSIX-sh-safe background loop for macOS
+  and Linux follows. Run it in the supervising shell after recording this
+  run's `HOG_PIDS`; leave `LOAD_HOST` empty for local work or set it to the
+  remote SSH host where those PIDs live. The existing exit trap must also
+  stop/reap `WATCH_PID`. Metrics and cleanup run on that same load host;
+  Perl bounds each call so a hung probe cannot stall the watchdog; its
+  high-resolution clock measures the 15-second and 5-minute thresholds.
+
+  ```sh
+  RUN_PID=$$
+  (
+    on_host() {
+      if [ -n "${LOAD_HOST:-}" ]; then
+        perl -e 'alarm 16; exec @ARGV' -- ssh -o BatchMode=yes "$LOAD_HOST" "$@"
+      else
+        perl -e 'alarm 16; exec @ARGV' -- "$@"
+      fi
+    }
+    now_seconds() {
+      perl -MTime::HiRes=time -e 'printf "%.6f", time'
+    }
+    stop_run() {
+      printf '%s\n' "$1" >&2
+      on_host kill $HOG_PIDS || :
+      kill -TERM "$RUN_PID"
+    }
+    high_since=0 slow_probes=0
+    while sleep 30; do
+      started=$(now_seconds)
+      if [ -n "${LOAD_HOST:-}" ]; then
+        on_host true >/dev/null 2>&1 || :
+      else
+        on_host ls / >/dev/null 2>&1 || :
+      fi
+      finished=$(now_seconds)
+      if awk -v start="$started" -v end="$finished" 'BEGIN {exit !(end-start > 15)}'; then
+        slow_probes=$((slow_probes + 1))
+      else
+        slow_probes=0
+      fi
+      if [ "$slow_probes" -ge 2 ]; then
+        stop_run 'Two consecutive responsiveness probes exceeded 15 s'; break
+      fi
+      if metrics=$(on_host sh -s <<'METRICS'
+  LC_ALL=C; export LC_ALL
+  n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu) || exit 1
+  if [ -r /proc/loadavg ]; then
+    load=$(awk '{print $2}' /proc/loadavg)
+    ram=$(awk '/^MemAvailable:/ {printf "%.0f", $2 * 1024}' /proc/meminfo)
+  else
+    load=$(sysctl -n vm.loadavg | awk '{print $3}')
+    ram=$(vm_stat | awk '/page size of/ {size=$8}
+      /^Pages (free|inactive):/ {gsub(/\./, "", $NF); pages+=$NF; found++}
+      END {if (size > 0 && found == 2) printf "%.0f", pages * size;
+        else exit 1}') || exit 1
+  fi
+  [ -n "$n" ] && [ -n "$load" ] && [ -n "$ram" ] || exit 1
+  printf '%s %s %s\n' "$n" "$load" "$ram"
+  METRICS
+      ); then
+        set -- $metrics
+      else
+        high_since=0
+        continue
+      fi
+      if awk -v ram="$3" 'BEGIN {exit !(ram < 3000000000)}'; then
+        stop_run 'Available RAM below 3 GB'; break
+      fi
+      now=$(now_seconds)
+      if awk -v load="$2" -v n="$1" 'BEGIN {exit !(load > 4*n)}'; then
+        if [ "$high_since" = 0 ]; then high_since=$now; fi
+        if awk -v now="$now" -v since="$high_since" 'BEGIN {exit !(now-since >= 300)}'; then
+          stop_run '5-minute load above 4*N sustained for 5+ minutes'; break
+        fi
+      else
+        high_since=0
+      fi
+    done
+  ) &
+  WATCH_PID=$!
+  ```
+
 - **If this means running the Python suite, use `pytest -n 4`, never `-n
   auto`** — this host runs one full suite at a time across every project's
   lane, and `-n auto` oversubscribes the CPU they all share. Go similarly

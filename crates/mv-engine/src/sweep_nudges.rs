@@ -223,17 +223,33 @@ use time::OffsetDateTime;
 
 use crate::runner::{composer_marker, prompt_still_in_composer, visible, Herdr};
 
-/// The one canned text every finish nudge sends. Python's
-/// `FINISH_NUDGE_PROMPT` (`tasks.py`), verbatim.
-pub const FINISH_NUDGE_PROMPT: &str = "finish: write result.md and status";
-/// Python's `STUCK_RESUME_PROMPT`, verbatim.
+/// Prefix for a finish nudge; `nudge_prompt` adds absolute output paths.
+pub const FINISH_NUDGE_PROMPT: &str = "finish:";
+/// Prefix for a dropped-connection resume nudge.
 pub const STUCK_RESUME_PROMPT: &str = "resume: the connection dropped mid-turn — continue";
-/// Python's `RUNTIME_CAP_PROMPT`, verbatim.
-pub const RUNTIME_CAP_PROMPT: &str = "wrap up now: write result.md with what you have and status";
-/// Rust-only (card `20261122-b-3acaeb`): the one canned text
-/// [`wake_stalled_lanes`] sends.
+/// Prefix for a runtime-cap nudge.
+pub const RUNTIME_CAP_PROMPT: &str = "wrap up now with what you have:";
+/// Prefix for [`wake_stalled_lanes`]'s background-job wake nudge.
 pub const STALL_WAKE_PROMPT: &str =
-    "wake: your background job has finished — check its output, continue, then write result.md and status";
+    "wake: your background job has finished — check its output, continue, then finish:";
+
+/// Address the task's actual lane, including an adopted `--into` lane. A
+/// pane's cwd may have changed since dispatch, so never send relative paths.
+fn nudge_prompt(project_root: &Path, task: &SweepTask, prefix: &str) -> String {
+    let project_root = std::path::absolute(project_root).expect("resolve nudge project root");
+    let root = if task.branch.starts_with("multiverse/") {
+        mv_state::tasks::safe_lane_root(&project_root, mv_state::tasks::lane_task_id(task))
+            .unwrap_or(project_root)
+    } else {
+        project_root
+    };
+    let task_dir = root.join(".multiverse/tasks").join(&task.task_id);
+    format!(
+        "{prefix} Write findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
+        task_dir.join("result.md").display(),
+        task_dir.join("status").display(),
+    )
+}
 
 /// Python's `STUCK_AFTER_MINUTES`.
 const STUCK_AFTER_MINUTES: i64 = 30;
@@ -742,7 +758,11 @@ pub fn nudge_idle_lanes_to_finish(
             continue;
         }
         let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(herdr, pane, FINISH_NUDGE_PROMPT);
+            && send(
+                herdr,
+                pane,
+                &nudge_prompt(project_root, task, FINISH_NUDGE_PROMPT),
+            );
         results.push(FinishNudge {
             task_id: task.task_id.clone(),
             pane: pane.to_string(),
@@ -942,7 +962,11 @@ pub fn resume_stuck_lanes(
             continue;
         }
         let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(herdr, pane, STUCK_RESUME_PROMPT);
+            && send(
+                herdr,
+                pane,
+                &nudge_prompt(project_root, task, STUCK_RESUME_PROMPT),
+            );
         if sent {
             // Finding 3 (critic `3c0098`): arm the escalation safety net on
             // every successful send, not only one into a still-`Working`
@@ -1140,7 +1164,11 @@ pub fn cap_long_running_lanes(
             continue;
         }
         let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(herdr, pane, RUNTIME_CAP_PROMPT);
+            && send(
+                herdr,
+                pane,
+                &nudge_prompt(project_root, task, RUNTIME_CAP_PROMPT),
+            );
         if !sent {
             // Mirrors `resume_stuck_lanes`'s own `release_stuck_resume_claim`
             // (card `20261117-b-437eeb`): a claim reserved but never
@@ -1592,8 +1620,12 @@ pub fn wake_stalled_lanes(
         if !mv_state::nudge_memory::claim_stall_wake(project_root, &task.task_id, &recorded, now) {
             continue;
         }
-        let sent =
-            pane_still_hosts_task_agent(agents, task, pane) && send(herdr, pane, STALL_WAKE_PROMPT);
+        let sent = pane_still_hosts_task_agent(agents, task, pane)
+            && send(
+                herdr,
+                pane,
+                &nudge_prompt(project_root, task, STALL_WAKE_PROMPT),
+            );
         results.push(StallWake {
             task_id: task.task_id.clone(),
             pane: pane.to_string(),
@@ -1986,6 +2018,38 @@ mod tests {
     }
 
     #[test]
+    fn every_canned_nudge_addresses_absolute_paths_in_the_actual_lane() {
+        // Revert mutation: make nudge_prompt use the project root for multiverse branches.
+        let root = Path::new("/project with spaces");
+        let mut t = task("child", "codex-main", "w1:p1", 1);
+        for (branch, expected_root) in [
+            ("main", root.to_path_buf()),
+            ("multiverse/owner", root.join(".multiverse/worktrees/owner")),
+        ] {
+            t.branch = branch.to_string();
+            for prefix in [
+                FINISH_NUDGE_PROMPT,
+                STUCK_RESUME_PROMPT,
+                RUNTIME_CAP_PROMPT,
+                STALL_WAKE_PROMPT,
+            ] {
+                let prompt = nudge_prompt(root, &t, prefix);
+                let paths: Vec<_> = prompt.split('`').skip(1).step_by(2).collect();
+                assert_eq!(paths.len(), 5);
+                for (text, filename) in [(paths[0], "result.md"), (paths[4], "status")] {
+                    let path = Path::new(text);
+                    assert!(path.is_absolute());
+                    assert!(path.starts_with(&expected_root));
+                    assert_eq!(
+                        path,
+                        expected_root.join(".multiverse/tasks/child").join(filename)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_idle_codex_lane_with_no_result_gets_nudged_once() {
         let root = temp_project();
         let config = config_with_codex_account("");
@@ -2012,7 +2076,10 @@ mod tests {
         );
         assert_eq!(results.len(), 1);
         assert!(results[0].sent);
-        assert_eq!(herdr.prompts, vec![FINISH_NUDGE_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
         assert!(mv_state::nudge_memory::finish_nudge_already_sent(
             &root,
             "t1",
@@ -2173,7 +2240,10 @@ mod tests {
         );
         assert_eq!(results.len(), 1);
         assert!(results[0].sent);
-        assert_eq!(herdr.prompts, vec![FINISH_NUDGE_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
     }
 
     #[test]
@@ -2334,7 +2404,10 @@ mod tests {
         );
         assert_eq!(results.len(), 1);
         assert!(results[0].sent);
-        assert_eq!(herdr.prompts, vec![FINISH_NUDGE_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
     }
 
     /// Same shape as the claude case above — past its own startup grace,
@@ -2473,7 +2546,10 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert!(second[0].sent);
         assert!(!second[0].failed);
-        assert_eq!(herdr.prompts, vec![STUCK_RESUME_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STUCK_RESUME_PROMPT)]
+        );
     }
 
     /// Scout `20261117-scout-342332` rank 1: `t1`'s raw wall-clock gap
@@ -2721,7 +2797,10 @@ mod tests {
         );
         assert_eq!(second.len(), 1);
         assert!(second[0].sent, "the idle lane's one resume must still send");
-        assert_eq!(herdr.prompts, vec![STUCK_RESUME_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STUCK_RESUME_PROMPT)]
+        );
 
         let third = resume_stuck_lanes(
             &root,
@@ -2742,7 +2821,10 @@ mod tests {
         assert!(!third[0].sent);
         // No second prompt was ever sent — escalation needs no send of its
         // own.
-        assert_eq!(herdr.prompts, vec![STUCK_RESUME_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STUCK_RESUME_PROMPT)]
+        );
     }
 
     /// Critic `3c0098` finding 4: a send that keeps failing (a Herdr
@@ -2912,7 +2994,10 @@ mod tests {
             second.cap.is_empty(),
             "cap must not also act on a lane resume already claimed this same pass"
         );
-        assert_eq!(herdr.prompts, vec![STUCK_RESUME_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STUCK_RESUME_PROMPT)]
+        );
     }
 
     #[test]
@@ -3068,7 +3153,10 @@ mod tests {
         );
         assert!(third[0].sent, "the retried resume must actually send");
         assert!(!third[0].failed);
-        assert_eq!(herdr.prompts, vec![STUCK_RESUME_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STUCK_RESUME_PROMPT)]
+        );
     }
 
     #[test]
@@ -3229,7 +3317,10 @@ mod tests {
         assert!(!third[0].sent);
         assert!(third[0].failed);
         // Only ever the one resume prompt — the escalation never resends.
-        assert_eq!(herdr.prompts, vec![STUCK_RESUME_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STUCK_RESUME_PROMPT)]
+        );
 
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(log.contains("event=result\ttask=t1\tstatus=failed"));
@@ -3321,7 +3412,10 @@ mod tests {
         );
         assert_eq!(results.len(), 1);
         assert!(results[0].sent);
-        assert_eq!(herdr.prompts, vec![RUNTIME_CAP_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, RUNTIME_CAP_PROMPT)]
+        );
     }
 
     /// Scout `20261117-scout-342332` rank 1: `t1`'s raw wall-clock gap (90
@@ -3479,7 +3573,10 @@ mod tests {
         );
         // Only ever the one cap prompt — never a second send, never an
         // escalation.
-        assert_eq!(herdr.prompts, vec![RUNTIME_CAP_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, RUNTIME_CAP_PROMPT)]
+        );
         assert!(!root.join(".multiverse/routing.log").exists());
         assert!(!root.join(".multiverse/evidence").exists());
     }
@@ -3543,7 +3640,10 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert!(!second[0].sent, "the escalation never resends the prompt");
         assert!(second[0].failed);
-        assert_eq!(herdr.prompts, vec![RUNTIME_CAP_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, RUNTIME_CAP_PROMPT)]
+        );
 
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(log.contains("event=result\ttask=t1\tstatus=failed"));
@@ -3783,7 +3883,10 @@ mod tests {
         );
         assert_eq!(second.len(), 1);
         assert!(second[0].sent, "the retried cap prompt must actually send");
-        assert_eq!(herdr.prompts, vec![RUNTIME_CAP_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, RUNTIME_CAP_PROMPT)]
+        );
     }
 
     /// Scout `20261117-scout-342332` rank 1's own sleep discount applies to
@@ -4286,7 +4389,10 @@ mod tests {
         assert!(outcome.unsubmitted_composer.is_empty());
         assert_eq!(outcome.finish.len(), 1);
         assert!(outcome.finish[0].sent);
-        assert_eq!(herdr.prompts, vec![FINISH_NUDGE_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
     }
 
     #[test]
@@ -4508,7 +4614,10 @@ mod tests {
         // Pass 2, the same text 16 minutes later: exactly one wake.
         let later = now + time::Duration::minutes(STALL_WAKE_AFTER_MINUTES + 1);
         let second = stall_pass(&root, &t, &live, &config, true, later, &mut herdr);
-        assert_eq!(herdr.prompts, vec![STALL_WAKE_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, STALL_WAKE_PROMPT)]
+        );
         assert_eq!(
             second.stall_wake,
             vec![StallWake {
@@ -4668,7 +4777,10 @@ mod tests {
         };
         let later = now + time::Duration::minutes(STALL_WAKE_AFTER_MINUTES + 1);
         let outcome = stall_pass(&root, &t, &live, &config, true, later, &mut herdr);
-        assert_eq!(herdr.prompts, vec![FINISH_NUDGE_PROMPT.to_string()]);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
         assert_eq!(outcome.finish.len(), 1);
         assert!(outcome.stall_wake.is_empty());
         assert!(!mv_state::nudge_memory::stall_wake_already_sent(
@@ -4819,6 +4931,16 @@ mod tests {
                 &mut herdr,
             );
         }
+        for prompt in &herdr.prompts {
+            assert!(prompt.contains(&format!(
+                "`{}`",
+                root.join(".multiverse/tasks/t1/result.md").display()
+            )));
+            assert!(prompt.contains(&format!(
+                "`{}`",
+                root.join(".multiverse/tasks/t1/status").display()
+            )));
+        }
         herdr.prompts
     }
 
@@ -4830,10 +4952,9 @@ mod tests {
     /// again get no prompt at all.
     #[test]
     fn a_claude_lane_parked_waiting_for_an_api_response_retry_is_resumed() {
-        assert_eq!(
-            resume_two_passes_over_working_claude_lane(WAITING_FOR_API_RESPONSE_RETRY),
-            vec![STUCK_RESUME_PROMPT.to_string()]
-        );
+        let prompts = resume_two_passes_over_working_claude_lane(WAITING_FOR_API_RESPONSE_RETRY);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].starts_with(STUCK_RESUME_PROMPT));
 
         let without_park: &'static str = Box::leak(
             WAITING_FOR_API_RESPONSE_RETRY

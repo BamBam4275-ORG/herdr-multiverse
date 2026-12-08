@@ -26,6 +26,198 @@ use std::process::ExitCode;
 
 type FakeResult<T> = Result<T, String>;
 
+/// Default tab size in columns × rows. Tall enough that two equal
+/// down-splits stay at `MIN_PANE_ROWS` (12) and a third overflow is
+/// forced — matching `mv_engine::runner::placement`.
+const TAB_WIDTH: f64 = 160.0;
+const TAB_HEIGHT: f64 = 48.0;
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Rect {
+    fn tab() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: TAB_WIDTH,
+            height: TAB_HEIGHT,
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+        })
+    }
+}
+
+/// Per-tab binary split tree. `right` is side-by-side, `down` is stacked.
+/// `ratio` is the first child's share of the containing split.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "kind")]
+enum LayoutNode {
+    #[serde(rename = "leaf")]
+    Leaf { pane_id: String },
+    #[serde(rename = "split")]
+    Split {
+        direction: String,
+        ratio: f64,
+        first: Box<LayoutNode>,
+        second: Box<LayoutNode>,
+    },
+}
+
+impl LayoutNode {
+    fn contains(&self, pane_id: &str) -> bool {
+        match self {
+            Self::Leaf { pane_id: id } => id == pane_id,
+            Self::Split { first, second, .. } => {
+                first.contains(pane_id) || second.contains(pane_id)
+            }
+        }
+    }
+
+    fn replace_leaf(&mut self, pane_id: &str, new_node: LayoutNode) -> bool {
+        match self {
+            Self::Leaf { pane_id: id } if id == pane_id => {
+                *self = new_node;
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                if first.contains(pane_id) {
+                    first.replace_leaf(pane_id, new_node)
+                } else {
+                    second.replace_leaf(pane_id, new_node)
+                }
+            }
+        }
+    }
+
+    fn take_leaf(self, pane_id: &str) -> Option<LayoutNode> {
+        match self {
+            Self::Leaf { pane_id: id } if id == pane_id => None,
+            Self::Leaf { .. } => Some(self),
+            Self::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => match (first.take_leaf(pane_id), second.take_leaf(pane_id)) {
+                (None, Some(right)) => Some(right),
+                (Some(left), None) => Some(left),
+                (Some(left), Some(right)) => Some(Self::Split {
+                    direction,
+                    ratio,
+                    first: Box::new(left),
+                    second: Box::new(right),
+                }),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn collect_rects(&self, bounds: Rect, out: &mut Vec<Value>) {
+        match self {
+            Self::Leaf { pane_id } => out.push(json!({
+                "pane_id": pane_id,
+                "rect": bounds.to_json(),
+            })),
+            Self::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => {
+                if direction == "right" {
+                    let width = bounds.width * ratio;
+                    first.collect_rects(Rect { width, ..bounds }, out);
+                    second.collect_rects(
+                        Rect {
+                            x: bounds.x + width,
+                            width: bounds.width - width,
+                            ..bounds
+                        },
+                        out,
+                    );
+                } else {
+                    let height = bounds.height * ratio;
+                    first.collect_rects(Rect { height, ..bounds }, out);
+                    second.collect_rects(
+                        Rect {
+                            y: bounds.y + height,
+                            height: bounds.height - height,
+                            ..bounds
+                        },
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Move the innermost matching divider for `pane_id`. `amount` is a
+    /// signed fraction of that split, matching `argv::pane_resize`.
+    fn resize(&mut self, pane_id: &str, direction: &str, amount: f64) -> bool {
+        let want_horiz = matches!(direction, "left" | "right");
+        self.resize_inner(pane_id, direction, amount, want_horiz)
+    }
+
+    fn resize_inner(
+        &mut self,
+        pane_id: &str,
+        direction: &str,
+        amount: f64,
+        want_horiz: bool,
+    ) -> bool {
+        let Self::Split {
+            direction: split_dir,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let in_first = first.contains(pane_id);
+        if !in_first && !second.contains(pane_id) {
+            return false;
+        }
+        let child = if in_first {
+            first.as_mut()
+        } else {
+            second.as_mut()
+        };
+        if child.resize_inner(pane_id, direction, amount, want_horiz) {
+            return true;
+        }
+        if (*split_dir == "right") != want_horiz {
+            return false;
+        }
+        let sign = if in_first { 1.0 } else { -1.0 };
+        let grow = match direction {
+            "down" | "right" => 1.0,
+            "up" | "left" => -1.0,
+            _ => return false,
+        };
+        let new_ratio = (*ratio + sign * grow * amount).clamp(0.05, 0.95);
+        if (new_ratio - *ratio).abs() < 1e-12 {
+            return false;
+        }
+        *ratio = new_ratio;
+        true
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -44,6 +236,10 @@ struct State {
     /// Prompts pasted without their first Enter, keyed by pane id.
     #[serde(default)]
     pending_prompts: BTreeMap<String, String>,
+    /// Per-tab split trees for `pane layout` / `pane resize`. Missing from
+    /// older state files; synthesized from each tab's pane list on first use.
+    #[serde(default)]
+    layout_trees: BTreeMap<String, LayoutNode>,
 }
 
 impl Default for State {
@@ -59,6 +255,7 @@ impl Default for State {
             text: BTreeMap::new(),
             pending_text: Vec::new(),
             pending_prompts: BTreeMap::new(),
+            layout_trees: BTreeMap::new(),
         }
     }
 }
@@ -123,6 +320,57 @@ impl State {
                 .filter(|t| t["workspace_id"] == workspace["workspace_id"])
                 .count());
         }
+        self.layout_trees
+            .retain(|tab_id, _| self.tabs.iter().any(|t| t["tab_id"] == *tab_id));
+    }
+
+    fn ensure_layout_trees(&mut self) {
+        for tab in &self.tabs {
+            let Some(tab_id) = tab["tab_id"].as_str() else {
+                continue;
+            };
+            if self.layout_trees.contains_key(tab_id) {
+                continue;
+            }
+            let panes: Vec<String> = self
+                .panes
+                .iter()
+                .filter_map(|p| {
+                    (p["tab_id"] == tab_id)
+                        .then(|| p["pane_id"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+                .collect();
+            let Some(first) = panes.first() else {
+                continue;
+            };
+            let mut node = LayoutNode::Leaf {
+                pane_id: first.clone(),
+            };
+            for pane_id in panes.iter().skip(1) {
+                node = LayoutNode::Split {
+                    direction: "down".into(),
+                    ratio: 0.5,
+                    first: Box::new(node),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: pane_id.clone(),
+                    }),
+                };
+            }
+            self.layout_trees.insert(tab_id.to_owned(), node);
+        }
+    }
+
+    fn layout_panes_for_tab(&self, tab_id: &str) -> Vec<Value> {
+        let mut panes = Vec::new();
+        if let Some(tree) = self.layout_trees.get(tab_id) {
+            tree.collect_rects(Rect::tab(), &mut panes);
+        }
+        panes
+    }
+
+    fn layout_payload(&self, tab_id: &str) -> Value {
+        json!({"panes": self.layout_panes_for_tab(tab_id)})
     }
 
     /// Next `agent start`/`agent rename` ready-screen: a queued banner if
@@ -148,15 +396,18 @@ impl State {
         if args == ["--version"] {
             return Ok(Reply::Text("herdr 0.9.3\n".into()));
         }
-        // `plugin` is not one of the four shapes below — it is state-free,
-        // so it is handled here rather than threaded through `records`/
-        // `validate`. Only `config-dir` is implemented: the one subcommand
-        // `doctor::run`'s herdr-reachable check actually shells out to
-        // (`herdr plugin config-dir <id>`); see fixtures/herdr/README.md.
-        if let (Some("plugin"), Some("config-dir"), Some(id)) =
-            (arg(args, 0).ok(), arg(args, 1).ok(), arg(args, 2).ok())
-        {
-            return Ok(Reply::Text(format!("/fake-herdr-plugin-config/{id}\n")));
+        // `plugin` is not one of the four shapes below. `config-dir` is
+        // state-free; `pane open` mutates like `pane split`. See
+        // fixtures/herdr/README.md.
+        if arg(args, 0).ok() == Some("plugin") {
+            return match (arg(args, 1).ok(), arg(args, 2).ok()) {
+                (Some("config-dir"), Some(id)) => {
+                    Ok(Reply::Text(format!("/fake-herdr-plugin-config/{id}\n")))
+                }
+                (Some("pane"), Some("open")) => self.plugin_pane_open(&args[3..]),
+                (Some(action), _) => Err(format!("unsupported command: plugin {action}")),
+                _ => Err("missing plugin subcommand".into()),
+            };
         }
         let group = arg(args, 0)?;
         let action = arg(args, 1)?;
@@ -195,6 +446,12 @@ impl State {
         }
         match (group, action) {
             ("workspace", "create") => self.create_workspace(tail),
+            ("workspace", "rename") => {
+                let positionals = positionals_skipping_end_of_options(tail, 2)?;
+                let index = self.workspace_index(positionals[0])?;
+                self.workspaces[index]["label"] = json!(positionals[1]);
+                Ok(Reply::Text(String::new()))
+            }
             ("workspace", "close") => {
                 exact_len(tail, 1)?;
                 let id = arg(tail, 0)?;
@@ -211,6 +468,10 @@ impl State {
                 Ok(Reply::Text(String::new()))
             }
             ("pane", "split") => self.split(tail),
+            ("pane", "layout") => self.pane_layout(tail),
+            ("pane", "resize") => self.pane_resize(tail),
+            ("tab", "create") => self.tab_create(tail),
+            ("agent", "wait") => self.agent_wait(tail),
             ("pane", "get") => {
                 exact_len(tail, 1)?;
                 let pane = &self.panes[self.pane_index(arg(tail, 0)?)?];
@@ -226,9 +487,18 @@ impl State {
                 exact_len(tail, 1)?;
                 let id = arg(tail, 0)?;
                 let index = self.pane_index(id)?;
+                let tab_id = self.panes[index]["tab_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
                 self.panes.remove(index);
                 self.agents.retain(|a| a["pane_id"] != id);
                 self.text.remove(id);
+                if let Some(tree) = self.layout_trees.remove(&tab_id) {
+                    if let Some(remaining) = tree.take_leaf(id) {
+                        self.layout_trees.insert(tab_id, remaining);
+                    }
+                }
                 self.recount();
                 Ok(Reply::Text(String::new()))
             }
@@ -335,6 +605,12 @@ impl State {
         self.panes.push(pane.clone());
         self.tabs.push(tab);
         self.workspaces.push(workspace.clone());
+        self.layout_trees.insert(
+            tab_id.clone(),
+            LayoutNode::Leaf {
+                pane_id: pane_id.clone(),
+            },
+        );
         self.recount();
         Ok(Reply::Json(envelope(
             "workspace",
@@ -369,6 +645,14 @@ impl State {
         let workspace = parent["workspace_id"]
             .as_str()
             .ok_or("parent has no workspace_id")?;
+        let parent_id = parent["pane_id"]
+            .as_str()
+            .ok_or("parent has no pane_id")?
+            .to_owned();
+        let tab_id = parent["tab_id"]
+            .as_str()
+            .ok_or("parent has no tab_id")?
+            .to_owned();
         let mut id;
         loop {
             id = format!("{workspace}:p{}", self.next_pane);
@@ -379,7 +663,7 @@ impl State {
         }
         let pane = Shape::Pane
             .record(object(json!({
-                "pane_id": id, "workspace_id": workspace, "tab_id": parent["tab_id"],
+                "pane_id": id, "workspace_id": workspace, "tab_id": tab_id,
                 "cwd": cwd, "focused": opts.contains_key("--focus"),
                 "agent_status": "unknown", "revision": 0, "terminal_id": format!("fake-{id}")
             })))
@@ -388,6 +672,31 @@ impl State {
             for existing in &mut self.panes {
                 existing["focused"] = json!(false);
             }
+        }
+        self.ensure_layout_trees();
+        let split_node = LayoutNode::Split {
+            direction: direction.to_owned(),
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Leaf {
+                pane_id: parent_id.clone(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                pane_id: id.clone(),
+            }),
+        };
+        if let Some(tree) = self.layout_trees.get_mut(&tab_id) {
+            if !tree.replace_leaf(&parent_id, split_node.clone()) {
+                *tree = LayoutNode::Split {
+                    direction: direction.to_owned(),
+                    ratio: 0.5,
+                    first: Box::new(tree.clone()),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: id.clone(),
+                    }),
+                };
+            }
+        } else {
+            self.layout_trees.insert(tab_id, split_node);
         }
         self.panes.push(pane.clone());
         self.recount();
@@ -477,6 +786,15 @@ impl State {
     /// ready, the same immediate-ready contract `agent_start` gives a
     /// freshly launched agent.
     fn classify_command_route(&mut self, pane_index: usize, script: &str) -> FakeResult<()> {
+        // Now that `tab create` succeeds, `start` runs `pane run` in the
+        // `board`/`dashboard` tab with `multiverse --config ... board ...`.
+        // That is a board CLI command, never an agent process, so it must
+        // not synthesize a nameless pre-rename agent entry in `self.agents`.
+        if script.contains(" board ")
+            && (script.contains("--read-only") || script.contains("--watch"))
+        {
+            return Ok(());
+        }
         let agent_status = match script.split_once("&& ") {
             Some((_, rest)) if !rest.starts_with("unset ") => "unknown",
             Some(_) => return Ok(()), // `cd <dir> && unset ...`: not a wrapper
@@ -603,6 +921,221 @@ impl State {
             "agent",
             action,
             json!({"agent": self.agents[index]}),
+        )))
+    }
+
+    fn pane_layout(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let opts = options(args, &["--pane"], &[])?;
+        let pane_id = required(&opts, "--pane")?;
+        let pane = &self.panes[self.pane_index(pane_id)?];
+        let tab_id = pane["tab_id"]
+            .as_str()
+            .ok_or("pane has no tab_id")?
+            .to_owned();
+        self.ensure_layout_trees();
+        Ok(Reply::Json(envelope(
+            "pane",
+            "layout",
+            json!({"layout": self.layout_payload(&tab_id)}),
+        )))
+    }
+
+    fn pane_resize(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let opts = options(args, &["--pane", "--direction", "--amount"], &[])?;
+        let pane_id = required(&opts, "--pane")?.to_owned();
+        let direction = required(&opts, "--direction")?.to_owned();
+        if !matches!(direction.as_str(), "left" | "right" | "up" | "down") {
+            return Err("--direction must be left, right, up, or down".into());
+        }
+        let amount: f64 = required(&opts, "--amount")?
+            .parse()
+            .map_err(|_| "--amount must be a number")?;
+        if !amount.is_finite() {
+            return Err("--amount must be finite".into());
+        }
+        let tab_id = self.panes[self.pane_index(&pane_id)?]["tab_id"]
+            .as_str()
+            .ok_or("pane has no tab_id")?
+            .to_owned();
+        self.ensure_layout_trees();
+        let changed = self
+            .layout_trees
+            .get_mut(&tab_id)
+            .is_some_and(|tree| tree.resize(&pane_id, &direction, amount));
+        Ok(Reply::Json(envelope(
+            "pane",
+            "resize",
+            json!({"resize": {"changed": changed, "layout": self.layout_payload(&tab_id)}}),
+        )))
+    }
+
+    fn tab_create(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let opts = options(
+            args,
+            &["--workspace", "--cwd", "--label", "--env"],
+            &["--focus", "--no-focus"],
+        )?;
+        let workspace_id = required(&opts, "--workspace")?.to_owned();
+        let cwd = required(&opts, "--cwd")?.to_owned();
+        let label = required(&opts, "--label")?.to_owned();
+        self.workspace_index(&workspace_id)?;
+        let focus = opts.contains_key("--focus");
+        let mut number = 1u64;
+        let tab_id = loop {
+            let candidate = format!("{workspace_id}:t{number}");
+            if !self.tabs.iter().any(|t| t["tab_id"] == candidate) {
+                break candidate;
+            }
+            number += 1;
+        };
+        let mut pane_id;
+        loop {
+            pane_id = format!("{workspace_id}:p{}", self.next_pane);
+            self.next_pane += 1;
+            if !self.panes.iter().any(|p| p["pane_id"] == pane_id) {
+                break;
+            }
+        }
+        if focus {
+            for pane in &mut self.panes {
+                pane["focused"] = json!(false);
+            }
+            for tab in &mut self.tabs {
+                tab["focused"] = json!(false);
+            }
+        }
+        let pane = Shape::Pane
+            .record(object(json!({
+                "pane_id": pane_id, "workspace_id": workspace_id, "tab_id": tab_id,
+                "cwd": cwd, "focused": focus,
+                "agent_status": "unknown", "revision": 0, "terminal_id": format!("fake-{pane_id}")
+            })))
+            .map_err(|e| e.to_string())?;
+        let tab = Shape::Tab
+            .record(object(json!({
+                "tab_id": tab_id, "workspace_id": workspace_id, "label": label,
+                "number": number, "agent_status": "unknown", "focused": focus
+            })))
+            .map_err(|e| e.to_string())?;
+        self.panes.push(pane.clone());
+        self.tabs.push(tab.clone());
+        self.layout_trees.insert(
+            tab_id,
+            LayoutNode::Leaf {
+                pane_id: pane_id.clone(),
+            },
+        );
+        self.recount();
+        Ok(Reply::Json(envelope(
+            "tab",
+            "create",
+            json!({"tab": tab, "root_pane": pane}),
+        )))
+    }
+
+    fn plugin_pane_open(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let opts = options(
+            args,
+            &["--plugin", "--entrypoint", "--workspace"],
+            &["--focus", "--no-focus"],
+        )?;
+        let plugin = required(&opts, "--plugin")?.to_owned();
+        let entrypoint = required(&opts, "--entrypoint")?.to_owned();
+        let workspace_id = if let Some(id) = opts.get("--workspace") {
+            self.workspace_index(id)?;
+            id.clone()
+        } else {
+            self.workspaces
+                .iter()
+                .find(|w| w["focused"] == true)
+                .or(self.workspaces.first())
+                .and_then(|w| w["workspace_id"].as_str())
+                .ok_or("no workspace")?
+                .to_owned()
+        };
+        let parent = self
+            .panes
+            .iter()
+            .find(|p| p["workspace_id"] == workspace_id && p["focused"] == true)
+            .or_else(|| {
+                self.panes
+                    .iter()
+                    .find(|p| p["workspace_id"] == workspace_id)
+            })
+            .ok_or("no pane in workspace")?;
+        let parent_id = parent["pane_id"]
+            .as_str()
+            .ok_or("pane has no pane_id")?
+            .to_owned();
+        let cwd = parent["cwd"].as_str().unwrap_or("/").to_owned();
+        let focus_flag = if opts.contains_key("--focus") {
+            "--focus"
+        } else {
+            "--no-focus"
+        };
+        let reply = self.split(&[
+            "--pane".into(),
+            parent_id,
+            "--direction".into(),
+            "down".into(),
+            "--cwd".into(),
+            cwd,
+            focus_flag.into(),
+        ])?;
+        let pane = match &reply {
+            Reply::Json(value) => value["result"]["pane"].clone(),
+            Reply::Text(text) => return Err(format!("split returned text: {text}")),
+        };
+        Ok(Reply::Json(envelope(
+            "plugin",
+            "pane_open",
+            json!({"pane": pane, "plugin": plugin, "entrypoint": entrypoint}),
+        )))
+    }
+
+    fn agent_wait(&self, args: &[String]) -> FakeResult<Reply> {
+        let mut name = None;
+        let mut until = Vec::new();
+        let mut index = 0;
+        let mut end_of_options = false;
+        while index < args.len() {
+            let key = args[index].as_str();
+            if !end_of_options && key == "--" {
+                end_of_options = true;
+                index += 1;
+                continue;
+            }
+            if !end_of_options && key == "--until" {
+                index += 1;
+                until.push(arg(args, index)?.to_owned());
+                index += 1;
+                continue;
+            }
+            if !end_of_options && key == "--timeout" {
+                index += 1;
+                arg(args, index)?;
+                index += 1;
+                continue;
+            }
+            if name.is_none() {
+                name = Some(args[index].clone());
+                index += 1;
+                continue;
+            }
+            return Err(format!("unexpected argument: {key}"));
+        }
+        let name = name.ok_or_else(|| "missing agent name".to_string())?;
+        let agent_index = self.agent_index(&name)?;
+        let status = self.agents[agent_index]["agent_status"]
+            .as_str()
+            .unwrap_or("");
+        if !until.is_empty() && !until.iter().any(|wanted| wanted == status) {
+            return Err(format!("agent {name} is {status}, not {}", until.join("|")));
+        }
+        Ok(Reply::Json(envelope(
+            "agent",
+            "wait",
+            json!({"agent": self.agents[agent_index]}),
         )))
     }
 }
@@ -780,14 +1313,16 @@ fn brief_path(prompt: &str) -> Option<PathBuf> {
 }
 
 fn run(args: &[String], state_path: Option<&Path>) -> FakeResult<Reply> {
-    // `list`/`get`/`read` actions and the whole `plugin` group never mutate
-    // state, so they may run without MV_FAKE_HERDR_STATE set at all — only
-    // a write needs a disposable state file to persist into.
+    // `list`/`get`/`read`/`layout`/`wait` and `plugin config-dir` never
+    // mutate state, so they may run without MV_FAKE_HERDR_STATE set at
+    // all — only a write needs a disposable state file to persist into.
+    // `plugin pane open` is a split and must persist.
     let readonly = args == ["--version"]
-        || args
-            .get(1)
-            .is_some_and(|action| matches!(action.as_str(), "list" | "get" | "read"))
-        || args.first().is_some_and(|group| group == "plugin");
+        || args.get(1).is_some_and(|action| {
+            matches!(action.as_str(), "list" | "get" | "read" | "layout" | "wait")
+        })
+        || (args.first().is_some_and(|group| group == "plugin")
+            && args.get(1).is_some_and(|action| action == "config-dir"));
     if !readonly && state_path.is_none() {
         return Err("set MV_FAKE_HERDR_STATE to a disposable file before mutating the fake".into());
     }
@@ -1297,7 +1832,12 @@ mod tests {
             .as_array()
             .unwrap()
             .len();
-        for script in ["cd '/project'", "cd '/project' && unset FOO BAR"] {
+        for script in [
+            "cd '/project'",
+            "cd '/project' && unset FOO BAR",
+            "multiverse --config '/tmp/config.toml' board --all --read-only",
+            "'/usr/local/bin/multiverse' --config '/tmp/config.toml' board demo --watch",
+        ] {
             let pane = split(&sandbox);
             sandbox.call(&["pane", "run", &pane, script]).unwrap();
             let agents = payload(sandbox.call(&["agent", "list"]).unwrap())["result"]["agents"]
@@ -1674,5 +2214,399 @@ mod tests {
                 ["pane_id"],
             pane
         );
+    }
+
+    fn create_workspace(sandbox: &Sandbox) -> (String, String) {
+        let created = payload(
+            sandbox
+                .call(&[
+                    "workspace",
+                    "create",
+                    "--label",
+                    "demo",
+                    "--cwd",
+                    "/project",
+                    "--no-focus",
+                ])
+                .unwrap(),
+        );
+        (
+            created["result"]["workspace"]["workspace_id"]
+                .as_str()
+                .unwrap()
+                .into(),
+            created["result"]["root_pane"]["pane_id"]
+                .as_str()
+                .unwrap()
+                .into(),
+        )
+    }
+
+    fn layout_of(sandbox: &Sandbox, pane: &str) -> Vec<Value> {
+        payload(sandbox.call(&["pane", "layout", "--pane", pane]).unwrap())["result"]["layout"]
+            ["panes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn rect_of<'a>(panes: &'a [Value], pane: &str) -> &'a Value {
+        panes
+            .iter()
+            .find(|p| p["pane_id"] == pane)
+            .map(|p| &p["rect"])
+            .unwrap_or_else(|| panic!("pane {pane} missing from layout"))
+    }
+
+    fn split_named(sandbox: &Sandbox, pane: &str, direction: &str) -> String {
+        payload(
+            sandbox
+                .call(&[
+                    "pane",
+                    "split",
+                    "--pane",
+                    pane,
+                    "--direction",
+                    direction,
+                    "--cwd",
+                    "/project",
+                    "--no-focus",
+                ])
+                .unwrap(),
+        )["result"]["pane"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn pane_layout_is_read_only_and_scopes_rects_to_the_panes_tab() {
+        let sandbox = Sandbox::new();
+        let panes = layout_of(&sandbox, "w52:p1");
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0]["pane_id"], "w52:p1");
+        assert_eq!(panes[0]["rect"]["x"], 0.0);
+        assert_eq!(panes[0]["rect"]["y"], 0.0);
+        assert_eq!(panes[0]["rect"]["width"], TAB_WIDTH);
+        assert_eq!(panes[0]["rect"]["height"], TAB_HEIGHT);
+        assert!(!sandbox.0.join("state.json").exists());
+        assert!(sandbox
+            .call(&["pane", "layout", "--pane", "missing"])
+            .is_err());
+    }
+
+    #[test]
+    fn layout_placement_stacks_a_right_column_then_equalizes_and_overflows() {
+        let sandbox = Sandbox::new();
+        let (workspace, origin) = create_workspace(&sandbox);
+
+        let right = split_named(&sandbox, &origin, "right");
+        let after_right = layout_of(&sandbox, &origin);
+        assert_eq!(after_right.len(), 2);
+        assert_eq!(rect_of(&after_right, &origin)["x"], 0.0);
+        assert_eq!(rect_of(&after_right, &origin)["width"], TAB_WIDTH / 2.0);
+        assert_eq!(rect_of(&after_right, &right)["x"], TAB_WIDTH / 2.0);
+        assert_eq!(rect_of(&after_right, &right)["width"], TAB_WIDTH / 2.0);
+        assert_eq!(rect_of(&after_right, &origin)["height"], TAB_HEIGHT);
+        assert_eq!(rect_of(&after_right, &right)["height"], TAB_HEIGHT);
+
+        let lower = split_named(&sandbox, &right, "down");
+        let stacked = layout_of(&sandbox, &origin);
+        assert_eq!(stacked.len(), 3);
+        assert_eq!(rect_of(&stacked, &origin)["height"], TAB_HEIGHT);
+        assert_eq!(rect_of(&stacked, &right)["height"], TAB_HEIGHT / 2.0);
+        assert_eq!(rect_of(&stacked, &lower)["y"], TAB_HEIGHT / 2.0);
+        assert_eq!(rect_of(&stacked, &lower)["height"], TAB_HEIGHT / 2.0);
+
+        let shortest = split_named(&sandbox, &lower, "down");
+        let uneven = layout_of(&sandbox, &origin);
+        let column: Vec<_> = uneven
+            .iter()
+            .filter(|p| (p["rect"]["x"].as_f64().unwrap() - TAB_WIDTH / 2.0).abs() <= 1.0)
+            .cloned()
+            .collect();
+        assert_eq!(column.len(), 3);
+        let total: f64 = column
+            .iter()
+            .map(|p| p["rect"]["height"].as_f64().unwrap())
+            .sum();
+        let share = total / column.len() as f64;
+        let furthest = column
+            .iter()
+            .max_by(|a, b| {
+                (share - a["rect"]["height"].as_f64().unwrap())
+                    .abs()
+                    .total_cmp(&(share - b["rect"]["height"].as_f64().unwrap()).abs())
+            })
+            .unwrap();
+        let before_dev = (share - furthest["rect"]["height"].as_f64().unwrap()).abs();
+        assert!(
+            before_dev > 1.0,
+            "the stacked column must be uneven before equalize: {column:?}"
+        );
+        let delta = share - furthest["rect"]["height"].as_f64().unwrap();
+        let resized = payload(
+            sandbox
+                .call(&[
+                    "pane",
+                    "resize",
+                    "--pane",
+                    furthest["pane_id"].as_str().unwrap(),
+                    "--direction",
+                    "down",
+                    "--amount",
+                    &format!("{}", delta / total),
+                ])
+                .unwrap(),
+        );
+        assert_eq!(resized["result"]["type"], "pane_resize");
+        assert_eq!(resized["result"]["resize"]["changed"], true);
+        let equalized = resized["result"]["resize"]["layout"]["panes"]
+            .as_array()
+            .unwrap();
+        let column_after: Vec<f64> = equalized
+            .iter()
+            .filter(|p| (p["rect"]["x"].as_f64().unwrap() - TAB_WIDTH / 2.0).abs() <= 1.0)
+            .map(|p| p["rect"]["height"].as_f64().unwrap())
+            .collect();
+        let max_dev = column_after
+            .iter()
+            .map(|h| (share - h).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_dev < before_dev,
+            "equalize must shrink the furthest pane toward the share: before {} after {column_after:?}",
+            furthest["rect"]["height"]
+        );
+
+        let _ = split_named(&sandbox, &right, "down");
+        let cramped = layout_of(&sandbox, &origin);
+        let tallest_in_column = cramped
+            .iter()
+            .filter(|p| (p["rect"]["x"].as_f64().unwrap() - TAB_WIDTH / 2.0).abs() <= 1.0)
+            .map(|p| p["rect"]["height"].as_f64().unwrap())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            tallest_in_column < 2.0 * 12.0,
+            "after filling the right column every pane must be below 24 rows: {tallest_in_column}"
+        );
+
+        let created = payload(
+            sandbox
+                .call(&[
+                    "tab",
+                    "create",
+                    "--workspace",
+                    &workspace,
+                    "--cwd",
+                    "/project",
+                    "--label",
+                    "overflow",
+                    "--no-focus",
+                ])
+                .unwrap(),
+        );
+        assert_eq!(created["result"]["type"], "tab_create");
+        let overflow = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+        assert_ne!(overflow, origin);
+        assert_ne!(overflow, shortest);
+        assert_eq!(created["result"]["root_pane"]["workspace_id"], workspace);
+        assert_eq!(created["result"]["tab"]["label"], "overflow");
+        let overflow_layout = layout_of(&sandbox, overflow);
+        assert_eq!(overflow_layout.len(), 1);
+        assert_eq!(overflow_layout[0]["pane_id"], overflow);
+        assert_eq!(overflow_layout[0]["rect"]["height"], TAB_HEIGHT);
+        let tabs = payload(
+            sandbox
+                .call(&["tab", "list", "--workspace", &workspace])
+                .unwrap(),
+        );
+        assert!(
+            tabs["result"]["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["label"] == "overflow"),
+            "{tabs}"
+        );
+    }
+
+    #[test]
+    fn pane_resize_reports_unchanged_when_the_tab_has_a_single_pane() {
+        let sandbox = Sandbox::new();
+        let (_, origin) = create_workspace(&sandbox);
+        let reply = payload(
+            sandbox
+                .call(&[
+                    "pane",
+                    "resize",
+                    "--pane",
+                    &origin,
+                    "--direction",
+                    "down",
+                    "--amount",
+                    "0.1",
+                ])
+                .unwrap(),
+        );
+        assert_eq!(reply["result"]["resize"]["changed"], false);
+        assert_eq!(
+            reply["result"]["resize"]["layout"]["panes"][0]["pane_id"],
+            origin
+        );
+    }
+
+    #[test]
+    fn plugin_pane_open_splits_a_workspace_pane_and_returns_it() {
+        let sandbox = Sandbox::new();
+        let (workspace, origin) = create_workspace(&sandbox);
+        let before = payload(
+            sandbox
+                .call(&["pane", "list", "--workspace", &workspace])
+                .unwrap(),
+        )["result"]["panes"]
+            .as_array()
+            .unwrap()
+            .len();
+        let opened = payload(
+            sandbox
+                .call(&[
+                    "plugin",
+                    "pane",
+                    "open",
+                    "--plugin",
+                    "multiverse",
+                    "--entrypoint",
+                    "dashboard",
+                    "--workspace",
+                    &workspace,
+                    "--no-focus",
+                ])
+                .unwrap(),
+        );
+        assert_eq!(opened["result"]["type"], "plugin_pane_open");
+        assert_eq!(opened["result"]["plugin"], "multiverse");
+        assert_eq!(opened["result"]["entrypoint"], "dashboard");
+        let pane_id = opened["result"]["pane"]["pane_id"].as_str().unwrap();
+        assert_ne!(pane_id, origin);
+        assert_eq!(opened["result"]["pane"]["workspace_id"], workspace);
+        let after = payload(
+            sandbox
+                .call(&["pane", "list", "--workspace", &workspace])
+                .unwrap(),
+        )["result"]["panes"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(after, before + 1);
+        let stacked = layout_of(&sandbox, origin.as_str());
+        assert!(
+            stacked.iter().any(|p| p["pane_id"] == pane_id),
+            "plugin pane must appear in the origin tab layout: {stacked:?}"
+        );
+    }
+
+    #[test]
+    fn agent_wait_returns_the_agent_when_status_already_matches() {
+        let sandbox = Sandbox::new();
+        let reply = payload(
+            sandbox
+                .call(&[
+                    "agent",
+                    "wait",
+                    "ob-orch-claude",
+                    "--until",
+                    "done",
+                    "--timeout",
+                    "1000",
+                ])
+                .unwrap(),
+        );
+        assert_eq!(reply["result"]["type"], "agent_wait");
+        assert_eq!(reply["result"]["agent"]["name"], "ob-orch-claude");
+        assert_eq!(reply["result"]["agent"]["agent_status"], "done");
+        assert!(!sandbox.0.join("state.json").exists());
+        assert!(sandbox
+            .call(&["agent", "wait", "demo-orch-claude", "--until", "idle"])
+            .is_err());
+        assert!(sandbox.call(&["agent", "wait", "missing"]).is_err());
+        let dash = payload(
+            sandbox
+                .call(&[
+                    "agent",
+                    "wait",
+                    "--until",
+                    "working",
+                    "--",
+                    "demo-orch-claude",
+                ])
+                .unwrap(),
+        );
+        assert_eq!(dash["result"]["agent"]["name"], "demo-orch-claude");
+    }
+
+    #[test]
+    fn tab_create_and_plugin_pane_open_require_state_and_known_targets() {
+        let sandbox = Sandbox::new();
+        assert!(sandbox
+            .call(&[
+                "tab",
+                "create",
+                "--workspace",
+                "missing",
+                "--cwd",
+                "/project",
+                "--label",
+                "overflow",
+                "--no-focus",
+            ])
+            .is_err());
+        assert!(sandbox
+            .call(&[
+                "plugin",
+                "pane",
+                "open",
+                "--plugin",
+                "multiverse",
+                "--entrypoint",
+                "dashboard",
+                "--workspace",
+                "missing",
+                "--no-focus",
+            ])
+            .is_err());
+    }
+
+    #[test]
+    fn workspace_rename_updates_label_in_state() {
+        let sandbox = Sandbox::new();
+        let created = payload(
+            sandbox
+                .call(&[
+                    "workspace",
+                    "create",
+                    "--label",
+                    "alpha",
+                    "--cwd",
+                    "/tmp/alpha",
+                    "--no-focus",
+                ])
+                .unwrap(),
+        );
+        let ws_id = created["result"]["workspace"]["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        sandbox
+            .call(&["workspace", "rename", &ws_id, "beta"])
+            .unwrap();
+        let listed = payload(sandbox.call(&["workspace", "list"]).unwrap());
+        let renamed = listed["result"]["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["workspace_id"] == ws_id)
+            .unwrap();
+        assert_eq!(renamed["label"], "beta");
     }
 }

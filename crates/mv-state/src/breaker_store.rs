@@ -199,6 +199,47 @@ pub fn with_locked<T>(
     Ok(result)
 }
 
+/// Acquire the breaker store's advisory lock for a caller that reads and
+/// rewrites `breaker-state.json` itself (`projects rename --path`), held
+/// from the read through the write and any rollback — the same span
+/// [`with_locked`] covers for in-process mutators.
+pub fn acquire_lock(config_dir: &Path) -> Result<mv_core::lock::LockGuard, support::StoreError> {
+    support::acquire(&lock_path(&store_path(config_dir)))
+}
+
+/// Rewrite any stored paths (`evidence_path`, `trial_project_root`,
+/// `trial_artifact_root`) inside `old_path` to point under `new_path`.
+/// Returns how many path fields were rewritten.
+pub fn rewrite_project_paths(map: &mut BreakerMap, old_path: &Path, new_path: &Path) -> usize {
+    let mut rewritten = 0usize;
+    for entry in map.values_mut() {
+        for field in [
+            &mut entry.evidence_path,
+            &mut entry.trial_project_root,
+            &mut entry.trial_artifact_root,
+        ] {
+            if let Some(raw) = field.as_deref() {
+                let p = Path::new(raw);
+                if let Ok(rel) = p.strip_prefix(old_path) {
+                    let updated = if rel.as_os_str().is_empty() {
+                        new_path.to_path_buf()
+                    } else {
+                        new_path.join(rel)
+                    };
+                    *field = Some(updated.to_string_lossy().into_owned());
+                    rewritten += 1;
+                }
+            }
+        }
+    }
+    rewritten
+}
+
+/// Serialize `map` to the exact sorted JSON bytes [`save`] writes.
+pub fn serialize_breaker_map(map: &BreakerMap) -> Vec<u8> {
+    serialize_map(map)
+}
+
 /// Shared store adapters; lock and atomic-write algorithms live in mv-core.
 pub(crate) mod support {
     use std::fs;

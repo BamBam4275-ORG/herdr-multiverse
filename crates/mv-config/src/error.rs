@@ -12,7 +12,7 @@
 use std::fmt;
 use std::path::Path;
 
-/// A configuration problem Mike needs to fix — never a crash.
+/// A configuration problem the operator needs to fix — never a crash.
 ///
 /// Maps to exit code 3 (`EXIT_NEEDS_CONFIG`) at the `mv-cli` boundary
 /// (`cli.py:14915-14940`). Carries one fully-formatted message rather

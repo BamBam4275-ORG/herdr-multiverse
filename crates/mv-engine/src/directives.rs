@@ -1,11 +1,13 @@
 //! Standing directives layered onto the Nexus seed.
 //!
 //! The caller supplies the fleet state directory resolved for its selected
-//! config. Project history never lives here. Writes deliberately retain the
-//! direct replacement semantics of the existing directives format.
+//! config. Project history never lives here. Writes replace the directive
+//! atomically (same-directory temp file, fsync, 0600, rename, parent-dir
+//! fsync) under a per-file advisory lock so concurrent readers never observe
+//! an empty or partial directive.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -162,7 +164,14 @@ pub fn active(
     Ok(read(root, project)?.filter(|directive| !directive.is_expired(now)))
 }
 
-/// A direct overwrite, without rename, locking, or an atomicity guarantee.
+fn directive_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+/// Atomically replace `project`'s standing directive file under its advisory
+/// lock, refusing symlinks and preserving `0700`/`0600` permissions.
 pub fn write(
     root: &Path,
     project: &str,
@@ -196,22 +205,25 @@ fn write_checked(
         })?;
     }
     verify_path(root, &path)?;
+    let lock_path = directive_lock_path(&path);
+    verify_path(root, &lock_path)?;
     fs::create_dir_all(root).map_err(|e| io_error(root, e))?;
     set_mode(root, 0o700).map_err(|e| io_error(root, e))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(|e| io_error(&path, e))?;
-    set_mode(&path, 0o600).map_err(|e| io_error(&path, e))?;
+    let _lock = mv_core::lock::acquire_default(&lock_path, "directives").map_err(|error| {
+        let source = match error {
+            mv_core::lock::LockError::Timeout(timeout) => {
+                io::Error::new(io::ErrorKind::TimedOut, timeout.to_string())
+            }
+            mv_core::lock::LockError::Io(io_err) => io_err,
+        };
+        io_error(&lock_path, source)
+    })?;
+    verify_path(root, &path)?;
     let header = until.map_or(String::new(), |value| {
         format!("until: {}\n\n", value.trim())
     });
-    file.write_all(format!("{header}{}\n", body.trim()).as_bytes())
-        .map_err(|e| io_error(&path, e))?;
+    let rendered = format!("{header}{}\n", body.trim());
+    mv_core::atomic::write_atomic(&path, rendered.as_bytes()).map_err(|e| io_error(&path, e))?;
     Ok(path)
 }
 
@@ -514,6 +526,121 @@ pub(crate) mod tests {
         assert_eq!(
             content_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8"
+        );
+    }
+
+    #[test]
+    fn write_rewrite_is_never_observed_empty_or_partial_by_concurrent_reader() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = TempDir::new();
+        let body_a = "First directive authority line.\nSecond line A.";
+        let body_b = "Second directive authority line.\nSecond line B.";
+        let until_a = "2027-01-01T00:00:00Z";
+        let until_b = "2027-02-01T00:00:00Z";
+
+        write_checked(&dir.0, "demo", body_a, Some(until_a), false).unwrap();
+        let digest_a = digest(&dir.0, "demo").unwrap();
+        write_checked(&dir.0, "demo", body_b, Some(until_b), false).unwrap();
+        let digest_b = digest(&dir.0, "demo").unwrap();
+        assert_ne!(digest_a, digest_b);
+
+        let root = dir.0.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let reader_root = root.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_barrier = Arc::clone(&barrier);
+        let exp_digest_a = digest_a.clone();
+        let exp_digest_b = digest_b.clone();
+        let reader = thread::spawn(move || {
+            let mut reads = 0usize;
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                let d = read(&reader_root, "demo")
+                    .expect("directive read must not fail during atomic rewrite")
+                    .expect("directive file must not vanish during atomic rewrite");
+                assert!(
+                    d.body == body_a || d.body == body_b,
+                    "observed empty or partial directive body: {:?}",
+                    d.body
+                );
+                let got_digest = digest(&reader_root, "demo").unwrap();
+                assert!(
+                    got_digest == exp_digest_a || got_digest == exp_digest_b,
+                    "observed bogus directive digest during rewrite: {got_digest}"
+                );
+                reads += 1;
+            }
+            reads
+        });
+
+        barrier.wait();
+        for i in 0..120 {
+            if i % 2 == 0 {
+                write_checked(&root, "demo", body_a, Some(until_a), false).unwrap();
+            } else {
+                write_checked(&root, "demo", body_b, Some(until_b), false).unwrap();
+            }
+        }
+        done.store(true, Ordering::Release);
+        let reads = reader.join().unwrap();
+        assert!(reads > 0, "reader thread must observe concurrent rewrites");
+
+        // Gate check sees the final written directive and modes stay 0700/0600.
+        write_checked(&root, "demo", body_a, Some(until_a), false).unwrap();
+        let check_now = parse_until("2026-12-06T00:00:00Z").unwrap();
+        let active_dir = active(&root, "demo", check_now).unwrap().unwrap();
+        assert_eq!(active_dir.body, body_a);
+        assert_eq!(digest(&root, "demo").unwrap(), digest_a);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_path = directives_path(&root, "demo").unwrap();
+            assert_eq!(
+                fs::metadata(&file_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn write_serializes_behind_directive_lock() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let dir = TempDir::new();
+        let path = directives_path(&dir.0, "demo").unwrap();
+        let lock_path = directive_lock_path(&path);
+        let held = mv_core::lock::acquire_default(&lock_path, "test").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let root = dir.0.clone();
+        let writer = thread::spawn(move || {
+            tx.send(()).unwrap();
+            write_checked(&root, "demo", "serialized body", None, false).unwrap();
+        });
+
+        rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !writer.is_finished(),
+            "directives::write must block while directive lock is held"
+        );
+
+        drop(held);
+        writer.join().unwrap();
+        assert_eq!(
+            read(&dir.0, "demo").unwrap().unwrap().body,
+            "serialized body"
         );
     }
 }

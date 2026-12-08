@@ -8,7 +8,8 @@
 //! the first project, then offers that project the recommended chain set
 //! from §3 ([`recommended_chain_lines`], the one source for both the
 //! banner and the write) and registers it through
-//! [`super::add::register_with_chains`], and optionally starts it.
+//! [`super::add::register_with_chains`] (or [`super::add::register_project`]
+//! when the chain table is declined), and optionally starts it.
 //! `--non-interactive` applies those defaults; `--dry-run` prints the
 //! plan without writing.
 //!
@@ -233,6 +234,7 @@ const DROP_ACCOUNTS: &[&str] = &["claude-work", "chatgpt-work"];
 /// onboard gives up.
 const ATTEMPTS: usize = 3;
 
+#[derive(Clone)]
 struct SeatPlan {
     vendor: Vendor,
     config_dir: String,
@@ -391,6 +393,7 @@ fn run_with(
     // will not overwrite a file it cannot read back.
     let existing = read_existing(&config_path)?;
     let kept = existing.as_ref().map(kept_accounts).unwrap_or_default();
+    let mut merge_approved = options.yes;
     if let Some(doc) = &existing {
         let names = account_names(doc);
         if !names.is_empty() {
@@ -427,6 +430,7 @@ fn run_with(
                     )
                 }));
             }
+            merge_approved = true;
         }
     }
 
@@ -484,16 +488,13 @@ fn run_with(
     let write_models = model_ids.is_some();
 
     let merge = existing.is_some();
-    let mut doc = match existing {
-        Some(doc) => doc,
-        None => EXAMPLE.parse().map_err(|error| {
-            Failure::Operation(format!(
-                "internal error: shipped config.example.toml is not TOML: {error}"
-            ))
-        })?,
-    };
-    apply_seats(&mut doc, &seats, interactive_seat)?;
-    let dropped = drop_unused_accounts(&mut doc, &seats, merge)?;
+    let (rendered, dropped) = merge_config_doc(
+        existing,
+        &seats,
+        interactive_seat,
+        &kinds,
+        model_ids.as_ref(),
+    )?;
     if merge && !dropped.is_empty() {
         writeln!(
             out,
@@ -502,15 +503,9 @@ fn run_with(
         )
         .map_err(io_fail)?;
     }
-    match &model_ids {
-        Some(ids) => apply_models(&mut doc, &kinds, ids)?,
-        None => writeln!(out, "Skipping model-tier writes.").map_err(io_fail)?,
+    if model_ids.is_none() {
+        writeln!(out, "Skipping model-tier writes.").map_err(io_fail)?;
     }
-    if !merge {
-        drop_example_project(&mut doc)?;
-    }
-
-    let rendered = doc.to_string();
     writeln!(
         out,
         "{} {}:",
@@ -566,7 +561,7 @@ fn run_with(
 
     // The project comes first: its chain table is only offered once there
     // is a project to write it for, under that project's own name.
-    let project_spec = resolve_first_project(&options, &loaded, out, input)?;
+    let mut project_spec = resolve_first_project(&options, &loaded, out, input)?;
     let write_chains = match &project_spec {
         Some(spec) if spec.add => {
             // "Would write" only before a confirmation or on --dry-run;
@@ -605,7 +600,77 @@ fn run_with(
     }
 
     if !options.dry_run {
-        if merge {
+        // Take `add`/`new`'s `<canonical config>.lock` sidecar only for the
+        // final read/merge/revalidate/write transaction so prompts and
+        // network probes never hold it, and hold this one acquisition across
+        // both the whole-file write and the first-project append so neither
+        // deadlocks nor leaves a gap for another writer to interleave.
+        let lock_target = canonical_config_path_for_lock(&config_path)?;
+        let lock = add::lock_config(&lock_target)?;
+
+        let latest = read_existing(&config_path)?;
+        if !merge_approved
+            && latest
+                .as_ref()
+                .is_some_and(|doc| !account_names(doc).is_empty())
+        {
+            return Err(Failure::Config(format!(
+                "{} gained accounts while onboard was running; nothing written. \
+                 Re-run and confirm the merge (or pass --yes) to merge new seats into it",
+                config_path.display()
+            )));
+        }
+        let latest_kept = latest.as_ref().map(kept_accounts).unwrap_or_default();
+        let effective_seats = reconcile_locked_seats(
+            latest.as_ref(),
+            &latest_kept,
+            &seats,
+            interactive_seat,
+            &config_path,
+        )?;
+        if effective_seats.is_empty() && latest_kept.is_empty() {
+            return Err(Failure::Config(
+                "no vendors selected; onboard needs at least one seat".into(),
+            ));
+        }
+        let effective_kinds: BTreeSet<&str> = effective_seats
+            .iter()
+            .map(|seat| seat.vendor.kind)
+            .chain(latest_kept.iter().map(|account| account.kind.as_str()))
+            .collect();
+        let latest_merge = latest.is_some();
+        let (final_rendered, _) = merge_config_doc(
+            latest,
+            &effective_seats,
+            interactive_seat,
+            &effective_kinds,
+            model_ids.as_ref(),
+        )?;
+        let final_loaded = load::load_config_str(&final_rendered, &config_path)
+            .map_err(|error| Failure::Config(error.to_string()))?;
+        let final_servable = recommended_chain_lines(&final_loaded).is_some();
+        if !write_models && !final_servable {
+            return Err(Failure::Config(format!(
+                "declining the recommended model tiers leaves no role any worker seat can serve \
+                 ([roles.*.models] has no entry for a non-interactive seat's kind); nothing written to {}. \
+                 Re-run onboard and accept the tiers, or set [roles.*.models] by hand",
+                config_path.display()
+            )));
+        }
+        if let Some(spec) = &mut project_spec {
+            spec.add = project_conflict(&final_loaded, &spec.path, &spec.name)
+                .map_err(|message| Failure::Config(format!("{message}; nothing was written")))?;
+            if spec.add && write_chains && !final_servable {
+                return Err(Failure::AccountSelection(format!(
+                    "No role can be served by any available account, so {}'s chain table would be empty; nothing written to {}.\n\
+                     Add a second (non-interactive) seat, or decline the chain table to register the project without one.",
+                    spec.name,
+                    config_path.display()
+                )));
+            }
+        }
+
+        if latest_merge {
             let backup = backup_config(&config_path)?;
             writeln!(
                 out,
@@ -614,32 +679,58 @@ fn run_with(
             )
             .map_err(io_fail)?;
         }
-        write_config(&config_path, rendered.as_bytes())?;
+        write_config(&config_path, final_rendered.as_bytes())?;
         writeln!(out, "Wrote {}.", config_path.display()).map_err(io_fail)?;
+
+        if let Some(spec) = &project_spec {
+            let name = spec.name.as_str();
+            if spec.add {
+                add_first_project_locked(
+                    &options,
+                    &config_path,
+                    &final_loaded,
+                    &spec.path,
+                    name,
+                    write_chains,
+                    out,
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Project {name:?} is already registered at {}; leaving it as is.",
+                    spec.path.display()
+                )
+                .map_err(io_fail)?;
+            }
+        }
+        drop(lock);
     } else {
         writeln!(out, "Dry-run: config not written.").map_err(io_fail)?;
+        if let Some(spec) = &project_spec {
+            let name = spec.name.as_str();
+            if spec.add {
+                add_first_project(
+                    &options,
+                    &config_path,
+                    &loaded,
+                    &spec.path,
+                    name,
+                    write_chains,
+                    out,
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Project {name:?} is already registered at {}; leaving it as is.",
+                    spec.path.display()
+                )
+                .map_err(io_fail)?;
+            }
+        }
     }
 
     if let Some(spec) = project_spec {
         let name = spec.name.as_str();
-        if spec.add {
-            add_first_project(
-                &options,
-                &config_path,
-                &loaded,
-                &spec.path,
-                name,
-                write_chains,
-                out,
-            )?;
-        } else {
-            writeln!(
-                out,
-                "Project {name:?} is already registered at {}; leaving it as is.",
-                spec.path.display()
-            )
-            .map_err(io_fail)?;
-        }
         let should_start = if options.non_interactive {
             options.start
         } else {
@@ -681,6 +772,241 @@ fn read_existing(config_path: &Path) -> Result<Option<DocumentMut>, Failure> {
             config_path.display()
         ))
     })
+}
+
+/// Resolve `config_path` to the canonical file path whose `<path>.lock`
+/// sidecar `add` and `new` lock on. When `config_path` exists (including
+/// through a symlink), canonicalize it directly so a symlinked config
+/// locks its target; when `config_path` does not exist yet (fresh
+/// onboard), ensure its parent directory exists (mode `0700` on unix),
+/// canonicalize the parent, and join the file name so the lock path
+/// matches what `std::fs::canonicalize` will return once the file exists.
+fn canonical_config_path_for_lock(config_path: &Path) -> Result<PathBuf, Failure> {
+    match std::fs::canonicalize(config_path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = match config_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            if !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    Failure::Operation(format!("could not create {}: {err}", parent.display()))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|err| {
+                Failure::Operation(format!("could not resolve {}: {err}", parent.display()))
+            })?;
+            let file_name = config_path.file_name().ok_or_else(|| {
+                Failure::Config(format!(
+                    "config path {} has no file name",
+                    config_path.display()
+                ))
+            })?;
+            Ok(canonical_parent.join(file_name))
+        }
+        Err(error) => Err(Failure::Operation(format!(
+            "could not resolve {}: {error}",
+            config_path.display()
+        ))),
+    }
+}
+
+/// Reconcile onboard's already-confirmed `seats` and `interactive_seat`
+/// against the locked re-read of `config_path`.
+///
+/// Any concurrent non-placeholder account under a planned seat's key must
+/// match that [`SeatPlan`] (including its `interactive` setting)
+/// identically; otherwise onboard refuses before backup or write rather
+/// than silently discarding either writer's choice. Likewise, if onboard
+/// selected an interactive (Nexus) seat and the locked config now marks a
+/// different account `interactive = true`, onboard refuses before backup or
+/// write.
+fn reconcile_locked_seats(
+    latest: Option<&DocumentMut>,
+    latest_kept: &[KeptAccount],
+    seats: &[SeatPlan],
+    interactive_seat: Option<&str>,
+    config_path: &Path,
+) -> Result<Vec<SeatPlan>, Failure> {
+    let latest_kept_names: BTreeSet<&str> = latest_kept
+        .iter()
+        .map(|account| account.name.as_str())
+        .collect();
+    let mut effective_seats = Vec::with_capacity(seats.len());
+    for seat in seats {
+        if latest_kept_names.contains(seat.vendor.account) {
+            let planned_interactive = interactive_seat == Some(seat.vendor.account);
+            let matches_plan =
+                latest.is_some_and(|doc| account_matches_seat_plan(doc, seat, planned_interactive));
+            if !matches_plan {
+                return Err(Failure::Config(format!(
+                    "{} gained a conflicting [accounts.{}] while onboard was running; \
+                     nothing written. Re-run onboard against the updated config",
+                    config_path.display(),
+                    seat.vendor.account,
+                )));
+            }
+        } else {
+            effective_seats.push(seat.clone());
+        }
+    }
+    if let Some(chosen) = interactive_seat {
+        if let Some(conflict) = latest_kept
+            .iter()
+            .find(|account| account.interactive && account.name != chosen)
+        {
+            return Err(Failure::Config(format!(
+                "{} gained a conflicting interactive (Nexus) seat [accounts.{}] while onboard \
+                 was running (onboard selected [accounts.{}]); nothing written. \
+                 Re-run onboard against the updated config",
+                config_path.display(),
+                conflict.name,
+                chosen,
+            )));
+        }
+    }
+    Ok(effective_seats)
+}
+
+/// True when `[accounts.<seat.vendor.account>]` in `doc` matches every
+/// field [`apply_seats`] would write for `seat` and `planned_interactive`
+/// and carries no extra account keys.
+fn account_matches_seat_plan(
+    doc: &DocumentMut,
+    seat: &SeatPlan,
+    planned_interactive: bool,
+) -> bool {
+    const KNOWN_PLAN_KEYS: &[&str] = &[
+        "kind",
+        "config_dir_var",
+        "config_dir",
+        "pool",
+        "available",
+        "short",
+        "command",
+        "interactive",
+        "model",
+        "health_url",
+        "max_brief_chars",
+        "roles_allowed",
+    ];
+    let Some(table) = doc
+        .get("accounts")
+        .and_then(Item::as_table_like)
+        .and_then(|accounts| accounts.get(seat.vendor.account))
+        .and_then(Item::as_table_like)
+    else {
+        return false;
+    };
+    if table.iter().any(|(key, _)| !KNOWN_PLAN_KEYS.contains(&key)) {
+        return false;
+    }
+    if table.get("kind").and_then(Item::as_str) != Some(seat.vendor.kind) {
+        return false;
+    }
+    if table.get("config_dir_var").and_then(Item::as_str) != Some(seat.vendor.config_dir_var) {
+        return false;
+    }
+    if table.get("config_dir").and_then(Item::as_str) != Some(seat.config_dir.as_str()) {
+        return false;
+    }
+    let pool_matches = table
+        .get("pool")
+        .map_or(seat.vendor.account == seat.vendor.pool, |item| {
+            item.as_str() == Some(seat.vendor.pool)
+        });
+    if !pool_matches {
+        return false;
+    }
+    let available_matches = table
+        .get("available")
+        .is_none_or(|item| item.as_bool() == Some(true));
+    if !available_matches {
+        return false;
+    }
+    let interactive_matches = table
+        .get("interactive")
+        .map_or(!planned_interactive, |item| {
+            item.as_bool() == Some(planned_interactive)
+        });
+    if !interactive_matches {
+        return false;
+    }
+    let short_matches = match seat.vendor.short {
+        Some(expected) => table.get("short").and_then(Item::as_str) == Some(expected),
+        None => table.get("short").is_none(),
+    };
+    if !short_matches {
+        return false;
+    }
+    let command_matches = match seat.vendor.command {
+        Some(expected) => table.get("command").and_then(Item::as_str) == Some(expected),
+        None => table.get("command").is_none(),
+    };
+    if !command_matches {
+        return false;
+    }
+    match &seat.model {
+        Some(expected_model) => {
+            if table.get("model").and_then(Item::as_str) != Some(expected_model.as_str()) {
+                return false;
+            }
+            if table.get("health_url").and_then(Item::as_str) != Some("http://127.0.0.1:11434/") {
+                return false;
+            }
+            if table.get("max_brief_chars").and_then(Item::as_integer) != Some(5000) {
+                return false;
+            }
+            let Some(roles) = table.get("roles_allowed").and_then(Item::as_array) else {
+                return false;
+            };
+            let roles: Option<Vec<&str>> = roles.iter().map(Value::as_str).collect();
+            roles.as_deref() == Some(["scout", "archivist"].as_slice())
+        }
+        None => {
+            table.get("model").is_none()
+                && table.get("health_url").is_none()
+                && table.get("max_brief_chars").is_none()
+                && table.get("roles_allowed").is_none()
+        }
+    }
+}
+
+/// Apply onboard's planned seats and model tiers onto `existing` (or the
+/// shipped example config when `existing` is `None`), returning the
+/// rendered TOML and any dropped placeholder account names.
+fn merge_config_doc(
+    existing: Option<DocumentMut>,
+    seats: &[SeatPlan],
+    interactive_seat: Option<&str>,
+    kinds: &BTreeSet<&str>,
+    model_ids: Option<&ModelIds>,
+) -> Result<(String, Vec<String>), Failure> {
+    let merge = existing.is_some();
+    let mut doc = match existing {
+        Some(doc) => doc,
+        None => EXAMPLE.parse().map_err(|error| {
+            Failure::Operation(format!(
+                "internal error: shipped config.example.toml is not TOML: {error}"
+            ))
+        })?,
+    };
+    apply_seats(&mut doc, seats, interactive_seat)?;
+    let dropped = drop_unused_accounts(&mut doc, seats, merge)?;
+    if let Some(ids) = model_ids {
+        apply_models(&mut doc, kinds, ids)?;
+    }
+    if !merge {
+        drop_example_project(&mut doc)?;
+    }
+    Ok((doc.to_string(), dropped))
 }
 
 fn account_names(doc: &DocumentMut) -> Vec<String> {
@@ -1649,6 +1975,33 @@ fn add_first_project(
     write_chains: bool,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
+    let _lock = if options.dry_run {
+        None
+    } else {
+        // Same sidecar add takes: canonicalize first so a symlink
+        // config locks the target, not the link.
+        let resolved = std::fs::canonicalize(config_path).map_err(|error| {
+            Failure::Operation(format!(
+                "could not resolve {}: {error}",
+                config_path.display()
+            ))
+        })?;
+        Some(add::lock_config(&resolved)?)
+    };
+    add_first_project_locked(options, config_path, config, path, name, write_chains, out)
+}
+
+/// Register onboard's first project while the caller already holds
+/// `add::lock_config` (or during `--dry-run`, which writes nothing).
+fn add_first_project_locked(
+    options: &Options,
+    config_path: &Path,
+    config: &Config,
+    path: &Path,
+    name: &str,
+    write_chains: bool,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
     if write_chains {
         add::register_with_chains(
             config_path,
@@ -1660,7 +2013,7 @@ fn add_first_project(
         )?;
         return Ok(());
     }
-    let block = format!("\n[projects.{name}]\npath = \"{}\"\n", path.display());
+    let block = add::register_project(config_path, config, path, name, None, options.dry_run)?;
     writeln!(
         out,
         "{} {}:{block}",
@@ -1672,22 +2025,9 @@ fn add_first_project(
         config_path.display()
     )
     .map_err(io_fail)?;
-    if options.dry_run {
-        return Ok(());
+    if !options.dry_run {
+        writeln!(out, "Added project {name:?} without a chain table.").map_err(io_fail)?;
     }
-    let text = std::fs::read_to_string(config_path).map_err(|error| {
-        Failure::Operation(format!("could not read {}: {error}", config_path.display()))
-    })?;
-    let mut doc: DocumentMut = text.parse().map_err(|error| {
-        Failure::Config(format!(
-            "could not re-parse {}: {error}",
-            config_path.display()
-        ))
-    })?;
-    edit::append_project(&mut doc, name, &[("path", &path.display().to_string())])
-        .map_err(|error| Failure::Config(error.to_string()))?;
-    write_config(config_path, doc.to_string().as_bytes())?;
-    writeln!(out, "Added project {name:?} without a chain table.").map_err(io_fail)?;
     Ok(())
 }
 
@@ -2750,6 +3090,730 @@ mod tests {
             would_idx < confirm_idx,
             "Would write must precede the confirmation: {out}"
         );
+    }
+
+    const NO_CHAIN_SEAT: &str = "[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n";
+
+    fn write_options(dry_run: bool) -> Options {
+        Options {
+            non_interactive: true,
+            dry_run,
+            yes: false,
+            project: None,
+            name: None,
+            start: false,
+        }
+    }
+
+    fn preview_after_header<'a>(out: &'a str, config_path: &Path) -> &'a str {
+        let header = format!("{}:", config_path.display());
+        let rest = out
+            .split_once(&header)
+            .unwrap_or_else(|| panic!("missing {header:?} in\n{out}"))
+            .1;
+        let block = rest.split("Added project").next().unwrap();
+        // `writeln` adds one newline after the block; the written file
+        // does not include that extra terminator.
+        block.strip_suffix('\n').unwrap_or(block)
+    }
+
+    /// Card `20261206-b-882c7d`: a quote in the name or path must preview
+    /// the same bytes toml_edit writes, not the unquoted hand format.
+    #[test]
+    fn no_chain_project_write_previews_the_exact_written_bytes_when_name_or_path_contains_a_quote()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj\"x");
+        fs::create_dir(&project_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, NO_CHAIN_SEAT).unwrap();
+        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let name = "my\"proj";
+        let mut out = Vec::new();
+        add_first_project(
+            &write_options(false),
+            &config_path,
+            &config,
+            &project_dir,
+            name,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let written = fs::read_to_string(&config_path).unwrap();
+        let block = preview_after_header(&output, &config_path);
+        assert!(
+            written.contains(block),
+            "preview must be the exact written bytes\npreview={block:?}\nwritten={written}\noutput={output}"
+        );
+        let naive = format!(
+            "\n[projects.{name}]\npath = \"{}\"\n",
+            project_dir.display()
+        );
+        assert_ne!(
+            block, naive,
+            "a quote must be toml_edit-escaped, not interpolated raw"
+        );
+        assert!(
+            !written.contains(&naive),
+            "written file must not contain the unquoted interpolation\n{written}"
+        );
+        let reloaded = load::load_config_str(&written, &config_path).unwrap();
+        assert_eq!(
+            reloaded.projects.get(name).and_then(project_path),
+            Some(project_dir.as_path()),
+            "{written}"
+        );
+    }
+
+    /// Card `20261206-b-882c7d`: reload validation refuses with add's
+    /// exit code (3) and leaves the file byte-identical. The in-memory
+    /// config omits a project the file already has, so the edited text
+    /// would load back with an extra name — only the load_config_str
+    /// check notices.
+    #[test]
+    fn no_chain_project_write_refuses_an_invalid_result_with_adds_exit_code_and_leaves_the_file_untouched(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("newrepo");
+        fs::create_dir(&project_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        let file_toml = format!("{NO_CHAIN_SEAT}\n[projects.other]\npath = \"/tmp\"\n");
+        fs::write(&config_path, &file_toml).unwrap();
+        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let mut out = Vec::new();
+        let err = add_first_project(
+            &write_options(false),
+            &config_path,
+            &config,
+            &project_dir,
+            "newrepo",
+            false,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), file_toml);
+    }
+
+    /// Card `20261206-b-882c7d`: a config with no projects table must
+    /// not gain an empty `[projects]` header. add's helper inserts an
+    /// implicit parent first.
+    #[test]
+    fn no_chain_project_write_does_not_emit_an_empty_projects_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("newrepo");
+        fs::create_dir(&project_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, NO_CHAIN_SEAT).unwrap();
+        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let mut out = Vec::new();
+        add_first_project(
+            &write_options(false),
+            &config_path,
+            &config,
+            &project_dir,
+            "newrepo",
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let written = fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !written.lines().any(|line| line.trim() == "[projects]"),
+            "empty [projects] header:\n{written}"
+        );
+        assert!(written.contains("[projects.newrepo]"), "{written}");
+        let reloaded = load::load_config_str(&written, &config_path).unwrap();
+        assert_eq!(
+            reloaded.projects.get("newrepo").and_then(project_path),
+            Some(project_dir.as_path()),
+            "{written}"
+        );
+        assert!(reloaded.projects["newrepo"].chains.is_empty(), "{written}");
+    }
+
+    /// Card `20261206-b-882c7d`: the no-chain write waits on add's
+    /// config.toml sidecar, then sees the latest file.
+    #[test]
+    fn no_chain_project_write_waits_for_the_config_sidecar() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let project_dir = dir.path().join("newrepo");
+        fs::create_dir(&project_dir).unwrap();
+        fs::write(&config_path, NO_CHAIN_SEAT).unwrap();
+        let canonical = std::fs::canonicalize(&config_path).unwrap();
+        let mut lock_path = canonical.into_os_string();
+        lock_path.push(".lock");
+        let lock = mv_core::lock::acquire_default(Path::new(&lock_path), "test").unwrap();
+        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let options = write_options(false);
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let config_path = config_path.clone();
+            let project_dir = project_dir.clone();
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                tx.send(
+                    add_first_project(
+                        &options,
+                        &config_path,
+                        &config,
+                        &project_dir,
+                        "newrepo",
+                        false,
+                        &mut out,
+                    )
+                    .map_err(|error| error.code()),
+                )
+                .unwrap();
+            })
+        };
+        let premature = rx.recv_timeout(std::time::Duration::from_millis(150));
+        fs::write(
+            &config_path,
+            format!(
+                "{NO_CHAIN_SEAT}\n[projects.newrepo]\npath = {:?}\n",
+                project_dir.display().to_string()
+            ),
+        )
+        .unwrap();
+        drop(lock);
+        let result = premature
+            .as_ref()
+            .ok()
+            .cloned()
+            .unwrap_or_else(|| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+        assert!(
+            premature.is_err(),
+            "onboard's no-chain write must wait for the config sidecar"
+        );
+        assert_eq!(
+            result,
+            Err(NEEDS_CONFIG),
+            "the latest config already registered this project"
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path)
+                .unwrap()
+                .matches("[projects.newrepo]")
+                .count(),
+            1
+        );
+    }
+
+    struct HookedInput<F> {
+        inner: io::Cursor<Vec<u8>>,
+        on_first_read: Option<F>,
+    }
+
+    impl<F: FnOnce()> io::Read for HookedInput<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(hook) = self.on_first_read.take() {
+                hook();
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl<F: FnOnce()> BufRead for HookedInput<F> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if let Some(hook) = self.on_first_read.take() {
+                hook();
+            }
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+    }
+
+    const CONCURRENT_SEED_CONFIG: &str = "\
+# user comment that must survive
+[accounts.seat-a]
+kind = \"codex\"
+config_dir_var = \"CODEX_HOME\"
+config_dir = \"/tmp\"
+pool = \"codex:a\"
+
+[roles.scout]
+write_scope = \"none\"
+[roles.scout.models]
+codex = \"m\"
+";
+
+    fn spawn_concurrent_add(config: &Path, repo: &Path, name: &str) -> Result<(), String> {
+        let add_argv = vec![
+            "multiverse".to_owned(),
+            "--config".to_owned(),
+            config.display().to_string(),
+            "add".to_owned(),
+            repo.display().to_string(),
+            "--name".to_owned(),
+            name.to_owned(),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let add_args = crate::args::command()
+                .try_get_matches_from(add_argv)
+                .unwrap();
+            tx.send(
+                add::run(add_args.subcommand_matches("add").unwrap())
+                    .map_err(|error| error.to_string()),
+            )
+            .unwrap();
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("add must not block while onboard is prompting");
+        worker.join().unwrap();
+        result
+    }
+
+    /// Card `20261207-b-b4bb97`: two-writer regression test. A project
+    /// registered by `multiverse add` between onboard's initial read and
+    /// its final write must survive onboard's whole-file merge (and
+    /// onboard's own first project must land without deadlocking or
+    /// tripping `add`'s project-key reload check). Running `add` on a
+    /// separate thread during the prompt also proves onboard does not hold
+    /// the config sidecar lock while prompting.
+    #[test]
+    fn onboard_preserves_project_added_by_add_between_initial_read_and_write() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+        let concurrent_repo = env.dir.path().join("concurrent-repo");
+        let first_repo = env.dir.path().join("first-repo");
+        git_init(&concurrent_repo);
+        git_init(&first_repo);
+
+        let args = matches(&[
+            "onboard",
+            "--yes",
+            "--config",
+            config.to_str().unwrap(),
+            "--project",
+            first_repo.to_str().unwrap(),
+            "--name",
+            "first-repo",
+        ]);
+        let answers = format!("{}\nn\n", seat_answers(""));
+        let config_for_add = config.clone();
+        let concurrent_for_add = concurrent_repo.clone();
+        let mut input = HookedInput {
+            inner: io::Cursor::new(answers.into_bytes()),
+            on_first_read: Some(move || {
+                spawn_concurrent_add(&config_for_add, &concurrent_for_add, "concurrent-repo")
+                    .expect("concurrent add must succeed between onboard's read and write");
+            }),
+        };
+        let mut out = Vec::new();
+        run_with(&args, &mut out, &mut input, true)
+            .unwrap_or_else(|error| panic!("{error}\n{}", String::from_utf8_lossy(&out)));
+
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.contains("# user comment that must survive"), "{text}");
+        let loaded = load::load_config(&config).unwrap();
+        assert!(loaded.accounts.contains_key("seat-a"), "{text}");
+        assert!(loaded.accounts.contains_key("claude-personal"), "{text}");
+        assert_eq!(
+            loaded
+                .projects
+                .get("concurrent-repo")
+                .and_then(project_path),
+            Some(fs::canonicalize(&concurrent_repo).unwrap().as_path()),
+            "project added by add between onboard's read and write was lost:\n{text}"
+        );
+        assert_eq!(
+            loaded.projects.get("first-repo").and_then(project_path),
+            Some(fs::canonicalize(&first_repo).unwrap().as_path()),
+            "onboard's own first project must also be registered:\n{text}"
+        );
+    }
+
+    /// Card `20261207-b-b4bb97`: onboard's whole-file write (without a
+    /// first project) must wait on `add`/`new`'s `<canonical config>.lock`
+    /// sidecar, then re-read and merge the latest file after release.
+    #[test]
+    fn onboard_main_write_waits_for_the_config_sidecar_lock() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+        let concurrent_repo = env.dir.path().join("while-locked");
+        git_init(&concurrent_repo);
+
+        let canonical = fs::canonicalize(&config).unwrap();
+        let mut lock_path = canonical.into_os_string();
+        lock_path.push(".lock");
+        let lock = mv_core::lock::acquire_default(Path::new(&lock_path), "test").unwrap();
+
+        let config_arg = config.display().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = run_onboard(&[
+                "onboard",
+                "--non-interactive",
+                "--yes",
+                "--config",
+                &config_arg,
+            ])
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+            tx.send(result).unwrap();
+        });
+
+        let premature = rx.recv_timeout(std::time::Duration::from_millis(250));
+        let while_held = fs::read_to_string(&config).unwrap();
+        let concurrent_canonical = fs::canonicalize(&concurrent_repo).unwrap();
+        fs::write(
+            &config,
+            format!(
+                "{CONCURRENT_SEED_CONFIG}\n[projects.while-locked]\npath = {:?}\n",
+                concurrent_canonical.display().to_string()
+            ),
+        )
+        .unwrap();
+        drop(lock);
+
+        let finished_early = premature.is_ok();
+        let result = match premature {
+            Ok(result) => result,
+            Err(_) => rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("onboard should finish once the config sidecar lock drops"),
+        };
+        worker.join().unwrap();
+
+        assert!(
+            !finished_early,
+            "onboard's main config write must wait for the config sidecar"
+        );
+        assert!(
+            !while_held.contains("claude-personal"),
+            "onboard must not write config.toml while the sidecar lock is held:\n{while_held}"
+        );
+        result.expect("onboard should succeed once the config sidecar lock drops");
+
+        let loaded = load::load_config(&config).unwrap();
+        assert!(loaded.accounts.contains_key("claude-personal"));
+        assert_eq!(
+            loaded.projects.get("while-locked").and_then(project_path),
+            Some(concurrent_canonical.as_path()),
+            "a registration written while onboard waited on the lock must survive"
+        );
+    }
+
+    /// Card `20261207-b-b4bb97`: re-validation under the lock refuses a
+    /// conflicting project registered concurrently before writing a backup
+    /// or touching `config.toml`.
+    #[test]
+    fn onboard_refuses_concurrent_conflicting_project_before_writing() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+        let repo_a = env.dir.path().join("repo-a");
+        let repo_b = env.dir.path().join("repo-b");
+        git_init(&repo_a);
+        git_init(&repo_b);
+
+        let args = matches(&[
+            "onboard",
+            "--yes",
+            "--config",
+            config.to_str().unwrap(),
+            "--project",
+            repo_a.to_str().unwrap(),
+            "--name",
+            "shared-name",
+        ]);
+        let answers = format!("{}\nn\n", seat_answers(""));
+        let config_for_add = config.clone();
+        let repo_b_for_add = repo_b.clone();
+        let mut input = HookedInput {
+            inner: io::Cursor::new(answers.into_bytes()),
+            on_first_read: Some(move || {
+                spawn_concurrent_add(&config_for_add, &repo_b_for_add, "shared-name")
+                    .expect("concurrent add must succeed between onboard's read and write");
+            }),
+        };
+        let mut out = Vec::new();
+        let err = run_with(&args, &mut out, &mut input, true).unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        assert!(
+            err.to_string().contains("already configured"),
+            "unexpected refusal: {err}"
+        );
+        assert!(
+            backups(env.dir.path()).is_empty(),
+            "refusal must not write a backup"
+        );
+        let loaded = load::load_config(&config).unwrap();
+        assert_eq!(
+            loaded.projects.get("shared-name").and_then(project_path),
+            Some(fs::canonicalize(&repo_b).unwrap().as_path()),
+            "the concurrent add registration must stay intact"
+        );
+        assert!(
+            !loaded.accounts.contains_key("claude-personal"),
+            "refusal must leave config untouched"
+        );
+    }
+
+    /// `--dry-run` must not acquire the config sidecar lock, matching `add`
+    /// and `new`.
+    #[test]
+    fn onboard_dry_run_does_not_wait_for_the_config_sidecar_lock() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+        let canonical = fs::canonicalize(&config).unwrap();
+        let mut lock_path = canonical.into_os_string();
+        lock_path.push(".lock");
+        let _lock = mv_core::lock::acquire_default(Path::new(&lock_path), "test").unwrap();
+
+        let config_arg = config.display().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = run_onboard(&[
+                "onboard",
+                "--non-interactive",
+                "--yes",
+                "--dry-run",
+                "--config",
+                &config_arg,
+            ])
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+            tx.send(result).unwrap();
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("onboard --dry-run must not wait on the config sidecar lock");
+        worker.join().unwrap();
+        result.expect("dry-run should succeed");
+        assert_eq!(fs::read_to_string(&config).unwrap(), CONCURRENT_SEED_CONFIG);
+    }
+
+    /// Card `20261207-b-b4bb97` (critic `20261207-critic-6d67cb`): if a
+    /// concurrent writer inserts a different account under a seat key
+    /// onboard selected, the locked re-merge must refuse with exit code 3
+    /// (`NEEDS_CONFIG`) without writing a backup or modifying `config.toml`,
+    /// rather than silently dropping the user's seat choice.
+    #[test]
+    fn onboard_refuses_concurrent_conflicting_account_under_selected_key() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+
+        let concurrent_dir = env.dir.path().join("concurrent-seat-dir");
+        let concurrent_config = format!(
+            "{CONCURRENT_SEED_CONFIG}\n\
+             [accounts.claude-personal]\n\
+             kind = \"claude\"\n\
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+             config_dir = {:?}\n\
+             pool = \"claude:other\"\n\
+             command = \"claude-other\"\n",
+            concurrent_dir.display().to_string()
+        );
+
+        let args = matches(&["onboard", "--yes", "--config", config.to_str().unwrap()]);
+        let answers = format!("{}n\n", seat_answers(""));
+        let config_for_hook = config.clone();
+        let concurrent_for_hook = concurrent_config.clone();
+        let mut input = HookedInput {
+            inner: io::Cursor::new(answers.into_bytes()),
+            on_first_read: Some(move || {
+                fs::write(&config_for_hook, &concurrent_for_hook).unwrap();
+            }),
+        };
+        let mut out = Vec::new();
+        let err = run_with(&args, &mut out, &mut input, true).unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        assert!(
+            err.to_string().contains("accounts.claude-personal"),
+            "unexpected refusal: {err}"
+        );
+        assert!(
+            backups(env.dir.path()).is_empty(),
+            "refusal must not write a backup"
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            concurrent_config,
+            "refusal must leave the concurrent config untouched"
+        );
+    }
+
+    /// Card `20261207-b-b4bb97` (critic `20261207-critic-6d67cb`): if a
+    /// concurrent writer marks another account `interactive = true` while
+    /// onboard selected an interactive (Nexus) seat of its own, the locked
+    /// re-merge must refuse with exit code 3 (`NEEDS_CONFIG`) without
+    /// writing a backup or modifying `config.toml`, rather than silently
+    /// suppressing onboard's interactive-seat choice.
+    #[test]
+    fn onboard_refuses_concurrent_conflicting_interactive_seat_before_writing() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+
+        let concurrent_dir = env.dir.path().join("concurrent-seat-b");
+        let concurrent_config = format!(
+            "{CONCURRENT_SEED_CONFIG}\n\
+             [accounts.seat-b]\n\
+             kind = \"codex\"\n\
+             config_dir_var = \"CODEX_HOME\"\n\
+             config_dir = {:?}\n\
+             pool = \"codex:b\"\n\
+             interactive = true\n",
+            concurrent_dir.display().to_string()
+        );
+
+        let args = matches(&["onboard", "--yes", "--config", config.to_str().unwrap()]);
+        let answers = format!("{}n\n", seat_answers(""));
+        let config_for_hook = config.clone();
+        let concurrent_for_hook = concurrent_config.clone();
+        let mut input = HookedInput {
+            inner: io::Cursor::new(answers.into_bytes()),
+            on_first_read: Some(move || {
+                fs::write(&config_for_hook, &concurrent_for_hook).unwrap();
+            }),
+        };
+        let mut out = Vec::new();
+        let err = run_with(&args, &mut out, &mut input, true).unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        let message = err.to_string();
+        assert!(
+            message.contains("accounts.seat-b") && message.contains("accounts.claude-personal"),
+            "unexpected refusal: {message}"
+        );
+        assert!(
+            backups(env.dir.path()).is_empty(),
+            "refusal must not write a backup"
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            concurrent_config,
+            "refusal must leave the concurrent config untouched"
+        );
+    }
+
+    #[test]
+    fn account_matches_seat_plan_detects_field_mismatches() {
+        let cloud_seat = SeatPlan {
+            vendor: VENDORS[0],
+            config_dir: "/tmp/seat-dir".into(),
+            model: None,
+        };
+        let matching_cloud: DocumentMut = "\
+            [accounts.claude-personal]\n\
+            kind = \"claude\"\n\
+            config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+            config_dir = \"/tmp/seat-dir\"\n\
+            pool = \"claude:personal\"\n\
+            available = true\n\
+            command = \"claude-personal\"\n\
+            interactive = true\n"
+            .parse()
+            .unwrap();
+        assert!(account_matches_seat_plan(
+            &matching_cloud,
+            &cloud_seat,
+            true
+        ));
+        assert!(
+            !account_matches_seat_plan(&matching_cloud, &cloud_seat, false),
+            "interactive mismatch must be detected"
+        );
+
+        for mismatched in [
+            "\
+            [accounts.claude-personal]\n\
+            kind = \"claude\"\n\
+            config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+            config_dir = \"/tmp/other-dir\"\n\
+            pool = \"claude:personal\"\n\
+            command = \"claude-personal\"\n\
+            interactive = true\n",
+            "\
+            [accounts.claude-personal]\n\
+            kind = \"codex\"\n\
+            config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+            config_dir = \"/tmp/seat-dir\"\n\
+            pool = \"claude:personal\"\n\
+            command = \"claude-personal\"\n\
+            interactive = true\n",
+            "\
+            [accounts.claude-personal]\n\
+            kind = \"claude\"\n\
+            config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+            config_dir = \"/tmp/seat-dir\"\n\
+            pool = \"claude:other\"\n\
+            command = \"claude-personal\"\n\
+            interactive = true\n",
+            "\
+            [accounts.claude-personal]\n\
+            kind = \"claude\"\n\
+            config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+            config_dir = \"/tmp/seat-dir\"\n\
+            pool = \"claude:personal\"\n\
+            available = false\n\
+            command = \"claude-personal\"\n\
+            interactive = true\n",
+            "\
+            [accounts.claude-personal]\n\
+            kind = \"claude\"\n\
+            config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+            config_dir = \"/tmp/seat-dir\"\n\
+            pool = \"claude:personal\"\n\
+            command = \"claude-personal\"\n\
+            interactive = true\n\
+            vendor = \"grok\"\n",
+        ] {
+            let doc: DocumentMut = mismatched.parse().unwrap();
+            assert!(
+                !account_matches_seat_plan(&doc, &cloud_seat, true),
+                "expected mismatch for:\n{mismatched}"
+            );
+        }
+
+        let local_seat = SeatPlan {
+            vendor: VENDORS[3],
+            config_dir: "/tmp/local-dir".into(),
+            model: Some("local-model-a".into()),
+        };
+        let matching_local: DocumentMut = "\
+            [accounts.local]\n\
+            kind = \"codex\"\n\
+            config_dir_var = \"CODEX_HOME\"\n\
+            config_dir = \"/tmp/local-dir\"\n\
+            pool = \"local\"\n\
+            command = \"codex --oss --local-provider ollama\"\n\
+            model = \"local-model-a\"\n\
+            health_url = \"http://127.0.0.1:11434/\"\n\
+            max_brief_chars = 5000\n\
+            roles_allowed = [\"scout\", \"archivist\"]\n"
+            .parse()
+            .unwrap();
+        assert!(account_matches_seat_plan(
+            &matching_local,
+            &local_seat,
+            false
+        ));
+
+        let different_model = SeatPlan {
+            model: Some("local-model-b".into()),
+            ..local_seat
+        };
+        assert!(!account_matches_seat_plan(
+            &matching_local,
+            &different_model,
+            false
+        ));
     }
 
     fn snapshot(root: &Path) -> BTreeSet<(String, Vec<u8>)> {

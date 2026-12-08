@@ -757,22 +757,128 @@ fn classify_close(env: &RawEnvelope) -> Result<Option<CloseRecord>, ActivityErro
 /// file, one sibling `.lock`.
 pub struct ProjectLog {
     project: String,
+    aliases: Vec<String>,
     root: PathBuf,
+    /// `(dev, ino)` of `root` when this handle was opened, if it existed —
+    /// see [`Self::with_lock`]'s moved-root check.
+    root_identity: Option<(u64, u64)>,
     log_path: PathBuf,
     lock_path: PathBuf,
+}
+
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn moved_root_error(root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "project root {} was moved or replaced while waiting for its routing log lock (e.g. by `multiverse projects rename --path`); re-resolve the project and retry",
+            root.display()
+        ),
+    )
+}
+
+/// Open `<root>/.multiverse/routing.log.lock` relative to an opened,
+/// `(dev, ino)`-verified descriptor for `root` — never calling
+/// `create_dir_all` on `root` itself. If `root` was moved away or replaced
+/// by a different directory inode, this refuses immediately with
+/// `NotFound` without recreating `root` (or touching the replacement).
+#[cfg(unix)]
+fn open_lock_file_in_verified_root(root: &Path, expected: (u64, u64)) -> io::Result<File> {
+    use rustix::fs::{fchmod, mkdirat, open, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let root_fd = match open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            return Err(moved_root_error(root));
+        }
+        Err(errno) => return Err(io::Error::from(errno)),
+    };
+    let root_file = File::from(root_fd);
+    let root_meta = root_file.metadata()?;
+    if (root_meta.dev(), root_meta.ino()) != expected {
+        return Err(moved_root_error(root));
+    }
+
+    let state_dir_fd = match openat(
+        &root_file,
+        ".multiverse",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            match mkdirat(&root_file, ".multiverse", Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return Err(io::Error::from(errno)),
+            }
+            openat(
+                &root_file,
+                ".multiverse",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?
+        }
+        Err(errno) => return Err(io::Error::from(errno)),
+    };
+    let _ = fchmod(&state_dir_fd, Mode::from_raw_mode(0o700));
+
+    let lock_fd = openat(
+        &state_dir_fd,
+        "routing.log.lock",
+        OFlags::CREATE | OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    let _ = fchmod(&lock_fd, Mode::from_raw_mode(0o600));
+    Ok(File::from(lock_fd))
 }
 
 impl ProjectLog {
     /// `project_root/.multiverse/routing.log` (`accounts.py:2367`,
     /// `routing_log_path`, cited by `.multiverse/input/spec-mail.md`).
     pub fn open(project: impl Into<String>, project_root: &Path) -> Self {
+        Self::open_with_aliases(project, &[], project_root)
+    }
+
+    /// Like [`Self::open`], plus historical `previous_names` aliases so
+    /// append-only pre-rename messages addressed to an older project name
+    /// still attach to this project's inbox and asks without rewriting logs.
+    pub fn open_with_aliases(
+        project: impl Into<String>,
+        aliases: &[String],
+        project_root: &Path,
+    ) -> Self {
         let state_dir = project_root.join(".multiverse");
         Self {
             project: project.into(),
+            aliases: aliases.to_vec(),
             root: project_root.to_path_buf(),
+            root_identity: dir_identity(project_root),
             log_path: state_dir.join("routing.log"),
             lock_path: state_dir.join("routing.log.lock"),
         }
+    }
+
+    /// Whether `name` identifies this project — either its current name or
+    /// any configured historical alias (`previous_names`).
+    pub fn matches_project(&self, name: &str) -> bool {
+        name == self.project || self.aliases.iter().any(|alias| alias == name)
     }
 
     /// The project name this log belongs to, used for addressing
@@ -853,15 +959,38 @@ impl ProjectLog {
     where
         ActivityError: From<E>,
     {
-        let _lock =
-            mv_core::lock::acquire(&self.lock_path, "activity", LOCK_TIMEOUT).map_err(|error| {
-                match error {
-                    mv_core::lock::LockError::Timeout(error) => {
-                        io::Error::new(io::ErrorKind::TimedOut, error)
-                    }
-                    mv_core::lock::LockError::Io(error) => error,
-                }
-            })?;
+        let map_lock_err = |error: mv_core::lock::LockError| match error {
+            mv_core::lock::LockError::Timeout(error) => {
+                io::Error::new(io::ErrorKind::TimedOut, error)
+            }
+            mv_core::lock::LockError::Io(error) => error,
+        };
+        // `projects rename --path` moves a project root while holding this
+        // lock. When this handle saw an existing root at `open` time, open
+        // `routing.log.lock` via an identity-verified descriptor for `root`
+        // (never calling `create_dir_all` on `root` itself) so a stale
+        // handle cannot recreate a moved-away root and obstruct rollback.
+        // Recheck `(dev, ino)` *after* acquiring the flock too, in case the
+        // root moved while this call waited on the lock.
+        #[cfg(unix)]
+        let _lock = match self.root_identity {
+            Some(expected) => {
+                mv_core::lock::acquire_with(&self.lock_path, "activity", LOCK_TIMEOUT, || {
+                    open_lock_file_in_verified_root(&self.root, expected)
+                })
+                .map_err(map_lock_err)?
+            }
+            None => mv_core::lock::acquire(&self.lock_path, "activity", LOCK_TIMEOUT)
+                .map_err(map_lock_err)?,
+        };
+        #[cfg(not(unix))]
+        let _lock = mv_core::lock::acquire(&self.lock_path, "activity", LOCK_TIMEOUT)
+            .map_err(map_lock_err)?;
+        if let Some(expected) = self.root_identity {
+            if dir_identity(&self.root) != Some(expected) {
+                return Err(ActivityError::Io(moved_root_error(&self.root)));
+            }
+        }
         f().map_err(ActivityError::from)
     }
 
@@ -985,7 +1114,7 @@ impl ProjectLog {
         let mut closed = HashSet::new();
         for env in &envelopes {
             if let Some(msg) = classify_message(env)? {
-                if msg.to_project == self.project {
+                if self.matches_project(&msg.to_project) {
                     inbox.push(msg);
                 }
             }
@@ -1418,7 +1547,7 @@ pub fn reply(
 ) -> Result<SendOutcome, ActivityError> {
     let do_reply = || -> Result<SendOutcome, ActivityError> {
         let ask = find_open_ask(own_log, ask_seq)?;
-        debug_assert_eq!(ask.from_project, asker_log.project());
+        debug_assert!(asker_log.matches_project(&ask.from_project));
         let outcome = send_message_relayed(
             asker_log,
             reply_id,
@@ -1475,7 +1604,7 @@ pub fn close_ask(
     let when = support::now_stamp();
     holder_log.with_lock(|| -> Result<u64, ActivityError> {
         let ask = find_ask(holder_log, ask_seq)?.ok_or(ActivityError::AskNotFound(ask_seq))?;
-        if ask.to_project != holder_log.project() {
+        if !holder_log.matches_project(&ask.to_project) {
             return Err(ActivityError::AskNotHeldHere {
                 project: holder_log.project().to_string(),
                 seq: ask_seq,
@@ -1832,7 +1961,7 @@ pub fn replay_upgrade_activity(
         }
         if asks
             .iter()
-            .any(|ask| ask.holder != log.project || ask.seq == 0 || ask.seq > high_water)
+            .any(|ask| !log.matches_project(&ask.holder) || ask.seq == 0 || ask.seq > high_water)
         {
             return Err(ActivityError::DamagedRecord(
                 "upgrade ask reference does not belong to this log".into(),
@@ -2035,6 +2164,7 @@ pub fn references_ask(ask: &MessageRecord, answer: &MessageRecord) -> bool {
 pub struct MailIndex {
     inboxes: HashMap<String, Vec<MessageRecord>>,
     closed: HashMap<String, HashSet<u64>>,
+    aliases: HashMap<String, String>,
 }
 
 impl MailIndex {
@@ -2045,15 +2175,40 @@ impl MailIndex {
     /// own doc comment) — that record class is simply skipped, project by
     /// project, the same as a direct call would tolerate.
     pub fn load(all_projects: &[(String, PathBuf)]) -> Result<Self, ActivityError> {
+        let with_aliases: Vec<(String, PathBuf, Vec<String>)> = all_projects
+            .iter()
+            .map(|(name, root)| (name.clone(), root.clone(), Vec::new()))
+            .collect();
+        Self::load_with_aliases(&with_aliases)
+    }
+
+    /// Like [`Self::load`], carrying each project's historical `previous_names`
+    /// so pre-rename asks and replies match across a rename without rewriting
+    /// append-only logs.
+    pub fn load_with_aliases(
+        all_projects: &[(String, PathBuf, Vec<String>)],
+    ) -> Result<Self, ActivityError> {
         let mut inboxes = HashMap::new();
         let mut closed = HashMap::new();
-        for (name, root) in all_projects {
-            let log = ProjectLog::open(name.clone(), root);
+        let mut aliases = HashMap::new();
+        for (name, root, prev_names) in all_projects {
+            let log = ProjectLog::open_with_aliases(name.clone(), prev_names, root);
             let (inbox, closes) = log.inbox_and_closes()?;
             inboxes.insert(name.clone(), inbox);
             closed.insert(name.clone(), closes);
+            for prev in prev_names {
+                aliases.insert(prev.clone(), name.clone());
+            }
         }
-        Ok(Self { inboxes, closed })
+        Ok(Self {
+            inboxes,
+            closed,
+            aliases,
+        })
+    }
+
+    fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases.get(name).map(String::as_str).unwrap_or(name)
     }
 }
 
@@ -2095,19 +2250,24 @@ pub fn find_unlinked_replies(
 /// Sweep loads the index once per pass so eight holders do not re-parse
 /// the same eight logs.
 pub fn find_unlinked_replies_indexed(holder_name: &str, index: &MailIndex) -> Vec<UnlinkedReply> {
+    let holder_canonical = index.canonical(holder_name);
     let mut replied: HashSet<(String, String, u64)> = HashSet::new();
     for (name, messages) in &index.inboxes {
         for message in messages {
             if let Some(re_seq) = message.reply_to {
-                replied.insert((message.from_project.clone(), name.clone(), re_seq));
+                replied.insert((
+                    index.canonical(&message.from_project).to_string(),
+                    name.clone(),
+                    re_seq,
+                ));
             }
         }
     }
 
     let empty_inbox: Vec<MessageRecord> = Vec::new();
     let empty_closed: HashSet<u64> = HashSet::new();
-    let holder_inbox = index.inboxes.get(holder_name).unwrap_or(&empty_inbox);
-    let holder_closed = index.closed.get(holder_name).unwrap_or(&empty_closed);
+    let holder_inbox = index.inboxes.get(holder_canonical).unwrap_or(&empty_inbox);
+    let holder_closed = index.closed.get(holder_canonical).unwrap_or(&empty_closed);
 
     let mut open_asks = Vec::new();
     for message in holder_inbox {
@@ -2117,9 +2277,10 @@ pub fn find_unlinked_replies_indexed(holder_name: &str, index: &MailIndex) -> Ve
         if holder_closed.contains(&message.seq) {
             continue;
         }
+        let asker_canonical = index.canonical(&message.from_project);
         if replied.contains(&(
-            holder_name.to_string(),
-            message.from_project.clone(),
+            holder_canonical.to_string(),
+            asker_canonical.to_string(),
             message.seq,
         )) {
             continue;
@@ -2129,14 +2290,15 @@ pub fn find_unlinked_replies_indexed(holder_name: &str, index: &MailIndex) -> Ve
 
     let mut found = Vec::new();
     for ask in open_asks {
-        let Some(asker_inbox) = index.inboxes.get(ask.from_project.as_str()) else {
+        let asker_canonical = index.canonical(&ask.from_project);
+        let Some(asker_inbox) = index.inboxes.get(asker_canonical) else {
             continue;
         };
         let mut candidates: Vec<&MessageRecord> = asker_inbox
             .iter()
             .filter(|m| {
-                m.from_project == holder_name
-                    && m.to_project == ask.from_project
+                index.canonical(&m.from_project) == holder_canonical
+                    && index.canonical(&m.to_project) == asker_canonical
                     && !m.ask
                     && m.reply_to.is_none()
                     && m.when >= ask.when
@@ -3909,5 +4071,168 @@ mod tests {
             Some(1),
             "a valid message before the damaged close line must not be lost"
         );
+    }
+
+    #[test]
+    fn open_with_aliases_attaches_pre_rename_messages_asks_and_closes() {
+        let dir = tempdir().unwrap();
+        let peer_dir = tempdir().unwrap();
+        let alpha_log = ProjectLog::open("alpha", dir.path());
+        send_message(
+            &alpha_log,
+            "m-pre",
+            "peer",
+            "alpha",
+            "pre-rename ask",
+            true,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+
+        // Without aliases, opening as "beta" misses the pre-rename message.
+        let beta_no_alias = ProjectLog::open("beta", dir.path());
+        assert!(beta_no_alias.inbox_messages().unwrap().is_empty());
+
+        // With previous_names = ["alpha"], inbox, open_asks, reply, and close_ask all work.
+        let aliases = vec!["alpha".to_string()];
+        let beta_log = ProjectLog::open_with_aliases("beta", &aliases, dir.path());
+        let inbox = beta_log.inbox_messages().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].body, "pre-rename ask");
+        let asks = open_asks(&beta_log).unwrap();
+        assert_eq!(asks.len(), 1);
+
+        let peer_log = ProjectLog::open("peer", peer_dir.path());
+        reply(
+            &beta_log,
+            &peer_log,
+            asks[0].seq,
+            "r-1",
+            "answered after rename",
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+        assert!(open_asks(&beta_log).unwrap().is_empty());
+        assert_eq!(peer_log.inbox_messages().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_handle_opened_before_its_root_moved_refuses_instead_of_recreating_it() {
+        let dir = tempdir().unwrap();
+        let old_root = dir.path().join("alpha");
+        let new_root = dir.path().join("beta");
+        fs::create_dir_all(&old_root).unwrap();
+        // Resolved (e.g. from config) before `projects rename --path` moves it.
+        let stale = log_in(&old_root, "alpha");
+        fs::rename(&old_root, &new_root).unwrap();
+
+        let err = send_message(
+            &stale,
+            "20000101-fixer-000002",
+            "multiverse",
+            "alpha",
+            "sent after the move",
+            false,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("was moved or replaced"), "{err}");
+        // The moved-away old root must remain completely absent — not even an
+        // empty directory or `.multiverse/routing.log.lock` may be recreated
+        // there, nor may `.multiverse/` be created inside the moved root.
+        assert!(
+            fs::symlink_metadata(&old_root).is_err(),
+            "old root {} must remain absent",
+            old_root.display()
+        );
+        assert!(!new_root.join(".multiverse").exists());
+
+        // Even if a brand-new directory later appears at the old path, the
+        // stale handle still refuses without touching it.
+        fs::create_dir_all(&old_root).unwrap();
+        let err = send_message(
+            &stale,
+            "20000101-fixer-000004",
+            "multiverse",
+            "alpha",
+            "sent after replacement",
+            false,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("was moved or replaced"), "{err}");
+        assert!(
+            !old_root.join(".multiverse").exists(),
+            "replacement root must not be mutated by a stale handle"
+        );
+
+        // A handle resolved after the move writes normally.
+        let fresh = log_in(&new_root, "beta");
+        send_message(
+            &fresh,
+            "20000101-fixer-000003",
+            "multiverse",
+            "beta",
+            "sent to the new root",
+            false,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+        assert!(new_root.join(".multiverse/routing.log").is_file());
+    }
+
+    #[test]
+    fn a_handle_waiting_on_the_lock_when_its_root_moves_refuses_after_waking() {
+        let dir = tempdir().unwrap();
+        let old_root = dir.path().join("alpha");
+        let new_root = dir.path().join("beta");
+        fs::create_dir_all(&old_root).unwrap();
+        let stale = log_in(&old_root, "alpha");
+
+        // Simulate `projects rename --path` holding the routing log lock
+        // while a stale writer begins waiting on it, then moving the root
+        // before releasing the lock.
+        let lock_path = old_root.join(".multiverse/routing.log.lock");
+        let holder = mv_core::lock::acquire(&lock_path, "activity", LOCK_TIMEOUT).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            send_message(
+                &stale,
+                "20000101-fixer-000005",
+                "multiverse",
+                "alpha",
+                "queued before move",
+                false,
+                None,
+                true,
+                &no_redact,
+            )
+        });
+
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!writer.is_finished(), "writer should be blocked on flock");
+        fs::rename(&old_root, &new_root).unwrap();
+        drop(holder);
+
+        let err = writer.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("was moved or replaced"), "{err}");
+        assert!(
+            fs::symlink_metadata(&old_root).is_err(),
+            "old root must remain absent after waiting writer wakes"
+        );
+        assert!(!new_root.join(".multiverse/routing.log").exists());
     }
 }

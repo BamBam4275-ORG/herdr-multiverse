@@ -21,9 +21,8 @@
       "transcript": [],
       "expect": {
         "exit": 0,
-        "stdout_contains": [
-          "port the role rename"
-        ]
+        "stdout": "\nsandbox\n  <ID> P2 port the role rename\n  1 item",
+        "stderr": ""
       }
     },
     {
@@ -37,9 +36,8 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": [
-          "builder"
-        ]
+        "stdout": "(cwd is inside project 'sandbox' — scoping to it. Name other projects, or run from outside any project, for the whole fleet.)\n\nsandbox\n  * <ID>      builder    old-seat   awaiting    —\n      no status file and no agent recorded for this dispatch: uncertain, not dead. The result, if any, is in its pane.\n  open backlog:\n    <ID> P2 port the role rename\n\n1 task(s) marked * need a look.",
+        "stderr": ""
       }
     }
   ]

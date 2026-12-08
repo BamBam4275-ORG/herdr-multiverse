@@ -420,7 +420,7 @@ pub fn pane_rename(pane_id: &str, label: &str) -> HerdrCommand {
 /// pane's own tab: panes in another tab are not in the layout being
 /// reasoned about.
 pub fn pane_layout(pane_id: &str) -> HerdrCommand {
-    command(
+    json_command(
         vec![
             herdr_binary(),
             "pane".into(),
@@ -436,7 +436,7 @@ pub fn pane_layout(pane_id: &str) -> HerdrCommand {
 /// containing split's total width, not a column count, and may be
 /// negative to shrink rather than grow.
 pub fn pane_resize(pane: &str, direction: &str, amount: f64) -> HerdrCommand {
-    command(
+    json_command(
         vec![
             herdr_binary(),
             "pane".into(),
@@ -450,6 +450,13 @@ pub fn pane_resize(pane: &str, direction: &str, amount: f64) -> HerdrCommand {
         ],
         format!("resize pane {pane} toward an equal share"),
     )
+}
+
+/// Rename an existing workspace's display label.
+pub fn workspace_rename(workspace_id: &str, label: &str) -> HerdrCommand {
+    let mut argv = vec![herdr_binary(), "workspace".into(), "rename".into()];
+    push_positionals(&mut argv, &[workspace_id, label]);
+    command(argv, format!("rename workspace {workspace_id} to {label}"))
 }
 
 /// Close a workspace and everything in it. Destructive: closing a pane
@@ -1512,6 +1519,23 @@ mod tests {
     }
 
     #[test]
+    fn workspace_rename_builds_positional_invocation() {
+        let _guard = HerdrBinPathGuard::unset();
+        let command = workspace_rename("w53", "beta");
+        assert_eq!(
+            command.argv,
+            ["herdr", "workspace", "rename", "w53", "beta"]
+        );
+        assert!(command.is_herdr);
+        assert!(!command.expects_json);
+        let dashed = workspace_rename("w53", "-beta");
+        assert_eq!(
+            dashed.argv,
+            ["herdr", "workspace", "rename", "--", "w53", "-beta"]
+        );
+    }
+
+    #[test]
     fn workspace_create_needs_no_pane_id() {
         let _guard = HerdrBinPathGuard::unset();
         let command = workspace_create("x", "/tmp", &[], false);
@@ -1629,7 +1653,19 @@ mod tests {
         assert!(!command.argv.iter().any(|part| part == "--help"));
     }
 
-    // --- pane resize ----------------------------------------------------
+    // --- pane layout / resize -------------------------------------------
+
+    #[test]
+    fn pane_layout_expects_the_nested_rect_envelope() {
+        let _guard = HerdrBinPathGuard::unset();
+        let command = pane_layout("w1Q:p5");
+        assert_eq!(
+            command.argv,
+            ["herdr", "pane", "layout", "--pane", "w1Q:p5"]
+        );
+        assert!(command.expects_json);
+        assert!(command.is_herdr);
+    }
 
     #[test]
     fn pane_resize_builds_the_measured_flags() {
@@ -1649,6 +1685,8 @@ mod tests {
                 "0.1"
             ]
         );
+        assert!(command.expects_json);
+        assert!(command.is_herdr);
     }
 
     #[test]

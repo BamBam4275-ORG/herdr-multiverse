@@ -27,6 +27,7 @@ toml_edit = { workspace = true }
 time = { workspace = true }
 sha2 = { workspace = true }
 rustix = { workspace = true }
+signal-hook = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -36,3 +37,7 @@ mv-herdr = { workspace = true }
 # Card 20261124-b-831813: the test binary honours MULTIVERSE_TEST_CWD_PROBE
 # (tests/support sets it), so no integration test runs the host lsof probe.
 mv-state = { workspace = true, features = ["test-support"] }
+# Card 20261207-b-5f828f: the test binary honours MULTIVERSE_TEST_GROK_TIMEOUT_MS
+# so integration-test positive controls do not race the 2s production timeout
+# under host load.
+mv-engine = { workspace = true, features = ["test-support"] }

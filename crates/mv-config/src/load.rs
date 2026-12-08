@@ -735,10 +735,23 @@ fn valid_usage_url(url: &str) -> bool {
                 .is_some_and(|p| p.parse::<u16>().is_ok_and(|port| port > 0)))
 }
 
+/// Maximum allowed `[accounts.<name>.usage] timeout_ms` (20 seconds).
+pub const MAX_USAGE_PROVIDER_TIMEOUT_MS: u32 = 20_000;
+
 fn parse_usage_provider(value: &Value, account_scope: &str) -> Result<UsageProvider, ConfigError> {
     let scope = format!("{account_scope}.usage");
     // Do not echo invalid values: an accidentally inlined credential must not
     // escape through a validation error or warning.
+    if let Some(timeout) = value.as_table().and_then(|table| table.get("timeout_ms")) {
+        let valid = timeout
+            .as_integer()
+            .is_some_and(|i| (1..=i64::from(MAX_USAGE_PROVIDER_TIMEOUT_MS)).contains(&i));
+        if !valid {
+            return Err(ConfigError::new(format!(
+                "{scope}: \"timeout_ms\" must be an integer in 1..={MAX_USAGE_PROVIDER_TIMEOUT_MS}"
+            )));
+        }
+    }
     parse_usage_provider_inner(value, &scope)
         .map_err(|_| ConfigError::new(format!("{scope}: invalid usage provider configuration")))
 }
@@ -826,6 +839,9 @@ fn parse_usage_provider_inner(value: &Value, scope: &str) -> Result<UsageProvide
         _ => return Err(ConfigError::new("invalid fields for usage kind")),
     }
     let timeout_ms = u32_with_default(table, scope, "timeout_ms", 1, 5000)?;
+    if timeout_ms > MAX_USAGE_PROVIDER_TIMEOUT_MS {
+        return Err(ConfigError::new("timeout_ms exceeds cap"));
+    }
     let min_interval_s = u32_with_default(table, scope, "min_interval_s", 0, 300)?;
     let map = table
         .get("map")
@@ -1341,6 +1357,11 @@ pub struct Project {
     pub min_slots: u32,
     pub max_slots: Option<u32>,
     pub autostart: bool,
+    /// Historical names this project previously held before `projects rename`.
+    /// Append-only logs are not rewritten on rename; readers match these names
+    /// to attach pre-rename history to the current project and report a clear
+    /// `renamed to <new>` error on old-name lookups.
+    pub previous_names: Vec<String>,
 }
 
 const PROJECT_KEYS: &[&str] = &[
@@ -1351,6 +1372,13 @@ const PROJECT_KEYS: &[&str] = &[
     "min_slots",
     "max_slots",
     "autostart",
+    "previous_names",
+    // Single-seat placement keys, parsed by `parse_project_placement`.
+    "seat",
+    "queue",
+    "max_lanes",
+    "seat_caps",
+    "borrow_critic",
 ];
 
 /// `^[a-z][a-z0-9_-]{1,3}$` — 2 to 4 characters (`PROJECT_SHORT_RE`).
@@ -1465,6 +1493,25 @@ fn parse_project(
     // Read-only: `start --all` consults this to skip a project; `start
     // <name>` still starts it. No writer edits this key.
     let autostart = bool_with_default(table, &scope, "autostart", true)?;
+    let previous_names = optional_str_list(table, &scope, "previous_names")?.unwrap_or_default();
+    let mut seen_prev = std::collections::BTreeSet::new();
+    for prev in &previous_names {
+        if !mv_core::id::is_valid_identifier(prev) {
+            return Err(ConfigError::new(format!(
+                "{scope}: previous_names entry {prev:?} is not a valid project identifier"
+            )));
+        }
+        if prev == name {
+            return Err(ConfigError::new(format!(
+                "{scope}: previous_names must not include the project's own current name {name:?}"
+            )));
+        }
+        if !seen_prev.insert(prev.as_str()) {
+            return Err(ConfigError::new(format!(
+                "{scope}: previous_names contains duplicate entry {prev:?}"
+            )));
+        }
+    }
 
     Ok(Project {
         name: name.to_string(),
@@ -1475,7 +1522,252 @@ fn parse_project(
         min_slots,
         max_slots,
         autostart,
+        previous_names,
     })
+}
+
+// ---------------------------------------------------------------------
+// Single-seat projects, own queues, and per-project seat caps
+// (card `20261207-b-540d0a`). Parsed apart from `parse_project` so
+// `Project` itself stays unchanged.
+// ---------------------------------------------------------------------
+
+/// Which concurrency budget a project's lanes draw on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectQueue {
+    /// The fleet-wide `max_concurrent` budget (the default).
+    #[default]
+    Fleet,
+    /// The project's own `max_lanes`; its lanes never count toward, or are
+    /// refused by, the fleet's `max_concurrent`.
+    Own,
+}
+
+impl ProjectQueue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fleet => "fleet",
+            Self::Own => "own",
+        }
+    }
+}
+
+/// Default own-queue lane ceiling when `queue = "own"` omits `max_lanes`.
+pub const DEFAULT_OWN_QUEUE_MAX_LANES: u32 = 2;
+
+/// The placement keys of one `[projects.<name>]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectPlacement {
+    /// `seat`: when set, every role's chain for this project resolves to
+    /// this one configured account, with no fallback to another seat.
+    pub seat: Option<String>,
+    /// `queue`: defaults to [`ProjectQueue::Own`] when `seat` is set,
+    /// otherwise [`ProjectQueue::Fleet`].
+    pub queue: ProjectQueue,
+    /// `max_lanes`: the own-queue lane ceiling. Always `Some` for an
+    /// own-queue project ([`DEFAULT_OWN_QUEUE_MAX_LANES`] when omitted),
+    /// always `None` for a fleet-queue one.
+    pub max_lanes: Option<u32>,
+    /// `seat_caps`: this project's own ceiling on each named seat.
+    pub seat_caps: BTreeMap<String, u32>,
+    /// `borrow_critic`: lets a pinned project's Critic run on another
+    /// vendor when dispatched with `--exclude-vendor` naming the pinned
+    /// seat's vendor.
+    pub borrow_critic: bool,
+}
+
+impl ProjectPlacement {
+    pub fn is_own_queue(&self) -> bool {
+        self.queue == ProjectQueue::Own
+    }
+
+    /// A pinned project whose Critic may not borrow another vendor reviews
+    /// on the same vendor that authored the work.
+    pub fn single_vendor_review(&self) -> bool {
+        self.seat.is_some() && !self.borrow_critic
+    }
+}
+
+/// `[seats.<seat>]`: operator ceilings that apply to a seat fleet-wide.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SeatSettings {
+    /// `max_lanes`: the most worker lanes this seat may hold across every
+    /// project. Combined with the state-file cap (`accounts limit`) by
+    /// taking the lower of the two.
+    pub max_lanes: Option<u32>,
+}
+
+const SEAT_KEYS: &[&str] = &["max_lanes"];
+
+fn require_known_seat(
+    scope: &str,
+    key: &str,
+    seat: &str,
+    accounts: &BTreeMap<String, Account>,
+) -> Result<(), ConfigError> {
+    if accounts.contains_key(seat) {
+        return Ok(());
+    }
+    let known: Vec<&str> = accounts.keys().map(String::as_str).collect();
+    let suggestion = known
+        .iter()
+        .map(|k| (*k, levenshtein(seat, k)))
+        .min_by_key(|(_, dist)| *dist)
+        .filter(|(_, dist)| *dist <= 2)
+        .map(|(k, _)| format!(" (did you mean {k:?}?)"))
+        .unwrap_or_default();
+    Err(ConfigError::new(format!(
+        "{scope}: {key} {seat:?} is not a configured seat; known seats: {}{suggestion}",
+        if known.is_empty() {
+            "(none)".to_string()
+        } else {
+            known.join(", ")
+        }
+    )))
+}
+
+fn parse_project_placement(
+    name: &str,
+    table: &Table,
+    accounts: &BTreeMap<String, Account>,
+) -> Result<ProjectPlacement, ConfigError> {
+    let scope = format!("projects.{name}");
+    let seat = optional_str(table, &scope, "seat")?;
+    if let Some(seat) = &seat {
+        require_known_seat(&scope, "seat", seat, accounts)?;
+    }
+    let queue = match optional_str(table, &scope, "queue")? {
+        Some(raw) => {
+            require_one_of(&scope, "queue", &raw, &["own", "fleet"])?;
+            if raw == "own" {
+                ProjectQueue::Own
+            } else {
+                ProjectQueue::Fleet
+            }
+        }
+        None if seat.is_some() => ProjectQueue::Own,
+        None => ProjectQueue::Fleet,
+    };
+    let max_lanes = optional_u32(table, &scope, "max_lanes", 1)?;
+    let max_lanes = match queue {
+        ProjectQueue::Own => Some(max_lanes.unwrap_or(DEFAULT_OWN_QUEUE_MAX_LANES)),
+        ProjectQueue::Fleet => {
+            if max_lanes.is_some() {
+                return Err(ConfigError::new(format!(
+                    "{scope}: \"max_lanes\" is the own-queue lane ceiling and needs \
+                     queue = \"own\" (this project uses the fleet queue; use max_slots \
+                     to cap it there)"
+                )));
+            }
+            None
+        }
+    };
+    let mut seat_caps = BTreeMap::new();
+    if let Some(value) = table.get("seat_caps") {
+        let caps_scope = format!("{scope}.seat_caps");
+        let caps = value
+            .as_table()
+            .ok_or_else(|| bad_type(&scope, "seat_caps", "table of seat = integer", value))?;
+        for (cap_seat, _) in caps {
+            require_known_seat(&caps_scope, "seat", cap_seat, accounts)?;
+            let cap = optional_u32(caps, &caps_scope, cap_seat, 1)?
+                .expect("key present in the table it was read from");
+            seat_caps.insert(cap_seat.clone(), cap);
+        }
+    }
+    let borrow_critic = bool_with_default(table, &scope, "borrow_critic", false)?;
+    Ok(ProjectPlacement {
+        seat,
+        queue,
+        max_lanes,
+        seat_caps,
+        borrow_critic,
+    })
+}
+
+/// Every configured project's [`ProjectPlacement`], keyed by project name.
+fn parse_project_placements(
+    root: &Table,
+    accounts: &BTreeMap<String, Account>,
+) -> Result<BTreeMap<String, ProjectPlacement>, ConfigError> {
+    let mut placements = BTreeMap::new();
+    let Some(projects) = root.get("projects").and_then(Value::as_table) else {
+        return Ok(placements);
+    };
+    for (name, value) in projects {
+        let Some(table) = value.as_table() else {
+            continue;
+        };
+        placements.insert(
+            name.clone(),
+            parse_project_placement(name, table, accounts)?,
+        );
+    }
+    Ok(placements)
+}
+
+/// `[seats.<seat>]` tables, each naming a configured account.
+fn parse_seat_settings(
+    root: &Table,
+    accounts: &BTreeMap<String, Account>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, SeatSettings>, ConfigError> {
+    let mut seats = BTreeMap::new();
+    let Some(value) = root.get("seats") else {
+        return Ok(seats);
+    };
+    let table = require_table(value, "seats")?;
+    for (seat, value) in table {
+        let scope = format!("seats.{seat}");
+        require_known_seat("seats", "table", seat, accounts)?;
+        let settings = require_table(value, &scope)?;
+        warn_unknown_keys(settings, &scope, SEAT_KEYS, warnings);
+        seats.insert(
+            seat.clone(),
+            SeatSettings {
+                max_lanes: optional_u32(settings, &scope, "max_lanes", 1)?,
+            },
+        );
+    }
+    Ok(seats)
+}
+
+impl Config {
+    /// `project`'s placement; a `previous_names` alias resolves to the
+    /// renamed project's placement, and a name with no `[projects.<name>]`
+    /// table reads as an unpinned fleet-queue project.
+    pub fn placement(&self, project: &str) -> ProjectPlacement {
+        let name = self.canonical_project_name(project).unwrap_or(project);
+        self.placements.get(name).cloned().unwrap_or_default()
+    }
+
+    /// The account `project`'s Nexus runs on: its `seat` pin when set —
+    /// even a non-interactive seat — otherwise the interactive account. A
+    /// `previous_names` alias resolves like the renamed project. `None`
+    /// when the project is unpinned and no account is interactive: then
+    /// `start` opens no Nexus for it.
+    pub fn nexus_account(&self, project: &str) -> Option<&Account> {
+        let name = self.canonical_project_name(project).unwrap_or(project);
+        match self.placements.get(name).and_then(|p| p.seat.as_deref()) {
+            Some(seat) => self.accounts.get(seat),
+            None => self.accounts.values().find(|account| account.interactive),
+        }
+    }
+
+    /// `[seats.<seat>] max_lanes`, when configured.
+    pub fn seat_max_lanes(&self, seat: &str) -> Option<u32> {
+        self.seats.get(seat).and_then(|s| s.max_lanes)
+    }
+
+    /// Whether any project has its own queue, a seat pin, or seat caps, or
+    /// any `[seats.<seat>]` ceiling exists — reports add their new sections
+    /// only then, so a config without these keys reads exactly as before.
+    pub fn has_seat_placement(&self) -> bool {
+        self.placements
+            .values()
+            .any(|p| p.seat.is_some() || p.is_own_queue() || !p.seat_caps.is_empty())
+            || self.seats.values().any(|s| s.max_lanes.is_some())
+    }
 }
 
 /// Recovers `[projects.<name>]`'s declaration order from the raw
@@ -1990,6 +2282,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "dispatch_quota",
     "quota_wrap_percent_used",
     "quota_backup_accounts",
+    "heavy",
     "host_disk_warn_gb",
     "host_disk_critical_gb",
     "board",
@@ -1997,6 +2290,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "secrets_scan",
     "activity",
     "mail",
+    "seats",
 ];
 
 /// Quota pacing for dispatch; percentages are percent *used*.
@@ -2075,6 +2369,123 @@ fn parse_dispatch_quota(
     Ok(policy)
 }
 
+/// Heavy command admission. Capacity is deliberately limited to one per pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heavy {
+    pub local_slots: u32,
+    pub remote_slots: u32,
+    /// Operator-owned SSH alias; never emitted in status output.
+    pub build_host: Option<String>,
+    /// Optional cross-state-directory lock; off by default.
+    pub host_lock: Option<PathBuf>,
+    pub default_wait: std::time::Duration,
+}
+
+impl Default for Heavy {
+    fn default() -> Self {
+        Self {
+            local_slots: 1,
+            remote_slots: 1,
+            build_host: None,
+            host_lock: None,
+            default_wait: std::time::Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// Parse a finite, positive heavy wait: integer s/m/h/d components, at most 30d.
+/// Shared by `[heavy] default_wait` and the CLI's `--wait`.
+pub fn heavy_wait_duration(raw: &str) -> Result<std::time::Duration, ConfigError> {
+    let invalid = || {
+        ConfigError::new(
+            "heavy wait must be a positive duration such as 30m, 2h, or 1h30m (at most 30d)",
+        )
+    };
+    let mut rest = raw;
+    let mut seconds = 0u64;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits == rest.len() {
+            return Err(invalid());
+        }
+        let number = rest[..digits].parse::<u64>().map_err(|_| invalid())?;
+        let unit = match rest.as_bytes()[digits] {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3600,
+            b'd' => 86_400,
+            _ => return Err(invalid()),
+        };
+        seconds = number
+            .checked_mul(unit)
+            .and_then(|n| seconds.checked_add(n))
+            .ok_or_else(invalid)?;
+        if seconds > 30 * 86_400 {
+            return Err(invalid());
+        }
+        rest = &rest[digits + 1..];
+    }
+    if seconds == 0 {
+        return Err(invalid());
+    }
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, ConfigError> {
+    let Some(value) = root.get("heavy") else {
+        return Ok(Heavy::default());
+    };
+    let table = require_table(value, "heavy")?;
+    warn_unknown_keys(
+        table,
+        "heavy",
+        &[
+            "local_slots",
+            "remote_slots",
+            "build_host",
+            "host_lock",
+            "default_wait",
+        ],
+        warnings,
+    );
+    let local_slots = u32_with_default(table, "heavy", "local_slots", 0, 1)?;
+    let remote_slots = u32_with_default(table, "heavy", "remote_slots", 0, 1)?;
+    if local_slots > 1 || remote_slots > 1 {
+        return Err(ConfigError::new(
+            "heavy: local_slots and remote_slots must be 0 or 1",
+        ));
+    }
+    let build_host = optional_str(table, "heavy", "build_host")?;
+    if build_host.as_deref().is_some_and(|alias| {
+        alias.is_empty()
+            || alias.starts_with('-')
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return Err(ConfigError::new(
+            "heavy: build_host must be an SSH alias using letters, digits, '.', '_', or '-'",
+        ));
+    }
+    let host_lock = optional_str(table, "heavy", "host_lock")?.map(PathBuf::from);
+    if host_lock.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err(ConfigError::new(
+            "heavy: host_lock must be an absolute path",
+        ));
+    }
+    let default_wait = optional_str(table, "heavy", "default_wait")?
+        .map(|raw| heavy_wait_duration(&raw))
+        .transpose()?
+        .unwrap_or_else(|| Heavy::default().default_wait);
+    Ok(Heavy {
+        local_slots,
+        remote_slots,
+        build_host,
+        host_lock,
+        default_wait,
+    })
+}
+
 /// The whole loaded, validated `config.toml` (spec-config.md §B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -2107,6 +2518,7 @@ pub struct Config {
     /// declaration order; an explicit empty list disables backups. Never
     /// names the interactive seat itself.
     pub quota_backup_accounts: Vec<String>,
+    pub heavy: Heavy,
     pub host_disk_warn_gb: u32,
     pub host_disk_critical_gb: u32,
     pub board: Board,
@@ -2114,6 +2526,12 @@ pub struct Config {
     pub secrets_scan: SecretsScan,
     pub activity_pairs: BTreeMap<String, Vec<String>>,
     pub mail_pairs: BTreeMap<String, Vec<String>>,
+    /// Each project's single-seat placement keys (`seat`, `queue`,
+    /// `max_lanes`, `seat_caps`, `borrow_critic`), keyed by project name —
+    /// read through [`Config::placement`].
+    pub placements: BTreeMap<String, ProjectPlacement>,
+    /// `[seats.<seat>]` operator ceilings, keyed by account name.
+    pub seats: BTreeMap<String, SeatSettings>,
     /// Unknown-key and non-default-risk-area warnings collected while
     /// loading — never fatal, matching `Config.config_warnings`
     /// (regression `f288e9b`).
@@ -2237,6 +2655,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
     let quota_backup_accounts =
         resolve_quota_backup_accounts(content, &accounts, quota_backup_accounts)
             .map_err(|e| ConfigError::at(path, e.message()))?;
+    let heavy =
+        parse_heavy(&root, &mut warnings).map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_warn_gb = u32_with_default(&root, "<config>", "host_disk_warn_gb", 1, 30)
         .map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_critical_gb = u32_with_default(&root, "<config>", "host_disk_critical_gb", 1, 15)
@@ -2295,6 +2715,11 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         None => BTreeMap::new(),
     };
 
+    let placements = parse_project_placements(&root, &accounts)
+        .map_err(|e| ConfigError::at(path, e.message()))?;
+    let seats = parse_seat_settings(&root, &accounts, &mut warnings)
+        .map_err(|e| ConfigError::at(path, e.message()))?;
+
     let config = Config {
         accounts,
         roles,
@@ -2307,6 +2732,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         dispatch_quota,
         quota_wrap_percent_used,
         quota_backup_accounts,
+        heavy,
         host_disk_warn_gb,
         host_disk_critical_gb,
         board,
@@ -2314,6 +2740,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         secrets_scan,
         activity_pairs,
         mail_pairs,
+        placements,
+        seats,
         warnings,
         source_path: path.to_path_buf(),
     };
@@ -2328,6 +2756,7 @@ fn validate_cross_cutting(mut config: Config, path: &Path) -> Result<Config, Con
     at(validate_pool_config_dir_collapse(&config), path)?;
     at(validate_interactive_seats(&config), path)?;
     at(validate_project_paths_and_shorts(&config), path)?;
+    at(validate_project_previous_names(&config), path)?;
     merge_project_rosters(&mut config)?;
     merge_hub_activity_pairs(&mut config);
     at(validate_chains(&config), path)?;
@@ -2540,6 +2969,27 @@ fn resolve_project_path(raw: &str) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
 }
 
+fn validate_project_previous_names(config: &Config) -> Result<(), ConfigError> {
+    let mut seen_aliases: BTreeMap<&str, &str> = BTreeMap::new();
+    for project in config.projects.values() {
+        for prev in &project.previous_names {
+            if config.projects.contains_key(prev) {
+                return Err(ConfigError::new(format!(
+                    "projects.{}: previous_names entry {:?} collides with active project {:?}",
+                    project.name, prev, prev
+                )));
+            }
+            if let Some(prior) = seen_aliases.insert(prev.as_str(), project.name.as_str()) {
+                return Err(ConfigError::new(format!(
+                    "projects {prior:?} and {:?} both claim previous_names entry {:?}",
+                    project.name, prev
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_chains(config: &Config) -> Result<(), ConfigError> {
     for project in config.projects.values() {
         for (role, accounts) in &project.chains {
@@ -2652,6 +3102,55 @@ fn validate_dashboard_tab_projects(config: &Config, _path: &Path) -> Result<(), 
     Ok(())
 }
 
+impl Config {
+    /// If `old_name` is recorded in some configured project's `previous_names`
+    /// (and is not itself an active project name), returns that project's
+    /// current name.
+    pub fn renamed_to(&self, old_name: &str) -> Option<&str> {
+        if self.projects.contains_key(old_name) {
+            return None;
+        }
+        self.projects.values().find_map(|project| {
+            project
+                .previous_names
+                .iter()
+                .any(|prev| prev == old_name)
+                .then_some(project.name.as_str())
+        })
+    }
+
+    /// Resolve a project name (either current or a recorded `previous_names`
+    /// alias) to the active configured project's canonical name.
+    pub fn canonical_project_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.projects.contains_key(name) {
+            Some(name)
+        } else {
+            self.renamed_to(name)
+        }
+    }
+
+    /// Recorded historical names (`previous_names`) for `project_name`, or an
+    /// empty slice when none are configured.
+    pub fn project_aliases(&self, project_name: &str) -> &[String] {
+        self.projects
+            .get(project_name)
+            .map(|project| project.previous_names.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Mapping from every historical alias (`previous_names` entry) to the
+    /// active project's current name.
+    pub fn alias_map(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for project in self.projects.values() {
+            for prev in &project.previous_names {
+                map.insert(prev.clone(), project.name.clone());
+            }
+        }
+        map
+    }
+}
+
 impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -2751,6 +3250,36 @@ scale = "percent"
             .unwrap_err()
             .to_string()
             .contains(credential));
+    }
+
+    #[test]
+    fn usage_provider_timeout_ms_cap_rejects_above_20000_without_echoing_secrets() {
+        let valid = "kind = \"file\"\npath = \"/capacity.json\"\n[map]\npct_used = \"/used\"\nscale = \"unit\"\n";
+        let at_cap = usage_config(&valid.replace(
+            "[map]",
+            &format!("timeout_ms = {MAX_USAGE_PROVIDER_TIMEOUT_MS}\n[map]"),
+        ))
+        .unwrap();
+        assert_eq!(at_cap.timeout_ms, MAX_USAGE_PROVIDER_TIMEOUT_MS);
+
+        for bad in [
+            format!("timeout_ms = {}", MAX_USAGE_PROVIDER_TIMEOUT_MS + 1),
+            "timeout_ms = 5000000000".to_owned(),
+            "timeout_ms = 0".to_owned(),
+            "timeout_ms = \"secret-timeout-canary\"".to_owned(),
+        ] {
+            let err = usage_config(&valid.replace("[map]", &format!("{bad}\n[map]")))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("timeout_ms"),
+                "error must name timeout_ms for `{bad}`; got: {err}"
+            );
+            assert!(
+                !err.contains("secret-timeout-canary"),
+                "error must never echo secret values; got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -5133,5 +5662,297 @@ unavailable_until = "{value}"
         let resolved = resolve_home_dir().expect("the test process must have a passwd entry");
         assert_ne!(resolved, PathBuf::from("/"));
         assert_eq!(home_dir_from_env(), resolved);
+    }
+}
+
+#[cfg(test)]
+mod heavy_tests {
+    use super::*;
+
+    #[test]
+    fn heavy_defaults_and_operator_settings() {
+        let parse = |s: &str| load_config_str(s, Path::new("config.toml")).unwrap();
+        assert_eq!(parse("").heavy, Heavy::default());
+        let config = parse("[heavy]\nlocal_slots = 0\nbuild_host = 'build-alias'\ndefault_wait = '1h30m'\nhost_lock = '/isolated/host.lock'\n");
+        assert_eq!(config.heavy.local_slots, 0);
+        assert_eq!(config.heavy.remote_slots, 1);
+        assert_eq!(config.heavy.build_host.as_deref(), Some("build-alias"));
+        assert_eq!(config.heavy.default_wait.as_secs(), 5400);
+        assert!(config.warnings.is_empty());
+        let remote_disabled = parse("[heavy]\nbuild_host = 'build-alias'\nremote_slots = 0\n");
+        assert_eq!(remote_disabled.heavy.remote_slots, 0);
+        assert!(parse("[heavy]\nunknown_setting = true\n")
+            .warnings
+            .iter()
+            .any(|w| w.contains("unknown_setting")));
+    }
+
+    #[test]
+    fn heavy_rejects_bad_types_capacities_and_waits() {
+        for setting in [
+            "local_slots = 2",
+            "remote_slots = 2",
+            "remote_slots = -1",
+            "local_slots = true",
+            "build_host = ''",
+            "build_host = '-bad-alias'",
+            "build_host = 'user@host'",
+            "build_host = 'host:22'",
+            "host_lock = 'relative'",
+            "default_wait = '0s'",
+            "default_wait = 60",
+        ] {
+            assert!(
+                load_config_str(&format!("[heavy]\n{setting}\n"), Path::new("config.toml"))
+                    .is_err(),
+                "{setting}"
+            );
+        }
+        for raw in [
+            "",
+            "0s",
+            "-1s",
+            "1",
+            "1.5m",
+            "NaN",
+            "31d",
+            "18446744073709551615d",
+            "1m2",
+            "1秒",
+        ] {
+            assert!(heavy_wait_duration(raw).is_err(), "{raw}");
+        }
+        assert_eq!(heavy_wait_duration("1h30m5s").unwrap().as_secs(), 5405);
+    }
+
+    #[test]
+    fn previous_names_parses_resolves_and_rejects_collisions() {
+        let toml = r#"
+[projects.beta]
+path = "/tmp/beta"
+previous_names = ["alpha", "alpha-v0"]
+"#;
+        let config = load_config_str(toml, Path::new("config.toml")).unwrap();
+        assert!(
+            config.warnings.is_empty(),
+            "warnings: {:?}",
+            config.warnings
+        );
+        assert_eq!(
+            config.project_aliases("beta"),
+            &["alpha".to_string(), "alpha-v0".to_string()]
+        );
+        assert_eq!(config.renamed_to("alpha"), Some("beta"));
+        assert_eq!(config.renamed_to("alpha-v0"), Some("beta"));
+        assert_eq!(config.renamed_to("beta"), None);
+        assert_eq!(config.renamed_to("gamma"), None);
+        assert_eq!(config.canonical_project_name("alpha"), Some("beta"));
+        assert_eq!(config.canonical_project_name("beta"), Some("beta"));
+        assert_eq!(config.canonical_project_name("gamma"), None);
+        assert_eq!(
+            config.alias_map().get("alpha").map(String::as_str),
+            Some("beta")
+        );
+
+        // Self-alias, duplicate, invalid identifier, active collision, and cross-project collision all fail.
+        for bad in [
+            "[projects.beta]\npath = \"/tmp/beta\"\nprevious_names = [\"beta\"]\n",
+            "[projects.beta]\npath = \"/tmp/beta\"\nprevious_names = [\"alpha\", \"alpha\"]\n",
+            "[projects.beta]\npath = \"/tmp/beta\"\nprevious_names = [\"../bad\"]\n",
+            "[projects.alpha]\npath = \"/tmp/alpha\"\n[projects.beta]\npath = \"/tmp/beta\"\nprevious_names = [\"alpha\"]\n",
+            "[projects.beta]\npath = \"/tmp/beta\"\nprevious_names = [\"old\"]\n[projects.gamma]\npath = \"/tmp/gamma\"\nprevious_names = [\"old\"]\n",
+        ] {
+            assert!(
+                load_config_str(bad, Path::new("config.toml")).is_err(),
+                "expected error for:\n{bad}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Two seats and two projects for the single-seat placement tests
+    /// (card `20261207-b-540d0a`); `extra` is appended verbatim.
+    fn placement_config(dir: &Path, project_keys: &str, extra: &str) -> String {
+        let a = dir.join("project-a");
+        let b = dir.join("project-b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        format!(
+            r#"
+[accounts.seat-one]
+kind = "codex"
+short = "s1"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[accounts.seat-two]
+kind = "codex"
+short = "s2"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: y>>"
+
+[projects.alpha]
+path = "{a}"
+{project_keys}
+
+[projects.beta]
+path = "{b}"
+{extra}
+"#,
+            a = a.display(),
+            b = b.display(),
+        )
+    }
+
+    #[test]
+    fn placement_defaults_to_an_unpinned_fleet_queue() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(dir.path(), "", ""),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(config.placement("alpha"), ProjectPlacement::default());
+        assert_eq!(config.placement("alpha").queue, ProjectQueue::Fleet);
+        assert!(!config.has_seat_placement());
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    #[test]
+    fn a_pinned_project_defaults_to_its_own_queue_of_two_lanes() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(
+                dir.path(),
+                "seat = \"seat-one\"\nseat_caps = { seat-one = 1 }",
+                "[seats.seat-one]\nmax_lanes = 4\n",
+            ),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let alpha = config.placement("alpha");
+        assert_eq!(alpha.seat.as_deref(), Some("seat-one"));
+        assert_eq!(alpha.queue, ProjectQueue::Own);
+        assert_eq!(alpha.max_lanes, Some(DEFAULT_OWN_QUEUE_MAX_LANES));
+        assert_eq!(alpha.seat_caps.get("seat-one"), Some(&1));
+        assert!(alpha.single_vendor_review());
+        assert_eq!(config.seat_max_lanes("seat-one"), Some(4));
+        assert_eq!(config.seat_max_lanes("seat-two"), None);
+        assert_eq!(config.placement("beta").queue, ProjectQueue::Fleet);
+        assert!(config.has_seat_placement());
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    #[test]
+    fn a_pinned_project_may_stay_on_the_fleet_queue_and_borrow_a_critic() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(
+                dir.path(),
+                "seat = \"seat-one\"\nqueue = \"fleet\"\nborrow_critic = true",
+                "queue = \"own\"\nmax_lanes = 5\n",
+            ),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let alpha = config.placement("alpha");
+        assert_eq!(alpha.queue, ProjectQueue::Fleet);
+        assert_eq!(alpha.max_lanes, None);
+        assert!(!alpha.single_vendor_review());
+        let beta = config.placement("beta");
+        assert_eq!(beta.seat, None);
+        assert_eq!(beta.queue, ProjectQueue::Own);
+        assert_eq!(beta.max_lanes, Some(5));
+    }
+
+    #[test]
+    fn bad_placement_values_are_config_errors() {
+        let dir = tempdir().unwrap();
+        for (keys, extra, needle) in [
+            ("seat = \"ghost\"", "", "ghost"),
+            ("seat = 3", "", "seat"),
+            ("queue = \"mine\"", "", "queue must be one of own, fleet"),
+            ("max_lanes = 2", "", "needs queue = \"own\""),
+            ("queue = \"own\"\nmax_lanes = 0", "", "max_lanes"),
+            ("seat_caps = { ghost = 1 }", "", "ghost"),
+            ("seat_caps = { seat-one = 0 }", "", "seat-one"),
+            ("seat_caps = { seat-one = \"2\" }", "", "seat-one"),
+            ("seat_caps = 2", "", "seat_caps"),
+            ("borrow_critic = \"yes\"", "", "borrow_critic"),
+            ("", "[seats.ghost]\nmax_lanes = 1\n", "ghost"),
+            ("", "[seats.seat-one]\nmax_lanes = 0\n", "max_lanes"),
+            ("", "[seats]\nseat-one = 4\n", "seats.seat-one"),
+        ] {
+            let err = load_config_str(
+                &placement_config(dir.path(), keys, extra),
+                &dir.path().join("config.toml"),
+            )
+            .expect_err(keys);
+            assert!(
+                err.message().contains(needle),
+                "{keys:?}/{extra:?}: {}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_seats_key_warns_like_any_other_unknown_key() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(dir.path(), "", "[seats.seat-one]\nmax_lane = 4\n"),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|w| w.contains("seats.seat-one") && w.contains("max_lanes")),
+            "{:?}",
+            config.warnings
+        );
+    }
+
+    /// Card `20261207-b-be6aa4`: a pinned project's Nexus runs on its pin,
+    /// even a non-interactive seat; an unpinned one on the interactive
+    /// account; a `previous_names` alias resolves the same seat.
+    #[test]
+    fn a_pinned_projects_nexus_runs_on_its_seat_and_an_unpinned_one_on_the_interactive() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(
+                dir.path(),
+                "seat = \"seat-two\"\nprevious_names = [\"old-alpha\"]",
+                "",
+            )
+            .replace(
+                "short = \"s1\"\n",
+                "short = \"s1\"\ninteractive = true\ncommand = \"codex\"\n",
+            ),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let name = |project: &str| config.nexus_account(project).map(|a| a.name.as_str());
+        assert_eq!(name("alpha"), Some("seat-two"));
+        assert_eq!(name("old-alpha"), Some("seat-two"));
+        assert_eq!(name("beta"), Some("seat-one"));
+        assert_eq!(name("not-configured"), Some("seat-one"));
+
+        let unseated = load_config_str(
+            &placement_config(dir.path(), "seat = \"seat-two\"", ""),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            unseated.nexus_account("alpha").map(|a| a.name.as_str()),
+            Some("seat-two")
+        );
+        assert!(unseated.nexus_account("beta").is_none());
     }
 }

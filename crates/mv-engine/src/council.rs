@@ -1085,6 +1085,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: Vec::new(),
+            occupied: dispatch::OccupiedList::default(),
             batch_count: 0, // overwritten by `capacity_or_raise`
         }
     }
@@ -1096,7 +1097,11 @@ mod tests {
         let error = capacity_or_raise(&council, cap_inputs(9, 8)).unwrap_err();
         assert!(matches!(
             error,
-            dispatch::DispatchError::FleetCapExceeded { running: 8, cap: 9 }
+            dispatch::DispatchError::FleetCapExceeded {
+                running: 8,
+                cap: 9,
+                ..
+            }
         ));
         assert!(
             error
@@ -2114,22 +2119,37 @@ mod tests {
     /// Scout2-gaps.md #23's actual claim: the fleet lock spans the whole
     /// batch, not just one seat, so nothing outside this council can spend
     /// capacity between its capacity check and its last seat starting.
-    /// Proved directly rather than through timing: while `convene` is still
-    /// working through its (deliberately slowed) first seat, a foreign
-    /// thread's independent attempt to acquire the *same* fleet lock path
-    /// must be refused — if `convene` only held the lock per seat (the old
-    /// shape), a foreign acquirer landing between seat 1 and seat 2 would
-    /// succeed instead.
+    /// Proved directly rather than through timing: at each checkpoint a
+    /// seat's store hands the probe thread an ack and blocks until the
+    /// probe's independent attempt to acquire the *same* fleet lock path
+    /// has finished, so every attempt lands exactly where the checkpoint
+    /// is. Each seat's `prepare` is a checkpoint, as is the entry to the
+    /// second seat's own `lock_fleet` — which convene never calls when it
+    /// holds one lock for the batch, but which the per-seat shape calls
+    /// right after the first seat's guard dropped. Every attempt must be
+    /// refused; a per-seat lock lets the probe in at that gap.
     #[test]
     fn convene_holds_one_fleet_lock_across_every_seats_start() {
         struct LockingStore {
             lock_path: PathBuf,
             project_lock_path: PathBuf,
-            delay: Duration,
+            checkpoint: std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
+            checkpoint_before_fleet_lock: bool,
+        }
+        impl LockingStore {
+            /// Let the probe make one attempt now, and wait until it has.
+            fn checkpoint(&self) {
+                let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+                self.checkpoint.send(ack_tx).unwrap();
+                ack_rx.recv().unwrap();
+            }
         }
         impl DispatchStore for LockingStore {
             type Guard = mv_core::lock::LockGuard;
             fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
+                if self.checkpoint_before_fleet_lock {
+                    self.checkpoint();
+                }
                 mv_core::lock::acquire(&self.lock_path, "fleet", Duration::from_secs(5))
                     .map_err(|e| RunnerError::Refused(e.to_string()))
             }
@@ -2138,11 +2158,10 @@ mod tests {
                     .map_err(|e| RunnerError::Refused(e.to_string()))
             }
             fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
-                // Stand in for real pane-creation work that takes a moment —
-                // long enough for the probe thread below to land its attempt
-                // while this seat (and so the whole batch) is still inside
-                // the held fleet lock.
-                std::thread::sleep(self.delay);
+                // Stand in for real pane-creation work: this seat (and so
+                // the whole batch) is inside the held fleet lock while the
+                // probe makes its attempt.
+                self.checkpoint();
                 Err(RunnerError::Refused(
                     "stop before any real pane work".into(),
                 ))
@@ -2191,26 +2210,37 @@ mod tests {
                 councillor("chatgpt", "openai"),
             ],
         };
+        let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
         let stores = vec![
             LockingStore {
                 lock_path: lock_path.clone(),
                 project_lock_path: dir.path().join("project-a.lock"),
-                delay: Duration::from_millis(300),
+                checkpoint: checkpoint_tx.clone(),
+                checkpoint_before_fleet_lock: false,
             },
             LockingStore {
                 lock_path: lock_path.clone(),
                 project_lock_path: dir.path().join("project-b.lock"),
-                delay: Duration::ZERO,
+                checkpoint: checkpoint_tx,
+                checkpoint_before_fleet_lock: true,
             },
         ];
         let herdrs = vec![NeverCalled, NeverCalled];
 
+        // One attempt per checkpoint, until convene has dropped every
+        // store (and with it every sender). A guard that is won is dropped
+        // at once so the seat it interrupted can carry on.
         let probe_path = lock_path.clone();
         let probe = std::thread::spawn(move || {
-            // Land inside seat 1's artificial delay, well before seat 2 (or
-            // anything else) could plausibly have the lock.
-            std::thread::sleep(Duration::from_millis(100));
-            mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(100))
+            let mut attempts = Vec::new();
+            for ack in checkpoint_rx {
+                let attempt =
+                    mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(50))
+                        .map(drop);
+                attempts.push(attempt);
+                ack.send(()).unwrap();
+            }
+            attempts
         });
 
         convene(
@@ -2222,14 +2252,22 @@ mod tests {
             Duration::from_secs(5),
         );
 
-        let probe_result = probe.join().unwrap();
+        let attempts = probe.join().unwrap();
         assert!(
-            matches!(probe_result, Err(mv_core::lock::LockError::Timeout(_))),
-            "a foreign acquire of this council's own fleet lock must be refused \
-             while convene is still starting its batch, not merely while one seat \
-             is mid-dispatch: acquired = {}",
-            probe_result.is_ok()
+            attempts.len() >= 2,
+            "the probe must have attempted inside both seats' starts: {} attempts",
+            attempts.len()
         );
+        for (i, attempt) in attempts.iter().enumerate() {
+            assert!(
+                matches!(attempt, Err(mv_core::lock::LockError::Timeout(_))),
+                "a foreign acquire of this council's own fleet lock must be refused \
+                 while convene is still starting its batch, not merely while one seat \
+                 is mid-dispatch: attempt {i} of {} acquired = {}",
+                attempts.len(),
+                attempt.is_ok()
+            );
+        }
         // Both seats failed at `prepare` (by design, to keep this test fast
         // and Herdr-free) — never skipped, never answered.
         assert_eq!(council.failed().count(), 2);

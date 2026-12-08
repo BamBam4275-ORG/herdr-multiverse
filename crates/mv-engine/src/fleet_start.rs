@@ -31,7 +31,9 @@ use mv_herdr::envelope::AgentState;
 use serde_json::Value;
 
 use crate::runner::naming::{self, NEXUS_LEGACY_SHORT, NEXUS_SHORT};
-use crate::runner::{attention_reason, Herdr, RunnerError, Timing};
+use crate::runner::{self, attention_reason_for, Herdr, RunnerError, Timing};
+
+pub mod project_rename;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -267,6 +269,20 @@ impl FleetState {
         })
     }
 
+    /// Look up an open Herdr workspace id strictly by its display `label`.
+    pub fn workspace_id_by_label(&self, label: &str) -> Option<String> {
+        self.workspaces.iter().find_map(|workspace| {
+            (workspace.get("label").and_then(Value::as_str) == Some(label))
+                .then(|| {
+                    workspace
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+    }
+
     /// Whether the live roster holds an agent of this exact name. Python's
     /// `cmd_start` refuses to create a workspace when the expected
     /// orchestrator name is already leased (`cli.py` "workspace listing
@@ -374,6 +390,25 @@ pub fn create_workspace(
     }
 }
 
+/// Rename an existing Herdr workspace's display label.
+pub fn rename_workspace(
+    herdr: &mut impl Herdr,
+    workspace_id: &str,
+    new_label: &str,
+) -> Result<(), String> {
+    let result = herdr
+        .call(
+            &argv::workspace_rename(workspace_id, new_label),
+            COMMAND_TIMEOUT,
+        )
+        .map_err(|error| error.to_string())?;
+    if result.ok() {
+        Ok(())
+    } else {
+        Err(result.message())
+    }
+}
+
 /// Close a workspace and everything in it — the rollback path for a
 /// failed create, and the real action behind `stop`/`stop --force`.
 pub fn close_workspace(herdr: &mut impl Herdr, workspace_id: &str) -> Result<(), String> {
@@ -458,7 +493,8 @@ fn unseeded(note: String) -> SeatOutcome {
 /// pane read shows no trust/approval dialog in the way. Two prompt
 /// attempts, each confirmed landed by `state_change_seq` moving past its
 /// baseline — Python's `_seed_orchestrator` landing check, reused here
-/// via [`attention_reason`] rather than re-deriving dialog detection.
+/// via [`attention_reason_for`] rather than re-deriving dialog detection.
+/// Vendor-neutral: [`launch_script_and_seed`] takes the seat's `kind`.
 pub fn launch_and_seed(
     herdr: &mut impl Herdr,
     pane: &str,
@@ -472,6 +508,7 @@ pub fn launch_and_seed(
         pane,
         launch_command,
         launch_command,
+        "",
         agent_name,
         pointer,
         timing,
@@ -480,11 +517,18 @@ pub fn launch_and_seed(
 
 /// Like [`launch_and_seed`], with a separate pane script so permission flags
 /// do not replace the configured command in launch-failure diagnostics.
+///
+/// `kind` is the seat's config kind (card `20261207-b-c5c711`). For
+/// Antigravity, Herdr lists the agent idle before its TUI accepts input, so
+/// the seed waits for agy's idle prompt after the rename; the dialog probe
+/// is vendor-aware for every kind.
+#[allow(clippy::too_many_arguments)]
 pub fn launch_script_and_seed(
     herdr: &mut impl Herdr,
     pane: &str,
     launch_command: &str,
     script: &str,
+    kind: &str,
     agent_name: &str,
     pointer: &str,
     timing: &Timing,
@@ -529,6 +573,24 @@ pub fn launch_script_and_seed(
         }
     }
 
+    if runner::is_antigravity_kind(kind) {
+        match runner::wait_agy_ready_for_seed(herdr, agent_name, pane, timing) {
+            Ok(()) => {}
+            Err(RunnerError::NeedsAttention { reason, .. }) => {
+                return unseeded(format!(
+                    "{agent_name} is named but is parked on a {reason}, so it was not handed \
+                     its seed"
+                ))
+            }
+            Err(error) => {
+                return unseeded(format!(
+                    "{agent_name} is named but its prompt never appeared ({error}), so its \
+                     seed was not sent"
+                ))
+            }
+        }
+    }
+
     let probe_text = match herdr.call(
         &argv::agent_read(pane, Some("visible"), None),
         COMMAND_TIMEOUT,
@@ -540,7 +602,7 @@ pub fn launch_script_and_seed(
             ))
         }
     };
-    if let Some(reason) = attention_reason(&probe_text) {
+    if let Some(reason) = attention_reason_for(&probe_text, kind) {
         return unseeded(format!(
             "{agent_name} is named but is parked on a {reason}, so it was not handed its seed"
         ));
@@ -1023,6 +1085,7 @@ mod tests {
             "w1:p1",
             "claude",
             script,
+            "claude",
             "demo-nexus",
             "read the seed",
             &instant_timing(),
@@ -1030,5 +1093,148 @@ mod tests {
         assert_eq!(herdr.calls, vec![format!("pane run w1:p1 {script}")]);
         assert!(!outcome.seeded);
         assert_eq!(outcome.note, "claude failed to start: not a shell");
+    }
+
+    // --- Card `20261207-b-c5c711`: an Antigravity Nexus is seeded only
+    // once its TUI shows the idle prompt, not when Herdr first lists it
+    // idle. ---
+
+    const AGY_STARTING: &str = "Starting Antigravity...\n";
+    const AGY_IDLE: &str = "Antigravity CLI\n\n  > Auto mode\n";
+
+    /// Herdr lists the pane idle at once, but the screen reads
+    /// [`AGY_STARTING`] for the first `starting_reads` reads and
+    /// [`AGY_IDLE`] after. A prompt moves `state_change_seq`.
+    struct AgyStartup {
+        starting_reads: usize,
+        reads: usize,
+        seq: u64,
+        prompts: usize,
+        prompts_while_starting: usize,
+    }
+
+    impl AgyStartup {
+        fn new(starting_reads: usize) -> Self {
+            Self {
+                starting_reads,
+                reads: 0,
+                seq: 5,
+                prompts: 0,
+                prompts_while_starting: 0,
+            }
+        }
+
+        fn starting(&self) -> bool {
+            self.reads <= self.starting_reads
+        }
+    }
+
+    impl Herdr for AgyStartup {
+        fn call(
+            &mut self,
+            command: &argv::HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let reply = match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("pane", "run") | ("agent", "rename") => text(""),
+                ("agent", "list") => ok(
+                    json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}}),
+                ),
+                ("pane", "read") | ("agent", "read") => {
+                    self.reads = self.reads.saturating_add(1);
+                    text(if self.starting() {
+                        AGY_STARTING
+                    } else {
+                        AGY_IDLE
+                    })
+                }
+                ("agent", "get") => {
+                    ok(json!({"result": {"agent": {"state_change_seq": self.seq}}}))
+                }
+                ("agent", "prompt") => {
+                    self.prompts += 1;
+                    if self.starting() {
+                        self.prompts_while_starting += 1;
+                    }
+                    self.seq += 1;
+                    ok(json!({"result": {"agent": {}}}))
+                }
+                other => panic!("unexpected call {other:?}"),
+            };
+            Ok(reply)
+        }
+    }
+
+    fn seed_agy(herdr: &mut AgyStartup) -> SeatOutcome {
+        launch_script_and_seed(
+            herdr,
+            "w1:p1",
+            "antigravity",
+            "agy --mode auto --dangerously-skip-permissions --model test-model",
+            "antigravity",
+            "demo-nexu-ag",
+            "read the seed",
+            &instant_timing(),
+        )
+    }
+
+    #[test]
+    fn an_agy_seed_waits_for_the_idle_prompt_before_sending() {
+        let mut herdr = AgyStartup::new(3);
+        let outcome = seed_agy(&mut herdr);
+        assert!(outcome.seeded, "{}", outcome.note);
+        assert_eq!(herdr.prompts, 1);
+        assert_eq!(
+            herdr.prompts_while_starting, 0,
+            "no seed may be typed into a starting Antigravity screen"
+        );
+    }
+
+    #[test]
+    fn an_agy_seed_is_never_sent_while_the_screen_still_says_starting() {
+        let mut herdr = AgyStartup::new(usize::MAX);
+        let outcome = seed_agy(&mut herdr);
+        assert!(!outcome.seeded);
+        assert_eq!(herdr.prompts, 0, "{}", outcome.note);
+        assert!(
+            outcome.note.contains("prompt never appeared"),
+            "{}",
+            outcome.note
+        );
+    }
+
+    #[test]
+    fn an_agy_trust_dialog_during_the_ready_wait_is_reported_not_answered() {
+        let mut herdr = Scripted::new(vec![
+            ("pane run", text("")),
+            (
+                "agent list",
+                ok(json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}})),
+            ),
+            ("agent rename", text("")),
+            (
+                "pane read",
+                text(
+                    "Do you trust the contents of this project?\n\n\
+                     > Yes, I trust this folder\n  No, I don't trust this folder\n",
+                ),
+            ),
+        ]);
+        let outcome = launch_script_and_seed(
+            &mut herdr,
+            "w1:p1",
+            "antigravity",
+            "agy --mode auto",
+            "antigravity",
+            "demo-nexu-ag",
+            "read the seed",
+            &instant_timing(),
+        );
+        assert!(!outcome.seeded);
+        assert!(outcome.note.contains("trust dialog"), "{}", outcome.note);
+        assert!(!herdr
+            .calls
+            .iter()
+            .any(|call| call.starts_with("agent prompt") || call.starts_with("agent send-keys")));
     }
 }

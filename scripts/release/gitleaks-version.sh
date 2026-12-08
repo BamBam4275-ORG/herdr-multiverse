@@ -1,9 +1,9 @@
 # Single source of truth for the gitleaks version this repo targets.
 #
 # Sourced (". scripts/release/gitleaks-version.sh") by
-# scripts/release/export-fresh.sh and scripts/hooks/pre-push; read by the
-# "secrets scan" job in .github/workflows/ci.yml, which has no shell
-# `source` of its own and instead cats this file into $GITHUB_ENV.
+# scripts/release/export-fresh.sh, scripts/hooks/pre-push, and the
+# "secrets scan" job in .github/workflows/ci.yml (which then writes both
+# variables into $GITHUB_ENV).
 #
 # POSIX sh only: plain assignments, no command substitution, so every
 # reader can treat this as data without executing anything unexpected.

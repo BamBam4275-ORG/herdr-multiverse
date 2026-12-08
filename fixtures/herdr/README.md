@@ -53,10 +53,22 @@ Supported commands:
   accept `--workspace`.
 - `pane split [--pane ID | --current] --direction right|down --cwd PATH`
   with repeated `--env` and optional `--focus` or `--no-focus`.
+- `pane layout --pane ID` returns `result.layout.panes[]` with nested
+  `rect` `{x,y,width,height}` for every pane in that pane's tab (the shape
+  `mv_engine::runner` reads for placement and equalization). Read-only.
+- `pane resize --pane ID --direction left|right|up|down --amount N` moves
+  the innermost matching divider by a signed fraction of that split and
+  returns `result.resize.{changed, layout}` with the same pane-rect shape.
 - `pane get ID`, `pane rename ID LABEL`, `pane close ID`.
+- `tab create --workspace ID --cwd PATH --label LABEL` with repeated
+  `--env` and `--focus` or `--no-focus`. Returns `result.root_pane` (and
+  `result.tab`) so overflow-tab dispatch can read the new pane id.
 - `agent start NAME --kind KIND --pane ID [--timeout MS] -- NATIVE_ARGS`.
 - `agent rename TARGET NAME`, including command-routed pane targets.
 - `agent get NAME`, `agent prompt NAME TEXT [--wait] [--timeout MS]`.
+- `agent wait NAME [--until STATE ...] [--timeout MS]` returns the agent
+  when its current status is already in `--until` (or `--until` is
+  omitted); otherwise it fails immediately rather than blocking.
 - `agent read NAME` and `pane read ID`, with `--source` and `--lines`.
 - `pane run ID SCRIPT` acknowledges the command without executing it; a
   seat-command wrapper script (anything after the script's `&& ` besides
@@ -65,16 +77,21 @@ Supported commands:
   renamed.
 - `plugin config-dir ID` returns a synthetic config-dir path for the named
   plugin id; state-free and read-only, the one `plugin` subcommand
-  `doctor::run`'s herdr-reachable check shells out to. No other `plugin`
-  action is implemented.
+  `doctor::run`'s herdr-reachable check shells out to.
+- `plugin pane open --plugin ID --entrypoint NAME [--workspace ID]` with
+  `--focus` or `--no-focus` splits a pane in the target workspace (down)
+  and returns `result.pane`.
 - `--version` returns the capture version, `herdr 0.9.3`.
 
-Lists preserve the captured JSON envelopes; split/start/get/prompt replies
-use `result.pane` or `result.agent` and a corresponding result type.
+Lists preserve the captured JSON envelopes; split/start/get/prompt/layout/
+resize/tab-create replies use `result.pane`, `result.agent`, `result.layout`,
+`result.resize`, or `result.root_pane` and a corresponding result type.
 The fake allocates unique pane IDs, starts agents idle, and completes prompts
 immediately with advancing `state_change_seq` and `completion_seq`. Closing
-a pane removes its agent and read text and updates pane counts. Read replies
-are plain text. Failures return exit 1 with a JSON error on stderr.
+a pane removes its agent and read text and updates pane counts. Each tab
+keeps a binary split tree so layout and resize stay consistent with split
+and close. Read replies are plain text. Failures return exit 1 with a JSON
+error on stderr.
 
 A prompt naming an existing `brief.md` in backticks (including paths with
 spaces), or as a whitespace-delimited path, writes a nonempty `result.md`

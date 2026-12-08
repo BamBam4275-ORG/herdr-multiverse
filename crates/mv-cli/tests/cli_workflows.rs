@@ -983,7 +983,7 @@ fn wait_for_seat_picks_up_a_capped_seat_that_frees_mid_wait() {
 }
 
 /// Card `20261123-b-a80bc1`: a fleet `workers` reads as full — one working
-/// lane, one `done-unrecorded` lane, and one live worker pane no task
+/// lane, one settled `done-unrecorded` lane, and two live worker panes no task
 /// history accounts for, at `max_concurrent = 3` — must refuse a dispatch,
 /// and a `--wait-for-seat` dispatch must wait on it rather than start.
 /// Planning's Herdr-free count sees only 2/3 (the untracked pane has no
@@ -991,7 +991,7 @@ fn wait_for_seat_picks_up_a_capped_seat_that_frees_mid_wait() {
 /// exit 1, the code an admission refusal has always had. Revert check:
 /// restore the conservative first pass (no `agent list` unless it already
 /// refuses) in `recheck_admission`, and dispatch counts 2/3 and starts a
-/// fourth lane.
+/// fourth unsettled lane.
 fn full_fleet_with_done_unrecorded_and_untracked_rows(sandbox: &Sandbox) {
     set_max_concurrent(sandbox, 3);
     let working = lane_name("sandbox", "scou");
@@ -1015,6 +1015,8 @@ fn full_fleet_with_done_unrecorded_and_untracked_rows(sandbox: &Sandbox) {
     }
     let pane_id = split_pane(sandbox);
     sandbox.herdr(&["agent", "rename", &pane_id, &untracked]);
+    let pane_id = split_pane(sandbox);
+    sandbox.herdr(&["agent", "rename", &pane_id, &format!("{untracked}-2")]);
     fs::create_dir_all(
         sandbox
             .project
@@ -1692,7 +1694,7 @@ fn backlog_retitle_updates_list_records_annotation_and_survives_log_replay() {
     let added = sandbox.cli(&[
         "backlog",
         "add",
-        "FOR MIKE: decide rollout strategy",
+        "FOR OPERATOR: decide rollout strategy",
         "--why",
         "Decided hours ago; card is open, not asked",
     ]);
@@ -1722,7 +1724,7 @@ fn backlog_retitle_updates_list_records_annotation_and_survives_log_replay() {
         list_out.contains("Rollout: use staged canary"),
         "{list_out}"
     );
-    assert!(!list_out.contains("FOR MIKE:"), "{list_out}");
+    assert!(!list_out.contains("FOR OPERATOR:"), "{list_out}");
 
     // `backlog show` displays the new title and lists the old title as an annotation.
     let shown = sandbox.cli(&["backlog", "show", id]);
@@ -1733,7 +1735,7 @@ fn backlog_retitle_updates_list_records_annotation_and_survives_log_replay() {
         "{show_out}"
     );
     assert!(
-        show_out.contains("retitled from: FOR MIKE: decide rollout strategy"),
+        show_out.contains("retitled from: FOR OPERATOR: decide rollout strategy"),
         "{show_out}"
     );
 
@@ -1748,7 +1750,7 @@ fn backlog_retitle_updates_list_records_annotation_and_survives_log_replay() {
     assert_eq!(replayed_items[0].annotations.len(), 1);
     assert_eq!(
         replayed_items[0].annotations[0].note,
-        "retitled from: FOR MIKE: decide rollout strategy"
+        "retitled from: FOR OPERATOR: decide rollout strategy"
     );
 
     let shown_after_replay = sandbox.cli(&["backlog", "show", id]);
@@ -2018,9 +2020,14 @@ fn activity_send_refuses_rather_than_guess_among_several_open_asks() {
         );
     }
     let output = sandbox.cli(&["activity", "send", "recipient", "a plain status update"]);
-    let code = output.status.code().unwrap_or(-1);
-    assert_ne!(code, 0, "must not exit 0 having sent nothing: {output:?}");
+    // Exit 3, not 0 having sent nothing: which ask to answer is a question
+    // for the human (`Failure::ItemLookup`).
+    assert_code(&output, 3);
     let diagnostic = stderr(&output);
+    assert!(
+        diagnostic.starts_with("recipient has multiple open asks from you (#1: "),
+        "{diagnostic}"
+    );
     assert!(
         diagnostic.contains("multiverse activity reply"),
         "refusal must name `multiverse activity reply <seq>`: {diagnostic}"
@@ -2234,12 +2241,15 @@ fn activity_reply_refuses_a_relay_the_askers_own_pair_does_not_permit() {
         &sandbox.recipient,
         &["activity", "reply", "sandbox#1", "seat-a"],
     );
-    let code = qualified.status.code().unwrap_or(-1);
-    assert_ne!(
-        code, 0,
-        "recipient -> sandbox is not permitted; the relay must be refused: {qualified:?}"
-    );
+    // recipient -> sandbox is not permitted, so the relay is refused with
+    // the same needs-config exit (3) every other `[activity.pairs]` refusal
+    // returns.
+    assert_code(&qualified, 3);
     let diagnostic = stderr(&qualified);
+    assert!(
+        diagnostic.starts_with("\"recipient\" may not relay a reply into \"sandbox\"'s log"),
+        "{diagnostic}"
+    );
     assert!(
         diagnostic.contains("recipient") && diagnostic.contains("sandbox"),
         "{diagnostic}"
@@ -2281,14 +2291,14 @@ fn activity_reply_refuses_project_hash_seq_for_an_uninvolved_caller() {
         &sandbox.recipient,
         &["activity", "reply", "sandbox#1", "seat-a"],
     );
-    let code = output.status.code().unwrap_or(-1);
-    assert_ne!(
-        code, 0,
-        "an uninvolved project must not reply on another's behalf: {output:?}"
-    );
+    // An uninvolved project must not reply on another's behalf: an
+    // authorization refusal (`Failure::Operation`, exit 1).
+    assert_code(&output, 1);
     let diagnostic = stderr(&output);
     assert!(
-        diagnostic.contains("cannot act on sandbox#1"),
+        diagnostic.starts_with(
+            "\"recipient\" cannot act on sandbox#1: that ask is multiverse -> sandbox"
+        ),
         "{diagnostic}"
     );
 }
@@ -2381,10 +2391,13 @@ fn activity_reply_refuses_sender_hash_seq_for_a_project_the_ask_never_reached() 
         &sandbox.recipient,
         &["activity", "reply", "multiverse#1", "seat-a"],
     );
-    let code = output.status.code().unwrap_or(-1);
-    assert_ne!(
-        code, 0,
-        "a project the ask never reached must not be able to answer it: {output:?}"
+    // The hub's own log holds no ask #1 (asks live in their recipient's
+    // log), so the qualified lookup misses: exit 3, `AskNotFound`'s text.
+    assert_code(&output, 3);
+    let diagnostic = stderr(&output);
+    assert!(
+        diagnostic.starts_with("no ask #1 found in this project's own routing log"),
+        "{diagnostic}"
     );
     assert!(
         !sandbox.recipient.join(".multiverse/routing.log").exists(),
@@ -2398,6 +2411,142 @@ fn activity_reply_refuses_sender_hash_seq_for_a_project_the_ask_never_reached() 
     assert!(
         !holder_log.contains("event=close"),
         "the real holder's ask must remain open: {holder_log}"
+    );
+}
+
+/// Backlog `20261206-b-696f73`: `activity send`'s own refusals each exit
+/// with an exact code — 1 for a usage/operational refusal of `--re`, 3 for a
+/// lookup or an `[activity.pairs]` question — and write nothing.
+#[test]
+fn activity_send_refusals_exit_with_their_exact_codes() {
+    let sandbox = Sandbox::new();
+    for (args, code, prefix) in [
+        (
+            vec!["activity", "send", "recipient", "hi", "--re", "1", "--ask"],
+            1,
+            "--re cannot be combined with --ask or --not-a-reply.",
+        ),
+        (
+            vec!["activity", "send", "recipient", "hi", "--re", "sandbox#1"],
+            1,
+            "--re sandbox#1 does not name an ask from recipient.",
+        ),
+        (
+            vec!["activity", "send", "recipient", "hi", "--re", "7"],
+            1,
+            "no open ask #7 from recipient is available to answer.",
+        ),
+        (
+            vec!["activity", "send", "recipient", "hi", "--re", "x#"],
+            3,
+            "\"x#\" is not a SEQ or Project#SEQ",
+        ),
+        (
+            vec!["activity", "send", "ghost", "hi"],
+            3,
+            "unknown project \"ghost\"",
+        ),
+    ] {
+        let output = sandbox.cli(&args);
+        assert_code(&output, code);
+        let diagnostic = stderr(&output);
+        assert!(diagnostic.starts_with(prefix), "{args:?}: {diagnostic}");
+    }
+
+    // Revoke `sandbox -> recipient` (the hub project is implicitly paired
+    // with everyone, so it cannot stand in for an unpaired recipient).
+    let config_path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let config = config.replace("sandbox = [\"recipient\"]", "sandbox = []");
+    fs::write(&config_path, &config).unwrap();
+    let output = sandbox.cli(&["activity", "send", "recipient", "hi"]);
+    assert_code(&output, 3);
+    let diagnostic = stderr(&output);
+    assert!(
+        diagnostic.starts_with(
+            "sending from \"sandbox\" to \"recipient\" is not permitted by [activity.pairs]"
+        ),
+        "{diagnostic}"
+    );
+
+    for root in [&sandbox.project, &sandbox.recipient] {
+        assert!(
+            !root.join(".multiverse/routing.log").exists(),
+            "a refused send must write no log: {}",
+            root.display()
+        );
+    }
+}
+
+/// `activity show`/`close`'s lookups exit 3 with their own leading text.
+#[test]
+fn activity_show_and_close_lookups_exit_three() {
+    let sandbox = Sandbox::new();
+    for (args, prefix) in [
+        (
+            vec!["activity", "show", "9"],
+            "no message #9 found in sandbox's log",
+        ),
+        (
+            vec!["activity", "show", "ghost#1"],
+            "unknown project \"ghost\"",
+        ),
+        (
+            vec!["activity", "close", "9", "--reason", "withdrawn"],
+            "no ask #9 in sandbox's log; nothing to reply to or close",
+        ),
+        (
+            vec!["activity", "close", "recipient#9", "--reason", "withdrawn"],
+            "no ask #9 in recipient's log; nothing to reply to or close",
+        ),
+        (
+            vec!["activity", "reply", "9", "an answer"],
+            "no ask #9 in sandbox's log; nothing to reply to or close",
+        ),
+    ] {
+        let output = sandbox.cli(&args);
+        assert_code(&output, 3);
+        let diagnostic = stderr(&output);
+        assert!(diagnostic.starts_with(prefix), "{args:?}: {diagnostic}");
+    }
+}
+
+/// `activity nudge` refuses before reaching Herdr: a halted fleet is an
+/// operational refusal (1); a non-hub caller or an unknown project is a
+/// config question (3, `config error:` prefix).
+#[test]
+fn activity_nudge_refusals_exit_with_their_exact_codes() {
+    let sandbox = Sandbox::new();
+    let hub = enable_hub_project(&sandbox);
+
+    let output = sandbox.cli(&["activity", "nudge"]);
+    assert_code(&output, 3);
+    let diagnostic = stderr(&output);
+    assert!(
+        diagnostic
+            .starts_with("config error: only multiverse may nudge; caller project was \"sandbox\""),
+        "{diagnostic}"
+    );
+
+    let output = sandbox.cli_in(&hub, &["activity", "nudge", "ghost"]);
+    assert_code(&output, 3);
+    let diagnostic = stderr(&output);
+    assert!(
+        diagnostic.starts_with("config error: no such project: ghost; configured: "),
+        "{diagnostic}"
+    );
+
+    fs::write(
+        sandbox.root.join("runtime/halt"),
+        "{\"reason\": \"exit-code test\", \"since\": \"2026-12-01T00:00:00+00:00\"}\n",
+    )
+    .unwrap();
+    let output = sandbox.cli_in(&hub, &["activity", "nudge"]);
+    assert_code(&output, 1);
+    let diagnostic = stderr(&output);
+    assert!(
+        diagnostic.starts_with("activity nudge refused: "),
+        "{diagnostic}"
     );
 }
 
@@ -3373,12 +3522,9 @@ path = '{project}'
             && line.ends_with(" · weekly limit")),
         "{text}"
     );
-    let stored = mv_state::gauge::load(&sandbox.root.join("runtime"));
-    assert_eq!(stored["claude:seat"].percent_left, Some(58.0));
-    assert_eq!(stored["claude:seat"].percent_left_secondary, Some(87.5));
-    assert_eq!(
-        stored["claude:seat"].resets_at.as_deref(),
-        Some(mv_core::time::format_seconds_utc(resets_at).as_str())
+    assert!(
+        !sandbox.root.join("runtime/gauge-state.json").exists(),
+        "accounts usage must never write gauge-state.json"
     );
 
     let listing = sandbox.cli(&["accounts"]);
@@ -3387,6 +3533,10 @@ path = '{project}'
         stdout(&listing).contains("weekly limit: 58% left"),
         "{}",
         stdout(&listing)
+    );
+    assert!(
+        !sandbox.root.join("runtime/gauge-state.json").exists(),
+        "accounts must never write gauge-state.json"
     );
 
     let uninstall = sandbox.cli(&["accounts", "statusline", "--uninstall", "claude-seat"]);

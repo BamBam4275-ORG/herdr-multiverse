@@ -63,8 +63,8 @@
 //! send_message`) and ntfy push ([`push_picker_ntfy`], reusing
 //! `commands::notify`'s own `push_with_token` / `resolve_topic` /
 //! `resolve_token`), gated on the
-//! `_mike_is_idle` presence check (`cli.py:11093-11108`, one-minute
-//! threshold — [`PICKER_MIKE_IDLE_AFTER_SECONDS`], reusing
+//! operator-idle presence check (`cli.py:11093-11108`, one-minute
+//! threshold — [`PICKER_OPERATOR_IDLE_AFTER_SECONDS`], reusing
 //! `commands::presence`'s own HID idle probe) that decides whether either
 //! ever fires. `apply` (`!dry_run`) now reaches all the way down: a
 //! `--dry-run` sweep still reads the pane and reports what the episode
@@ -158,8 +158,8 @@ use mv_engine::fleet_start::FleetState;
 use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::AgentState;
 use mv_engine::runner::{
-    attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason, Heartbeat,
-    Herdr, ProcessHerdr, RunnerError, Timing,
+    agent_snapshot, attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason,
+    Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing,
 };
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
@@ -174,12 +174,13 @@ use crate::exit::Failure;
 
 /// Adapted from Python's `SWEEP_TICK_PROMPT` (`cli.py:10926-10930`) — the one
 /// and only place this text is written, so a cold read of the pane can
-/// never mistake it for Mike's own words (see that constant's own doc
-/// comment for the 2026-10-20 incident this guards against). Unlike
-/// Python's frozen reference, this no longer names the seed file directly:
-/// a project's own seed may be at either name depending on when it was
-/// last written (see [`mv_engine::nexus_seed::existing_seed_path`]).
-const SWEEP_TICK_PROMPT: &str = "Hub cycle tick (hub nudge, not Mike): run one pass of your \
+/// never mistake it for the operator's own words (see that constant's own doc
+/// comment for the 2026-10-20 incident this guards against). Matches the
+/// `(hub nudge, not the human)` marker documented in `prompts/role-nexus.md`.
+/// Unlike Python's frozen reference, this no longer names the seed file
+/// directly: a project's own seed may be at either name depending on when it
+/// was last written (see [`mv_engine::nexus_seed::existing_seed_path`]).
+const SWEEP_TICK_PROMPT: &str = "Hub cycle tick (hub nudge, not the human): run one pass of your \
      seed's Every cycle (mail, reconcile, reclaim, board, backlog). Not a \
      recurring job.";
 
@@ -518,7 +519,7 @@ fn tick_outcome(
     timing: &Timing,
     now: OffsetDateTime,
 ) -> String {
-    if config.accounts.values().all(|account| !account.interactive) {
+    if config.nexus_account(&project.name).is_none() {
         return "skipped (no Nexus)".to_string();
     }
     let fleet = match FleetState::fetch(herdr, true) {
@@ -526,19 +527,21 @@ fn tick_outcome(
         Err(_) => return "skipped (herdr unreachable)".to_string(),
     };
     // Card `20261130-b-f39dae` slice 4: a quota resume may seat this
-    // Nexus on a backup account, so look on every seat, interactive first.
+    // Nexus on a backup account, so look on every seat, its own first.
     let short = project.short.as_deref().unwrap_or("");
     let Some((account, agent_name, live)) =
-        nexus_seat_order(config).into_iter().find_map(|account| {
-            mv_engine::fleet_start::find_orchestrator_agent(
-                &fleet,
-                &project.name,
-                path,
-                &account.short,
-                short,
-            )
-            .map(|(agent_name, live)| (account, agent_name, live))
-        })
+        nexus_seat_order(config, project)
+            .into_iter()
+            .find_map(|account| {
+                mv_engine::fleet_start::find_orchestrator_agent(
+                    &fleet,
+                    &project.name,
+                    path,
+                    &account.short,
+                    short,
+                )
+                .map(|(agent_name, live)| (account, agent_name, live))
+            })
     else {
         return "skipped (no Nexus)".to_string();
     };
@@ -595,7 +598,7 @@ fn tick_outcome(
 /// presence threshold — distinct from `commands::presence`'s own
 /// five-minute `PRESENCE_AWAY_AFTER_SECONDS`, which gates `multiverse
 /// presence`'s "away" verdict, not this alert.
-const PICKER_MIKE_IDLE_AFTER_SECONDS: f64 = 60.0;
+const PICKER_OPERATOR_IDLE_AFTER_SECONDS: f64 = 60.0;
 
 /// `notify.picker_alert`'s own message body, verbatim (`notify.py:1576-1581`).
 fn picker_alert_body(
@@ -728,7 +731,7 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
 /// Card `20261103-b-15d3ca`: the rest of Python's `_report_blocked_picker`
 /// (`cli.py:11174-11207`) — [`mv_state::notify_episodes::
 /// report_and_alert_picker_episode`]'s own hub activity post and ntfy push,
-/// plus the `_mike_is_idle` presence gate (`cli.py:11093-11108`) that
+/// plus the operator-idle presence gate (`cli.py:11093-11108`) that
 /// decides whether either ever fires. Reads `agent_name`'s own pane and
 /// opens/extends/closes its picker episode in the hub project's
 /// [`mv_state::notify_episodes`] table exactly as the prior port (card
@@ -742,7 +745,7 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
 ///
 /// `apply` is `!dry_run` at the one call site below — `_sweep_tick_
 /// orchestrator`'s own `apply` parameter, threaded through
-/// `_detect_and_report_picker`'s `mike_idle = idle() if apply ... else
+/// `_detect_and_report_picker`'s `operator_idle = idle() if apply ... else
 /// False` and into `picker_alert`'s/`close_picker_episode`'s own
 /// `dry_run=not apply`. A dry run still reads the pane and still computes
 /// what the episode table *would* say, but persists nothing and never
@@ -796,9 +799,9 @@ fn report_picker_text(
     };
     match parse_orchestrator_picker(text) {
         Some((question, options, recommended)) => {
-            let mike_idle = apply
+            let operator_idle = apply
                 && super::presence::hid_idle_seconds()
-                    .is_some_and(|seconds| seconds >= PICKER_MIKE_IDLE_AFTER_SECONDS);
+                    .is_some_and(|seconds| seconds >= PICKER_OPERATOR_IDLE_AFTER_SECONDS);
             let body = picker_alert_body(&project.name, &question, &options, &recommended);
             let key = mv_state::notify_episodes::picker_key(&project.name, &question);
             mv_state::notify_episodes::report_and_alert_picker_episode(
@@ -807,7 +810,7 @@ fn report_picker_text(
                 &question,
                 now,
                 apply,
-                mike_idle,
+                operator_idle,
                 || post_picker_activity(config, hub_path, &project.name, &key, &body),
                 || push_picker_ntfy(config, &project.name, &key, &body),
             );
@@ -1090,9 +1093,11 @@ fn tick_gauge(
 ) -> Option<(String, mv_engine::limits::Gauge)> {
     // Card `20261130-b-f39dae` slice 4: the Nexus may sit on a backup
     // seat after a quota resume; read whichever seat holds it.
-    let seats: Vec<&Account> = nexus_seat_order(config)
+    let seats: Vec<&Account> = nexus_seat_order(config, project)
         .into_iter()
-        .filter(|account| mv_engine::limits::has_gauge_reader(&account.kind))
+        .filter(|account| {
+            account.usage.is_none() && mv_engine::limits::has_gauge_reader(&account.kind)
+        })
         .collect();
     if seats.is_empty() {
         return None;
@@ -1372,8 +1377,14 @@ pub(crate) fn redeliver_cleared_trust_dialogs(
             });
             continue;
         }
+        // Card `20261207-b-c5c711`: confirm against the agent's sequence
+        // right now, not zero — an old nonzero sequence must never read as
+        // this brief landing. An unreadable agent is left for a later pass.
+        let Some((_, baseline_seq)) = agent_snapshot(herdr, agent, pane) else {
+            continue;
+        };
         let prompt = dispatch_brief_prompt(&brief);
-        if let Ok(()) = deliver_prompt_to(herdr, agent, pane, &prompt, kind, 0, timing) {
+        if let Ok(()) = deliver_prompt_to(herdr, agent, pane, &prompt, kind, baseline_seq, timing) {
             let when = mv_core::time::now_stamp();
             let line = format!("{when}\tevent=started\ttask={}\tpane={pane}", task.task_id);
             let _ = mv_state::log::ProjectLog::new(root).append(&line);
@@ -1529,7 +1540,7 @@ const QUOTA_REARM_COOLDOWN: time::Duration = time::Duration::minutes(60);
 const QUOTA_WEEKLY_LABEL: &str = "weekly limit";
 
 /// The five-hour window's label. At or above the threshold it notifies,
-/// never parks (Mike's decision 3 on card `20261130-b-f39dae`).
+/// never parks (operator decision 3 on card `20261130-b-f39dae`).
 const QUOTA_SESSION_LABEL: &str = "session limit";
 
 /// One fresh gauge window, as percent used.
@@ -1607,7 +1618,7 @@ fn fold_claude_sidecars(config: &Config, state_dir: &Path, gauges: &mut GaugeMap
     let mut pools: Vec<&str> = config
         .accounts
         .values()
-        .filter(|account| account.kind == "claude")
+        .filter(|account| account.usage.is_none() && account.kind == "claude")
         .map(|account| account.pool.as_str())
         .collect();
     pools.sort_unstable();
@@ -1640,7 +1651,9 @@ fn fold_grok_gauges(
     let mut grok_accounts: Vec<&Account> = config
         .accounts
         .values()
-        .filter(|account| account.kind == "grok" || account.vendor == "grok")
+        .filter(|account| {
+            account.usage.is_none() && (account.kind == "grok" || account.vendor == "grok")
+        })
         .collect();
     grok_accounts.sort_by(|a, b| a.name.cmp(&b.name));
     for account in grok_accounts {
@@ -1702,23 +1715,22 @@ fn quota_stub_passdown(pool: &str, resets_at: Option<&str>) -> String {
     )
 }
 
-/// Every account a project's Nexus may sit on, the interactive seat first
-/// (`start` puts it there; a quota resume may put it on any other). Empty
-/// without an interactive seat: then `start` launches no Nexus at all.
-fn nexus_seat_order(config: &Config) -> Vec<&Account> {
-    let mut seats: Vec<&Account> = config
-        .accounts
-        .values()
-        .filter(|account| account.interactive)
-        .collect();
-    if !seats.is_empty() {
-        seats.extend(
-            config
-                .accounts
-                .values()
-                .filter(|account| !account.interactive),
-        );
-    }
+/// Every account `project`'s Nexus may sit on, its own Nexus seat first
+/// ([`Config::nexus_account`]: the `seat` pin, else the interactive seat;
+/// `start` puts it there, a quota resume of an unpinned project may put it
+/// on any other). Empty without a Nexus seat: then `start` launches no
+/// Nexus at all.
+fn nexus_seat_order<'a>(config: &'a Config, project: &Project) -> Vec<&'a Account> {
+    let Some(home) = config.nexus_account(&project.name) else {
+        return Vec::new();
+    };
+    let mut seats = vec![home];
+    seats.extend(
+        config
+            .accounts
+            .values()
+            .filter(|account| account.name != home.name),
+    );
     seats
 }
 
@@ -1743,7 +1755,7 @@ fn listed_nexus_seat<'a>(
     config: &'a Config,
     live: &[LiveAgentStatus],
 ) -> Option<&'a Account> {
-    for account in nexus_seat_order(config) {
+    for account in nexus_seat_order(config, project) {
         for name in nexus_names(project, account) {
             let matches = live
                 .iter()
@@ -1760,7 +1772,7 @@ fn listed_nexus_seat<'a>(
 /// Whether `path`'s Nexus is idle or done in the sweep's own listing — the
 /// only state a pending park re-delivers its wrap prompt into.
 fn nexus_ready(project: &Project, config: &Config, live: &[LiveAgentStatus]) -> bool {
-    nexus_seat_order(config)
+    nexus_seat_order(config, project)
         .into_iter()
         .flat_map(|account| nexus_names(project, account))
         .find_map(|name| {
@@ -1887,12 +1899,14 @@ fn rearm_hold(
 
 /// Why `account` cannot take a resumed Nexus now, or `None` when it can:
 /// unavailable, a FENCED or half-open pool breaker, no free `nexus_slots`
-/// (the interactive seat hosts every Nexus by design, so it has no slot
-/// count), or — with `gauge` — a fresh weekly reading at the threshold. A
+/// (a project's own Nexus seat — `home`: its `seat` pin, else the
+/// interactive seat — hosts that Nexus by design, so it has no slot count
+/// there), or — with `gauge` — a fresh weekly reading at the threshold. A
 /// missing or stale gauge does not disqualify a seat.
 #[allow(clippy::too_many_arguments)]
 fn seat_unfit(
     account: &Account,
+    home: bool,
     config: &Config,
     state_dir: &Path,
     gauges: &GaugeMap,
@@ -1922,7 +1936,7 @@ fn seat_unfit(
     if status.open {
         return Some("FENCED".to_string());
     }
-    if !account.interactive {
+    if !home {
         let open = live_nexus_count(account, config, live)
             + taken.get(&account.name).copied().unwrap_or(0);
         if open >= account.nexus_slots {
@@ -2085,9 +2099,7 @@ fn quota_pass(
     now: OffsetDateTime,
 ) -> QuotaPass {
     let mut pass = QuotaPass::default();
-    let Some(interactive) = config.accounts.values().find(|account| account.interactive) else {
-        return pass;
-    };
+    let interactive = config.accounts.values().find(|account| account.interactive);
     let threshold = f64::from(config.quota_wrap_percent_used);
     let over = |pool: &str, label: &str| {
         gauges
@@ -2098,12 +2110,18 @@ fn quota_pass(
 
     // The interactive pool is always reported; any other pool only once a
     // live Nexus sits on it.
-    let mut pools: Vec<String> = vec![interactive.pool.clone()];
+    let mut pools: Vec<String> = interactive.map(|a| a.pool.clone()).into_iter().collect();
     let mut parked: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut resume = ResumeState::default();
     for project in projects {
         let Some(path) = project_path(project) else {
+            continue;
+        };
+        // Card `20261207-b-be6aa4`: the seat `start` puts this project's
+        // Nexus on — its `seat` pin, else the interactive seat. Without
+        // one, `start` opens no Nexus, so there is nothing to park.
+        let Some(home) = config.nexus_account(&project.name) else {
             continue;
         };
         let seat = listed_nexus_seat(project, config, live);
@@ -2119,7 +2137,7 @@ fn quota_pass(
             Some("quota-wrapped") => {
                 let park = record
                     .clone()
-                    .unwrap_or_else(|| QuotaPark::legacy(path, interactive, gauges, now));
+                    .unwrap_or_else(|| QuotaPark::legacy(path, home, gauges, now));
                 resume
                     .parks
                     .insert(project.name.clone(), (path.to_path_buf(), record, park));
@@ -2138,8 +2156,8 @@ fn quota_pass(
             Some("quota-pending") => {
                 let pool = record
                     .as_ref()
-                    .map_or(interactive.pool.as_str(), |park| park.pool.as_str());
-                let wrap_seat = seat.unwrap_or(interactive);
+                    .map_or(home.pool.as_str(), |park| park.pool.as_str());
+                let wrap_seat = seat.unwrap_or(home);
                 quota_pending(
                     project,
                     path,
@@ -2380,17 +2398,31 @@ fn quota_wrapped(
         prefix = format!("{message}; ");
     }
 
+    // Card `20261207-b-85af59`: an `autostart = false` project with no live
+    // Nexus (already closed, or closed just now after wrapping) must never
+    // be auto-resumed onto any seat — home or `quota_backup_accounts`.
+    if !project.autostart {
+        resume.parks.remove(&project.name);
+        return if prefix.is_empty() {
+            "quota parked (skipped \u{2014} autostart = false)".to_string()
+        } else {
+            format!("{prefix}skipped \u{2014} autostart = false")
+        };
+    }
+
     let state_dir = state_dir_from_config(&config.source_path);
     let threshold = f64::from(config.quota_wrap_percent_used);
-    let mut candidates: Vec<&Account> = config
-        .accounts
-        .values()
-        .filter(|account| account.interactive)
-        .collect();
-    for name in &config.quota_backup_accounts {
-        if let Some(account) = config.accounts.get(name) {
-            if !candidates.iter().any(|seen| seen.name == account.name) {
-                candidates.push(account);
+    // Card `20261207-b-be6aa4`: the project's own Nexus seat first — its
+    // `seat` pin, else the interactive seat. A pinned project never resumes
+    // on a backup seat: it waits for the reset on its pin.
+    let home = config.nexus_account(&project.name);
+    let mut candidates: Vec<&Account> = home.into_iter().collect();
+    if config.placement(&project.name).seat.is_none() {
+        for name in &config.quota_backup_accounts {
+            if let Some(account) = config.accounts.get(name) {
+                if !candidates.iter().any(|seen| seen.name == account.name) {
+                    candidates.push(account);
+                }
             }
         }
     }
@@ -2398,8 +2430,10 @@ fn quota_wrapped(
     let mut skipped: Vec<String> = Vec::new();
     for account in candidates {
         let parked_pool = account.pool == park.pool;
+        let is_home = home.is_some_and(|home| home.name == account.name);
         if let Some(why) = seat_unfit(
             account,
+            is_home,
             config,
             &state_dir,
             gauges,
@@ -2628,14 +2662,17 @@ fn run_with(
     // projects this pass actually sweeps (mirrors `open_ask_messages`'s
     // `all_projects` — a reply lands in the *asker's* own log, which can
     // be any configured project, not only the one currently being swept).
-    let all_project_roots: Vec<(String, PathBuf)> = config
+    let all_project_roots: Vec<(String, PathBuf, Vec<String>)> = config
         .projects
         .values()
-        .filter_map(|p| project_path(p).map(|path| (p.name.clone(), path.to_path_buf())))
+        .filter_map(|p| {
+            project_path(p)
+                .map(|path| (p.name.clone(), path.to_path_buf(), p.previous_names.clone()))
+        })
         .collect();
     // One pass over every routing.log for unlinked-reply detection, not
     // one per holder × peer × open ask.
-    let mail_index = mv_state::activity::MailIndex::load(&all_project_roots);
+    let mail_index = mv_state::activity::MailIndex::load_with_aliases(&all_project_roots);
 
     // Python takes one `process_cwd_snapshot()` before the per-project
     // loop (`cli.py:12657`) and reuses it; tests inject a snapshot so the
@@ -2928,8 +2965,11 @@ fn run_with(
                 let matched = if dry_run {
                     matched
                 } else {
-                    let holder_log =
-                        mv_state::activity::ProjectLog::open(project.name.as_str(), path);
+                    let holder_log = mv_state::activity::ProjectLog::open_with_aliases(
+                        project.name.as_str(),
+                        &project.previous_names,
+                        path,
+                    );
                     close_still_open_unlinked_replies(&holder_log, matched)
                 };
                 if !matched.is_empty() {
@@ -3036,7 +3076,7 @@ fn run_with(
         let mut accounts: Vec<&mv_config::load::Account> = config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         for account in accounts {
-            if probed_pools.contains(account.pool.as_str()) {
+            if account.usage.is_some() || probed_pools.contains(account.pool.as_str()) {
                 continue;
             }
             if mv_engine::limits::sweep_tick_codex_probe(
@@ -3058,6 +3098,13 @@ fn run_with(
     // each pane banner below, so `--dry-run` plans from the same reading a
     // real tick would have stored.
     let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
+    if tick && !dry_run && !read_only {
+        mv_engine::usage::refresh_configured_usage_providers(
+            config.accounts.values(),
+            &state_dir,
+            now,
+        );
+    }
     let quota_tick = tick && !halted && !read_only;
     let mut gauges = if quota_tick {
         mv_state::gauge::load(&state_dir)
@@ -5972,7 +6019,12 @@ vendor = "grok"
             herdr.prompts,
             vec![(
                 "w1:p1".to_string(),
-                mv_engine::sweep_nudges::RUNTIME_CAP_PROMPT.to_string()
+                format!(
+                    "{} Write findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
+                    mv_engine::sweep_nudges::RUNTIME_CAP_PROMPT,
+                    project_root.join(".multiverse/tasks/20250101-fixer-aaaaaa/result.md").display(),
+                    project_root.join(".multiverse/tasks/20250101-fixer-aaaaaa/status").display(),
+                )
             )]
         );
         assert!(mv_state::nudge_memory::runtime_cap_already_sent(

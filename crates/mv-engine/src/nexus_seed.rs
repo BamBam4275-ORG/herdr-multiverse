@@ -338,7 +338,13 @@ pub fn capture_upgrade_recovery(
         ));
     }
     fs::create_dir_all(&history)?;
-    let log = mv_state::activity::ProjectLog::open(&snapshot.name, repository);
+    // Alias-aware like every other history reader: pre-rename mail and asks
+    // stay under the old name in the append-only log.
+    let log = mv_state::activity::ProjectLog::open_with_aliases(
+        &snapshot.name,
+        &snapshot.previous_names,
+        repository,
+    );
     let (asks, mail) =
         mv_state::activity::snapshot_upgrade_activity(&log).map_err(io::Error::other)?;
     for ask in asks {
@@ -437,7 +443,11 @@ fn upgrade_recovery_block(repository: &Path) -> String {
     } else {
         "Production recovery: leave production stacks running; do not execute production startup or stop commands from PASSDOWN. No verified opted-in stop was recorded.\n\n"
     };
-    let log = mv_state::activity::ProjectLog::open(&snapshot.name, repository);
+    let log = mv_state::activity::ProjectLog::open_with_aliases(
+        &snapshot.name,
+        &snapshot.previous_names,
+        repository,
+    );
     let messages = match mv_state::activity::replay_upgrade_activity(
         &log,
         &snapshot.pending_asks,
@@ -985,38 +995,62 @@ pub fn backup_if_edited(path: &Path) -> io::Result<Option<PathBuf>> {
     unreachable!("backup suffix space exhausted")
 }
 
-/// Shared by every seed writer: back up a hand-edited file, create the
-/// parent dir at 0700, then write the rendered text at 0600. Also migrates
-/// a legacy sibling onto `path` ([`migrate_legacy_sibling`]), so every
-/// writer gets that behavior for free. Returns whichever backup path (new
-/// file's hand edit, or migrated legacy's) the command layer should report
-/// to the operator; a write that triggers both keeps the new file's.
+fn seed_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn refuse_seed_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing a symlink at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Shared by every seed writer: under the seed's advisory lock, back up a
+/// hand-edited file, create the parent dir at 0700, atomically replace the
+/// rendered text at 0600 via [`mv_core::atomic::write_atomic`], and migrate
+/// any legacy sibling onto `path` ([`migrate_legacy_sibling`]), so every
+/// writer gets that behavior for free and concurrent readers never observe an
+/// empty or truncated seed. Returns whichever backup path (new file's hand
+/// edit, or migrated legacy's) the command layer should report to the
+/// operator; a write that triggers both keeps the new file's.
 fn write_rendered_seed(path: &Path, rendered: &str) -> io::Result<Option<PathBuf>> {
-    let backup = backup_if_edited(path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let target = if path.parent().is_some_and(|p| p.as_os_str().is_empty()) {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        refuse_seed_symlink(parent)?;
         fs::create_dir_all(parent)?;
+        refuse_seed_symlink(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(rendered.as_bytes())?;
-    file.sync_all()?;
-    let legacy_backup = migrate_legacy_sibling(path)?;
+    refuse_seed_symlink(&target)?;
+    let lock_path = seed_lock_path(&target);
+    refuse_seed_symlink(&lock_path)?;
+    let _lock =
+        mv_core::lock::acquire_default(&lock_path, "nexus-seed").map_err(|error| match error {
+            mv_core::lock::LockError::Timeout(timeout) => {
+                io::Error::new(io::ErrorKind::TimedOut, timeout.to_string())
+            }
+            mv_core::lock::LockError::Io(io_err) => io_err,
+        })?;
+    refuse_seed_symlink(&target)?;
+    let backup = backup_if_edited(&target)?;
+    mv_core::atomic::write_atomic(&target, rendered.as_bytes())?;
+    let legacy_backup = migrate_legacy_sibling(&target)?;
     Ok(backup.or(legacy_backup))
 }
 
@@ -1282,6 +1316,7 @@ mod tests {
         .unwrap();
         let mut snapshot = ProjectSnapshot {
             name: HUB_PROJECT_NAME.into(),
+            previous_names: vec![],
             path: dir.0.to_string_lossy().into_owned(),
             hub: true,
             was_open: true,
@@ -1367,6 +1402,92 @@ mod tests {
         assert!(upgrade_recovery_block(&dir.0).contains("Keep the halt set"));
         fs::write(dir.0.join(PASSDOWN_STATE_FILE), "up\n").unwrap();
         assert!(upgrade_recovery_block(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn upgrade_recovery_survives_a_rename_during_the_upgrade() {
+        use mv_state::lifecycle::{PassdownRef, PassdownState, ProdStopState, ProjectSnapshot};
+        let dir = TempDir::new();
+        // Pre-rename history, addressed to the old name `alpha` in the
+        // append-only log: one unread message and one open ask.
+        let old_log = mv_state::activity::ProjectLog::open("alpha", &dir.0);
+        for (id, from, body, ask) in [
+            ("mail", HUB_PROJECT_NAME, "Pre-rename unread mail", false),
+            ("ask", "gamma", "Pre-rename open ask", true),
+        ] {
+            mv_state::activity::send_message(
+                &old_log,
+                id,
+                from,
+                "alpha",
+                body,
+                ask,
+                None,
+                true,
+                &str::to_string,
+            )
+            .unwrap();
+        }
+        let fresh = |name: &str, previous_names: Vec<String>| ProjectSnapshot {
+            name: name.into(),
+            previous_names,
+            path: dir.0.to_string_lossy().into_owned(),
+            hub: false,
+            was_open: true,
+            close_order: 10,
+            next_steps: vec![],
+            passdown: PassdownRef {
+                state: PassdownState::Pending,
+                path: PASSDOWN_FILE.into(),
+            },
+            restart_notes: vec![],
+            pending_asks: vec![],
+            pending_mail: None,
+            prod_stop: ProdStopState::default(),
+            failure: None,
+            rescue_reports: vec![],
+            rescue_conflicts: vec![],
+        };
+        fs::write(dir.0.join(PASSDOWN_FILE), "## NEXT UP\nResume\n").unwrap();
+        fs::write(dir.0.join(PASSDOWN_STATE_FILE), "wrapped\n").unwrap();
+
+        // (a) Prep captured under `alpha`, then the project was renamed to
+        // `beta` (as `projects rename` rewrites the manifest and sidecar),
+        // then prep retried the capture and the seed replays.
+        let mut renamed = fresh("alpha", vec![]);
+        capture_upgrade_recovery(&dir.0, &mut renamed).unwrap();
+        assert_eq!(renamed.pending_asks.len(), 1);
+        assert!(mv_state::lifecycle::rename_project_in_snapshot(
+            &mut renamed,
+            "alpha",
+            "beta",
+            None
+        ));
+        persist_upgrade_recovery(&dir.0, &renamed).unwrap();
+        capture_upgrade_recovery(&dir.0, &mut renamed).unwrap();
+        assert_eq!(renamed.pending_asks.len(), 1, "{:?}", renamed.pending_asks);
+        assert_eq!(renamed.pending_asks[0].holder, "beta");
+        assert_eq!(renamed.pending_asks[0].asker, "gamma");
+        let block = upgrade_recovery_block(&dir.0);
+        assert!(block.contains("Pre-rename unread mail"), "{block}");
+        assert_eq!(block.matches("Pre-rename open ask").count(), 1, "{block}");
+
+        // (b) Prep first captured after the rename, under the new name with
+        // its configured alias: pre-rename mail and the open ask attach.
+        let mut after = fresh("beta", vec!["alpha".into()]);
+        capture_upgrade_recovery(&dir.0, &mut after).unwrap();
+        assert_eq!(after.pending_asks.len(), 1, "{:?}", after.pending_asks);
+        assert_eq!(after.pending_mail.unwrap().high_water, 2);
+        let block = upgrade_recovery_block(&dir.0);
+        assert!(block.contains("Pre-rename unread mail"), "{block}");
+        assert!(block.contains("Pre-rename open ask"), "{block}");
+
+        // A legacy sidecar without `previous_names` still parses.
+        let legacy = fs::read_to_string(dir.0.join(UPGRADE_RECOVERY_FILE))
+            .unwrap()
+            .replace("\"previous_names\": [\n    \"alpha\"\n  ],\n  ", "");
+        assert!(!legacy.contains("previous_names"), "{legacy}");
+        serde_json::from_str::<ProjectSnapshot>(&legacy).unwrap();
     }
 
     #[test]
@@ -1619,7 +1740,7 @@ mod tests {
         let dir = TempDir::new();
         let card = backlog::add(
             &dir.0,
-            "HANDOFF 2026-10-09 for Mike's return",
+            "HANDOFF 2026-10-09 for the operator's return",
             "demo",
             "",
             None,
@@ -2215,5 +2336,146 @@ mod tests {
         let prompt = home_seed_prompt(&path, false);
         assert!(prompt.contains("PASSDOWN"));
         assert!(prompt.contains("BRING-UP"));
+    }
+
+    #[test]
+    fn write_seed_rewrite_is_never_observed_empty_or_partial_by_concurrent_reader() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = TempDir::new();
+        let path = seed_path(&dir.0);
+
+        let mut ctx_a = context(&dir.0);
+        ctx_a.max_concurrent = 4;
+        let mut ctx_b = context(&dir.0);
+        ctx_b.max_concurrent = 9;
+
+        let expected_a = render_seed(&ctx_a);
+        let expected_b = render_seed(&ctx_b);
+        assert_ne!(expected_a, expected_b);
+
+        write_seed(&path, &ctx_a).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let reader_path = path.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_barrier = Arc::clone(&barrier);
+        let exp_a = expected_a.clone();
+        let exp_b = expected_b.clone();
+        let reader = thread::spawn(move || {
+            let mut reads = 0usize;
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                let text = fs::read_to_string(&reader_path)
+                    .expect("seed must stay readable during atomic rewrite");
+                assert!(
+                    text == exp_a || text == exp_b,
+                    "observed empty or partial nexus.md during rewrite (len={})",
+                    text.len()
+                );
+                assert!(
+                    stored_digest(&text).is_some(),
+                    "nexus.md lost its digest marker during rewrite"
+                );
+                reads += 1;
+            }
+            reads
+        });
+
+        barrier.wait();
+        for i in 0..100 {
+            if i % 2 == 0 {
+                write_seed(&path, &ctx_b).unwrap();
+            } else {
+                write_seed(&path, &ctx_a).unwrap();
+            }
+        }
+        done.store(true, Ordering::Release);
+        let reads = reader.join().unwrap();
+        assert!(reads > 0, "reader thread must observe concurrent rewrites");
+
+        write_seed(&path, &ctx_b).unwrap();
+        assert_eq!(seed_is_stale(&path, &ctx_b).unwrap(), Some(false));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn write_seed_serializes_backup_and_rewrite_behind_lock_and_refuses_symlinks() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = TempDir::new();
+        let path = seed_path(&dir.0);
+        let ctx = context(&dir.0);
+        write_seed(&path, &ctx).unwrap();
+
+        let lock_path = seed_lock_path(&path);
+        let held = mv_core::lock::acquire_default(&lock_path, "test").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let writer_dir = dir.0.clone();
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let writer_ctx = context(&writer_dir);
+            tx.send(()).unwrap();
+            write_seed(&writer_path, &writer_ctx).unwrap()
+        });
+
+        rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !writer.is_finished(),
+            "write_seed must block while nexus.md lock is held"
+        );
+
+        let edited = format!(
+            "{}Human edit under lock.\n",
+            fs::read_to_string(&path).unwrap()
+        );
+        fs::write(&path, &edited).unwrap();
+        drop(held);
+
+        let backup = writer
+            .join()
+            .unwrap()
+            .expect("serialized write_seed must back up the hand edit made before lock release");
+        assert_eq!(fs::read_to_string(backup).unwrap(), edited);
+        assert_eq!(seed_is_stale(&path, &ctx).unwrap(), Some(false));
+
+        #[cfg(unix)]
+        {
+            let link_dir = TempDir::new();
+            let outside = link_dir.0.join("outside-seed.md");
+            fs::write(&outside, "do not touch").unwrap();
+            let state = link_dir.0.join(".multiverse");
+            fs::create_dir_all(&state).unwrap();
+            let link_seed = seed_path(&link_dir.0);
+            std::os::unix::fs::symlink(&outside, &link_seed).unwrap();
+
+            let err = write_seed(&link_seed, &context(&link_dir.0)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch");
+        }
     }
 }

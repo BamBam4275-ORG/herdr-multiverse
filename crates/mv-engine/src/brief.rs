@@ -16,9 +16,7 @@
 //!
 //! Credential redaction is provided by `mv_core::redact`.
 
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use mv_core::redact::redact_text;
@@ -63,7 +61,7 @@ pub struct Brief {
     /// Observable. What must be true for this to be finished.
     pub definition_of_done: String,
     pub constraints: Vec<String>,
-    /// Where the specialist writes, relative to the repo root.
+    /// Where the specialist writes. Relative paths are rendered under `repo`.
     pub result_path: String,
     pub status_path: String,
     pub revise_path: String,
@@ -145,23 +143,25 @@ impl Brief {
     /// trimmed — they are the reasoning layer a large model uses to
     /// self-correct, and holding onto all of it is what drifted.
     pub fn render_with(&self, include_prompts: bool) -> String {
+        let repo = std::path::absolute(&self.repo).expect("resolve brief repository root");
+        let result_path = repo.join(&self.result_path).display().to_string();
+        let status_path = repo.join(&self.status_path).display().to_string();
         let is_local = self.account == LOCAL_ACCOUNT;
         let mut lines: Vec<String> = vec![
             format!("# Task {}", self.task_id),
             format!("Role:        {}", self.role),
             format!("Account:     {}", self.account),
             format!("Repo:        {}", self.repo.display()),
-            format!("Result path: {}", self.result_path),
-            format!("Status path: {}", self.status_path),
+            format!("Result path: {}", result_path),
+            format!("Status path: {}", status_path),
         ];
 
         if self.isolated {
             lines.push(format!(
                 "This worktree is a complete checkout rooted at {}; do not \
                  read from any parent directory — everything you need is \
-                 here. Use paths relative to that root, not absolute paths \
-                 carried in from this brief or recalled from an earlier \
-                 session.",
+                 here. Use paths relative to that root for repository work, \
+                 and the absolute result and status paths above when finishing.",
                 self.repo.display()
             ));
         }
@@ -239,7 +239,19 @@ impl Brief {
 
         lines.push(String::new());
         lines.push("## Definition of done".to_string());
-        let dod = brief_text(self.definition_of_done.trim());
+        // Dispatch's generated definition repeats these paths. Keep it in
+        // agreement with the header and completion instructions.
+        let mut definition_of_done = self.definition_of_done.clone();
+        for (path, absolute) in [
+            (&self.result_path, &result_path),
+            (&self.status_path, &status_path),
+        ] {
+            if !path.is_empty() && Path::new(path).is_relative() {
+                definition_of_done =
+                    definition_of_done.replace(&format!("`{path}`"), &format!("`{absolute}`"));
+            }
+        }
+        let dod = brief_text(definition_of_done.trim());
         lines.push(if dod.is_empty() {
             "(not specified)".to_string()
         } else {
@@ -277,9 +289,9 @@ impl Brief {
              and write it even if things went badly — a missing status \
              file is indistinguishable from an agent still working, and \
              silence is the one outcome nobody can act on.",
-            self.result_path,
+            result_path,
             status_values_markdown(),
-            self.status_path
+            status_path
         ));
         lines.push(String::new());
         lines.push(format!(
@@ -385,21 +397,20 @@ impl Brief {
 /// cache has the bytes; `--into` adopts a lane from disk rather than
 /// one this process just created, so nothing else forces the page out
 /// before the prompt is sent.
+///
+/// The write itself is [`mv_core::atomic::write_atomic`] (temp file,
+/// fsync, `0600`, rename, directory fsync), so a retry rewriting a brief
+/// an agent may already be reading replaces it whole: a reader sees the
+/// old brief or the new one, never an empty or half-written file.
 pub fn write_fsync(path: &Path, contents: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        mv_core::atomic::fsync_dir(dir)?;
-    }
-    Ok(())
+    // `write_atomic` needs a parent it can open; a bare relative file name
+    // has an empty one, which means the current directory.
+    let path = if path.parent().is_some_and(|dir| dir.as_os_str().is_empty()) {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
+    mv_core::atomic::write_atomic(&path, contents.as_bytes())
 }
 
 /// The Unicode line-boundary characters Python's `str.splitlines()`
@@ -880,8 +891,49 @@ mod tests {
         assert!(rendered.contains("Role:        Explorer"));
         assert!(rendered.contains("Account:     claude-personal"));
         assert!(rendered.contains("Repo:        /repo"));
-        assert!(rendered.contains("Result path: .multiverse/tasks/"));
-        assert!(rendered.contains("Status path: .multiverse/tasks/"));
+        assert!(rendered.contains("Result path: /repo/.multiverse/tasks/"));
+        assert!(rendered.contains("Status path: /repo/.multiverse/tasks/"));
+    }
+
+    #[test]
+    fn completion_paths_are_absolute_under_the_lane_root_everywhere() {
+        // Revert mutation: render self.result_path/self.status_path without resolving them.
+        let mut brief = a_brief();
+        brief.repo = PathBuf::from("/project/.multiverse/worktrees/lane with spaces");
+        brief.isolated = true;
+        brief.definition_of_done = format!(
+            "`{}` contains findings and `{}` contains done.",
+            brief.result_path, brief.status_path
+        );
+        for include_prompts in [false, true] {
+            let rendered = brief.render_with(include_prompts);
+            for (label, relative) in [
+                ("Result path: ", &brief.result_path),
+                ("Status path: ", &brief.status_path),
+            ] {
+                let path = rendered
+                    .lines()
+                    .find_map(|line| line.strip_prefix(label))
+                    .unwrap();
+                let path = Path::new(path);
+                assert!(path.is_absolute());
+                assert!(path.starts_with(&brief.repo));
+                assert_eq!(path, brief.repo.join(relative));
+                assert_eq!(rendered.matches(&path.display().to_string()).count(), 3);
+                assert!(!rendered.contains(&format!("`{relative}`")));
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_completion_paths_are_not_prefixed_twice() {
+        // Revert mutation: replace Path::join with unconditional repo/string prefixing.
+        let mut brief = a_brief();
+        brief.result_path = brief.repo.join(&brief.result_path).display().to_string();
+        brief.status_path = brief.repo.join(&brief.status_path).display().to_string();
+        let rendered = brief.render();
+        assert!(rendered.contains(&format!("Result path: {}", brief.result_path)));
+        assert!(rendered.contains(&format!("Status path: {}", brief.status_path)));
     }
 
     #[test]
@@ -1135,6 +1187,33 @@ mod tests {
         let path = temp_file("write-to-mode");
         let brief = a_brief();
         brief.write_to(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// Card `20261206-b-c52281` (c): rewriting a brief (the never-started
+    /// retry path) replaces it by rename. An agent that already opened the
+    /// earlier brief keeps reading all of it — never an empty or half-written
+    /// file — and the rewrite is still `0600` even over a looser file.
+    /// Revert check: put back the `truncate(true)` open and the held reader
+    /// sees the new bytes, and the mode stays `0644`.
+    #[test]
+    fn write_fsync_replaces_an_existing_brief_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_file("write-atomic");
+        std::fs::write(&path, "earlier brief\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+
+        write_fsync(&path, "rewritten brief\n").unwrap();
+
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "earlier brief\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "rewritten brief\n");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

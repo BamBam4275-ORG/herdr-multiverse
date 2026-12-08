@@ -3,6 +3,11 @@
 # Usage: scripts/release/sync-public.sh PUBLIC_CLONE_DIR VERSION
 # Requires the same four Git identity variables as export-fresh.sh.
 # Never pushes; prints the exact command for the operator after verification.
+# When MV_REQUIRE_GATE=1, scripts/ci/verify-gate.sh must accept a signed
+# receipt for the source HEAD immediately before the release tag is created.
+# When MV_EXPORT_VERIFY=remote (with MV_EXPORT_VERIFY_HOST and
+# MV_EXPORT_VERIFY_DIR), heavy verification runs on the remote host via
+# export-fresh.sh and no local Cargo build cache is created or used.
 # POSIX sh only.
 set -eu
 
@@ -26,6 +31,7 @@ fi
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 PLUGIN_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd -P)
+SOURCE_COMMIT=$(git -C "$PLUGIN_ROOT" rev-parse HEAD)
 PUBLIC_DIR=$(CDPATH='' cd -- "$PUBLIC_DIR" && pwd -P)
 if [ "$(git -C "$PUBLIC_DIR" rev-parse --show-toplevel)" != "$PUBLIC_DIR" ]; then
     echo "sync-public: PUBLIC_CLONE_DIR must be a repository root" >&2
@@ -73,37 +79,45 @@ check_public() {
 }
 check_public
 
-# Reuse one Cargo build/target cache per public-clone destination so repeated
-# releases share one cache instead of minting an orphaned
-# ~/.cargo/shared-build/<workspace-path-hash> directory per mktemp export.
-case "${XDG_CACHE_HOME:-}" in
-    /*) CACHE_ROOT=$XDG_CACHE_HOME ;;
-    *)
-        if [ -n "${HOME:-}" ]; then
-            CACHE_ROOT="$HOME/.cache"
-        else
-            CACHE_ROOT="${TMPDIR:-/tmp}"
-        fi
-        ;;
-esac
-CACHE_ROOT=${CACHE_ROOT%/}
-DEST_HASH=$(python3 - "$PUBLIC_DIR" <<'PY'
-import hashlib
-import sys
-
-print(hashlib.sha256(sys.argv[1].encode("utf-8", "surrogateescape")).hexdigest()[:16])
-PY
-)
-BUILD_CACHE_DIR="$CACHE_ROOT/multiverse/sync-public/$DEST_HASH"
-
 EXPORT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/multiverse-sync.XXXXXX")
 trap 'rm -rf "$EXPORT_DIR"' 0
 trap 'exit 1' HUP INT TERM
 # This disposable repo provides exactly the same export and checks, including
 # git-backed private-name checking. Its fresh history never enters the clone.
-CARGO_BUILD_BUILD_DIR="$BUILD_CACHE_DIR/build" \
-CARGO_TARGET_DIR="$BUILD_CACHE_DIR/target" \
-sh "$SCRIPT_DIR/export-fresh.sh" "$EXPORT_DIR"
+if [ "${MV_EXPORT_VERIFY:-}" = remote ]; then
+    # Remote verify runs Cargo on the build host using the host's own Cargo
+    # environment/config (unless MV_EXPORT_VERIFY_CARGO_HOME or
+    # MV_EXPORT_VERIFY_TARGET_DIR is set); never create or point at a local
+    # Cargo build cache.
+    sh "$SCRIPT_DIR/export-fresh.sh" "$EXPORT_DIR"
+else
+    # Reuse one Cargo build/target cache per public-clone destination so repeated
+    # releases share one cache instead of minting an orphaned
+    # ~/.cargo/shared-build/<workspace-path-hash> directory per mktemp export.
+    case "${XDG_CACHE_HOME:-}" in
+        /*) CACHE_ROOT=$XDG_CACHE_HOME ;;
+        *)
+            if [ -n "${HOME:-}" ]; then
+                CACHE_ROOT="$HOME/.cache"
+            else
+                CACHE_ROOT="${TMPDIR:-/tmp}"
+            fi
+            ;;
+    esac
+    CACHE_ROOT=${CACHE_ROOT%/}
+    DEST_HASH=$(python3 - "$PUBLIC_DIR" <<'PY'
+import hashlib
+import sys
+
+print(hashlib.sha256(sys.argv[1].encode("utf-8", "surrogateescape")).hexdigest()[:16])
+PY
+    )
+    BUILD_CACHE_DIR="$CACHE_ROOT/multiverse/sync-public/$DEST_HASH"
+
+    CARGO_BUILD_BUILD_DIR="$BUILD_CACHE_DIR/build" \
+    CARGO_TARGET_DIR="$BUILD_CACHE_DIR/target" \
+    sh "$SCRIPT_DIR/export-fresh.sh" "$EXPORT_DIR"
+fi
 
 # Refuse to continue unless both manifests already report VERSION, so the
 # clone's tree is only ever replaced with a release that was actually tagged
@@ -135,6 +149,12 @@ printf '%s\n' '== replacing public tree with verified export =='
 rsync -a --checksum --delete --exclude=/.git "$EXPORT_DIR/" "$PUBLIC_DIR/"
 git -C "$PUBLIC_DIR" add -A
 git -C "$PUBLIC_DIR" commit -m "release: v$VERSION"
+if [ "${MV_REQUIRE_GATE:-}" = 1 ]; then
+    if ! sh "$PLUGIN_ROOT/scripts/ci/verify-gate.sh" "$SOURCE_COMMIT" </dev/null; then
+        echo "sync-public: gate receipt is missing or invalid -- refusing to create the release tag" >&2
+        exit 1
+    fi
+fi
 git -C "$PUBLIC_DIR" tag -a "v$VERSION" -m "release: v$VERSION"
 printf '\n%s\n' 'Release prepared. To publish, run:'
 printf 'git push origin main v%s\n' "$VERSION"

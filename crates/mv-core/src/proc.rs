@@ -1,6 +1,6 @@
 //! Kill only a process group this process created for a child it still holds.
 //!
-//! Mike's rule: production and tests may signal only a process we started
+//! Operator rule: production and tests may signal only a process we started
 //! and still track by pid, or the process group we created with
 //! `process_group(0)` for that child (`pgid == child pid > 1`). Never by
 //! user, name, or pattern. A pid is never formatted into a string for an

@@ -220,6 +220,25 @@ fn load_roster_migrations(roster_paths: Vec<PathBuf>) -> Result<Vec<RosterMigrat
     Ok(out)
 }
 
+/// Take the same `<canonical config path>.lock` sidecar `multiverse add`
+/// holds while it appends a project block. `None` when the config cannot
+/// be canonicalized (it does not exist): the read that follows reports that
+/// as the config error it already is, rather than a lock failure.
+fn lock_config(path: &Path) -> Result<Option<mv_core::lock::LockGuard>, Failure> {
+    let Ok(canonical) = fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    let mut lock_path = canonical.into_os_string();
+    lock_path.push(".lock");
+    mv_core::lock::acquire_default(Path::new(&lock_path), "config migrate")
+        .map(Some)
+        .map_err(|error| {
+            Failure::Operation(format!(
+                "{error}; retry when the other config write finishes"
+            ))
+        })
+}
+
 /// `multiverse config migrate`'s handler: load the config (and every
 /// project roster it names) and run `mv_config::migrate::migrate_role_keys`
 /// over each. `--dry-run` prints a diff and writes nothing; otherwise
@@ -230,6 +249,15 @@ pub fn run(args: &ArgMatches, out: &mut dyn Write) -> Result<(), Failure> {
     let dry_run = args.get_flag("dry-run");
     let backup = args.get_flag("backup");
     let path = resolve_path(args)?;
+    // A run that may write holds `add`'s own `<config>.lock` sidecar across
+    // the whole read/migrate/backup/replace transaction, so a concurrent
+    // `add` either lands before this read or waits for this write — never
+    // appends to a file this run is about to replace with older bytes.
+    let _lock = if backup && !dry_run {
+        lock_config(&path)?
+    } else {
+        None
+    };
 
     let original = fs::read_to_string(&path)
         .map_err(|e| to_failure(ConfigError::at(&path, format!("could not read: {e}"))))?;
@@ -495,7 +523,7 @@ mod tests {
         let backups: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "config.toml")
+            .filter(|name| name != "config.toml" && name != "config.toml.lock")
             .collect();
         assert_eq!(backups.len(), 1, "exactly one backup: {backups:?}");
         assert!(backups[0].starts_with("config.toml.bak-"));
@@ -528,7 +556,7 @@ mod tests {
         let backups: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p != &path)
+            .filter(|p| p != &path && p != &dir.path().join("config.toml.lock"))
             .collect();
         assert_eq!(backups.len(), 1, "exactly one backup: {backups:?}");
         let mode = fs::metadata(&backups[0]).unwrap().permissions().mode();
@@ -565,7 +593,10 @@ mod tests {
 
         let backups = fs::read_dir(dir.path())
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy() != "config.toml")
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name != "config.toml" && name != "config.toml.lock"
+            })
             .count();
         assert_eq!(backups, 1, "second run must not write another backup");
     }
@@ -830,9 +861,55 @@ reviewer = ["codex-work", "grok"]
             .unwrap()
             .filter(|e| {
                 let name = e.as_ref().unwrap().file_name();
-                name != "config.toml" && name != "example-project"
+                name != "config.toml" && name != "config.toml.lock" && name != "example-project"
             })
             .count();
         assert_eq!(config_backups, 0);
+    }
+
+    /// Card `20261206-b-c52281` (a): a writing `migrate` takes `add`'s own
+    /// `config.toml.lock` sidecar for its whole read-modify-write. With the
+    /// lock held by a stand-in `add` that appends a project block, migrate
+    /// must not run until it is released, and then must rewrite the file
+    /// *with* the appended block rather than over it. Revert check: drop
+    /// the `lock_config` call and migrate returns while the lock is held.
+    #[test]
+    fn a_writing_migrate_waits_for_the_config_lock_and_keeps_a_concurrent_add() {
+        use std::sync::mpsc;
+
+        let dir = TempDir::new("lock");
+        let path = write_config(dir.path(), "[roles.fixer]\nwrite_scope = \"declared\"\n");
+        let lock =
+            mv_core::lock::acquire_default(&dir.path().join("config.toml.lock"), "test").unwrap();
+
+        let config = path.to_str().unwrap().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let args = matches(&["config", "migrate", "--config", &config, "--backup"]);
+            tx.send(run(&args, &mut Vec::new()).map_err(|e| e.code()))
+                .unwrap();
+        });
+        let premature = rx.recv_timeout(std::time::Duration::from_millis(150));
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"\n[projects.added]\npath = \"/tmp/added\"\n")
+            .unwrap();
+        drop(file);
+        drop(lock);
+
+        let result = premature
+            .as_ref()
+            .ok()
+            .cloned()
+            .unwrap_or_else(|| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+        assert!(premature.is_err(), "migrate must wait for the config lock");
+        assert_eq!(result, Ok(()));
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(migrated.contains("[roles.builder]"), "{migrated}");
+        assert!(
+            migrated.contains("[projects.added]"),
+            "the concurrent add was lost: {migrated}"
+        );
     }
 }

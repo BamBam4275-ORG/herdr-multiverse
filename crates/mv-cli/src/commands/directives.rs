@@ -171,6 +171,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         .get_many::<String>("projects")
         .map(|values| values.cloned().collect())
         .unwrap_or_default();
+    if let Some(err) = super::renamed_projects_error(&config, &requested) {
+        return Err(err);
+    }
     let all_projects: Vec<&Project> = config.projects.values().collect();
     let selected = select_projects(&all_projects, &requested);
     if selected.is_empty() {
@@ -204,6 +207,7 @@ mod tests {
             min_slots: 0,
             max_slots: None,
             autostart: true,
+            previous_names: Vec::new(),
         }
     }
 

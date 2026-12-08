@@ -35,7 +35,6 @@
 //! `maintenance` halt or any other operator-set reason.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -137,6 +136,9 @@ fn select_projects<'a>(
         .filter(|name| !config.projects.contains_key(*name))
         .collect();
     if !unknown.is_empty() {
+        if let Some(err) = super::renamed_projects_error(config, &unknown) {
+            return Err(err);
+        }
         let mut configured: Vec<&str> = config.projects.keys().map(String::as_str).collect();
         configured.sort_unstable();
         let names: Vec<&str> = unknown.iter().map(|name| name.as_str()).collect();
@@ -238,26 +240,23 @@ fn refuse_symlink(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Write `value` at 0600, creating `.multiverse/` at 0700 if needed — the
-/// same durability posture `nexus_seed.rs`'s own seed writer uses (create
-/// parent at 0700, write then `sync_all`; see that module's private
-/// `write_rendered_seed`, which this restates rather than imports since
-/// it is not `pub` and this lane's write scope does not reach it).
+/// Write `value` atomically at 0600, creating `.multiverse/` at 0700 if
+/// needed — via [`mv_core::atomic::write_atomic`] (same-directory temp file,
+/// fsync, 0600, rename, parent-dir fsync) under a per-file advisory lock so
+/// concurrent readers never observe an empty or truncated file.
 ///
-/// Refuses a symlinked `.multiverse` directory or a symlinked sidecar
-/// file rather than writing through either (see [`refuse_symlink`]). The
-/// lexical check right before `set_permissions` narrows, but cannot
-/// close, the gap between that check and the chmod that follows it —
-/// `O_NOFOLLOW` on the final file open closes the same gap for the write
-/// itself, since the lexical check and the `open()` call are otherwise
-/// two separate syscalls a swapped-in symlink could land between.
+/// Refuses a symlinked `.multiverse` directory, lock file, or target file
+/// rather than writing through any of them (see [`refuse_symlink`]). Even if
+/// a symlink were swapped in after the pre-check, `rename(2)` replaces the
+/// directory entry itself rather than following it into the target.
 pub(crate) fn write_sidecar(repository: &Path, value: &str) -> io::Result<()> {
     write_private_file(&sidecar_path(repository), value)
 }
 
 /// Write the stub `PASSDOWN.md` `sweep --tick` leaves for a quota park
 /// whose Nexus never confirmed (card `20261130-b-f39dae`), with the same
-/// symlink refusal and 0600/0700 posture as [`write_sidecar`].
+/// symlink refusal, atomic replacement, and 0600/0700 posture as
+/// [`write_sidecar`].
 pub(crate) fn write_passdown(repository: &Path, text: &str) -> io::Result<()> {
     write_private_file(&repository.join(PASSDOWN_FILE), text)
 }
@@ -267,14 +266,19 @@ pub(crate) fn write_passdown(repository: &Path, text: &str) -> io::Result<()> {
 /// clock, and where it resumed), relative to the project root.
 pub(crate) const QUOTA_PARK_FILE: &str = ".multiverse/quota-park.state";
 
-/// Write [`QUOTA_PARK_FILE`] with the same symlink refusal and 0600/0700
-/// posture as [`write_sidecar`].
+/// Write [`QUOTA_PARK_FILE`] with the same symlink refusal, atomic
+/// replacement, and 0600/0700 posture as [`write_sidecar`].
 pub(crate) fn write_quota_park(repository: &Path, text: &str) -> io::Result<()> {
     write_private_file(&repository.join(QUOTA_PARK_FILE), text)
 }
 
-/// [`write_sidecar`]'s body, for any file directly inside `.multiverse/`.
-fn write_private_file(path: &Path, value: &str) -> io::Result<()> {
+fn private_file_lock_path(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    PathBuf::from(lock_path)
+}
+
+fn lock_private_file(path: &Path) -> io::Result<mv_core::lock::LockGuard> {
     if let Some(parent) = path.parent() {
         refuse_symlink(parent)?;
         fs::create_dir_all(parent)?;
@@ -286,28 +290,38 @@ fn write_private_file(path: &Path, value: &str) -> io::Result<()> {
         }
     }
     refuse_symlink(path)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(value.as_bytes())?;
-    file.sync_all()
+    let lock_path = private_file_lock_path(path);
+    refuse_symlink(&lock_path)?;
+    let guard =
+        mv_core::lock::acquire_default(&lock_path, "lifecycle").map_err(|error| match error {
+            mv_core::lock::LockError::Timeout(timeout) => {
+                io::Error::new(io::ErrorKind::TimedOut, timeout.to_string())
+            }
+            mv_core::lock::LockError::Io(io_err) => io_err,
+        })?;
+    Ok(guard)
+}
+
+/// [`write_sidecar`]'s body, for any file directly inside `.multiverse/`.
+fn write_private_file(path: &Path, value: &str) -> io::Result<()> {
+    let _lock = lock_private_file(path)?;
+    refuse_symlink(path)?;
+    mv_core::atomic::write_atomic(path, value.as_bytes())
 }
 
 /// Idempotent per design §5: a repeat `down` on a project already
 /// `pending` just rewrites the same value; one already `wrapped` is never
 /// rewound back to `pending` — that would discard wrap progress a Nexus
-/// already recorded.
+/// already recorded. Serialized under the sidecar's lock so a concurrent
+/// transition to `wrapped` cannot be overwritten.
 fn ensure_pending_sidecar(repository: &Path) -> io::Result<()> {
+    let path = sidecar_path(repository);
+    let _lock = lock_private_file(&path)?;
+    refuse_symlink(&path)?;
     if sidecar_value(repository).as_deref() == Some("wrapped") {
         return Ok(());
     }
-    write_sidecar(repository, "pending")
+    write_private_file(&path, "pending")
 }
 
 pub(crate) fn passdown_nonempty(repository: &Path) -> bool {
@@ -563,7 +577,6 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
         .unwrap_or_else(|| "operator requested".to_string());
     let timeout = parse_timeout(args, "down-timeout")?;
     let dry_run = args.get_flag("dry-run");
-    let seat_account = config.accounts.values().find(|account| account.interactive);
 
     let mut herdr = ProcessHerdr;
     let fleet = FleetState::fetch(&mut herdr, true).map_err(|message| {
@@ -652,6 +665,8 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
                 width = LABEL_WIDTH
             );
         } else {
+            // Card `20261207-b-be6aa4`: the project's own Nexus seat.
+            let seat_account = config.nexus_account(&project.name);
             match deliver_wrap_prompt(&mut herdr, &fleet, project, path, seat_account, &timing) {
                 Ok(()) => println!(
                     "  {:<width$}wrap prompt delivered",
@@ -1052,7 +1067,6 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
         .get_one::<String>("reason")
         .cloned()
         .unwrap_or_else(|| "operator requested".to_string());
-    let seat_account = config.accounts.values().find(|account| account.interactive);
 
     // Resolve and validate every selected project's path before any writes so
     // an unconfigured path fails cleanly with exit 3 (`NEEDS_CONFIG`).
@@ -1221,6 +1235,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             is_open || (prior_open_names.contains(project.name.as_str()) && wrap_confirmed(path));
         manifest.projects.push(ProjectSnapshot {
             name: project.name.clone(),
+            previous_names: project.previous_names.clone(),
             path: path.to_string_lossy().into_owned(),
             hub: is_hub,
             was_open,
@@ -1389,7 +1404,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                     &fleet,
                     project,
                     path,
-                    seat_account,
+                    config.nexus_account(&project.name),
                     &timing,
                     &upgrade_wrap_prompt(needs_stop, &manifest.created_at),
                 ) {
@@ -1693,15 +1708,13 @@ fn clears_our_halt(state: &HaltState) -> bool {
             .is_some_and(|reason| reason.starts_with(HALT_REASON_PREFIX))
 }
 
-/// The existing start seam preserves explicit project order. Manifest resume
-/// always names its targets; using `--all` would reopen omitted projects.
-fn start_projects(config_path: &Path, names: &[String], all: bool) -> Result<(), Failure> {
+/// The existing start seam preserves explicit project order. Both manifest
+/// resume and `up` always pass their filtered targets explicitly; using
+/// `--all` would reopen omitted projects or duplicate `autostart = false`
+/// skip lines.
+fn start_projects(config_path: &Path, names: &[String]) -> Result<(), Failure> {
     let mut argv = vec!["multiverse".to_string(), "start".to_string()];
-    if all {
-        argv.push("--all".to_string());
-    } else {
-        argv.extend_from_slice(names);
-    }
+    argv.extend_from_slice(names);
     argv.extend([
         "--config".to_string(),
         config_path.to_string_lossy().into_owned(),
@@ -1850,7 +1863,7 @@ fn run_upgrade_resume(
             }
             continue;
         }
-        let failure = match start_projects(config_path, std::slice::from_ref(&name), false) {
+        let failure = match start_projects(config_path, std::slice::from_ref(&name)) {
             Err(error) => Some(format!("resume: start failed: {error}")),
             Ok(())
                 if wait_until(
@@ -1966,6 +1979,20 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
         }
     }
     let selected = select_projects(&config, &requested)?;
+    let selected: Vec<&Project> = if requested.is_empty() {
+        selected
+            .into_iter()
+            .filter(|project| {
+                let keep = project.autostart;
+                if !keep {
+                    println!("  {} skipped \u{2014} autostart = false", project.name);
+                }
+                keep
+            })
+            .collect()
+    } else {
+        selected
+    };
 
     // Snapshot *before* `start` runs — design §4: "wait only on projects
     // that were pending or wrapped at the start of this invocation."
@@ -2001,8 +2028,14 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
     // Reuse `start`'s own launch path in-process — never a second
     // `multiverse` process (design §6 Lane B / §1 step 2). Threading the
     // same `--config` through keeps this call resolving the identical
-    // config file `up` itself just loaded.
-    start_projects(&config_path, &requested, requested.is_empty())?;
+    // config file `up` itself just loaded. Pass the already-filtered
+    // project list so bare `up` never launches or double-reports
+    // `autostart = false` projects, and makes no Herdr call when every
+    // configured project is dormant.
+    if !selected.is_empty() {
+        let start_names: Vec<String> = selected.iter().map(|p| p.name.clone()).collect();
+        start_projects(&config_path, &start_names)?;
+    }
 
     let mut problems: Vec<String> = Vec::new();
     for (name, path) in &pending {
@@ -2056,6 +2089,7 @@ mod tests {
             min_slots: 0,
             max_slots: None,
             autostart: true,
+            previous_names: Vec::new(),
         }
     }
 
@@ -2438,6 +2472,196 @@ mod tests {
             assert!(!status.summary_label().is_empty());
             assert!(!status.summary_label().contains("Safe to shut down"));
         }
+    }
+
+    #[test]
+    fn write_private_files_never_expose_empty_or_partial_content_under_concurrent_reads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+
+        let park_a = "pool=claude\nseat=c1\nresets_at=2026-12-06T20:00:00Z\n";
+        let park_b = "pool=claude\nseat=c2\nresets_at=2026-12-06T21:00:00Z\n";
+        let passdown_a = "## STATE\nfirst snapshot\n";
+        let passdown_b = "## STATE\nsecond snapshot\n";
+
+        write_sidecar(&repo, "quota-pending").unwrap();
+        write_quota_park(&repo, park_a).unwrap();
+        write_passdown(&repo, passdown_a).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let reader_repo = repo.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader = thread::spawn(move || {
+            let mut reads = 0usize;
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                let sidecar = fs::read_to_string(sidecar_path(&reader_repo)).unwrap();
+                assert!(
+                    sidecar == "quota-pending" || sidecar == "quota-wrapped",
+                    "observed truncated/empty sidecar during rewrite: {sidecar:?}"
+                );
+                let park_raw = fs::read_to_string(reader_repo.join(QUOTA_PARK_FILE)).unwrap();
+                assert!(
+                    park_raw == park_a || park_raw == park_b,
+                    "observed truncated/empty quota-park during rewrite: {park_raw:?}"
+                );
+                let passdown_raw = fs::read_to_string(reader_repo.join(PASSDOWN_FILE)).unwrap();
+                assert!(
+                    passdown_raw == passdown_a || passdown_raw == passdown_b,
+                    "observed truncated/empty PASSDOWN during rewrite: {passdown_raw:?}"
+                );
+                let gate = mv_engine::dispatch::read_quota_park(&reader_repo, "demo")
+                    .unwrap()
+                    .expect("quota-park gate bypassed during concurrent rewrite");
+                assert!(
+                    gate.state == "quota-pending" || gate.state == "quota-wrapped",
+                    "unexpected gate state: {}",
+                    gate.state
+                );
+                assert!(
+                    matches!(
+                        gate.resets_at.as_deref(),
+                        Some("2026-12-06T20:00:00Z" | "2026-12-06T21:00:00Z")
+                    ),
+                    "quota-park resets_at lost during concurrent rewrite: {:?}",
+                    gate.resets_at
+                );
+                reads += 1;
+            }
+            reads
+        });
+
+        barrier.wait();
+        for i in 0..120 {
+            if i % 2 == 0 {
+                write_sidecar(&repo, "quota-wrapped").unwrap();
+                write_quota_park(&repo, park_b).unwrap();
+                write_passdown(&repo, passdown_b).unwrap();
+            } else {
+                write_sidecar(&repo, "quota-pending").unwrap();
+                write_quota_park(&repo, park_a).unwrap();
+                write_passdown(&repo, passdown_a).unwrap();
+            }
+        }
+        done.store(true, Ordering::Release);
+        let reads = reader.join().unwrap();
+        assert!(reads > 0, "reader thread must observe concurrent rewrites");
+
+        // Final gate check sees the latest written values.
+        write_sidecar(&repo, "quota-wrapped").unwrap();
+        write_quota_park(&repo, park_b).unwrap();
+        let final_gate = mv_engine::dispatch::read_quota_park(&repo, "demo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_gate.state, "quota-wrapped");
+        assert_eq!(
+            final_gate.resets_at.as_deref(),
+            Some("2026-12-06T21:00:00Z")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(repo.join(".multiverse"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            for rel in [PASSDOWN_STATE_FILE, QUOTA_PARK_FILE, PASSDOWN_FILE] {
+                assert_eq!(
+                    fs::metadata(repo.join(rel)).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{rel} must stay mode 0600"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_pending_sidecar_serializes_behind_lock_and_never_rewinds_wrapped() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        write_sidecar(&repo, "pending").unwrap();
+
+        let lock_path = private_file_lock_path(&sidecar_path(&repo));
+        let held = mv_core::lock::acquire_default(&lock_path, "test").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let worker_repo = repo.clone();
+        let worker = thread::spawn(move || {
+            tx.send(()).unwrap();
+            ensure_pending_sidecar(&worker_repo).unwrap();
+        });
+
+        rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !worker.is_finished(),
+            "ensure_pending_sidecar must block while sidecar lock is held"
+        );
+
+        // Transition to wrapped while holding the lock, then release.
+        write_sidecar(&repo, "wrapped").unwrap();
+        drop(held);
+
+        worker.join().unwrap();
+        assert_eq!(
+            sidecar_value(&repo).as_deref(),
+            Some("wrapped"),
+            "ensure_pending_sidecar must re-read under lock and preserve wrapped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_pending_sidecar_refuses_symlink_even_when_target_is_wrapped_and_preserves_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside-wrapped.txt");
+        fs::write(&outside, "wrapped").unwrap();
+        fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
+        std::os::unix::fs::symlink(&outside, sidecar_path(dir.path())).unwrap();
+
+        let error = ensure_pending_sidecar(dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "wrapped");
+
+        // Fresh directory: rewriting over a wider-mode file tightens to 0600.
+        let clean = tempfile::tempdir().unwrap();
+        let quota_path = clean.path().join(QUOTA_PARK_FILE);
+        fs::create_dir_all(quota_path.parent().unwrap()).unwrap();
+        fs::write(&quota_path, "pool=claude\n").unwrap();
+        fs::set_permissions(&quota_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_quota_park(
+            clean.path(),
+            "pool=claude\nresets_at=2026-12-06T22:00:00Z\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&quota_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(clean.path().join(".multiverse"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     fn test_config() -> Config {

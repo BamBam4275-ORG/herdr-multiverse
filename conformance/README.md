@@ -54,14 +54,14 @@ A command may pass while its scenario fails a final tree assertion.
 
 Exit 0 means all selected implementations and the unit tests pass; exit 1
 means a recorded assertion or a unit test failed; exit 2 means setup/build
-failed. Rust failures always count, including current `not implemented`
-handlers. There is no expected-failure allowlist, skipped Rust side, or
-`continue-on-error` CI gate.
+failed. Rust failures always count. There is no expected-failure
+allowlist, skipped Rust side, or `continue-on-error` CI gate.
 
 `.github/workflows/conformance.yml` runs harness regression checks and the
-Rust replay on pushes to main, pull requests, and manual dispatch. Until the
-CLI implementation reaches parity this workflow is expected to fail, with
-the complete matrix in its log. The Python oracle is never invoked in CI.
+Rust replay on pushes to main, pull requests, and manual dispatch. Every
+CLI command handler is wired, and the workflow gates on every committed
+scenario passing, with the complete matrix in its log. The Python oracle is
+never invoked in CI.
 
 ## Scenario format
 
@@ -104,7 +104,7 @@ One JSON file per behavior under `scenarios/`. Shape:
         "item_id": "added (\\S+) to sandbox"   // group 1, available to later steps as {{capture:item_id}}
       },
       "expect": {
-        "exit": 1,
+        "exit": 1,                                      // or "exit_in": [0, 1, 2] for a host-dependent code
         "stdout": "...exact normalized text...",       // exact match, OR:
         "stdout_contains": ["substring one", "substring two"],  // substring checks (also normalized)
         "stdout_not_contains": ["\\u001b"],            // forbidden substrings (also normalized)
@@ -140,7 +140,8 @@ implementation under test:
 
 `expect`/`expect_tree` values are written in **already-normalized** form —
 the same placeholders `normalize.py` produces (`<ID>`, `<TIMESTAMP>`,
-`<PROJECT:name>`, `<SANDBOX_ROOT>`, `<CRC32>`, `<PID>`, `<PYVER>`), not the
+`<PROJECT:name>`, `<SANDBOX_ROOT>`, `<CRC32>`, `<PID>`, `<PYVER>`, `<HHMM>`,
+`<TIME>`, `<ELAPSED>`), not the
 `{{...}}` template syntax. The two syntaxes point opposite directions: `{{...}}`
 goes into the sandbox before the run, `<...>` comes out of the actual output
 after it.
@@ -186,7 +187,8 @@ fails loudly (exit 98/99) and persists the error for the runner to check,
 even when the CLI handles the error. Empty transcripts reject all calls.
 This is spec-tests-harness.md item 5's "strict exhaustion" requirement, and
 it is deliberately narrower than a general Herdr simulator: building one of
-those (stateful pane/agent lifecycle, matching `tests/test_runner.py`'s
+those (stateful pane/agent lifecycle, matching the frozen Python
+reference's `tests/test_runner.py`'s
 `FakeHerdr`) is L5's job in the Rust repo (`crates/mv-herdr/src/bin/fake-herdr.rs`),
 not this lane's. A scenario that needs a live pane/agent — one that reads
 back what a prior Herdr call wrote, rather than a fixed ordered reply —
@@ -249,14 +251,17 @@ it rather than re-deriving it by reading output diffs cold.
    timestamp, so the hex digits themselves are never stable either.
 5. **`pid=NNNN`** → `pid=<PID>` (no scenario here emits one yet; included
    defensively for routing-log lines that do, per `spec-on-disk-contract.md`).
-6. **`Python X.Y (requires 3.11+)`** → `Python <PYVER>`. `doctor`'s first
-   line names whatever interpreter actually ran it
-   (`sys.version_info`) — a fact about the host running the harness, not
-   about the CLI under test.
+6. **`Python X.Y (requires 3.11+)`**: a passing `✓ Python X.Y (requires
+   3.11+)` line is dropped entirely; any other such line (a failed check)
+   is rewritten to `Python <PYVER>` so normalization cannot hide a failed
+   prerequisite. `doctor`'s first line names whatever interpreter actually
+   ran it (`sys.version_info`) — a fact about the host running the harness,
+   not about the CLI under test.
 7. **The pmset idle-sleep warning line** is dropped entirely, not
    normalized in place. `cmd_check` calls the real `pmset` binary
    unconditionally (`cli.py` `idle_sleep_warning`); pytest stubs this via
-   `tests/conftest.py`'s `no_real_pmset_calls` monkeypatch, which only
+   the frozen Python reference's `tests/conftest.py`
+   `no_real_pmset_calls` monkeypatch, which only
    reaches inside the Python process and has no effect on an external
    subprocess. The warning line's presence and wording depend on the host's
    own power settings, which this harness has no way to control from
@@ -276,14 +281,17 @@ normalize *before* the CLI wraps it (not attempted here), or assert a
 softer property (e.g. "the brief's `## Goal` line is present") instead of
 an exact path match.
 
-### A second one: elapsed-time display is not normalized, and should not be asserted exactly
+### A second one: standalone elapsed-time display is not normalized, and should not be asserted exactly
 
-`board`'s cards and `workers`' AGE column render *elapsed time since a fixed
-past timestamp* (`"old-seat 59930h, ..."`, `"Dec 31 2019 · 6y"`), computed
+`normalize_text` now folds three clock/duration shapes: `as of HH:MM` →
+`as of <HHMM>`, `resets in <duration>` → `resets in <ELAPSED>`, and a board
+card's `HH:MM · <elapsed>` clock → `<TIME> · <ELAPSED>`; `diff_fuzz.py`
+additionally applies `normalize_elapsed` to general durations in its
+board/workers/tasks display probes. `run_scenario.py` does not apply
+`normalize_elapsed`, so a standalone *elapsed time since a fixed past
+timestamp* (`"old-seat 59930h, ..."`, `"Dec 31 2019 · 6y"`), computed
 against the real wall clock exactly like the timestamps `normalize.py` rule
-3 already calls out — but unlike a plain `isoformat` timestamp, there is no
-regex that recognizes "a number of hours/days/years since some fixed point"
-as a single pattern, so it is not normalized at all today. A scenario that
+3 already calls out, is still not normalized in recorded scenarios. A scenario that
 seeds a routing-log record with a fixed-past timestamp (as the `history-*`
 scenarios here do, to get deterministic old-role-name history) and then
 asserts the *exact* rendered line including that elapsed count will pass
@@ -419,7 +427,10 @@ should rewrite that.
 
 ## Status
 
-30 recorded scenarios are committed. Their expectations were recorded by the
+181 recorded scenarios are committed under `conformance/scenarios/`
+(including 7 `history-*` scenarios). The original Wave 1+2 30-scenario
+baseline is described below; later lanes added the rest. The baseline's
+expectations were recorded by the
 original harness lane against the frozen Python oracle; this lane has not
 re-recorded or relaxed them. They include old role names on config/input
 surfaces as well as historical logs. Those input expectations describe the
@@ -433,10 +444,10 @@ recorded `expect` text is otherwise refreshed by hand only where a specific
 command's rendering contract requires the current name, as
 `workers-herdr-shape-fidelity.json`'s now is.
 
-The current Rust CLI routes commands to `not implemented` handlers. Replay
-reports those as failures, together with parsing/role-validation differences
-and dependent steps that cannot run. Run the default command for the current
-matrix; the task result records the matrix observed when this wiring landed.
+Every Rust CLI command handler is wired. Replay reports any recorded
+assertion that fails, together with parsing/role-validation differences and
+dependent steps that cannot run, as failures. Run the default command for
+the current matrix.
 
 The first five (`doctor-missing-accounts`, `check-missing-accounts`,
 `dispatch-dry-run-explorer`, `backlog-add-show`, `activity-send-inbox`) are
@@ -533,6 +544,7 @@ design. That is not drift. Do not re-record it from the oracle.
 | --- | --- | --- | --- | --- |
 | `dispatch-capacity-cap` | 1 | A capped seat whose open-agent count is unreadable (the scripted `agent list` fails) is treated as AT CAP: `skipped seat-a: at cap: open-agent count unreadable ...`, then `chain-fallback` to `seat-b`. | The per-seat cap fails open: `selected seat-a`, `outcome chain-primary`, plus the stderr warning `warning: open-agent count unreadable (Herdr unreachable); per-seat caps unchecked, fleet-wide max_concurrent still enforced`. The failing `agent list` transcript is unchanged, so Rust must still make exactly that one call. A known count at or over the cap still refuses the seat. | 772d42c (task `20261205-builder-3bd922`) |
 | `sweep-under-halt-tick-skipped` (step 1), `sweep-tick-refuses-done-picker` (step 0), `sweep-tick-missing-orchestrators` (step 1) | see Scenario | A non-dry-run `sweep --tick` ends after its per-project lines; its last Herdr call is the tick's own. | Same output, but after the per-project lines the tick refreshes the fleet status snapshot (`status --write`), which makes one more `agent list` read, scripted as a final `agent list` reply in each step. `--dry-run` ticks write nothing and make no extra call. No extra orchestrator pane read or send. | fa72704 (task `20261206-builder-ae3ac0`) |
+| `presence-json-shape` | 1 | Plain `presence` prefixes the HID idle report with an individual operator's personal name. | Plain `presence` emits `Operator HID idle: <idle> seconds (<status>)` (role wording, no personal name); `presence --json` output and exit codes 0/1/2 are unchanged. | task `20261207-builder-72597d` (card `20261207-b-e5e4a3`) |
 
 ## What these scenarios intentionally do not cover
 
@@ -568,9 +580,12 @@ design. That is not drift. Do not re-record it from the oracle.
   `worktrees` fixture (see below) still hand-builds a registered
   worktree for prune/restore scenarios without going through
   `archive_branch`. Late-write quarantine has no committed scenario.
-- **#30 read-only plugin/report boundary.** Not investigated this pass —
-  the manifest/report action tests/test_plugin_manifest.py and
-  tests/test_read_only_plugin.py exercise looked like it may be a Herdr
+- **#30 read-only plugin/report boundary.** Not covered by a conformance
+  scenario; in this repository that boundary is tested by
+  `scripts/test_plugin.py` instead. The original lane's note: the
+  manifest/report action the frozen Python reference's
+  `tests/test_plugin_manifest.py` and
+  `tests/test_read_only_plugin.py` exercise looked like it may be a Herdr
   plugin action rather than a `multiverse` CLI subcommand, which would put
   it outside what `run_scenario.py`'s `python -m multiverse.cli` harness can
   invoke directly; confirming that one way or the other needs a closer read

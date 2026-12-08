@@ -329,6 +329,9 @@ fn nudge(args: &ArgMatches) -> Result<(), Failure> {
     let cwd = std::env::current_dir().ok();
     let (resolved, unknown) = resolve_requested_projects(&config, cwd.as_deref(), &requested);
     if !unknown.is_empty() {
+        if let Some(err) = super::renamed_projects_error(&config, &unknown) {
+            return Err(err);
+        }
         let mut known: Vec<&str> = config.projects.keys().map(String::as_str).collect();
         known.sort_unstable();
         let known = if known.is_empty() {
@@ -361,13 +364,6 @@ fn nudge(args: &ArgMatches) -> Result<(), Failure> {
         ))
     })?;
     let timing = Timing::default();
-    let interactive = config.accounts.values().find(|account| account.interactive);
-    let seat = interactive
-        .map(|account| account.short.as_str())
-        .unwrap_or("");
-    let kind = interactive
-        .map(|account| account.kind.as_str())
-        .unwrap_or("");
 
     let mut reached = Vec::new();
     let mut unconfirmed: Vec<(String, String)> = Vec::new();
@@ -381,6 +377,11 @@ fn nudge(args: &ArgMatches) -> Result<(), Failure> {
         let root = PathBuf::from(path);
         let project = config.projects.get(&name);
         let short = project.and_then(|p| p.short.as_deref()).unwrap_or("");
+        // Card `20261207-b-be6aa4`: each project's own Nexus seat — its
+        // `seat` pin, else the interactive account.
+        let nexus = config.nexus_account(&name);
+        let seat = nexus.map(|account| account.short.as_str()).unwrap_or("");
+        let kind = nexus.map(|account| account.kind.as_str()).unwrap_or("");
         match find_orchestrator_agent(&fleet, &name, &root, seat, short) {
             None => {
                 let expected = mv_engine::fleet_start::nexus_agent_name(&name, seat, short)
@@ -532,8 +533,29 @@ fn nudge_line(label: &str, name: &str, reason: Option<&str>) -> String {
 /// (card `20261103-b-00824c`). A read failure is swallowed, matching
 /// `has_unread_mail`'s own best-effort posture: this is a hint after the
 /// caller's real command already succeeded, not a reason to fail it.
-fn print_unacked_mail_hint(name: &str, root: &std::path::Path) {
-    let log = ProjectLog::open(name.to_owned(), root);
+fn open_project_log(
+    config: &mv_config::load::Config,
+    name: &str,
+    root: &std::path::Path,
+) -> ProjectLog {
+    ProjectLog::open_with_aliases(name.to_owned(), config.project_aliases(name), root)
+}
+
+fn project_root_for_activity(
+    config: &mv_config::load::Config,
+    name: &str,
+) -> Result<PathBuf, Failure> {
+    if let Some(err) = super::renamed_project_error(config, name) {
+        return Err(err);
+    }
+    project_root_by_name(config, name).map_err(|e| match e {
+        Failure::Config(message) => Failure::ItemLookup(message),
+        other => other,
+    })
+}
+
+fn print_unacked_mail_hint(config: &mv_config::load::Config, name: &str, root: &std::path::Path) {
+    let log = open_project_log(config, name, root);
     let state_dir = root.join(".multiverse");
     if let Ok(page) = activity::read_inbox(&state_dir, &log, usize::MAX, true) {
         if !page.messages.is_empty() {
@@ -604,10 +626,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
     let body = args.get_one::<String>("message").expect("required");
     let (from, from_root) = current_project(args)?;
     let config = load_activity_config(args)?;
-    let to_root = project_root_by_name(&config, to).map_err(|e| match e {
-        Failure::Config(message) => Failure::ItemLookup(message),
-        other => other,
-    })?;
+    let to_root = project_root_for_activity(&config, to)?;
     let permitted = may_send(&config, &from, to);
     let id = args
         .get_one::<String>("id")
@@ -622,13 +641,18 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
         ));
     }
 
-    let own_log = ProjectLog::open(from.clone(), &from_root);
+    let own_log = open_project_log(&config, &from, &from_root);
     let mut linked_ask: Option<MessageRecord> = None;
     if !ask && !not_a_reply {
         let candidates: Vec<MessageRecord> = activity::open_asks(&own_log)
             .map_err(fail)?
             .into_iter()
-            .filter(|m| m.from_project == *to)
+            .filter(|m| {
+                config
+                    .canonical_project_name(&m.from_project)
+                    .unwrap_or(&m.from_project)
+                    == to
+            })
             .collect();
         if let Some(raw) = re_raw {
             let (qualifier, requested_seq) = activity::parse_ask_ref(raw).map_err(fail)?;
@@ -692,7 +716,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
     }
 
     if let Some(ask_message) = linked_ask {
-        let asker_log = ProjectLog::open(to.clone(), &to_root);
+        let asker_log = open_project_log(&config, to, &to_root);
         activity::reply(
             &own_log,
             &asker_log,
@@ -707,7 +731,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
         println!("sent to {to}.");
         println!("  linked as reply to #{}.", ask_message.seq);
     } else {
-        let recipient_log = ProjectLog::open(to.clone(), &to_root);
+        let recipient_log = open_project_log(&config, to, &to_root);
         let outcome = activity::send_message(
             &recipient_log,
             &id,
@@ -736,7 +760,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
             );
         }
     }
-    print_unacked_mail_hint(&from, &from_root);
+    print_unacked_mail_hint(&config, &from, &from_root);
     Ok(())
 }
 
@@ -764,17 +788,18 @@ fn reply(args: &ArgMatches) -> Result<(), Failure> {
     let (qualifier, seq) = activity::parse_ask_ref(raw).map_err(fail)?;
     let (holder_name, holder_root, ask) =
         resolve_open_ask(&own_name, &own_root, &config, qualifier.as_deref(), seq)?;
-    let holder_log = ProjectLog::open(holder_name.clone(), &holder_root);
-    let asker_root = project_root_by_name(&config, &ask.from_project).map_err(|e| match e {
-        Failure::Config(message) => Failure::ItemLookup(message),
-        other => other,
-    })?;
-    let asker_log = ProjectLog::open(ask.from_project.clone(), &asker_root);
-    let may_send_reverse = may_send(&config, &holder_name, &ask.from_project);
+    let holder_log = open_project_log(&config, &holder_name, &holder_root);
+    let asker_name = config
+        .canonical_project_name(&ask.from_project)
+        .unwrap_or(&ask.from_project)
+        .to_string();
+    let asker_root = project_root_for_activity(&config, &asker_name)?;
+    let asker_log = open_project_log(&config, &asker_name, &asker_root);
+    let may_send_reverse = may_send(&config, &holder_name, &asker_name);
     let reply_id = args
         .get_one::<String>("id")
         .cloned()
-        .unwrap_or_else(|| default_message_id(&holder_name, &ask.from_project));
+        .unwrap_or_else(|| default_message_id(&holder_name, &asker_name));
     // The caller relays this reply on `holder_name`'s behalf exactly when
     // they are not `holder_name` itself — `resolve_open_ask` has already
     // confirmed that caller can only then be `ask.from_project`, the
@@ -795,16 +820,15 @@ fn reply(args: &ArgMatches) -> Result<(), Failure> {
         SendOutcome::Sent { seq } => {
             if relayed_by.is_some() {
                 println!(
-                    "replied to {} as seq {seq}, relayed on behalf of {holder_name}",
-                    ask.from_project
+                    "replied to {asker_name} as seq {seq}, relayed on behalf of {holder_name}"
                 );
             } else {
-                println!("replied to {} as seq {seq}", ask.from_project);
+                println!("replied to {asker_name} as seq {seq}");
             }
         }
         SendOutcome::AlreadySent => println!("reply {reply_id} was already sent"),
     }
-    print_unacked_mail_hint(&own_name, &own_root);
+    print_unacked_mail_hint(&config, &own_name, &own_root);
     Ok(())
 }
 
@@ -838,16 +862,19 @@ fn resolve_open_ask(
     qualifier: Option<&str>,
     seq: u64,
 ) -> Result<(String, PathBuf, activity::OpenAsk), Failure> {
-    let own_log = ProjectLog::open(own_name.to_owned(), own_root);
+    let own_log = open_project_log(config, own_name, own_root);
     match activity::find_open_ask(&own_log, seq) {
         Ok(ask) => {
             if let Some(name) = qualifier {
-                if name != own_name && name != ask.from_project {
+                let ask_from_canonical = config
+                    .canonical_project_name(&ask.from_project)
+                    .unwrap_or(&ask.from_project);
+                if name != own_name && name != ask.from_project && name != ask_from_canonical {
                     return Err(Failure::Operation(format!(
                         "{name:?} names neither {own_name:?} nor #{seq}'s own sender \
                          ({from:?}); it is held here regardless of the qualifier \
                          given — retry with `reply {seq}` or `reply {from}#{seq}`.",
-                        from = ask.from_project
+                        from = ask_from_canonical
                     )));
                 }
             }
@@ -867,9 +894,13 @@ fn resolve_open_ask(
                 let Some(path) = project.path.value() else {
                     continue;
                 };
-                let log = ProjectLog::open(name.clone(), std::path::Path::new(path));
+                let log = open_project_log(config, name, std::path::Path::new(path));
                 if let Ok(ask) = activity::find_open_ask(&log, seq) {
-                    if ask.from_project == own_name {
+                    if config
+                        .canonical_project_name(&ask.from_project)
+                        .unwrap_or(&ask.from_project)
+                        == own_name
+                    {
                         suggestions.push(name.clone());
                     }
                 }
@@ -878,13 +909,13 @@ fn resolve_open_ask(
             Err(unknown_ask(seq, own_name, &suggestions))
         }
         Some(holder_name) => {
-            let holder_root = project_root_by_name(config, holder_name).map_err(|e| match e {
-                Failure::Config(message) => Failure::ItemLookup(message),
-                other => other,
-            })?;
-            let holder_log = ProjectLog::open(holder_name.to_string(), &holder_root);
+            let holder_root = project_root_for_activity(config, holder_name)?;
+            let holder_log = open_project_log(config, holder_name, &holder_root);
             let ask = activity::find_open_ask(&holder_log, seq).map_err(fail)?;
-            if holder_name != own_name && ask.from_project != own_name {
+            let ask_from_canonical = config
+                .canonical_project_name(&ask.from_project)
+                .unwrap_or(&ask.from_project);
+            if holder_name != own_name && ask_from_canonical != own_name {
                 return Err(Failure::Operation(format!(
                     "{own_name:?} cannot act on {holder_name}#{seq}: \
                      that ask is {} -> {holder_name}",
@@ -896,9 +927,11 @@ fn resolve_open_ask(
             // clear its own `[activity.pairs]` pair, the same re-check
             // `close_ref` applies before it writes into a holder's log —
             // being this ask's own sender is authorization to *act* on it,
-            // not a bypass of deny-by-default messaging.
+            // not a bypass of deny-by-default messaging. A missing pair is
+            // the same needs-config refusal (exit 3) `close_ref`'s and
+            // `send`'s own `[activity.pairs]` checks return.
             if holder_name != own_name && !may_send(config, own_name, holder_name) {
-                return Err(Failure::Operation(format!(
+                return Err(Failure::ItemLookup(format!(
                     "{own_name:?} may not relay a reply into {holder_name:?}'s log: \
                      activity messaging is deny-by-default and no [activity.pairs] \
                      entry permits {own_name} -> {holder_name}."
@@ -944,7 +977,7 @@ fn close_ref(
              [activity.pairs] entry permits {own_name} -> {holder_name}."
         )));
     }
-    let holder_log = ProjectLog::open(holder_name.clone(), &holder_root);
+    let holder_log = open_project_log(config, &holder_name, &holder_root);
     let label = ask_ref_label(raw);
     if activity::has_close_record(&holder_log, ask.seq).map_err(fail)? {
         println!("already closed {label}.");
@@ -962,17 +995,18 @@ fn close_ref(
         )
     } else {
         println!("closed {label}.");
-        let asker_root = project_root_by_name(config, &ask.from_project).map_err(|e| match e {
-            Failure::Config(message) => Failure::ItemLookup(message),
-            other => other,
-        })?;
+        let asker_name = config
+            .canonical_project_name(&ask.from_project)
+            .unwrap_or(&ask.from_project)
+            .to_string();
+        let asker_root = project_root_for_activity(config, &asker_name)?;
         (
-            ask.from_project.clone(),
+            asker_name,
             asker_root,
             format!("closed {label} without a reply: {reason}"),
         )
     };
-    let notice_log = ProjectLog::open(notice_to.clone(), &notice_root);
+    let notice_log = open_project_log(config, &notice_to, &notice_root);
     let notice_id = default_message_id(own_name, &notice_to);
     match activity::send_message(
         &notice_log,
@@ -1001,7 +1035,7 @@ fn close_ref(
             }
         }
     }
-    print_unacked_mail_hint(own_name, own_root);
+    print_unacked_mail_hint(config, own_name, own_root);
     Ok(())
 }
 
@@ -1021,7 +1055,7 @@ fn resolve_ask(
 ) -> Result<(String, PathBuf, MessageRecord), Failure> {
     match qualifier {
         None => {
-            let own_log = ProjectLog::open(own_name.to_owned(), own_root);
+            let own_log = open_project_log(config, own_name, own_root);
             if let Some(ask) = activity::find_ask(&own_log, seq).map_err(fail)? {
                 return Ok((own_name.to_string(), own_root.to_path_buf(), ask));
             }
@@ -1033,9 +1067,13 @@ fn resolve_ask(
                 let Some(path) = project.path.value() else {
                     continue;
                 };
-                let log = ProjectLog::open(name.clone(), std::path::Path::new(path));
+                let log = open_project_log(config, name, std::path::Path::new(path));
                 if let Ok(Some(ask)) = activity::find_ask(&log, seq) {
-                    if ask.from_project == own_name {
+                    if config
+                        .canonical_project_name(&ask.from_project)
+                        .unwrap_or(&ask.from_project)
+                        == own_name
+                    {
                         suggestions.push(name.clone());
                     }
                 }
@@ -1044,15 +1082,15 @@ fn resolve_ask(
             Err(unknown_ask(seq, own_name, &suggestions))
         }
         Some(in_project) => {
-            let holder_root = project_root_by_name(config, in_project).map_err(|e| match e {
-                Failure::Config(message) => Failure::ItemLookup(message),
-                other => other,
-            })?;
-            let holder_log = ProjectLog::open(in_project.to_string(), &holder_root);
+            let holder_root = project_root_for_activity(config, in_project)?;
+            let holder_log = open_project_log(config, in_project, &holder_root);
             let ask = activity::find_ask(&holder_log, seq)
                 .map_err(fail)?
                 .ok_or_else(|| unknown_ask(seq, in_project, &[]))?;
-            if in_project != own_name && ask.from_project != own_name {
+            let ask_from_canonical = config
+                .canonical_project_name(&ask.from_project)
+                .unwrap_or(&ask.from_project);
+            if in_project != own_name && ask_from_canonical != own_name {
                 return Err(Failure::Operation(format!(
                     "{own_name:?} cannot act on {in_project}#{}: \
                      that ask is {} -> {}",
@@ -1080,14 +1118,11 @@ fn show(args: &ArgMatches) -> Result<(), Failure> {
     let (project_name, project_root) = match qualifier {
         None => (own_name, own_root),
         Some(name) => {
-            let root = project_root_by_name(&config, &name).map_err(|e| match e {
-                Failure::Config(message) => Failure::ItemLookup(message),
-                other => other,
-            })?;
+            let root = project_root_for_activity(&config, &name)?;
             (name, root)
         }
     };
-    let log = ProjectLog::open(project_name.clone(), &project_root);
+    let log = open_project_log(&config, &project_name, &project_root);
     let message = activity::find_message(&log, seq)
         .map_err(fail)?
         .ok_or_else(|| unknown_message(seq, &project_name))?;
@@ -1147,7 +1182,7 @@ fn broadcast(args: &ArgMatches) -> Result<(), Failure> {
             continue;
         };
         recipients.push((
-            ProjectLog::open(project_name.clone(), std::path::Path::new(path)),
+            open_project_log(&config, project_name, std::path::Path::new(path)),
             may_send(&config, &from, project_name),
         ));
     }
@@ -1174,6 +1209,8 @@ fn broadcast(args: &ArgMatches) -> Result<(), Failure> {
 
 fn inbox(args: &ArgMatches) -> Result<(), Failure> {
     let (name, root) = current_project(args)?;
+    let config = load_activity_config(args)?;
+    let aliases = config.project_aliases(&name);
     if is_hub_inbox(&name) {
         // Said once, up front, before either branch below: the hub's own
         // cwd resolves to its own project like any other, but this command
@@ -1190,23 +1227,15 @@ fn inbox(args: &ArgMatches) -> Result<(), Failure> {
     let limit = args.get_one::<u32>("limit").copied().unwrap_or(20) as usize;
     let replay_since = args.get_one::<u64>("replay-since").copied();
     let replay_last = args.get_one::<u32>("replay-last").copied();
-    // `--peek` is declared `conflicts_with` every replay flag in `args.rs`,
-    // so reaching here with a replay flag set means it is absent — matching
-    // Python's own refusal (`cli.py:13896-13918`) that a replay never
-    // acknowledges, so `--peek` has nothing to authorize or prevent, just
-    // enforced a step earlier, at the parser. `--as-nexus` is read below
-    // without that same conflict (card `20261115-b-2a0f8f`): it still has
-    // nothing to do here either, since neither replay branch ever reads it,
-    // but unlike `--peek` it is not a parse-time error to pass alongside
-    // a replay flag — just as inert.
     if let Some(since) = replay_since {
-        return replay_at(&name, &root, since);
+        return replay_at_with_aliases(&name, aliases, &root, since);
     }
     if let Some(last) = replay_last {
-        return replay_last_at(&name, &root, last as usize);
+        return replay_last_at_with_aliases(&name, aliases, &root, last as usize);
     }
-    inbox_at(
+    inbox_at_with_aliases(
         &name,
+        aliases,
         &root,
         limit,
         peek,
@@ -1241,6 +1270,7 @@ fn carries_dispatched_task_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[cfg(test)]
 fn inbox_at(
     name: &str,
     root: &std::path::Path,
@@ -1249,7 +1279,19 @@ fn inbox_at(
     as_nexus: bool,
     task_id: Option<&str>,
 ) -> Result<(), Failure> {
-    let log = ProjectLog::open(name.to_owned(), root);
+    inbox_at_with_aliases(name, &[], root, limit, peek, as_nexus, task_id)
+}
+
+fn inbox_at_with_aliases(
+    name: &str,
+    aliases: &[String],
+    root: &std::path::Path,
+    limit: usize,
+    peek: bool,
+    as_nexus: bool,
+    task_id: Option<&str>,
+) -> Result<(), Failure> {
+    let log = ProjectLog::open_with_aliases(name.to_owned(), aliases, root);
     let state_dir = root.join(".multiverse");
     let acking_requested = !peek;
     let task_id = task_id
@@ -1314,8 +1356,18 @@ fn task_id_refusal_message(name: &str, id: &str) -> String {
 /// deliberately not threaded through here, matching Python: `cli.py`'s own
 /// replay branch (`cli.py:13919-13924`) never reads `args.limit`, only
 /// `read_inbox`'s ordinary branch does.
+#[cfg(test)]
 fn replay_at(name: &str, root: &std::path::Path, since: u64) -> Result<(), Failure> {
-    let log = ProjectLog::open(name.to_owned(), root);
+    replay_at_with_aliases(name, &[], root, since)
+}
+
+fn replay_at_with_aliases(
+    name: &str,
+    aliases: &[String],
+    root: &std::path::Path,
+    since: u64,
+) -> Result<(), Failure> {
+    let log = ProjectLog::open_with_aliases(name.to_owned(), aliases, root);
     let messages =
         activity::replay_inbox(&log, since.saturating_sub(1), usize::MAX).map_err(fail)?;
     print_replay(name, &messages);
@@ -1328,8 +1380,18 @@ fn replay_at(name: &str, root: &std::path::Path, since: u64) -> Result<(), Failu
 /// selection than "since", so this reads everything through the same
 /// library call and keeps only the tail, rather than guessing a `since_seq`
 /// that would land on the same N.
+#[cfg(test)]
 fn replay_last_at(name: &str, root: &std::path::Path, last: usize) -> Result<(), Failure> {
-    let log = ProjectLog::open(name.to_owned(), root);
+    replay_last_at_with_aliases(name, &[], root, last)
+}
+
+fn replay_last_at_with_aliases(
+    name: &str,
+    aliases: &[String],
+    root: &std::path::Path,
+    last: usize,
+) -> Result<(), Failure> {
+    let log = ProjectLog::open_with_aliases(name.to_owned(), aliases, root);
     let mut messages = activity::replay_inbox(&log, 0, usize::MAX).map_err(fail)?;
     let keep = messages.len().saturating_sub(last);
     messages.drain(..keep);
@@ -2447,5 +2509,236 @@ mod tests {
         inbox_at("me", &root, 20, true, false, None).unwrap();
         replay_at("me", &root, 1).unwrap();
         replay_last_at("me", &root, 10).unwrap();
+    }
+
+    // --- Exact exit codes for every refusal branch (backlog
+    // `20261206-b-696f73`): 3 (`exit::NEEDS_CONFIG`) for a lookup or an
+    // `[activity.pairs]` question the human must answer, 1 (`exit::ERROR`)
+    // for an operational refusal. Each case also pins the message's stable
+    // leading text, so a branch that swaps its `Failure` variant fails here.
+
+    /// No wildcard arm: a new `ActivityError` variant must be classified
+    /// here before this test compiles, not silently land on exit 1.
+    fn expected_fail_code(e: &ActivityError) -> u8 {
+        match e {
+            ActivityError::NotPermitted { .. }
+            | ActivityError::NotHub(_)
+            | ActivityError::AskNotFound(_)
+            | ActivityError::InvalidAskRef { .. }
+            | ActivityError::RecipientDirectoryMissing { .. }
+            | ActivityError::UnknownCard { .. }
+            | ActivityError::TerminalCard { .. }
+            | ActivityError::AskNotHeldHere { .. } => crate::exit::NEEDS_CONFIG,
+            ActivityError::InvalidIdentifier { .. }
+            | ActivityError::BodyTooLarge { .. }
+            | ActivityError::DamagedRecord(_)
+            | ActivityError::CursorCorrupt
+            | ActivityError::CursorAheadOfLog { .. }
+            | ActivityError::FanOutPartial { .. }
+            | ActivityError::SequenceExhausted
+            | ActivityError::Io(_) => crate::exit::ERROR,
+        }
+    }
+
+    #[test]
+    fn fail_maps_each_activity_error_to_its_exact_exit_code_and_unprefixed_text() {
+        let errors = [
+            ActivityError::InvalidIdentifier {
+                kind: "message id",
+                value: "a b".into(),
+            },
+            ActivityError::BodyTooLarge { actual: 1 << 20 },
+            ActivityError::NotPermitted {
+                from: "a".into(),
+                to: "b".into(),
+            },
+            ActivityError::NotHub("a".into()),
+            ActivityError::DamagedRecord("seq=x".into()),
+            ActivityError::CursorCorrupt,
+            ActivityError::CursorAheadOfLog {
+                cursor: 9,
+                high_water: 1,
+            },
+            ActivityError::AskNotFound(4),
+            ActivityError::InvalidAskRef { raw: "x#".into() },
+            ActivityError::RecipientDirectoryMissing { name: "b".into() },
+            ActivityError::UnknownCard { card: "c".into() },
+            ActivityError::TerminalCard { card: "c".into() },
+            ActivityError::AskNotHeldHere {
+                project: "a".into(),
+                seq: 1,
+                holder: "b".into(),
+            },
+            ActivityError::FanOutPartial {
+                msg_id: "m".into(),
+                reached: "a".into(),
+                lost: "b".into(),
+            },
+            ActivityError::SequenceExhausted,
+            ActivityError::Io(std::io::Error::other("disk gone")),
+        ];
+        for error in errors {
+            let expected = expected_fail_code(&error);
+            let text = error.to_string();
+            let failure = fail(error);
+            assert_eq!(failure.code(), expected, "{text}");
+            // Neither `ItemLookup` nor `Operation` adds a prefix: the
+            // library's own text is exactly what reaches stderr.
+            assert_eq!(failure.to_string(), text);
+        }
+    }
+
+    /// Three configured projects. `a` holds ask #1 from `b` and ask #2
+    /// from `c`; `[activity.pairs]` permits only `a <-> b`, so `c` may
+    /// neither send to nor relay into `a`.
+    fn three_project_asks(dir: &std::path::Path) -> mv_config::load::Config {
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let toml = format!(
+            "[projects.a]\npath = \"{a}\"\n[projects.b]\npath = \"{b}\"\n\
+             [projects.c]\npath = \"{c}\"\n[activity.pairs]\na = [\"b\"]\nb = [\"a\"]\n",
+            a = dir.join("a").display(),
+            b = dir.join("b").display(),
+            c = dir.join("c").display(),
+        );
+        let config = mv_config::load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
+        let a_log = ProjectLog::open("a".to_owned(), &dir.join("a"));
+        for (id, from) in [("ask-b", "b"), ("ask-c", "c")] {
+            activity::send_message(
+                &a_log,
+                id,
+                from,
+                "a",
+                "which seat?",
+                true,
+                None,
+                true,
+                &redact,
+            )
+            .unwrap();
+        }
+        config
+    }
+
+    fn assert_failure(result: Result<impl std::fmt::Debug, Failure>, code: u8, prefix: &str) {
+        let failure = result.unwrap_err();
+        assert_eq!(failure.code(), code, "{failure}");
+        assert!(
+            failure.to_string().starts_with(prefix),
+            "{failure:?} does not start with {prefix:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_open_ask_refusals_carry_their_exact_exit_codes() {
+        let dir = temp_dir("exit-codes-resolve-open-ask");
+        let config = three_project_asks(&dir);
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+
+        // Unqualified miss: a lookup the caller must requalify (3).
+        assert_failure(
+            resolve_open_ask("a", &a, &config, None, 9),
+            3,
+            "no ask #9 in a's log; nothing to reply to or close",
+        );
+        assert_failure(
+            resolve_open_ask("b", &b, &config, None, 1),
+            3,
+            "no ask #1 in b's log; did you mean a#1?",
+        );
+        // Held here, but the qualifier names an unrelated project (1).
+        assert_failure(
+            resolve_open_ask("a", &a, &config, Some("c"), 1),
+            1,
+            "\"c\" names neither \"a\" nor #1's own sender (\"b\")",
+        );
+        // Qualifier names no configured project (3, path-free text).
+        assert_failure(
+            resolve_open_ask("a", &a, &config, Some("ghost"), 9),
+            3,
+            "unknown project \"ghost\"",
+        );
+        // Qualifier names a project whose log has no such ask (3).
+        assert_failure(
+            resolve_open_ask("a", &a, &config, Some("b"), 9),
+            3,
+            "no ask #9 found in this project's own routing log",
+        );
+        // Neither holder nor sender: an authorization refusal (1).
+        assert_failure(
+            resolve_open_ask("c", &c, &config, Some("a"), 1),
+            1,
+            "\"c\" cannot act on a#1: that ask is b -> a",
+        );
+        // The ask's own sender, but no `c -> a` pair: needs config (3),
+        // the same code as `close_ref`'s and `send`'s pair refusals.
+        assert_failure(
+            resolve_open_ask("c", &c, &config, Some("a"), 2),
+            3,
+            "\"c\" may not relay a reply into \"a\"'s log",
+        );
+    }
+
+    #[test]
+    fn resolve_ask_and_close_ref_refusals_carry_their_exact_exit_codes() {
+        let dir = temp_dir("exit-codes-resolve-ask");
+        let config = three_project_asks(&dir);
+        let (a, c) = (dir.join("a"), dir.join("c"));
+
+        assert_failure(
+            resolve_ask("a", &a, &config, None, 9),
+            3,
+            "no ask #9 in a's log; nothing to reply to or close",
+        );
+        assert_failure(
+            resolve_ask("a", &a, &config, Some("b"), 9),
+            3,
+            "no ask #9 in b's log; nothing to reply to or close",
+        );
+        assert_failure(
+            resolve_ask("a", &a, &config, Some("ghost"), 1),
+            3,
+            "unknown project \"ghost\"",
+        );
+        assert_failure(
+            resolve_ask("b", &dir.join("b"), &config, Some("a"), 2),
+            1,
+            "\"b\" cannot act on a#2: that ask is c -> a",
+        );
+
+        assert_failure(
+            close_ref("a", &a, &config, "not-a-ref", "closed"),
+            3,
+            "\"not-a-ref\" is not a SEQ or Project#SEQ",
+        );
+        // `c` sent a#2, so it may act on it, but no `c -> a` pair permits
+        // writing the close into `a`'s log.
+        assert_failure(
+            close_ref("c", &c, &config, "a#2", "retracted"),
+            3,
+            "\"c\" may not close an ask in \"a\"'s log",
+        );
+        let a_log = ProjectLog::open("a".to_owned(), &a);
+        assert!(!activity::is_closed(&a_log, 2).unwrap());
+    }
+
+    #[test]
+    fn update_and_show_lookups_exit_three() {
+        let root = temp_dir("exit-codes-update-show");
+        assert_failure(
+            update_at(
+                "a",
+                &root,
+                "20261101-fixer-abcdef",
+                UpdatePhase::Working,
+                "",
+            ),
+            3,
+            "no dispatched card '20261101-fixer-abcdef' found",
+        );
+        let missing = unknown_message(4, "a");
+        assert_eq!(missing.code(), 3);
+        assert_eq!(missing.to_string(), "no message #4 found in a's log");
     }
 }

@@ -33,7 +33,8 @@ how much of the engine is wired to them.
   routing log; may open panes. Must not silently spend quota or modify a
   project's worktree itself.
 - **Automatic or explicit:** launched by `multiverse start`, never
-  dispatched as a `--role`.
+  dispatched as a `--role`. A pinned project's Nexus runs on its pinned
+  seat; see [The Nexus of a pinned project](configuration.md#the-nexus-of-a-pinned-project).
 - **Escalates to:** a human for irreversible decisions; Council for
   high-stakes disagreement; Critic for review before a change is accepted.
 
@@ -84,6 +85,12 @@ how much of the engine is wired to them.
   `--reviewing` for a dedicated review pass.
 - **Escalates to:** Council for disputed findings, or Nexus for routine
   sign-off.
+- **Pinned projects:** a project pinned to one seat (`seat = "..."`) runs
+  its Critic on that same seat, so the review is same-vendor and recorded
+  `single_vendor_review=true`, unless the project sets
+  `borrow_critic = true` and the Critic is dispatched with
+  `--exclude-vendor` naming the pinned vendor. See
+  [Critic review on a pinned project](configuration.md#critic-review-on-a-pinned-project).
 
 ## Seer
 

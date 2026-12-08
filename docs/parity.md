@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 35 (`config`, `down`, `import-python`, `onboard`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `backlog retitle`, `config migrate`, `timer install`, `timer status`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 37 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `projects rename`, `timer install`, `timer status`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -48,6 +48,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 35 (`config`, `dow
 | `activity nudge` | yes | yes |
 | `activity reply` | yes | yes |
 | `activity send` | yes | yes |
+| `activity show` | — | yes (Rust-only) |
 | `activity update` | yes | yes |
 | `add` | yes | yes |
 | `backlog` | yes | yes |
@@ -71,11 +72,15 @@ Python top-level subcommands: 27. Rust top-level subcommands: 35 (`config`, `dow
 | `dispatch` | yes | yes |
 | `doctor` | yes | yes |
 | `down` | — | yes (Rust-only) |
+| `grant` | — | yes (Rust-only) |
 | `halt` | yes | yes |
 | `halt off` | yes | yes |
 | `halt on` | yes | yes |
 | `halt status` | yes | yes |
 | `health` | yes | yes |
+| `heavy` | — | yes (Rust-only) |
+| `heavy run` | — | yes (Rust-only) |
+| `heavy status` | — | yes (Rust-only) |
 | `import-python` | — | yes (Rust-only) |
 | `inspect` | yes | yes |
 | `new` | yes | yes |
@@ -83,6 +88,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 35 (`config`, `dow
 | `onboard` | — | yes (Rust-only) |
 | `presence` | yes | yes |
 | `projects` | yes | yes |
+| `projects rename` | — | yes (Rust-only) |
 | `result` | yes | yes |
 | `review-policy` | yes | yes |
 | `scratch` | yes | yes |
@@ -153,7 +159,7 @@ Rust about: Set the preferred seat
 
 | Positional | Python | Rust |
 |---|---|---|
-| `seat` | optional, nargs=? | optional |
+| `seat` | optional, nargs=? | variadic (1+ seat names in preference order), required unless `--clear`, conflicts with `--clear` |
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -211,11 +217,19 @@ prints one JSON array, one object per configured account, sorted by
 account name, alphabetical keys:
 
 ```json
-[{"account": "scout-1", "gauge": {"label": "daily window", "observed_at": null, "percent_left": 42, "resets_at": null, "stale": false}, "pool": "grok:test", "status": null, "usage": "42% left · daily window", "warn": null}]
+[{"account": "scout-1", "gauge": {"label": "daily window", "observed_at": null, "percent_left": 42, "resets_at": null, "stale": false}, "grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "last_error": null, "pool": "grok:test", "source": "builtin:grok", "status": null, "usage": "42% left · daily window", "warn": null}]
 ```
 
 - `account` — the configured account name.
 - `pool` — the pool the account belongs to.
+- `source` — `builtin:<vendor>` for a seat read by its builtin vendor
+  reader, or `provider:file` / `provider:command` / `provider:http-json`
+  for a configured `[accounts.<name>.usage]` table.
+- `last_error` — the configured provider's last fixed refresh error kind
+  (`timeout`, `http_status`, `parse`, `auth_missing`, `spawn`), or `null`.
+  The text line appends `· provider error: <kind>` for the same state.
+- `grants` — this seat's targeted operator lane grants
+  (`active_count`, `reservations[]`, `reserved_lanes`).
 - `gauge` — structured gauge object (`percent_left`, `label`, `resets_at`,
   `observed_at`, `stale`), or `null` when no gauge reading exists for the
   pool.
@@ -331,6 +345,18 @@ Rust about: Send a project message
 | `--not-a-reply` | flag | flag |  |
 | `--re` | N | SEQ |  |
 
+### `activity show`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Print one message in full, read-only
+
+| Positional | Rust |
+|---|---|
+| `seq` | required (`SEQ` or `Project#SEQ`) |
+
+No flags besides global `--config` / `--help`.
+
 ### `activity update`
 
 Rust about: Update card progress
@@ -356,6 +382,7 @@ Rust about: Register an existing project
 |---|---|---|---|
 | `--dry-run` | flag | flag |  |
 | `--name` | VAL | NAME |  |
+| `--seat` | — | SEAT | Rust-only. Writes `seat = "SEAT"` into the new `[projects.<name>]` table; an unknown seat exits 2 before anything is written. |
 
 ### `backlog`
 
@@ -533,7 +560,7 @@ Rust about: Show the task board
 | `--here` | flag | flag |  |
 | `--limit` | {auto,N} | {auto,N} | Same `{auto,N}` default auto. Off a tty, `auto` falls back to 10 cards. |
 | `--no-color` | flag | flag | Same as `--color never`. Wins if both `--color` and `--no-color` are passed. |
-| `--color` | — | {always,auto,never} | Rust-only (card `20261122-b-71379f`). Default `auto`: only a confirmed color terminal; inside a Herdr pane auto is off (`crates/mv-cli/src/args.rs`). |
+| `--color` | — | {always,auto,never} | Rust-only (card `20261122-b-71379f`). Default `auto`: only a confirmed color terminal, including a Herdr pane (`crates/mv-cli/src/args.rs`). |
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--status` | repeat {blocked,in-progress,backlog} {backlog, blocked, in-progress} | repeat {blocked,in-progress,backlog} | Repeatable column filter; a single selected column uses the full width. |
@@ -601,7 +628,7 @@ Rust about: Dispatch a scoped task to a worker; execution requires --yes
 | Positional | Python | Rust |
 |---|---|---|
 | `path` | required | required |
-| `task` | required | required |
+| `task` | required | required unless `--from-revise` (conflicts with it) |
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
@@ -610,10 +637,12 @@ Rust about: Dispatch a scoped task to a worker; execution requires --yes
 | `--dry-run` | flag | flag |  |
 | `--exclude-vendor` | repeat VENDOR | repeat VENDOR |  |
 | `--force` | flag | flag |  |
+| `--from-revise` | — | TASK_ID | Rust-only. Re-dispatches a task from its original brief and `revise` sidecar; replaces the `task` positional. |
 | `--full` | flag | flag |  |
 | `--input` | repeat PATH | repeat PATH | Rust readers receive absolute read-in-place pointers; writers retain input copies. See behavior below. |
 | `--into` | TASK_ID | TASK_ID |  |
 | `--no-reconcile` | flag | flag |  |
+| `--prefer` | — | repeat SEAT | Rust-only. Seats to try first when eligible, in order; overrides the fleet preference. |
 | `--reviewing` | repeat TASK_ID | repeat TASK_ID |  |
 | `--role` | ROLE {council, designer, explorer, fixer, librarian, observer, oracle, orchestrator, reviewer} | ROLE | Python choices are old role keys (default explorer); Rust write surface uses current names only. |
 | `--scope` | repeat PATH | repeat PATH |  |
@@ -658,6 +687,34 @@ Rust about: Halt dispatch, ask each project's Nexus to wrap, then close its work
 | `--dry-run` | flag | Show the plan without performing the operation |
 | `--for-upgrade` | flag | Prepare the fleet for a host or binary upgrade (alias for `multiverse upgrade-prep`) |
 
+### `grant`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Reserve fleet lanes for a project and tell its Nexus; --list, --revoke, or --notify manage grants
+
+| Positional | Rust |
+|---|---|
+| `project` | required unless `--list`, `--revoke`, or `--notify`; with `--list`, filters to that project |
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--lanes` | N | Lanes to reserve, a positive whole number (default 1) |
+| `--seat` | SEAT | Only dispatches on this seat may use the grant |
+| `--for` | DURATION | How long the grant lasts, e.g. 30m, 2h, 1h30m, 1d (default 2h, at most 30d) |
+| `--role` | ROLE | Role the grant is limited to |
+| `--reason` | TEXT | Why the lanes are granted (redacted before it is stored) |
+| `--card` | CARD_ID | Open backlog card ID (or unique prefix) to name in the grant notice |
+| `--brief` | PATH | Brief path to name in the grant notice |
+| `--list` | flag | List grants without changing them |
+| `--revoke` | GRANT_ID | Revoke a grant, releasing its unused lanes; running workers are not stopped |
+| `--notify` | GRANT_ID | Send a grant's pending notices, or retry a failed one once |
+
+`--list`, `--revoke`, and `--notify` are separate modes; each conflicts with
+the create-only flags (`--lanes`, `--seat`, `--for`, `--role`, `--reason`,
+`--card`, `--brief`) and with the other two modes. Values are validated in
+`commands::grant`, not in clap.
+
 ### `halt`
 
 Rust about: Control the fleet halt
@@ -692,6 +749,57 @@ Rust about: Report fleet health
 |---|---|---|---|
 | `--json` | flag | flag |  |
 
+### `heavy`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Serialize heavy commands through FIFO job slots
+
+No flags besides global `--config` / `--help`.
+
+### `heavy run`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Hold a slot until the wrapped command and its inheriting descendants exit
+
+| Positional | Rust |
+|---|---|
+| `CMD...` | required, after `--`; the command and its arguments |
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--pool` | POOL {local, remote, auto}, default `local` | Pool to admit against; auto selects remote when configured |
+| `--task` | ID | Optional task ID for status attribution |
+| `--label` | TEXT | Short display label; redacted before storing |
+| `--wait` | DURATION | Maximum queue wait, e.g. 30m or 1h30m (default `[heavy] default_wait`); conflicts with `--no-wait` |
+| `--no-wait` | flag | Refuse immediately if the slot is busy (exit 1) |
+
+Busy or timed out exits 1, usage 2, configuration 3; otherwise the child's exit code passes through (signal deaths as 128+n). Configuration: [`[heavy]`](configuration.md#heavy-heavy-job-slots).
+
+### `heavy status`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Read holder and FIFO waiter snapshots without creating state
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--json` | flag | Emit machine-readable JSON |
+| `--pool` | POOL {local, remote} | Restrict status to one pool |
+
+### `import-python`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Copy a Python install's config and fleet state into this install's config/state directories (copies only; never moves or deletes the source)
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--from` | DIR | Source directory to copy from (default: `$HOME/.config/multiverse`) |
+| `--dry-run` | flag | Show the plan without performing the operation |
+| `--force` | flag | Overwrite an existing destination file |
+
 ### `inspect`
 
 Rust about: Inspect project context
@@ -718,7 +826,10 @@ Rust about: Create, register, and start a project
 |---|---|---|---|
 | `--dry-run` | flag | flag |  |
 | `--path` | DIR | PATH |  |
+| `--seat` | — | SEAT | Rust-only. Same as `add --seat`; an unknown seat exits 2 before any directory is created. |
 | `--yes` | flag | flag |  |
+
+The final `start` runs in-process from the same resolved config file, so a global `--config <path>` applies to both the registration and the start.
 
 ### `notify`
 
@@ -747,7 +858,7 @@ No positionals.
 |---|---|---|
 | `--non-interactive` | flag | Apply recommended defaults without prompting |
 | `--dry-run` | flag | Show the plan without performing the operation |
-| `--yes` | flag | Explicitly authorize overwriting a config that already has accounts |
+| `--yes` | flag | Explicitly authorize the operation (here: merging new seats into a config that already has accounts) |
 | `--project` | PATH | Register this existing git repository as the first project |
 | `--name` | NAME | Configured name for `--project` |
 | `--start` | flag | After adding the first project, run `multiverse start` |
@@ -762,11 +873,30 @@ Rust about: Report operator presence (exit 2 if unknown)
 
 ### `projects`
 
-Rust about: List configured projects
+Rust about: List or manage configured projects
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--names` | flag | flag |  |
+
+### `projects rename`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Rename a registered project (and optionally move its repo directory)
+
+| Positional | Rust |
+|---|---|
+| `old` | required (current registered project name) |
+| `new` | required (new project name) |
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--path` | NEW_DIR | Move the project directory to NEW_DIR and repair git worktrees |
+| `--dry-run` | flag | Show the plan without performing the operation |
+| `--wait` | DUR | Wait up to DUR (e.g. 30s, 5m) for running lanes to finish before renaming |
+
+Behavior, locks, and the rewritten-state inventory: [Renaming a project](configuration.md#renaming-a-project-multiverse-projects-rename).
 
 ### `result`
 
@@ -860,15 +990,18 @@ keeps the configured-projects listing and adds a one-line hint.
 
 Rust-only. Python has no matching subcommand.
 
-Rust about: Print the read-only, versioned fleet status feed (v1: --json only)
+Rust about: Read or atomically write the versioned fleet status feed
 
-No positionals. Plain `status` without `--json` exits 1 (no text view yet).
+No positionals. Plain `status` with neither `--json` nor `--write` prints a short text view: one line per project with its seat, queue, and `single-vendor review` / `critic may borrow` flag, plus any borrowed Critics, read from config and routing logs only (never Herdr, never a write).
 
 | Flag | Shape | Help |
 |---|---|---|
 | `--json` | flag | Emit machine-readable JSON |
+| `--write` | flag | Write <state>/status/status.json atomically (mode 0600) |
+| `--trigger` | SOURCE {command, event, tick, timer} | Hidden; requires `--write`. Snapshot producer trigger (`producer.trigger`) |
+| `--interval-seconds` | N (≥ 1) | Hidden; requires `--write`. Periodic producer's interval, recorded as `producer.interval_s` |
 
-Emits one line of schema v1 JSON (`schema_version: 1`, `kind: "multiverse.status"`, `generated_at`, `producer`, `fleet`, `seats`, `projects`) from typed structs (`crates/mv-cli/src/commands/status.rs`; schema in [`docs/proposals/status-feed.md`](proposals/status-feed.md)). Read-only: never reconciles, stamps `orchestrator-pass`, runs usage providers, spawns `grok`, touches the Claude token cache, or reads pane text. When Herdr is unreachable (`producer.herdr_ok: false`), every Herdr-derived field is `null`, never `0`. `blocked[]` (slice 2) is not emitted yet.
+Emits one line of schema v1 JSON (`schema_version: 1`, `kind: "multiverse.status"`, `generated_at`, `producer`, `fleet` including `fleet.grants`, `fleet.heavy_slots`, and `fleet.own_queues`, `seats`, `projects`, and `blocked[]`) from typed structs (`crates/mv-cli/src/commands/status.rs`; schema in [`docs/proposals/status-feed.md`](proposals/status-feed.md)). `--write` atomically writes the same line to `<state>/status/status.json`; `--json --write` writes and prints identical bytes. Never reconciles, stamps `orchestrator-pass`, spawns `grok`, or touches the Claude token cache. `--json` alone never runs usage providers; `--write` first refreshes configured `[accounts.<name>.usage]` providers and is refused with exit 1 under `MULTIVERSE_READ_ONLY=1`. `blocked[]` makes one visible pane read per Herdr-`blocked` agent, classified in memory and never emitted. When Herdr is unreachable (`producer.herdr_ok: false`), every Herdr-derived field (including `blocked`) is `null`, never `0` or `[]`; `fleet.grants` and `fleet.heavy_slots` stay populated from disk.
 
 ### `stop`
 
@@ -906,6 +1039,7 @@ Rust about: Inspect or update project tasks
 | `--acknowledge` | TASK | TASK_ID |  |
 | `--acknowledges` | ORDINAL | ORDINAL |  |
 | `--close-stranded` | flag | flag |  |
+| `--for-pane` | — | PANE_OR_AGENT | Rust-only. Read-only task details for an exact pane ID or agent name; conflicts with `projects` and the write/select flags. |
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--reason` | TEXT | TEXT |  |
@@ -936,6 +1070,7 @@ Rust about: Write and load the host timer; --dry-run prints the files and comman
 | Flag | Shape | Help |
 |---|---|---|
 | `--interval-minutes` | N (1–1440, default `60`) | Minutes between ticks, 1-1440 |
+| `--status-interval-seconds` | N (10–3600) | Also install a second job running `status --write --trigger timer --interval-seconds N` every N seconds |
 | `--dry-run` | flag | Show the plan without performing the operation |
 
 ### `timer status`
@@ -1001,9 +1136,14 @@ Rust about: List worker sessions; auto-reconciles unrecorded outcomes unless --r
 keys:
 
 ```json
-{"halted": null, "max_concurrent": 3, "nexus_sessions": 0, "projects": [{"ceiling": 3, "name": "sandbox", "open": 0}], "seats": [{"name": "seat-b", "open": 0}], "worker_count": 1, "workers": [{"age": null, "outcome": null, "project": null, "role": "scout", "seat": "seat-b", "status": "working", "task": null}]}
+{"grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "halted": null, "max_concurrent": 3, "nexus_sessions": 0, "projects": [{"ceiling": 3, "name": "sandbox", "open": 0}], "seats": [{"name": "seat-b", "open": 0}], "worker_count": 1, "workers": [{"age": null, "outcome": null, "project": null, "role": "scout", "seat": "seat-b", "status": "working", "task": null}]}
 ```
 
+- `grants` — active operator lane grant reservations: `active_count`,
+  `reserved_lanes`, and `reservations[]` (one object per active grant with
+  `consumed_lanes`, `expires_at`, `id`, `project`, `remaining_lanes`,
+  `role`, `seat`, `status`, `total_lanes`; never the reason or operator).
+  An unreadable grant store is an error, not zero reservations.
 - `workers` — the table's own rows (`age`/`outcome`/`project`/`role`/
   `seat`/`status`/`task`), or `null` when Herdr was unreachable (an empty,
   reachable fleet is `[]`). A field the text table shows as `\u{2014}`
@@ -1104,13 +1244,13 @@ No remaining clap-surface gaps are carded. Board `--watch`/`--limit`/`--cards-pe
 
 Handlers already reject several of these at runtime; clap is looser than argparse.
 
-- `inspect --reason`, `activity close --reason`, and `activity update --phase` are required in clap on Rust, matching Python (`activity update --phase` also enforces `{working, finding, wait}` in clap, `crates/mv-cli/src/args.rs:335-345,647-651,701-710`).
-- `backlog mark-asked --recommend` is a required integer on both sides (`i64` in clap, `crates/mv-cli/src/args.rs:829-836`, with 1-based range checked in `commands::backlog`).
-- Cwd-scoped `backlog` writes: `backlog add` (`<title>...`), `backlog ask` (`<question>...`), and `backlog retitle` (`<item> <title>...`) accept multi-word variadic positionals (`num_args(1..)`, `crates/mv-cli/src/args.rs:716-718,780-784,792-794`). Single-card cwd-scoped commands (`done` / `reopen` / `annotate` / `reprioritize` / `show` / `mark-asked` / `answer`) take a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens (such as a leading project name) still reach the friendly in-handler refusal rather than a generic clap usage error.
+- `inspect --reason`, `activity close --reason`, and `activity update --phase` are required in clap on Rust, matching Python (`activity update --phase` also enforces `{working, finding, wait}` in clap, `crates/mv-cli/src/args.rs:376,744,798-801`).
+- `backlog mark-asked --recommend` is a required integer on both sides (`i64` in clap, `crates/mv-cli/src/args.rs:922-931`, with 1-based range checked in `commands::backlog`).
+- Cwd-scoped `backlog` writes: `backlog add` (`<title>...`), `backlog ask` (`<question>...`), and `backlog retitle` (`<item> <title>...`) accept multi-word variadic positionals (`num_args(1..)`, `crates/mv-cli/src/args.rs:812,877,888`). Single-card cwd-scoped commands (`done` / `reopen` / `annotate` / `reprioritize` / `show` / `mark-asked` / `answer`) take a single `item` positional plus a hidden trailing overflow positional so mistaken extra tokens (such as a leading project name) still reach the friendly in-handler refusal rather than a generic clap usage error.
 - `dispatch --column` is a closed, case-sensitive `{Explore, Execute, Review}` choice on both sides (`crates/mv-cli/src/args.rs:127`) — not free text as this page previously said; the accepted value is only looked up case-insensitively further downstream, as `column-{name}.md` (`crates/mv-engine/src/prompts.rs`).
-- Leftover host processes with cwd still inside a finished lane are report-only on both `--prune` and `tasks --reclaimable` (pid, command, cwd; operator ends them by hand). `sweep` reports the same class (`crates/mv-cli/src/commands/sweep.rs`'s `lane_process_notes`). Shared process-probe primitives live in `mv_engine::dockerreport` (`process_cwds`, `processes_under`, `protected`). `--reap` was removed (Mike's kill rule: never signal a pid found by a cwd scan).
+- Leftover host processes with cwd still inside a finished lane are report-only on both `--prune` and `tasks --reclaimable` (pid, command, cwd; operator ends them by hand). `sweep` reports the same class (`crates/mv-cli/src/commands/sweep.rs`'s `lane_process_notes`). Shared process-probe primitives live in `mv_engine::dockerreport` (`process_cwds`, `processes_under`, `protected`). `--reap` was removed (the operator's kill rule: never signal a pid found by a cwd scan).
 - `dispatch --role` / `backlog add --role` / `backlog ask --role`: Python argparse still lists the retired keys (and treats `orchestrator`/`council` as undispatchable on `dispatch`). Rust write surfaces accept current worker names only; unknown and retired names exit 3.
-- `notify --priority` is a closed, case-sensitive `{low, default, high, urgent}` choice on both sides (`crates/mv-cli/src/args.rs:320`) — not free text as this page previously said; Rust treats `urgent` as the bypass and every other value as normal (`commands::notify`).
+- `notify --priority` is a closed, case-sensitive `{low, default, high, urgent}` choice on both sides (`crates/mv-cli/src/args.rs:359`) — not free text as this page previously said; Rust treats `urgent` as the bypass and every other value as normal (`commands::notify`).
 - `backlog retitle <id> <title...>` is Rust-only. It updates a non-`done` card's title using existing `event=backlog` (`title=`) and `event=annotation` (`retitled from: <old>`) log records, so older readers continue folding the log unchanged.
 - `backlog add --source` / `backlog ask --source` widen only the source grammar to `[A-Za-z0-9][A-Za-z0-9._#-]{0,63}`. The routing-log codec splits on tabs and the first `=`, so `#` is stored literally with no quoting or format change and is covered by the existing CRC. Rust backlog history decoding accepts the same grammar and still accepts all old identifier sources and retired role names. This is an intentional divergence from frozen Python's identifier-only source validation; replay `backlog-source-reference` and `dispatch-read-only-input-pointers` against Rust only.
 - `config migrate` (`--dry-run`, `--backup`) is Rust-only. It rewrites retired role keys so an unmigrated Python `config.toml` can load.

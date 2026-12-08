@@ -27,9 +27,15 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "running",
-          "<ID>"
-        ]
+          "\nsandbox\n  * <ID>      builder    old-seat   running     —\n      dispatched ",
+          ", still running as '' — and still spending. Nothing here will stop it.\n\n1 task(s) marked * need a look."
+        ],
+        "stdout_not_contains": [
+          "awaiting",
+          "stranded",
+          "unrecorded"
+        ],
+        "stderr": ""
       }
     }
   ],

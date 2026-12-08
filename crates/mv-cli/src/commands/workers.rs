@@ -39,7 +39,7 @@
 //! stale AWAITING tasks are not expired here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use mv_config::load::{Config, Project};
@@ -534,7 +534,8 @@ pub(super) fn is_dispatched_name(config: &Config, name: &str) -> bool {
 }
 
 /// Whether `name` is a Nexus session — a project's own name, or the
-/// (current or legacy) Nexus agent name an interactive seat hosts for it.
+/// (current or legacy) Nexus agent name its Nexus seat hosts for it
+/// ([`Config::nexus_account`]: the `seat` pin, else the interactive seat).
 /// Such a pane is reported on the `nexus sessions` line and never holds a
 /// `max_concurrent` slot; `commands::dispatch::fleet_worker_count` uses
 /// this same test so the two exclude the same panes.
@@ -544,9 +545,8 @@ pub(super) fn is_nexus_session_name(config: &Config, name: &str) -> bool {
     }
     config.projects.values().any(|project| {
         config
-            .accounts
-            .values()
-            .filter(|account| account.interactive)
+            .nexus_account(&project.name)
+            .into_iter()
             .any(|account| {
                 [
                     mv_engine::fleet_start::nexus_agent_name(
@@ -567,10 +567,28 @@ pub(super) fn is_nexus_session_name(config: &Config, name: &str) -> bool {
     })
 }
 
+/// Whether `agents` contains a live Nexus pane for `project` — matching
+/// its project name or its current/legacy Nexus agent name on any seat.
+fn project_has_live_nexus(config: &Config, project: &Project, agents: &[LiveAgent]) -> bool {
+    if agents.iter().any(|agent| agent.name == project.name) {
+        return true;
+    }
+    let short = project.short.as_deref().unwrap_or("");
+    config.accounts.values().any(|account| {
+        [
+            mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
+            mv_engine::fleet_start::nexus_legacy_agent_name(&project.name, &account.short, short),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|nexus| agents.iter().any(|agent| agent.name == nexus))
+    })
+}
+
 const DASH: &str = "\u{2014}";
 
 /// A pane whose own content has not moved in this long is shown `stalled`
-/// regardless of what Herdr's own `agent_status` claims — Mike's rule.
+/// regardless of what Herdr's own `agent_status` claims — an operator rule.
 /// Herdr alone cannot tell a lane quietly waiting on its own background
 /// job from a dead one, since both can report the same status
 /// indefinitely; a pane that has produced no new content for this long is
@@ -579,7 +597,7 @@ const DASH: &str = "\u{2014}";
 const STALL_THRESHOLD: time::Duration = time::Duration::minutes(30);
 
 /// One `herdr pane read` per live agent with a pane id — the one read both
-/// [`pane_hashes`] (for [`stalled_panes`]) and [`build_report`] consume, so
+/// [`pane_hashes`] (for [`stalled_panes`]) and [`build_report_with_histories`] consume, so
 /// background-work checks cost no second Herdr call.
 /// `None` (a failed read) is kept as `None` rather than dropped, so that
 /// pane still fails open to "just changed" instead of silently vanishing
@@ -641,6 +659,111 @@ struct WorkerRow {
     seat: String,
     status: String,
     outcome: String,
+    /// Where this row's joined task keeps its lane — `None` for a row
+    /// recognized by name alone, which has no task to look up.
+    lane: Option<LaneRef>,
+    /// `--json` only: [`lane_last_activity`] formatted as RFC 3339 UTC, or
+    /// `None` (JSON `null`) when nothing is known. Filled by `run` just
+    /// before [`render_json`], so the text table never pays for the reads.
+    last_activity: Option<String>,
+}
+
+/// One joined task's project root plus the ids that name its status files
+/// (`task_id`) and its worktree/branch (`lane_id`, which differs from
+/// `task_id` for a task dispatched `--into` another task's lane).
+struct LaneRef {
+    root: PathBuf,
+    task_id: String,
+    lane_id: String,
+}
+
+/// The most recent sign of life for one lane, read without Herdr and
+/// without writing anything: the commit time of `multiverse/<lane_id>`
+/// (one `git log -1` call), and the mtimes of the task's `status` and
+/// `result.md` (lane and main checkout copies) and of the lane worktree's
+/// own `HEAD`/`index`. Herdr's `agent list` carries no last-output or
+/// updated timestamp (`fixtures/herdr/agent-list*.json`), so the pane
+/// contributes nothing here. `None` when no source answers; an instant at
+/// or before the Unix epoch is discarded rather than reported, so a
+/// zeroed mtime never reads as activity in 1970.
+fn lane_last_activity(lane: &LaneRef) -> Option<time::OffsetDateTime> {
+    if !mv_core::id::is_valid_identifier(&lane.task_id) {
+        return None;
+    }
+    let lane_root = mv_state::tasks::safe_lane_root(&lane.root, &lane.lane_id);
+    let mut files = Vec::new();
+    for parent in lane_root.iter().chain(std::iter::once(&lane.root)) {
+        let task_dir = parent.join(".multiverse/tasks").join(&lane.task_id);
+        files.push(task_dir.join("status"));
+        files.push(task_dir.join("result.md"));
+    }
+    if let Some(git_dir) = lane_root.as_deref().and_then(worktree_git_dir) {
+        files.push(git_dir.join("HEAD"));
+        files.push(git_dir.join("index"));
+    }
+    let commit = lane_root
+        .is_some()
+        .then(|| lane_branch_commit_time(&lane.root, &lane.lane_id))
+        .flatten();
+    files
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok()?.modified().ok())
+        .map(time::OffsetDateTime::from)
+        .chain(commit)
+        .filter(|instant| instant.unix_timestamp() > 0)
+        .max()
+}
+
+/// The git directory behind a lane worktree: `<lane>/.git` itself when it
+/// is a directory, else the `gitdir:` its `.git` file points at (relative
+/// paths resolve against the lane).
+fn worktree_git_dir(lane_root: &Path) -> Option<PathBuf> {
+    let dot_git = lane_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = Path::new(
+        text.lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))?
+            .trim(),
+    );
+    Some(lane_root.join(gitdir))
+}
+
+/// Committer time of the tip of `refs/heads/multiverse/<lane_id>` in the
+/// project repo: one `git log -1 --format=%ct` call. `None` when the branch
+/// does not exist or git cannot answer. The fully qualified ref keeps a
+/// lane id from ever being read as an option or an ambiguous revision.
+fn lane_branch_commit_time(root: &Path, lane_id: &str) -> Option<time::OffsetDateTime> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["log", "-1", "--format=%ct"])
+        .arg(format!("refs/heads/multiverse/{lane_id}"))
+        .arg("--")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let seconds = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    time::OffsetDateTime::from_unix_timestamp(seconds).ok()
+}
+
+/// Fills every joined row's `last_activity` for `--json`.
+fn fill_last_activity(report: &mut WorkersReport) {
+    for row in report.rows.iter_mut().flatten() {
+        row.last_activity = row
+            .lane
+            .as_ref()
+            .and_then(lane_last_activity)
+            .map(mv_core::time::format_seconds_utc);
+    }
 }
 
 fn render_table(rows: &[WorkerRow]) -> String {
@@ -727,7 +850,7 @@ fn is_open_agent_status(status: &str) -> bool {
 /// `started` has not landed yet). Idle/done past that grace do not occupy.
 fn open_seat_counts<'a>(
     config: &'a Config,
-    history: &[(&'a Project, mv_state::tasks::SweepTask)],
+    history: &[(&'a Project, &'a mv_state::tasks::SweepTask)],
     agents: &[LiveAgent],
 ) -> BTreeMap<&'a str, u32> {
     let status_by_name: HashMap<&str, &str> = agents
@@ -761,7 +884,7 @@ fn open_seat_counts<'a>(
     let mut nameless_root_claimed: HashSet<&str> = HashSet::new();
     let mut counts = BTreeMap::<&str, u32>::new();
     for &index in latest.values() {
-        let (project, task) = &history[index];
+        let (project, task) = history[index];
         if task.recorded {
             continue;
         }
@@ -923,11 +1046,208 @@ struct WorkersReport {
     /// `(seat name, open count)`; `open` is `None` only when Herdr was
     /// unreachable.
     seats: Vec<(String, Option<u32>)>,
-    /// `(project name, open count, ceiling)`; `open` is `None` only when
-    /// Herdr was unreachable.
-    projects: Vec<(String, Option<u32>, u32)>,
+    /// `(project name, open count, ceiling, dormant)`; `open` is `None` only
+    /// when Herdr was unreachable. `dormant` is true only when Herdr answered,
+    /// `project.autostart` is false, and the project has no live Nexus pane.
+    projects: Vec<(String, Option<u32>, u32, bool)>,
     orchestrator_count: Option<u32>,
     grants: GrantReservations,
+    /// Seat caps and own queues (card `20261207-b-540d0a`); `None` unless
+    /// the config uses `[seats.<seat>]`, a project `seat`, `queue = "own"`,
+    /// or `seat_caps`, so a config without them reads exactly as before.
+    placement: Option<PlacementReport>,
+}
+
+/// `workers`' seat-cap and own-queue sections (card `20261207-b-540d0a`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PlacementReport {
+    /// `(seat, open across every project, fleet-wide cap)` for every seat
+    /// with a cap: the lower of `accounts limit` and `[seats.<seat>]
+    /// max_lanes`. `open` is `None` only when Herdr was unreachable.
+    seat_caps: Vec<(String, Option<u32>, u32)>,
+    /// `(project, seat, this project's lanes on it, project cap, pinned)`
+    /// for each `seat_caps` entry and each pinned seat.
+    project_seats: Vec<(String, String, u32, Option<u32>, bool)>,
+    /// `(project, own lanes, max_lanes, pinned seat)` for each own queue.
+    own_queues: Vec<(String, u32, u32, Option<String>)>,
+}
+
+/// Builds [`PlacementReport`] from the same per-project histories the rest
+/// of the report used; per-project lanes are counted the way dispatch
+/// enforces `seat_caps` and `max_lanes`.
+fn placement_report(
+    config: &Config,
+    state_dir: Option<&Path>,
+    seats: &[(String, Option<u32>)],
+    histories: &[ProjectHistory<'_>],
+) -> Option<PlacementReport> {
+    if !config.has_seat_placement() {
+        return None;
+    }
+    let mut report = PlacementReport::default();
+    for (name, open) in seats {
+        let state_cap = state_dir.and_then(|dir| mv_engine::seatstate::get_cap(dir, name));
+        if let Some(cap) = mv_engine::dispatch::seat_limit(state_cap, config.seat_max_lanes(name)) {
+            report.seat_caps.push((name.clone(), *open, cap));
+        }
+    }
+    let mut names: Vec<&String> = config.projects.keys().collect();
+    names.sort();
+    for name in names {
+        let placement = config.placement(name);
+        let tasks: &[mv_state::tasks::SweepTask] = histories
+            .iter()
+            .find(|entry| &entry.project.name == name)
+            .map_or(&[], |entry| entry.tasks.as_slice());
+        let lanes = super::dispatch::project_seat_lanes(config, tasks);
+        let mut seats: Vec<&String> = placement.seat_caps.keys().collect();
+        if let Some(pinned) = &placement.seat {
+            if !seats.contains(&pinned) {
+                seats.push(pinned);
+            }
+        }
+        seats.sort();
+        for seat in seats {
+            report.project_seats.push((
+                name.clone(),
+                seat.clone(),
+                lanes.get(seat).copied().unwrap_or(0),
+                placement.seat_caps.get(seat).copied(),
+                placement.seat.as_ref() == Some(seat),
+            ));
+        }
+        if let Some(max_lanes) = placement.max_lanes {
+            report.own_queues.push((
+                name.clone(),
+                super::dispatch::worker_lane_count(tasks),
+                max_lanes,
+                placement.seat.clone(),
+            ));
+        }
+    }
+    Some(report)
+}
+
+/// [`PlacementReport`]'s text lines, appended after the summary lines.
+fn placement_lines(report: &PlacementReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !report.seat_caps.is_empty() {
+        lines.push(format!(
+            "seat caps (all projects): {}",
+            report
+                .seat_caps
+                .iter()
+                .map(|(seat, open, cap)| format!(
+                    "{seat} {}/{cap}",
+                    open.map_or("?".to_string(), |n| n.to_string())
+                ))
+                .collect::<Vec<_>>()
+                .join("  ")
+        ));
+    }
+    if !report.project_seats.is_empty() {
+        lines.push(format!(
+            "project seat caps: {}",
+            report
+                .project_seats
+                .iter()
+                .map(|(project, seat, open, cap, pinned)| {
+                    let cap = cap.map_or("-".to_string(), |n| n.to_string());
+                    let pin = if *pinned { " (pinned)" } else { "" };
+                    format!("{project} on {seat} {open}/{cap}{pin}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if !report.own_queues.is_empty() {
+        lines.push(format!(
+            "own queues (not counted in workers/max_concurrent): {}",
+            report
+                .own_queues
+                .iter()
+                .map(|(project, open, max_lanes, seat)| match seat {
+                    Some(seat) => format!("{project} {open}/{max_lanes} on {seat}"),
+                    None => format!("{project} {open}/{max_lanes}"),
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    lines
+}
+
+/// [`PlacementReport`]'s three top-level `--json` keys, each preceded by
+/// `, ` so it splices into [`render_json`]'s alphabetical key order.
+fn placement_json(report: &PlacementReport) -> (String, String, String) {
+    let own_queues: Vec<String> = report
+        .own_queues
+        .iter()
+        .map(|(project, open, max_lanes, seat)| {
+            format!(
+                "{{\"max_lanes\": {max_lanes}, \"name\": {}, \"open\": {open}, \"seat\": {}}}",
+                json_escape(project),
+                seat.as_deref()
+                    .map_or_else(|| "null".to_owned(), json_escape)
+            )
+        })
+        .collect();
+    let project_seats: Vec<String> = report
+        .project_seats
+        .iter()
+        .map(|(project, seat, open, cap, pinned)| {
+            format!(
+                "{{\"cap\": {}, \"open\": {open}, \"pinned\": {pinned}, \"project\": {}, \"seat\": {}}}",
+                json_opt_u32(*cap),
+                json_escape(project),
+                json_escape(seat)
+            )
+        })
+        .collect();
+    let seat_caps: Vec<String> = report
+        .seat_caps
+        .iter()
+        .map(|(seat, open, cap)| {
+            format!(
+                "{{\"cap\": {cap}, \"name\": {}, \"open\": {}}}",
+                json_escape(seat),
+                json_opt_u32(*open)
+            )
+        })
+        .collect();
+    (
+        format!(", \"own_queues\": [{}]", own_queues.join(", ")),
+        format!(", \"project_seat_caps\": [{}]", project_seats.join(", ")),
+        format!(", \"seat_caps\": [{}]", seat_caps.join(", ")),
+    )
+}
+
+/// One invocation's folded task history for one configured project, shared
+/// across auto-reconcile, report construction (including the fleet-cap count),
+/// and the plain-text unrecorded-outcomes note so `workers` folds each
+/// project's routing log once per run.
+struct ProjectHistory<'c> {
+    project: &'c Project,
+    root: &'c Path,
+    tasks: Vec<mv_state::tasks::SweepTask>,
+}
+
+fn load_project_histories<'c>(
+    config: &'c Config,
+    load: &mut impl FnMut(&Path) -> Vec<mv_state::tasks::SweepTask>,
+) -> Vec<ProjectHistory<'c>> {
+    config
+        .projects
+        .values()
+        .filter_map(|project| {
+            let root = project_path(project)?;
+            Some(ProjectHistory {
+                project,
+                root,
+                tasks: load(root),
+            })
+        })
+        .collect()
 }
 
 /// Builds the full `workers` report. Takes already-fetched live agents
@@ -945,11 +1265,23 @@ struct WorkersReport {
 /// Idle/done Claude panes with running shells display `waiting-on-shell`;
 /// Antigravity panes with running tasks display `working`. Both take
 /// precedence over `stalled`. These overrides only change the displayed status.
+#[cfg(test)]
 fn build_report(
     config: &Config,
     agents: Option<&[LiveAgent]>,
     stalled_panes: &HashSet<String>,
     pane_texts: &HashMap<String, Option<String>>,
+) -> WorkersReport {
+    let histories = load_project_histories(config, &mut mv_state::tasks::sweep_tasks);
+    build_report_with_histories(config, agents, stalled_panes, pane_texts, &histories)
+}
+
+fn build_report_with_histories(
+    config: &Config,
+    agents: Option<&[LiveAgent]>,
+    stalled_panes: &HashSet<String>,
+    pane_texts: &HashMap<String, Option<String>>,
+    histories: &[ProjectHistory<'_>],
 ) -> WorkersReport {
     let display_status = |agent: &LiveAgent, seat: &str| {
         let kind = config
@@ -979,16 +1311,9 @@ fn build_report(
     let mut accounts: Vec<&String> = config.accounts.keys().collect();
     accounts.sort();
 
-    let history: Vec<_> = config
-        .projects
-        .values()
-        .flat_map(|project| {
-            project_path(project)
-                .map(mv_state::tasks::sweep_tasks)
-                .unwrap_or_default()
-                .into_iter()
-                .map(move |task| (project, task))
-        })
+    let history: Vec<(&Project, &mv_state::tasks::SweepTask)> = histories
+        .iter()
+        .flat_map(|entry| entry.tasks.iter().map(move |task| (entry.project, task)))
         .collect();
     let mut seat_counts = BTreeMap::<&str, u32>::new();
     let mut project_counts = BTreeMap::<&str, u32>::new();
@@ -996,6 +1321,20 @@ fn build_report(
     let (rows, worker_count, orchestrator_count) = match agents {
         Some(agents) => {
             seat_counts = open_seat_counts(config, &history, agents);
+            let mut latest_by_agent: HashMap<&str, (&Project, &mv_state::tasks::SweepTask)> =
+                HashMap::new();
+            for &(project, task) in &history {
+                let Some(agent_name) = task.agent.as_deref() else {
+                    continue;
+                };
+                // `>=` preserves `Iterator::max_by_key`'s last-wins tie-break.
+                let replace = latest_by_agent
+                    .get(agent_name)
+                    .is_none_or(|(_, existing)| task.dispatch_ordinal >= existing.dispatch_ordinal);
+                if replace {
+                    latest_by_agent.insert(agent_name, (project, task));
+                }
+            }
             let mut rows = Vec::new();
             let mut orchestrators = 0u32;
             // A recorded task's row still prints (still-open panes worth a
@@ -1011,10 +1350,7 @@ fn build_report(
                 if !is_dispatched_name(config, &agent.name) {
                     continue;
                 }
-                let joined = history
-                    .iter()
-                    .filter(|(_, task)| task.agent.as_deref() == Some(agent.name.as_str()))
-                    .max_by_key(|(_, task)| task.dispatch_ordinal);
+                let joined = latest_by_agent.get(agent.name.as_str()).copied();
                 if let Some((project, task)) = joined {
                     let seat = task.account.as_deref().unwrap_or(DASH);
                     *project_counts.entry(&project.name).or_default() += 1;
@@ -1030,6 +1366,12 @@ fn build_report(
                         age,
                         role: Role::from_any_config_key(&task.role)
                             .map_or_else(|_| task.role.clone(), |role| role.config_key().into()),
+                        lane: project_path(project).map(|root| LaneRef {
+                            root: root.to_path_buf(),
+                            task_id: task.task_id.clone(),
+                            lane_id: mv_state::tasks::lane_task_id(task).to_owned(),
+                        }),
+                        last_activity: None,
                         seat: seat.into(),
                         status: display_status(agent, seat),
                         outcome: task.status.map_or_else(
@@ -1078,12 +1420,35 @@ fn build_report(
             // Card 20261123-b-a80bc1: the `workers N/CAP` count is the
             // one dispatch enforces, computed by the same function from
             // the same listing — never a second tally kept here.
+            // Deduplicate by canonical root the same way `dispatch::fleet_histories`
+            // does, reusing `histories` instead of folding every log again.
             let statuses: HashMap<String, String> = agents
                 .iter()
                 .filter(|agent| !agent.name.is_empty())
                 .map(|agent| (agent.name.clone(), agent.status.clone()))
                 .collect();
-            let cap_count = super::dispatch::fleet_worker_count(config, Some(&statuses));
+            let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+            // Card 20261207-b-540d0a: an own-queue project's lanes are
+            // shown in their own section, never in `workers N/CAP`.
+            let unique_tasks = histories
+                .iter()
+                .filter(|entry| {
+                    std::fs::canonicalize(entry.root)
+                        .ok()
+                        .is_some_and(|root| seen_roots.insert(root))
+                })
+                .flat_map(|entry| {
+                    let counts = !config.placement(&entry.project.name).is_own_queue();
+                    entry
+                        .tasks
+                        .iter()
+                        .map(move |task| (entry.root, task, counts))
+                });
+            let cap_count = super::dispatch::fleet_worker_count_from_tagged(
+                config,
+                unique_tasks,
+                Some(&statuses),
+            );
             (Some(rows), Some(cap_count), Some(orchestrators))
         }
         None => (None, None, None),
@@ -1103,7 +1468,10 @@ fn build_report(
             let project = &config.projects[*name];
             let ceiling = project.max_slots.unwrap_or(config.max_concurrent);
             let open = agents.map(|_| project_counts.get(name.as_str()).copied().unwrap_or(0));
-            (name.to_string(), open, ceiling)
+            let dormant = agents.is_some_and(|live| {
+                !project.autostart && !project_has_live_nexus(config, project, live)
+            });
+            (name.to_string(), open, ceiling, dormant)
         })
         .collect();
 
@@ -1115,6 +1483,7 @@ fn build_report(
         projects,
         orchestrator_count,
         grants: GrantReservations::default(),
+        placement: None,
     }
 }
 
@@ -1156,12 +1525,17 @@ fn render_text(report: &WorkersReport) -> String {
         report
             .projects
             .iter()
-            .map(|(name, open, ceiling)| {
+            .map(|(name, open, ceiling, dormant)| {
                 let open_text = open.map_or_else(|| "?".to_string(), |n| n.to_string());
-                if name == mv_state::activity::HUB_PROJECT_NAME {
-                    format!("{name} {open_text} open, ceiling {ceiling} (home hub)")
+                let dormant_text = if *dormant {
+                    ", dormant (manual start)"
                 } else {
-                    format!("{name} {open_text} open, ceiling {ceiling}")
+                    ""
+                };
+                if name == mv_state::activity::HUB_PROJECT_NAME {
+                    format!("{name} {open_text} open, ceiling {ceiling}{dormant_text} (home hub)")
+                } else {
+                    format!("{name} {open_text} open, ceiling {ceiling}{dormant_text}")
                 }
             })
             .collect::<Vec<_>>()
@@ -1180,6 +1554,12 @@ fn render_text(report: &WorkersReport) -> String {
     sections.push(format!(
         "{worker_line}\n{seat_line}\n{project_line}\n{orchestrator_line}"
     ));
+    if let Some(placement) = &report.placement {
+        let lines = placement_lines(placement);
+        if !lines.is_empty() {
+            sections.push(lines.join("\n"));
+        }
+    }
     let grants = report.grants.text_lines();
     if !grants.is_empty() {
         sections.push(grants.join("\n"));
@@ -1266,8 +1646,11 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
                 .iter()
                 .map(|row| {
                     format!(
-                        "{{\"age\": {}, \"outcome\": {}, \"project\": {}, \"role\": {}, \"seat\": {}, \"status\": {}, \"task\": {}}}",
+                        "{{\"age\": {}, \"last_activity\": {}, \"outcome\": {}, \"project\": {}, \"role\": {}, \"seat\": {}, \"status\": {}, \"task\": {}}}",
                         json_string_or_null(&row.age),
+                        row.last_activity
+                            .as_deref()
+                            .map_or_else(|| "null".to_owned(), json_escape),
                         json_string_or_null(&row.outcome),
                         json_string_or_null(&row.project),
                         json_string_or_null(&row.role),
@@ -1295,7 +1678,7 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
     let projects: Vec<String> = report
         .projects
         .iter()
-        .map(|(name, open, ceiling)| {
+        .map(|(name, open, ceiling, _dormant)| {
             format!(
                 "{{\"ceiling\": {ceiling}, \"name\": {}, \"open\": {}}}",
                 json_escape(name),
@@ -1316,8 +1699,13 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
     } else {
         "null".to_owned()
     };
+    let (own_queues, project_seat_caps, seat_caps) = report
+        .placement
+        .as_ref()
+        .map(placement_json)
+        .unwrap_or_default();
     format!(
-        "{{\"grants\": {}, \"halted\": {halted}, \"max_concurrent\": {}, \"nexus_sessions\": {}, \"projects\": [{}], \"seats\": [{}], \"worker_count\": {}, \"workers\": {workers}}}",
+        "{{\"grants\": {}, \"halted\": {halted}, \"max_concurrent\": {}, \"nexus_sessions\": {}{own_queues}{project_seat_caps}, \"projects\": [{}]{seat_caps}, \"seats\": [{}], \"worker_count\": {}, \"workers\": {workers}}}",
         report.grants.json(),
         report.max_concurrent,
         json_opt_u32(report.orchestrator_count),
@@ -1386,10 +1774,15 @@ fn read_only_mode(args: &ArgMatches) -> bool {
 }
 
 /// Records settled-but-unrecorded outcomes on every configured project,
-/// using the listing already in hand. Skipped when Herdr was unreachable
+/// using the listing and folded histories already in hand and updating
+/// newly recorded tasks in place. Skipped when Herdr was unreachable
 /// (`require_live`): guessing without a live listing is `tasks --reconcile`'s
 /// job, not an automatic listing's.
-fn auto_reconcile_unrecorded(config: &Config, agents: Option<&[LiveAgent]>) {
+fn auto_reconcile_unrecorded(
+    config: &Config,
+    agents: Option<&[LiveAgent]>,
+    histories: &mut [ProjectHistory<'_>],
+) {
     let Some(agents) = agents else {
         return;
     };
@@ -1403,12 +1796,9 @@ fn auto_reconcile_unrecorded(config: &Config, agents: Option<&[LiveAgent]>) {
         })
         .collect();
     let mut cached = CachedAgents::from_listing(agents);
-    for project in config.projects.values() {
-        let Some(root) = project_path(project) else {
-            continue;
-        };
-        let _ = mv_state::tasks::reconcile_project(
-            root,
+    for entry in histories {
+        let _ = mv_state::tasks::reconcile_project_with_tasks(
+            entry.root,
             ReconcileRequest {
                 only_task: None,
                 close_panes: false,
@@ -1419,26 +1809,80 @@ fn auto_reconcile_unrecorded(config: &Config, agents: Option<&[LiveAgent]>) {
                 require_live: true,
             },
             &mut cached,
+            &mut entry.tasks,
         );
     }
 }
 
-fn remaining_unrecorded(config: &Config) -> usize {
-    config
-        .projects
-        .values()
-        .filter_map(project_path)
-        .map(|root| {
-            mv_state::tasks::sweep_tasks(root)
-                .into_iter()
-                .filter(|task| !task.recorded && task.file_status.is_some())
-                .count()
-        })
-        .sum()
+fn remaining_unrecorded(histories: &[ProjectHistory<'_>]) -> usize {
+    histories
+        .iter()
+        .flat_map(|entry| &entry.tasks)
+        .filter(|task| !task.recorded && task.file_status.is_some())
+        .count()
 }
 
 fn unrecorded_note(count: usize) -> Option<String> {
     (count > 0).then(|| format!("{count} unrecorded outcome(s), needs --reconcile"))
+}
+
+struct WorkersOutputRequest<'a> {
+    config: &'a Config,
+    agents: Option<&'a [LiveAgent]>,
+    stalled: &'a HashSet<String>,
+    pane_texts: &'a HashMap<String, Option<String>>,
+    grants: GrantReservations,
+    halt_state: &'a mv_state::halt::HaltState,
+    /// The fleet state dir, for `accounts limit` caps in the seat-cap
+    /// section (card `20261207-b-540d0a`); `None` reads every state cap as
+    /// unset.
+    state_dir: Option<&'a Path>,
+    read_only: bool,
+    json: bool,
+    ascii: bool,
+}
+
+/// Executes the post-Herdr `workers` pipeline (optional auto-reconcile,
+/// report construction, `last_activity` for `--json`, and plain-text
+/// unrecorded-outcomes note) from one `load_history` fold per project.
+fn render_output_with_loader(
+    req: WorkersOutputRequest<'_>,
+    load_history: &mut impl FnMut(&Path) -> Vec<mv_state::tasks::SweepTask>,
+) -> String {
+    let mut histories = load_project_histories(req.config, load_history);
+    if !req.read_only {
+        auto_reconcile_unrecorded(req.config, req.agents, &mut histories);
+    }
+    let mut report = build_report_with_histories(
+        req.config,
+        req.agents,
+        req.stalled,
+        req.pane_texts,
+        &histories,
+    );
+    report.grants = req.grants;
+    report.placement = placement_report(req.config, req.state_dir, &report.seats, &histories);
+    if req.json {
+        fill_last_activity(&mut report);
+        render_json(&report, req.halt_state)
+    } else {
+        let mut out = String::new();
+        if let Some(line) = halt_banner(req.halt_state) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let text = render_text(&report);
+        if req.ascii {
+            out.push_str(&mv_board::layout::to_ascii_plain(&text));
+        } else {
+            out.push_str(&text);
+        }
+        if let Some(note) = unrecorded_note(remaining_unrecorded(&histories)) {
+            out.push_str("\n\n");
+            out.push_str(&note);
+        }
+        out
+    }
 }
 
 /// `multiverse workers`'s entry point: loads config, fetches live agents
@@ -1480,28 +1924,22 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             )
         })
         .unwrap_or_default();
-    if !read_only_mode(args) {
-        auto_reconcile_unrecorded(&config, agents.as_deref());
-    }
-    let mut report = build_report(&config, agents.as_deref(), &stalled, &pane_texts);
-    report.grants = grants;
-    if args.get_flag("json") {
-        println!("{}", render_json(&report, &halt_state));
-    } else {
-        if let Some(line) = halt_banner(&halt_state) {
-            println!("{line}");
-        }
-        let text = render_text(&report);
-        if mv_board::layout::ascii_requested() {
-            println!("{}", mv_board::layout::to_ascii_plain(&text));
-        } else {
-            println!("{text}");
-        }
-        if let Some(note) = unrecorded_note(remaining_unrecorded(&config)) {
-            println!();
-            println!("{note}");
-        }
-    }
+    let output = render_output_with_loader(
+        WorkersOutputRequest {
+            config: &config,
+            agents: agents.as_deref(),
+            stalled: &stalled,
+            pane_texts: &pane_texts,
+            grants,
+            halt_state: &halt_state,
+            state_dir: Some(&state_dir),
+            read_only: read_only_mode(args),
+            json: args.get_flag("json"),
+            ascii: mv_board::layout::ascii_requested(),
+        },
+        &mut mv_state::tasks::sweep_tasks,
+    );
+    println!("{output}");
     Ok(())
 }
 
@@ -1667,6 +2105,7 @@ mod tests {
                 status: "a-long-status".into(),
                 outcome: "done-unrecorded".into(),
                 age: "100 hours".into(),
+                ..Default::default()
             },
             WorkerRow {
                 status: "\u{1b}]52;c;EVIL\u{07}   ".into(),
@@ -2097,12 +2536,12 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
     /// parked at their prompt with a background shell still running (Herdr
     /// says `done`), and one lane that wrote its status but is not yet
     /// recorded, at `max_concurrent = 6`. The two parked lanes print
-    /// `waiting-on-shell`, not `done`, and every one of the six rows holds
-    /// a slot — `workers 6/6`, the count the dispatch gate enforces too.
+    /// `waiting-on-shell`, and all six lanes remain visible. Only the
+    /// five unsettled lanes hold fleet capacity.
     /// Revert check: drop the `waiting-on-shell` arm of `build_report`'s
     /// `display_status` and the two rows read `done` again.
     #[test]
-    fn waiting_on_shell_lanes_print_as_such_and_every_unrecorded_row_counts_against_the_cap() {
+    fn waiting_on_shell_lanes_hold_capacity_but_terminal_non_working_lanes_do_not() {
         let delta = tempfile::tempdir().unwrap();
         std::fs::create_dir(delta.path().join(".multiverse")).unwrap();
         let ids: Vec<String> = (1..=6)
@@ -2189,8 +2628,8 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         assert_eq!(status_of(&ids[4]), "waiting-on-shell", "{text}");
         assert_eq!(status_of(&ids[5]), "done", "{text}");
         assert!(text.contains("done-unrecorded"), "{text}");
-        assert!(text.contains("workers 6/6"), "{text}");
-        // Card 20261122-b-4ad223: the dispatch gate enforces the same six.
+        assert!(text.contains("workers 5/6"), "{text}");
+        // The dispatch gate enforces the same five unsettled lanes.
         assert_eq!(
             crate::commands::dispatch::fleet_open_counts(
                 &config,
@@ -2198,7 +2637,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
                 Some(&live_statuses_from(&agents))
             )
             .0,
-            6
+            5
         );
 
         // A working pane is never relabelled, footer or not.
@@ -2223,12 +2662,12 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
     /// dispatched worker name with no task history (`workers` counted it,
     /// dispatch did not), a live lane dispatched on a since-renamed seat
     /// (same), and a lane inside its startup grace Herdr does not list yet
-    /// (dispatch counted it, `workers` did not). A working lane and a
-    /// `done-unrecorded` lane count; a recorded lane and a Nexus pane do
-    /// not. At `max_concurrent = 5` the fleet is full and dispatch says so
+    /// (dispatch counted it, `workers` did not). A working lane counts. A
+    /// `done-unrecorded` lane remains visible but holds no capacity;
+    /// neither does a recorded lane or a Nexus pane. At `max_concurrent = 4`
+    /// the fleet is full and dispatch says so
     /// with the count `workers` prints. Revert check: give `build_report`
-    /// back its own tally and the header reads 4/5 while dispatch counts 5
-    /// (or, with dispatch's old join, dispatch counts 3).
+    /// back its own row tally and the header disagrees with admission.
     #[test]
     fn workers_header_is_the_count_dispatch_admits_against() {
         let echo = tempfile::tempdir().unwrap();
@@ -2259,7 +2698,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         std::fs::write(status_dir.join("status"), "done\n").unwrap();
 
         let toml = format!(
-            "max_concurrent = 5\n\n\
+            "max_concurrent = 4\n\n\
              [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\n\
              [accounts.nex]\nkind = \"codex\"\nshort = \"nx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:nex\"\ninteractive = true\n\n\
              [projects.echo]\npath = \"{echo}\"\n\n\
@@ -2298,8 +2737,8 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
             Some(&live_statuses_from(&agents)),
         );
         assert_eq!(workers_open, dispatch_open, "{text}");
-        assert_eq!(workers_open, 5, "{text}");
-        assert!(text.contains("workers 5/5"), "{text}");
+        assert_eq!(workers_open, 4, "{text}");
+        assert!(text.contains("workers 4/4"), "{text}");
         assert!(text.contains("done-unrecorded"), "{text}");
         assert!(text.contains("nexus sessions 1"), "{text}");
 
@@ -2311,13 +2750,14 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
                 project_min_slots: 0,
                 project_max_slots: None,
                 other_floor_gaps: Vec::new(),
+                occupied: mv_engine::dispatch::OccupiedList::default(),
                 batch_count: 1,
             })
             .unwrap_err();
         assert!(
             refusal
                 .to_string()
-                .starts_with("workers 5/5: 5 agent(s) already running and max_concurrent is 5"),
+                .starts_with("workers 4/4: 4 agent(s) already running and max_concurrent is 4"),
             "{refusal}"
         );
     }
@@ -2851,7 +3291,14 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         assert_eq!(workers.len(), 1);
         let row = &workers[0];
         for key in [
-            "age", "outcome", "project", "role", "seat", "status", "task",
+            "age",
+            "last_activity",
+            "outcome",
+            "project",
+            "role",
+            "seat",
+            "status",
+            "task",
         ] {
             assert!(
                 row.get(key).is_some(),
@@ -2865,6 +3312,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         assert_eq!(row["task"], serde_json::Value::Null);
         assert_eq!(row["outcome"], serde_json::Value::Null);
         assert_eq!(row["age"], serde_json::Value::Null);
+        assert_eq!(row["last_activity"], serde_json::Value::Null);
 
         let seats = value["seats"].as_array().expect("seats array");
         assert_eq!(seats.len(), 1);
@@ -3047,15 +3495,26 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         agents: Option<&[LiveAgent]>,
         read_only: bool,
     ) -> String {
-        if !read_only {
-            auto_reconcile_unrecorded(config, agents);
-        }
-        let mut text = render(config, agents);
-        if let Some(note) = unrecorded_note(remaining_unrecorded(config)) {
-            text.push_str("\n\n");
-            text.push_str(&note);
-        }
-        text
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        render_output_with_loader(
+            WorkersOutputRequest {
+                config,
+                agents,
+                stalled: &HashSet::new(),
+                pane_texts: &HashMap::new(),
+                grants: GrantReservations::default(),
+                halt_state: &halt,
+                state_dir: None,
+                read_only,
+                json: false,
+                ascii: false,
+            },
+            &mut mv_state::tasks::sweep_tasks,
+        )
     }
 
     #[test]
@@ -3073,7 +3532,8 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             !output.contains("needs --reconcile"),
             "auto-reconcile must clear the unrecorded note: {output}"
         );
-        assert_eq!(remaining_unrecorded(&config), 0);
+        let fresh = load_project_histories(&config, &mut mv_state::tasks::sweep_tasks);
+        assert_eq!(remaining_unrecorded(&fresh), 0);
     }
 
     #[test]
@@ -3088,6 +3548,625 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         assert!(
             output.contains("1 unrecorded outcome(s), needs --reconcile"),
             "read-only must still name the leftover unrecorded lane: {output}"
+        );
+    }
+
+    // --- last_activity (card 20261206-b-be9f17) ---------------------------
+
+    const LANE_TASK: &str = "20261206-builder-cafe01";
+
+    /// Git in a temp repo, isolated from the host's own git config so a
+    /// global signing or hook setting can never fail or slow a fixture
+    /// commit. `date` pins both author and committer time.
+    fn fixture_git(dir: &Path, args: &[&str], date: Option<&str>) {
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Workers Test",
+                "-c",
+                "user.email=workers@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        if let Some(date) = date {
+            command
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    fn fixture_repo() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fixture_git(root.path(), &["init", "-q", "-b", "main"], None);
+        fixture_git(
+            root.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+            Some("2020-01-01T00:00:00+00:00"),
+        );
+        root
+    }
+
+    fn lane_ref(root: &Path) -> LaneRef {
+        LaneRef {
+            root: root.to_path_buf(),
+            task_id: LANE_TASK.into(),
+            lane_id: LANE_TASK.into(),
+        }
+    }
+
+    fn formatted(lane: &LaneRef) -> Option<String> {
+        lane_last_activity(lane).map(mv_core::time::format_seconds_utc)
+    }
+
+    #[test]
+    fn last_activity_is_the_lane_branch_s_commit_time_in_rfc3339_utc() {
+        let root = fixture_repo();
+        let branch = format!("multiverse/{LANE_TASK}");
+        fixture_git(root.path(), &["checkout", "-q", "-b", &branch], None);
+        fixture_git(
+            root.path(),
+            &["commit", "-q", "--allow-empty", "-m", "lane work"],
+            Some("2026-01-02T03:04:05-05:00"),
+        );
+        fixture_git(root.path(), &["checkout", "-q", "main"], None);
+
+        let stamp = formatted(&lane_ref(root.path())).expect("a branch commit is activity");
+        assert_eq!(stamp, "2026-01-02T08:04:05+00:00");
+        let parsed = mv_core::time::parse_flexible(&stamp).expect("RFC 3339");
+        assert_eq!(parsed.offset(), time::UtcOffset::UTC);
+    }
+
+    #[test]
+    fn last_activity_is_none_with_no_branch_no_files_and_no_repo() {
+        let root = fixture_repo();
+        assert_eq!(lane_last_activity(&lane_ref(root.path())), None);
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert_eq!(lane_last_activity(&lane_ref(not_a_repo.path())), None);
+    }
+
+    #[test]
+    fn last_activity_takes_the_newest_of_branch_commit_and_worktree_files() {
+        let root = fixture_repo();
+        let lane = root.path().join(".multiverse/worktrees").join(LANE_TASK);
+        let branch = format!("multiverse/{LANE_TASK}");
+        fixture_git(
+            root.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                lane.to_str().unwrap(),
+            ],
+            None,
+        );
+        // The branch tip is the 2020 base commit; the worktree's own
+        // HEAD/index were written just now, so they are the newest signal.
+        let before = mv_core::time::now_utc() - time::Duration::seconds(5);
+        let newest = lane_last_activity(&lane_ref(root.path())).unwrap();
+        assert!(
+            newest >= before,
+            "worktree HEAD/index mtimes must beat a 2020 commit: {newest}"
+        );
+
+        // A lane status file is read too, and a newer one wins.
+        let status_dir = lane.join(".multiverse/tasks").join(LANE_TASK);
+        std::fs::create_dir_all(&status_dir).unwrap();
+        let status = status_dir.join("status");
+        std::fs::write(&status, "done\n").unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        assert_eq!(
+            lane_last_activity(&lane_ref(root.path())),
+            Some(time::OffsetDateTime::from(future))
+        );
+    }
+
+    #[test]
+    fn last_activity_never_reports_an_epoch_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let task_dir = root.path().join(".multiverse/tasks").join(LANE_TASK);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let result = task_dir.join("result.md");
+        std::fs::write(&result, "# Result\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&result)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(lane_last_activity(&lane_ref(root.path())), None);
+    }
+
+    #[test]
+    fn fill_last_activity_writes_null_for_an_unknown_lane_and_a_name_only_row() {
+        let mut report = WorkersReport {
+            rows: Some(vec![
+                WorkerRow {
+                    task: LANE_TASK.into(),
+                    lane: Some(lane_ref(Path::new("/nonexistent-mv-workers-root"))),
+                    ..Default::default()
+                },
+                WorkerRow {
+                    role: "scout".into(),
+                    last_activity: Some("stale".into()),
+                    ..Default::default()
+                },
+            ]),
+            worker_count: Some(2),
+            max_concurrent: 3,
+            seats: Vec::new(),
+            projects: Vec::new(),
+            orchestrator_count: Some(0),
+            grants: GrantReservations::default(),
+            placement: None,
+        };
+        fill_last_activity(&mut report);
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        let value: serde_json::Value = serde_json::from_str(&render_json(&report, &halt)).unwrap();
+        assert_eq!(
+            value["workers"][0]["last_activity"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            value["workers"][1]["last_activity"],
+            serde_json::Value::Null
+        );
+    }
+
+    // --- single-fold history reuse (card 20261206-b-8586fa) ---------------
+
+    fn three_project_config(alpha: &Path, bravo: &Path, charlie: &Path) -> Config {
+        let toml = format!(
+            "[accounts.seat-b]\n\
+             kind = \"codex\"\n\
+             short = \"sb\"\n\
+             config_dir_var = \"CODEX_HOME\"\n\
+             config_dir = \"/tmp\"\n\
+             pool = \"codex:b\"\n\n\
+             [projects.alpha]\n\
+             path = \"{alpha}\"\n\n\
+             [projects.alpha.chains]\n\
+             builder = [\"seat-b\"]\n\n\
+             [projects.bravo]\n\
+             path = \"{bravo}\"\n\n\
+             [projects.bravo.chains]\n\
+             builder = [\"seat-b\"]\n\n\
+             [projects.charlie]\n\
+             path = \"{charlie}\"\n\n\
+             [projects.charlie.chains]\n\
+             builder = [\"seat-b\"]\n\n\
+             [roles.builder]\n\
+             write_scope = \"declared\"\n\
+             effort = \"high\"\n\
+             on_exhausted = \"degrade_once\"\n\
+             skills = []\n\n\
+             [roles.builder.models]\n\
+             codex = \"gpt-test\"\n",
+            alpha = alpha.display(),
+            bravo = bravo.display(),
+            charlie = charlie.display(),
+        );
+        load_config_str(&toml, Path::new("config.toml")).unwrap()
+    }
+
+    fn seed_multi_project_fixture() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Config,
+        Vec<LiveAgent>,
+    ) {
+        let alpha = tempfile::tempdir().unwrap();
+        let bravo = fixture_repo();
+        let charlie = tempfile::tempdir().unwrap();
+
+        // alpha: 1 settled unrecorded done task (idle pane -> auto-reconciles)
+        // plus 20 historical recorded tasks.
+        let alpha_task = "20261207-builder-a00001";
+        let alpha_dir = alpha.path().join(".multiverse/tasks").join(alpha_task);
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::write(alpha_dir.join("status"), "done\n").unwrap();
+        std::fs::write(alpha_dir.join("result.md"), "# Result\ndone.\n").unwrap();
+        let mut alpha_log = String::new();
+        for n in 0..20 {
+            let id = format!("20261101-builder-a1{n:04}");
+            alpha_log.push_str(&format!(
+                "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask={id}\tproject=alpha\trole=builder\taccount=seat-b\tagent=alpha-hist-{n}\n\
+                 2026-11-01T00:01:00+00:00\tevent=result\ttask={id}\tstatus=done\tstate=done\trevisions=0\n"
+            ));
+        }
+        alpha_log.push_str(&format!(
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={alpha_task}\tproject=alpha\trole=builder\taccount=seat-b\tagent=alpha-buil-sb\n\
+             2020-01-01T00:00:01+00:00\tevent=started\ttask={alpha_task}\tpane=w1:p1\n"
+        ));
+        std::fs::write(alpha.path().join(".multiverse/routing.log"), alpha_log).unwrap();
+
+        // bravo: 1 live working task with a pinned lane branch commit so
+        // `--json` populates `last_activity`, plus 20 historical recorded tasks.
+        let bravo_task = "20261207-builder-b00001";
+        let bravo_branch = format!("multiverse/{bravo_task}");
+        fixture_git(bravo.path(), &["checkout", "-q", "-b", &bravo_branch], None);
+        fixture_git(
+            bravo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "lane work"],
+            Some("2026-01-02T03:04:05-05:00"),
+        );
+        fixture_git(bravo.path(), &["checkout", "-q", "main"], None);
+        std::fs::create_dir_all(bravo.path().join(".multiverse")).unwrap();
+        let mut bravo_log = String::new();
+        for n in 0..20 {
+            let id = format!("20261101-builder-b1{n:04}");
+            bravo_log.push_str(&format!(
+                "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask={id}\tproject=bravo\trole=builder\taccount=seat-b\tagent=bravo-hist-{n}\n\
+                 2026-11-01T00:01:00+00:00\tevent=result\ttask={id}\tstatus=done\tstate=done\trevisions=0\n"
+            ));
+        }
+        bravo_log.push_str(&format!(
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={bravo_task}\tproject=bravo\trole=builder\taccount=seat-b\tagent=bravo-buil-sb\tbranch={bravo_branch}\n\
+             2020-01-01T00:00:01+00:00\tevent=started\ttask={bravo_task}\tpane=w1:p2\n"
+        ));
+        std::fs::write(bravo.path().join(".multiverse/routing.log"), bravo_log).unwrap();
+
+        // charlie: 1 unrecorded done task whose pane is still `working`, so
+        // auto-reconcile leaves it unrecorded and plain text notes it.
+        let charlie_task = "20261207-builder-c00001";
+        let charlie_dir = charlie.path().join(".multiverse/tasks").join(charlie_task);
+        std::fs::create_dir_all(&charlie_dir).unwrap();
+        std::fs::write(charlie_dir.join("status"), "done\n").unwrap();
+        std::fs::write(charlie_dir.join("result.md"), "# Result\ndone.\n").unwrap();
+        std::fs::write(
+            charlie.path().join(".multiverse/routing.log"),
+            format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={charlie_task}\tproject=charlie\trole=builder\taccount=seat-b\tagent=charlie-buil-sb\n\
+                 2020-01-01T00:00:01+00:00\tevent=started\ttask={charlie_task}\tpane=w1:p3\n"
+            ),
+        )
+        .unwrap();
+
+        let config = three_project_config(alpha.path(), bravo.path(), charlie.path());
+        let agents = vec![
+            LiveAgent {
+                name: "alpha-buil-sb".into(),
+                status: "idle".into(),
+                pane: "w1:p1".into(),
+                ..Default::default()
+            },
+            LiveAgent {
+                name: "bravo-buil-sb".into(),
+                status: "working".into(),
+                pane: "w1:p2".into(),
+                ..Default::default()
+            },
+            LiveAgent {
+                name: "charlie-buil-sb".into(),
+                status: "working".into(),
+                pane: "w1:p3".into(),
+                ..Default::default()
+            },
+        ];
+        (alpha, bravo, charlie, config, agents)
+    }
+
+    fn run_counted(
+        config: &Config,
+        agents: Option<&[LiveAgent]>,
+        read_only: bool,
+        json: bool,
+    ) -> (String, BTreeMap<PathBuf, usize>) {
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        let mut counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let output = render_output_with_loader(
+            WorkersOutputRequest {
+                config,
+                agents,
+                stalled: &HashSet::new(),
+                pane_texts: &HashMap::new(),
+                grants: GrantReservations::default(),
+                halt_state: &halt,
+                state_dir: None,
+                read_only,
+                json,
+                ascii: false,
+            },
+            &mut |root| {
+                *counts.entry(root.to_path_buf()).or_default() += 1;
+                mv_state::tasks::sweep_tasks(root)
+            },
+        );
+        (output, counts)
+    }
+
+    fn assert_one_fold_per_project(
+        counts: &BTreeMap<PathBuf, usize>,
+        roots: [&Path; 3],
+        label: &str,
+    ) {
+        assert_eq!(counts.len(), roots.len(), "{label}: {counts:?}");
+        for root in roots {
+            assert_eq!(
+                counts.get(root).copied(),
+                Some(1),
+                "{label}: expected 1 history fold for {}, got {:?}",
+                root.display(),
+                counts
+            );
+        }
+    }
+
+    /// Card `20261206-b-8586fa`: `workers` must fold each project's task
+    /// history exactly once per invocation across auto-reconcile, report
+    /// construction (including the fleet-cap count), and the plain-text
+    /// unrecorded-outcomes note, while keeping plain-text and `--json`
+    /// (including `last_activity`) output byte-identical to a fresh read.
+    #[test]
+    fn workers_folds_each_project_once_across_reconcile_report_and_unrecorded_note() {
+        // 1. Read-only text & json, then auto-reconcile text + byte-identical
+        //    comparison against a fresh post-reconcile read.
+        let (alpha, bravo, charlie, config, agents) = seed_multi_project_fixture();
+        let roots = [alpha.path(), bravo.path(), charlie.path()];
+
+        let (ro_text, ro_text_counts) = run_counted(&config, Some(&agents), true, false);
+        assert_one_fold_per_project(&ro_text_counts, roots, "read-only text");
+        assert!(
+            ro_text.contains("2 unrecorded outcome(s), needs --reconcile"),
+            "{ro_text}"
+        );
+        // Card 1f61a3: alpha is settled, so it holds no capacity slot before or after reconcile.
+        assert!(ro_text.contains("workers 2/3"), "{ro_text}");
+
+        let (ro_json, ro_json_counts) = run_counted(&config, Some(&agents), true, true);
+        assert_one_fold_per_project(&ro_json_counts, roots, "read-only json");
+        let parsed_ro: serde_json::Value = serde_json::from_str(&ro_json).unwrap();
+        assert_eq!(parsed_ro["worker_count"], 2);
+        let bravo_row = parsed_ro["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project"] == "bravo")
+            .unwrap();
+        assert_eq!(bravo_row["last_activity"], "2026-01-02T08:04:05+00:00");
+
+        let (reconciled_text, rec_text_counts) = run_counted(&config, Some(&agents), false, false);
+        assert_one_fold_per_project(&rec_text_counts, roots, "auto-reconcile text");
+        let alpha_log =
+            std::fs::read_to_string(alpha.path().join(".multiverse/routing.log")).unwrap();
+        assert!(
+            alpha_log.contains("event=result\ttask=20261207-builder-a00001"),
+            "alpha's settled task must be auto-reconciled: {alpha_log}"
+        );
+        assert!(
+            reconciled_text.contains("1 unrecorded outcome(s), needs --reconcile"),
+            "only charlie remains unrecorded: {reconciled_text}"
+        );
+        assert!(reconciled_text.contains("workers 2/3"), "{reconciled_text}");
+
+        // Byte-identical to a fresh post-reconcile read from disk.
+        let (fresh_post_text, fresh_counts) = run_counted(&config, Some(&agents), true, false);
+        assert_one_fold_per_project(&fresh_counts, roots, "post-reconcile fresh text");
+        assert_eq!(reconciled_text, fresh_post_text);
+
+        // 2. Auto-reconcile `--json` on a fresh fixture: 1 fold per project,
+        //    byte-identical to a fresh post-reconcile `--json` read, with
+        //    `last_activity` preserved.
+        let (alpha2, bravo2, charlie2, config2, agents2) = seed_multi_project_fixture();
+        let roots2 = [alpha2.path(), bravo2.path(), charlie2.path()];
+        let (reconciled_json, rec_json_counts) = run_counted(&config2, Some(&agents2), false, true);
+        assert_one_fold_per_project(&rec_json_counts, roots2, "auto-reconcile json");
+        let (fresh_post_json, fresh_json_counts) =
+            run_counted(&config2, Some(&agents2), true, true);
+        assert_one_fold_per_project(&fresh_json_counts, roots2, "post-reconcile fresh json");
+        assert_eq!(reconciled_json, fresh_post_json);
+        let parsed_rec: serde_json::Value = serde_json::from_str(&reconciled_json).unwrap();
+        assert_eq!(parsed_rec["worker_count"], 2);
+        let alpha_row = parsed_rec["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha_row["outcome"], "done");
+        let bravo_row2 = parsed_rec["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project"] == "bravo")
+            .unwrap();
+        assert_eq!(bravo_row2["last_activity"], "2026-01-02T08:04:05+00:00");
+    }
+
+    /// Proves that none of auto-reconcile, report construction, the fleet-cap
+    /// count, or the plain-text unrecorded note bypasses the single history
+    /// loader to call `mv_state::tasks::sweep_tasks` directly.
+    #[test]
+    fn workers_never_bypasses_injected_history_loader_in_any_stage() {
+        let alpha = tempfile::tempdir().unwrap();
+        let bravo = tempfile::tempdir().unwrap();
+        let charlie = tempfile::tempdir().unwrap();
+
+        // No `routing.log` on disk for any project — only alpha's status and
+        // result files exist so `reconcile_project_with_tasks` can verify and
+        // record alpha's injected task.
+        let alpha_task = "20261207-builder-d00001";
+        let alpha_dir = alpha.path().join(".multiverse/tasks").join(alpha_task);
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::write(alpha_dir.join("status"), "done\n").unwrap();
+        std::fs::write(alpha_dir.join("result.md"), "# Result\nok.\n").unwrap();
+
+        let config = three_project_config(alpha.path(), bravo.path(), charlie.path());
+        let agents = [
+            LiveAgent {
+                name: "alpha-buil-sb".into(),
+                status: "idle".into(),
+                pane: "w1:p1".into(),
+                ..Default::default()
+            },
+            LiveAgent {
+                name: "bravo-buil-sb".into(),
+                status: "working".into(),
+                pane: "w1:p2".into(),
+                ..Default::default()
+            },
+        ];
+
+        let alpha_root = alpha.path().to_path_buf();
+        let bravo_root = bravo.path().to_path_buf();
+        let now = mv_core::time::now_utc();
+        let old = mv_core::time::parse_flexible("2020-01-01T00:00:00+00:00").unwrap();
+
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        let mut counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let output = render_output_with_loader(
+            WorkersOutputRequest {
+                config: &config,
+                agents: Some(&agents),
+                stalled: &HashSet::new(),
+                pane_texts: &HashMap::new(),
+                grants: GrantReservations::default(),
+                halt_state: &halt,
+                state_dir: None,
+                read_only: false,
+                json: false,
+                ascii: false,
+            },
+            &mut |root| {
+                *counts.entry(root.to_path_buf()).or_default() += 1;
+                if root == alpha_root {
+                    vec![mv_state::tasks::SweepTask {
+                        task_id: alpha_task.into(),
+                        branch: String::new(),
+                        role: "builder".into(),
+                        pane: Some("w1:p1".into()),
+                        file_status: Some(mv_state::tasks::TaskStatus::Done),
+                        unrecognized_status: None,
+                        recorded: false,
+                        agent: Some("alpha-buil-sb".into()),
+                        account: Some("seat-b".into()),
+                        dispatched_at: Some(old),
+                        started_at: Some(old),
+                        dispatch_ordinal: 1,
+                        status: None,
+                        outcome_state: None,
+                        outcome_ordinal: None,
+                        revisions: 0,
+                    }]
+                } else if root == bravo_root {
+                    vec![
+                        // Live working task with an unrecorded status file.
+                        mv_state::tasks::SweepTask {
+                            task_id: "20261207-builder-e00001".into(),
+                            branch: String::new(),
+                            role: "builder".into(),
+                            pane: Some("w1:p2".into()),
+                            file_status: Some(mv_state::tasks::TaskStatus::Done),
+                            unrecognized_status: None,
+                            recorded: false,
+                            agent: Some("bravo-buil-sb".into()),
+                            account: Some("seat-b".into()),
+                            dispatched_at: Some(old),
+                            started_at: Some(old),
+                            dispatch_ordinal: 1,
+                            status: None,
+                            outcome_state: None,
+                            outcome_ordinal: None,
+                            revisions: 0,
+                        },
+                        // Unlisted startup-grace task: only counted in
+                        // `workers 2/3` when `fleet_worker_count_from_tagged`
+                        // consumes the injected snapshot rather than empty disk.
+                        mv_state::tasks::SweepTask {
+                            task_id: "20261207-builder-e00002".into(),
+                            branch: String::new(),
+                            role: "builder".into(),
+                            pane: None,
+                            file_status: None,
+                            unrecognized_status: None,
+                            recorded: false,
+                            agent: Some("bravo-buil-sb-2".into()),
+                            account: Some("seat-b".into()),
+                            dispatched_at: Some(now),
+                            started_at: None,
+                            dispatch_ordinal: 2,
+                            status: None,
+                            outcome_state: None,
+                            outcome_ordinal: None,
+                            revisions: 0,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            },
+        );
+
+        assert_one_fold_per_project(
+            &counts,
+            [alpha.path(), bravo.path(), charlie.path()],
+            "no-bypass injected run",
+        );
+        // 1. Auto-reconcile used the injected task and wrote alpha's result.
+        let alpha_log =
+            std::fs::read_to_string(alpha.path().join(".multiverse/routing.log")).unwrap();
+        assert!(
+            alpha_log.contains("event=result\ttask=20261207-builder-d00001"),
+            "auto-reconcile must act on the injected snapshot: {alpha_log}"
+        );
+        // 2. Report used the post-reconcile in-place snapshot.
+        let alpha_line = output
+            .lines()
+            .find(|line| line.contains(alpha_task))
+            .unwrap_or_else(|| panic!("missing alpha row: {output}"));
+        assert_eq!(
+            alpha_line.split_whitespace().nth(5),
+            Some("done"),
+            "{output}"
+        );
+        let bravo_line = output
+            .lines()
+            .find(|line| line.contains("20261207-builder-e00001"))
+            .unwrap_or_else(|| panic!("missing bravo row: {output}"));
+        assert_eq!(
+            bravo_line.split_whitespace().nth(5),
+            Some("done-unrecorded"),
+            "{output}"
+        );
+        // 3. Fleet cap used the injected snapshot (bravo live + bravo grace = 2;
+        //    alpha was reconciled in place so it does not count).
+        assert!(output.contains("workers 2/3"), "{output}");
+        // 4. Plain-text unrecorded note used the injected snapshot (only bravo).
+        assert!(
+            output.contains("1 unrecorded outcome(s), needs --reconcile"),
+            "{output}"
         );
     }
 }

@@ -9,6 +9,522 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-08
+
+### Added
+
+- Tests: dirty Critic, Scout, and Seer lanes must cause zero Git probes and
+  remain unblocked in status JSON and board lane counts.
+- Scripts: add a POSIX host coordinator (`scripts/ci/orchestrate.sh`) that
+  maps each required check and release target to a capability role
+  (`mac-runner`, `linux-build`, `windows-build`), skips roles with no
+  assigned work, verifies the remote checkout commit and cleanliness, and
+  runs active roles over ssh using operator-supplied hosts. Aggregation
+  refuses a partial, mismatched, or missing host result. See
+  `docs/release/orchestration.md`.
+
+- Single-seat projects: `multiverse add <path> --seat <seat>` and
+  `multiverse new <name> --seat <seat>` pin the new project by writing only
+  `seat = "<seat>"` into its `[projects.<name>]` table. The edit goes through
+  `toml_edit`, so comments are kept. An unknown seat exits 2 and writes
+  nothing.
+- Plain `multiverse status`, with neither `--json` nor `--write`, now prints
+  a short text view instead of exiting 1. It shows each project's seat,
+  queue, `single-vendor review` or `critic may borrow` flag, and borrowed
+  Critics, and it never asks Herdr. The board adds a REVIEW status card for
+  pinned projects and borrowed Critics.
+- `docs/configuration.md` adds a single-seat project guide covering `seat`,
+  `queue`, `max_lanes`, `seat_caps`, the `[seats.<seat>] max_lanes`
+  ceiling, the effective cap (the lower of the ceiling and the quota-tuned
+  `accounts limit`), and `borrow_critic`.
+- Config/dispatch: single-seat projects, own queues, and per-project seat
+  caps. `[projects.<name>]` takes `seat` (pin every role, Nexus and Critic
+  included, to one seat with no fallback; `--prefer` and `accounts prefer`
+  never move it), `queue = "own" | "fleet"` (default `own` once `seat` is
+  set), `max_lanes` (own-queue ceiling, default 2), `seat_caps = { <seat> = N }`
+  and `borrow_critic`; `[seats.<seat>] max_lanes` is an operator ceiling
+  across every project. Own-queue lanes no longer count toward, or are
+  refused by, `max_concurrent`. A pinned project whose seat is full refuses
+  naming the seat and its cap (exit 1). A pinned Critic reviews on its own
+  seat and is recorded `single_vendor_review=true`. Bad values are config
+  errors (exit 3). `workers` (text and `--json`) and `status --json` show
+  per-seat and per-project used/cap and an own-queue section.
+- Own-queue lane limits remain binding with matching grants; status and
+  board fleet usage exclude own queues, matching workers and dispatch.
+  Explicitly borrowed Critics carry a recorded flag exposed by status JSON.
+- `projects rename` carries `seat`, `queue`, `max_lanes`, `seat_caps`, and
+  `borrow_critic` to the new project table unchanged, and a placement lookup
+  by a `previous_names` alias resolves to the renamed project's placement.
+
+- State: a heavy-job slot store (`mv_state::heavy_store`) under
+  `<state>/heavy/`. A slot is an `flock` on `<pool>.slot.lock` that the
+  wrapped child inherits, so the kernel frees it when the last process of the
+  job exits; waiters queue FIFO through per-waiter locked ticket files, dead
+  tickets are reaped, and a lock-free `snapshot` reports holders, waiters, and
+  orphaned slots without creating files. No CLI yet.
+- CLI: `workers --json` rows gained `last_activity`, the RFC 3339 UTC time
+  of the lane's newest sign of life (last commit on `multiverse/<task>`,
+  or the task `status`/`result.md` and lane worktree `HEAD`/`index`
+  mtimes), or `null` when none is known. One `git log -1` per joined row,
+  no extra Herdr call; the text table is unchanged.
+- CLI: `heavy run -- <command>` serializes local heavy jobs, including targeted
+  checks, in FIFO order; `--wait` defaults to 30 minutes and `--no-wait` exits 1
+  when busy. Child exit codes pass through, with signal deaths mapped to 128+n.
+  Inherited locks survive wrapper death until the last child exits; daemonized
+  descendants keep holding the slot. Run long waits in the background and wait
+  on that job's completion. `heavy status [--json]` reads holders and waiters
+  without creating state and remains available under `MULTIVERSE_READ_ONLY=1`.
+  `[heavy]` configures local capacity (0 or 1), default wait, and an optional
+  host lock (off by default). Remote/auto selection is accepted but refuses
+  remote work until the remote-pool slice is implemented.
+- CI: `scripts/ci/gate.sh` fails closed on dirty or untracked trees, runs the
+  required workspace, plugin, release-export, and private-names checks in
+  canonical order, and writes a minisign-signed receipt with target, toolchain,
+  expiry metadata, and optional artifact hashes; `scripts/ci/verify-gate.sh`
+  verifies the signature, schema, ordering, artifacts, and max age.
+  `scripts/ci/test_gate.py` is wired into `scripts/test_plugin.py`, and
+  `scripts/hooks/pre-push` and `scripts/release/sync-public.sh` honor
+  `MV_REQUIRE_GATE=1`.
+- CLI: added `multiverse projects rename <old> <new> [--path <new-dir>] [--dry-run] [--wait <dur>]` to rename a registered project (and optionally move its repository directory with `git worktree repair`) while preserving history, open backlog cards, grants, directives, and the Herdr workspace label. Records `previous_names` under `[projects.<new>]` so append-only `routing.log` rows attach to `<new>` without rewriting history and old-name CLI lookups exit 3 with a clear `renamed to <new>` message; holds every rewritten store's own lock (lifecycle, config, fleet, breaker, hub episodes, notify, and on `--path` the project routing log) in one documented order from planning through backup, apply, and rollback; rewrites JSON state and the notify outbox without dropping unmodelled keys or untouched lines; refuses when running lanes cannot be verified (Herdr listing or heavy-slot state unavailable); keeps `--dry-run` free of side effects; records `previous_names` in upgrade-recovery snapshots so recovery reads pre-rename mail and asks; writes a timestamped backup under `<state_dir>/backups/`; and rolls back byte-identically on any file/directory failure, including a failed `git worktree repair`.
+- Tests: `crates/mv-cli/tests/command_exit_codes.rs` pins the exact exit
+  code (1 operational, 3 config/lookup) and stable message prefix for 42
+  error branches of `start`, `stop`, `sweep`, `halt`, `inspect`, `result`
+  and `status` that previously had no test of their own. No exit codes
+  changed.
+- CLI: `heavy run --pool remote` (and `--pool auto` when `[heavy] build_host`
+  is configured) now admits against an independent `remote` slot pool
+  (`[heavy] remote_slots`, default 1) and exports `MULTIVERSE_HEAVY_HOST` with
+  the configured SSH alias to the wrapped child without invoking `ssh` itself;
+  `--pool remote` without `build_host` (or with `remote_slots = 0`) exits 3 and
+  never falls back to local execution. `heavy run` also forwards `SIGINT` and
+  `SIGTERM` received by the wrapper to its tracked child and waits to reap it
+  so Ctrl-C releases the slot cleanly.
+
+- CLI: `timer install --status-interval-seconds N` (10–3600) adds an opt-in
+  second host unit (`multiverse.status-write` on launchd,
+  `multiverse-status-write.{service,timer}` on systemd) running
+  `status --write --trigger timer` every N seconds, with the timer's
+  environment and never `MULTIVERSE_READ_ONLY`. `timer status` reports
+  both units and the snapshot's last write before the `backup tick:`
+  verdict; `timer uninstall` removes both units and refuses an unmarked
+  file. Without the flag, `install` is unchanged.
+
+### Changed
+
+- Release scripts: `scripts/release/export-fresh.sh` and
+  `scripts/release/sync-public.sh` gained an opt-in remote verification mode
+  (`MV_EXPORT_VERIFY=remote` with `MV_EXPORT_VERIFY_HOST` and
+  `MV_EXPORT_VERIFY_DIR`) that streams the exported commit over `ssh` to run
+  `cargo build --locked`, `cargo test --workspace --locked`, and
+  `python3 conformance/run_all.py` on the remote host with `HERDR_*` unset,
+  `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4`, leaves the remote host's
+  own Cargo environment and config untouched unless optional
+  `MV_EXPORT_VERIFY_CARGO_HOME` / `MV_EXPORT_VERIFY_TARGET_DIR` are set
+  (never creating `<dir>/target`), removes the temporary remote export
+  directory afterward (a failed removal is `FAIL: remote cleanup` and an
+  overall `FAIL`), keeps light checks local, and skips the local build
+  cache in `sync-public.sh`. Default (unset) behavior is unchanged.
+- Release scripts: `scripts/release/export-fresh.sh` removed the Docker
+  fallback for `gitleaks` (refusing with an install message naming the pinned
+  minimum version whenever no eligible `gitleaks` binary is available, and
+  never invoking `docker`); in remote mode `gitleaks` runs against the
+  streamed tree on the remote host when an eligible binary is on the remote
+  `PATH`, falling back to local `gitleaks` only when the `ssh` probe proved
+  the remote binary missing or older (an `ssh` failure on the probe fails
+  the scan rather than falling back).
+
+- Docs: brought `README.md`, `CONTRIBUTING.md`, and `docs/` (architecture,
+  cheat sheet, configuration, onboarding, parity, roles, publishing
+  checklist) in line with main: the README now says `v0.1.32` is the latest
+  published release and `0.1.33` is unreleased, and counts 37 top-level
+  subcommands; plain `status` is documented as a text view rather than exit
+  1; `heavy run` / `heavy status` gain command-table, parity, and cheat-sheet
+  entries plus a new `[heavy]` section in `docs/configuration.md` (pools,
+  `build_host`, `remote_slots`, `host_lock`, `default_wait`);
+  `add --seat` / `new --seat`, `new` honoring global `--config`, `onboard`'s locked first-project
+  write, and `projects rename` are covered; and `CONTRIBUTING.md` and the
+  publishing checklist describe `scripts/ci/gate.sh` gate receipts,
+  `MV_REQUIRE_GATE=1`, the CI `secrets` job, and `export-fresh.sh` failing
+  rather than skipping when no gitleaks scanner is available.
+- Reconcile: batched the `mv-state` reconcile write leg (`reconcile_project` /
+  `reconcile_settled`) into a single `routing.log.lock` hold with one
+  `index::records` fold (`recorded_among`) and one `ProjectLock::append_lines`
+  call (per-line `write_all`, single `sync_all`, single sidecar index update),
+  preserving idempotence, torn-tail/invalid-line rejection, and byte-identical
+  output; added `current_pane_agents_from` to reuse an existing `SweepTask`
+  snapshot without re-reading `routing.log`.
+- Config & Lifecycle: `[projects.<name>].autostart = false` is now a full
+  dormant/manual-start flag across `up`, `sweep`, `board`, `workers`, and
+  `check` — bare `multiverse up` (and `up --dry-run`) excludes dormant
+  projects from the start set, `would start:` line, and PASSDOWN wait while
+  printing `  <name> skipped — autostart = false` (explicit `up <name>`
+  still starts them); `multiverse sweep --tick` never starts, restarts,
+  reseeds, or quota-resumes (onto any seat, including `quota_backup_accounts`)
+  a dormant project with no live Nexus while preserving normal handling for
+  an explicitly started live Nexus; and `board`, `workers`, and `check`
+  render dormant projects with no live Nexus as `dormant (manual start)`
+  while leaving `autostart = true` fleets byte-identical.
+- Builder and Scout load-generation guidance now scales preflight and sustained
+  5-minute load limits by CPU count, checks available RAM and responsiveness,
+  and includes a macOS/Linux watchdog instead of 1-minute load cutoffs.
+
+- State: `grant-state.json` readers are forward-compatible within schema
+  version 1. Unknown fields on a grant or at the top level are now ignored
+  rather than treated as corruption, so a file written by a newer binary
+  still loads. An unrecognized `schema_version` is still refused. Unknown
+  fields are not preserved: the next changed grant transaction rewrites the
+  file from the known fields only. Older binaries keep their strict reader
+  and fail grant transactions closed on a file they do not fully recognize:
+  v0.1.31 and older reject any grant carrying `card` or `brief`, and
+  v0.1.32–v0.1.33 reject any field added after them. Upgrade every binary
+  that shares a fleet state directory before relying on newer grant fields.
+- Docs: brought `README.md`, `docs/` (cheat sheet, onboarding, install,
+  architecture, configuration, migration, parity, publishing checklist),
+  `conformance/README.md`, `CONTRIBUTING.md`, and the
+  `scripts/release/gitleaks-version.sh` header comment back in line with
+  the shipped CLI: `status --write` refreshes configured usage providers
+  and refuses under `MULTIVERSE_READ_ONLY=1`; the status timer job runs
+  `--interval-seconds N`; only `sweep --tick` spawns `grok`; `add` writes
+  through `mv-config::edit`; `start` has no remaining Python-parity scope
+  cuts; `accounts usage --json` / `workers --json` document `grants`,
+  `source`, and `last_error`; the parity reference covers `grant`,
+  `activity show`, `import-python`, `dispatch --prefer`/`--from-revise`,
+  `tasks --for-pane`, and `timer install --status-interval-seconds`; and
+  the conformance README reports 181 scenarios with every handler wired.
+- Status feed: `fleet.heavy_slots` is now emitted from the heavy-job queue
+  (`heavy_store::snapshot`) instead of always `null`: one object per
+  configured pool with `capacity`, `held`, `orphaned`, `external` (an
+  outside holder of `[heavy] host_lock`, never reported as orphaned),
+  `holders[]`, and `waiting[]`. No `heavy/` directory reads as an idle pool;
+  an unreadable heavy store is `null`, never `held: 0`; Herdr being
+  unreachable does not null it.
+
+- Docs: sync `README.md`, `docs/cheat-sheet.md`, `docs/ONBOARDING.md`,
+  `docs/install.md`, and `docs/architecture.md` with `main` for `status --json`
+  (`fleet.grants`, `blocked[]`), `status --write` and its snapshot writers
+  (reconcile hook, `sweep --tick`, optional timer job), configured
+  `[accounts.<name>.usage]` providers (`file`/`command`/`http-json` with
+  `auth_env`/`auth_file` and curl-stdin auth, noting CLI refresh wiring is
+  pending), `grant --card`/`--brief` and notice forms, `timer install
+  --status-interval-seconds`, and `.multiverse/worktrees.lock` PID clearing
+  on clean release, while fixing stale scope-cut and lock-timeout notes.
+- Seat usage: converged `accounts`, `accounts usage`, `board`, and `dispatch`
+  onto one read-only normalized gauge view so read commands (`accounts`,
+  `board`, `board --watch`, `status --json`, `workers`, `dispatch --dry-run`)
+  never spawn usage providers, `curl`, or `grok`, and never write
+  `gauge-state.json`; wired configured `[accounts.<name>.usage]` provider
+  refreshes exclusively into `status --write`, `sweep --tick`, and non-dry-run
+  `dispatch` seat selection (throttled by `min_interval_s`, preserving prior
+  values on failure), and surfaced `usage.source` and `usage.last_error` in
+  `status --json`.
+- Docs: README, onboarding and the cheat sheet now describe the shipped
+  usage-provider refresh points (`status --write`, `sweep --tick`,
+  non-dry-run `dispatch`) and the `seats[].usage` `source`/`last_error`
+  values, replacing "not wired yet" notes made stale by slice 5c.
+- Docs: the architecture inventory and status-feed proposal no longer say
+  `status` never runs usage providers or that refresh call sites are
+  unwired; `status --write` refreshes configured providers, `--json` alone
+  never does, and `seats[].usage.source` names the configured provider kind.
+
+### Fixed
+
+- Tests: anchor `after_tick` in
+  `watch_mode_caches_tokens_24h_per_tick_without_caching_herdr_state`
+  (`crates/mv-cli/src/commands/board_data.rs`) to the post-snapshot
+  `tokens_24h_cache` `computed_at` timestamp and real clock instead of the
+  pre-setup `now`, preventing >5s host stalls from landing inside the 300s
+  watch tick and flaking on `token_24h_read_count() == 2`.
+
+- CLI: `multiverse heavy status` now shares `mv_state::heavy_store::project_pools`
+  with `multiverse status --json`, reporting an outside `[heavy] host_lock`
+  holder as `external: true` and `orphaned: false` (`; external (outside holder)`
+  in text output) rather than `; orphaned`.
+- CLI: `onboard`'s no-chain first-project write now previews the same
+  `toml_edit` bytes it commits, re-parses through `mv_config::load` before
+  replacing the file, takes `add`'s `config.toml` lock, and no longer
+  emits an empty `[projects]` header.
+- Engine: an Antigravity prompt sent to a pane that was already working (or
+  whose pre-send state could not be read) is no longer reported delivered
+  when that pane merely finishes its previous turn; a sequence move into
+  idle/done now needs a later `Working` past it, or the prompt on screen,
+  before a wrap, reseed, or nudge counts as delivered.
+- Status feed: prevent concurrent `status --write` and `sweep --tick` snapshot
+  writers from overwriting a newer published snapshot with an older collection
+  by ordering publishes with a monotonic collection-start generation sidecar
+  (`status/status.generation`). Sample each collection's timestamp under the
+  dedicated status-writer lock (`status/status.lock`) when allocating its
+  generation, and advance the published sidecar before replacing the snapshot
+  so a crash between writes still blocks older writers. Collection runs outside
+  the lock.
+- Tests: `mv-engine` gained a `test-support`-only `MULTIVERSE_TEST_GROK_TIMEOUT_MS`
+  override for the default `grok usage --json` probe (enabled only from `mv-cli`
+  dev-dependencies; release builds keep the fixed 2s production timeout), so
+  `status_writes_nothing_and_never_spawns_grok`'s `sweep --tick` positive control
+  no longer races the 2s kill deadline under host load.
+- CLI & conformance: replace remaining occurrences of an individual operator's
+  personal name across `crates/` and `conformance/` with role-based wording,
+  updating `multiverse presence` plain-text output to `Operator HID idle: ...`
+  (and `conformance/scenarios/presence-json-shape.json`), aligning
+  `SWEEP_TICK_PROMPT` with the `(hub nudge, not the human)` marker in
+  `prompts/role-nexus.md`, and renaming internal operator-idle identifiers and
+  test fixtures.
+- Dispatch: a `max_concurrent` refusal now appends a bounded second line
+  (`counted: ...`, up to 8 brief task ids and 256 bytes, with `+M more` /
+  `+U untagged` counts and never pane text or agent names) while leaving
+  the exit code and first line unchanged, so a later mismatch with
+  `multiverse workers` or `status --json` is diagnosable. Admission already
+  uses the same `fleet_worker_count_from_tagged` counter those surfaces
+  print: idle and done-unrecorded live panes still occupy a slot; Nexus
+  sessions and own-queue lanes still do not.
+- CLI: `new --path` now recognizes an already-registered project named by a
+  relative path, a path with `..`, or a symlink (it compares canonical
+  paths, falling back to lexical normalization for a path that does not
+  exist yet), instead of refusing it as "not empty and is not registered".
+- CLI: `workers`, `status --json`, and dispatch admission now exclude terminal,
+  non-working lanes without dirty `done` work from the same fleet count, even
+  before their outcomes are recorded. Dispatch still records only its own
+  project's outcomes.
+- Dispatch briefs and sweep finish, resume, runtime-cap, and wake nudges now
+  name absolute result and status paths in the task's lane. Task readers also
+  recover files written under a repeated nested task path when the canonical
+  file is missing, without moving files or overriding canonical evidence.
+- Tests: regression coverage for the pinned-project Nexus seat on the two
+  paths `tests/pinned_nexus.rs` did not reach — `new --seat <seat> --yes`
+  (via `start_one_by_path`) launches the Nexus on the pin, and in a fleet
+  with both a pinned and an unpinned quota park, `sweep --tick` keeps the
+  pinned project off the backup seat while the unpinned one still resumes
+  there (`crates/mv-cli/tests/nexus_seat_pin.rs`).
+- CLI: `multiverse --config <path> new ... --yes` now starts the newly
+  registered project from that same resolved config file instead of falling
+  back to the default config, leaving the default config untouched.
+- CLI: `onboard`'s main `config.toml` write now acquires `add`/`new`'s
+  `<canonical config>.lock` sidecar for the final read/merge/revalidate/write
+  transaction (and holds that single acquisition through first-project
+  registration), re-reading and re-merging under the lock so concurrent
+  `add`/`new` registrations are preserved while prompts and network probes
+  stay outside the lock, and refusing before backup or write if a concurrent
+  writer introduces a conflicting account under a planned seat key or a
+  conflicting `interactive = true` Nexus seat.
+- Dispatch: preserve shell-quoted spaces, escapes, and embedded quotes in
+  configured launch commands while retaining leading environment assignments.
+  Malformed quoting is reported as a configuration error before pane creation.
+- Release gate: `scripts/ci/verify-gate.sh` now refuses a receipt whose
+  `started_at` precedes `finished_at` by more than `MV_GATE_MAX_RUN_HOURS`
+  (default 24) and applies the same max-age check to `started_at` as to
+  `created_at`, so a validly signed receipt can no longer carry an
+  arbitrarily old start time.
+- CLI: `board` and `board --watch` now key Claude's 24h token scan cache per
+  `config_dir` (`claude-token-scan-cache-<hash>.tsv`) instead of overwriting a
+  single shared file across accounts, load `gauge-state.json` once per poll
+  instead of once per account, deduplicate `(kind, config_dir)` 24h token
+  scans within each poll, and cache 24h token totals per watch tick in
+  `LiveSource` while keeping live Herdr state uncached and board output
+  unchanged.
+- CLI: `multiverse projects` now aligns its path column by terminal cell
+  width, so project names with wide (CJK) characters or combining marks no
+  longer shift the path column; ASCII-only output is unchanged.
+
+- `start`: an Antigravity seat with no `command` now opens its Nexus by
+  running `agy --mode auto --dangerously-skip-permissions` with the Nexus
+  model and effort. Before, `start` typed the config kind `antigravity`,
+  which is not a binary. Seeding waits until agy's TUI shows its idle prompt,
+  so the seed is not typed into a starting screen. A command-less seat of
+  another kind now gets `env <config_dir_var>=<config_dir>` at the front of
+  its Nexus launch line, so it runs under its own login.
+- Engine: `deliver_prompt_to` sends an Antigravity prompt through the agy
+  delivery check. That covers reseed, nudge, grant, and wrap prompts. A
+  prompt that never lands now fails as `needs-attention: brief-not-delivered`.
+  Before, it returned success.
+  The check measures against the agent's state and sequence just before the
+  send. An old sequence or an agent that was already working no longer
+  counts as delivery, and sweep's trust-dialog re-delivery passes the
+  agent's current sequence instead of zero.
+- CLI: `dispatch_quota_snapshot` now keeps the most constraining (and on ties,
+  freshest) active gauge per shared quota pool regardless of account declaration
+  order, instead of overwriting earlier seats with whichever account sorted last.
+- CLI: `new --yes` now holds the same `<config>.lock` sidecar `add` and
+  `config migrate --backup` take across their config write, so a concurrent
+  `add` and `new` no longer validate against a stale load or lose a project
+  block. `--dry-run` still does not take the lock.
+- Docs: replace an individual operator's personal name in `docs/parity.md`
+  with role-based wording (`the operator's kill rule`).
+- Single-seat projects: a pinned project's Nexus now runs on its `seat`,
+  even a non-interactive one, instead of always on the interactive account.
+  `start`, `up`, `new`, `start --reseed`, `down` and upgrade wrap prompts,
+  `activity nudge`, grant notices, `sweep --tick`, `status`, the board,
+  `workers`, and `check` resolve it through one `Config::nexus_account`
+  (pin first, else the interactive seat; a `previous_names` alias resolves
+  the same seat). A quota-parked pinned project never resumes on a
+  `quota_backup_accounts` seat: it waits for its own seat's reset, and its
+  own seat needs no `nexus_slots` to host it.
+- CLI: `heavy` now uses the same fleet state directory resolver as `status`,
+  honoring `MULTIVERSE_STATE_DIR` or the config directory's parent so held slots
+  appear consistently in `status --json`.
+
+- CLI: `accounts` now fetches Herdr's `agent list` at most once per
+  invocation and shares the snapshot across every capped seat and
+  same-vendor sibling row instead of querying Herdr per row (previously
+  up to C^2 calls for C capped seats of one vendor), while keeping
+  unreachable-Herdr counts as unknown rather than 0.
+- `timer install` on macOS now rolls back every job it loaded when a later
+  one fails: with `--status-interval-seconds`, a failed status-job bootstrap
+  boots out the sweep tick and removes both marker-carrying plists instead of
+  leaving the sweep tick installed behind the error. A job whose rollback
+  bootout fails keeps its plist (so `timer uninstall` can still remove it)
+  and is named in the error instead of being reported as rolled back.
+- `grant --brief` now refuses every C0 control character and DEL (TAB, ESC,
+  ...), matching its "without control characters" message; previously only
+  NUL, CR, and LF were refused.
+- CLI: `check` and `accounts` now key per-seat normalized gauge views by
+  account name rather than pool name so sibling accounts sharing a pool keep
+  independent provider and builtin readings regardless of account order.
+- Lifecycle, directives, and Nexus seeds: switched `.multiverse/passdown.state`,
+  `.multiverse/PASSDOWN.md`, `.multiverse/quota-park.state`,
+  `directives/<project>.md`, and `.multiverse/nexus.md` writers from in-place
+  `truncate(true)` to atomic same-directory temp-file + rename
+  (`mv_core::atomic::write_atomic`) serialized under per-file advisory locks
+  (`mv_core::lock::acquire_default`), preventing concurrent readers from
+  observing empty/partial control files or rewinding `wrapped` back to `pending`
+  while preserving `0700`/`0600` modes and symlink refusals.
+- Release gate: `scripts/ci/verify-gate.sh` now requires a receipt's
+  `created_at` to equal its `finished_at` (as `gate.sh` writes them) and
+  applies the future-skew allowance to `started_at` and `finished_at` as well
+  as `created_at`, so a validly signed receipt with a fresh `created_at` can
+  no longer carry an arbitrarily old or far-future run window.
+- CLI: `workers` now folds each configured project's task history once per
+  invocation and reuses that snapshot across auto-reconcile
+  (`reconcile_project_with_tasks` updating recorded tasks in place), report
+  construction, the fleet-cap count (`fleet_worker_count_from_tasks`), and the
+  plain-text unrecorded-outcomes note, while keeping plain-text and `--json`
+  (including `last_activity`) outputs byte-identical and indexing live agent
+  joins in linear time.
+- Testing: `fake-herdr` now answers `pane layout`, `pane resize`, `tab create`,
+  `plugin pane open`, and `agent wait` with the JSON shapes `mv-herdr` callers
+  parse (`result.layout.panes[].rect`, `result.resize.{changed,layout}`,
+  `result.root_pane`, `result.pane`, `result.agent`). `pane_layout` and
+  `pane_resize` set `expects_json`, so a zero-exit non-JSON reply is a
+  protocol error rather than a silent skip of placement, equalization, and
+  overflow-tab creation.
+- Tests: `accounts` now has a test with two capped same-vendor seats in
+  different stored gauge states (one DRAINING, one healthy), checked in both
+  name orders. It pins each main row and each same-vendor sibling row to its
+  own seat's gauge, so a sibling row that reads the main seat's gauge fails.
+- Conformance: eight scenarios whose `expect` blocks passed even when the
+  feature they cover regressed now pin exact lines, excluded output, and exit
+  codes (`board --status`/`--limit`/`--cards-per-row`, `tasks` auto-reconcile
+  and failed-`agent list` rows, mixed old/new role history, named-project
+  scope, `review-policy --lane` scope, `presence`). `backlog-configured-prefix`
+  now really runs its nested-directory steps from `src/deep` and checks which
+  root's routing log is written. Scenario steps gained `"exit_in"` for
+  host-dependent exit codes.
+- CLI: `status --json` now counts each project's running/blocked/awaiting
+  lanes on a counts-only path instead of building full board task snapshots,
+  so it no longer reads `brief.md` titles or formats card corners, elapsed
+  text or state notes. Counts stay identical to the board. A confirmed-gone
+  pane is checked before any `git` probe, and the dirty-lane
+  `git --no-optional-locks status --porcelain` runs only for an unrecorded
+  `done` writing lane whose pane is neither working nor gone, once per
+  distinct lane.
+- CLI: `activity reply <Project>#<SEQ>` now exits 3, not 1, when the
+  ask's sender has no `[activity.pairs]` entry to relay into the holder's
+  log. This matches the needs-config exit that the matching refusals in
+  `activity send` and `activity close` already return. Unit and CLI tests
+  now pin the exact exit code and leading message for each refusal branch
+  in `activity`, `tasks --supersede`/`--acknowledge`, and
+  `accounts statusline`.
+- CLI: `config migrate --backup` now holds the same `<config>.lock` sidecar
+  `add` takes for its whole read/migrate/backup/replace transaction, so a
+  concurrent `add` is no longer lost under the migrated rewrite.
+- State: `halt on` and `halt off` serialize on one `halt.lock` sidecar in the
+  fleet state dir, so an `on` racing an `off` can no longer land between the
+  canonical and legacy marker removals.
+- State/engine: `.multiverse/.gitignore` (existing mode kept),
+  `.multiverse/evidence/*.txt` (breaker and secrets-scan evidence),
+  `brief.md` rewrites and `launch.sh` (kept `0700`) are replaced by atomic
+  rename instead of being truncated in place, so a concurrent reader never
+  sees an empty or half-written file and a symlink planted at a breaker
+  evidence path is replaced, never written through.
+- `scripts/test_plugin.py` passes `top_level_dir` to every test discovery, so the plugin suite runs on Python 3.12 (it stopped with "Start directory is not importable"); a `workers` doc link points at the production report builder, so `cargo doc -D warnings` passes again.
+
+- CLI: a configured `[accounts.<name>.usage]` provider's stored failure
+  (`timeout`, `http_status`, `parse`, `auth_missing`, `spawn`) is no longer
+  visible only in `status --json`. `accounts usage` appends
+  `· provider error: <kind>` to the seat's row, `accounts usage --json`
+  gains per-row `source` (`builtin:<vendor>` / `provider:<kind>`) and
+  `last_error` keys, and the board's seat card adds a
+  `provider error: <kind>` line. All three read the stored gauge through
+  `accounts::read_seat_gauge` and never spawn a provider or write state.
+- Tests: the council fleet-lock test no longer orders its foreign lock probe
+  with a fixed sleep, which flaked on a slow CI runner. Each seat's store now
+  hands the probe a checkpoint and waits for its attempt, including at the
+  second seat's own fleet-lock acquire, so the test also fails if convene
+  takes the fleet lock per seat instead of once for the batch (the old
+  version passed either way).
+- CLI: `status --write` is now refused (exit 1) under `MULTIVERSE_READ_ONLY=1`
+  before any configured usage provider runs or `gauge-state.json` or
+  `status/status.json` is written; `status --json` alone stays allowed. The
+  `timer install --status-interval-seconds N` job now runs
+  `status --write --trigger timer --interval-seconds N`, so its snapshot's
+  `producer.interval_s` is `N` instead of always `null`.
+- CI/Tests: `scripts/test_plugin.py` now resolves the `multiverse` CLI through a
+  shared helper (`MULTIVERSE_TEST_BIN`, then `${CARGO_TARGET_DIR:-REPO/target}/debug`,
+  then `/release`, then `REPO/bin/multiverse`) and fails instead of skipping when
+  `CI` or `MV_TEST_PLUGIN_REQUIRE_CLI=1` is set and no binary is found; the CI
+  plugin boundary step now sets `MV_TEST_PLUGIN_REQUIRE_CLI=1` and
+  `MULTIVERSE_TEST_BIN=target/release/multiverse` so all four real-CLI plugin
+  tests run instead of silently skipping.
+- Worktrees: clear the diagnostic PID from `.multiverse/worktrees.lock` on
+  clean lock release while still holding the `flock`, leaving the lock file
+  inode in place so concurrent acquirers stay serialized without leaving a
+  stale PID behind after `multiverse worktrees --prune`.
+- Usage providers: cap `[accounts.<name>.usage]` `timeout_ms` at `20000`
+  with a field-naming config error that never echoes values, and execute
+  provider fetches outside `gauge-state.lock` while re-checking
+  `min_interval_s` under the lock.
+- Gauge store: a locked writer that finds an unparseable `gauge-state.json`
+  now renames it to `gauge-state.json.corrupt-<UTC YYYYMMDDTHHMMSSZ>` (a
+  `-<n>` suffix keeps same-second quarantines distinct; bytes are never
+  deleted), prints one stderr warning naming the quarantined path, and
+  proceeds from an empty map, so one corrupt file no longer freezes later
+  gauge updates. Readers still fail open to an empty map.
+- CLI: `check` now reads seat gauges through `accounts::read_seat_gauge` (and
+  `fresh_window_percents`) instead of calling `antigravity_gauge` directly, so
+  seats with a configured `[accounts.<name>.usage]` provider agree across
+  `check`, `accounts`, `board`, and `dispatch` without spawning providers or
+  writing `gauge-state.json`.
+- CLI: `check` and `doctor` now report read-only diagnostics for configured
+  `[accounts.<name>.usage]` providers (`kind`, `curl` on `PATH`, `auth_env`
+  presence, `auth_file` owner-only permissions, `argv[0]` resolvability, `path`
+  readability, and stored `last_error` kind) without printing token values or
+  file contents.
+- CLI: `add`, `new` and `onboard`'s project step write the new
+  `[projects.<name>]` table through `toml_edit` instead of appending
+  hand-escaped text. Comments and formatting are kept, and the new table
+  joins an existing `projects` table, including one written as dotted
+  `projects.<x>.path` keys. An inline `projects = { ... }` table is
+  refused with a `config error:` line and exit 3 rather than turned into
+  an unparseable file. The edited text must load back with the new project
+  at its path before the atomic write, and any refusal leaves `config.toml`
+  byte-identical. The new table now goes before a trailing comment at the
+  end of the file instead of after it.
+
+### Security
+
+- Dependencies: updated `serde_json` in `Cargo.lock` from `1.0.154` to
+  `1.0.157` to resolve `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`.
+
+- Locks: the lifecycle lock now records its holder PID through the held,
+  `O_NOFOLLOW`-opened lock descriptor and no longer chmods the lock file by
+  path, so a lock path swapped for a symlink while held can no longer
+  redirect that write or mode change onto another file. `mv_core::lock`'s
+  `LockGuard` gained `file()`, exposing the outermost guard's open lock file.
+- Locks: `mv_core::lock` now opens a lock file with `O_NOFOLLOW` on unix and
+  sets its `0600` mode on the opened descriptor (`fchmod`) instead of by path,
+  so a symlink swapped in after a caller's own symlink check can no longer
+  redirect the lock, or its mode change, onto another file. The lifecycle
+  sidecar, directives, and Nexus-seed writers drop their follow-up
+  chmod-by-path of the lock file.
+
 ## [0.1.32] - 2026-12-06
 
 ### Added
@@ -2477,6 +2993,14 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.33]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.33
+[0.1.32]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.32
+[0.1.31]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.31
+[0.1.30]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.30
+[0.1.29]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.29
+[0.1.28]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.28
+[0.1.27]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.27
+[0.1.26]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.26
 [0.1.25]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.25
 [0.1.24]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.24
 [0.1.23]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.23

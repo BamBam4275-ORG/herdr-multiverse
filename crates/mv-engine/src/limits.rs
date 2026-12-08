@@ -90,7 +90,7 @@ fn codex_rolling_re() -> &'static Regex {
     })
 }
 
-/// Mike's own floor, verbatim: "if we get 429 on codex we should wait a min
+/// Operator floor, verbatim: "if we get 429 on codex we should wait a min
 /// of 5 min before retrying." Python's `_CODEX_RETRY_COOLDOWN`. A floor for a
 /// single, isolated 429 only — not the escalating backoff
 /// `breaker::is_escalating_rule`/`breaker::escalated_cooldown_minutes`

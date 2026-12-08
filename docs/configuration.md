@@ -84,13 +84,15 @@ intended fleet-wide schema:
   `multiverse start --dashboard`) to opt into `--watch`. Board colour is off
   by default until the terminal is confirmed — see
   [Board colour](#board-colour).
+- `[heavy]` — slot capacity, default wait, remote build host, and host lock
+  for `multiverse heavy run`; see [`[heavy]`: heavy-job slots](#heavy-heavy-job-slots).
 - `[accounts.<name>]` — one seat per vendor login (`kind`,
   `config_dir_var`, `config_dir`, `pool`, `available`, optional `vendor`,
   `short`, `interactive`, `command`, `model`, `health_url`,
   `startup_grace_seconds`, `unavailable_reason`, `unavailable_until`,
   `usage_warn_sessions_per_day`, `max_brief_chars`, `roles_allowed`,
   `max_runtime_minutes`, `awaiting_lease_minutes_override`, `nexus_slots`,
-  `usage_file`). `kind` must be one of `claude`, `codex`, `grok`,
+  `usage_file`, `usage`). `kind` must be one of `claude`, `codex`, `grok`,
   `antigravity`, `local` — anything else, including a mis-cased spelling, is
   a load-time config error (exit code 3) that names the bad value and
   suggests the closest accepted one. At load time, `command` is required only
@@ -139,16 +141,29 @@ intended fleet-wide schema:
   `MULTIVERSE_ANTIGRAVITY_USAGE`. A missing or stale file is no gauge,
   never an error.
 
-  A Grok seat (`kind = "grok"`) refreshes live usage from `grok usage --json`
-  first (with a short timeout) on write paths (`sweep --tick` and plain
-  `accounts usage` without `MULTIVERSE_READ_ONLY=1`), falling back to Home's
+  An optional `[accounts.<name>.usage]` table configures a usage provider
+  for that seat in place of its builtin vendor reader: `kind = "file"`
+  (`path`), `"command"` (`argv`), or `"http-json"` (`url`, optional
+  `auth_env` or `auth_file`), plus `timeout_ms` (default `5000`, integer
+  `1`–`20000`; above that is a load-time config error, exit code 3),
+  `min_interval_s` (default `300`, minimum `0`), and an
+  `[accounts.<name>.usage.map]` of JSON Pointers (`pct_used` or `pct_left`,
+  `scale`, `resets_at`, `window`, `rows`, `aggregate`). See
+  [Configured usage providers](ONBOARDING.md#configured-usage-providers)
+  for the full schema and when providers refresh.
+
+  A Grok seat (`kind = "grok"`) without a `usage` table refreshes live usage
+  from `grok usage --json` first (with a short timeout) only from
+  `sweep --tick` (when the fleet is not halted and `MULTIVERSE_READ_ONLY=1`
+  is unset), falling back to Home's
   seat-usage JSON at `<fleet state dir>/home/.multiverse/seat-usage/grok.json`
   (or the per-account `usage_file` absolute path / `MULTIVERSE_GROK_USAGE`
-  override) and recording fresh readings into `gauge-state.json`. Read paths
-  (`board`, `accounts`, `accounts usage --json`, and `accounts usage` under
-  `MULTIVERSE_READ_ONLY=1`) never spawn `grok` and instead read from the
-  stored gauge (`gauge-state.json`) and the seat-usage file (`status --json`
-  reads `<state>/gauge-state.json` only and never spawns `grok` either). Local reset
+  override) and recording fresh readings into `gauge-state.json` (not under
+  `--dry-run`). Read paths (`accounts`, `accounts usage`,
+  `accounts usage --json`, `board`, `board --watch`, `check`, `workers`,
+  `status --json`, and `dispatch --dry-run`) never spawn `grok` and instead
+  read from the stored gauge (`gauge-state.json`) and the seat-usage file
+  (`status --json` reads `<state>/gauge-state.json` only). Local reset
   clocks (e.g. `"December 6, 15:03"` or `"Resets: Dec 6, 15:03"`) are
   converted to UTC. Readings whose reset has passed or whose observation is
   six hours old are treated as stale in `accounts`, on the board, and by
@@ -200,12 +215,16 @@ intended fleet-wide schema:
   keys) for consumers such as StatusWidget:
 
   ```json
-  [{"account": "grok", "gauge": {"label": "weekly limit", "observed_at": "2026-12-04T08:35:00+00:00", "percent_left": 86, "resets_at": "2026-12-06T22:03:00+00:00", "stale": false}, "pool": "grok", "status": null, "usage": "86% left · resets 2026-12-06T22:03Z · weekly limit", "warn": null}]
+  [{"account": "grok", "gauge": {"label": "weekly limit", "observed_at": "2026-12-04T08:35:00+00:00", "percent_left": 86, "resets_at": "2026-12-06T22:03:00+00:00", "stale": false}, "grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "last_error": null, "pool": "grok", "source": "builtin:grok", "status": null, "usage": "86% left · resets 2026-12-06T22:03Z · weekly limit", "warn": null}]
   ```
 
   Each row carries `account`, `pool`, `usage` (formatted text or `null`),
   `status` (breaker suffix or `null`), `warn` (session-volume warning or
-  `null`), and `gauge` (`null` when no gauge exists, or an object with
+  `null`), `source` (`builtin:<vendor>`, or `provider:<kind>` for a
+  configured `[accounts.<name>.usage]` table), `last_error` (the configured
+  provider's last fixed error kind — `timeout`, `http_status`, `parse`,
+  `auth_missing`, `spawn` — or `null`), `grants` (that seat's targeted
+  operator lane grants), and `gauge` (`null` when no gauge exists, or an object with
   `percent_left` number, `label` string-or-`null`, `resets_at` RFC 3339
   UTC string-or-`null`, `observed_at` RFC 3339 UTC string-or-`null`, and
   `stale` boolean).
@@ -259,8 +278,11 @@ intended fleet-wide schema:
 - `[projects.<name>]` with `path`, `[projects.<name>.chains]` (ordered
   account lists per role), and optional `short` (2–4 char slug matching
   `^[a-z][a-z0-9_-]{1,3}$`, unique across projects), `lane_setup` (shell
-  command run when preparing a worktree), `min_slots`, `max_slots`, and
-  `autostart`. `path` is required for every project except the reserved
+  command run when preparing a worktree), `min_slots`, `max_slots`,
+  `autostart`, and `previous_names` (list of historical project names written
+  by `multiverse projects rename` so append-only logs stay untouched and
+  readers attach pre-rename activity/asks to `<name>` while old-name CLI
+  lookups exit 3 with `renamed to <name>`). `path` is required for every project except the reserved
   `multiverse` hub project, whose `path` is optional and defaults to
   `<state dir>/home` when omitted — `multiverse start multiverse` creates
   that directory if it does not exist yet. If no chain is configured for a
@@ -271,10 +293,23 @@ intended fleet-wide schema:
   `max_concurrent` (load-time config error, exit code 3). `max_slots`
   (optional integer >= 1) caps the project's concurrent worker slots and must
   be `>= min_slots` when set. `autostart` (boolean, default `true`) is
-  read-only — nothing writes it — and only changes what `multiverse start
-  --all` does: a project with `autostart = false` is skipped, with one line
-  naming it, while `multiverse start <name>` still starts that project when
-  named explicitly. A non-boolean value is a configuration error (exit code 3).
+  read-only — nothing writes it — and marks a project as dormant/manual-start
+  when set to `false`: `multiverse start --all`, bare `multiverse up` (and
+  its `--dry-run`, as well as upgrade-resume) skip it with
+  `  <name> skipped — autostart = false`, excluding it from the start set,
+  `would start:` preview, and PASSDOWN wait, while explicitly naming it
+  (`multiverse start <name>` or `multiverse up <name>`) still starts it.
+  `multiverse sweep --tick` never starts, restarts, reseeds, or quota-resumes
+  (onto any seat, including `quota_backup_accounts`) the Nexus of an
+  `autostart = false` project that has no live Nexus pane; a live, explicitly
+  started Nexus keeps normal tick and quota-park handling (and once wrapped
+  and closed stays closed until started manually). `board`, `workers`, and
+  `check` render an `autostart = false` project with no live Nexus as
+  `dormant (manual start)`. A non-boolean value is a configuration error
+  (exit code 3).
+  Projects also take the optional placement keys `seat`, `queue`,
+  `max_lanes`, `seat_caps`, and `borrow_critic`, and the top level takes
+  `[seats.<seat>]` tables; see [Single-seat projects](#single-seat-projects).
 - Optional `[review_policy]`, `[secrets_scan]`, `[activity.pairs]`, and
   `[mail.pairs]`. Like every other section, `[activity]` and `[mail]` warn
   on any key other than `pairs` and suggest the closest match (a typo'd
@@ -439,7 +474,8 @@ Fleet `pending`/`wrapped`/`up` do not refuse.
 
 **Quota resume.** `quota_backup_accounts` (top-level, a list of account
 names) is the ordered list of seats a quota-parked Nexus may resume on
-straight away. Left unset it defaults to every other account of the
+straight away. A project pinned with `seat` never uses it (see
+[The Nexus of a pinned project](#the-nexus-of-a-pinned-project)). Left unset it defaults to every other account of the
 interactive seat's `kind`, in the order `config.toml` declares them; `[]`
 disables backups; a name that is not a configured account is a load-time
 config error. Each park records its pool, seat and reset clock in the
@@ -550,10 +586,338 @@ Comments you add to `config.toml` are preserved across tool-driven edits:
 `[projects.<name>]` block via `toml_edit`'s `DocumentMut`, which keeps
 every comment and the original formatting of everything it does not
 touch; edits are always appends, never a full-file rewrite.
-`multiverse add` itself currently appends the new project block as
-plain text rather than going through `mv-config::edit` (the module is
-implemented; this one caller isn't wired to it yet), which has the same
-append-only effect on an unchanged file.
+`multiverse add` (and `new`, which registers through `add`) writes its new
+`[projects.<name>]` block through `mv-config::edit::append_project`,
+validating the result before an atomic write and refusing an inline
+`projects = { ... }` table with exit code 3. `add` holds the
+`<config.toml>.lock` sidecar lock around that load/validate/write, and
+`new` holds it across its registration. `onboard` registers its first
+project through the same `append_project` under the same lock: the block
+it previews is the exact `toml_edit` output it commits, re-parsed through
+`mv_config::load` before the file is replaced, and it never writes an
+empty `[projects]` header.
+
+## Renaming a project (`multiverse projects rename`)
+
+`multiverse projects rename <old> <new> [--path <new-dir>] [--dry-run] [--wait <dur>]`
+renames a registered project (for example `alpha` to `beta`) and optionally
+moves its repository directory while keeping history and open cards intact:
+
+- **Safety gates**: refuses (exit 1) if any worker lane of `<old>` is running
+  (unfinished routing-log task, live non-Nexus Herdr worker pane, or live
+  heavy-slot ticket); `--wait <dur>` polls until none are running or times out
+  (exit 1). Lane discovery fails closed: if `herdr agent list` cannot be
+  reached, exits nonzero, or returns no `result.agents` array, or the
+  heavy-slot state cannot be read, the rename refuses rather than assuming
+  idle. Refuses if `<new>` is invalid, reserved (`multiverse`), or already
+  configured, or if `--path` targets an existing path or another filesystem.
+- **Dry run**: `--dry-run` prints every planned change and writes nothing —
+  no lock files, and a malformed state file is reported as `leave untouched`
+  rather than moved aside.
+- **Locks, backup, and rollback**: before reading any store it acquires, in
+  this order, the lifecycle lock, `<config.toml>.lock`,
+  `<state_dir>/dispatch.lock`, `breaker-state.json.lock`, the hub's
+  `.multiverse/notify-state.json.lock`, `<state_dir>/notify-state.json.lock`,
+  and (with `--path`) the project's `.multiverse/routing.log.lock`, and holds
+  them through planning, backup, apply, and rollback, so a concurrent writer
+  to any rewritten store waits rather than being overwritten. It then writes
+  a timestamped backup of every file it will change under
+  `<state_dir>/backups/rename-<old>-to-<new>-<stamp>/`, applies all
+  file/directory changes atomically, and restores every file (including
+  every worktree pointer `git worktree repair` touched) byte-identically from
+  the backup on any failure (exit 1). Prints the backup path on success.
+- **Non-lossy rewrites**: JSON state is renamed as raw JSON, so keys this
+  version does not model (for example `_host_disk_readings`) survive; the
+  notify outbox is rewritten line by line, keeping every untouched line
+  byte-identical, and the rename refuses if an unparseable outbox line
+  mentions `<old>`. `--path` refuses if any `.git/worktrees/<id>` entry lacks
+  a regular `gitdir` pointer.
+- **Mail sent during a rename**: a sender that resolved the old config may
+  still append an `<old>`-addressed row; without `--path` it lands in the
+  same routing log and is attached to `<new>` through `previous_names`. With
+  `--path`, a sender holding the old root refuses (`was moved or replaced`)
+  instead of writing into the old location; re-run it.
+- **Herdr workspace**: if an open workspace has label `<old>`, renames it via
+  `herdr workspace rename <id> <new>` after file changes succeed; a Herdr
+  failure is reported as a warning and does not roll back.
+
+### Project name & path inventory
+
+| Location | Stored key / path | Rename action |
+|---|---|---|
+| `config.toml`: `[projects.<old>]`, `path`, `previous_names` | Project table key, repo path, alias list | **Rewrite** in place via `toml_edit` (preserving comments & order); append `<old>` to `previous_names`; update `path` when `--path` is given. Every other key, including the [single-seat](#single-seat-projects) `seat`, `queue`, `max_lanes`, `seat_caps`, and `borrow_critic`, moves to `[projects.<new>]` unchanged, and a placement lookup by `<old>` resolves to `<new>` |
+| `config.toml`: `[activity.pairs]`, `[mail.pairs]`, `[board].dashboard_tab` | Sender keys and project-name arrays | **Rewrite** `<old>` -> `<new>` in place |
+| `<state_dir>/directives/<old>.md` (or `$MULTIVERSE_DIRECTIVES`) | Filename `<old>.md` | **Move** to `<new>.md` (refuse if target exists) |
+| `<state_dir>/grant-state.json` | `active[].project`, `history[].project` | **Rewrite** `<old>` -> `<new>` |
+| `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
+| `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
+| `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
+| `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
+| `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
+| `<project>/.multiverse/upgrade-recovery.json` | Seed copy of the project's manifest snapshot | **Rewrite** like the manifest entry (moves with repo on `--path`) |
+| `<state_dir>/{gauge,seat}-state.json`, `halt`, `pane-watch.json`, `heavy/`, `status/status.json` | Keyed by pool/seat/pane or ephemeral snapshot | **Leave** untouched |
+| `<project>/.multiverse/routing.log` (+ `.index`/`.index.fp`) | Append-only CRC32 log (`from`/`to`, backlog cards, task rows) | **Leave** untouched; readers resolve `<old>` via `[projects.<new>].previous_names` |
+| `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
+| `<project>/.multiverse/worktrees/*` & `.git/worktrees/*` | Absolute worktree `gitdir` pointers | **Move + repair** on `--path` via `fs::rename` then `git -C <new-dir> worktree repair` |
+| Herdr workspace label | Workspace `label` | **Rename** via `herdr workspace rename` if open (warn-only on failure) |
+
+## Single-seat projects
+
+A project can be pinned to one seat, run on its own queue instead of the
+fleet's, and cap how many lanes it holds on each seat. An operator can also
+put a fleet-wide ceiling on a seat. All of these keys are optional; a config
+without them behaves exactly as before.
+
+```toml
+[seats.seat-a]
+max_lanes = 4                 # at most 4 lanes on seat-a across every project
+
+[projects.solo-app]
+path = "/srv/work/solo-app"
+seat = "seat-a"               # every role runs on seat-a, never another seat
+queue = "own"                 # the default once `seat` is set
+max_lanes = 2                 # own-queue ceiling (default 2)
+seat_caps = { seat-a = 1 }    # this project's own ceiling on seat-a
+borrow_critic = false         # the default
+
+[projects.solo-app.chains]
+scout = ["seat-a"]
+```
+
+| Key | Where | Values | Meaning |
+|---|---|---|---|
+| `seat` | `[projects.<name>]` | a configured account name | Every role's chain for the project, Nexus, Critic, Scout and Seer included, resolves to this seat only. `--prefer`, `accounts prefer`, and preference reordering never move it, and it never falls back to another seat. |
+| `queue` | `[projects.<name>]` | `"own"` or `"fleet"` | Defaults to `"own"` when `seat` is set, otherwise `"fleet"`. |
+| `max_lanes` | `[projects.<name>]` | integer >= 1 | The own-queue lane ceiling; default `2` when `queue = "own"`. Setting it on a `"fleet"` project is a config error. |
+| `seat_caps` | `[projects.<name>]` | inline table `{ <seat> = N }`, N >= 1 | The project's own ceiling on each named seat. |
+| `borrow_critic` | `[projects.<name>]` | boolean, default `false` | See [Critic review](#critic-review-on-a-pinned-project). |
+| `max_lanes` | `[seats.<seat>]` | integer >= 1 | An operator ceiling on the seat across every project. |
+
+A value of the wrong type, a `queue` other than `own`/`fleet`, a zero cap,
+or a `seat`, `seat_caps` key, or `[seats.<seat>]` table that names no
+configured account is a load-time config error (exit code 3) for every
+command. An unknown key inside `[seats.<seat>]` is a warning, like other
+unknown keys.
+
+### Guide: setting up a single-seat project
+
+1. **Pin the project to a seat.** Register it with `--seat`:
+
+   ```sh
+   multiverse add ~/work/project-a --seat seat-a
+   multiverse new project-b --seat seat-a --yes   # create, register, start
+   ```
+
+   Both commands write `seat = "seat-a"` into the new `[projects.<name>]`
+   table and add no other placement key. Every other line in `config.toml`,
+   comments included, is left as it was. The seat must be a configured
+   `[accounts.<name>]`, which is also every name a `[seats.<name>]` table can
+   use. An unknown seat exits 2 before anything is written, and `new`
+   creates no directory. To pin a project that is already registered, add
+   `seat = "<seat>"` to its table by hand.
+
+2. **Use the queue the pin gives you.** With `seat` set, `queue` defaults to
+   `"own"` and `max_lanes` to `2`. The project then runs up to two lanes of
+   its own, outside the fleet's `max_concurrent`. Set `max_lanes` to change
+   that ceiling. Set `queue = "fleet"` to keep the project in the fleet
+   budget while staying pinned; `max_lanes` is then a config error.
+
+3. **Cap the seat, if it is shared.** The seat's limit across every project
+   is its **effective cap**:
+
+   ```text
+   effective cap = min([seats.<seat>] max_lanes, accounts limit)
+   ```
+
+   `[seats.<seat>] max_lanes` is the operator's fixed ceiling in
+   `config.toml`. The `accounts limit` is the state-file cap that
+   `multiverse accounts limit` and quota tuning write. When only one is set,
+   that value is the cap. When neither is set, the seat has no cap. With
+   `max_lanes = 4`, quota tuning that lowers the limit to `3` gives an
+   effective cap of 3. Quota tuning that raises the limit to `6` still gives
+   4, because the ceiling bounds the effective cap.
+   `status --json` reports both values for each seat (`max_lanes` and
+   `effective_cap`).
+
+4. **Cap one project's share of a seat.** `seat_caps = { seat-a = 1 }` stops
+   this project at one lane on `seat-a`, even when the seat's effective cap
+   has room. A project cap lower than the effective cap wins for that
+   project only. `seat_caps` works on unpinned projects too: their chain
+   falls through to the next seat.
+
+5. **Decide how the Critic reviews.** A pinned project's Critic reviews on
+   the pinned seat, which has the same vendor as the work it reviews.
+   `status` and the board flag this as **single-vendor review**. Setting
+   `borrow_critic = true` lets a Critic run on another vendor, with these
+   limits:
+   - **Critic only.** No other role can leave the pin. A Builder or Scout
+     that excludes the pinned vendor is refused.
+   - **Opt-in for each dispatch.** It applies only when that Critic is
+     dispatched with `--exclude-vendor` naming the pinned seat's vendor.
+     Without that flag the Critic stays on the pin.
+   - **Flagged.** The dispatch record carries `borrowed_critic=true`.
+     `status` lists every borrowed Critic under its project, and the
+     board's REVIEW card shows how many there have been and the latest one.
+
+   See [Critic review on a pinned project](#critic-review-on-a-pinned-project)
+   for the dispatch details.
+
+### How dispatch applies them
+
+A dispatch is placed on a seat only if both of these hold:
+
+- **Seat headroom across every project.** The seat's limit is the lower of
+  its state-file cap (`multiverse accounts limit`, which quota tuning also
+  writes) and `[seats.<seat>] max_lanes`. Lanes already on the seat are
+  counted across every project, fleet and own-queue alike.
+- **The project's own cap.** When `seat_caps` names the seat, the project's
+  own open lanes on that seat must be below it. A project cap lower than
+  the seat's limit therefore wins.
+
+The concurrency budget then depends on the queue:
+
+- `queue = "fleet"`: the existing `max_concurrent`, `max_slots`, and
+  `min_slots` checks.
+- `queue = "own"`: the project's own worker lanes must be below its
+  `max_lanes`. These lanes are not counted toward `max_concurrent`, so a
+  fleet at `max_concurrent` still admits an own-queue dispatch, and own-queue
+  lanes never refuse a fleet project. A full own queue refuses with
+  `own queue <project> N/M` (exit code 3, like a full fleet).
+
+Own-queue `max_lanes` is a hard limit at planning and final admission.
+Operator grants cannot bypass it, project `seat_caps`, or the global seat
+cap. An own queue does not consume a grant for fleet capacity; an explicit
+role grant may still authorize a role that its seat otherwise disallows.
+Status and board fleet worker/working counts exclude own-queue lanes,
+matching `workers` and dispatch admission.
+
+A pinned project whose seat has no room refuses with a message that names
+the seat, its cap, and the project's cap, and exits 1. It does not try any
+other seat. `--wait-for-seat` waits for that same seat instead. An unpinned
+project with `seat_caps` falls through its chain past a seat at its project
+cap, the same way it already does for a seat at its `accounts limit`.
+
+Project lanes are counted from the project's routing log: unrecorded worker
+tasks with no status file yet. A Nexus never takes a lane.
+`multiverse accounts limit` writes only `<state dir>/seat-state.json` and
+never edits `config.toml`.
+
+### The Nexus of a pinned project
+
+A pinned project's Nexus runs on its `seat`, even when that seat is not the
+`interactive` account; an unpinned project's Nexus runs on the interactive
+account as before. `start`, `up`, `new`, `start --reseed`, `down` and
+upgrade wrap prompts, `activity nudge`, grant notices, `sweep --tick`,
+`status`, the board, and `workers` all look for it there, and a
+`previous_names` alias finds the same seat. A quota-parked pinned project
+never resumes on a `quota_backup_accounts` seat: it resumes on its own seat
+once that seat's reset has passed, and its seat needs no `nexus_slots` for
+its own Nexus.
+
+### Critic review on a pinned project
+
+A pinned project's Critic runs on the pinned seat. Its `--reviewing`
+author exclusion, and any `--exclude-vendor` naming the pinned seat's
+vendor, are dropped so the review can run. Its dispatch record (and the
+`--dry-run` card's log line) carries `single_vendor_review=true`.
+
+The single exception to the seat pin is an explicitly borrowed Critic.
+With `borrow_critic = true`, a Critic dispatched with `--exclude-vendor`
+naming the pinned seat's vendor uses the role's configured chain instead,
+like an unpinned project. Its dispatch record carries `borrowed_critic=true`;
+`status --json` lists these records in each project's `borrowed_critics`
+(with `task` and `borrowed_critic` fields). Without the opt-in or explicit
+vendor exclusion, the Critic stays on its pin. Any other role that excludes the pinned seat's
+vendor is refused (exit code 1), because that would leave it no seat.
+
+### Where to see it
+
+- `multiverse workers` adds three lines when any of these keys are set:
+  `seat caps (all projects)` (open/cap per capped seat), `project seat caps`
+  (each project's lanes against its own cap), and `own queues` (lanes
+  against `max_lanes`). `workers N/CAP` excludes own-queue lanes.
+  `workers --json` adds the matching `seat_caps`, `project_seat_caps`, and
+  `own_queues` keys.
+- `multiverse status --json` reports each project's `seat`, `queue`,
+  `max_lanes`, `seat_caps`, `single_vendor_review`, and `seat_lanes`, each
+  seat's `max_lanes` and `effective_cap`, and `fleet.own_queues`
+  ([status feed §4c](proposals/status-feed.md)).
+- Plain `multiverse status` (no `--json` or `--write`) prints one line per
+  project: its seat, its queue (with `max_lanes` for an own queue), and
+  `single-vendor review` or `critic may borrow` for a pinned project. Each
+  borrowed Critic follows on its own `borrowed critic: <task>` line. This
+  view reads only config and routing logs. It never asks Herdr and never
+  writes anything.
+- `multiverse board` adds a REVIEW card to its STATUS row when a project in
+  view is pinned or has borrowed a Critic. The card shows each pinned
+  project's seat, `single-vendor review` or `critic may borrow`, and
+  `N borrowed critics · latest <task>`. When no project needs it, the row
+  stays the same as before.
+
+## `[heavy]`: heavy-job slots
+
+`multiverse heavy run -- <command>...` runs a heavy command, such as a
+cargo build, a full test suite, or a targeted check, only once it holds its
+pool's slot. Waiters queue first in, first out. `[heavy]` sets the capacity
+of each pool and how long a run waits. The table is optional; a config
+without it gets the defaults below.
+
+```toml
+[heavy]
+local_slots = 1                 # 0 or 1; 0 disables local heavy runs
+default_wait = "30m"            # queue wait when --wait is not given
+# build_host = "build-alias"    # SSH alias; enables the remote pool
+# remote_slots = 1              # 0 or 1; only used with build_host
+# host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
+```
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `local_slots` | `0` or `1` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
+| `remote_slots` | `0` or `1` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
+| `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
+| `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
+| `default_wait` | duration of whole `s`/`m`/`h`/`d` parts, such as `30m` or `1h30m`; positive, at most `30d` | `30m` | How long `heavy run` queues before giving up when `--wait` is not passed. |
+
+A capacity above 1, a relative `host_lock`, a malformed `build_host` or
+`default_wait`, or a value of the wrong type is a load-time config error
+(exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
+keys.
+
+**Pools.** `heavy run --pool local` (the default) admits against the
+`local` pool. `--pool remote` admits against the `remote` pool and needs
+`build_host`; without it the run exits 3 and never falls back to running
+locally. `--pool auto` picks `remote` when `build_host` is set, otherwise
+`local`. A remote run exports `MULTIVERSE_HEAVY_HOST=<build_host>` to the
+wrapped command and never runs `ssh` itself: the command is expected to use
+that alias. A local run removes `MULTIVERSE_HEAVY_HOST` from the child's
+environment. Only the `local` pool takes `host_lock`.
+
+**Waiting.** `--wait <duration>` overrides `default_wait` for one run, and
+`--no-wait` refuses at once when the slot is busy. Either way a run that
+does not get the slot exits 1, naming its queue position. Usage errors,
+such as a bad `--wait` value or an invalid `--task` id, exit 2. Once
+admitted, the wrapper passes the child's exit code through, mapping a
+signal death to `128 + n`, and forwards `SIGINT` and `SIGTERM` to the
+child. `heavy run` is refused under `MULTIVERSE_READ_ONLY=1`.
+
+**Slot lifetime.** A slot is an exclusive `flock` on
+`<state dir>/heavy/<pool>.slot.lock` that the wrapped command inherits, so
+the kernel frees it when the job's last process exits. A descendant that
+daemonizes keeps the slot until it exits. That shows as `orphaned` in
+`heavy status` and in `status --json`'s `fleet.heavy_slots`. There is no
+lease or timeout. The state directory must be on a local filesystem,
+because `flock` over a network filesystem does not give these guarantees.
+
+**Inspecting.** `multiverse heavy status [--json] [--pool local|remote]`
+lists each pool's holders and FIFO waiters without creating any state, and
+it still works under `MULTIVERSE_READ_ONLY=1`. The `remote` pool is listed
+only when `build_host` is set. `--label TEXT` and `--task ID` on
+`heavy run` set what these views show; the default label is the
+executable plus its first argument when that argument is not a flag, and
+labels are redacted before they are stored. `status --json` reports the
+same queue as `fleet.heavy_slots`, adding `external` for a `host_lock`
+held outside this queue; `build_host` is never emitted.
 
 ## `[secrets_scan]`: the merge gate
 
@@ -699,7 +1063,7 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
 | `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `accounts` / `accounts usage` skip store writes and live `grok` probes; `check` skips its newer-release lookup | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `check` |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check` |
 | `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
@@ -708,7 +1072,7 @@ which accounts a role's chain draws from, per project.
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
 | `MULTIVERSE_GROK_USAGE` | Absolute path to Home's Grok usage file when the account does not set `usage_file`. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/grok.json` | `mv-engine::usage::grok_usage_path`; `accounts` / `accounts usage` / board / `sweep` |
-| `MULTIVERSE_GROK_BIN` | Override the `grok` binary used for write-path `grok usage --json` probes (`sweep --tick`, plain `accounts usage` without `MULTIVERSE_READ_ONLY=1`); read paths never spawn it | `mv-engine::usage::read_grok_usage_raw` |
+| `MULTIVERSE_GROK_BIN` | Override the `grok` binary used for write-path `grok usage --json` probes (`sweep --tick` when not halted and without `MULTIVERSE_READ_ONLY=1`); read paths, including `accounts usage`, never spawn it | `mv-engine::usage::read_grok_usage_raw` |
 | `MV_FAKE_HERDR_STATE` | Disposable JSON path for `fake-herdr` mutations | `fake-herdr` |
 
 ## Shared cargo build-dir

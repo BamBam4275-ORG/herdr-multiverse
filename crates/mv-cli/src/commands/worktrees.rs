@@ -42,7 +42,7 @@
 //! similar cache inside `.multiverse/tasks/<task>/` rather than refusing
 //! the lane on the symlinks those caches contain (card `20261122-b-4961e4`).
 //!
-//! Card `20261115-b-9815fe` / Mike's kill rule: `--prune` reports a kept
+//! Card `20261115-b-9815fe` / the operator's kill rule: `--prune` reports a kept
 //! lane's lingering host processes (pid, command, cwd) and never signals
 //! them. The operator ends them by hand. `--force` skips the leftover
 //! listing, since `--force` may have bypassed a live pane the process

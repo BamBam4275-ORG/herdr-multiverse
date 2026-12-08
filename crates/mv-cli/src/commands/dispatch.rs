@@ -244,6 +244,10 @@ pub struct Plan {
     /// [`RealDispatchStore::recheck_admission`] do not print a duplicate
     /// warning after [`RealEngine::plan`].
     pub grant_state_warned: bool,
+    /// Whether `plan` already ran the write-path usage-provider refresh for
+    /// this invocation so `dispatch` avoids repeating it when `min_interval_s`
+    /// is 0.
+    pub refreshed_usage_providers: bool,
 }
 
 /// What a `--wait`-settled dispatch learned about the agent's turn: its
@@ -1235,8 +1239,8 @@ pub(crate) fn reorder_chain_by_preference(
 /// `20261110-b-fa4365`: a fleet sat at 15/15 while 7 finished lanes held
 /// slots for 25+ minutes). This count now feeds only the project's own
 /// ceiling and floor gaps: the fleet-wide `max_concurrent` count in
-/// [`fleet_open_counts`] keeps a done-unrecorded lane until it is
-/// reconciled (card `20261122-b-4ad223`, Mike's ASK #1496).
+/// [`fleet_open_counts`] also checks live working state and dirty `done`
+/// work before treating an unrecorded outcome as settled.
 ///
 /// This reading stays here rather than moving into `mv_state::tasks`:
 /// "finished but unrecorded does not hold a capacity slot" is a
@@ -1281,14 +1285,14 @@ pub(super) fn is_nexus_role(role: &str) -> bool {
 /// project's own floor gap is unchanged (not part of this card's decision).
 ///
 /// `pub(super)`, like [`is_nexus_role`]/[`open_task_count`] above. The
-/// `fleet_open` half is [`fleet_worker_count`] — the very number
+/// `fleet_open` half is [`fleet_worker_count_from_tagged`] — the very number
 /// `commands::workers` prints as `workers N/CAP` (card
 /// `20261123-b-a80bc1`; it used to be a second join `workers` was only
-/// tested against, card `20261116-b-ed6d3c`). Every unrecorded worker
-/// task counts whatever its status file or Herdr status says (card
-/// `20261122-b-4ad223`), several tasks under one reissued agent name count
-/// once, and a live, dispatched-named pane no history accounts for counts
-/// too.
+/// tested against, card `20261116-b-ed6d3c`). Unrecorded worker tasks
+/// count unless a live listing and terminal status establish a settled
+/// outcome (card `20261207-b-1f61a3`), several tasks under one reissued
+/// agent name count once, and a live, dispatched-named pane no history
+/// accounts for counts too.
 ///
 /// `live_statuses` is this moment's [`live_agent_statuses`] reading (agent
 /// name to raw `agent_status`), or `None` for the conservative count —
@@ -1312,7 +1316,7 @@ pub(super) fn fleet_open_counts(
     let histories = fleet_histories(config);
     let mut other_floor_gaps = Vec::new();
     for (name, project) in &config.projects {
-        if name == current_project {
+        if name == current_project || config.placement(name).is_own_queue() {
             continue;
         }
         let Some((_, tasks)) = canonical_project_root(project)
@@ -1330,37 +1334,20 @@ pub(super) fn fleet_open_counts(
         }
     }
     (
-        count_fleet_workers(config, &histories, live_statuses),
+        fleet_occupancy(config, &histories, live_statuses).total(),
         other_floor_gaps,
     )
 }
 
-/// The one fleet-wide worker count `max_concurrent` is enforced against,
-/// and the `N` `multiverse workers` prints as `workers N/CAP` (card
-/// `20261123-b-a80bc1`: dispatch was admitting while `workers` read
-/// 10/10, because the two were separate joins that disagreed on rows
-/// neither side's tests covered). `commands::workers` calls this with
-/// the same listing it renders its table from, rather than keeping its
-/// own tally, so the two cannot drift apart again.
-///
-/// A slot is held by:
-/// - every unrecorded, non-Nexus task (the newest dispatch under its
-///   agent name) whose agent Herdr still lists, whatever its status or
-///   status file says — working, `waiting-on-shell`, any other idle/done
-///   lane, and `done-unrecorded` — or which is still inside its account's
-///   startup grace;
-/// - every live pane Herdr lists under a dispatched worker name (the
-///   naming `workers` recognizes) that no task history accounts for.
-///
-/// Nexus sessions never hold one, by task role or by session name.
-/// `live_statuses` of `None` (Herdr could not be asked) keeps the
-/// conservative reading [`fleet_open_counts`] documents: every unrecorded
-/// worker task holds its slot, and no untracked pane can be seen.
-pub(super) fn fleet_worker_count(
+/// Occupancy behind [`fleet_open_counts`]: sorted brief task ids plus a
+/// count of untagged slots (live dispatched panes no history accounts for,
+/// or rows with an empty task id). Same join, same order of filters; never
+/// carries pane text or agent names.
+pub(super) fn fleet_worker_occupancy(
     config: &Config,
     live_statuses: Option<&HashMap<String, String>>,
-) -> u32 {
-    count_fleet_workers(config, &fleet_histories(config), live_statuses)
+) -> engine_dispatch::OccupiedList {
+    fleet_occupancy(config, &fleet_histories(config), live_statuses)
 }
 
 /// A project's `path`, canonicalized; `None` for a placeholder or a path
@@ -1386,14 +1373,139 @@ fn fleet_histories(config: &Config) -> Vec<(PathBuf, Vec<mv_state::tasks::SweepT
     histories
 }
 
-/// [`fleet_worker_count`] over already-read histories.
-fn count_fleet_workers(
+/// [`fleet_worker_count_from_tagged`] over [`fleet_histories`]: an
+/// own-queue project's lanes never count toward `max_concurrent` (card
+/// `20261207-b-540d0a`).
+fn fleet_occupancy(
     config: &Config,
     histories: &[(PathBuf, Vec<mv_state::tasks::SweepTask>)],
     live_statuses: Option<&HashMap<String, String>>,
+) -> engine_dispatch::OccupiedList {
+    let own_roots = own_queue_roots(config);
+    fleet_worker_occupancy_from_tagged(
+        config,
+        histories.iter().flat_map(|(root, tasks)| {
+            let counts = !own_roots.contains(root);
+            tasks.iter().map(move |task| (root.as_path(), task, counts))
+        }),
+        live_statuses,
+    )
+}
+
+/// Working fleet workers, using the same deduplicated histories and queue
+/// tags as capacity, restricted to panes currently reported working.
+pub(super) fn fleet_working_count(config: &Config, working: &HashMap<String, String>) -> u32 {
+    let histories = fleet_histories(config);
+    let own_roots = own_queue_roots(config);
+    fleet_worker_count_from_tagged(
+        config,
+        histories.iter().flat_map(|(root, tasks)| {
+            let counts = !own_roots.contains(root);
+            tasks
+                .iter()
+                .filter(|task| {
+                    task.agent
+                        .as_ref()
+                        .is_some_and(|name| working.contains_key(name))
+                })
+                .map(move |task| (root.as_path(), task, counts))
+        }),
+        Some(working),
+    )
+}
+
+/// Canonical roots of every own-queue project (`queue = "own"`).
+pub(super) fn own_queue_roots(config: &Config) -> HashSet<PathBuf> {
+    config
+        .projects
+        .values()
+        .filter(|project| config.placement(&project.name).is_own_queue())
+        .filter_map(canonical_project_root)
+        .collect()
+}
+
+/// Whether `task` holds one of its project's worker lanes: unrecorded,
+/// no status file yet, and not a Nexus — the lanes an own queue's
+/// `max_lanes` and a project's `seat_caps` count.
+fn holds_worker_lane(task: &mv_state::tasks::SweepTask) -> bool {
+    !task.recorded && task.file_status.is_none() && !is_nexus_role(&task.role)
+}
+
+/// This project's own worker lanes, for an own queue's `max_lanes` (card
+/// `20261207-b-540d0a`). Like [`open_task_count`], read from history with
+/// no Herdr call, but a Nexus never takes one of the project's lanes.
+pub(super) fn project_worker_lanes(project_root: &Path) -> u32 {
+    worker_lane_count(&mv_state::tasks::sweep_tasks(project_root))
+}
+
+/// [`project_worker_lanes`] over an already-read history.
+pub(super) fn worker_lane_count(tasks: &[mv_state::tasks::SweepTask]) -> u32 {
+    tasks.iter().filter(|task| holds_worker_lane(task)).count() as u32
+}
+
+/// This project's worker lanes per seat (configured account name), for
+/// its `seat_caps` — the same lanes [`project_worker_lanes`] counts,
+/// attributed by [`resolve_task_account`].
+pub(super) fn project_seat_lanes(
+    config: &Config,
+    tasks: &[mv_state::tasks::SweepTask],
+) -> std::collections::BTreeMap<String, u32> {
+    let mut lanes = std::collections::BTreeMap::new();
+    for task in tasks.iter().filter(|task| holds_worker_lane(task)) {
+        if let Some(account) = resolve_task_account(task, config) {
+            *lanes.entry(account.name.clone()).or_insert(0) += 1;
+        }
+    }
+    lanes
+}
+
+/// The one fleet-wide worker count `max_concurrent` is enforced against,
+/// and the `N` `multiverse workers` prints as `workers N/CAP` (card
+/// `20261123-b-a80bc1`: dispatch was admitting while `workers` read
+/// 10/10, because the two were separate joins that disagreed on rows
+/// neither side's tests covered). `commands::workers` passes its already-folded
+/// per-project task snapshots (deduplicated by canonical project root) so the
+/// two stay one calculation without re-reading every routing log.
+///
+/// A slot is held by:
+/// - every unrecorded, non-Nexus task (the newest dispatch under its
+///   agent name) whose agent Herdr still lists, or which is still inside
+///   its account's startup grace, unless it has a terminal status file,
+///   is no longer working, and has no dirty `done` lane. Idle/done and
+///   `waiting-on-shell` panes without a terminal status still hold slots;
+/// - every live pane Herdr lists under a dispatched worker name (the
+///   naming `workers` recognizes) that no task history accounts for.
+///
+/// Nexus sessions never hold one, by task role or by session name.
+/// `live_statuses` of `None` (Herdr could not be asked) keeps the
+/// conservative reading [`fleet_open_counts`] documents: every unrecorded
+/// worker task holds its slot, and no untracked pane can be seen.
+///
+/// Each task carries whether it counts toward `max_concurrent`. A task
+/// tagged `false` (an own-queue
+/// project's, card `20261207-b-540d0a`) still claims its agent name, so its
+/// live pane is not counted as an untracked one either; an untracked live
+/// pane whose dispatched name belongs to an own-queue project is skipped
+/// the same way.
+pub(super) fn fleet_worker_count_from_tagged<'a>(
+    config: &Config,
+    tagged: impl IntoIterator<Item = (&'a Path, &'a mv_state::tasks::SweepTask, bool)>,
+    live_statuses: Option<&HashMap<String, String>>,
 ) -> u32 {
-    let tasks: Vec<&mv_state::tasks::SweepTask> =
-        histories.iter().flat_map(|(_, tasks)| tasks).collect();
+    fleet_worker_occupancy_from_tagged(config, tagged, live_statuses).total()
+}
+
+/// Occupancy [`fleet_worker_count_from_tagged`] counted: sorted brief task
+/// ids for tracked unrecorded worker tasks, plus an `untagged` count for
+/// counted tasks with an empty task id and live dispatched panes no task
+/// history accounts for. Never carries pane text or agent names.
+pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
+    config: &Config,
+    tagged: impl IntoIterator<Item = (&'a Path, &'a mv_state::tasks::SweepTask, bool)>,
+    live_statuses: Option<&HashMap<String, String>>,
+) -> engine_dispatch::OccupiedList {
+    let tagged: Vec<(&Path, &mv_state::tasks::SweepTask, bool)> = tagged.into_iter().collect();
+    let tasks: Vec<&mv_state::tasks::SweepTask> = tagged.iter().map(|(_, task, _)| *task).collect();
     // Only the newest dispatch under a reissued agent name answers for
     // it, joined fleet-wide the way `workers` joins a live pane to history.
     let mut latest_ordinal: HashMap<&str, u64> = HashMap::new();
@@ -1403,27 +1515,62 @@ fn count_fleet_workers(
             *ordinal = (*ordinal).max(task.dispatch_ordinal);
         }
     }
-    let task_rows = tasks
+    let mut lane_caches: HashMap<&Path, super::board_data::LaneProbeCache> = HashMap::new();
+    let mut task_ids: Vec<String> = Vec::new();
+    let mut untagged: u32 = 0;
+    for (_, task, _) in tagged
         .iter()
-        .filter(|task| !task.recorded)
-        .filter(|task| !is_nexus_role(&task.role))
-        .filter(|task| {
+        .filter(|(_, _, counts)| *counts)
+        .filter(|(_, task, _)| !task.recorded)
+        .filter(|(_, task, _)| !is_nexus_role(&task.role))
+        .filter(|(_, task, _)| {
             task.agent.as_deref().is_none_or(|agent| {
                 latest_ordinal.get(agent).copied() == Some(task.dispatch_ordinal)
                     && !super::workers::is_nexus_session_name(config, agent)
             })
         })
-        .filter(|task| is_task_pane_still_open(config, task, live_statuses))
-        .count();
-    let untracked_panes = live_statuses.map_or(0, |statuses| {
-        statuses
+        .filter(|(_, task, _)| is_task_pane_still_open(config, task, live_statuses))
+        .filter(|(root, task, _)| {
+            !live_statuses.is_some_and(|statuses| {
+                task.file_status.is_some()
+                    && !task.agent.as_deref().is_some_and(|name| {
+                        statuses.get(name).is_some_and(|status| status == "working")
+                    })
+                    // Match reconcile's dirty-done gate, using the
+                    // reader's probe so counting never refreshes Git's
+                    // index or writes another project's history.
+                    && (task.file_status != Some(mv_state::tasks::TaskStatus::Done)
+                        || !mv_state::tasks::is_writing_role(&task.role)
+                        || super::board_data::cached_lane_porcelain(
+                            root,
+                            mv_state::tasks::lane_task_id(task),
+                            lane_caches.entry(*root).or_default(),
+                        )
+                        .is_none_or(|porcelain| porcelain.is_empty()))
+            })
+        })
+    {
+        let id = task.task_id.trim();
+        if id.is_empty() {
+            untagged = untagged.saturating_add(1);
+        } else {
+            task_ids.push(id.to_string());
+        }
+    }
+    if let Some(statuses) = live_statuses {
+        let untracked_panes = statuses
             .keys()
             .filter(|name| !latest_ordinal.contains_key(name.as_str()))
             .filter(|name| !super::workers::is_nexus_session_name(config, name))
             .filter(|name| super::workers::is_dispatched_name(config, name))
-            .count()
-    });
-    (task_rows + untracked_panes) as u32
+            .filter(|name| {
+                super::workers::recognize(config, name)
+                    .is_none_or(|(project, _)| !config.placement(project).is_own_queue())
+            })
+            .count() as u32;
+        untagged = untagged.saturating_add(untracked_panes);
+    }
+    engine_dispatch::OccupiedList::new(task_ids, untagged)
 }
 
 /// Whether an unrecorded task still holds a live pane or agent —
@@ -1431,8 +1578,8 @@ fn count_fleet_workers(
 /// count: live when Herdr's listing still lists the task's dispatched
 /// agent name at all, whatever its `agent_status` (card
 /// `20261122-b-4ad223`: an idle/done lane waiting on its own background
-/// shell, or one that wrote `done` nobody has recorded yet, still holds
-/// its pane), or when the task is still within its account's post-dispatch
+/// shell still holds its pane), or when the task is still within its
+/// account's post-dispatch
 /// [`grace_open_counts`]-style startup grace (so a pane Herdr has not
 /// caught up on yet is never mistaken for stranded). `live_statuses` of
 /// `None` (the listing itself could not be asked) always reads as still
@@ -1440,7 +1587,9 @@ fn count_fleet_workers(
 /// unknown never frees a slot. An unresolvable account (a renamed or
 /// retired seat) only forfeits the grace: a pane Herdr still lists holds
 /// its slot whatever account it was dispatched on, as `workers` counts it
-/// (card `20261123-b-a80bc1`).
+/// (card `20261123-b-a80bc1`). The shared counter separately excludes
+/// terminal, non-working tasks without dirty `done` work, so recording
+/// their outcomes cannot change the capacity count.
 fn is_task_pane_still_open(
     config: &Config,
     task: &mv_state::tasks::SweepTask,
@@ -1794,13 +1943,27 @@ fn seat_from_account(
     account: &Account,
     config_dir: &Path,
     live_counts: &Option<HashMap<String, u32>>,
+    quota: &selector::QuotaSnapshot,
+    seat_max_lanes: Option<u32>,
 ) -> Seat {
-    let cap = mv_engine::seatstate::get_cap(config_dir, &account.name);
+    // Card 20261207-b-540d0a: the operator's `[seats.<seat>] max_lanes`
+    // ceiling joins the state-file cap; the lower of the two applies.
+    let cap = engine_dispatch::seat_limit(
+        mv_engine::seatstate::get_cap(config_dir, &account.name),
+        seat_max_lanes,
+    );
     let open_count = cap.and_then(|_| {
         live_counts
             .as_ref()
             .map(|counts| counts.get(&account.short).copied().unwrap_or(0))
     });
+    let (quota_primary_percent, quota_secondary_percent) = quota
+        .gauges
+        .get(&account.pool)
+        .map(|entry| {
+            super::accounts::fresh_window_percents(entry, config_dir, &account.pool, quota.now)
+        })
+        .unwrap_or((None, None));
     Seat {
         name: account.name.clone(),
         vendor: account.vendor.clone(),
@@ -1822,31 +1985,152 @@ fn seat_from_account(
         has_command: !account.command.trim().is_empty(),
         cap,
         open_count,
-        quota_primary_percent: if account.kind == "antigravity" {
-            mv_engine::usage::antigravity_gauge(config_dir, mv_core::time::now_utc())
-                .and_then(|entry| entry.percent_left)
-        } else {
-            None
-        },
-        quota_secondary_percent: None,
+        quota_primary_percent,
+        quota_secondary_percent,
         local_alive: (account.vendor == "local")
             .then(|| selector::HttpLocalLivenessProbe.probe(&account.name, &account.health_url)),
     }
 }
 
-/// Passive dispatch inputs, including Antigravity's Home-produced gauge.
+/// Evaluate one pool gauge candidate using [`selector::QuotaSnapshot`]'s own
+/// freshness, manual-reset, rate-limit, and headroom rules.
+fn pool_gauge_eval(
+    entry: &mv_state::gauge::GaugeEntry,
+    pool: &str,
+    policy: mv_config::load::DispatchQuota,
+    breakers: &mv_state::breaker_store::BreakerMap,
+    now: time::OffsetDateTime,
+) -> (
+    Option<time::OffsetDateTime>,
+    Option<selector::QuotaHeadroom>,
+    Option<time::OffsetDateTime>,
+) {
+    let mut gauges = mv_state::gauge::GaugeMap::new();
+    gauges.insert(pool.to_owned(), entry.clone());
+    let mut pool_breakers = mv_state::breaker_store::BreakerMap::new();
+    if let Some(breaker) = breakers.get(pool) {
+        pool_breakers.insert(pool.to_owned(), breaker.clone());
+    }
+    let mut eval_policy = policy;
+    eval_policy.enabled = true;
+    let probe = selector::QuotaSnapshot {
+        policy: eval_policy,
+        gauges,
+        breakers: pool_breakers,
+        now,
+    };
+    let rate_limited_until = policy
+        .enabled
+        .then(|| probe.rate_limited_until(pool))
+        .flatten();
+    let headroom = probe.headroom(pool);
+    let latest_observed = entry
+        .observed_at
+        .as_deref()
+        .into_iter()
+        .chain(mv_engine::limits::secondary_observed_at(entry))
+        .filter_map(mv_engine::breaker::parse_stored_timestamp)
+        .max();
+    (rate_limited_until, headroom, latest_observed)
+}
+
+/// Order two gauge readings sharing `pool` so the more constraining (and on
+/// ties, fresher) active reading wins regardless of account declaration order.
+fn compare_pool_gauges(
+    a: &mv_state::gauge::GaugeEntry,
+    b: &mv_state::gauge::GaugeEntry,
+    pool: &str,
+    policy: mv_config::load::DispatchQuota,
+    breakers: &mv_state::breaker_store::BreakerMap,
+    now: time::OffsetDateTime,
+) -> std::cmp::Ordering {
+    let (a_rl, a_headroom, a_obs) = pool_gauge_eval(a, pool, policy, breakers, now);
+    let (b_rl, b_headroom, b_obs) = pool_gauge_eval(b, pool, policy, breakers, now);
+
+    a_rl.cmp(&b_rl)
+        .then_with(|| {
+            match (
+                a_headroom.map(|h| h.used_percent),
+                b_headroom.map(|h| h.used_percent),
+            ) {
+                (Some(au), Some(bu)) => au.total_cmp(&bu),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        })
+        .then_with(|| {
+            match (
+                a_headroom.and_then(|h| h.projected_threshold_at),
+                b_headroom.and_then(|h| h.projected_threshold_at),
+            ) {
+                // Earlier projected threshold breach before reset is more constraining.
+                (Some(ap), Some(bp)) => bp.cmp(&ap),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        })
+        .then_with(|| {
+            match (
+                a_headroom.and_then(|h| h.pace),
+                b_headroom.and_then(|h| h.pace),
+            ) {
+                // Lower pace ratio `r` is more constraining.
+                (Some(ap), Some(bp)) => bp.total_cmp(&ap),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        })
+        .then_with(|| a_obs.cmp(&b_obs))
+        .then_with(|| {
+            serde_json::to_string(a)
+                .ok()
+                .cmp(&serde_json::to_string(b).ok())
+        })
+}
+
+/// Read-only normalized quota snapshot for dispatch seat selection, built
+/// from the same [`super::accounts::read_seat_gauge`] view used by `accounts`
+/// and `board`. When multiple accounts share a pool, keeps the most
+/// constraining (and on ties, freshest) reading for that pool regardless of
+/// account name order.
 fn dispatch_quota_snapshot(config: &Config, state_dir: &Path) -> selector::QuotaSnapshot {
     let mut quota = selector::QuotaSnapshot::load(config.dispatch_quota, state_dir);
-    for account in config.accounts.values() {
-        let stored = quota.gauges.get(&account.pool);
-        let reading = match account.kind.as_str() {
-            "antigravity" => mv_engine::usage::antigravity_gauge(state_dir, quota.now),
-            "claude" => mv_engine::usage::read_claude_usage_sidecar(state_dir, &account.pool)
-                .and_then(|reading| mv_engine::limits::claude_statusline_gauge(&reading, stored)),
-            _ => None,
-        };
-        if let Some(gauge) = reading {
-            quota.gauges.insert(account.pool.clone(), gauge);
+    let stored = std::mem::take(&mut quota.gauges);
+    let mut accounts: Vec<&Account> = config.accounts.values().collect();
+    accounts.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut configured_pools = std::collections::HashSet::new();
+    for account in accounts {
+        configured_pools.insert(account.pool.as_str());
+        if let Some(gauge) =
+            super::accounts::read_seat_gauge(account, state_dir, &stored, quota.now).display
+        {
+            match quota.gauges.entry(account.pool.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(gauge);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if compare_pool_gauges(
+                        &gauge,
+                        slot.get(),
+                        &account.pool,
+                        quota.policy,
+                        &quota.breakers,
+                        quota.now,
+                    )
+                    .is_gt()
+                    {
+                        slot.insert(gauge);
+                    }
+                }
+            }
+        }
+    }
+    for (pool, entry) in stored {
+        if !configured_pools.contains(pool.as_str()) {
+            quota.gauges.insert(pool, entry);
         }
     }
     quota
@@ -1984,6 +2268,13 @@ fn to_engine_error(
         park @ (engine_dispatch::DispatchError::QuotaParked { .. }
         | engine_dispatch::DispatchError::QuotaParkUnreadable { .. }) => {
             EngineError::QuotaParked(park.to_string())
+        }
+        // Card 20261207-b-540d0a: a seat-pinned project whose seat cannot
+        // take this dispatch refuses as an operation (`EXIT_ERROR`), naming
+        // the seat and its cap, rather than as a selection question.
+        pin @ (engine_dispatch::DispatchError::SeatPinUnavailable { .. }
+        | engine_dispatch::DispatchError::SeatPinExcluded { .. }) => {
+            EngineError::Refused(pin.to_string())
         }
         // A fleet-cap refusal already leads with the `workers N/CAP` count
         // in `DispatchError`'s own `Display` (card `20261122-b-8a6be8`).
@@ -2186,6 +2477,16 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         "  selected    {}\n  outcome     {}\n  reason      {}\n",
         account.name, store.outcome, store.reason
     ));
+    if let Some(seat) = &resolved.pinned_seat {
+        out.push_str(&format!(
+            "  pinned      {seat} (project seat; no fallback to another seat)\n"
+        ));
+    }
+    if resolved.single_vendor_review {
+        out.push_str(
+            "  review      single_vendor_review (Critic on the pinned seat's own vendor)\n",
+        );
+    }
     for note in &resolved.exclusion_notes {
         out.push_str(&format!("  excluded    {note}\n"));
     }
@@ -2218,6 +2519,12 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         out.push_str(&format!("\ttitle={}", json_quote(&title)));
     }
     out.push_str("\tbranch=");
+    if resolved.single_vendor_review {
+        out.push_str("\tsingle_vendor_review=true");
+    }
+    if resolved.borrowed_critic {
+        out.push_str("\tborrowed_critic=true");
+    }
     out.push('\n');
     section(&mut out, "PROMPT  (what the agent would receive)");
     out.push_str(&wrap_prompt(&prompt));
@@ -2508,6 +2815,14 @@ struct Resolved {
     /// True if this dispatch has already warned on stderr about unreadable
     /// `grant-state.json`.
     grant_state_warned: bool,
+    refreshed_usage_providers: bool,
+    /// The project's `seat` pin when it applies to this dispatch (card
+    /// `20261207-b-540d0a`); `None` when unpinned or a borrowing Critic.
+    pinned_seat: Option<String>,
+    /// A pinned project's Critic reviewing on the pinned seat's vendor —
+    /// recorded as `single_vendor_review=true` on its dispatch line.
+    single_vendor_review: bool,
+    borrowed_critic: bool,
 }
 
 /// [`selector::RealSleeper`], tallying how long it slept so
@@ -2593,7 +2908,7 @@ impl RealEngine {
     #[cfg(test)]
     fn resolve(&self, request: &Request) -> Result<Resolved, EngineError> {
         let grant_state_warned = std::cell::Cell::new(false);
-        self.resolve_with(request, &[], 0.0, &grant_state_warned)
+        self.resolve_with(request, &[], 0.0, &grant_state_warned, !request.dry_run)
     }
 
     /// [`RealEngine::resolve_with`], with every seat in `full_at_admission`
@@ -2623,6 +2938,7 @@ impl RealEngine {
         full_at_admission: &[FullAtAdmission],
         already_waited: f64,
         grant_state_warned: &std::cell::Cell<bool>,
+        refresh_providers: bool,
     ) -> Result<Resolved, EngineError> {
         if request.from_revise.is_some() && !request.task.trim().is_empty() {
             return Err(EngineError::Refused(
@@ -2686,16 +3002,112 @@ impl RealEngine {
         }
 
         let project: &Project = &config.projects[&project_name];
-        let chain_names = project.chains.get(&role).cloned().ok_or_else(|| {
-            EngineError::NeedsConfig(format!(
-                "no chain configured for role {role_display:?} in project {project_name:?}"
-            ))
-        })?;
-        let fleet_prefer = selector::load_fleet_prefer(&config_dir);
-        let chain_names = if request.prefer.is_empty() && fleet_prefer.is_empty() {
-            reorder_chain_by_preference(&chain_names, &config.accounts, &config_dir)
+        // Card 20261207-b-540d0a: a seat-pinned project resolves every
+        // role's chain to its one seat — no configured chain, `--prefer`,
+        // fleet preference, or `accounts prefer` reordering applies.
+        let placement = config.placement(&project_name);
+        let seat_pin = {
+            let resolved_excludes: Vec<String> = request
+                .exclude_vendor
+                .iter()
+                .filter_map(|raw| {
+                    engine_dispatch::resolve_exclude_vendor(raw, &ConfigAccounts(&config)).ok()
+                })
+                .flatten()
+                .collect();
+            let seat_vendor = placement
+                .seat
+                .as_deref()
+                .and_then(|seat| config.accounts.get(seat))
+                .map(|account| account.vendor.as_str())
+                .unwrap_or("");
+            engine_dispatch::resolve_seat_pin(
+                &project_name,
+                placement.seat.as_deref(),
+                seat_vendor,
+                placement.borrow_critic,
+                minted_role_key,
+                Role::Critic.config_key(),
+                &resolved_excludes,
+            )
+            .map_err(|e| to_engine_error(e, &role_display, &project_name))?
+        };
+        let pinned_seat = seat_pin.pinned_seat().map(str::to_owned);
+        let pinned_vendor = seat_pin
+            .single_vendor_review()
+            .then_some(pinned_seat.as_deref())
+            .flatten()
+            .and_then(|seat| config.accounts.get(seat))
+            .map(|account| account.vendor.clone());
+        let fleet_prefer = if pinned_seat.is_some() {
+            Vec::new()
         } else {
-            chain_names
+            selector::load_fleet_prefer(&config_dir)
+        };
+        let dispatch_prefer: &[String] = if pinned_seat.is_some() {
+            &[]
+        } else {
+            &request.prefer
+        };
+        let chain_names = match &pinned_seat {
+            Some(seat) => {
+                if already_waited == 0.0 {
+                    if request.prefer.iter().any(|raw| raw != seat) {
+                        eprintln!(
+                            "note: --prefer ignored: project {project_name:?} is pinned to seat \
+                             {seat:?}"
+                        );
+                    }
+                    if seat_pin.single_vendor_review() {
+                        eprintln!(
+                            "note: project {project_name:?} is pinned to seat {seat:?}; this \
+                             review runs on the same seat (single_vendor_review). Set \
+                             borrow_critic = true and pass --exclude-vendor to borrow another \
+                             vendor"
+                        );
+                    }
+                }
+                vec![seat.clone()]
+            }
+            None => {
+                let chain_names = project.chains.get(&role).cloned().ok_or_else(|| {
+                    EngineError::NeedsConfig(format!(
+                        "no chain configured for role {role_display:?} in project {project_name:?}"
+                    ))
+                })?;
+                if request.prefer.is_empty() && fleet_prefer.is_empty() {
+                    reorder_chain_by_preference(&chain_names, &config.accounts, &config_dir)
+                } else {
+                    chain_names
+                }
+            }
+        };
+        // This project's own lanes per seat, for its `seat_caps`. Read once
+        // per chain read (history only, no Herdr call).
+        let project_seat_lanes_now = || {
+            if placement.seat_caps.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                project_seat_lanes(&config, &mv_state::tasks::sweep_tasks(&project_root))
+            }
+        };
+
+        let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
+        let refreshed_usage_providers = if refresh_providers
+            && !request.dry_run
+            && !read_only
+            && !mv_state::halt::read_halt_state(&config_dir).halted
+        {
+            mv_engine::usage::refresh_configured_usage_providers(
+                chain_names
+                    .iter()
+                    .filter_map(|name| config.accounts.get(name)),
+                &config_dir,
+                mv_core::time::now_utc(),
+            );
+            true
+        } else {
+            false
         };
 
         // Card 20261102-b-15ee38: one live `agent list` call, made only
@@ -2709,17 +3121,26 @@ impl RealEngine {
                     quota
                         .effective_cap(
                             &config.accounts[name].pool,
-                            mv_engine::seatstate::get_cap(&config_dir, name),
+                            engine_dispatch::seat_limit(
+                                mv_engine::seatstate::get_cap(&config_dir, name),
+                                config.seat_max_lanes(name),
+                            ),
                         )
                         .is_some()
                 })
                 .then(|| live_open_counts(&config))
                 .flatten();
+            let seat_lanes = project_seat_lanes_now();
             chain_names
                 .iter()
                 .map(|name| {
-                    let mut seat =
-                        seat_from_account(&config.accounts[name], &config_dir, &live_counts);
+                    let mut seat = seat_from_account(
+                        &config.accounts[name],
+                        &config_dir,
+                        &live_counts,
+                        &quota,
+                        config.seat_max_lanes(name),
+                    );
                     if quota.effective_cap(&seat.pool, seat.cap).is_some() {
                         seat.open_count = live_counts.as_ref().map(|counts| {
                             counts
@@ -2728,6 +3149,12 @@ impl RealEngine {
                                 .unwrap_or(0)
                         });
                     }
+                    (seat.cap, seat.open_count) = engine_dispatch::bind_project_seat_cap(
+                        seat.cap,
+                        seat.open_count,
+                        placement.seat_caps.get(name).copied(),
+                        seat_lanes.get(name).copied().unwrap_or(0),
+                    );
                     if let Some(full) = full_at_admission.iter().find(|f| pin && &f.seat == name) {
                         seat.cap = Some(full.cap);
                         seat.open_count = Some(full.open_now.max(full.cap));
@@ -2777,16 +3204,27 @@ impl RealEngine {
         // next time around rather than only at the moment this dispatch
         // started waiting.
         let mut capacity_source = || {
-            let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, &project_name, None);
+            let occupied = fleet_worker_occupancy(&config, None);
+            let (_, other_floor_gaps) = fleet_open_counts(&config, &project_name, None);
             let mut inputs = engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
-                fleet_open,
+                fleet_open: occupied.total(),
                 project_open: open_task_count(&project_root),
                 project_min_slots: project.min_slots,
                 project_max_slots: project.max_slots,
                 other_floor_gaps,
+                occupied,
                 batch_count: 1,
             };
+            // Card 20261207-b-540d0a: an own queue checks its own lanes
+            // against its own `max_lanes`, never the fleet's count.
+            if let Some(max_lanes) = placement.max_lanes {
+                return engine_dispatch::own_queue_capacity_inputs(
+                    &inputs,
+                    project_worker_lanes(&project_root),
+                    max_lanes,
+                );
+            }
             // Card 20261116-b-8b5b22: the conservative count above already
             // matches today's behavior and costs no Herdr round trip — pay
             // for a live `agent list` only when that conservative count
@@ -2810,8 +3248,9 @@ impl RealEngine {
                 engine_dispatch::check_fleet_capacity_with_grants(&inputs, &view).is_err();
             if needs_live_recount {
                 let live_statuses = live_agent_statuses();
-                inputs.fleet_open =
-                    fleet_open_counts(&config, &project_name, live_statuses.as_ref()).0;
+                let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref());
+                inputs.fleet_open = occupied.total();
+                inputs.occupied = occupied;
             }
             inputs
         };
@@ -2844,8 +3283,9 @@ impl RealEngine {
             task_len_chars: effective_task.chars().count(),
             reviewing: &request.reviewing,
             explicit_exclude_vendor: &request.exclude_vendor,
-            dispatch_prefer: &request.prefer,
+            dispatch_prefer,
             fleet_prefer: &fleet_prefer,
+            pinned_vendor: pinned_vendor.as_deref(),
             chain: &seats,
             policy: to_selector_policy(on_exhausted),
             review_policy,
@@ -2877,7 +3317,17 @@ impl RealEngine {
             &routing,
             &ConfigAccounts(&config),
         )
-        .map_err(|e| to_engine_error(e, &role_display, &project_name))?;
+        .map_err(|e| to_engine_error(e, &role_display, &project_name))
+        .map(|mut trail| {
+            // A pinned Critic reviews on its own vendor: that vendor's
+            // exclusion is dropped by `plan_dispatch` (`pinned_vendor`),
+            // so the card must not list it either.
+            if let Some(vendor) = &pinned_vendor {
+                let prefix = format!("{vendor:?} ");
+                trail.notes.retain(|note| !note.starts_with(&prefix));
+            }
+            trail
+        })?;
         // Card 20261123-b-31b32b: a `--wait-for-seat` poll re-reads every
         // capped seat's live open count, so a seat that frees mid-wait is
         // picked up; the first poll reuses the read just made above rather
@@ -2887,12 +3337,18 @@ impl RealEngine {
         let mut chain_source = || first_chain.take().unwrap_or_else(|| read_chain(false));
         let load_grant_view = || -> engine_dispatch::GrantCapacityView {
             let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
-            engine_dispatch::grant_capacity_view(
+            let view = engine_dispatch::grant_capacity_view(
                 &grant_state,
                 &project_name,
                 minted_role_key,
                 unix_now(),
-            )
+            );
+            if placement.is_own_queue() {
+                // Preserve role authorization, but make max_lanes non-bypassable.
+                engine_dispatch::own_queue_grant_view(&view)
+            } else {
+                view
+            }
         };
         let mut sleeper = TallyingSleeper::default();
         let selection = engine_dispatch::plan_dispatch_with_quota_and_grants(
@@ -2909,7 +3365,39 @@ impl RealEngine {
             &|| Some(dispatch_quota_snapshot(&config, &config_dir)),
             &load_grant_view,
         )
-        .map_err(|e| to_engine_error(e, &role_display, &project_name))?;
+        .map_err(|e| {
+            let e = if placement.is_own_queue() {
+                engine_dispatch::own_queue_error(e, &project_name)
+            } else {
+                e
+            };
+            let e = match (&pinned_seat, e) {
+                (
+                    Some(seat),
+                    e @ (engine_dispatch::DispatchError::ChainExhausted(_)
+                    | engine_dispatch::DispatchError::Wait(_)),
+                ) => engine_dispatch::DispatchError::SeatPinUnavailable {
+                    project: project_name.clone(),
+                    seat: seat.clone(),
+                    limit: pinned_seat_limit_text(
+                        &config,
+                        &config_dir,
+                        seat,
+                        &placement,
+                        seats.first(),
+                        &project_seat_lanes_now(),
+                    ),
+                    reason: match &e {
+                        engine_dispatch::DispatchError::ChainExhausted(chain_err) => {
+                            render_chain_exhausted(chain_err, &role_display, &project_name)
+                        }
+                        other => other.to_string(),
+                    },
+                },
+                (_, e) => e,
+            };
+            to_engine_error(e, &role_display, &project_name)
+        })?;
         // `breaker` is an opaque `impl Trait` (closures capturing
         // `&config_dir`); the borrow checker conservatively extends such a
         // type's borrow to the end of scope unless it is dropped
@@ -2953,14 +3441,53 @@ impl RealEngine {
             scope_warning,
             waited: already_waited + sleeper.slept,
             grant_state_warned: grant_state_warned.get(),
+            refreshed_usage_providers,
+            pinned_seat,
+            single_vendor_review: seat_pin.single_vendor_review(),
+            borrowed_critic: matches!(seat_pin, engine_dispatch::SeatPin::BorrowedCritic { .. }),
         })
     }
+}
+
+/// The seat-pin refusal's "seat and its cap" clause (card
+/// `20261207-b-540d0a`): the seat's fleet-wide limit (the lower of
+/// `accounts limit` and `[seats.<seat>] max_lanes`) against its open lanes
+/// across every project, and this project's own `seat_caps` entry against
+/// its own lanes there.
+fn pinned_seat_limit_text(
+    config: &Config,
+    config_dir: &Path,
+    seat: &str,
+    placement: &mv_config::load::ProjectPlacement,
+    read: Option<&Seat>,
+    project_lanes: &std::collections::BTreeMap<String, u32>,
+) -> String {
+    let limit = engine_dispatch::seat_limit(
+        mv_engine::seatstate::get_cap(config_dir, seat),
+        config.seat_max_lanes(seat),
+    );
+    let mut text = match limit {
+        Some(cap) => {
+            let open = read
+                .filter(|s| s.cap == Some(cap))
+                .and_then(|s| s.open_count)
+                .map_or_else(|| "open count unknown".to_string(), |n| format!("{n} open"));
+            format!("seat cap {cap}, {open} across all projects")
+        }
+        None => "no seat cap".to_string(),
+    };
+    if let Some(cap) = placement.seat_caps.get(seat) {
+        let used = project_lanes.get(seat).copied().unwrap_or(0);
+        text.push_str(&format!("; project cap {cap}, {used} open in this project"));
+    }
+    text
 }
 
 impl Engine for RealEngine {
     fn plan(&self, request: &Request) -> Result<Plan, EngineError> {
         let grant_state_warned = std::cell::Cell::new(false);
-        let resolved = self.resolve_with(request, &[], 0.0, &grant_state_warned)?;
+        let resolved =
+            self.resolve_with(request, &[], 0.0, &grant_state_warned, !request.dry_run)?;
         if let Some(warning) = &resolved.scope_warning {
             eprintln!("{warning}");
         }
@@ -2986,6 +3513,7 @@ impl Engine for RealEngine {
             status_path: String::new(),
             wait_outcome: None,
             grant_state_warned: resolved.grant_state_warned,
+            refreshed_usage_providers: resolved.refreshed_usage_providers,
         })
     }
 
@@ -3020,7 +3548,13 @@ impl Engine for RealEngine {
             .unwrap_or(selector::DEFAULT_SEAT_WAIT_TIMEOUT_SECS);
 
         let grant_state_warned = std::cell::Cell::new(plan.grant_state_warned);
-        let resolved = self.resolve_with(request, &[], 0.0, &grant_state_warned)?;
+        let resolved = self.resolve_with(
+            request,
+            &[],
+            0.0,
+            &grant_state_warned,
+            !plan.refreshed_usage_providers,
+        )?;
         let role_display = resolved.role_display.clone();
         let minted_role_key = resolved.minted_role_key;
         let mut seat_name = resolved.selection.seat.name.clone();
@@ -3094,16 +3628,17 @@ impl Engine for RealEngine {
                     break attempt;
                 }
                 if waited >= wait_budget {
+                    let detail = engine_dispatch::append_waited_note(&full, waited);
                     return Err(EngineError::Refused(format!(
-                        "dispatch: {role_display} on {seat_name}: {full}{}",
-                        engine_dispatch::waited_note(waited)
+                        "dispatch: {role_display} on {seat_name}: {detail}"
                     )));
                 }
                 fallthrough_notes.append(&mut store.reconcile_notes);
                 if !noted_fleet_wait {
                     noted_fleet_wait = true;
+                    let summary = full.lines().next().unwrap_or(&full);
                     fallthrough_notes.push(format!(
-                        "  admission found the fleet full ({full}); waited for a free slot \
+                        "  admission found the fleet full ({summary}); waited for a free slot \
                          (--wait-for-seat)"
                     ));
                 }
@@ -3114,6 +3649,7 @@ impl Engine for RealEngine {
                     &full_at_admission,
                     waited + pause,
                     &grant_state_warned,
+                    true,
                 )?;
                 waited = next.waited;
                 seat_name = next.selection.seat.name.clone();
@@ -3148,8 +3684,13 @@ impl Engine for RealEngine {
                         cap,
                     }),
                 }
-                let next =
-                    self.resolve_with(request, &full_at_admission, waited, &grant_state_warned)?;
+                let next = self.resolve_with(
+                    request,
+                    &full_at_admission,
+                    waited,
+                    &grant_state_warned,
+                    true,
+                )?;
                 let action = if next.selection.seat.name == seat_name {
                     "waited for it to free (--wait-for-seat)".to_string()
                 } else {
@@ -3177,20 +3718,25 @@ impl Engine for RealEngine {
                 }
                 return Err(no_seat_admitted(&role_display, &full_at_admission, None));
             }
-            let next =
-                match self.resolve_with(request, &full_at_admission, waited, &grant_state_warned) {
-                    Ok(next) => next,
-                    Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
-                        return Err(halt)
-                    }
-                    Err(other) => {
-                        return Err(no_seat_admitted(
-                            &role_display,
-                            &full_at_admission,
-                            Some(other),
-                        ))
-                    }
-                };
+            let next = match self.resolve_with(
+                request,
+                &full_at_admission,
+                waited,
+                &grant_state_warned,
+                true,
+            ) {
+                Ok(next) => next,
+                Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
+                    return Err(halt)
+                }
+                Err(other) => {
+                    return Err(no_seat_admitted(
+                        &role_display,
+                        &full_at_admission,
+                        Some(other),
+                    ))
+                }
+            };
             fallthrough_notes.push(format!(
                 "  seat {seat_name:?} reached its open-agent cap before admission \
                  ({open_now}/{cap} open); falling through to {:?}",
@@ -3350,6 +3896,7 @@ impl Engine for RealEngine {
                         .to_string(),
                     wait_outcome,
                     grant_state_warned: grant_state_warned.get(),
+                    refreshed_usage_providers: true,
                 })
             }
             // Critic finding 2 / the smoke finding's exit-code bug: a
@@ -3525,6 +4072,13 @@ pub(super) struct RealDispatchStore {
     /// True once this dispatch invocation has already printed the unreadable
     /// `grant-state.json` warning to stderr, preventing duplicate warnings.
     grant_state_warned: bool,
+    /// [`Resolved::single_vendor_review`]: appended to the dispatch record
+    /// as `single_vendor_review=true` (card `20261207-b-540d0a`).
+    single_vendor_review: bool,
+    borrowed_critic: bool,
+    /// [`Resolved::pinned_seat`], so an admission-time refusal names the
+    /// pin too.
+    pinned_seat: Option<String>,
 }
 
 impl RealDispatchStore {
@@ -3597,6 +4151,9 @@ impl RealDispatchStore {
             admission_fleet_full: None,
             admitted_grant_id: None,
             grant_state_warned: resolved.grant_state_warned,
+            single_vendor_review: resolved.single_vendor_review,
+            borrowed_critic: resolved.borrowed_critic,
+            pinned_seat: resolved.pinned_seat,
         }
     }
 
@@ -3693,6 +4250,9 @@ impl RealDispatchStore {
             admission_fleet_full: None,
             admitted_grant_id: None,
             grant_state_warned: false,
+            single_vendor_review: false,
+            borrowed_critic: false,
+            pinned_seat: None,
         }
     }
 
@@ -4923,23 +5483,40 @@ impl DispatchStore for RealDispatchStore {
             }
         };
         let now_unix = unix_now();
+        let placement = self.config.placement(&self.project_name);
         let grant_view = engine_dispatch::grant_capacity_view(
             &grant_state,
             &self.project_name,
             self.role.config_key(),
             now_unix,
         );
-        let (fleet_open, other_floor_gaps) =
+        let occupied = fleet_worker_occupancy(&self.config, live_statuses.as_ref());
+        let (_, other_floor_gaps) =
             fleet_open_counts(&self.config, &self.project_name, live_statuses.as_ref());
         let project = &self.config.projects[&self.project_name];
-        let capacity = engine_dispatch::FleetCapacityInputs {
+        let mut capacity = engine_dispatch::FleetCapacityInputs {
             max_concurrent: self.config.max_concurrent,
-            fleet_open,
+            fleet_open: occupied.total(),
             project_open: open_task_count(&self.project_root),
             project_min_slots: project.min_slots,
             project_max_slots: project.max_slots,
             other_floor_gaps,
+            occupied,
             batch_count: 1,
+        };
+        // Card 20261207-b-540d0a: the same own-queue substitution plan
+        // time made — its own lanes against its hard `max_lanes`; grants
+        // may authorize a role but cannot bypass this limit.
+        let grant_view = match placement.max_lanes {
+            Some(max_lanes) => {
+                capacity = engine_dispatch::own_queue_capacity_inputs(
+                    &capacity,
+                    project_worker_lanes(&self.project_root),
+                    max_lanes,
+                );
+                engine_dispatch::own_queue_grant_view(&grant_view)
+            }
+            None => grant_view,
         };
         let requires_role_bypass = self.seat_requires_role_bypass();
         let grant_decision = match engine_dispatch::evaluate_final_admission_with_grants(
@@ -4947,7 +5524,14 @@ impl DispatchStore for RealDispatchStore {
             &grant_view,
             &self.account.name,
             requires_role_bypass,
-        ) {
+        )
+        .map_err(|e| {
+            if placement.is_own_queue() {
+                engine_dispatch::own_queue_error(e, &self.project_name)
+            } else {
+                e
+            }
+        }) {
             Ok(decision) => decision,
             Err(e) => {
                 let text = e.to_string();
@@ -4957,6 +5541,7 @@ impl DispatchStore for RealDispatchStore {
                         | engine_dispatch::DispatchError::FleetCapExceededWithGrants { .. }
                         | engine_dispatch::DispatchError::ProjectCeilingExceeded { .. }
                         | engine_dispatch::DispatchError::ProjectFloorBorrowRefused { .. }
+                        | engine_dispatch::DispatchError::OwnQueueFull { .. }
                 ) {
                     self.admission_fleet_full = Some(text.clone());
                 }
@@ -4980,13 +5565,36 @@ impl DispatchStore for RealDispatchStore {
             .as_ref()
             .filter(|_| live_statuses.is_some())
             .map(|result| open_counts_from_listing(&self.config, result));
-        let mut seat = seat_from_account(&self.account, &self.config_dir, &live_counts);
-        let cap = quota.effective_cap(&self.account.pool, seat.cap);
-        if cap.is_some() {
+        let mut seat = seat_from_account(
+            &self.account,
+            &self.config_dir,
+            &live_counts,
+            &quota,
+            self.config.seat_max_lanes(&self.account.name),
+        );
+        if quota.effective_cap(&self.account.pool, seat.cap).is_some() {
             seat.open_count = live_counts
                 .as_ref()
                 .map(|counts| counts.get(&self.account.short).copied().unwrap_or(0));
         }
+        // Card 20261207-b-540d0a: this project's own `seat_caps` entry,
+        // against its own lanes on this seat, binds once it is full.
+        if let Some(project_cap) = placement.seat_caps.get(&self.account.name).copied() {
+            let project_lanes = project_seat_lanes(
+                &self.config,
+                &mv_state::tasks::sweep_tasks(&self.project_root),
+            )
+            .get(&self.account.name)
+            .copied()
+            .unwrap_or(0);
+            (seat.cap, seat.open_count) = engine_dispatch::bind_project_seat_cap(
+                seat.cap,
+                seat.open_count,
+                Some(project_cap),
+                project_lanes,
+            );
+        }
+        let cap = quota.effective_cap(&self.account.pool, seat.cap);
         let open_now = seat.open_count;
         let admission_grant_rules = match &grant_decision {
             engine_dispatch::GrantCapacityDecision::Granted { grant_id, .. }
@@ -5039,8 +5647,15 @@ impl DispatchStore for RealDispatchStore {
             if skip.cause == selector::Cause::AtCapacity {
                 if let (Some(open_now), Some(cap)) = (open_now, cap) {
                     self.admission_seat_full = Some((open_now, cap));
+                    let pin = self.pinned_seat.as_ref().map_or_else(String::new, |_| {
+                        format!(
+                            "; project {:?} is pinned to this seat and never falls back to \
+                             another",
+                            self.project_name
+                        )
+                    });
                     return Err(RunnerError::Refused(format!(
-                        "seat {:?} is now at its open-agent cap ({open_now}/{cap} open)",
+                        "seat {:?} is now at its open-agent cap ({open_now}/{cap} open){pin}",
                         self.account.name
                     )));
                 }
@@ -5338,6 +5953,12 @@ impl DispatchStore for RealDispatchStore {
             line.push_str(&format!("\ttitle={}", json_quote(title)));
         }
         line.push_str(&format!("\tbranch={}", self.branch));
+        if self.single_vendor_review {
+            line.push_str("\tsingle_vendor_review=true");
+        }
+        if self.borrowed_critic {
+            line.push_str("\tborrowed_critic=true");
+        }
         if let Some(grant_id) = self.admitted_grant_id.clone() {
             // Re-verify fleet halt right before consuming the reservation so a
             // halt written during `prepare` never burns a lane.
@@ -5662,6 +6283,7 @@ mod tests {
             status_path: "/repo/.multiverse/tasks/20261102-builder-abc123/status".into(),
             wait_outcome: None,
             grant_state_warned: false,
+            refreshed_usage_providers: false,
         }
     }
 
@@ -7696,18 +8318,55 @@ review_scope = "repo"
         .unwrap();
         assert_eq!(open_task_count(root), 0);
 
-        // Card 20261122-b-4ad223 (Mike's ASK #1496) reverses that card's
-        // rule for the fleet-wide `max_concurrent` count only: the same
-        // done-unrecorded lane holds its fleet slot until it is reconciled,
-        // as `workers N/CAP` counts it. `open_task_count` (project ceiling
-        // and floor gaps) keeps the exclusion above.
+        // Without a live listing, the fleet count remains conservative
+        // even with a terminal status file. A live reading can exclude a
+        // settled lane without recording its outcome.
         let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(
             fleet_open_counts(&config, "", None).0,
             1,
-            "a done-unrecorded lane must hold its fleet slot until reconciled"
+            "without a live listing a terminal status must not free a slot"
         );
+    }
+
+    #[test]
+    fn a_terminal_file_frees_startup_grace_only_with_a_live_non_working_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let task_dir = root.join(".multiverse/tasks/20250101-builder-a00001");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        // Stamp dispatch 5s in the past: well inside the 600s default
+        // startup grace, and older than coarse Linux filesystem mtimes so
+        // the freshly written status files below never predate dispatch.
+        let dispatched_at = mv_core::time::format_seconds_utc(
+            mv_core::time::now_utc() - time::Duration::seconds(5),
+        );
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!("{dispatched_at}\tevent=dispatch\ttask=20250101-builder-a00001\trole=builder\taccount=seat\tagent=project-buil-ts\n"),
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.project]\npath = '{}'\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"ts\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(), root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let mut live = HashMap::from([("project-buil-ts".into(), "done".into())]);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+        for status in ["done", "blocked", "failed"] {
+            std::fs::write(task_dir.join("status"), status).unwrap();
+            assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 0);
+            assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 0);
+            assert_eq!(fleet_open_counts(&config, "", None).0, 1);
+            live.insert("project-buil-ts".into(), "working".into());
+            assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+            live.insert("project-buil-ts".into(), "done".into());
+        }
+        std::fs::write(task_dir.join("status"), "unrecognized").unwrap();
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+        assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 1);
     }
 
     #[test]
@@ -7775,6 +8434,7 @@ review_scope = "repo"
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: Vec::new(),
+            occupied: engine_dispatch::OccupiedList::default(),
             batch_count: 1,
         };
         assert!(engine_dispatch::check_fleet_capacity(&inputs).is_ok());
@@ -7827,7 +8487,7 @@ review_scope = "repo"
     /// The card `20261122-b-4ad223` fleet: three working Claude lanes, two
     /// parked at their prompt on a background shell (Herdr says `done`),
     /// and one that wrote `done` nobody has recorded yet — all dispatched
-    /// long past any startup grace, at `max_concurrent = 6`. Returns the
+    /// long past any startup grace, at `max_concurrent = 5`. Returns the
     /// config and Herdr's listing (agent name to `agent_status`).
     fn waiting_on_shell_fleet(dir: &Path) -> (Config, HashMap<String, String>) {
         let root = dir.join("delta");
@@ -7854,7 +8514,7 @@ review_scope = "repo"
         std::fs::create_dir_all(&status_dir).unwrap();
         std::fs::write(status_dir.join("status"), "done\n").unwrap();
         let toml = format!(
-            "max_concurrent = 6\n\
+            "max_concurrent = 5\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"cl\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"/tmp\"\npool = \"claude:a\"\n\
              [projects.delta]\npath = \"{}\"\n",
             root.display()
@@ -7863,14 +8523,9 @@ review_scope = "repo"
         (config, live)
     }
 
-    /// Card `20261122-b-4ad223` / `20261122-b-e98304` proof: 3 working + 2
-    /// waiting-on-shell + 1 done-unrecorded at `max_concurrent = 6` is a
-    /// full fleet. The live recount keeps all six (the old gate kept only
-    /// the three `working` panes, so a dispatch took a parked lane's
-    /// seat), the conservative count agrees, and the refusal names the
-    /// count the way `workers` prints it. Revert check: restore
-    /// `is_open_agent_status` in [`is_task_pane_still_open`] or the
-    /// `file_status` filter on `worker_open` and this reads 3 or 5.
+    /// Three working and two waiting-on-shell lanes hold capacity. The
+    /// terminal, non-working sixth lane does not, even before reconcile.
+    /// A failed listing remains conservative and counts all six.
     #[test]
     fn a_full_waiting_on_shell_fleet_refuses_and_names_the_workers_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -7878,12 +8533,26 @@ review_scope = "repo"
 
         let (live_open, _) = fleet_open_counts(&config, "", Some(&live));
         assert_eq!(
-            live_open, 6,
-            "every unrecorded lane Herdr still lists holds a slot"
+            live_open, 5,
+            "only unsettled lanes hold capacity on a live listing"
         );
         let (conservative_open, _) = fleet_open_counts(&config, "", None);
         assert_eq!(conservative_open, 6);
 
+        let occupied = fleet_worker_occupancy(&config, Some(&live));
+        assert_eq!(
+            occupied,
+            engine_dispatch::OccupiedList {
+                task_ids: vec![
+                    "20261122-builder-d00001".into(),
+                    "20261122-builder-d00002".into(),
+                    "20261122-builder-d00003".into(),
+                    "20261122-builder-d00004".into(),
+                    "20261122-builder-d00005".into(),
+                ],
+                untagged: 0,
+            }
+        );
         let inputs = engine_dispatch::FleetCapacityInputs {
             max_concurrent: config.max_concurrent,
             fleet_open: live_open,
@@ -7891,27 +8560,40 @@ review_scope = "repo"
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: Vec::new(),
+            occupied: occupied.clone(),
             batch_count: 1,
         };
         let refusal = engine_dispatch::check_fleet_capacity(&inputs).unwrap_err();
+        let expected = format!(
+            "workers 5/5: 5 agent(s) already running and max_concurrent is 5; nothing was started\n\
+             counted: {}",
+            occupied.task_ids.join(", ")
+        );
+        assert_eq!(refusal.to_string(), expected);
         assert_eq!(
-            refusal.to_string(),
-            "workers 6/6: 6 agent(s) already running and max_concurrent is 6; nothing was started"
+            refusal.to_string().lines().next(),
+            Some(
+                "workers 5/5: 5 agent(s) already running and max_concurrent is 5; nothing was started"
+            )
         );
         match to_engine_error(refusal, "Builder", "delta") {
             // Exactly one `workers N/CAP` prefix (card `20261122-b-8a6be8`).
-            EngineError::NeedsConfig(text) => assert_eq!(
-                text,
-                "workers 6/6: 6 agent(s) already running and max_concurrent is 6; nothing was started"
-            ),
+            EngineError::NeedsConfig(text) => assert_eq!(text, expected),
             other => panic!("expected a NeedsConfig refusal, got {other:?}"),
         }
 
-        // A lane whose agent Herdr no longer lists at all (past grace) is
-        // stranded, not parked, and still frees its slot.
+        // Removing the already-settled lane changes nothing. A parked
+        // lane disappearing past startup grace frees one more slot.
         let mut gone = live.clone();
         gone.remove("delta-buil-cl-6");
         assert_eq!(fleet_open_counts(&config, "", Some(&gone)).0, 5);
+        gone.remove("delta-buil-cl-5");
+        assert_eq!(fleet_open_counts(&config, "", Some(&gone)).0, 4);
+        // Herdr's done/idle status alone never establishes completion.
+        // A terminal file on a still-working lane cannot free capacity.
+        let mut working = live.clone();
+        working.insert("delta-buil-cl-6".into(), "working".into());
+        assert_eq!(fleet_open_counts(&config, "", Some(&working)).0, 6);
     }
 
     /// A reissued agent name: an older done-unrecorded dispatch and the
@@ -7944,6 +8626,212 @@ review_scope = "repo"
 
         assert_eq!(fleet_open_counts(&config, "", None).0, 1);
         assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+    }
+
+    /// Card `20261207-b-4cee5a`: occupancy labels (and therefore the
+    /// fleet-cap refusal) count the same rows `workers N/CAP` does — idle
+    /// and done-unrecorded live panes hold a slot; a Nexus pane, a
+    /// recorded pane, and an own-queue lane do not; an untracked
+    /// dispatched name does.
+    #[test]
+    fn fleet_occupancy_matches_workers_count_across_nexus_idle_and_own_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join("fleet");
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(fleet.join(".multiverse")).unwrap();
+        std::fs::create_dir_all(own.join(".multiverse")).unwrap();
+        std::fs::write(
+            fleet.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-aaaaaa\tproject=fleet\trole=builder\taccount=seat-b\tagent=fleet-buil-sb\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-aaaaaa\tpane=w1:p1\n\
+             2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-bbbbbb\tproject=fleet\trole=builder\taccount=seat-b\tagent=fleet-buil-sb-2\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-bbbbbb\tpane=w1:p2\n\
+             2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-cccccc\tproject=fleet\trole=builder\taccount=seat-b\tagent=fleet-buil-sb-3\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-cccccc\tpane=w1:p3\n\
+             2020-01-01T00:00:01+00:00\tevent=result\ttask=20261207-builder-cccccc\tstatus=done\tstate=done\tpane=w1:p3\n\
+             2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-nexus-dddddd\tproject=fleet\trole=nexus\taccount=seat-b\tagent=fleet-nexu-sb\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-nexus-dddddd\tpane=w1:p4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            own.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-scout-eeeeee\tproject=own\trole=scout\taccount=seat-a\tagent=own-scou-sa\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-scout-eeeeee\tpane=w1:p5\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "max_concurrent = 2\n\
+             [accounts.seat-a]\nkind = \"codex\"\nshort = \"sa\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n\
+             [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\
+             [projects.fleet]\npath = \"{}\"\n\
+             [projects.fleet.chains]\nbuilder = [\"seat-b\"]\nscout = [\"seat-b\"]\n\
+             [projects.own]\npath = \"{}\"\nqueue = \"own\"\nmax_lanes = 2\nseat = \"seat-a\"\n\
+             [projects.own.chains]\nscout = [\"seat-a\"]\n\
+             [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
+             [roles.builder.models]\ncodex = \"gpt-test\"\n\
+             [roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
+             [roles.scout.models]\ncodex = \"gpt-test\"\n",
+            fleet.display(),
+            own.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let live = HashMap::from([
+            ("fleet-buil-sb".into(), "working".into()),
+            ("fleet-buil-sb-2".into(), "idle".into()),
+            ("fleet-buil-sb-3".into(), "done".into()),
+            ("fleet-nexu-sb".into(), "working".into()),
+            ("own-scou-sa".into(), "working".into()),
+            ("fleet-scou-sb".into(), "working".into()),
+        ]);
+        let occupied = fleet_worker_occupancy(&config, Some(&live));
+        assert_eq!(
+            occupied,
+            engine_dispatch::OccupiedList {
+                task_ids: vec![
+                    "20261207-builder-aaaaaa".to_string(),
+                    "20261207-builder-bbbbbb".to_string(),
+                ],
+                untagged: 1,
+            },
+            "{occupied:?}"
+        );
+        assert_eq!(
+            fleet_open_counts(&config, "", Some(&live)).0,
+            occupied.total()
+        );
+        let refusal =
+            engine_dispatch::check_fleet_capacity(&engine_dispatch::FleetCapacityInputs {
+                max_concurrent: config.max_concurrent,
+                fleet_open: occupied.total(),
+                project_open: 0,
+                project_min_slots: 0,
+                project_max_slots: None,
+                other_floor_gaps: Vec::new(),
+                occupied,
+                batch_count: 1,
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refusal,
+            "workers 3/2: 3 agent(s) already running and max_concurrent is 2; nothing was started\n\
+             counted: 20261207-builder-aaaaaa, 20261207-builder-bbbbbb (+1 untagged)"
+        );
+        assert!(!refusal.contains("fleet-scou-sb"), "{refusal}");
+    }
+
+    /// Critic `20261207-critic-6d67cb` / card `20261207-b-4cee5a`: an empty
+    /// task id carrying pane/agent values and a live untracked dispatched pane
+    /// both count as `untagged` and never leak pane text or agent names into
+    /// the refusal message.
+    #[test]
+    fn fleet_occupancy_counts_empty_task_id_and_untracked_panes_as_untagged_without_pane_or_agent_names(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join("fleet");
+        std::fs::create_dir_all(fleet.join(".multiverse")).unwrap();
+        let toml = format!(
+            "max_concurrent = 2\n\
+             [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\
+             [projects.fleet]\npath = \"{}\"\n\
+             [projects.fleet.chains]\nbuilder = [\"seat-b\"]\nscout = [\"seat-b\"]\n\
+             [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
+             [roles.builder.models]\ncodex = \"gpt-test\"\n\
+             [roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
+             [roles.scout.models]\ncodex = \"gpt-test\"\n",
+            fleet.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let old = time::macros::datetime!(2020-01-01 00:00:00 UTC);
+        let tracked = mv_state::tasks::SweepTask {
+            task_id: "20261207-builder-aaaaaa".into(),
+            branch: "main".into(),
+            role: "builder".into(),
+            pane: Some("w1:p1".into()),
+            file_status: None,
+            unrecognized_status: None,
+            recorded: false,
+            agent: Some("fleet-buil-sb".into()),
+            account: Some("seat-b".into()),
+            dispatched_at: Some(old),
+            started_at: Some(old),
+            dispatch_ordinal: 1,
+            status: None,
+            outcome_state: None,
+            outcome_ordinal: None,
+            revisions: 0,
+        };
+        let empty_id = mv_state::tasks::SweepTask {
+            task_id: String::new(),
+            branch: "main".into(),
+            role: "builder".into(),
+            pane: Some("w9:p99-private-pane".into()),
+            file_status: None,
+            unrecognized_status: None,
+            recorded: false,
+            agent: Some("fleet-buil-sb-2".into()),
+            account: Some("seat-b".into()),
+            dispatched_at: Some(old),
+            started_at: Some(old),
+            dispatch_ordinal: 2,
+            status: None,
+            outcome_state: None,
+            outcome_ordinal: None,
+            revisions: 0,
+        };
+        let live = HashMap::from([
+            ("fleet-buil-sb".into(), "working".into()),
+            ("fleet-buil-sb-2".into(), "working".into()),
+            ("fleet-scou-sb-9".into(), "working".into()),
+        ]);
+        let tagged = [
+            (fleet.as_path(), &tracked, true),
+            (fleet.as_path(), &empty_id, true),
+        ];
+        let occupied = fleet_worker_occupancy_from_tagged(&config, tagged, Some(&live));
+        assert_eq!(
+            occupied,
+            engine_dispatch::OccupiedList {
+                task_ids: vec!["20261207-builder-aaaaaa".to_string()],
+                untagged: 2,
+            }
+        );
+        assert_eq!(
+            fleet_worker_count_from_tagged(&config, tagged, Some(&live)),
+            3
+        );
+        let refusal =
+            engine_dispatch::check_fleet_capacity(&engine_dispatch::FleetCapacityInputs {
+                max_concurrent: config.max_concurrent,
+                fleet_open: occupied.total(),
+                project_open: 0,
+                project_min_slots: 0,
+                project_max_slots: None,
+                other_floor_gaps: Vec::new(),
+                occupied,
+                batch_count: 1,
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refusal,
+            "workers 3/2: 3 agent(s) already running and max_concurrent is 2; nothing was started\n\
+             counted: 20261207-builder-aaaaaa (+2 untagged)"
+        );
+        for forbidden in [
+            "w9:p99-private-pane",
+            "fleet-buil-sb",
+            "fleet-buil-sb-2",
+            "fleet-scou-sb-9",
+            "pane ",
+            "agent ",
+            "untracked",
+        ] {
+            assert!(
+                !refusal.contains(forbidden),
+                "refusal leaked {forbidden:?}: {refusal}"
+            );
+        }
     }
 
     fn ok_result(payload: serde_json::Value) -> CommandResult {
@@ -10847,8 +11735,10 @@ review_scope = "repo"
     }
 
     fn write_live_fake_herdr(state_dir: &Path) -> tempfile::TempPath {
-        let started_marker = state_dir.join("herdr-started");
-        let prompted_marker = state_dir.join("herdr-prompted");
+        let argv_log = state_dir.join("herdr-argv.log");
+        let splits_marker = state_dir.join("herdr-splits");
+        let resized_marker = state_dir.join("herdr-resized");
+        let agents_dir = state_dir.join("herdr-agents");
         let script = tempfile::Builder::new()
             .prefix("mv-cli-from-revise-herdr-")
             .suffix(".sh")
@@ -10859,43 +11749,78 @@ review_scope = "repo"
             &script,
             format!(
                 "#!/bin/sh\n\
-                 STARTED={started}\n\
-                 PROMPTED={prompted}\n\
+                 LOG={log}\n\
+                 SPLITS={splits}\n\
+                 RESIZED={resized}\n\
+                 AGENTS_DIR={agents_dir}\n\
+                 mkdir -p \"$AGENTS_DIR\"\n\
+                 printf '%s\\n' \"$*\" >> \"$LOG\"\n\
+                 COUNT=0\n\
+                 if [ -f \"$SPLITS\" ]; then COUNT=$(cat \"$SPLITS\"); fi\n\
                  case \"$1 $2\" in\n\
                    \"agent list\")\n\
-                     if [ -f \"$STARTED\" ]; then\n\
-                       NAME=$(cat \"$STARTED\")\n\
+                     printf '{{\"ok\":true,\"result\":{{\"agents\":['\n\
+                     FIRST=1\n\
+                     for f in \"$AGENTS_DIR\"/*.pane; do\n\
+                       [ -f \"$f\" ] || continue\n\
+                       NAME=$(basename \"$f\" .pane)\n\
+                       PANE=$(cat \"$f\")\n\
                        STATE=idle\n\
                        SEQ=1\n\
-                       if [ -f \"$PROMPTED\" ]; then STATE=working; SEQ=2; fi\n\
-                       printf '{{\"ok\":true,\"result\":{{\"agents\":[{{\"name\":\"%s\",\"pane_id\":\"w1:p2\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}]}}}}' \"$NAME\" \"$STATE\" \"$SEQ\"\n\
+                       if [ -f \"$AGENTS_DIR/$NAME.prompted\" ]; then STATE=working; SEQ=2; fi\n\
+                       if [ \"$FIRST\" -eq 0 ]; then printf ','; fi\n\
+                       FIRST=0\n\
+                       printf '{{\"name\":\"%s\",\"pane_id\":\"%s\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}' \"$NAME\" \"$PANE\" \"$STATE\" \"$SEQ\"\n\
+                     done\n\
+                     printf ']}}}}'\n\
+                     ;;\n\
+                   \"pane layout\")\n\
+                     if [ \"$COUNT\" -eq 0 ]; then\n\
+                       printf '%s' '{{\"ok\":true,\"result\":{{\"layout\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rect\":{{\"x\":0.0,\"y\":0.0,\"width\":160.0,\"height\":48.0}}}}]}}}}}}'\n\
+                     elif [ \"$COUNT\" -eq 1 ]; then\n\
+                       printf '%s' '{{\"ok\":true,\"result\":{{\"layout\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rect\":{{\"x\":0.0,\"y\":0.0,\"width\":80.0,\"height\":48.0}}}},{{\"pane_id\":\"w1:p2\",\"rect\":{{\"x\":80.0,\"y\":0.0,\"width\":80.0,\"height\":48.0}}}}]}}}}}}'\n\
+                     elif [ ! -f \"$RESIZED\" ]; then\n\
+                       printf '%s' '{{\"ok\":true,\"result\":{{\"layout\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rect\":{{\"x\":0.0,\"y\":0.0,\"width\":80.0,\"height\":48.0}}}},{{\"pane_id\":\"w1:p2\",\"rect\":{{\"x\":80.0,\"y\":0.0,\"width\":80.0,\"height\":30.0}}}},{{\"pane_id\":\"w1:p3\",\"rect\":{{\"x\":80.0,\"y\":30.0,\"width\":80.0,\"height\":18.0}}}}]}}}}}}'\n\
                      else\n\
-                       printf '%s' '{{\"ok\":true,\"result\":{{\"agents\":[]}}}}'\n\
+                       printf '%s' '{{\"ok\":true,\"result\":{{\"layout\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rect\":{{\"x\":0.0,\"y\":0.0,\"width\":80.0,\"height\":48.0}}}},{{\"pane_id\":\"w1:p2\",\"rect\":{{\"x\":80.0,\"y\":0.0,\"width\":80.0,\"height\":24.0}}}},{{\"pane_id\":\"w1:p3\",\"rect\":{{\"x\":80.0,\"y\":24.0,\"width\":80.0,\"height\":24.0}}}}]}}}}}}'\n\
                      fi\n\
                      ;;\n\
-                   \"pane layout\") printf '%s' '{{\"ok\":true,\"result\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rows\":40,\"cols\":160,\"row\":0,\"col\":0}}]}}}}' ;;\n\
-                   \"pane split\") printf '%s' '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"w1:p2\"}}}}}}' ;;\n\
-                   \"pane get\") printf '%s' '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"w1:p2\",\"workspace_id\":\"w1\"}}}}}}' ;;\n\
+                   \"pane split\")\n\
+                     COUNT=$((COUNT + 1))\n\
+                     printf '%s' \"$COUNT\" > \"$SPLITS\"\n\
+                     PANE=\"w1:p$((COUNT + 1))\"\n\
+                     printf '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"%s\"}}}}}}' \"$PANE\"\n\
+                     ;;\n\
+                   \"pane resize\")\n\
+                     touch \"$RESIZED\"\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{\"resize\":{{\"changed\":true,\"layout\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rect\":{{\"x\":0.0,\"y\":0.0,\"width\":80.0,\"height\":48.0}}}},{{\"pane_id\":\"w1:p2\",\"rect\":{{\"x\":80.0,\"y\":0.0,\"width\":80.0,\"height\":24.0}}}},{{\"pane_id\":\"w1:p3\",\"rect\":{{\"x\":80.0,\"y\":24.0,\"width\":80.0,\"height\":24.0}}}}]}}}}}}}}'\n\
+                     ;;\n\
+                   \"pane get\") printf '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"%s\",\"workspace_id\":\"w1\"}}}}}}' \"${{3:-w1:p2}}\" ;;\n\
                    \"pane read\") printf '%s\\n' 'ready >' ;;\n\
                    \"agent start\")\n\
-                     printf '%s' \"$3\" > \"$STARTED\"\n\
-                     printf '%s' '{{\"ok\":true,\"result\":{{\"pane_id\":\"w1:p2\",\"agent_status\":\"idle\"}}}}'\n\
+                     PANE=\"w1:p$((COUNT + 1))\"\n\
+                     printf '%s' \"$PANE\" > \"$AGENTS_DIR/$3.pane\"\n\
+                     printf '{{\"ok\":true,\"result\":{{\"pane_id\":\"%s\",\"agent_status\":\"idle\"}}}}' \"$PANE\"\n\
                      ;;\n\
                    \"agent prompt\")\n\
-                     touch \"$PROMPTED\"\n\
+                     touch \"$AGENTS_DIR/$3.prompted\"\n\
                      printf '%s' '{{\"ok\":true,\"result\":{{\"state_change_seq\":1}}}}'\n\
                      ;;\n\
                    \"agent get\")\n\
-                     if [ -f \"$PROMPTED\" ]; then\n\
-                       printf '{{\"ok\":true,\"result\":{{\"agent\":{{\"name\":\"%s\",\"pane_id\":\"w1:p2\",\"agent_status\":\"working\",\"state_change_seq\":2}}}}}}' \"$3\"\n\
+                     PANE=w1:p2\n\
+                     if [ -f \"$AGENTS_DIR/$3.pane\" ]; then PANE=$(cat \"$AGENTS_DIR/$3.pane\"); fi\n\
+                     if [ -f \"$AGENTS_DIR/$3.prompted\" ]; then\n\
+                       printf '{{\"ok\":true,\"result\":{{\"agent\":{{\"name\":\"%s\",\"pane_id\":\"%s\",\"agent_status\":\"working\",\"state_change_seq\":2}}}}}}' \"$3\" \"$PANE\"\n\
                      else\n\
-                       printf '{{\"ok\":true,\"result\":{{\"agent\":{{\"name\":\"%s\",\"pane_id\":\"w1:p2\",\"agent_status\":\"idle\",\"state_change_seq\":1}}}}}}' \"$3\"\n\
+                       printf '{{\"ok\":true,\"result\":{{\"agent\":{{\"name\":\"%s\",\"pane_id\":\"%s\",\"agent_status\":\"idle\",\"state_change_seq\":1}}}}}}' \"$3\" \"$PANE\"\n\
                      fi\n\
                      ;;\n\
                    *) printf '%s' '{{\"ok\":true,\"result\":{{}}}}' ;;\n\
                  esac\n",
-                started = shell_quote(&started_marker.to_string_lossy()),
-                prompted = shell_quote(&prompted_marker.to_string_lossy()),
+                log = shell_quote(&argv_log.to_string_lossy()),
+                splits = shell_quote(&splits_marker.to_string_lossy()),
+                resized = shell_quote(&resized_marker.to_string_lossy()),
+                agents_dir = shell_quote(&agents_dir.to_string_lossy()),
             ),
         )
         .unwrap();
@@ -11208,6 +12133,71 @@ review_scope = "repo"
         assert!(
             new_brief.contains("crates/mv-cli/src/args.rs: add --from-revise"),
             "{new_brief}"
+        );
+    }
+
+    /// Card `20261206-b-303f9c`: `json_command` only rejects non-JSON or
+    /// missing-`result` envelopes, so a wrong-shaped `pane layout` stub
+    /// (e.g. `result.panes[]` instead of `result.layout.panes[].rect`) still
+    /// silently falls back to `pane split --current --direction right` and
+    /// skips column equalization. Running two consecutive dispatches against
+    /// `write_live_fake_herdr` proves the second dispatch parsed the nested
+    /// rect layout, stacked below `w1:p2` (`--direction down`), and equalized
+    /// the column via `pane resize`.
+    #[test]
+    fn second_live_dispatch_uses_pane_layout_to_stack_and_equalize_right_column() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let dir = tempfile::tempdir().unwrap();
+        let fake_herdr = write_live_fake_herdr(dir.path());
+        let _state_dir = StateDirEnvGuard::with_herdr(&fake_herdr);
+        let _pane = PaneIdEnvGuard::set("w1:p1");
+
+        let project = dir.path().join("project");
+        init_git_project(&project);
+        let project = std::fs::canonicalize(&project).unwrap();
+        let config_path = write_revise_fixture_config(dir.path(), &project);
+
+        for task in ["First layout check", "Second layout check"] {
+            let args = matches(&[
+                "dispatch",
+                project.to_str().unwrap(),
+                task,
+                "--role",
+                "scout",
+                "--yes",
+                "--no-reconcile",
+                "--config",
+                config_path.to_str().unwrap(),
+            ]);
+            let mut out = Vec::new();
+            run(&args, &RealEngine, &mut out).unwrap();
+        }
+
+        let log = std::fs::read_to_string(dir.path().join("herdr-argv.log")).unwrap();
+        let split_lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("pane split "))
+            .collect();
+        assert_eq!(
+            split_lines.len(),
+            2,
+            "expected two pane split calls in fake log:\n{log}"
+        );
+        assert!(
+            split_lines[0].contains("--pane w1:p1 --direction right")
+                && !split_lines[0].contains("--current"),
+            "first dispatch fell back instead of using pane layout:\n{log}"
+        );
+        assert!(
+            split_lines[1].contains("--pane w1:p2 --direction down")
+                && !split_lines[1].contains("--current"),
+            "second dispatch did not stack into the right column from pane layout:\n{log}"
+        );
+        assert!(
+            log.lines().any(|line| {
+                line.starts_with("pane resize --pane w1:p3 --direction down --amount 0.125")
+            }),
+            "expected column equalization via pane resize after the second split:\n{log}"
         );
     }
 
@@ -11566,7 +12556,7 @@ review_scope = "repo"
             format!(
                 "#!/bin/sh\ncase \"$1 $2\" in\n  \
                  \"agent list\") printf '%s' '{{\"result\": {{\"agents\": {agents_json}}}}}' ;;\n  \
-                 \"pane layout\") printf '%s' '{{\"result\": {{\"panes\": []}}}}' ;;\n  \
+                 \"pane layout\") printf '%s' '{{\"result\": {{\"layout\": {{\"panes\": [{{\"pane_id\": \"w1:p0\", \"rect\": {{\"x\": 0.0, \"y\": 0.0, \"width\": 80.0, \"height\": 48.0}}}}, {{\"pane_id\": \"w1:p1\", \"rect\": {{\"x\": 80.0, \"y\": 0.0, \"width\": 80.0, \"height\": 48.0}}}}]}}}}}}' ;;\n  \
                  \"pane split\") printf '%s' '{{\"result\": {{\"pane_id\": \"w1:p9\"}}}}' ;;\n  \
                  \"pane new\") printf '%s' '{{\"result\": {{\"pane_id\": \"w1:p9\"}}}}' ;;\n  \
                  \"agent start\") printf '%s' '{{\"result\": {{\"ok\": true}}}}' ;;\n  \
@@ -11676,6 +12666,290 @@ review_scope = "repo"
             dry_run,
             config_override: Some(config_path.display().to_string()),
         }
+    }
+
+    #[test]
+    fn borrowed_critic_records_explicit_exception() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg.path(), 10, &format!(
+            "[projects.demo]\npath = '{}'\nseat = \"seat-a\"\nborrow_critic = true\n[projects.demo.chains]\ncritic = [\"seat-b\", \"seat-a\"]\n", project.display()), &format!(
+            "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"chatgpt:b\"\n", cfg.path().join("account-b").display()));
+        let mut text = std::fs::read_to_string(&config_path).unwrap();
+        text.push_str("\n[roles.critic]\nwrite_scope = \"none\"\nskills = []\n[roles.critic.models]\ncodex = \"gpt-test\"\n");
+        std::fs::write(&config_path, text).unwrap();
+        let mut req = grant_dispatch_request(&project, &config_path, "critic", false);
+        req.exclude_vendor = vec!["codex".into()];
+        let resolved = RealEngine.resolve(&req).unwrap();
+        assert_eq!(resolved.selection.seat.name, "seat-b");
+        assert!(resolved.borrowed_critic);
+        let mut store = RealDispatchStore::new(resolved, &req);
+        let _fleet = store.lock_fleet().unwrap();
+        store.recheck_admission().unwrap();
+        let launch = {
+            let _project = store.lock_project().unwrap();
+            store.prepare().unwrap()
+        };
+        store.record_dispatch(&launch).unwrap();
+        let record = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        assert!(record.contains("borrowed_critic=true"), "{record}");
+        assert!(!record.contains("single_vendor_review=true"), "{record}");
+        drop(guard);
+    }
+
+    #[test]
+    fn matching_grant_refuses_full_own_queue_at_plan_and_final_admission() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg.path(), 10, &format!(
+            "[projects.demo]\npath = '{}'\nseat = \"seat-a\"\nmax_lanes = 1\n[projects.demo.chains]\nscout = [\"seat-a\"]\n", project.display()), "");
+        write_routing_log(&project, &format!(
+            "{}\tevent=dispatch\ttask=20261207-scout-aaaaaa\tproject=demo\trole=scout\taccount=seat-a\tpool=codex:a\tagent=demo-scou-aaaaaa-sa\n", mv_core::time::now_stamp()));
+        create_test_grant(
+            guard._dir.path(),
+            "own-grant",
+            "demo",
+            1,
+            None,
+            Some("scout"),
+        );
+        let request = grant_dispatch_request(&project, &config_path, "scout", true);
+        assert!(
+            format!("{:?}", RealEngine.plan(&request).unwrap_err()).contains("own queue demo 1/1")
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            guard._dir.path().to_path_buf(),
+            "demo".into(),
+            project,
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261207-scout-bbbbbb".into(),
+            "work".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        let _lock = store.lock_fleet().unwrap();
+        assert!(store
+            .recheck_admission()
+            .unwrap_err()
+            .to_string()
+            .contains("own queue demo 1/1"));
+        assert_eq!(
+            mv_state::grant_store::load(guard._dir.path())
+                .unwrap()
+                .active["own-grant"]
+                .remaining_lanes,
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_own_queue_dispatches_recheck_lane_and_project_seat_caps() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        for placement in ["max_lanes = 1", "max_lanes = 2\nseat_caps = { seat-a = 1 }"] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let cfg = tempfile::tempdir().unwrap();
+            let config_path = write_grant_test_config(cfg.path(), 10, &format!(
+                "[projects.demo]\npath = '{}'\nseat = \"seat-a\"\n{placement}\n[projects.demo.chains]\nscout = [\"seat-a\"]\n", project.display()), "");
+            // Both callers plan successfully against the same empty queue.
+            let req = grant_dispatch_request(&project, &config_path, "scout", false);
+            let stores: Vec<_> = (0..2)
+                .map(|n| {
+                    let resolved = RealEngine.resolve(&req).unwrap();
+                    let mut store = RealDispatchStore::new(resolved, &req);
+                    store.task_id = format!("20261207-scout-{n:06x}");
+                    store.task_id_base = store.task_id.clone();
+                    store
+                })
+                .collect();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = stores
+                .into_iter()
+                .map(|mut store| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let _fleet = store.lock_fleet().unwrap();
+                        if store.recheck_admission().is_err() {
+                            return false;
+                        }
+                        let launch = {
+                            let _project = store.lock_project().unwrap();
+                            store.prepare().unwrap()
+                        };
+                        store.record_dispatch(&launch).unwrap();
+                        true
+                    })
+                })
+                .collect();
+            let admitted = handles
+                .into_iter()
+                .map(|h| usize::from(h.join().unwrap()))
+                .sum::<usize>();
+            assert_eq!(admitted, 1, "{placement}");
+            assert_eq!(project_worker_lanes(&project), 1, "{placement}");
+        }
+        drop(guard);
+    }
+
+    /// Critic `20261207-critic-9972a2` gap 1: a matching grant with a lane
+    /// to spare cannot take a seat past the project's `seat_caps` or the
+    /// global `[seats.<seat>] max_lanes`, at plan or final admission, and
+    /// a refused admission leaves the grant unconsumed.
+    #[test]
+    fn matching_grant_never_exceeds_project_seat_caps_or_the_global_seat_ceiling() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        for (placement, seats) in [
+            ("seat_caps = { seat-a = 1 }", ""),
+            ("", "[seats.seat-a]\nmax_lanes = 1\n"),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let cfg = tempfile::tempdir().unwrap();
+            let config_path = write_grant_test_config(cfg.path(), 10, &format!(
+                "[projects.demo]\npath = '{}'\n{placement}\n[projects.demo.chains]\nscout = [\"seat-a\"]\n{seats}", project.display()), "");
+            write_routing_log(&project, &format!(
+                "{}\tevent=dispatch\ttask=20261207-scout-aaaaaa\tproject=demo\trole=scout\taccount=seat-a\tpool=codex:a\tagent=demo-scou-aaaaaa-sa\n", mv_core::time::now_stamp()));
+            let _ = std::fs::remove_file(guard._dir.path().join("grant-state.json"));
+            create_test_grant(
+                guard._dir.path(),
+                "cap-grant",
+                "demo",
+                1,
+                None,
+                Some("scout"),
+            );
+            let request = grant_dispatch_request(&project, &config_path, "scout", true);
+            let plan = format!("{:?}", RealEngine.plan(&request).unwrap_err());
+            assert!(plan.contains("seat-a"), "{placement}{seats}: {plan}");
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+            let account = config.accounts["seat-a"].clone();
+            let mut store = RealDispatchStore::for_seat(
+                config,
+                guard._dir.path().to_path_buf(),
+                "demo".into(),
+                project.clone(),
+                Role::Scout,
+                account,
+                "gpt-test".into(),
+                "20261207-scout-bbbbbb".into(),
+                "work".into(),
+                "test".into(),
+                false,
+            );
+            store.no_reconcile = true;
+            {
+                let _lock = store.lock_fleet().unwrap();
+                assert!(
+                    store.recheck_admission().is_err(),
+                    "{placement}{seats}: a matching grant admitted past the cap"
+                );
+            }
+            assert_eq!(
+                mv_state::grant_store::load(guard._dir.path())
+                    .unwrap()
+                    .active["cap-grant"]
+                    .remaining_lanes,
+                1,
+                "{placement}{seats}"
+            );
+            assert_eq!(project_worker_lanes(&project), 1, "{placement}{seats}");
+        }
+        drop(guard);
+    }
+
+    /// Critic `20261207-critic-9972a2` gap 2: two fleet-queue projects race
+    /// for a seat whose global `[seats.<seat>] max_lanes = 1`. Both plan
+    /// against an empty seat; the fleet lock's recheck admits exactly one.
+    #[test]
+    fn concurrent_dispatches_from_two_projects_admit_one_under_a_global_seat_ceiling_of_one() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repos = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let projects: Vec<PathBuf> = repos
+            .iter()
+            .map(|repo| {
+                let project = std::fs::canonicalize(repo.path()).unwrap();
+                init_git_project(&project);
+                project
+            })
+            .collect();
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.project-a]\npath = '{}'\n[projects.project-a.chains]\nscout = [\"seat-a\"]\n\
+                 [projects.project-b]\npath = '{}'\n[projects.project-b.chains]\nscout = [\"seat-a\"]\n\
+                 [seats.seat-a]\nmax_lanes = 1\n",
+                projects[0].display(),
+                projects[1].display(),
+            ),
+            "",
+        );
+        let stores: Vec<_> = projects
+            .iter()
+            .enumerate()
+            .map(|(n, project)| {
+                let req = grant_dispatch_request(project, &config_path, "scout", false);
+                let resolved = RealEngine.resolve(&req).unwrap();
+                let mut store = RealDispatchStore::new(resolved, &req);
+                store.task_id = format!("20261207-scout-{n:06x}");
+                store.task_id_base = store.task_id.clone();
+                store
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = stores
+            .into_iter()
+            .map(|mut store| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _fleet = store.lock_fleet().unwrap();
+                    if store.recheck_admission().is_err() {
+                        return false;
+                    }
+                    let launch = {
+                        let _project = store.lock_project().unwrap();
+                        store.prepare().unwrap()
+                    };
+                    store.record_dispatch(&launch).unwrap();
+                    true
+                })
+            })
+            .collect();
+        let admitted = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(admitted, 1);
+        assert_eq!(
+            projects
+                .iter()
+                .map(|p| project_worker_lanes(p))
+                .sum::<u32>(),
+            1
+        );
+        drop(guard);
     }
 
     #[test]
@@ -12290,5 +13564,316 @@ review_scope = "repo"
             "{role_err}"
         );
         assert!(builder_store.grant_state_warned);
+    }
+
+    #[test]
+    fn grant_fake_herdr_agents_pane_layout_uses_nested_rect_shape() {
+        let script = write_fake_herdr_agents("[]");
+        let _guard = HerdrEnvGuard::set(&script);
+        let result = mv_herdr::run::run(&mv_herdr::argv::pane_layout("w1:p0"), None).unwrap();
+        assert!(result.ok(), "pane layout stub must succeed: {result:?}");
+        let panes = result.payload.as_ref().unwrap()["result"]["layout"]["panes"]
+            .as_array()
+            .expect("pane layout stub must return result.layout.panes[]");
+        assert_eq!(panes.len(), 2);
+        for pane in panes {
+            let rect = &pane["rect"];
+            assert!(rect["x"].as_f64().is_some(), "missing rect.x: {pane}");
+            assert!(rect["y"].as_f64().is_some(), "missing rect.y: {pane}");
+            assert!(
+                rect["width"].as_f64().is_some_and(|w| w > 0.0),
+                "missing positive rect.width: {pane}"
+            );
+            assert!(
+                rect["height"].as_f64().is_some_and(|h| h > 0.0),
+                "missing positive rect.height: {pane}"
+            );
+        }
+    }
+
+    /// Card `20261206-b-b0845b`: when two accounts share one quota pool (e.g.
+    /// a configured usage provider with a fresh stored 5% gauge and a builtin
+    /// sibling reading 90%), `dispatch_quota_snapshot` must keep the most
+    /// constraining fresh reading for the pool regardless of account name
+    /// order, both when quota pacing is enabled and when it is disabled.
+    #[test]
+    fn dispatch_quota_snapshot_keeps_most_constraining_gauge_regardless_of_account_order() {
+        let now = mv_core::time::now_utc();
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(2));
+        let observed = mv_core::time::format_seconds_utc(now - time::Duration::seconds(30));
+
+        for pacing_enabled in [true, false] {
+            for (provider_name, builtin_name) in [("seat-a", "seat-b"), ("seat-b", "seat-a")] {
+                let dir = tempfile::tempdir().unwrap();
+                let state_dir = dir.path();
+                let project_a = dir.path().join("project-a");
+                std::fs::create_dir_all(&project_a).unwrap();
+
+                let toml = format!(
+                    "dispatch_min_quota_percent = 20\n\n\
+                     [dispatch_quota]\n\
+                     enabled = {pacing_enabled}\n\n\
+                     [accounts.{provider_name}]\n\
+                     kind = \"antigravity\"\n\
+                     short = \"sa\"\n\
+                     config_dir_var = \"ANTIGRAVITY_HOME\"\n\
+                     config_dir = \"/tmp\"\n\
+                     pool = \"pool-a\"\n\n\
+                     [accounts.{provider_name}.usage]\n\
+                     kind = \"command\"\n\
+                     argv = [\"/nonexistent-sentinel-must-not-run\"]\n\n\
+                     [accounts.{provider_name}.usage.map]\n\
+                     pct_left = \"/left\"\n\
+                     scale = \"percent\"\n\n\
+                     [accounts.{builtin_name}]\n\
+                     kind = \"antigravity\"\n\
+                     short = \"sb\"\n\
+                     config_dir_var = \"ANTIGRAVITY_HOME\"\n\
+                     config_dir = \"/tmp\"\n\
+                     pool = \"pool-a\"\n\n\
+                     [projects.project-a]\n\
+                     path = {:?}\n\n\
+                     [projects.project-a.chains]\n\
+                     scout = [{provider_name:?}, {builtin_name:?}]\n",
+                    project_a.to_str().unwrap(),
+                );
+                let config =
+                    mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap();
+
+                let mut stored = mv_state::gauge::GaugeMap::new();
+                stored.insert(
+                    "pool-a".to_owned(),
+                    mv_state::gauge::GaugeEntry {
+                        vendor: Some("antigravity".to_owned()),
+                        percent_left: Some(5.0),
+                        observed_at: Some(observed.clone()),
+                        resets_at: Some(reset.clone()),
+                        window_minutes: Some(300),
+                        ..Default::default()
+                    },
+                );
+                mv_state::gauge::save(state_dir, &stored).unwrap();
+                let before_bytes = std::fs::read(mv_state::gauge::store_path(state_dir)).unwrap();
+
+                let ag_path = state_dir.join(mv_engine::usage::ANTIGRAVITY_USAGE_RELATIVE);
+                std::fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &ag_path,
+                    format!(r#"{{"models":[{{"left_pct":90,"reset_utc":"{reset}"}}]}}"#),
+                )
+                .unwrap();
+
+                let snapshot = dispatch_quota_snapshot(&config, state_dir);
+                assert_eq!(
+                    snapshot.gauges.get("pool-a").and_then(|e| e.percent_left),
+                    Some(5.0),
+                    "pool-a must keep 5% reading when provider={provider_name}, builtin={builtin_name}, pacing_enabled={pacing_enabled}"
+                );
+                if pacing_enabled {
+                    assert_eq!(
+                        snapshot.headroom("pool-a").map(|h| h.used_percent),
+                        Some(95.0),
+                        "headroom must reflect 95% used for provider={provider_name}, builtin={builtin_name}"
+                    );
+                }
+                let seat = seat_from_account(
+                    &config.accounts[provider_name],
+                    state_dir,
+                    &None,
+                    &snapshot,
+                    None,
+                );
+                assert_eq!(
+                    seat.quota_primary_percent,
+                    Some(5.0),
+                    "seat_from_account must see 5% left for provider={provider_name}, builtin={builtin_name}, pacing_enabled={pacing_enabled}"
+                );
+                assert_eq!(
+                    std::fs::read(mv_state::gauge::store_path(state_dir)).unwrap(),
+                    before_bytes,
+                    "dispatch_quota_snapshot must remain read-only"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_quota_snapshot_shared_pool_ranking_is_order_independent() {
+        let now = mv_core::time::now_utc();
+        let policy = mv_config::load::DispatchQuota::default();
+        let breakers = mv_state::breaker_store::BreakerMap::new();
+        let fmt = mv_core::time::format_seconds_utc;
+
+        let fresh_gauge =
+            |left: f64, reset_mins: i64, obs_secs_ago: i64| mv_state::gauge::GaugeEntry {
+                percent_left: Some(left),
+                observed_at: Some(fmt(now - time::Duration::seconds(obs_secs_ago))),
+                resets_at: Some(fmt(now + time::Duration::minutes(reset_mins))),
+                window_minutes: Some(300),
+                ..Default::default()
+            };
+
+        let assert_beats = |winner: &mv_state::gauge::GaugeEntry,
+                            loser: &mv_state::gauge::GaugeEntry,
+                            pol: mv_config::load::DispatchQuota,
+                            br: &mv_state::breaker_store::BreakerMap,
+                            label: &str| {
+            assert_eq!(
+                compare_pool_gauges(winner, loser, "pool-a", pol, br, now),
+                std::cmp::Ordering::Greater,
+                "{label}: winner must beat loser"
+            );
+            assert_eq!(
+                compare_pool_gauges(loser, winner, "pool-a", pol, br, now),
+                std::cmp::Ordering::Less,
+                "{label}: reversed order must agree"
+            );
+        };
+
+        // 1. Fresh reading beats stale reading (even when stale reports 5% left).
+        let stale_low = mv_state::gauge::GaugeEntry {
+            percent_left: Some(5.0),
+            observed_at: Some(fmt(now - time::Duration::hours(8))),
+            resets_at: Some(fmt(now + time::Duration::hours(2))),
+            window_minutes: Some(300),
+            ..Default::default()
+        };
+        let fresh_high = fresh_gauge(80.0, 120, 30);
+        assert_beats(
+            &fresh_high,
+            &stale_low,
+            policy,
+            &breakers,
+            "fresh beats stale",
+        );
+
+        // 2. Post-manual-reset reading beats pre-manual-reset 5% reading.
+        let mut reset_breakers = mv_state::breaker_store::BreakerMap::new();
+        reset_breakers.insert(
+            "pool-a".to_owned(),
+            mv_state::breaker_store::BreakerEntry {
+                close_reason: Some("manual reset".to_owned()),
+                closed_at: Some(fmt(now - time::Duration::minutes(5))),
+                ..Default::default()
+            },
+        );
+        let pre_reset_low = fresh_gauge(5.0, 120, 600);
+        let post_reset_high = fresh_gauge(40.0, 120, 60);
+        assert_beats(
+            &post_reset_high,
+            &pre_reset_low,
+            policy,
+            &reset_breakers,
+            "post-manual-reset beats pre-manual-reset",
+        );
+
+        // 3. Active rate_limited_until beats non-rate-limited, and later expiry wins;
+        //    when pacing is disabled, bare rate_limited_until does not hide a fresh 5% floor.
+        let mut rl_soon = fresh_gauge(70.0, 120, 30);
+        rl_soon.extra.insert(
+            selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL.to_owned(),
+            serde_json::Value::String(fmt(now + time::Duration::minutes(10))),
+        );
+        let mut rl_later = fresh_gauge(70.0, 120, 30);
+        rl_later.extra.insert(
+            selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL.to_owned(),
+            serde_json::Value::String(fmt(now + time::Duration::minutes(30))),
+        );
+        let no_rl_low = fresh_gauge(20.0, 120, 30);
+        assert_beats(
+            &rl_soon,
+            &no_rl_low,
+            policy,
+            &breakers,
+            "active rate limit beats non-rate-limited",
+        );
+        assert_beats(
+            &rl_later,
+            &rl_soon,
+            policy,
+            &breakers,
+            "later rate_limited_until beats earlier",
+        );
+        let mut bare_rl = mv_state::gauge::GaugeEntry {
+            observed_at: Some(fmt(now - time::Duration::seconds(30))),
+            ..Default::default()
+        };
+        bare_rl.extra.insert(
+            selector::GAUGE_EXTRA_RATE_LIMITED_UNTIL.to_owned(),
+            serde_json::Value::String(fmt(now + time::Duration::minutes(15))),
+        );
+        let mut disabled_policy = policy;
+        disabled_policy.enabled = false;
+        let floor_low = fresh_gauge(5.0, 120, 30);
+        assert_beats(
+            &floor_low,
+            &bare_rl,
+            disabled_policy,
+            &breakers,
+            "disabled pacing prefers fresh floor percent over bare rate_limited_until",
+        );
+
+        // 4. Tighter secondary window beats looser primary-only window.
+        let mut tight_secondary = fresh_gauge(80.0, 120, 30);
+        tight_secondary.percent_left_secondary = Some(6.0);
+        tight_secondary.resets_at_secondary = Some(fmt(now + time::Duration::hours(24)));
+        tight_secondary.window_minutes_secondary = Some(10080);
+        let looser_primary = fresh_gauge(50.0, 120, 30);
+        assert_beats(
+            &tight_secondary,
+            &looser_primary,
+            policy,
+            &breakers,
+            "tight secondary window beats looser primary",
+        );
+
+        // 5. At equal used_percent, earlier projected_threshold_at before reset wins.
+        let mut proj_earlier = fresh_gauge(50.0, 180, 30);
+        proj_earlier.extra.insert(
+            selector::GAUGE_EXTRA_PROJECTED_THRESHOLD_AT.to_owned(),
+            serde_json::Value::String(fmt(now + time::Duration::minutes(30))),
+        );
+        let mut proj_later = fresh_gauge(50.0, 180, 30);
+        proj_later.extra.insert(
+            selector::GAUGE_EXTRA_PROJECTED_THRESHOLD_AT.to_owned(),
+            serde_json::Value::String(fmt(now + time::Duration::minutes(90))),
+        );
+        let no_proj = fresh_gauge(50.0, 180, 30);
+        assert_beats(
+            &proj_earlier,
+            &proj_later,
+            policy,
+            &breakers,
+            "earlier projected_threshold_at beats later",
+        );
+        assert_beats(
+            &proj_later,
+            &no_proj,
+            policy,
+            &breakers,
+            "projected_threshold_at beats none",
+        );
+
+        // 6. At equal used_percent, tighter pace (lower r) beats looser pace.
+        let tight_pace = fresh_gauge(50.0, 240, 30);
+        let loose_pace = fresh_gauge(50.0, 30, 30);
+        assert_beats(
+            &tight_pace,
+            &loose_pace,
+            policy,
+            &breakers,
+            "tighter pace beats looser pace",
+        );
+
+        // 7. At equal constraint level, fresher observed_at wins.
+        let newer = fresh_gauge(50.0, 120, 10);
+        let older = fresh_gauge(50.0, 120, 120);
+        assert_beats(
+            &newer,
+            &older,
+            policy,
+            &breakers,
+            "fresher observation wins ties",
+        );
     }
 }

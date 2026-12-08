@@ -73,6 +73,11 @@ pub struct AccountSnapshot {
     /// project and appear only on the GRANTS status card; live workers are
     /// never read as reservations. `Unknown` renders `?`, not none.
     pub grants: GrantsSnapshot,
+    /// The stored failure kind (e.g. `"timeout"`) of this seat's configured
+    /// usage provider's last refresh, shown as a `provider error: <kind>`
+    /// line so an `n/a` or stale quota line is not mistaken for a healthy
+    /// read. `None` draws nothing.
+    pub provider_error: Option<String>,
 }
 
 /// Detail lines for seat-targeted grants: none for a readable store with no
@@ -184,6 +189,9 @@ fn account_card_lines(account: &AccountSnapshot, width: usize) -> Vec<String> {
         for window in &account.quota_windows {
             lines.push(box_text(window, width));
         }
+        if let Some(kind) = account.provider_error.as_deref() {
+            lines.push(box_text(&format!("provider error: {kind}"), width));
+        }
         let tokens = match &account.tokens_24h {
             Some(tokens) if !tokens.is_empty() => format!("tok 24h {tokens}"),
             _ => "tok 24h n/a".to_string(),
@@ -287,6 +295,26 @@ mod tests {
             tokens_24h: None,
             as_of: Some("14:32".into()),
             grants: GrantsSnapshot::default(),
+            provider_error: None,
+        }
+    }
+
+    #[test]
+    fn account_card_marks_a_stored_provider_error_and_nothing_without_one() {
+        let mut seat = account("claude");
+        let plain = render_account_cards(std::slice::from_ref(&seat), 40);
+        assert!(
+            !plain.iter().any(|l| l.contains("provider error")),
+            "{plain:?}"
+        );
+        seat.provider_error = Some("timeout".into());
+        let lines = render_account_cards(std::slice::from_ref(&seat), 40);
+        assert!(
+            lines.contains(&"│ provider error: timeout              │".to_string()),
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert!(cell_width(line) <= 40, "{line:?}");
         }
     }
 

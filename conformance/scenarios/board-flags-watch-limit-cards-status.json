@@ -1,6 +1,6 @@
 {
   "id": "board-flags-watch-limit-cards-status",
-  "description": "`--status` (repeatable column filter) narrows the rendered columns to the named ones; `--limit N` truncates a column's cards and appends a `+N more` footer line past the cutoff; `--cards-per-row` is accepted and does not change which cards appear, only how they are packed; `--watch` resolves one render (one `agent list` call, same as a plain board read) before it ever tries to enter raw mode, then fails fast off a real terminal rather than hanging (`mv_board::watch::run`'s `enable_raw_mode`, exercised without a controlling tty by this harness).",
+  "description": "`--status` (repeatable column filter) narrows the rendered columns to the named ones; `--limit N` truncates a column's cards and appends a `+N more` footer line past the cutoff; `--cards-per-row 1` does not change which cards appear, only how they are packed (one full-width card per row instead of the default side-by-side pair); `--watch` resolves one render (one `agent list` call, same as a plain board read) before it ever tries to enter raw mode, then fails fast off a real terminal rather than hanging (`mv_board::watch::run`'s `enable_raw_mode`, exercised without a controlling tty by this harness).",
   "projects": {
     "sandbox": {
       "git": true,
@@ -37,7 +37,8 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": ["┌─ BACKLOG", "fix the thing", "second thing"]
+        "stdout_contains": ["┌─ BACKLOG ─", "\n│ │ fix the thing                     │ │ second thing                      │  │\n"],
+        "stdout_not_contains": ["┌─ BLOCKED", "which account should we use?", "+1 more"]
       }
     },
     {
@@ -48,7 +49,8 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": ["┌─ BLOCKED", "which account should we use?"]
+        "stdout_contains": ["┌─ BLOCKED ─", "\n│ │ which account should we use?      │                                        │\n"],
+        "stdout_not_contains": ["┌─ BACKLOG", "fix the thing", "second thing"]
       }
     },
     {
@@ -59,7 +61,8 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": ["┌─ BACKLOG", "+1 more"]
+        "stdout_contains": ["┌─ BACKLOG ─", "\n│ │ fix the thing                     │                                        │\n", "\n│ +1 more                                                                      │\n"],
+        "stdout_not_contains": ["second thing", "┌─ BLOCKED", "which account should we use?"]
       }
     },
     {
@@ -70,7 +73,8 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": ["┌─ BACKLOG", "fix the thing", "second thing"]
+        "stdout_contains": ["┌─ BACKLOG ─", "\n│ │ fix the thing                                                            │ │\n", "\n│ │ second thing                                                             │ │\n"],
+        "stdout_not_contains": ["fix the thing                     │ │ second thing", "┌─ BLOCKED", "which account should we use?", "+1 more"]
       }
     },
     {

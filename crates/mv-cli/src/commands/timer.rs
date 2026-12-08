@@ -41,6 +41,19 @@
 //! ([`backup_verdict`]); the home Nexus seed runs its backup
 //! `sweep --tick` only on `needed`, so a healthy timer is never doubled.
 //!
+//! `install --status-interval-seconds N` (status feed slice 4,
+//! `docs/proposals/status-feed.md` §6) adds a second unit beside it that
+//! runs `<binary> status --write --trigger timer --interval-seconds N` every
+//! `N` seconds (the snapshot's `producer.interval_s`):
+//! `multiverse.status-write.plist`, or `multiverse-status-write.{service,timer}`.
+//! It carries the same environment (never `MULTIVERSE_READ_ONLY`; its
+//! systemd service also unsets one inherited from the user manager), logs to
+//! `<state dir>/status-write.log`, and shares every guarantee below.
+//! Without the flag `install` writes and loads exactly what it did before
+//! and leaves an installed status job alone; `uninstall` removes both
+//! units, and `status` reports both, the status job before the final
+//! verdict line.
+//!
 //! Opt-in only: nothing installs this automatically, `--dry-run` prints the
 //! files and commands and writes nothing, and `uninstall` removes exactly
 //! the files `install` wrote (each carries [`MARKER`]; a same-named file
@@ -71,6 +84,15 @@ pub(crate) const SYSTEMD_UNIT: &str = "multiverse-sweep-tick";
 /// The log file, directly under the fleet state directory (launchd and
 /// systemd both create the file, neither creates a missing directory).
 pub(crate) const LOG_NAME: &str = "sweep-tick.log";
+
+/// The opt-in status job's launchd label.
+pub(crate) const STATUS_LAUNCHD_LABEL: &str = "multiverse.status-write";
+
+/// The opt-in status job's systemd unit stem.
+pub(crate) const STATUS_SYSTEMD_UNIT: &str = "multiverse-status-write";
+
+/// The opt-in status job's log, beside [`LOG_NAME`].
+pub(crate) const STATUS_LOG_NAME: &str = "status-write.log";
 
 /// Written into every file `install` writes; `uninstall` removes only a
 /// file that carries it.
@@ -107,6 +129,60 @@ pub(crate) const BACKUP_MARGIN_MINUTES: u64 = 15;
 pub(crate) enum Platform {
     MacOs,
     Linux,
+}
+
+/// Which job a unit runs: the sweep tick `install` always writes, or the
+/// status snapshot writer `--status-interval-seconds` adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Job {
+    SweepTick,
+    StatusWrite,
+}
+
+impl Job {
+    /// Both jobs, in the order `install`, `uninstall` and `status` visit them.
+    const ALL: [Self; 2] = [Self::SweepTick, Self::StatusWrite];
+
+    fn launchd_label(self) -> &'static str {
+        match self {
+            Self::SweepTick => LAUNCHD_LABEL,
+            Self::StatusWrite => STATUS_LAUNCHD_LABEL,
+        }
+    }
+
+    fn systemd_unit(self) -> &'static str {
+        match self {
+            Self::SweepTick => SYSTEMD_UNIT,
+            Self::StatusWrite => STATUS_SYSTEMD_UNIT,
+        }
+    }
+
+    fn log_name(self) -> &'static str {
+        match self {
+            Self::SweepTick => LOG_NAME,
+            Self::StatusWrite => STATUS_LOG_NAME,
+        }
+    }
+
+    /// The words after the program.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::SweepTick => &["sweep", "--tick"],
+            Self::StatusWrite => &["status", "--write", "--trigger", "timer"],
+        }
+    }
+
+    /// The words the installed job runs: [`Self::args`], plus the status
+    /// job's own `--interval-seconds`, so its snapshot records
+    /// `producer.interval_s`.
+    fn command_args(self, interval_seconds: u64) -> Vec<String> {
+        let mut words: Vec<String> = self.args().iter().map(|w| (*w).to_owned()).collect();
+        if self == Self::StatusWrite {
+            words.push("--interval-seconds".to_owned());
+            words.push(interval_seconds.to_string());
+        }
+        words
+    }
 }
 
 /// Everything this command reads from the process, gathered once by
@@ -180,14 +256,22 @@ impl Host {
     }
 
     fn log_path(&self) -> PathBuf {
-        self.state_dir.join(LOG_NAME)
+        self.job_log_path(Job::SweepTick)
+    }
+
+    fn job_log_path(&self, job: Job) -> PathBuf {
+        self.state_dir.join(job.log_name())
     }
 
     fn plist_path(&self) -> PathBuf {
+        self.job_plist_path(Job::SweepTick)
+    }
+
+    fn job_plist_path(&self, job: Job) -> PathBuf {
         self.home
             .join("Library")
             .join("LaunchAgents")
-            .join(format!("{LAUNCHD_LABEL}.plist"))
+            .join(format!("{}.plist", job.launchd_label()))
     }
 
     fn unit_dir(&self) -> PathBuf {
@@ -199,14 +283,25 @@ impl Host {
     }
 
     fn service_path(&self) -> PathBuf {
-        self.unit_dir().join(format!("{SYSTEMD_UNIT}.service"))
+        self.job_service_path(Job::SweepTick)
     }
 
     fn timer_path(&self) -> PathBuf {
-        self.unit_dir().join(format!("{SYSTEMD_UNIT}.timer"))
+        self.job_timer_path(Job::SweepTick)
     }
 
-    /// The job's environment, in a fixed order.
+    fn job_service_path(&self, job: Job) -> PathBuf {
+        self.unit_dir()
+            .join(format!("{}.service", job.systemd_unit()))
+    }
+
+    fn job_timer_path(&self, job: Job) -> PathBuf {
+        self.unit_dir()
+            .join(format!("{}.timer", job.systemd_unit()))
+    }
+
+    /// The job's environment, in a fixed order; the same for both jobs, and
+    /// never `MULTIVERSE_READ_ONLY`.
     fn job_env(&self) -> Vec<(&'static str, String)> {
         let mut env = vec![
             ("MULTIVERSE_CONFIG", self.config.display().to_string()),
@@ -219,10 +314,10 @@ impl Host {
         env
     }
 
-    /// The program and `sweep --tick`, as argv.
-    fn job_argv(&self) -> Vec<String> {
+    /// The program and the job's words ([`Job::command_args`]), as argv.
+    fn job_argv(&self, job: Job, interval_seconds: u64) -> Vec<String> {
         let mut words = self.program.clone();
-        words.extend(["sweep".to_owned(), "--tick".to_owned()]);
+        words.extend(job.command_args(interval_seconds));
         words
     }
 }
@@ -412,8 +507,9 @@ fn systemd_quote(text: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// The LaunchAgent plist `install` writes on macOS.
-pub(crate) fn render_plist(host: &Host, interval_minutes: u32) -> String {
+/// The LaunchAgent plist `install` writes on macOS for `job`, run every
+/// `interval_seconds`.
+pub(crate) fn render_job_plist(host: &Host, job: Job, interval_seconds: u64) -> String {
     let mut text = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -422,10 +518,11 @@ pub(crate) fn render_plist(host: &Host, interval_minutes: u32) -> String {
     text.push_str(&format!("<!-- {} -->\n", xml_escape(MARKER)));
     text.push_str("<plist version=\"1.0\">\n<dict>\n");
     text.push_str(&format!(
-        "\t<key>Label</key>\n\t<string>{LAUNCHD_LABEL}</string>\n"
+        "\t<key>Label</key>\n\t<string>{}</string>\n",
+        job.launchd_label()
     ));
     text.push_str("\t<key>ProgramArguments</key>\n\t<array>\n");
-    for word in host.job_argv() {
+    for word in host.job_argv(job, interval_seconds) {
         text.push_str(&format!("\t\t<string>{}</string>\n", xml_escape(&word)));
     }
     text.push_str("\t</array>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n");
@@ -437,11 +534,10 @@ pub(crate) fn render_plist(host: &Host, interval_minutes: u32) -> String {
     }
     text.push_str("\t</dict>\n");
     text.push_str(&format!(
-        "\t<key>StartInterval</key>\n\t<integer>{}</integer>\n",
-        u64::from(interval_minutes) * 60
+        "\t<key>StartInterval</key>\n\t<integer>{interval_seconds}</integer>\n"
     ));
     text.push_str("\t<key>RunAtLoad</key>\n\t<false/>\n");
-    let log = xml_escape(&host.log_path().display().to_string());
+    let log = xml_escape(&host.job_log_path(job).display().to_string());
     text.push_str(&format!(
         "\t<key>StandardOutPath</key>\n\t<string>{log}</string>\n\
          \t<key>StandardErrorPath</key>\n\t<string>{log}</string>\n"
@@ -450,12 +546,20 @@ pub(crate) fn render_plist(host: &Host, interval_minutes: u32) -> String {
     text
 }
 
-/// The oneshot service `install` writes on Linux.
-pub(crate) fn render_service(host: &Host) -> String {
-    let mut text = format!(
-        "# {MARKER}\n[Unit]\nDescription=Multiverse sweep --tick (quota park clock)\n\n\
-         [Service]\nType=oneshot\n"
-    );
+/// The oneshot service `install` writes on Linux for `job`, run every
+/// `interval_seconds`. The status job's also drops a
+/// `MULTIVERSE_READ_ONLY` the user manager's environment would hand it: a
+/// read-only `status --write` would be a status job that never writes.
+pub(crate) fn render_job_service(host: &Host, job: Job, interval_seconds: u64) -> String {
+    let description = match job {
+        Job::SweepTick => "Multiverse sweep --tick (quota park clock)",
+        Job::StatusWrite => "Multiverse status --write (status feed snapshot)",
+    };
+    let mut text =
+        format!("# {MARKER}\n[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\n");
+    if job == Job::StatusWrite {
+        text.push_str("UnsetEnvironment=MULTIVERSE_READ_ONLY\n");
+    }
     for (key, value) in host.job_env() {
         text.push_str(&format!(
             "Environment={}\n",
@@ -463,8 +567,16 @@ pub(crate) fn render_service(host: &Host) -> String {
         ));
     }
     let exec: Vec<String> = host.program.iter().map(|w| systemd_quote(w)).collect();
-    text.push_str(&format!("ExecStart={} sweep --tick\n", exec.join(" ")));
-    let log = host.log_path().display().to_string().replace('%', "%%");
+    text.push_str(&format!(
+        "ExecStart={} {}\n",
+        exec.join(" "),
+        job.command_args(interval_seconds).join(" ")
+    ));
+    let log = host
+        .job_log_path(job)
+        .display()
+        .to_string()
+        .replace('%', "%%");
     text.push_str(&format!(
         "StandardOutput=append:{log}\nStandardError=append:{log}\n"
     ));
@@ -481,10 +593,45 @@ pub(crate) fn render_timer(interval_minutes: u32) -> String {
     )
 }
 
+/// The status job's timer, in seconds. `AccuracySec=1s`, because systemd's
+/// default one-minute accuracy would coalesce a sub-minute interval.
+pub(crate) fn render_status_timer(interval_seconds: u32) -> String {
+    format!(
+        "# {MARKER}\n[Unit]\nDescription=Run multiverse status --write every {interval_seconds} seconds\n\n\
+         [Timer]\nOnActiveSec={interval_seconds}s\nOnUnitActiveSec={interval_seconds}s\n\
+         AccuracySec=1s\nUnit={STATUS_SYSTEMD_UNIT}.service\n\n[Install]\nWantedBy=timers.target\n"
+    )
+}
+
+/// A job's timer unit: minutes for the sweep tick, seconds for the status
+/// job.
+fn render_job_timer(job: Job, interval: u32) -> String {
+    match job {
+        Job::SweepTick => render_timer(interval),
+        Job::StatusWrite => render_status_timer(interval),
+    }
+}
+
 /// The crontab line printed when `systemd --user` is unavailable. Cron can
 /// only express an interval that divides an hour, or whole hours that
 /// divide a day.
 pub(crate) fn crontab_line(host: &Host, interval_minutes: u32) -> Result<String, Failure> {
+    job_crontab_line(host, Job::SweepTick, interval_minutes)
+}
+
+/// The status job's crontab line: cron's resolution is a minute, so only a
+/// whole number of minutes that cron can schedule.
+pub(crate) fn status_crontab_line(host: &Host, interval_seconds: u32) -> Result<String, Failure> {
+    if !interval_seconds.is_multiple_of(60) {
+        return Err(Failure::Operation(format!(
+            "timer: cron cannot run the status job every {interval_seconds} seconds; choose a \
+             multiple of 60, or install where systemd --user is available"
+        )));
+    }
+    job_crontab_line(host, Job::StatusWrite, interval_seconds / 60)
+}
+
+fn job_crontab_line(host: &Host, job: Job, interval_minutes: u32) -> Result<String, Failure> {
     let schedule = if interval_minutes < 60 && 60u32.is_multiple_of(interval_minutes) {
         if interval_minutes == 1 {
             "* * * * *".to_owned()
@@ -512,8 +659,9 @@ pub(crate) fn crontab_line(host: &Host, interval_minutes: u32) -> Result<String,
         line.push_str(&format!(" {}", cron(word)));
     }
     line.push_str(&format!(
-        " sweep --tick >> {} 2>&1",
-        cron(&host.log_path().display().to_string())
+        " {} >> {} 2>&1",
+        job.command_args(u64::from(interval_minutes) * 60).join(" "),
+        cron(&host.job_log_path(job).display().to_string())
     ));
     Ok(line)
 }
@@ -699,12 +847,14 @@ pub(crate) fn run_with(
             let interval = *sub
                 .get_one::<u32>("interval-minutes")
                 .expect("clap supplies a default interval");
+            let status_seconds = sub.get_one::<u32>("status-interval-seconds").copied();
             if !dry_run {
                 refuse_read_only(host, "install")?;
             }
+            let jobs = install_jobs(interval, status_seconds);
             match host.platform {
-                Platform::MacOs => install_launchd(host, runner, out, interval, dry_run),
-                Platform::Linux => install_systemd(host, runner, out, interval, dry_run),
+                Platform::MacOs => install_launchd(host, runner, out, &jobs, dry_run),
+                Platform::Linux => install_systemd(host, runner, out, &jobs, dry_run),
             }
         }
         "uninstall" => {
@@ -723,6 +873,13 @@ pub(crate) fn run_with(
             };
             let last = last_run_time(host);
             out.push_str(&format!("last run: {}\n", last_run(host, last)));
+            // The status job reports before the verdict, which stays last:
+            // the home Nexus seed keys on that one line.
+            match host.platform {
+                Platform::MacOs => status_job_launchd(host, runner, out)?,
+                Platform::Linux => status_job_systemd(host, runner, out),
+            }
+            out.push_str(&format!("status snapshot: {}\n", snapshot_written(host)));
             out.push_str(&format!(
                 "backup tick: {}\n",
                 backup_verdict(state, last, SystemTime::now())
@@ -745,84 +902,203 @@ fn print_plan(out: &mut String, files: &[(PathBuf, String)], commands: &[Vec<Str
     }
 }
 
+/// The jobs `install` writes, each with its interval in the unit its
+/// scheduler file takes: minutes for the sweep tick, seconds for the status
+/// job. The sweep tick always; the status job only when asked.
+fn install_jobs(interval_minutes: u32, status_seconds: Option<u32>) -> Vec<(Job, u32)> {
+    let mut jobs = vec![(Job::SweepTick, interval_minutes)];
+    jobs.extend(status_seconds.map(|seconds| (Job::StatusWrite, seconds)));
+    jobs
+}
+
+/// `every 30m` for the sweep tick, `every 45s` for the status job.
+fn every(job: Job, interval: u32) -> String {
+    match job {
+        Job::SweepTick => format!("every {interval}m"),
+        Job::StatusWrite => format!("every {interval}s"),
+    }
+}
+
+fn plist_seconds(job: Job, interval: u32) -> u64 {
+    match job {
+        Job::SweepTick => u64::from(interval) * 60,
+        Job::StatusWrite => u64::from(interval),
+    }
+}
+
 fn install_launchd(
     host: &Host,
     runner: &mut impl Runner,
     out: &mut String,
-    interval: u32,
+    jobs: &[(Job, u32)],
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let path = host.plist_path();
-    refuse_foreign(std::slice::from_ref(&path))?;
+    let paths: Vec<PathBuf> = jobs
+        .iter()
+        .map(|(job, _)| host.job_plist_path(*job))
+        .collect();
+    refuse_foreign(&paths)?;
     let domain = launchd_domain(runner)?;
-    let replacing = path.exists();
-    let bootout = argv(&["launchctl", "bootout", &format!("{domain}/{LAUNCHD_LABEL}")]);
-    let bootstrap = vec![
-        "launchctl".to_owned(),
-        "bootstrap".to_owned(),
-        domain,
-        path.display().to_string(),
-    ];
-    let files = [(path.clone(), render_plist(host, interval))];
+    let mut files = Vec::new();
+    let mut steps = Vec::new();
+    for ((job, interval), path) in jobs.iter().zip(&paths) {
+        let replacing = path.exists();
+        let bootout = argv(&[
+            "launchctl",
+            "bootout",
+            &format!("{domain}/{}", job.launchd_label()),
+        ]);
+        let bootstrap = vec![
+            "launchctl".to_owned(),
+            "bootstrap".to_owned(),
+            domain.clone(),
+            path.display().to_string(),
+        ];
+        files.push((
+            path.clone(),
+            render_job_plist(host, *job, plist_seconds(*job, *interval)),
+        ));
+        steps.push((replacing.then_some(bootout), bootstrap));
+    }
     if dry_run {
-        let mut commands = Vec::new();
-        if replacing {
-            commands.push(bootout);
-        }
-        commands.push(bootstrap);
+        let commands: Vec<Vec<String>> = steps
+            .into_iter()
+            .flat_map(|(bootout, bootstrap)| bootout.into_iter().chain([bootstrap]))
+            .collect();
         print_plan(out, &files, &commands);
         return Ok(());
     }
-    if replacing {
-        // An already-loaded agent must be booted out before it can be
-        // bootstrapped again; a not-loaded one just fails here, harmlessly.
-        let _ = runner.run(&bootout);
+    // Reported only once every job is loaded, so a failure part-way prints
+    // the rollback rather than an install it undid.
+    let mut installed = Vec::new();
+    let mut lines = String::new();
+    for (((job, interval), (path, contents)), (bootout, bootstrap)) in
+        jobs.iter().zip(&files).zip(&steps)
+    {
+        if let Some(bootout) = bootout {
+            // An already-loaded agent must be booted out before it can be
+            // bootstrapped again; a not-loaded one just fails here, harmlessly.
+            let _ = runner.run(bootout);
+        }
+        let loaded = write_file(path, contents).and_then(|()| must_run(runner, bootstrap));
+        if let Err(error) = loaded {
+            // A plist left in LaunchAgents would load at the next login, so
+            // this job's file goes, and so does every job this run loaded.
+            if carries_marker(path) {
+                remove_file(path)?;
+            }
+            rollback_launchd(runner, out, &domain, &installed)
+                .map_err(|cleanup| Failure::Operation(format!("{error}\n{cleanup}")))?;
+            return Err(error);
+        }
+        installed.push((*job, path.clone()));
+        lines.push_str(&format!(
+            "timer: installed {} at {}\n\
+             runs {} {} {}; log {}\n",
+            job.launchd_label(),
+            path.display(),
+            shown(&host.program),
+            job.args().join(" "),
+            every(*job, *interval),
+            host.job_log_path(*job).display()
+        ));
     }
-    write_file(&path, &files[0].1)?;
-    if let Err(error) = must_run(runner, &bootstrap) {
-        // A plist left in LaunchAgents would load at the next login.
-        remove_file(&path)?;
-        return Err(error);
-    }
-    out.push_str(&format!(
-        "timer: installed {LAUNCHD_LABEL} at {}\n\
-         runs {} sweep --tick every {interval}m; log {}\n",
-        path.display(),
-        shown(&host.program),
-        host.log_path().display()
-    ));
+    out.push_str(&lines);
     Ok(())
+}
+
+/// Undo the jobs an `install` loaded before a later one failed: boot each
+/// out and remove its plist, only while that plist still carries the marker.
+/// A job whose bootout fails is still loaded, so its plist is kept for a
+/// later `timer uninstall`, the rest are still rolled back, and the error
+/// names every job left behind.
+fn rollback_launchd(
+    runner: &mut impl Runner,
+    out: &mut String,
+    domain: &str,
+    installed: &[(Job, PathBuf)],
+) -> Result<(), Failure> {
+    let mut left = Vec::new();
+    for (job, path) in installed {
+        let bootout = argv(&[
+            "launchctl",
+            "bootout",
+            &format!("{domain}/{}", job.launchd_label()),
+        ]);
+        if let Err(error) = must_run(runner, &bootout) {
+            left.push(format!(
+                "{} is still loaded; kept {} ({error})",
+                job.launchd_label(),
+                path.display()
+            ));
+            continue;
+        }
+        if carries_marker(path) {
+            remove_file(path)?;
+        }
+        out.push_str(&format!(
+            "timer: rolled back {} ({})\n",
+            job.launchd_label(),
+            path.display()
+        ));
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(Failure::Operation(format!(
+        "timer: rollback incomplete: {}; run `multiverse timer uninstall` to finish",
+        left.join("; ")
+    )))
 }
 
 fn install_systemd(
     host: &Host,
     runner: &mut impl Runner,
     out: &mut String,
-    interval: u32,
+    jobs: &[(Job, u32)],
     dry_run: bool,
 ) -> Result<(), Failure> {
     if !systemd_user_available(runner) {
-        let line = crontab_line(host, interval)?;
-        out.push_str(&format!(
-            "timer: systemd --user is not available; nothing was written.\n\
-             Add this line with `crontab -e` to run sweep --tick every {interval}m:\n{line}\n"
-        ));
+        // Every line is built before any is printed, so a status interval
+        // cron cannot express prints nothing half-done.
+        let mut lines = Vec::new();
+        for (job, interval) in jobs {
+            let line = match job {
+                Job::SweepTick => crontab_line(host, *interval)?,
+                Job::StatusWrite => status_crontab_line(host, *interval)?,
+            };
+            lines.push(format!(
+                "Add this line with `crontab -e` to run {} {}:\n{line}\n",
+                job.args().join(" "),
+                every(*job, *interval)
+            ));
+        }
+        out.push_str("timer: systemd --user is not available; nothing was written.\n");
+        for line in lines {
+            out.push_str(&line);
+        }
         return Ok(());
     }
-    let service = host.service_path();
-    let timer = host.timer_path();
-    refuse_foreign(&[service.clone(), timer.clone()])?;
-    let timer_unit = format!("{SYSTEMD_UNIT}.timer");
-    let commands = [
-        argv(&["systemctl", "--user", "daemon-reload"]),
-        argv(&["systemctl", "--user", "enable", &timer_unit]),
+    let mut files = Vec::new();
+    for (job, interval) in jobs {
+        files.push((
+            host.job_service_path(*job),
+            render_job_service(host, *job, plist_seconds(*job, *interval)),
+        ));
+        files.push((host.job_timer_path(*job), render_job_timer(*job, *interval)));
+    }
+    let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+    refuse_foreign(&paths)?;
+    let timer_units: Vec<String> = jobs
+        .iter()
+        .map(|(job, _)| format!("{}.timer", job.systemd_unit()))
+        .collect();
+    let mut commands = vec![argv(&["systemctl", "--user", "daemon-reload"])];
+    for timer_unit in &timer_units {
+        commands.push(argv(&["systemctl", "--user", "enable", timer_unit]));
         // Starts a new timer, and picks up a changed interval on a reinstall.
-        argv(&["systemctl", "--user", "restart", &timer_unit]),
-    ];
-    let files = [
-        (service.clone(), render_service(host)),
-        (timer.clone(), render_timer(interval)),
-    ];
+        commands.push(argv(&["systemctl", "--user", "restart", timer_unit]));
+    }
     if dry_run {
         print_plan(out, &files, &commands);
         return Ok(());
@@ -832,26 +1108,34 @@ fn install_systemd(
     }
     for command in &commands {
         if let Err(error) = must_run(runner, command) {
-            let _ = runner.run(&argv(&[
-                "systemctl",
-                "--user",
-                "disable",
-                "--now",
-                &timer_unit,
-            ]));
-            remove_file(&service)?;
-            remove_file(&timer)?;
+            for timer_unit in &timer_units {
+                let _ = runner.run(&argv(&[
+                    "systemctl",
+                    "--user",
+                    "disable",
+                    "--now",
+                    timer_unit,
+                ]));
+            }
+            for path in &paths {
+                remove_file(path)?;
+            }
             let _ = runner.run(&argv(&["systemctl", "--user", "daemon-reload"]));
             return Err(error);
         }
     }
-    out.push_str(&format!(
-        "timer: installed {timer_unit} and {SYSTEMD_UNIT}.service in {}\n\
-         runs {} sweep --tick every {interval}m; log {}\n",
-        host.unit_dir().display(),
-        shown(&host.program),
-        host.log_path().display()
-    ));
+    for ((job, interval), timer_unit) in jobs.iter().zip(&timer_units) {
+        out.push_str(&format!(
+            "timer: installed {timer_unit} and {}.service in {}\n\
+             runs {} {} {}; log {}\n",
+            job.systemd_unit(),
+            host.unit_dir().display(),
+            shown(&host.program),
+            job.args().join(" "),
+            every(*job, *interval),
+            host.job_log_path(*job).display()
+        ));
+    }
     Ok(())
 }
 
@@ -861,31 +1145,52 @@ fn uninstall_launchd(
     out: &mut String,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let path = host.plist_path();
-    if !path.exists() {
+    let present: Vec<(Job, PathBuf)> = Job::ALL
+        .into_iter()
+        .map(|job| (job, host.job_plist_path(job)))
+        .filter(|(_, path)| path.exists())
+        .collect();
+    if present.is_empty() {
         out.push_str(&format!(
             "timer: not installed ({} absent); nothing to remove\n",
-            path.display()
+            host.plist_path().display()
         ));
         return Ok(());
     }
-    refuse_foreign(std::slice::from_ref(&path))?;
+    // Every file is checked before any is touched, so a foreign one leaves
+    // the other job installed rather than half-removed.
+    let paths: Vec<PathBuf> = present.iter().map(|(_, path)| path.clone()).collect();
+    refuse_foreign(&paths)?;
     let domain = launchd_domain(runner)?;
-    let bootout = argv(&["launchctl", "bootout", &format!("{domain}/{LAUNCHD_LABEL}")]);
+    let bootouts: Vec<Vec<String>> = present
+        .iter()
+        .map(|(job, _)| {
+            argv(&[
+                "launchctl",
+                "bootout",
+                &format!("{domain}/{}", job.launchd_label()),
+            ])
+        })
+        .collect();
     if dry_run {
-        print_plan(out, &[], std::slice::from_ref(&bootout));
-        out.push_str(&format!("would remove {}\n", path.display()));
+        print_plan(out, &[], &bootouts);
+        for path in &paths {
+            out.push_str(&format!("would remove {}\n", path.display()));
+        }
         return Ok(());
     }
-    // Not loaded (already booted out, or a failed login load) is fine:
-    // the file is what keeps it coming back.
-    let _ = runner.run(&bootout);
-    remove_file(&path)?;
-    out.push_str(&format!(
-        "timer: removed {LAUNCHD_LABEL} ({}); kept {}\n",
-        path.display(),
-        host.log_path().display()
-    ));
+    for ((job, path), bootout) in present.iter().zip(&bootouts) {
+        // Not loaded (already booted out, or a failed login load) is fine:
+        // the file is what keeps it coming back.
+        let _ = runner.run(bootout);
+        remove_file(path)?;
+        out.push_str(&format!(
+            "timer: removed {} ({}); kept {}\n",
+            job.launchd_label(),
+            path.display(),
+            host.job_log_path(*job).display()
+        ));
+    }
     Ok(())
 }
 
@@ -895,8 +1200,9 @@ fn uninstall_systemd(
     out: &mut String,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let present: Vec<PathBuf> = [host.service_path(), host.timer_path()]
+    let present: Vec<PathBuf> = Job::ALL
         .into_iter()
+        .flat_map(|job| [host.job_service_path(job), host.job_timer_path(job)])
         .filter(|p| p.exists())
         .collect();
     if present.is_empty() {
@@ -906,26 +1212,44 @@ fn uninstall_systemd(
         ));
         if !systemd_user_available(runner) {
             out.push_str(
-                "systemd --user is not available: remove the `sweep --tick` line yourself \
-                 with `crontab -e` if you added one\n",
+                "systemd --user is not available: remove the `sweep --tick` and \
+                 `status --write` lines yourself with `crontab -e` if you added them\n",
             );
         }
         return Ok(());
     }
     refuse_foreign(&present)?;
-    let timer_unit = format!("{SYSTEMD_UNIT}.timer");
-    let disable = argv(&["systemctl", "--user", "disable", "--now", &timer_unit]);
+    let disables: Vec<Vec<String>> = Job::ALL
+        .into_iter()
+        .filter(|job| {
+            present.contains(&host.job_service_path(*job))
+                || present.contains(&host.job_timer_path(*job))
+        })
+        .map(|job| {
+            argv(&[
+                "systemctl",
+                "--user",
+                "disable",
+                "--now",
+                &format!("{}.timer", job.systemd_unit()),
+            ])
+        })
+        .collect();
     let reload = argv(&["systemctl", "--user", "daemon-reload"]);
     if dry_run {
         out.push_str("timer: dry run; nothing removed, nothing unloaded\n");
-        out.push_str(&format!("would run: {}\n", shown(&disable)));
+        for disable in &disables {
+            out.push_str(&format!("would run: {}\n", shown(disable)));
+        }
         for path in &present {
             out.push_str(&format!("would remove {}\n", path.display()));
         }
         out.push_str(&format!("would run: {}\n", shown(&reload)));
         return Ok(());
     }
-    let _ = runner.run(&disable);
+    for disable in &disables {
+        let _ = runner.run(disable);
+    }
     for path in &present {
         remove_file(path)?;
     }
@@ -939,9 +1263,14 @@ fn uninstall_systemd(
 
 /// `StartInterval` back out of an installed plist, in minutes.
 fn plist_interval_minutes(text: &str) -> Option<u64> {
+    plist_interval_seconds(text).map(|seconds| seconds / 60)
+}
+
+/// `StartInterval` back out of an installed plist, in seconds.
+fn plist_interval_seconds(text: &str) -> Option<u64> {
     let after = text.split_once("<key>StartInterval</key>")?.1;
     let value = after.split_once("<integer>")?.1.split_once("</integer>")?.0;
-    value.trim().parse::<u64>().ok().map(|seconds| seconds / 60)
+    value.trim().parse::<u64>().ok()
 }
 
 /// `OnUnitActiveSec=<n>min` back out of an installed timer unit.
@@ -1030,6 +1359,96 @@ fn status_systemd(host: &Host, runner: &mut impl Runner, out: &mut String) -> Ti
     ));
     state.loaded = Some(active);
     state
+}
+
+/// `OnUnitActiveSec=<n>s` back out of the status job's timer unit.
+fn timer_interval_seconds(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("OnUnitActiveSec="))?
+        .strip_suffix('s')?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The status snapshot's mtime. Not the status job's own last run: event
+/// hooks and `sweep --tick` write the same file, and a standalone
+/// `status --write` prints nothing to the job's log.
+fn snapshot_written(host: &Host) -> String {
+    let path = host.state_dir.join("status").join("status.json");
+    match fs::metadata(&path).and_then(|m| m.modified()) {
+        Ok(modified) => format!(
+            "{} ({})",
+            mv_core::time::format_seconds_utc(modified.into()),
+            path.display()
+        ),
+        Err(_) => format!("never written (no {})", path.display()),
+    }
+}
+
+fn status_job_launchd(
+    host: &Host,
+    runner: &mut impl Runner,
+    out: &mut String,
+) -> Result<(), Failure> {
+    let path = host.job_plist_path(Job::StatusWrite);
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let every = plist_interval_seconds(&text)
+                .map(|s| format!(", every {s}s"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "status job: installed at {}{every}\n",
+                path.display()
+            ));
+        }
+        Err(_) => out.push_str(&format!(
+            "status job: not installed ({} absent)\n",
+            path.display()
+        )),
+    }
+    let target = format!("{}/{STATUS_LAUNCHD_LABEL}", launchd_domain(runner)?);
+    let loaded = runner
+        .run(&argv(&["launchctl", "print", &target]))
+        .is_ok_and(|o| o.success);
+    out.push_str(&format!(
+        "status job loaded: {} ({target})\n",
+        if loaded { "yes" } else { "no" }
+    ));
+    Ok(())
+}
+
+fn status_job_systemd(host: &Host, runner: &mut impl Runner, out: &mut String) {
+    let service = host.job_service_path(Job::StatusWrite);
+    let timer = host.job_timer_path(Job::StatusWrite);
+    if service.exists() && timer.exists() {
+        let every = fs::read_to_string(&timer)
+            .ok()
+            .and_then(|text| timer_interval_seconds(&text))
+            .map(|s| format!(", every {s}s"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "status job: installed in {}{every}\n",
+            host.unit_dir().display()
+        ));
+    } else {
+        out.push_str(&format!(
+            "status job: not installed (no {STATUS_SYSTEMD_UNIT} units in {})\n",
+            host.unit_dir().display()
+        ));
+    }
+    if !systemd_user_available(runner) {
+        out.push_str("status job loaded: unknown (systemd --user is not available)\n");
+        return;
+    }
+    let timer_unit = format!("{STATUS_SYSTEMD_UNIT}.timer");
+    let active = runner
+        .run(&argv(&["systemctl", "--user", "is-active", &timer_unit]))
+        .is_ok_and(|o| o.success);
+    out.push_str(&format!(
+        "status job loaded: {} ({timer_unit})\n",
+        if active { "yes" } else { "no" }
+    ));
 }
 
 #[cfg(test)]
@@ -1354,6 +1773,81 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_rollback_bootout_keeps_the_sweep_tick_plist_and_says_so() {
+        let f = fixture(Platform::MacOs);
+        let status = f.host.job_plist_path(Job::StatusWrite);
+        let mut runner = FakeRunner::default()
+            .failing(&[
+                "launchctl",
+                "bootstrap",
+                "gui/501",
+                &status.display().to_string(),
+            ])
+            .failing(&["launchctl", "bootout", "gui/501/multiverse.sweep-tick"]);
+        let (result, out) = exec(
+            &f.host,
+            &mut runner,
+            &["install", "--status-interval-seconds", "45"],
+        );
+        let err = result.unwrap_err().to_string();
+        // Still loaded, so its plist stays for a later `timer uninstall`.
+        assert!(carries_marker(&f.host.plist_path()));
+        assert!(!status.exists());
+        assert!(
+            err.contains(&format!(
+                "multiverse.sweep-tick is still loaded; kept {}",
+                f.host.plist_path().display()
+            )),
+            "{err}"
+        );
+        assert!(!out.contains("rolled back"), "{out}");
+        assert!(!out.contains("installed"), "{out}");
+    }
+
+    #[test]
+    fn a_failed_status_job_bootstrap_rolls_back_the_sweep_tick_too() {
+        let f = fixture(Platform::MacOs);
+        let status = f.host.job_plist_path(Job::StatusWrite);
+        let mut runner = FakeRunner::default().failing(&[
+            "launchctl",
+            "bootstrap",
+            "gui/501",
+            &status.display().to_string(),
+        ]);
+        let (result, out) = exec(
+            &f.host,
+            &mut runner,
+            &["install", "--status-interval-seconds", "45"],
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), 1);
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(!f.host.plist_path().exists());
+        assert!(!status.exists());
+        let verbs: Vec<String> = runner
+            .mutating_calls()
+            .iter()
+            .map(|c| c[1..].join(" "))
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                format!("bootstrap gui/501 {}", f.host.plist_path().display()),
+                format!("bootstrap gui/501 {}", status.display()),
+                "bootout gui/501/multiverse.sweep-tick".to_owned(),
+            ]
+        );
+        assert!(!out.contains("installed"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "timer: rolled back multiverse.sweep-tick ({})",
+                f.host.plist_path().display()
+            )),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn reinstalling_boots_out_the_loaded_agent_first() {
         let f = fixture(Platform::MacOs);
         exec(&f.host, &mut FakeRunner::default(), &["install"])
@@ -1566,9 +2060,9 @@ mod tests {
     fn hostile_paths_are_escaped_for_each_format() {
         let mut f = fixture(Platform::MacOs);
         f.host.program = vec!["/a&b/<bin>/multi'verse%".into()];
-        let plist = render_plist(&f.host, 60);
+        let plist = render_job_plist(&f.host, Job::SweepTick, 3600);
         assert!(plist.contains("<string>/a&amp;b/&lt;bin&gt;/multi'verse%</string>"));
-        let service = render_service(&f.host);
+        let service = render_job_service(&f.host, Job::SweepTick, 3600);
         assert!(service.contains("ExecStart=\"/a&b/<bin>/multi'verse%%\" sweep --tick"));
         let line = crontab_line(&f.host, 60).unwrap();
         assert!(
@@ -1599,13 +2093,13 @@ mod tests {
         let mut f = fixture(Platform::MacOs);
         f.host.program = program;
         let target = target.display().to_string();
-        let plist = render_plist(&f.host, 60);
+        let plist = render_job_plist(&f.host, Job::SweepTick, 3600);
         assert!(
             plist.contains(&format!("<string>{link}</string>")),
             "{plist}"
         );
         assert!(!plist.contains(&target), "{plist}");
-        let service = render_service(&f.host);
+        let service = render_job_service(&f.host, Job::SweepTick, 3600);
         assert!(
             service.contains(&format!("ExecStart=\"{link}\" sweep --tick")),
             "{service}"
@@ -1625,12 +2119,12 @@ mod tests {
 
         let mut f = fixture(Platform::Linux);
         f.host.program = program;
-        let service = render_service(&f.host);
+        let service = render_job_service(&f.host, Job::SweepTick, 3600);
         assert!(
             service.contains("ExecStart=\"/plug in/bin/multi'verse\" sweep --tick"),
             "{service}"
         );
-        let plist = render_plist(&f.host, 60);
+        let plist = render_job_plist(&f.host, Job::SweepTick, 3600);
         assert!(
             plist.contains("<string>/plug in/bin/multi'verse</string>\n\t\t<string>sweep</string>")
         );
@@ -1825,6 +2319,436 @@ mod tests {
             out.contains("backup tick: needed (timer not loaded)"),
             "{out}"
         );
+    }
+
+    /// Status feed slice 4: the status job's plist, or its service and timer.
+    fn status_paths(host: &Host) -> Vec<PathBuf> {
+        match host.platform {
+            Platform::MacOs => vec![host.job_plist_path(Job::StatusWrite)],
+            Platform::Linux => vec![
+                host.job_service_path(Job::StatusWrite),
+                host.job_timer_path(Job::StatusWrite),
+            ],
+        }
+    }
+
+    #[test]
+    fn dry_run_with_the_status_flag_prints_both_units_and_writes_nothing() {
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let f = fixture(platform);
+            let mut runner = FakeRunner::default();
+            let (result, out) = exec(
+                &f.host,
+                &mut runner,
+                &["install", "--status-interval-seconds", "30", "--dry-run"],
+            );
+            result.unwrap();
+            assert!(files_under(&f.host.home).is_empty(), "{platform:?}");
+            assert!(files_under(&f.host.state_dir).is_empty(), "{platform:?}");
+            assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+            assert_eq!(out.matches("nothing written").count(), 1, "{out}");
+            let status_log = f.host.state_dir.join("status-write.log");
+            match platform {
+                Platform::MacOs => {
+                    for path in [f.host.plist_path(), f.host.job_plist_path(Job::StatusWrite)] {
+                        assert!(out.contains(&format!("would write {}", path.display())));
+                    }
+                    assert!(out.contains("<integer>3600</integer>"), "{out}");
+                    assert!(out.contains(
+                        "\t\t<string>status</string>\n\t\t<string>--write</string>\n\
+                         \t\t<string>--trigger</string>\n\t\t<string>timer</string>\n"
+                    ));
+                    assert!(out.contains("<integer>30</integer>"), "{out}");
+                    assert!(out.contains(&format!("<string>{}</string>", status_log.display())));
+                    for label in ["multiverse.sweep-tick", "multiverse.status-write"] {
+                        assert!(
+                            out.contains(&format!(
+                                "would run: launchctl bootstrap gui/501 {}",
+                                shell_quote(
+                                    &f.host
+                                        .home
+                                        .join(format!("Library/LaunchAgents/{label}.plist"))
+                                        .display()
+                                        .to_string()
+                                )
+                            )),
+                            "{label}: {out}"
+                        );
+                    }
+                }
+                Platform::Linux => {
+                    for path in [
+                        f.host.service_path(),
+                        f.host.timer_path(),
+                        f.host.job_service_path(Job::StatusWrite),
+                        f.host.job_timer_path(Job::StatusWrite),
+                    ] {
+                        assert!(out.contains(&format!("would write {}", path.display())));
+                    }
+                    assert!(out.contains("OnUnitActiveSec=60min"), "{out}");
+                    assert!(
+                        out.contains("OnActiveSec=30s\nOnUnitActiveSec=30s\nAccuracySec=1s\n"),
+                        "{out}"
+                    );
+                    assert!(
+                        out.contains(&format!(
+                            "ExecStart=\"{}\" status --write --trigger timer --interval-seconds 30\n",
+                            f.host.program[0]
+                        )),
+                        "{out}"
+                    );
+                    for unit in [
+                        "multiverse-sweep-tick.timer",
+                        "multiverse-status-write.timer",
+                    ] {
+                        for verb in ["enable", "restart"] {
+                            assert!(
+                                out.contains(&format!("would run: systemctl --user {verb} {unit}")),
+                                "{unit}: {out}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_status_flag_install_writes_and_loads_only_the_sweep_tick() {
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let f = fixture(platform);
+            let (_, dry) = exec(
+                &f.host,
+                &mut FakeRunner::default(),
+                &["install", "--dry-run"],
+            );
+            assert!(!dry.contains("status"), "{dry}");
+            let mut runner = FakeRunner::default();
+            let (result, out) = exec(&f.host, &mut runner, &["install"]);
+            result.unwrap();
+            assert!(!out.contains("status"), "{out}");
+            for path in status_paths(&f.host) {
+                assert!(!path.exists(), "{}", path.display());
+            }
+            assert!(
+                !runner
+                    .calls
+                    .iter()
+                    .flatten()
+                    .any(|word| word.contains("status-write")),
+                "{:?}",
+                runner.calls
+            );
+        }
+    }
+
+    #[test]
+    fn install_with_the_status_flag_writes_and_loads_both_units() {
+        let f = fixture(Platform::MacOs);
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(
+            &f.host,
+            &mut runner,
+            &["install", "--status-interval-seconds", "45"],
+        );
+        result.unwrap();
+        let path = f.host.job_plist_path(Job::StatusWrite);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(MARKER), "{text}");
+        assert!(text.contains("<key>Label</key>\n\t<string>multiverse.status-write</string>"));
+        assert!(text.contains("<key>StartInterval</key>\n\t<integer>45</integer>"));
+        assert!(text.contains(&format!(
+            "<key>MULTIVERSE_STATE_DIR</key>\n\t\t<string>{}</string>",
+            f.host.state_dir.display()
+        )));
+        for target in [f.host.plist_path(), path] {
+            assert!(runner.ran(&[
+                "launchctl",
+                "bootstrap",
+                "gui/501",
+                &target.display().to_string()
+            ]));
+        }
+        assert!(
+            out.contains("status --write --trigger timer every 45s"),
+            "{out}"
+        );
+        assert!(out.contains("sweep --tick every 60m"), "{out}");
+    }
+
+    #[test]
+    fn uninstall_removes_exactly_what_install_wrote_for_both_jobs() {
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let f = fixture(platform);
+            let before = files_under(&f.host.home);
+            exec(
+                &f.host,
+                &mut FakeRunner::default(),
+                &["install", "--status-interval-seconds", "60"],
+            )
+            .0
+            .unwrap();
+            let written = files_under(&f.host.home);
+            assert_eq!(
+                written.len(),
+                before.len() + status_paths(&f.host).len() * 2
+            );
+            // Logs the jobs produced, and a neighbour unit that is not ours.
+            fs::write(f.host.log_path(), "tick\n").unwrap();
+            fs::write(f.host.job_log_path(Job::StatusWrite), "").unwrap();
+            let neighbour = status_paths(&f.host)[0].with_file_name("multiverse-other.plist");
+            fs::write(&neighbour, "x").unwrap();
+
+            let mut runner = FakeRunner::default();
+            let (result, out) = exec(&f.host, &mut runner, &["uninstall"]);
+            result.unwrap();
+            for path in written.iter().filter(|p| !before.contains(p)) {
+                assert!(
+                    !path.exists(),
+                    "{platform:?}: {} left behind",
+                    path.display()
+                );
+            }
+            assert!(neighbour.exists());
+            assert!(f.host.log_path().exists());
+            assert!(f.host.job_log_path(Job::StatusWrite).exists());
+            match platform {
+                Platform::MacOs => {
+                    for label in ["multiverse.sweep-tick", "multiverse.status-write"] {
+                        assert!(runner.ran(&["launchctl", "bootout", &format!("gui/501/{label}")]));
+                        assert!(out.contains(&format!("removed {label}")), "{out}");
+                    }
+                }
+                Platform::Linux => {
+                    for unit in [
+                        "multiverse-sweep-tick.timer",
+                        "multiverse-status-write.timer",
+                    ] {
+                        assert!(runner.ran(&["systemctl", "--user", "disable", "--now", unit]));
+                    }
+                }
+            }
+            fs::remove_file(&neighbour).unwrap();
+            assert_eq!(files_under(&f.host.home), before, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn uninstall_removes_a_status_job_installed_without_the_sweep_files() {
+        let f = fixture(Platform::MacOs);
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--status-interval-seconds", "60"],
+        )
+        .0
+        .unwrap();
+        fs::remove_file(f.host.plist_path()).unwrap();
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut runner, &["uninstall", "--dry-run"]);
+        result.unwrap();
+        assert!(out.contains("would run: launchctl bootout gui/501/multiverse.status-write"));
+        assert!(!out.contains("multiverse.sweep-tick"), "{out}");
+        assert!(runner.mutating_calls().is_empty());
+        exec(&f.host, &mut FakeRunner::default(), &["uninstall"])
+            .0
+            .unwrap();
+        assert!(files_under(&f.host.home).is_empty());
+    }
+
+    #[test]
+    fn a_same_named_status_job_file_without_the_marker_is_never_touched() {
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let f = fixture(platform);
+            // The sweep tick is ours; the status job's file is hand-written.
+            exec(&f.host, &mut FakeRunner::default(), &["install"])
+                .0
+                .unwrap();
+            let foreign = status_paths(&f.host)[0].clone();
+            fs::write(&foreign, "hand-written").unwrap();
+            let ours = files_under(&f.host.home);
+            for words in [
+                &["install", "--status-interval-seconds", "30"][..],
+                &["uninstall"],
+            ] {
+                let mut runner = FakeRunner::default();
+                let err = exec(&f.host, &mut runner, words).0.unwrap_err();
+                assert_eq!(err.code(), 1);
+                assert!(err.to_string().contains("not written by"), "{err}");
+                assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+                assert_eq!(fs::read_to_string(&foreign).unwrap(), "hand-written");
+                // Refused before anything moved: the sweep tick is intact too.
+                assert_eq!(files_under(&f.host.home), ours, "{platform:?} {words:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_job_never_carries_multiverse_read_only() {
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let mut f = fixture(platform);
+            // Previewed from a read-only shell: the plan still has none.
+            f.host.read_only = true;
+            let (result, out) = exec(
+                &f.host,
+                &mut FakeRunner::default(),
+                &["install", "--status-interval-seconds", "60", "--dry-run"],
+            );
+            result.unwrap();
+            assert!(!out.contains("<key>MULTIVERSE_READ_ONLY</key>"), "{out}");
+            assert!(!out.contains("Environment=\"MULTIVERSE_READ_ONLY"), "{out}");
+            f.host.read_only = false;
+            exec(
+                &f.host,
+                &mut FakeRunner::default(),
+                &["install", "--status-interval-seconds", "60"],
+            )
+            .0
+            .unwrap();
+            for path in status_paths(&f.host) {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(!text.contains("<key>MULTIVERSE_READ_ONLY</key>"), "{text}");
+                assert!(
+                    !text.contains("Environment=\"MULTIVERSE_READ_ONLY"),
+                    "{text}"
+                );
+            }
+        }
+        let f = fixture(Platform::Linux);
+        // systemd hands a service its user manager's environment; the status
+        // job drops a read-only marker from it.
+        let service = render_job_service(&f.host, Job::StatusWrite, 60);
+        assert!(
+            service.contains("UnsetEnvironment=MULTIVERSE_READ_ONLY\n"),
+            "{service}"
+        );
+        assert!(!f
+            .host
+            .job_env()
+            .iter()
+            .any(|(key, _)| *key == "MULTIVERSE_READ_ONLY"));
+        let line = status_crontab_line(&f.host, 60).unwrap();
+        assert!(!line.contains("MULTIVERSE_READ_ONLY"), "{line}");
+    }
+
+    #[test]
+    fn status_reports_both_units_before_the_verdict() {
+        let f = fixture(Platform::MacOs);
+        let (_, out) = exec(&f.host, &mut FakeRunner::default(), &["status"]);
+        assert!(out.contains("status job: not installed ("), "{out}");
+        assert!(out.contains("status snapshot: never written (no "), "{out}");
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--status-interval-seconds", "45"],
+        )
+        .0
+        .unwrap();
+        fs::write(f.host.log_path(), "tick\n").unwrap();
+        fs::create_dir_all(f.host.state_dir.join("status")).unwrap();
+        fs::write(f.host.state_dir.join("status/status.json"), "{}\n").unwrap();
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut runner, &["status"]);
+        result.unwrap();
+        assert!(
+            out.contains(&format!(
+                "status job: installed at {}, every 45s\n",
+                f.host.job_plist_path(Job::StatusWrite).display()
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains("status job loaded: yes (gui/501/multiverse.status-write)"),
+            "{out}"
+        );
+        assert!(out.contains("status snapshot: "), "{out}");
+        assert!(!out.contains("never written"), "{out}");
+        assert!(runner.ran(&["launchctl", "print", "gui/501/multiverse.status-write"]));
+        assert!(runner.mutating_calls().is_empty());
+        assert!(
+            out.ends_with("backup tick: not needed (timer ran 0m ago, every 60m)\n"),
+            "{out}"
+        );
+
+        let f = fixture(Platform::Linux);
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--status-interval-seconds", "90"],
+        )
+        .0
+        .unwrap();
+        let (_, out) = exec(
+            &f.host,
+            &mut FakeRunner::default().failing(&[
+                "systemctl",
+                "--user",
+                "is-active",
+                "multiverse-status-write.timer",
+            ]),
+            &["status"],
+        );
+        assert!(out.contains("timer: installed in"), "{out}");
+        assert!(
+            out.contains("loaded: yes (multiverse-sweep-tick.timer)"),
+            "{out}"
+        );
+        assert!(out.contains(", every 90s\n"), "{out}");
+        assert!(
+            out.contains("status job loaded: no (multiverse-status-write.timer)"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("backup tick: needed (the timer has not run yet)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn linux_without_systemd_prints_both_crontab_lines_or_nothing() {
+        let f = fixture(Platform::Linux);
+        let (result, out) = exec(
+            &f.host,
+            &mut FakeRunner::default().without_systemd(),
+            &["install", "--status-interval-seconds", "120"],
+        );
+        result.unwrap();
+        assert!(files_under(&f.host.home).is_empty());
+        assert!(out.contains("sweep --tick every 60m:\n0 * * * * "), "{out}");
+        assert!(
+            out.contains(
+                "status --write --trigger timer every 120s:\n*/2 * * * * MULTIVERSE_CONFIG="
+            ),
+            "{out}"
+        );
+        assert!(out.contains(&format!(
+            " status --write --trigger timer --interval-seconds 120 >> {} 2>&1\n",
+            shell_quote(&f.host.job_log_path(Job::StatusWrite).display().to_string())
+        )));
+        // Cron's resolution is a minute: refused before anything is printed.
+        let (result, out) = exec(
+            &f.host,
+            &mut FakeRunner::default().without_systemd(),
+            &["install", "--status-interval-seconds", "30"],
+        );
+        assert!(result.unwrap_err().to_string().contains("multiple of 60"));
+        assert!(out.is_empty(), "{out}");
+    }
+
+    #[test]
+    fn the_status_interval_is_validated_by_clap() {
+        for bad in ["0", "9", "3601", "soon"] {
+            let err = crate::args::command()
+                .try_get_matches_from([
+                    "multiverse",
+                    "timer",
+                    "install",
+                    "--status-interval-seconds",
+                    bad,
+                ])
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad}");
+        }
     }
 
     #[test]

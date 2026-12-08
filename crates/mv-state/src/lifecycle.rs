@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -333,6 +333,14 @@ pub struct LaneRescueReport {
 pub struct ProjectSnapshot {
     /// Configured project identifier (unique within the manifest).
     pub name: String,
+    /// Historical names of this project (`[projects.<name>].previous_names`),
+    /// so upgrade recovery opens its append-only routing log with the same
+    /// aliases every other history reader uses. Defaults to empty, and is
+    /// omitted when empty, so manifests and recovery sidecars written before
+    /// this field existed still load and unrenamed projects stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_names: Vec<String>,
     /// Absolute path to the project root (unique within the manifest).
     pub path: String,
     /// Whether this entry is the fleet hub (at most one per manifest).
@@ -667,6 +675,15 @@ impl LifecycleManifest {
                     &format!("projects[{}].restart_notes[{idx}].annotation", project.name),
                     &note.annotation,
                 )?;
+            }
+
+            for alias in &project.previous_names {
+                if !is_valid_identifier(alias) || alias == &project.name {
+                    return Err(LifecycleManifestError::InvalidField {
+                        field: format!("projects[{}].previous_names", project.name),
+                        reason: format!("{alias:?} is not a valid alias"),
+                    });
+                }
             }
 
             let mut seen_ask_seqs: HashSet<u64> =
@@ -1045,9 +1062,16 @@ pub fn acquire_lock_with_timeout(
             LockError::Io(io_err) => LifecycleManifestError::Io(io_err),
         })?;
 
-    // Best-effort diagnostics and owner-only permissions on the lock file.
-    let _ = set_file_owner_only(&resolved_lock);
-    let _ = fs::write(&resolved_lock, format!("{}\n", std::process::id()));
+    // Best-effort holder-PID diagnostics, written through the held lock
+    // descriptor rather than by path: `mv_core::lock` already opened it
+    // `O_NOFOLLOW` and set its `0600` mode on the descriptor, and a path
+    // could have been swapped for a symlink since. A reentrant guard holds
+    // no descriptor of its own; the outermost acquire already wrote the PID.
+    if let Some(mut file) = guard.file() {
+        let _ = file
+            .set_len(0)
+            .and_then(|()| file.write_all(format!("{}\n", std::process::id()).as_bytes()));
+    }
 
     Ok(LifecycleLock {
         _guard: guard,
@@ -1217,6 +1241,74 @@ pub fn remove_with_timeout(
     }
 }
 
+/// Rename project `old` to `new` (and optionally update its stored `path`)
+/// inside an upgrade-resume manifest: `projects[].name` (recording `old`
+/// in that snapshot's `previous_names`), `projects[].path`,
+/// `projects[].pending_asks[].holder`, and `heavy_slot_queue[].project`.
+/// Returns `true` if any field changed.
+///
+/// `pending_asks[].asker` is deliberately left alone: it is the raw
+/// `from_project` of the original message in the holder's append-only
+/// routing log, which replay matches byte-for-byte, and that log keeps the
+/// pre-rename name forever.
+pub fn rename_project_in_manifest(
+    manifest: &mut LifecycleManifest,
+    old: &str,
+    new: &str,
+    new_path: Option<&Path>,
+) -> bool {
+    let mut changed = false;
+    for project in &mut manifest.projects {
+        changed |= rename_project_in_snapshot(project, old, new, new_path);
+    }
+    for entry in &mut manifest.heavy_slot_queue {
+        if entry.project == old {
+            entry.project = new.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rename one [`ProjectSnapshot`] (a manifest entry or a project's own
+/// `.multiverse/upgrade-recovery.json` copy) from `old` to `new`: its
+/// `name`, `previous_names` (gains `old`, drops `new`), optional `path`,
+/// and the `holder` of every pending ask it holds. Returns `true` if any
+/// field changed; a snapshot for another project is left untouched.
+pub fn rename_project_in_snapshot(
+    project: &mut ProjectSnapshot,
+    old: &str,
+    new: &str,
+    new_path: Option<&Path>,
+) -> bool {
+    if project.name != old {
+        return false;
+    }
+    project.name = new.to_string();
+    project.previous_names.retain(|alias| alias != new);
+    if !project.previous_names.iter().any(|alias| alias == old) {
+        project.previous_names.push(old.to_string());
+    }
+    if let Some(path) = new_path {
+        project.path = path.to_string_lossy().into_owned();
+    }
+    for ask in &mut project.pending_asks {
+        if ask.holder == old {
+            ask.holder = new.to_string();
+        }
+    }
+    true
+}
+
+/// Validate `manifest` against `state_dir` and serialize to the exact bytes [`save`] writes.
+pub fn serialize_manifest(
+    state_dir: &Path,
+    manifest: &LifecycleManifest,
+) -> Result<Vec<u8>, LifecycleManifestError> {
+    manifest.validate_for_state_dir(state_dir)?;
+    to_bytes(manifest)
+}
+
 // ---------------------------------------------------------------------------
 // Internal validation & path helpers
 // ---------------------------------------------------------------------------
@@ -1351,17 +1443,6 @@ fn set_dir_owner_only(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_file_owner_only(file: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn set_file_owner_only(_file: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1459,6 +1540,7 @@ mod tests {
             projects: vec![
                 ProjectSnapshot {
                     name: "alpha".to_string(),
+                    previous_names: Vec::new(),
                     path: project_a.to_string_lossy().into_owned(),
                     hub: false,
                     was_open: true,
@@ -1492,6 +1574,7 @@ mod tests {
                 },
                 ProjectSnapshot {
                     name: "hub".to_string(),
+                    previous_names: Vec::new(),
                     path: project_hub.to_string_lossy().into_owned(),
                     hub: true,
                     was_open: true,
@@ -1694,6 +1777,47 @@ mod tests {
         .join()
         .unwrap();
         assert!(acquired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_pid_is_written_through_the_held_descriptor_not_the_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire_lock_with_timeout(dir.path(), Duration::from_secs(5)).unwrap();
+
+        let lock_file = lock_path(dir.path());
+        assert_eq!(
+            fs::read_to_string(&lock_file).unwrap(),
+            format!("{}\n", std::process::id()),
+            "the holder PID is recorded in the lock file"
+        );
+        assert_eq!(
+            fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Swap the lock path for a symlink to a canary while the lock is
+        // held, then re-enter it on this thread, as a nested `save` does.
+        // Falsifier: a by-path chmod or PID write would follow the symlink
+        // and rewrite the canary's content and mode.
+        let canary = dir.path().join("canary");
+        fs::write(&canary, b"keep me\n").unwrap();
+        fs::set_permissions(&canary, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(&lock_file).unwrap();
+        symlink(&canary, &lock_file).unwrap();
+
+        let reentrant = acquire_lock_with_timeout(dir.path(), Duration::from_secs(5)).unwrap();
+
+        assert_eq!(fs::read(&canary).unwrap(), b"keep me\n");
+        assert_eq!(
+            fs::metadata(&canary).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        drop(reentrant);
+        drop(guard);
     }
 
     #[test]
@@ -2199,5 +2323,56 @@ mod tests {
             blank_err.validate(),
             Err(LifecycleManifestError::InvalidField { .. })
         ));
+    }
+
+    #[test]
+    fn rename_records_alias_rewrites_holder_and_keeps_raw_asker() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("alpha");
+        let proj_hub = dir.path().join("hub");
+        let mut manifest = sample_manifest(dir.path(), &proj_a, &proj_hub);
+        // A manifest written before `previous_names` existed omits the key
+        // and must still load; an unrenamed snapshot still serializes
+        // without it (byte-compatible with older readers).
+        let legacy = to_bytes(&manifest).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy).contains("previous_names"));
+        assert_eq!(parse_bytes(&legacy, dir.path()).unwrap(), manifest);
+
+        // `hub` asked `alpha`; also make alpha the asker of an ask hub holds.
+        manifest.projects[1].pending_asks.push(PendingAskRef {
+            holder: "hub".to_string(),
+            asker: "alpha".to_string(),
+            seq: 3,
+        });
+        let moved = dir.path().join("beta");
+        assert!(rename_project_in_manifest(
+            &mut manifest,
+            "alpha",
+            "beta",
+            Some(&moved)
+        ));
+        let beta = &manifest.projects[0];
+        assert_eq!(beta.name, "beta");
+        assert_eq!(beta.previous_names, vec!["alpha".to_string()]);
+        assert_eq!(beta.path, moved.to_string_lossy());
+        assert_eq!(beta.pending_asks[0].holder, "beta");
+        assert_eq!(beta.pending_asks[0].asker, "hub");
+        // The asker is the raw `from_project` in hub's append-only log.
+        assert_eq!(manifest.projects[1].pending_asks[0].asker, "alpha");
+        assert_eq!(manifest.heavy_slot_queue[0].project, "beta");
+        let bytes = to_bytes(&manifest).unwrap();
+        assert_eq!(parse_bytes(&bytes, dir.path()).unwrap(), manifest);
+
+        // Renaming back drops the self-alias and records the other name.
+        assert!(rename_project_in_manifest(
+            &mut manifest,
+            "beta",
+            "alpha",
+            None
+        ));
+        assert_eq!(
+            manifest.projects[0].previous_names,
+            vec!["beta".to_string()]
+        );
     }
 }

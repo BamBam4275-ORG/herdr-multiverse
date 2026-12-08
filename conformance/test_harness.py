@@ -74,6 +74,15 @@ class ReplayTests(unittest.TestCase):
         self.cli("print('recorded')\n")
         self.assertTrue(self.replay().ok)
 
+    def test_exit_in_rejects_a_code_outside_the_allowed_set(self):
+        self.scenario['steps'][0]['expect'] = {"exit_in": [0, 1, 2]}
+        self.cli("import sys\nprint('recorded')\nsys.exit(2)\n")
+        self.assertTrue(self.replay().ok)
+        self.cli("import sys\nprint('recorded')\nsys.exit(99)\n")
+        result = self.replay()
+        self.assertFalse(result.ok)
+        self.assertIn("exit 99, expected one of [0, 1, 2]", "\n".join(result.failures))
+
     def test_file_mutation_fails_even_when_command_passes(self):
         self.cli("from pathlib import Path\nPath('input').write_text('changed')\nprint('recorded')\n")
         result = self.replay()

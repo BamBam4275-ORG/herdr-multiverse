@@ -55,6 +55,24 @@ fn legacy_halt_state_path(state_dir: &Path) -> PathBuf {
     state_dir.join("halt.state")
 }
 
+/// One sidecar lock serializing every halt mutation — `on`'s write and
+/// `off`'s two-file clear — so an `on` racing an `off` lands wholly before
+/// or wholly after it, never between its canonical and legacy removals.
+fn halt_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("halt.lock")
+}
+
+fn lock_halt(state_dir: &Path) -> std::io::Result<mv_core::lock::LockGuard> {
+    mv_core::lock::acquire_default(&halt_lock_path(state_dir), "halt").map_err(
+        |error| match error {
+            mv_core::lock::LockError::Timeout(error) => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, error)
+            }
+            mv_core::lock::LockError::Io(error) => error,
+        },
+    )
+}
+
 /// A minimal JSON value, just enough to walk `{"reason": "...", "since":
 /// "..."}`. Kept hand-rolled rather than built on `serde_json` (already a
 /// dependency here) because the write side must match Python's
@@ -442,6 +460,7 @@ pub fn read_halt_state(state_dir: &Path) -> HaltState {
 /// read fell back to.
 pub fn write_halt_state(state_dir: &Path, state: &HaltState) -> std::io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
+    let _lock = lock_halt(state_dir)?;
     let reason = state.reason.as_deref().unwrap_or("");
     let since = state.at.as_deref().unwrap_or("");
     let body = format!(
@@ -458,6 +477,12 @@ pub fn write_halt_state(state_dir: &Path, state: &HaltState) -> std::io::Result<
 /// the operator just turned off. Reports whether *anything* was removed,
 /// so `off` can still tell a genuine clear from a no-op one.
 pub fn clear_halt_state(state_dir: &Path) -> std::io::Result<bool> {
+    if !state_dir.is_dir() {
+        // Nothing to clear, and no reason to create a state dir (and a
+        // lock file in it) just to find that out.
+        return Ok(false);
+    }
+    let _lock = lock_halt(state_dir)?;
     let canonical = remove_if_present(&halt_state_path(state_dir))?;
     let legacy = remove_if_present(&legacy_halt_state_path(state_dir))?;
     if canonical || legacy {
@@ -731,5 +756,54 @@ mod tests {
             format_halt_line(&read_halt_state(&dir)),
             "fleet is not halted."
         );
+    }
+
+    /// Card `20261206-b-c52281` (b): both mutations serialize on the one
+    /// `halt.lock` sidecar. While another holder has it, neither `on`'s
+    /// write nor `off`'s two-file clear may run; each proceeds once it is
+    /// released. Revert check: drop either `lock_halt` call and that
+    /// mutation returns while the lock is still held.
+    #[test]
+    fn set_and_clear_wait_for_the_halt_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_dir("lock");
+        for clear in [false, true] {
+            let lock = mv_core::lock::acquire_default(&halt_lock_path(&dir), "test").unwrap();
+            let state_dir = dir.to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = if clear {
+                    clear_halt_state(&state_dir).map(|_| ())
+                } else {
+                    write_halt_state(
+                        &state_dir,
+                        &HaltState {
+                            halted: true,
+                            reason: Some("locked".to_string()),
+                            at: Some("2026-12-06T12:00:00+00:00".to_string()),
+                        },
+                    )
+                };
+                tx.send(result.map_err(|e| e.kind())).unwrap();
+            });
+            let premature = rx.recv_timeout(Duration::from_millis(150));
+            let halted_while_locked = read_halt_state(&dir).halted;
+            drop(lock);
+            let result = premature
+                .as_ref()
+                .ok()
+                .cloned()
+                .unwrap_or_else(|| rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            worker.join().unwrap();
+
+            assert!(premature.is_err(), "clear={clear}: must wait for halt.lock");
+            assert_eq!(result, Ok(()));
+            // Nothing changed on disk while the lock was held, and the
+            // mutation took effect once it was released.
+            assert_eq!(halted_while_locked, clear, "clear={clear}");
+            assert_eq!(read_halt_state(&dir).halted, !clear, "clear={clear}");
+        }
     }
 }

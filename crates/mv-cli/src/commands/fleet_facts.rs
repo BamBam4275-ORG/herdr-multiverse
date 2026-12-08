@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use mv_config::load::{Account, Config, Project};
+use mv_config::load::{Config, Project};
 use mv_state::activity::{self, ActivityError, ProjectLog};
 
 /// One agent from `herdr agent list`, reduced to the three fields every
@@ -95,8 +95,8 @@ pub(super) fn seat_open_count(agents: &[LiveAgent], short: &str) -> u32 {
         .count() as u32
 }
 
-/// Live recognized workers (dispatched names that are not Nexus panes) and
-/// how many of them Herdr reports `working` — the SEATS card's `held` and
+/// Fleet workers holding capacity, excluding own queues, and how many
+/// Herdr reports `working` — the SEATS card's `held` and
 /// `working` counts, and `status`'s `fleet.workers`/`fleet.working`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WorkerCounts {
@@ -105,39 +105,40 @@ pub(super) struct WorkerCounts {
 }
 
 pub(super) fn worker_counts(config: &Config, agents: &[LiveAgent]) -> WorkerCounts {
-    let workers: Vec<_> = agents
+    let live_statuses = agents
         .iter()
-        .filter(|agent| super::workers::is_dispatched_name(config, &agent.name))
+        .map(|agent| (agent.name.clone(), agent.status.clone()))
+        .collect();
+    let working: std::collections::HashMap<String, String> = agents
+        .iter()
+        .filter(|agent| agent.status == "working")
+        .map(|agent| (agent.name.clone(), agent.status.clone()))
         .collect();
     WorkerCounts {
-        live: workers.len() as u32,
-        working: workers
-            .iter()
-            .filter(|agent| agent.status == "working")
-            .count() as u32,
+        live: super::dispatch::fleet_open_counts(config, "", Some(&live_statuses)).0,
+        working: super::dispatch::fleet_working_count(config, &working),
     }
 }
 
-/// The configured interactive seat, which hosts every project's Nexus.
-pub(super) fn interactive_account(config: &Config) -> Option<&Account> {
-    config.accounts.values().find(|account| account.interactive)
-}
-
 /// `cli.cmd_board`'s cycling/parked sets: a project is cycling only when
-/// Herdr answered, an interactive seat is configured, and exactly one
-/// orchestrator pane (`-orch-` / `-nexu-`) for that project is live.
+/// Herdr answered, the project has a Nexus seat ([`Config::nexus_account`]:
+/// its `seat` pin, else the interactive account), and exactly one
+/// orchestrator pane (`-orch-` / `-nexu-`) for that project is live on it.
 /// Parked when that pane's `agent_status` is `blocked`.
 pub(super) fn cycling_and_parked<'a>(
+    config: &Config,
     view: &'a [Project],
     agents: Option<&[LiveAgent]>,
-    seat: Option<&Account>,
 ) -> (Vec<&'a Project>, HashSet<String>) {
     let mut cycling = Vec::new();
     let mut parked = HashSet::new();
-    let (Some(agents), Some(seat)) = (agents, seat) else {
+    let Some(agents) = agents else {
         return (cycling, parked);
     };
     for project in view {
+        let Some(seat) = config.nexus_account(&project.name) else {
+            continue;
+        };
         let short = project_short(project);
         let found = agents.iter().find(|agent| {
             let name = agent.name.as_str();
@@ -174,7 +175,7 @@ pub(super) enum MailState {
 }
 
 pub(super) fn mail_state(project: &Project, root: &Path) -> MailState {
-    let log = ProjectLog::open(project.name.clone(), root);
+    let log = ProjectLog::open_with_aliases(project.name.clone(), &project.previous_names, root);
     match activity::read_cursor(&root.join(".multiverse"), &log) {
         Err(ActivityError::CursorAheadOfLog { cursor, high_water }) => {
             MailState::CursorAhead { cursor, high_water }
@@ -254,28 +255,37 @@ pub(super) struct OwedAsk {
 /// every configured project, not only `view`, since an answer lands in the
 /// asker's log.
 pub(super) fn owed_asks(config: &Config, view: &[Project]) -> Vec<OwedAsk> {
-    let all_projects: Vec<(String, PathBuf)> = configured_projects(config)
-        .into_iter()
-        .map(|(project, root)| (project.name.clone(), root))
-        .collect();
+    let all_projects: Vec<(&Project, PathBuf)> = configured_projects(config);
     let view_names: HashSet<String> = view.iter().map(|p| p.name.clone()).collect();
+    let canonical = |name: &str| -> String {
+        config
+            .canonical_project_name(name)
+            .unwrap_or(name)
+            .to_string()
+    };
     let mut replied: HashSet<(String, String, u64)> = HashSet::new();
-    for (name, root) in &all_projects {
-        let log = ProjectLog::open(name.clone(), root);
+    for (project, root) in &all_projects {
+        let log =
+            ProjectLog::open_with_aliases(project.name.clone(), &project.previous_names, root);
         if let Ok(messages) = log.inbox_messages() {
             for message in messages {
                 if let Some(re_seq) = message.reply_to {
-                    replied.insert((message.from_project.clone(), name.clone(), re_seq));
+                    replied.insert((
+                        canonical(&message.from_project),
+                        project.name.clone(),
+                        re_seq,
+                    ));
                 }
             }
         }
     }
     let mut owed = Vec::new();
-    for (name, root) in &all_projects {
-        if !view_names.contains(name) {
+    for (project, root) in &all_projects {
+        if !view_names.contains(&project.name) {
             continue;
         }
-        let log = ProjectLog::open(name.clone(), root);
+        let log =
+            ProjectLog::open_with_aliases(project.name.clone(), &project.previous_names, root);
         let Ok(messages) = log.inbox_messages() else {
             continue;
         };
@@ -286,12 +296,13 @@ pub(super) fn owed_asks(config: &Config, view: &[Project]) -> Vec<OwedAsk> {
             if activity::is_closed(&log, message.seq).unwrap_or(false) {
                 continue;
             }
-            if replied.contains(&(name.clone(), message.from_project.clone(), message.seq)) {
+            let from_canonical = canonical(&message.from_project);
+            if replied.contains(&(project.name.clone(), from_canonical.clone(), message.seq)) {
                 continue;
             }
             owed.push(OwedAsk {
-                project: name.clone(),
-                from_project: message.from_project.clone(),
+                project: project.name.clone(),
+                from_project: from_canonical,
                 seq: message.seq,
                 when: message.when.clone(),
             });

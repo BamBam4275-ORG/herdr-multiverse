@@ -431,7 +431,12 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
 mod tests {
     use super::*;
     use crate::argv::test_support::HerdrBinPathGuard;
-    use crate::argv::{agent_list, agent_read, pane_run};
+    use crate::argv::{
+        agent_get, agent_list, agent_prompt, agent_read, agent_rename, agent_send_keys,
+        agent_start, agent_wait, pane_close, pane_get, pane_layout, pane_list, pane_read,
+        pane_rename, pane_resize, pane_run, pane_split, plugin_pane_open, tab_create, tab_list,
+        workspace_close, workspace_create, workspace_list,
+    };
 
     fn echo(text: &str) -> HerdrCommand {
         HerdrCommand::new(vec!["/bin/echo".to_string(), text.to_string()])
@@ -646,6 +651,107 @@ mod tests {
             assert!(!result.ok(), "reply {reply:?} should not be ok");
             assert!(result.protocol_error.is_some());
         }
+    }
+
+    #[test]
+    fn pane_layout_and_pane_resize_reject_malformed_envelopes() {
+        for reply in ["not json", "{}", r#"{"result": null}"#, r#"{"result": []}"#] {
+            let (script, data) = fake_herdr_printing(reply);
+            let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+            let layout = run(&pane_layout("w1:p1"), None).unwrap();
+            let resize = run(&pane_resize("w1:p1", "down", 0.1), None).unwrap();
+            std::fs::remove_file(&script).ok();
+            std::fs::remove_file(&data).ok();
+
+            assert!(!layout.ok(), "pane_layout reply {reply:?} should not be ok");
+            assert!(layout.protocol_error.is_some());
+            assert!(!resize.ok(), "pane_resize reply {reply:?} should not be ok");
+            assert!(resize.protocol_error.is_some());
+        }
+    }
+
+    // Synthetic `printf` fixture matching the nested-rect envelope `mv-engine`
+    // parses — not a captured live Herdr transcript.
+    #[test]
+    fn pane_layout_synthetic_envelope_parses_the_nested_rect() {
+        let script = fake_herdr_script(
+            r#"printf '%s' '{"result":{"layout":{"panes":[{"pane_id":"w1:p1","rect":{"x":0.0,"y":0.0,"width":160.0,"height":48.0}}]}}}'"#,
+        );
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        let result = run(&pane_layout("w1:p1"), None).unwrap();
+        std::fs::remove_file(&script).ok();
+        assert!(result.ok());
+        assert!(result.protocol_error.is_none());
+        assert_eq!(
+            result.payload.as_ref().unwrap()["result"]["layout"]["panes"][0]["rect"]["height"],
+            48.0
+        );
+    }
+
+    // Synthetic `printf` fixture matching the resize envelope `mv-engine`
+    // parses — not a captured live Herdr transcript.
+    #[test]
+    fn pane_resize_synthetic_envelope_parses_changed_and_layout() {
+        let script = fake_herdr_script(
+            r#"printf '%s' '{"result":{"resize":{"changed":true,"layout":{"panes":[{"pane_id":"w1:p1","rect":{"x":0.0,"y":0.0,"width":160.0,"height":24.0}}]}}}}'"#,
+        );
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        let result = run(&pane_resize("w1:p1", "down", -0.1), None).unwrap();
+        std::fs::remove_file(&script).ok();
+        assert!(result.ok());
+        assert_eq!(
+            result.payload.as_ref().unwrap()["result"]["resize"]["changed"],
+            true
+        );
+    }
+
+    #[test]
+    fn every_argv_builder_classifies_a_non_json_zero_exit_by_expects_json() {
+        let script = fake_herdr_script("printf 'not json'");
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        let builders = [
+            pane_split("/repo", &[], None, true, None, false),
+            workspace_create("x", "/tmp", &[], false),
+            pane_list(None),
+            pane_get("w1:p1"),
+            pane_rename("w1:p1", "label"),
+            pane_layout("w1:p1"),
+            pane_resize("w1:p1", "right", 0.1),
+            workspace_close("w1"),
+            workspace_list(),
+            tab_list(None),
+            tab_create("w1", "/tmp", "dashboard", &[], false),
+            plugin_pane_open("multiverse", "dashboard", Some("w1"), false),
+            agent_start("x", "claude", "w1:p2", None, &[]),
+            agent_prompt("x", "go", false, None),
+            agent_send_keys("x", &["Enter"]),
+            agent_rename("t", "n"),
+            agent_get("x"),
+            agent_list(),
+            agent_wait("x", &["idle"], Some(1000)),
+            agent_read("x", None, None),
+            pane_run("p1", "script"),
+            pane_read("p1", None, None),
+            pane_close("p1"),
+        ];
+        assert_eq!(builders.len(), 23);
+        for command in builders {
+            let result = run(&command, None).unwrap();
+            let name = command.argv[1..].join(" ");
+            if command.expects_json {
+                assert!(
+                    !result.ok() && result.protocol_error.is_some(),
+                    "{name} expects JSON so a non-JSON zero-exit must be a protocol error"
+                );
+            } else {
+                assert!(
+                    result.ok() && result.protocol_error.is_none(),
+                    "{name} prints text so a non-JSON zero-exit must stay ok"
+                );
+            }
+        }
+        std::fs::remove_file(&script).ok();
     }
 
     /// `mv-state::worktrees::agent_list_snapshot` builds its command through

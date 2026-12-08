@@ -299,6 +299,26 @@ thread_local! {
     static HELD_LOCKS: RefCell<HashMap<PathBuf, Rc<LockGuard>>> = RefCell::new(HashMap::new());
 }
 
+#[cfg(test)]
+thread_local! {
+    static APPEND_LINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_append_lines_calls() {
+    APPEND_LINES_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn append_lines_calls() -> usize {
+    APPEND_LINES_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn any_lock_held_on_thread() -> bool {
+    HELD_LOCKS.with(|held| !held.borrow().is_empty())
+}
+
 /// A held project lock, returned by [`ProjectLog::lock`]/`lock_timeout`.
 /// Bundles the resolved log path with read/check/append so a caller can
 /// perform several operations without racing another process — or
@@ -367,22 +387,40 @@ impl ProjectLock {
     /// Append exactly one record. A torn existing tail is an error rather than
     /// silently concatenating a new valid record onto damaged evidence.
     pub fn append(&self, line: &str) -> Result<u64, LogError> {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        if line.contains(['\n', '\r']) || line.is_empty() {
-            return Err(DamagedRecord {
-                reason: "append requires exactly one nonempty line".into(),
-                seq: None,
-            }
-            .into());
+        let line = validate_append_line(line)?;
+        let offsets = self.append_validated_lines(&[line])?;
+        Ok(offsets[0])
+    }
+
+    /// Append a batch of pre-encoded records under this held lock: validate
+    /// every line first (rejecting the whole batch before touching disk), check
+    /// the existing tail once, write each complete line with its own
+    /// `write_all`, `sync_all` once (plus `fsync_dir` when creating the file),
+    /// and update the sidecar index once from the first written offset.
+    ///
+    /// Returns the byte offset of each appended line, or an empty `Vec`
+    /// without touching disk when `lines` is empty.
+    pub fn append_lines(&self, lines: &[String]) -> Result<Vec<u64>, LogError> {
+        if lines.is_empty() {
+            return Ok(Vec::new());
         }
-        parse(line)?;
+        #[cfg(test)]
+        APPEND_LINES_CALLS.with(|count| count.set(count.get() + 1));
+        let validated: Vec<&str> = lines
+            .iter()
+            .map(|line| validate_append_line(line))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.append_validated_lines(&validated)
+    }
+
+    fn append_validated_lines(&self, lines: &[&str]) -> Result<Vec<u64>, LogError> {
         // Remembered so the directory entry only needs an extra fsync
         // below when this call is the one creating the file; an existing
         // file's directory entry is already durable.
         let existed = self.path.exists();
         let mut file = private_file(&self.path, true)?;
-        let offset = file.metadata()?.len();
-        if offset > 0 {
+        let first_offset = file.metadata()?.len();
+        if first_offset > 0 {
             file.seek(SeekFrom::End(-1))?;
             let mut tail = [0];
             file.read_exact(&mut tail)?;
@@ -394,18 +432,37 @@ impl ProjectLock {
                 .into());
             }
         }
-        let mut bytes = line.as_bytes().to_vec();
-        bytes.push(b'\n');
-        file.write_all(&bytes)?;
+        let mut offsets = Vec::with_capacity(lines.len());
+        let mut offset = first_offset;
+        for line in lines {
+            let mut bytes = Vec::with_capacity(line.len() + 1);
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+            file.write_all(&bytes)?;
+            offsets.push(offset);
+            offset += bytes.len() as u64;
+        }
         file.sync_all()?;
         if !existed {
             fsync_dir(self.path.parent().expect("log parent"))?;
         }
         // The ledger is committed. Cache failures must never turn a successful
         // write into a retry that could duplicate the authoritative record.
-        let _ = index::append(&self.path, offset);
-        Ok(offset)
+        let _ = index::append(&self.path, first_offset);
+        Ok(offsets)
     }
+}
+
+fn validate_append_line(line: &str) -> Result<&str, DamagedRecord> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    if line.contains(['\n', '\r']) || line.is_empty() {
+        return Err(DamagedRecord {
+            reason: "append requires exactly one nonempty line".into(),
+            seq: None,
+        });
+    }
+    parse(line)?;
+    Ok(line)
 }
 
 fn ensure_state_dir(path: &Path) -> io::Result<()> {
@@ -786,5 +843,107 @@ pub(crate) mod tests {
         assert!(latest_dispatch_record(&project.0, "20261204-builder-cccccc").is_none());
         // Read-only lookup must not create routing.idx or any lock file.
         assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn append_lines_rejects_whole_batch_when_any_line_is_invalid() {
+        // Fresh project: an invalid line in the middle must reject the batch
+        // before creating routing.log.
+        let fresh = TempProject::new();
+        let fresh_log = fresh.log();
+        let guard = fresh_log.lock().unwrap();
+        let bad_versioned = format!("{WHEN}\tevent=backlog\titem=missing-v-and-crc");
+        let batch = vec![
+            format!(
+                "{WHEN}\tevent=result\ttask=t1\tstatus=done\tstate=reconciled\trevisions=0\tpane="
+            ),
+            bad_versioned.clone(),
+            format!(
+                "{WHEN}\tevent=result\ttask=t2\tstatus=done\tstate=reconciled\trevisions=0\tpane="
+            ),
+        ];
+        assert!(matches!(
+            guard.append_lines(&batch),
+            Err(LogError::Damaged(_))
+        ));
+        assert!(
+            !fresh_log.path().exists(),
+            "invalid batch must not create routing.log"
+        );
+
+        // Existing log: invalid line (embedded newline, empty line, or bad
+        // envelope) must leave existing bytes untouched.
+        let existing = TempProject::new();
+        let existing_log = existing.log();
+        let seed = format!("{WHEN}\tevent=dispatch\ttask=t1\tbranch=main\trole=builder");
+        existing_log.append(&seed).unwrap();
+        let before = fs::read(existing_log.path()).unwrap();
+        let guard = existing_log.lock().unwrap();
+        for invalid in [
+            String::new(),
+            format!("{WHEN}\tevent=result\ttask=t1\n{WHEN}\tevent=result\ttask=t2"),
+            format!("{WHEN}\tevent=result\ttask=t1\r"),
+            bad_versioned,
+        ] {
+            let mixed = vec![
+                format!("{WHEN}\tevent=result\ttask=t1\tstatus=done\tstate=reconciled\trevisions=0\tpane="),
+                invalid,
+            ];
+            assert!(matches!(
+                guard.append_lines(&mixed),
+                Err(LogError::Damaged(_))
+            ));
+            assert_eq!(fs::read(existing_log.path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn append_lines_refuses_a_torn_existing_tail() {
+        let project = TempProject::new();
+        let log = project.log();
+        let guard = log.lock().unwrap();
+        fs::write(log.path(), b"torn-line-without-newline").unwrap();
+        let batch = vec![
+            format!(
+                "{WHEN}\tevent=result\ttask=t1\tstatus=done\tstate=reconciled\trevisions=0\tpane="
+            ),
+            format!(
+                "{WHEN}\tevent=result\ttask=t2\tstatus=done\tstate=reconciled\trevisions=0\tpane="
+            ),
+        ];
+        assert!(matches!(
+            guard.append_lines(&batch),
+            Err(LogError::Damaged(_))
+        ));
+        assert_eq!(fs::read(log.path()).unwrap(), b"torn-line-without-newline");
+    }
+
+    #[test]
+    fn append_lines_writes_all_records_and_updates_index_once() {
+        let project = TempProject::new();
+        let log = project.log();
+        log.append(&format!(
+            "{WHEN}\tevent=dispatch\ttask=t1\tbranch=main\trole=builder"
+        ))
+        .unwrap();
+        let guard = log.lock().unwrap();
+        let batch = vec![
+            format!("{WHEN}\tevent=result\ttask=t1\tstatus=done\tstate=reconciled\trevisions=0\tpane=p1"),
+            format!("{WHEN}\tevent=result\ttask=t2\tstatus=failed\tstate=reconciled\trevisions=0\tpane="),
+            format!("{WHEN}\tevent=result\ttask=t3\tstatus=blocked\tstate=reconciled\trevisions=0\tpane=p3"),
+        ];
+        let offsets = guard.append_lines(&batch).unwrap();
+        assert_eq!(offsets.len(), 3);
+        assert!(offsets[0] < offsets[1] && offsets[1] < offsets[2]);
+        assert!(guard.append_lines(&[]).unwrap().is_empty());
+        drop(guard);
+
+        let indexed = index::read_index(log.path())
+            .unwrap()
+            .expect("index stays trusted after batched append");
+        assert_eq!(indexed.len(), 4);
+        assert_eq!(indexed[1].offset, offsets[0]);
+        assert_eq!(indexed[2].offset, offsets[1]);
+        assert_eq!(indexed[3].offset, offsets[2]);
     }
 }

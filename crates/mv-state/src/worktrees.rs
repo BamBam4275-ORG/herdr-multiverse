@@ -29,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mv_config::load::{resolve_home_dir, SecretsScan};
-use mv_core::atomic::fsync_dir;
+use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_with_mode};
 use mv_core::lock::{self, LockGuard};
 use mv_core::redact::redact_text;
 
@@ -675,12 +675,29 @@ pub(crate) fn ensure_state_dir(root: &Path) -> io::Result<()> {
                  # with the checkout.\n\
                  !roster.toml\n",
             );
-            fs::write(&marker, body)
+            write_atomic_keeping_mode(&marker, body.as_bytes())
         }
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::write(&marker, STATE_DIR_GITIGNORE),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            write_atomic_keeping_mode(&marker, STATE_DIR_GITIGNORE.as_bytes())
+        }
         Err(e) => Err(e),
     }
+}
+
+/// [`write_atomic_with_mode`], preserving the permission bits a regular
+/// file already at `path` had so the mode is part of the atomic commit:
+/// a concurrent reader sees either the old bytes or the new ones — never
+/// a truncated file and never a transient `0600` mode — and a crash
+/// cannot leave `path` with the wrong permissions. A missing file, or a
+/// symlink (replaced, never followed), uses `0600`.
+fn write_atomic_keeping_mode(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mode = fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .map(|meta| meta.permissions().mode() & 0o7777)
+        .unwrap_or(0o600);
+    write_atomic_with_mode(path, contents, mode)
 }
 
 fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output> {
@@ -964,13 +981,51 @@ fn glob_component(glob: &[u8], name: &[u8]) -> bool {
     }
 }
 
-fn lock(root: &Path) -> Result<LockGuard> {
+thread_local! {
+    static HELD_WORKTREE_LOCKS: std::cell::RefCell<HashSet<PathBuf>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// RAII guard for `.multiverse/worktrees.lock`.
+///
+/// Clears the diagnostic PID on clean release while the underlying OS `flock`
+/// is still held, leaving the lock file's inode in place. Truncating instead
+/// of unlinking avoids the POSIX `flock`+`unlink` race (where a waiter holding
+/// an open descriptor to the unlinked inode and a new acquirer recreating the
+/// path can lock two different inodes concurrently) and keeps `.multiverse/worktrees.lock`
+/// consistent with `mv_core::lock` and sibling lock files (`dispatch.lock`,
+/// `routing.log.lock`).
+///
+/// `clear` is populated only for the outermost acquisition on this thread so
+/// dropping a reentrant inner guard does not wipe the live PID while the outer
+/// guard still holds the lock.
+struct WorktreeLock {
+    clear: Option<(File, PathBuf)>,
+    // Dropped after `Drop::drop` clears the PID and closes `clear`'s file
+    // handle, keeping the OS `flock` held until truncation completes.
+    _guard: LockGuard,
+}
+
+impl Drop for WorktreeLock {
+    fn drop(&mut self) {
+        if let Some((file, path)) = self.clear.take() {
+            // Best-effort: `Drop` cannot propagate I/O errors.
+            let _ = file.set_len(0);
+            let _ = HELD_WORKTREE_LOCKS.try_with(|held| {
+                held.borrow_mut().remove(&path);
+            });
+            drop(file);
+        }
+    }
+}
+
+fn lock(root: &Path) -> Result<WorktreeLock> {
     let path = guarded_path(root, Path::new(".multiverse/worktrees.lock"), true)?;
     private_dir(path.parent().expect("lock parent"))?;
     // Open (never truncate yet) before acquiring: truncating ahead of the
     // lock would let a second, lock-losing process race the content a
-    // first process is about to write.
-    let mut file = OpenOptions::new()
+    // first process is about to write, and creating here ensures mode 0600.
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -981,12 +1036,26 @@ fn lock(root: &Path) -> Result<LockGuard> {
         lock::LockError::Io(error) => WorktreeError::Io(error),
         error => WorktreeError::Refused(format!("worktree lock unavailable: {error}")),
     })?;
+    let outermost = HELD_WORKTREE_LOCKS.with(|held| held.borrow_mut().insert(path.clone()));
+    if !outermost {
+        return Ok(WorktreeLock {
+            clear: None,
+            _guard: guard,
+        });
+    }
+    // Construct the guard before writing so even a partial-write error clears
+    // the file and removes `path` from `HELD_WORKTREE_LOCKS` before unlocking.
+    let mut worktree_lock = WorktreeLock {
+        clear: Some((file, path)),
+        _guard: guard,
+    };
     // Only now, holding the lock, overwrite any stale pid a crashed holder
     // left behind — this is diagnostic only (so a human can tell who holds
     // it), never itself part of the locking protocol.
-    file.set_len(0)?;
-    writeln!(file, "{}", std::process::id())?;
-    Ok(guard)
+    let pid_file = &mut worktree_lock.clear.as_mut().expect("outermost lock").0;
+    pid_file.set_len(0)?;
+    writeln!(pid_file, "{}", std::process::id())?;
+    Ok(worktree_lock)
 }
 
 /// One dispatched task's own git-worktree checkout: a branch, a directory
@@ -4743,7 +4812,8 @@ impl Worktrees {
     /// own `--redact` flag, TruffleHog via [`redact_trufflehog_output`]) to
     /// `.multiverse/evidence/<task>-secrets.txt`, overwriting any evidence
     /// a previous attempt left — this merge's own run is what the file
-    /// should reflect, not a stale failure. `0o600`, matching this
+    /// should reflect, not a stale failure — replaced atomically, so a
+    /// concurrent reader never sees it empty or half-written. `0o600`, matching this
     /// module's other sensitive, project-root writes (e.g. the worktree
     /// lock file). The leaf path itself is checked for a symlink
     /// immediately before opening: `guarded_path` below only walks
@@ -4764,17 +4834,12 @@ impl Worktrees {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        writeln!(file, "{tool} findings for {task} (redacted):")?;
-        file.write_all(output)?;
+        let mut body = format!("{tool} findings for {task} (redacted):\n").into_bytes();
+        body.extend_from_slice(output);
         if !output.ends_with(b"\n") {
-            writeln!(file)?;
+            body.push(b'\n');
         }
+        write_atomic(&path, &body)?;
         Ok(path)
     }
 
@@ -11557,13 +11622,11 @@ pub(crate) mod tests {
         );
         assert!(!project_state.join("dispatch.lock").exists());
         assert!(!project_state.join("routing.log.lock").exists());
-        // The project's own lock holds the pruning process's pid, not the
-        // lane's stale copy, and its flock was released when prune returned.
+        // The project's own lock was neither overwritten by the lane's stale
+        // copy nor left holding an exited pid: clean release clears its
+        // diagnostic pid before releasing the flock.
         let main_lock = project_state.join("worktrees.lock");
-        assert_eq!(
-            fs::read_to_string(&main_lock).unwrap(),
-            format!("{}\n", std::process::id())
-        );
+        assert_eq!(fs::read_to_string(&main_lock).unwrap(), "");
         let file = File::open(&main_lock).unwrap();
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .expect("prune released the worktree lock");
@@ -13861,6 +13924,165 @@ pub(crate) mod tests {
         fs::remove_file(&leaf).ok();
     }
 
+    /// Card `20261206-b-c52281` (c): the secrets evidence file is replaced
+    /// by rename, not truncated in place. A reader that opened the previous
+    /// attempt's evidence before the rewrite still reads every one of its
+    /// bytes — never an empty or half-written file — while a fresh open
+    /// sees the whole new report, still `0o600`. Revert check: put back the
+    /// `truncate(true)` open and the held reader sees the new (or no) bytes.
+    #[test]
+    fn secrets_evidence_is_replaced_atomically() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let first = store
+            .write_secrets_evidence("task", "gitleaks", b"first attempt\n")
+            .unwrap();
+        let mut held = File::open(&first).unwrap();
+
+        let second = store
+            .write_secrets_evidence("task", "trufflehog", b"second attempt")
+            .unwrap();
+        assert_eq!(first, second);
+
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(
+            seen,
+            "gitleaks findings for task (redacted):\nfirst attempt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&second).unwrap(),
+            "trufflehog findings for task (redacted):\nsecond attempt\n"
+        );
+        assert_eq!(
+            fs::metadata(&second).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// Card `20261206-b-c52281` (c): `ensure_state_dir`'s append of the
+    /// `roster.toml` exemption to an older marker replaces the marker by
+    /// rename — a reader holding the old marker open still sees all of it —
+    /// and keeps whatever mode that marker already had. A fresh marker is
+    /// written whole. Revert check: put back `fs::write` and the held
+    /// reader sees the rewritten bytes instead of the original ones.
+    #[test]
+    fn ensure_state_dir_rewrites_the_marker_atomically_and_keeps_its_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "mv-state-ensure-state-dir-{}-{}",
+            std::process::id(),
+            nonce()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        ensure_state_dir(&root).unwrap();
+        let marker = root.join(".multiverse/.gitignore");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), STATE_DIR_GITIGNORE);
+
+        let older = "# an operator's own marker\n*\n";
+        fs::write(&marker, older).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut held = File::open(&marker).unwrap();
+
+        ensure_state_dir(&root).unwrap();
+
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, older, "the old marker was rewritten in place");
+        let rewritten = fs::read_to_string(&marker).unwrap();
+        assert!(rewritten.starts_with(older), "{rewritten}");
+        assert!(rewritten.ends_with("!roster.toml\n"), "{rewritten}");
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Card `20261206-b-c52281`: `.multiverse/.gitignore` must already
+    /// carry its preserved mode at the instant the rename publishes it,
+    /// with no post-rename `chmod` window. Falsifier: change
+    /// `write_atomic_keeping_mode` to call `write_atomic` then
+    /// `fs::set_permissions` after rename, and the concurrent reader
+    /// observes `0o600` during the post-rename window.
+    #[test]
+    fn ensure_state_dir_publishes_marker_with_mode_already_set() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let root = std::env::temp_dir().join(format!(
+            "mv-state-ensure-state-dir-mode-{}-{}",
+            std::process::id(),
+            nonce()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        ensure_state_dir(&root).unwrap();
+
+        let marker = root.join(".multiverse/.gitignore");
+        let older = "# an operator's own marker\n*\n";
+        write_atomic_with_mode(&marker, older.as_bytes(), 0o644).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let observations = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let reader_marker = marker.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_observations = Arc::clone(&observations);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader = thread::spawn(move || {
+            let mut wrong_modes = Vec::new();
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                match fs::metadata(&reader_marker) {
+                    Ok(meta) => {
+                        let mode = meta.permissions().mode() & 0o777;
+                        reader_observations.fetch_add(1, Ordering::Relaxed);
+                        if mode != 0o644 {
+                            wrong_modes.push(mode);
+                        }
+                    }
+                    Err(e) => panic!("marker disappeared during atomic rewrite: {e}"),
+                }
+            }
+            wrong_modes
+        });
+
+        barrier.wait();
+        for _ in 0..25 {
+            write_atomic_with_mode(&marker, older.as_bytes(), 0o644).unwrap();
+            ensure_state_dir(&root).unwrap();
+            thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
+
+        let wrong_modes = reader.join().unwrap();
+        assert!(
+            observations.load(Ordering::Relaxed) > 0,
+            "reader observed no stats during rewrites"
+        );
+        let distinct_wrong: Vec<_> = wrong_modes
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|m| format!("{m:04o}"))
+            .collect();
+        assert!(
+            wrong_modes.is_empty(),
+            "observed {} transient stat(s) with mode other than 0644 on .gitignore: {:?}",
+            wrong_modes.len(),
+            distinct_wrong
+        );
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// Proof item (a) for the half-finished-merge fix: a `MERGE_HEAD` left
     /// over from an earlier crashed or conflicted merge — produced here
     /// with a raw conflicting `git merge`, independent of `merge`'s own
@@ -14704,6 +14926,182 @@ pub(crate) mod tests {
         assert!(!clean_lane.path.exists());
         assert!(!store.branch_exists(clean).unwrap());
         assert!(store.branch_exists(broken).unwrap());
+    }
+
+    /// Card `20261206-b-323bf5`: `.multiverse/worktrees.lock` exposes the live
+    /// holder's pid while `prune` holds the flock, then clears its pid content
+    /// on clean release so no stale pid remains after `prune` returns.
+    #[test]
+    fn prune_clears_worktrees_lock_pid_on_release() {
+        struct LockSpyObserver {
+            lock_path: PathBuf,
+            observed_during_prune: Vec<String>,
+        }
+
+        impl LaneObserver for LockSpyObserver {
+            fn check(&mut self, _lane: &Lane, _force: bool) -> Result<()> {
+                self.observed_during_prune
+                    .push(fs::read_to_string(&self.lock_path).unwrap());
+                Ok(())
+            }
+
+            fn record_prune(
+                &mut self,
+                _lane: &Lane,
+                _task_records: &[crate::index::IndexedRecord],
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261206-builder-323bf5";
+        let lane = store.create(task, "HEAD").unwrap();
+        let task_dir = lane.path.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("status"), "done\n").unwrap();
+
+        let lock_path = repo.0.join(".multiverse/worktrees.lock");
+        // Seed a stale pid (as a crashed holder would leave behind) to verify
+        // a clean prune overwrites it while running and clears it on exit.
+        fs::write(&lock_path, "999999\n").unwrap();
+
+        let mut observer = LockSpyObserver {
+            lock_path: lock_path.clone(),
+            observed_during_prune: Vec::new(),
+        };
+        let outcomes = store.prune(&mut observer, true, false).unwrap();
+        assert!(
+            matches!(&outcomes[..], [PruneOutcome::Removed { .. }]),
+            "expected Removed, got {outcomes:?}"
+        );
+        let expected_pid = format!("{}\n", std::process::id());
+        assert!(
+            !observer.observed_during_prune.is_empty(),
+            "observer must have run while prune held the worktree lock"
+        );
+        assert!(
+            observer
+                .observed_during_prune
+                .iter()
+                .all(|content| content == &expected_pid),
+            "expected live pid {expected_pid:?} while prune held lock, got {:?}",
+            observer.observed_during_prune
+        );
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            "",
+            "worktrees.lock must not retain a stale pid after prune returns"
+        );
+        let file = File::open(&lock_path).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("prune released the worktree lock");
+    }
+
+    /// Card `20261206-b-323bf5`: clearing `.multiverse/worktrees.lock` on
+    /// release preserves its inode, so two concurrent acquirers still
+    /// serialize cleanly without clobbering the live holder's pid.
+    #[test]
+    fn concurrent_worktree_lock_acquirers_serialize_and_clear_pid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let repo = TempRepo::new();
+        let root = repo.0.clone();
+        let lock_path = root.join(".multiverse/worktrees.lock");
+        let expected_pid = format!("{}\n", std::process::id());
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let (second_starting_tx, second_starting_rx) = mpsc::channel();
+        let (second_acquired_tx, second_acquired_rx) = mpsc::channel();
+
+        let first = lock(&root).unwrap();
+        let prev = active.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(prev, 0);
+        max_active.fetch_max(1, Ordering::SeqCst);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), expected_pid);
+
+        let root_for_second = root.clone();
+        let lock_for_second = lock_path.clone();
+        let expected_for_second = expected_pid.clone();
+        let active_for_second = Arc::clone(&active);
+        let max_for_second = Arc::clone(&max_active);
+        let handle = thread::spawn(move || {
+            second_starting_tx.send(()).unwrap();
+            let second = lock(&root_for_second).unwrap();
+            let now = active_for_second.fetch_add(1, Ordering::SeqCst) + 1;
+            max_for_second.fetch_max(now, Ordering::SeqCst);
+            second_acquired_tx.send(()).unwrap();
+            assert_eq!(
+                fs::read_to_string(&lock_for_second).unwrap(),
+                expected_for_second
+            );
+            active_for_second.fetch_sub(1, Ordering::SeqCst);
+            drop(second);
+        });
+
+        second_starting_rx.recv().unwrap();
+        // Wait past multiple lock poll intervals (50ms each) to ensure the
+        // second acquirer is genuinely contending on the flock and has not
+        // clobbered the live holder's diagnostic pid.
+        thread::sleep(Duration::from_millis(180));
+        assert!(
+            matches!(
+                second_acquired_rx.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ),
+            "second acquirer entered critical section while first still held the lock"
+        );
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            expected_pid,
+            "contending acquirer must not clear or clobber the active holder's pid"
+        );
+
+        active.fetch_sub(1, Ordering::SeqCst);
+        drop(first);
+
+        second_acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second acquirer should acquire lock once first releases");
+        handle.join().unwrap();
+
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "concurrent worktree lock acquirers overlapped"
+        );
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            "",
+            "worktrees.lock must be empty after the final acquirer releases"
+        );
+        let file = File::open(&lock_path).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("worktree lock is free after both acquirers exit");
+    }
+
+    #[test]
+    fn reentrant_worktree_lock_keeps_pid_until_outer_releases() {
+        let repo = TempRepo::new();
+        let lock_path = repo.0.join(".multiverse/worktrees.lock");
+        let expected_pid = format!("{}\n", std::process::id());
+
+        let outer = lock(&repo.0).unwrap();
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), expected_pid);
+
+        let inner = lock(&repo.0).unwrap();
+        drop(inner);
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            expected_pid,
+            "dropping a reentrant inner guard must not wipe the outer holder's pid"
+        );
+
+        drop(outer);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "");
     }
 
     fn registered_paths(store: &Worktrees) -> Vec<PathBuf> {

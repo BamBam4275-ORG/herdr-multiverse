@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
-use support::{assert_code, stdout};
+use support::{assert_code, stderr, stdout};
 use time::{Duration, OffsetDateTime};
 
 const CANARY_TOKEN: &str = "sk-ant-api03-CANARYTOKENq7w8e9r0t1y2u3i4o5p6a7s8d9f0g1h2j3k4l5";
@@ -507,8 +507,33 @@ const SHAPE: &str = r#"{
     "working": "number|null",
     "unrecognized": "number|null",
     "halt": {"halted": "bool", "kind": "string|null", "reason": "string|null", "since": "string|null"},
-    "heavy_slots": "null",
-    "grants": "object|null"
+    "heavy_slots": {"pools": [{
+      "pool": "string",
+      "capacity": "number",
+      "held": "number",
+      "orphaned": "bool",
+      "external": "bool",
+      "holders": [{
+        "request_id": "string",
+        "project": "string|null",
+        "task": "string|null",
+        "role": "string|null",
+        "label": "string",
+        "since": "string|null",
+        "age_s": "number|null"
+      }],
+      "waiting": [{
+        "request_id": "string",
+        "project": "string|null",
+        "task": "string|null",
+        "role": "string|null",
+        "label": "string",
+        "queued_at": "string|null",
+        "position": "number"
+      }]
+    }]},
+    "grants": "object|null",
+    "own_queues": [{"project": "string", "used": "number", "max_lanes": "number", "seat": "string|null"}]
   },
   "seats": [{
     "name": "string",
@@ -519,7 +544,9 @@ const SHAPE: &str = r#"{
     "cap": "number|null",
     "preferred": "bool",
     "available": "bool",
-    "breaker": {"state": "string", "kind": "string|null", "rule": "string|null", "reset_at": "string|null", "manual": "bool"}
+    "breaker": {"state": "string", "kind": "string|null", "rule": "string|null", "reset_at": "string|null", "manual": "bool"},
+    "max_lanes": "number|null",
+    "effective_cap": "number|null"
   }],
   "projects": [{
     "name": "string",
@@ -530,7 +557,14 @@ const SHAPE: &str = r#"{
     "owed_replies": "number|null",
     "unread_mail": "number|null",
     "p1_open": "number|null",
-    "last_cycle_at": "string|null"
+    "last_cycle_at": "string|null",
+    "seat": "string|null",
+    "queue": "string",
+    "max_lanes": "number|null",
+    "seat_caps": "object",
+    "single_vendor_review": "bool",
+    "borrowed_critics": "array",
+    "seat_lanes": "array|null"
   }],
   "blocked": "array|null"
 }"#;
@@ -638,7 +672,11 @@ fn status_json_matches_the_v1_golden_shape_and_values() {
     assert_eq!(f["workers"], 1);
     assert_eq!(f["working"], 1);
     assert_eq!(f["unrecognized"], 1, "only operator-scratch-shell");
-    assert_eq!(f["heavy_slots"], Value::Null);
+    assert_eq!(
+        f["heavy_slots"],
+        idle_heavy_slots(),
+        "no heavy/ directory reads as an idle local pool"
+    );
     assert_eq!(
         f["grants"],
         serde_json::json!({"reserved": 0, "entries": []}),
@@ -771,6 +809,11 @@ fn unreachable_herdr_gives_null_not_zero_for_every_herdr_derived_field() {
     // State-only facts stay known.
     assert_eq!(doc["fleet"]["max_concurrent"], 4);
     assert_eq!(
+        doc["fleet"]["heavy_slots"],
+        idle_heavy_slots(),
+        "heavy slots are state-file facts, not Herdr facts"
+    );
+    assert_eq!(
         doc["fleet"]["grants"],
         serde_json::json!({"reserved": 0, "entries": []}),
         "grants are state-file facts, not Herdr facts"
@@ -814,9 +857,13 @@ fn tree(root: &Path) -> Tree {
 /// are identical (tree, bytes, mtimes) after `status` runs, with Herdr up
 /// and with Herdr down — and `MULTIVERSE_GROK_BIN` is never spawned. The
 /// positive control proves the sentinel script works: the write-path
-/// `accounts usage` does spawn it.
+/// `sweep --tick` does spawn it (using the test-only grok probe timeout
+/// override so first exec of a newly written script does not race the 2s
+/// production deadline under host load, card `20261207-b-5f828f`).
 #[test]
 fn status_writes_nothing_and_never_spawns_grok() {
+    const GROK_CONTROL_TIMEOUT_MS: &str = "20000";
+
     let fleet = fleet(0);
     let sentinel = fleet.root.join("outside/grok-invoked");
     let grok = fleet.root.join("outside/fake-grok");
@@ -834,7 +881,11 @@ fn status_writes_nothing_and_never_spawns_grok() {
         let mut command = fleet.command();
         command
             .args(["status", "--json"])
-            .env(mv_engine::usage::GROK_BIN_ENV, &grok);
+            .env(mv_engine::usage::GROK_BIN_ENV, &grok)
+            .env(
+                mv_engine::usage::GROK_USAGE_TIMEOUT_OVERRIDE_ENV,
+                GROK_CONTROL_TIMEOUT_MS,
+            );
         if herdr_down {
             command.env("MV_TEST_HERDR_DOWN", "1");
         }
@@ -861,17 +912,81 @@ fn status_writes_nothing_and_never_spawns_grok() {
         "status must never spawn MULTIVERSE_GROK_BIN"
     );
 
-    // Positive control: the write path spawns the same script.
+    // Read paths (`accounts`, `accounts usage`) must also never spawn `grok`.
+    for argv in [&["accounts"][..], &["accounts", "usage"][..]] {
+        let output = fleet
+            .command()
+            .args(argv)
+            .env(mv_engine::usage::GROK_BIN_ENV, &grok)
+            .env(
+                mv_engine::usage::GROK_USAGE_TIMEOUT_OVERRIDE_ENV,
+                GROK_CONTROL_TIMEOUT_MS,
+            )
+            .output()
+            .unwrap();
+        assert_code(&output, 0);
+        assert!(
+            !sentinel.exists(),
+            "{argv:?} must never spawn MULTIVERSE_GROK_BIN"
+        );
+    }
+
+    // Positive control: the write path (`sweep --tick` when unhalted) spawns the same script.
+    let _ = fs::remove_file(fleet.state.join("halt"));
     let output = fleet
         .command()
-        .args(["accounts", "usage"])
+        .args(["sweep", "--tick"])
         .env(mv_engine::usage::GROK_BIN_ENV, &grok)
+        .env(
+            mv_engine::usage::GROK_USAGE_TIMEOUT_OVERRIDE_ENV,
+            GROK_CONTROL_TIMEOUT_MS,
+        )
         .output()
         .unwrap();
+    assert_code(&output, 0);
     assert!(
         sentinel.exists(),
-        "control: plain `accounts usage` should spawn the sentinel grok\n{}",
+        "control: `sweep --tick` should spawn the sentinel grok\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Card `20261207-b-5f828f`: prove the test-only timeout override reaches
+/// `mv_engine::usage::run_grok_usage_command` inside the `multiverse` binary:
+/// a fake `grok` that sleeps past the 2s production deadline still runs to
+/// completion and records its gauge when `MULTIVERSE_TEST_GROK_TIMEOUT_MS`
+/// extends the budget.
+#[test]
+fn sweep_grok_probe_honours_test_timeout_override() {
+    let fleet = fleet(0);
+    let _ = fs::remove_file(fleet.state.join("halt"));
+    let sentinel = fleet.root.join("outside/slow-grok-invoked");
+    let grok = fleet.root.join("outside/slow-fake-grok");
+    write_executable(
+        &grok,
+        &format!(
+            "#!/bin/sh\nsleep 3\nprintf 'invoked\\n' > '{}'\nprintf '%s\\n' '{{\"left_pct\":91}}'\n",
+            sentinel.display()
+        ),
+    );
+    let output = fleet
+        .command()
+        .args(["sweep", "--tick"])
+        .env(mv_engine::usage::GROK_BIN_ENV, &grok)
+        .env(mv_engine::usage::GROK_USAGE_TIMEOUT_OVERRIDE_ENV, "20000")
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert!(
+        sentinel.exists(),
+        "test-only timeout override should let a >2s fake grok complete\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gauges = mv_state::gauge::load(&fleet.state);
+    assert_eq!(
+        gauges.get("grok:c").and_then(|entry| entry.percent_left),
+        Some(91.0),
+        "completed grok probe should update gauge-state.json"
     );
 }
 
@@ -887,6 +1002,203 @@ fn corrupt_grant_state_gives_null_grants_without_failing_status() {
     assert_eq!(doc["fleet"]["grants"], Value::Null);
     assert_eq!(doc["fleet"]["max_concurrent"], 4);
     assert_eq!(fs::read_to_string(&path).unwrap(), "{not json");
+}
+
+/// The `fleet.heavy_slots` value for a fleet with no `heavy/` directory and
+/// default `[heavy]` config: one idle local pool, never `null`.
+fn idle_heavy_slots() -> Value {
+    serde_json::json!({"pools": [{
+        "pool": "local", "capacity": 1, "held": 0, "orphaned": false, "external": false,
+        "holders": [], "waiting": []
+    }]})
+}
+
+fn heavy_meta(task: &str, label: &str) -> mv_state::heavy_store::TicketMeta {
+    mv_state::heavy_store::TicketMeta {
+        project: Some("alpha".into()),
+        task_id: Some(task.into()),
+        role: Some("builder".into()),
+        label: label.into(),
+        deadline: None,
+    }
+}
+
+/// Lock `path` exclusively from this test process, as an outside holder
+/// would; the lock lasts until the returned file is dropped.
+fn hold_exclusive(path: &Path) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    file
+}
+
+/// D4: a live holder and a waiter are reported in queue order with the
+/// same pool shape `heavy status --json` uses, with Herdr up or down, and
+/// reading them creates or changes nothing under `heavy/`.
+#[test]
+fn heavy_slots_report_the_live_holder_and_waiters_in_queue_order() {
+    let fleet = fleet(0);
+    let mut first = mv_state::heavy_store::enqueue(
+        &fleet.state,
+        "local",
+        heavy_meta("20261206-builder-aaaaaa", "cargo test"),
+    )
+    .unwrap();
+    let _slot = first.try_admit().unwrap().expect("head of an idle queue");
+    let second = mv_state::heavy_store::enqueue(
+        &fleet.state,
+        "local",
+        heavy_meta("20261206-builder-bbbbbb", "sync-public"),
+    )
+    .unwrap();
+    let before = tree(&fleet.state.join("heavy"));
+    for herdr_down in [false, true] {
+        let (_, doc) = fleet.status(herdr_down);
+        check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+        let pools = doc["fleet"]["heavy_slots"]["pools"].as_array().unwrap();
+        assert_eq!(pools.len(), 1, "no build_host: local pool only");
+        let local = &pools[0];
+        assert_eq!(local["pool"], "local");
+        assert_eq!(local["capacity"], 1);
+        assert_eq!(local["held"], 1);
+        assert_eq!(local["orphaned"], false);
+        assert_eq!(local["external"], false);
+        let holder = &local["holders"][0];
+        assert_eq!(holder["request_id"], first.request_id());
+        assert_eq!(holder["project"], "alpha");
+        assert_eq!(holder["task"], "20261206-builder-aaaaaa");
+        assert_eq!(holder["role"], "builder");
+        assert_eq!(holder["label"], "cargo test");
+        assert!(is_utc_z(&holder["since"]), "{}", holder["since"]);
+        assert!(holder["age_s"].is_u64());
+        assert_eq!(local["holders"].as_array().unwrap().len(), 1);
+        let waiter = &local["waiting"][0];
+        assert_eq!(waiter["request_id"], second.request_id());
+        assert_eq!(waiter["task"], "20261206-builder-bbbbbb");
+        assert_eq!(waiter["label"], "sync-public");
+        assert_eq!(waiter["position"], 1);
+        assert!(is_utc_z(&waiter["queued_at"]), "{}", waiter["queued_at"]);
+        assert_eq!(local["waiting"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(
+        before,
+        tree(&fleet.state.join("heavy")),
+        "status wrote heavy/"
+    );
+}
+
+/// A slot held with no live ticket (a descendant that outlived its
+/// wrapper) is `orphaned`, not idle and not external.
+#[test]
+fn heavy_slots_report_an_orphaned_slot() {
+    let fleet = fleet(0);
+    let heavy = fleet.state.join("heavy");
+    fs::create_dir_all(&heavy).unwrap();
+    let _slot = hold_exclusive(&heavy.join("local.slot.lock"));
+    let (_, doc) = fleet.status(false);
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+    let local = &doc["fleet"]["heavy_slots"]["pools"][0];
+    assert_eq!(local["held"], 1);
+    assert_eq!(local["orphaned"], true);
+    assert_eq!(local["external"], false);
+    assert_eq!(local["holders"], serde_json::json!([]));
+}
+
+/// Critic note N2: an outside holder of `[heavy] host_lock` (a manual
+/// `flock` user or another state dir) is reported `external`, never
+/// `orphaned`. A configured `build_host` adds a `remote` pool whose alias
+/// never appears in the feed.
+#[test]
+fn heavy_slots_report_an_external_host_lock_holder_not_an_orphan() {
+    let fleet = fleet(0);
+    let host_lock = fleet.root.join("outside/host.lock");
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(&fleet.config)
+        .unwrap();
+    std::io::Write::write_all(
+        &mut config,
+        format!(
+            "\n[heavy]\nhost_lock = '{}'\nbuild_host = '{CANARY_HOST}'\n",
+            host_lock.display()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    drop(config);
+
+    let (output, doc) = fleet.status(false);
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+    let pools = &doc["fleet"]["heavy_slots"]["pools"];
+    assert_eq!(
+        pools[0],
+        idle_heavy_slots()["pools"][0],
+        "missing host lock"
+    );
+    assert_eq!(
+        pools[1],
+        serde_json::json!({
+            "pool": "remote", "capacity": 1, "held": 0, "orphaned": false, "external": false,
+            "holders": [], "waiting": []
+        })
+    );
+    assert!(!host_lock.exists(), "status must not create the host lock");
+
+    let held = hold_exclusive(&host_lock);
+    let (held_output, doc) = fleet.status(false);
+    let local = &doc["fleet"]["heavy_slots"]["pools"][0];
+    assert_eq!(local["held"], 1);
+    assert_eq!(local["external"], true);
+    assert_eq!(
+        local["orphaned"], false,
+        "an outside holder is not an orphan"
+    );
+    assert_eq!(local["holders"], serde_json::json!([]));
+    assert_eq!(doc["fleet"]["heavy_slots"]["pools"][1]["held"], 0);
+    for text in [stdout(&output), stdout(&held_output)] {
+        assert!(!text.contains(CANARY_HOST), "build_host leaked: {text}");
+        assert!(!text.contains('/'), "a path leaked: {text}");
+    }
+
+    drop(held);
+    let (_, doc) = fleet.status(false);
+    assert_eq!(doc["fleet"]["heavy_slots"]["pools"][0]["external"], false);
+    assert_eq!(doc["fleet"]["heavy_slots"]["pools"][0]["held"], 0);
+}
+
+/// Falsifier for D4 unknown vs idle: a corrupt ticket (or holder record)
+/// makes `fleet.heavy_slots` `null` with the rest of the feed intact and
+/// exit 0 — never an idle pool with `held: 0`. Herdr being down does not
+/// change that.
+#[test]
+fn corrupt_heavy_state_gives_null_heavy_slots_without_failing_status() {
+    let fleet = fleet(0);
+    let tickets = fleet.state.join("heavy/tickets/local");
+    fs::create_dir_all(&tickets).unwrap();
+    let ticket = tickets.join("000000000001-h-0123456789ab.json");
+    fs::write(&ticket, "{not json").unwrap();
+    for herdr_down in [false, true] {
+        let (_, doc) = fleet.status(herdr_down);
+        assert_eq!(doc["fleet"]["heavy_slots"], Value::Null);
+        assert_eq!(doc["fleet"]["max_concurrent"], 4);
+        assert_eq!(
+            doc["fleet"]["grants"],
+            serde_json::json!({"reserved": 0, "entries": []})
+        );
+    }
+    assert_eq!(fs::read_to_string(&ticket).unwrap(), "{not json");
+
+    fs::remove_file(&ticket).unwrap();
+    let (_, doc) = fleet.status(false);
+    assert_eq!(doc["fleet"]["heavy_slots"], idle_heavy_slots(), "control");
+
+    fs::write(fleet.state.join("heavy/local.holder.json"), "{}").unwrap();
+    let (_, doc) = fleet.status(false);
+    assert_eq!(doc["fleet"]["heavy_slots"], Value::Null, "corrupt holder");
 }
 
 /// §5 enforcement: no canary credential, identity, path, host, or content
@@ -1294,12 +1606,51 @@ fn status_write_matches_json_bytes_and_replaces_the_file_atomically() {
         still_old, old,
         "open readers retain the complete prior snapshot"
     );
-    assert_eq!(fs::read_dir(snapshot.parent().unwrap()).unwrap().count(), 1);
+    let mut entries: Vec<_> = fs::read_dir(snapshot.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["status.generation", "status.json", "status.lock"]);
 
     // A read-only consumer must not refresh an existing snapshot.
     let before = tree(&fleet.state);
     fleet.status(false);
     assert_eq!(tree(&fleet.state), before);
+}
+
+/// A periodic writer's hidden `--interval-seconds N` is recorded as
+/// `producer.interval_s`; it is accepted only beside `--write`.
+#[test]
+fn status_write_records_a_periodic_writers_interval() {
+    let fleet = fleet(0);
+    let snapshot = fleet.state.join("status/status.json");
+    let output = fleet
+        .command()
+        .args([
+            "status",
+            "--json",
+            "--write",
+            "--trigger",
+            "timer",
+            "--interval-seconds",
+            "45",
+        ])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert_eq!(fs::read(&snapshot).unwrap(), output.stdout);
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["producer"]["trigger"], "timer");
+    assert_eq!(doc["producer"]["interval_s"], 45);
+
+    for argv in [
+        vec!["status", "--json", "--interval-seconds", "45"],
+        vec!["status", "--write", "--interval-seconds", "0"],
+    ] {
+        let output = fleet.command().args(&argv).output().unwrap();
+        assert_code(&output, 2);
+    }
 }
 
 #[test]
@@ -1358,4 +1709,623 @@ fn sweep_tick_refreshes_snapshot_even_halted_but_previews_and_reads_do_not() {
     let doc: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
     assert_eq!(doc["producer"]["trigger"], "tick");
     assert_eq!(doc["fleet"]["halt"]["halted"], true);
+}
+
+fn provider_sandbox_with_fakes(
+    min_interval_s: u32,
+) -> (
+    support::Sandbox,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    String,
+) {
+    let sandbox = support::Sandbox::new();
+    let tools = sandbox.root.join("fake-bin");
+    fs::create_dir_all(&tools).unwrap();
+    for name in ["docker", "df", "pmset", "ioreg", "lsof"] {
+        write_executable(&tools.join(name), "#!/bin/sh\nexit 1\n");
+    }
+
+    let cmd_calls = sandbox.root.join("cmd-provider.calls");
+    let cmd_body = sandbox.root.join("cmd-provider.json");
+    let cmd_fail = sandbox.root.join("cmd-provider.fail");
+    let reset = stamp(OffsetDateTime::now_utc() + Duration::hours(3));
+    fs::write(
+        &cmd_body,
+        format!(
+            r#"{{"accounts":[{{"five_hour":{{"used":0.38,"resets_at":"{reset}","window_minutes":300}}}}]}}"#
+        ),
+    )
+    .unwrap();
+    let cmd_provider = sandbox.root.join("fake-cmd-provider");
+    write_executable(
+        &cmd_provider,
+        &format!(
+            "#!/bin/sh\necho call >> '{}'\nif [ -f '{}' ]; then exit 1; fi\ncat '{}'\n",
+            cmd_calls.display(),
+            cmd_fail.display(),
+            cmd_body.display(),
+        ),
+    );
+
+    let curl_calls = sandbox.root.join("curl.calls");
+    let fake_curl = tools.join("curl");
+    write_executable(
+        &fake_curl,
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\necho call >> '{}'\nprintf '%s\\n200' '{{\"left\":73,\"resets_at\":\"{reset}\",\"window\":300}}'\n",
+            curl_calls.display(),
+        ),
+    );
+
+    let grok_calls = sandbox.root.join("grok.calls");
+    let fake_grok = sandbox.root.join("fake-grok");
+    write_executable(
+        &fake_grok,
+        &format!(
+            "#!/bin/sh\necho call >> '{}'\nprintf '%s\\n' '{{\"left_pct\":88}}'\n",
+            grok_calls.display(),
+        ),
+    );
+
+    let auth_file = sandbox.root.join("provider.token");
+    fs::write(&auth_file, format!("{CANARY_TOKEN}\n")).unwrap();
+    fs::set_permissions(&auth_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let codex_sessions = sandbox.root.join("codex-home/sessions/2026/12/06");
+    fs::create_dir_all(&codex_sessions).unwrap();
+    fs::write(
+        codex_sessions.join("rollout-1.jsonl"),
+        r#"{"type":"token_count","payload":{"rate_limits":{"primary":{"used_percent":40}}}}"#,
+    )
+    .unwrap();
+
+    let config = format!(
+        r#"max_concurrent = 4
+dispatch_min_quota_percent = 5
+
+[accounts.cmd-seat]
+kind = "codex"
+vendor = "codex"
+short = "cm"
+config_dir_var = "CODEX_HOME"
+config_dir = '{codex_home}'
+pool = "codex:cmd"
+
+[accounts.cmd-seat.usage]
+kind = "command"
+argv = ['{cmd_provider}']
+min_interval_s = {min_interval_s}
+
+[accounts.cmd-seat.usage.map]
+rows = "/accounts"
+pct_used = "/five_hour/used"
+scale = "unit"
+aggregate = "max"
+resets_at = "/five_hour/resets_at"
+window = "/five_hour/window_minutes"
+
+[accounts.http-seat]
+kind = "claude"
+vendor = "claude"
+short = "ht"
+command = "claude-wrap"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = '{claude_home}'
+pool = "claude:http"
+
+[accounts.http-seat.usage]
+kind = "http-json"
+url = "https://{CANARY_HOST}/quota"
+auth_file = '{auth_file}'
+min_interval_s = {min_interval_s}
+
+[accounts.http-seat.usage.map]
+pct_left = "/left"
+scale = "percent"
+resets_at = "/resets_at"
+window = "/window"
+
+[accounts.grok-seat]
+kind = "grok"
+vendor = "grok"
+short = "gk"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: path>>"
+pool = "grok:builtin"
+
+[accounts.codex-builtin]
+kind = "codex"
+vendor = "codex"
+short = "cb"
+config_dir_var = "CODEX_HOME"
+config_dir = '{codex_home}'
+pool = "codex:builtin"
+
+[projects.sandbox]
+path = '{project}'
+
+[projects.sandbox.chains]
+scout = ["cmd-seat", "http-seat"]
+builder = ["cmd-seat", "http-seat"]
+
+[roles.scout]
+write_scope = "none"
+effort = "low"
+on_exhausted = "degrade"
+skills = []
+
+[roles.scout.models]
+codex = "gpt-test"
+claude = "claude-test"
+
+[roles.builder]
+write_scope = "declared"
+effort = "low"
+on_exhausted = "degrade"
+skills = []
+
+[roles.builder.models]
+codex = "gpt-test"
+claude = "claude-test"
+"#,
+        codex_home = sandbox.root.join("codex-home").display(),
+        claude_home = sandbox.root.join("claude-home").display(),
+        cmd_provider = cmd_provider.display(),
+        auth_file = auth_file.display(),
+        project = sandbox.project.display(),
+    );
+    fs::create_dir_all(sandbox.root.join("claude-home")).unwrap();
+    fs::write(sandbox.root.join("config/config.toml"), config).unwrap();
+    mv_config::load::load_config(&sandbox.root.join("config/config.toml"))
+        .expect("slice 5c fixture must be valid config");
+
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+    (
+        sandbox, cmd_calls, cmd_body, cmd_fail, curl_calls, grok_calls, fake_grok, path,
+    )
+}
+
+fn call_count(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+fn backdate_provider_attempts(state_dir: &Path, seconds_ago: i64) {
+    let past = stamp(OffsetDateTime::now_utc() - Duration::seconds(seconds_ago));
+    mv_state::gauge::with_locked(state_dir, |map| {
+        for entry in map.values_mut() {
+            entry
+                .extra
+                .insert("provider_attempted_at".into(), Value::from(past.clone()));
+        }
+    })
+    .unwrap();
+}
+
+/// Slice 5c falsifier: read paths (`accounts`, `accounts usage`,
+/// `accounts usage --json`, `board`, `board --read-only`, `status --json`,
+/// `workers`, `dispatch --dry-run`) must NEVER spawn a configured provider,
+/// `curl`, or `grok`, and must NEVER create or modify `gauge-state.json`.
+#[test]
+fn slice_5c_read_paths_never_spawn_providers_curl_or_grok_and_never_write_gauge_state() {
+    let (sandbox, cmd_calls, _cmd_body, _cmd_fail, curl_calls, grok_calls, fake_grok, path) =
+        provider_sandbox_with_fakes(0);
+    let state_dir = sandbox.root.join("runtime");
+    let gauge_path = mv_state::gauge::store_path(&state_dir);
+    let gauge_lock = gauge_path.with_extension("lock");
+    assert!(!gauge_path.exists());
+
+    let run_read = |argv: &[&str]| {
+        let output = sandbox
+            .command(env!("CARGO_BIN_EXE_multiverse"))
+            .env("PATH", &path)
+            .env(mv_engine::usage::GROK_BIN_ENV, &fake_grok)
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_code(&output, 0);
+        output
+    };
+
+    let project = sandbox.project.to_str().unwrap().to_owned();
+    let read_commands: Vec<Vec<&str>> = vec![
+        vec!["accounts"],
+        vec!["accounts", "usage"],
+        vec!["accounts", "usage", "--json"],
+        vec!["board"],
+        vec!["board", "--read-only"],
+        vec!["status", "--json"],
+        vec!["workers"],
+        vec!["workers", "--json"],
+        vec![
+            "dispatch",
+            &project,
+            "verify read-only",
+            "--role",
+            "scout",
+            "--dry-run",
+        ],
+    ];
+
+    for argv in &read_commands {
+        run_read(argv);
+        assert_eq!(
+            call_count(&cmd_calls),
+            0,
+            "{argv:?} must never spawn configured command provider"
+        );
+        assert_eq!(
+            call_count(&curl_calls),
+            0,
+            "{argv:?} must never spawn curl for http-json provider"
+        );
+        assert_eq!(call_count(&grok_calls), 0, "{argv:?} must never spawn grok");
+        assert!(
+            !gauge_path.exists(),
+            "{argv:?} must never create gauge-state.json"
+        );
+        assert!(
+            !gauge_lock.exists(),
+            "{argv:?} must never create gauge-state.lock"
+        );
+    }
+
+    // With pre-existing gauge-state.json, read paths must leave its bytes untouched.
+    let now = OffsetDateTime::now_utc();
+    mv_state::gauge::with_locked(&state_dir, |map| {
+        map.insert(
+            "codex:cmd".into(),
+            mv_state::gauge::GaugeEntry {
+                vendor: Some("codex".into()),
+                percent_left: Some(62.0),
+                observed_at: Some(stamp(now)),
+                resets_at: Some(stamp(now + Duration::hours(2))),
+                window_minutes: Some(300),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+    let before = fs::read(&gauge_path).unwrap();
+    for argv in &read_commands {
+        run_read(argv);
+        assert_eq!(
+            fs::read(&gauge_path).unwrap(),
+            before,
+            "{argv:?} modified gauge-state.json"
+        );
+        assert_eq!(
+            call_count(&cmd_calls),
+            0,
+            "{argv:?} spawned command provider"
+        );
+        assert_eq!(call_count(&curl_calls), 0, "{argv:?} spawned curl");
+        assert_eq!(call_count(&grok_calls), 0, "{argv:?} spawned grok");
+    }
+}
+
+/// `MULTIVERSE_READ_ONLY=1 status --write` (with or without `--json`) is
+/// refused before any configured provider, `curl`, or `grok` runs and before
+/// `gauge-state.json` or `status/status.json` is written; `status --json`
+/// alone stays allowed under the same marker.
+#[test]
+fn read_only_status_write_is_refused_before_any_provider_or_write() {
+    let (sandbox, cmd_calls, _cmd_body, _cmd_fail, curl_calls, grok_calls, fake_grok, path) =
+        provider_sandbox_with_fakes(0);
+    let state_dir = sandbox.root.join("runtime");
+    let gauge_path = mv_state::gauge::store_path(&state_dir);
+    let snapshot = state_dir.join("status/status.json");
+    let run = |argv: &[&str]| {
+        sandbox
+            .command(env!("CARGO_BIN_EXE_multiverse"))
+            .env("PATH", &path)
+            .env(mv_engine::usage::GROK_BIN_ENV, &fake_grok)
+            .env("MULTIVERSE_READ_ONLY", "1")
+            .args(argv)
+            .output()
+            .unwrap()
+    };
+
+    for argv in [
+        vec!["status", "--write"],
+        vec!["status", "--json", "--write"],
+        vec![
+            "status",
+            "--write",
+            "--trigger",
+            "timer",
+            "--interval-seconds",
+            "60",
+        ],
+    ] {
+        let output = run(&argv);
+        assert_code(&output, 1);
+        assert!(output.stdout.is_empty(), "{argv:?}: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains("refused under MULTIVERSE_READ_ONLY=1"),
+            "{argv:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            call_count(&cmd_calls),
+            0,
+            "{argv:?} spawned command provider"
+        );
+        assert_eq!(call_count(&curl_calls), 0, "{argv:?} spawned curl");
+        assert_eq!(call_count(&grok_calls), 0, "{argv:?} spawned grok");
+        assert!(!gauge_path.exists(), "{argv:?} wrote gauge-state.json");
+        assert!(!snapshot.exists(), "{argv:?} wrote status.json");
+    }
+
+    let output = run(&["status", "--json"]);
+    assert_code(&output, 0);
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["kind"], "multiverse.status");
+    assert_eq!(call_count(&cmd_calls), 0);
+    assert_eq!(call_count(&curl_calls), 0);
+    assert!(!gauge_path.exists());
+    assert!(!snapshot.exists());
+}
+
+/// Slice 5c write-path refresh & reader convergence:
+/// - `status --write`, `sweep --tick`, and real `dispatch` seat selection each
+///   refresh configured providers at most once per `min_interval_s`.
+/// - Provider failure keeps old `percent_left` and old `observed_at` while
+///   recording `last_error` without leaking credentials.
+/// - `accounts`, `accounts usage --json`, `board`, `status --json`, and
+///   `dispatch` all agree on the exact same normalized percent for each seat.
+#[test]
+fn slice_5c_write_paths_refresh_once_per_min_interval_keep_old_on_failure_and_converge_readers() {
+    let (sandbox, cmd_calls, cmd_body, cmd_fail, curl_calls, grok_calls, fake_grok, path) =
+        provider_sandbox_with_fakes(300);
+    let state_dir = sandbox.root.join("runtime");
+
+    let run = |argv: &[&str]| {
+        sandbox
+            .command(env!("CARGO_BIN_EXE_multiverse"))
+            .env("PATH", &path)
+            .env(mv_engine::usage::GROK_BIN_ENV, &fake_grok)
+            .args(argv)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `status --json --write` refreshes both configured providers once.
+    let write_out = run(&["status", "--json", "--write"]);
+    assert_code(&write_out, 0);
+    let status_text = stdout(&write_out);
+    assert!(!status_text.contains(CANARY_TOKEN));
+    assert_eq!(
+        call_count(&cmd_calls),
+        1,
+        "status --write runs command provider once"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        1,
+        "status --write runs http-json curl once"
+    );
+    assert_eq!(
+        call_count(&grok_calls),
+        0,
+        "status --write must not spawn grok"
+    );
+
+    let doc: Value = serde_json::from_str(&status_text).unwrap();
+    let seat_doc = |name: &str| {
+        doc["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let cmd_status = seat_doc("cmd-seat");
+    assert_eq!(cmd_status["usage"]["source"], "provider:command");
+    assert_eq!(cmd_status["usage"]["pct_left"], 62);
+    assert_eq!(cmd_status["usage"]["window"], "5h");
+    assert_eq!(cmd_status["usage"]["last_error"], Value::Null);
+    assert_eq!(cmd_status["usage"]["stale"], false);
+    let first_observed = cmd_status["usage"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let http_status = seat_doc("http-seat");
+    assert_eq!(http_status["usage"]["source"], "provider:http-json");
+    assert_eq!(http_status["usage"]["pct_left"], 73);
+    assert_eq!(http_status["usage"]["last_error"], Value::Null);
+    assert_eq!(http_status["usage"]["stale"], false);
+
+    // Repeat `status --write` within `min_interval_s`: throttled (no new provider calls).
+    assert_code(&run(&["status", "--write"]), 0);
+    assert_eq!(
+        call_count(&cmd_calls),
+        1,
+        "repeat status --write must throttle"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        1,
+        "repeat status --write must throttle curl"
+    );
+
+    // Converged readers: `accounts`, `accounts usage --json`, `board`, `status --json`
+    // all show the exact same normalized percent (62% for cmd-seat, 73% for http-seat)
+    // and never trigger another refresh.
+    let accounts_out = run(&["accounts"]);
+    assert_code(&accounts_out, 0);
+    let accounts_text = stdout(&accounts_out);
+    assert!(accounts_text.contains("62% left"), "{accounts_text}");
+    assert!(accounts_text.contains("73% left"), "{accounts_text}");
+
+    let usage_json_out = run(&["accounts", "usage", "--json"]);
+    assert_code(&usage_json_out, 0);
+    let rows: Value = serde_json::from_str(&stdout(&usage_json_out)).unwrap();
+    let row_pct = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["account"] == name)
+            .unwrap()["gauge"]["percent_left"]
+            .clone()
+    };
+    assert_eq!(row_pct("cmd-seat"), 62);
+    assert_eq!(row_pct("http-seat"), 73);
+    assert_eq!(row_pct("codex-builtin"), 60);
+
+    let board_out = run(&["board"]);
+    assert_code(&board_out, 0);
+    let board_text = stdout(&board_out);
+    assert!(board_text.contains("primary: 62% left"), "{board_text}");
+    assert!(board_text.contains("primary: 73% left"), "{board_text}");
+    assert!(board_text.contains("primary: 60% left"), "{board_text}");
+    assert_eq!(
+        call_count(&cmd_calls),
+        1,
+        "readers must not call command provider"
+    );
+    assert_eq!(call_count(&curl_calls), 1, "readers must not call curl");
+
+    // 2. `sweep --tick`: after min_interval_s elapses, refreshes once; failure keeps
+    //    old value and old observed_at and records `last_error: "spawn"`.
+    backdate_provider_attempts(&state_dir, 600);
+    fs::write(&cmd_fail, "fail").unwrap();
+    // Preview (`--dry-run`) must NOT invoke providers.
+    assert_code(&run(&["sweep", "--tick", "--dry-run"]), 0);
+    assert_eq!(
+        call_count(&cmd_calls),
+        1,
+        "sweep --tick --dry-run must not refresh"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        1,
+        "sweep --tick --dry-run must not refresh curl"
+    );
+
+    assert_code(&run(&["sweep", "--tick"]), 0);
+    assert_eq!(
+        call_count(&cmd_calls),
+        2,
+        "sweep --tick must run command provider once"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        2,
+        "sweep --tick must run curl once"
+    );
+    // Repeat `sweep --tick` within min_interval_s: throttled even after failure.
+    assert_code(&run(&["sweep", "--tick"]), 0);
+    assert_eq!(
+        call_count(&cmd_calls),
+        2,
+        "repeat sweep --tick must throttle after failure"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        2,
+        "repeat sweep --tick must throttle curl"
+    );
+
+    let after_fail_out = run(&["status", "--json"]);
+    assert_code(&after_fail_out, 0);
+    let after_fail: Value = serde_json::from_str(&stdout(&after_fail_out)).unwrap();
+    let failed_cmd = after_fail["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "cmd-seat")
+        .unwrap();
+    assert_eq!(
+        failed_cmd["usage"]["pct_left"], 62,
+        "failure keeps old pct_left"
+    );
+    assert_eq!(
+        failed_cmd["usage"]["observed_at"], first_observed,
+        "failure keeps old observed_at"
+    );
+    assert_eq!(failed_cmd["usage"]["last_error"], "spawn");
+
+    // 3. Real `dispatch` seat selection refreshes once per min_interval_s and
+    //    routes using the freshly normalized gauge (cmd-seat drops to 5% left ->
+    //    hits hard ceiling / draining -> dispatch falls through to http-seat).
+    let _ = fs::remove_file(&cmd_fail);
+    let new_reset = stamp(OffsetDateTime::now_utc() + Duration::hours(3));
+    fs::write(
+        &cmd_body,
+        format!(
+            r#"{{"accounts":[{{"five_hour":{{"used":0.95,"resets_at":"{new_reset}","window_minutes":300}}}}]}}"#
+        ),
+    )
+    .unwrap();
+    backdate_provider_attempts(&state_dir, 600);
+
+    let project = sandbox.project.to_str().unwrap().to_owned();
+    let dispatch_out = run(&[
+        "dispatch",
+        &project,
+        "select seat on fresh gauge",
+        "--role",
+        "scout",
+        "--yes",
+    ]);
+    assert_code(&dispatch_out, 0);
+    let dispatch_text = stdout(&dispatch_out);
+    assert!(
+        dispatch_text.contains("http-seat"),
+        "dispatch should fall through to http-seat after cmd-seat refreshes to 5% left:\n{dispatch_text}"
+    );
+    assert_eq!(
+        call_count(&cmd_calls),
+        3,
+        "dispatch seat selection refreshes cmd-seat once"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        3,
+        "dispatch seat selection refreshes http-seat once"
+    );
+
+    // Second dispatch immediately within min_interval_s: throttled.
+    let dispatch_out_2 = run(&[
+        "dispatch",
+        &project,
+        "second dispatch throttled",
+        "--role",
+        "scout",
+        "--yes",
+    ]);
+    assert_code(&dispatch_out_2, 0);
+    assert_eq!(
+        call_count(&cmd_calls),
+        3,
+        "repeat dispatch within min_interval_s must throttle"
+    );
+    assert_eq!(
+        call_count(&curl_calls),
+        3,
+        "repeat dispatch within min_interval_s must throttle curl"
+    );
+
+    // Both `accounts` and `board` now agree on the newly refreshed 5% left (DRAINING) for cmd-seat.
+    let accounts_after = stdout(&run(&["accounts"]));
+    let board_after = stdout(&run(&["board"]));
+    assert!(accounts_after.contains("5% left"), "{accounts_after}");
+    assert!(accounts_after.contains("DRAINING"), "{accounts_after}");
+    assert!(board_after.contains("primary: 5% left"), "{board_after}");
+    assert!(board_after.contains("DRAINING"), "{board_after}");
+    assert!(
+        !fs::read_to_string(mv_state::gauge::store_path(&state_dir))
+            .unwrap()
+            .contains(CANARY_TOKEN),
+        "gauge-state.json must never contain bearer token"
+    );
 }

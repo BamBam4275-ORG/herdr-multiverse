@@ -24,9 +24,8 @@
 //! concurrent writer and re-read" step to port — the lock already rules
 //! that case out structurally.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -553,13 +552,10 @@ pub fn write_evidence(
             .replace("+00:00", "Z")
             .replace(['-', ':'], "");
         let path = directory.join(format!("{timestamp}-{safe_pool}.txt"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(redact(text).as_bytes())?;
+        // Replaced by rename, never truncated in place: a reader of an
+        // earlier same-second file sees all of it or all of this, and a
+        // symlink planted at the leaf is replaced, never written through.
+        mv_core::atomic::write_atomic(&path, redact(text).as_bytes())?;
         Ok(path)
     };
     write().ok()
@@ -1841,6 +1837,46 @@ mod tests {
             Some(path.clone())
         );
         assert_eq!(fs::read_to_string(path).unwrap(), "new");
+    }
+
+    /// Card `20261206-b-c52281` (c): a same-second rewrite replaces the
+    /// evidence file by rename. A reader that opened the earlier file
+    /// still reads all of it, and a symlink planted at the leaf is replaced
+    /// rather than written through. Revert check: put back the
+    /// `truncate(true)` open and both the held reader and the symlink
+    /// target see the new text.
+    #[test]
+    fn evidence_rewrites_are_atomic_and_never_follow_a_leaf_symlink() {
+        use std::io::Read;
+
+        let project = tempfile::tempdir().unwrap();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let path = write_evidence(project.path(), "pool", now, "earlier pane").unwrap();
+        let mut held = fs::File::open(&path).unwrap();
+        assert_eq!(
+            write_evidence(project.path(), "pool", now, "later"),
+            Some(path.clone())
+        );
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "earlier pane");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "later");
+
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        assert_eq!(
+            write_evidence(project.path(), "pool", now, "planted"),
+            Some(path.clone())
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(!fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "planted");
     }
 
     #[test]

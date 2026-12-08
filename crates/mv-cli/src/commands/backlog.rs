@@ -487,6 +487,9 @@ fn resolve_list_projects(config: &Config, args: &ArgMatches) -> Result<Vec<Proje
             }
         }
         if !unknown.is_empty() {
+            if let Some(err) = super::renamed_projects_error(config, &unknown) {
+                return Err(err);
+            }
             let known = config
                 .projects
                 .keys()

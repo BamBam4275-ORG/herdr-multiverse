@@ -714,19 +714,26 @@ fn orchestrator_pane_label(
     agent_name: &str,
     launch_command: &str,
 ) -> String {
-    let model = account.model.clone().unwrap_or_else(|| {
-        config
-            .roles
-            .get(&Role::Nexus)
-            .and_then(|settings| settings.models.get(&account.kind).cloned())
-            .unwrap_or_default()
-    });
+    let model = nexus_model(config, account);
     format!(
         "{agent_name} · {launch_command} · {model} · {} · {} {}",
         account.name,
         Role::Nexus.config_key(),
         project.name
     )
+}
+
+/// The Nexus seat's model: the account's own `model`, else
+/// `roles.nexus.models.<kind>`, else empty — the order dispatch's
+/// `model_for_account` uses, without its refusal.
+fn nexus_model(config: &Config, account: &Account) -> String {
+    account.model.clone().unwrap_or_else(|| {
+        config
+            .roles
+            .get(&Role::Nexus)
+            .and_then(|settings| settings.models.get(&account.kind).cloned())
+            .unwrap_or_default()
+    })
 }
 
 /// Python `DISPATCHABLE_ROLES` (`roles.py:170-179`): every role except
@@ -1130,7 +1137,55 @@ fn resolve_python_home() -> Option<PathBuf> {
     resolve_python_home_from(std::env::var_os("HOME").as_deref())
 }
 
+/// `env VAR=dir` for a seat with no `command` (card `20261207-b-c5c711`):
+/// dispatch hands a seat its login through the pane-split environment, but
+/// the Nexus pane is a fresh workspace pane with none, so a command-less
+/// seat that is not the fleet default would otherwise run under the wrong
+/// login. A configured `command` selects its own login, and Antigravity
+/// keeps its login in `~/.gemini`, so neither gets the prefix.
+fn seat_env_prefix(account: &Account) -> Option<String> {
+    if !account.command.trim().is_empty() || argv::herdr_kind(&account.kind) == "agy" {
+        return None;
+    }
+    let var = account.config_dir_var.trim();
+    let dir = account.config_dir.value()?;
+    if var.is_empty() || dir.is_empty() {
+        return None;
+    }
+    Some(argv::shell_join(&[
+        "env".to_string(),
+        format!("{var}={dir}"),
+    ]))
+}
+
+/// The line `pane run` types into a new Nexus pane. A claude seat is
+/// wrapped with its deny rules; a command-less Antigravity seat runs `agy`
+/// with dispatch's own launch flags (`--mode auto
+/// --dangerously-skip-permissions`, plus `model` and `effort`), since the
+/// config kind `antigravity` is not a binary and an unattended Nexus must
+/// not park on approval prompts (card `20261207-b-c5c711`). Any other seat
+/// runs `command` as configured, after [`seat_env_prefix`].
 fn nexus_launch_script(
+    account: &Account,
+    command: &str,
+    model: &str,
+    effort: Option<&str>,
+    home: Option<&Path>,
+    directives_root: &Path,
+) -> Result<String, String> {
+    if account.command.trim().is_empty() && argv::herdr_kind(&account.kind) == "agy" {
+        let mut parts = vec!["agy".to_string()];
+        parts.extend(argv::native_args(model, &account.kind, effort, ""));
+        return Ok(argv::shell_join(&parts));
+    }
+    let script = nexus_seat_script(account, command, home, directives_root)?;
+    Ok(match seat_env_prefix(account) {
+        Some(prefix) => format!("{prefix} {script}"),
+        None => script,
+    })
+}
+
+fn nexus_seat_script(
     account: &Account,
     command: &str,
     home: Option<&Path>,
@@ -1675,15 +1730,26 @@ fn launch_project<H: Herdr>(
         let home = resolve_python_home();
         let directives_root =
             mv_engine::directives::directives_root(&state_dir_from_config(config_path));
-        let script =
-            match nexus_launch_script(account, launch_command, home.as_deref(), &directives_root) {
-                Ok(script) => script,
-                Err(error) => {
-                    return Outcome::Failed {
-                        message: format!("  {name:<20} FAILED — {error}"),
-                    };
-                }
-            };
+        let model = nexus_model(config, account);
+        let effort = config
+            .roles
+            .get(&Role::Nexus)
+            .and_then(|settings| settings.effort.as_deref());
+        let script = match nexus_launch_script(
+            account,
+            launch_command,
+            &model,
+            effort,
+            home.as_deref(),
+            &directives_root,
+        ) {
+            Ok(script) => script,
+            Err(error) => {
+                return Outcome::Failed {
+                    message: format!("  {name:<20} FAILED — {error}"),
+                };
+            }
+        };
         let (seat, short) = naming_parts(project, Some(account));
         let agent_name = match nexus_agent_name(name, seat, short) {
             Ok(name) => name,
@@ -1715,6 +1781,7 @@ fn launch_project<H: Herdr>(
             &created.pane,
             launch_command,
             &script,
+            &account.kind,
             &agent_name,
             &pointer,
             timing,
@@ -1919,6 +1986,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         .filter(|name| !config.projects.contains_key(*name))
         .collect();
     if !unknown.is_empty() {
+        if let Some(err) = super::renamed_projects_error(&config, &unknown) {
+            return Err(err);
+        }
         let mut configured: Vec<&str> = all_projects.iter().map(|p| p.name.as_str()).collect();
         configured.sort_unstable();
         let names: Vec<&str> = unknown.iter().map(|name| name.as_str()).collect();
@@ -1939,14 +2009,19 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Reported(NEEDS_CONFIG));
     }
 
-    let seat_account = config.accounts.values().find(|account| account.interactive);
+    // Card `20261207-b-be6aa4`: each project's Nexus seat is its `seat`
+    // pin, else the interactive account ([`Config::nexus_account`]).
+    let any_nexus = wanted
+        .iter()
+        .any(|name| config.nexus_account(name).is_some());
 
     // `FleetState::fetch`'s `include_agents` matches Python's transcript,
     // which fetches the live roster whenever an interactive seat is
     // configured — the same roster `launch_project`'s `--reseed` path
     // now searches via `FleetState::orchestrator_agent` to find an
-    // already-open project's live Nexus pane by identity.
-    let fleet = FleetState::fetch(&mut herdr, seat_account.is_some()).map_err(|message| {
+    // already-open project's live Nexus pane by identity. A pinned
+    // project's seat counts as a Nexus seat for this.
+    let fleet = FleetState::fetch(&mut herdr, any_nexus).map_err(|message| {
         eprintln!("{message}");
         Failure::Reported(ERROR)
     })?;
@@ -1961,7 +2036,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 &config_path,
                 project,
                 path,
-                seat_account,
+                config.nexus_account(name),
                 &fleet,
                 dashboard,
             ) {
@@ -2000,7 +2075,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             &config_path,
             project,
             path,
-            seat_account,
+            config.nexus_account(name),
             &fleet,
             reseed,
             dashboard,
@@ -2033,7 +2108,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
     println!("\nopened {opened} of {}", wanted.len());
     if let Some(summary) = batch_summary(
-        seat_account.is_some(),
+        any_nexus,
         opened,
         project_opened,
         project_seeded,
@@ -2052,8 +2127,24 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 /// `new`'s final step: start the one project it just created/registered.
 /// Shares [`launch_project`] with `run`'s batch loop rather than
 /// re-deriving what "started" means.
-pub(crate) fn start_one_by_path(name: &str, path: &Path, reseed: bool) -> Result<String, String> {
-    let (config_path, _source) = resolve_config_path(None).map_err(|error| error.to_string())?;
+///
+/// Uses `config_path` when supplied (so `multiverse --config X new ... --yes`
+/// starts from the same resolved config file `new` just registered into);
+/// falls back to [`resolve_config_path`]`(None)` when `None`.
+pub(crate) fn start_one_by_path(
+    name: &str,
+    path: &Path,
+    reseed: bool,
+    config_path: Option<&Path>,
+) -> Result<String, String> {
+    let config_path = match config_path {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let (resolved, _source) =
+                resolve_config_path(None).map_err(|error| error.to_string())?;
+            resolved
+        }
+    };
     if !config_path.is_file() {
         return Err(format!("no config file found at {}", config_path.display()));
     }
@@ -2062,7 +2153,7 @@ pub(crate) fn start_one_by_path(name: &str, path: &Path, reseed: bool) -> Result
     let Some(project) = config.projects.get(name) else {
         return Err(format!("{name} is not a configured project"));
     };
-    let seat_account = config.accounts.values().find(|account| account.interactive);
+    let seat_account = config.nexus_account(name);
 
     let mut herdr = ProcessHerdr;
     let fleet = FleetState::fetch(&mut herdr, seat_account.is_some())?;
@@ -2258,6 +2349,8 @@ mod tests {
         let empty = nexus_launch_script(
             claude,
             "claude-interactive",
+            "",
+            None,
             Some(Path::new("")),
             directives,
         )
@@ -2276,7 +2369,8 @@ mod tests {
             )
         );
 
-        let unset = nexus_launch_script(claude, "claude-interactive", None, directives).unwrap();
+        let unset =
+            nexus_launch_script(claude, "claude-interactive", "", None, None, directives).unwrap();
         assert_ne!(
             unset, "claude-interactive",
             "an unset HOME must not skip the deny wrapper"
@@ -2296,11 +2390,141 @@ mod tests {
             nexus_launch_script(
                 &config.accounts["worker"],
                 "codex --flag",
+                "",
+                None,
                 Some(home),
                 directives
             )
             .unwrap(),
             "codex --flag"
+        );
+    }
+
+    /// A config with one command-less seat of `kind`, plus a Nexus role
+    /// model for it.
+    fn commandless_seat(kind: &str, var: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("seat home");
+        std::fs::create_dir_all(&home).unwrap();
+        let toml = format!(
+            "[accounts.seat]
+\
+             kind = \"{kind}\"
+\
+             config_dir_var = \"{var}\"
+\
+             config_dir = \"{}\"
+\
+             pool = \"{kind}\"
+\
+             [roles.nexus]
+\
+             write_scope = \"none\"
+\
+             effort = \"high\"
+\
+             [roles.nexus.models]
+\
+             {kind} = \"test-model\"
+",
+            home.display()
+        );
+        let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
+        (dir, config)
+    }
+
+    /// Card `20261207-b-c5c711`: a command-less Antigravity seat runs the
+    /// `agy` binary with dispatch's launch flags, never the config kind
+    /// word, and never an `env` login prefix.
+    #[test]
+    fn nexus_launch_script_runs_agy_with_its_launch_flags_for_a_commandless_seat() {
+        let (_dir, config) = commandless_seat("antigravity", "ANTIGRAVITY_HOME");
+        let seat = &config.accounts["seat"];
+        let model = nexus_model(&config, seat);
+        let effort = config.roles[&Role::Nexus].effort.as_deref();
+        let script = nexus_launch_script(
+            seat,
+            "antigravity",
+            &model,
+            effort,
+            Some(Path::new("/home/demo")),
+            Path::new("/fleet/directives"),
+        )
+        .unwrap();
+        assert!(
+            script.starts_with("agy --mode auto --dangerously-skip-permissions --model test-model"),
+            "{script:?}"
+        );
+        assert_eq!(
+            script,
+            "agy --mode auto --dangerously-skip-permissions --model test-model --effort high"
+        );
+        assert!(argv::pane_run_fits(&script));
+        assert!(!script.contains("ANTIGRAVITY_HOME"), "{script:?}");
+    }
+
+    /// A configured `command` is still run as written on an Antigravity
+    /// seat — the operator's wrapper wins over the built-in flags.
+    #[test]
+    fn nexus_launch_script_keeps_a_configured_agy_command() {
+        let (_dir, mut config) = commandless_seat("antigravity", "ANTIGRAVITY_HOME");
+        let seat = config.accounts.get_mut("seat").unwrap();
+        seat.command = "agy-wrapper --review".into();
+        let script = nexus_launch_script(
+            seat,
+            "agy-wrapper --review",
+            "test-model",
+            None,
+            Some(Path::new("/home/demo")),
+            Path::new("/fleet/directives"),
+        )
+        .unwrap();
+        assert_eq!(script, "agy-wrapper --review");
+    }
+
+    /// Card `20261207-b-c5c711`: a command-less non-agy seat carries its
+    /// login on the launch line, since the Nexus pane has no spawn env.
+    #[test]
+    fn nexus_launch_script_prefixes_a_commandless_seat_with_its_login_env() {
+        let (dir, config) = commandless_seat("codex", "CODEX_HOME");
+        let seat = &config.accounts["seat"];
+        let home = dir.path().join("seat home");
+        let script = nexus_launch_script(
+            seat,
+            "codex",
+            "test-model",
+            None,
+            Some(Path::new("/home/demo")),
+            Path::new("/fleet/directives"),
+        )
+        .unwrap();
+        assert_eq!(script, format!("env 'CODEX_HOME={}' codex", home.display()));
+
+        let (dir, config) = commandless_seat("claude", "CLAUDE_CONFIG_DIR");
+        let seat = &config.accounts["seat"];
+        let home = dir.path().join("seat home");
+        let directives = Path::new("/fleet/directives");
+        let script = nexus_launch_script(
+            seat,
+            "claude",
+            "test-model",
+            None,
+            Some(Path::new("/home/demo")),
+            directives,
+        )
+        .unwrap();
+        assert_eq!(
+            script,
+            format!(
+                "env 'CLAUDE_CONFIG_DIR={}' {}",
+                home.display(),
+                mv_engine::trust::claude_orchestrator_launch(
+                    "claude",
+                    &home,
+                    Path::new("/home/demo"),
+                    directives,
+                )
+            )
         );
     }
 
@@ -3528,10 +3752,12 @@ mod tests {
                 std::fs::metadata(&seed).unwrap().modified().unwrap(),
                 modified
             );
-            assert_eq!(
-                std::fs::read_dir(seed.parent().unwrap()).unwrap().count(),
-                1
-            );
+            let non_lock_entries: Vec<_> = std::fs::read_dir(seed.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| !name.to_string_lossy().ends_with(".lock"))
+                .collect();
+            assert_eq!(non_lock_entries, vec![std::ffi::OsString::from("nexus.md")]);
             assert_eq!(
                 herdr.calls,
                 vec!["pane rename w1:p1 sandbox-nexu-ne · claude-interactive ·  · nexus-seat · nexus sandbox"]

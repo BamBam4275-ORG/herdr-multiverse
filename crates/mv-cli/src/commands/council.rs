@@ -990,16 +990,18 @@ fn fleet_capacity_inputs(
     project_root: &Path,
 ) -> engine_dispatch::FleetCapacityInputs {
     let live_statuses = super::dispatch::live_agent_statuses();
-    let (fleet_open, other_floor_gaps) =
+    let occupied = super::dispatch::fleet_worker_occupancy(config, live_statuses.as_ref());
+    let (_, other_floor_gaps) =
         super::dispatch::fleet_open_counts(config, project_name, live_statuses.as_ref());
     let project = &config.projects[project_name];
     engine_dispatch::FleetCapacityInputs {
         max_concurrent: config.max_concurrent,
-        fleet_open,
+        fleet_open: occupied.total(),
         project_open: super::dispatch::open_task_count(project_root),
         project_min_slots: project.min_slots,
         project_max_slots: project.max_slots,
         other_floor_gaps,
+        occupied,
         batch_count: council.councillors.iter().filter(|c| !c.skipped).count() as u32,
     }
 }

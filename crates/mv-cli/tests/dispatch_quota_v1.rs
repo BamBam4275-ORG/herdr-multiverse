@@ -346,6 +346,7 @@ pool = "claude:independent"
             mv_core::time::format_seconds_utc(reset),
         ),
     );
+    let before_gauges = fs::read(mv_state::gauge::store_path(&state_dir)).unwrap();
     let usage = sandbox.cli(&["accounts", "usage"]);
     assert_code(&usage, 0);
     let text = stdout(&usage);
@@ -375,9 +376,11 @@ pool = "claude:independent"
     };
     assert_eq!(row("claude-seat")["gauge"]["percent_left"], 60);
     assert_eq!(row("independent-seat")["gauge"]["percent_left"], 58);
-    let gauges = mv_state::gauge::load(&state_dir);
-    assert_eq!(gauges["claude:main"].percent_left, Some(60.0));
-    assert_eq!(gauges["claude:independent"].percent_left, Some(58.0));
+    assert_eq!(
+        fs::read(mv_state::gauge::store_path(&state_dir)).unwrap(),
+        before_gauges,
+        "accounts usage must never modify gauge-state.json"
+    );
     let report = dry_run(&sandbox);
     assert!(report.contains("  selected    claude-seat\n"), "{report}");
     assert!(!report.contains("quota hard ceiling"), "{report}");

@@ -22,6 +22,7 @@
 //! [`HaltQuery`] are the same seam for a project's rolling 24h
 //! reviewer-dispatch count and the fleet halt file.
 
+use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
@@ -834,6 +835,10 @@ pub struct FleetCapacityInputs {
     pub other_floor_gaps: Vec<(String, u32)>,
     /// How many seats this dispatch batch wants (usually `1`).
     pub batch_count: u32,
+    /// Brief task ids and untagged-slot count that make up
+    /// [`Self::fleet_open`]. Empty when the caller did not collect them;
+    /// a fleet-cap refusal then omits the detail line.
+    pub occupied: OccupiedList,
 }
 
 /// `concurrency_or_raise` + `project_slots_or_raise`
@@ -845,6 +850,7 @@ pub fn check_fleet_capacity(inputs: &FleetCapacityInputs) -> Result<(), Dispatch
         return Err(DispatchError::FleetCapExceeded {
             running: inputs.fleet_open,
             cap: inputs.max_concurrent,
+            occupied: OccupiedList::new(inputs.occupied.task_ids.clone(), inputs.occupied.untagged),
         });
     }
 
@@ -891,6 +897,8 @@ pub fn check_fleet_capacity(inputs: &FleetCapacityInputs) -> Result<(), Dispatch
 /// at timestamp `now`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrantCapacityView {
+    /// Own queues use a hard max_lanes ceiling, never fleet capacity grants.
+    pub own_queue: bool,
     /// Total remaining lanes reserved by active grants belonging to *other*
     /// projects (`grant.project != project`). Ordinary dispatch adds this to
     /// `live_open` (`effective_open = live_open + other_project_remaining`).
@@ -1051,11 +1059,14 @@ fn check_ordinary_capacity_with_grants(
     let adjusted = view.adjust_capacity_for_ordinary(inputs);
     match check_fleet_capacity(&adjusted) {
         Ok(()) => Ok(()),
-        Err(DispatchError::FleetCapExceeded { cap, .. }) if view.other_project_remaining > 0 => {
+        Err(DispatchError::FleetCapExceeded { cap, occupied, .. })
+            if view.other_project_remaining > 0 =>
+        {
             Err(DispatchError::FleetCapExceededWithGrants {
                 running: inputs.fleet_open,
                 reserved: view.other_project_remaining,
                 cap,
+                occupied,
             })
         }
         Err(err) => Err(err),
@@ -1068,10 +1079,14 @@ fn check_ordinary_capacity_with_grants(
 /// capacity failed but `view` has at least one active grant matching
 /// `(project, role)` (so seat selection must target a seat covered by it), or
 /// `Err(...)` when ordinary capacity failed and no matching grant exists.
+/// An own queue's hard capacity must pass even with a matching grant.
 pub fn check_fleet_capacity_with_grants(
     inputs: &FleetCapacityInputs,
     view: &GrantCapacityView,
 ) -> Result<bool, DispatchError> {
+    if view.own_queue {
+        check_fleet_capacity(inputs)?;
+    }
     match check_ordinary_capacity_with_grants(inputs, view) {
         Ok(()) => Ok(true),
         Err(_) if !view.matching_grants.is_empty() => Ok(false),
@@ -1088,6 +1103,8 @@ pub fn check_fleet_capacity_with_grants(
 ///   `seat`, and — when `requires_role_bypass` is `true` — explicitly naming
 ///   `role`) is selected for atomic consumption and allows bypassing fleet
 ///   `max_concurrent`, project ceiling, and floor-borrowing refusals.
+/// - Own queues always enforce their hard capacity first; a matching grant
+///   is consumed only for explicit role authorization, never fleet capacity.
 /// - If `requires_role_bypass` is `true` and no active grant explicitly names
 ///   `role` (and `seat`, if specified), admission is refused even when
 ///   ordinary capacity is available.
@@ -1097,6 +1114,12 @@ pub fn evaluate_final_admission_with_grants(
     seat: &str,
     requires_role_bypass: bool,
 ) -> Result<GrantCapacityDecision, DispatchError> {
+    if view.own_queue {
+        check_fleet_capacity(inputs)?;
+        if !requires_role_bypass {
+            return Ok(GrantCapacityDecision::Ordinary);
+        }
+    }
     let ordinary = check_ordinary_capacity_with_grants(inputs, view);
     if let Some(grant) = view.matching_grant_for_seat(seat, requires_role_bypass) {
         return Ok(GrantCapacityDecision::Granted {
@@ -1111,6 +1134,175 @@ pub fn evaluate_final_admission_with_grants(
     }
     ordinary?;
     Ok(GrantCapacityDecision::Ordinary)
+}
+
+// --- Single-seat projects, own queues, per-project seat caps ---------------
+//
+// Card `20261207-b-540d0a`. The config keys live in `mv_config::load`
+// (`ProjectPlacement`, `SeatSettings`); these are the pure decisions the
+// dispatch path applies at plan time and again at admission.
+
+/// How a project's `seat` pin shapes one dispatch's chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatPin {
+    /// No `seat` configured: the role's own chain, preferences, and
+    /// exclusions apply unchanged.
+    Unpinned,
+    /// The chain is `[seat]` alone; `--prefer`, fleet preference, and
+    /// `accounts prefer` reordering never apply.
+    Pinned {
+        seat: String,
+        /// A Critic reviewing on the pinned seat's own vendor: its
+        /// dispatch record carries `single_vendor_review=true`, and
+        /// [`DispatchRequest::pinned_vendor`] drops that vendor from the
+        /// author exclusions so the review can run at all.
+        single_vendor_review: bool,
+    },
+    /// A pinned project's Critic with `borrow_critic = true`, dispatched
+    /// with `--exclude-vendor` naming the pinned vendor: it uses the
+    /// role's configured chain like an unpinned project.
+    BorrowedCritic { seat: String },
+}
+
+impl SeatPin {
+    /// The seat a pinned chain resolves to, if any.
+    pub fn pinned_seat(&self) -> Option<&str> {
+        match self {
+            Self::Pinned { seat, .. } => Some(seat),
+            Self::Unpinned | Self::BorrowedCritic { .. } => None,
+        }
+    }
+
+    pub fn single_vendor_review(&self) -> bool {
+        matches!(
+            self,
+            Self::Pinned {
+                single_vendor_review: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Decide how `seat` (the project's pin, if any) applies to a dispatch of
+/// `role`. `excluded_vendors` are this dispatch's explicit
+/// `--exclude-vendor` values, already resolved to vendors
+/// ([`resolve_exclude_vendor`]).
+pub fn resolve_seat_pin(
+    project: &str,
+    seat: Option<&str>,
+    seat_vendor: &str,
+    borrow_critic: bool,
+    role: &str,
+    reviewer_role: &str,
+    excluded_vendors: &[String],
+) -> Result<SeatPin, DispatchError> {
+    let Some(seat) = seat else {
+        return Ok(SeatPin::Unpinned);
+    };
+    let excludes_pinned = excluded_vendors.iter().any(|v| v == seat_vendor);
+    if role == reviewer_role {
+        if borrow_critic && excludes_pinned {
+            return Ok(SeatPin::BorrowedCritic {
+                seat: seat.to_string(),
+            });
+        }
+        return Ok(SeatPin::Pinned {
+            seat: seat.to_string(),
+            single_vendor_review: true,
+        });
+    }
+    if excludes_pinned {
+        return Err(DispatchError::SeatPinExcluded {
+            project: project.to_string(),
+            seat: seat.to_string(),
+            vendor: seat_vendor.to_string(),
+            role: role.to_string(),
+        });
+    }
+    Ok(SeatPin::Pinned {
+        seat: seat.to_string(),
+        single_vendor_review: false,
+    })
+}
+
+/// A seat's fleet-wide limit: the lower of the state-file cap (`accounts
+/// limit`, which quota tuning also writes) and the operator's
+/// `[seats.<seat>] max_lanes` ceiling. `None` when neither is set.
+pub fn seat_limit(state_cap: Option<u32>, seat_max_lanes: Option<u32>) -> Option<u32> {
+    match (state_cap, seat_max_lanes) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The `(cap, open)` pair one seat is checked against for one project:
+/// the fleet-wide pair (`global_cap` against `global_open`, lanes on that
+/// seat across every project, fleet and own-queue alike) unless this
+/// project's own `seat_caps` entry is already full, in which case that
+/// pair binds instead. A seat is admitted only when neither is full, so
+/// the effective room is `min(project cap - project lanes, global
+/// headroom)`.
+pub fn bind_project_seat_cap(
+    global_cap: Option<u32>,
+    global_open: Option<u32>,
+    project_cap: Option<u32>,
+    project_open: u32,
+) -> (Option<u32>, Option<u32>) {
+    match project_cap {
+        Some(cap) if project_open >= cap => (Some(cap), Some(project_open)),
+        _ => (global_cap, global_open),
+    }
+}
+
+/// An own-queue project's capacity inputs: its own worker lanes against
+/// its own `max_lanes`, in place of the fleet's count and
+/// `max_concurrent`. Other projects' floors never bind it, since it never
+/// borrows fleet slots.
+pub fn own_queue_capacity_inputs(
+    inputs: &FleetCapacityInputs,
+    own_open: u32,
+    max_lanes: u32,
+) -> FleetCapacityInputs {
+    FleetCapacityInputs {
+        max_concurrent: max_lanes,
+        fleet_open: own_open,
+        project_open: inputs.project_open,
+        project_min_slots: 0,
+        project_max_slots: inputs.project_max_slots,
+        other_floor_gaps: Vec::new(),
+        batch_count: inputs.batch_count,
+        occupied: OccupiedList::default(),
+    }
+}
+
+/// An own-queue project's grant view: reservations hold fleet slots, not
+/// this project's own queue. Matching grants retain role authorization,
+/// but can never bypass the substituted hard `max_lanes` ceiling and are
+/// consumed only when role authorization is required.
+pub fn own_queue_grant_view(view: &GrantCapacityView) -> GrantCapacityView {
+    GrantCapacityView {
+        own_queue: true,
+        other_project_remaining: 0,
+        other_project_reserved: std::collections::BTreeMap::new(),
+        matching_grants: view.matching_grants.clone(),
+    }
+}
+
+/// Rename a fleet-cap refusal raised against
+/// [`own_queue_capacity_inputs`] to the own-queue refusal it really is.
+pub fn own_queue_error(error: DispatchError, project: &str) -> DispatchError {
+    match error {
+        DispatchError::FleetCapExceeded { running, cap, .. }
+        | DispatchError::FleetCapExceededWithGrants { running, cap, .. } => {
+            DispatchError::OwnQueueFull {
+                project: project.to_string(),
+                open: running,
+                max_lanes: cap,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Everything [`plan_dispatch`] needs about one dispatch request that
@@ -1133,6 +1325,10 @@ pub struct DispatchRequest<'a> {
     pub dispatch_prefer: &'a [String],
     /// Fleet-wide default preferred seats from runtime state (`accounts prefer`).
     pub fleet_prefer: &'a [String],
+    /// A seat-pinned Critic's own vendor ([`SeatPin::single_vendor_review`]):
+    /// dropped from the author exclusions so the review runs on the pinned
+    /// seat. `None` for every other dispatch.
+    pub pinned_vendor: Option<&'a str>,
     pub chain: &'a [Seat],
     pub policy: FallbackPolicy,
     pub review_policy: ReviewPolicy,
@@ -1157,6 +1353,155 @@ pub struct DispatchRequest<'a> {
     /// project is not quota-parked: missing sidecar, or a fleet
     /// `pending`/`wrapped`/`up` value, none of which refuse dispatch.
     pub quota_park: Option<QuotaPark>,
+}
+
+/// Maximum number of task ids listed explicitly in a fleet-cap refusal's
+/// `counted:` detail line.
+pub const MAX_OCCUPIED_DISPLAY_IDS: usize = 8;
+
+/// Maximum rendered byte length of the `counted: ...` detail line
+/// (excluding its leading newline) in a fleet-cap refusal.
+pub const MAX_OCCUPIED_DISPLAY_BYTES: usize = 256;
+
+/// Maximum byte length of any single task id rendered in `counted: ...`.
+const MAX_OCCUPIED_ID_BYTES: usize = 64;
+
+/// Counted fleet-worker occupancy carried onto a fleet-cap refusal:
+/// sorted brief task ids plus a count of untagged slots (live untracked
+/// worker panes or legacy rows with no task id). Never carries pane text
+/// or agent names. Empty [`Display`](fmt::Display) when both are empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OccupiedList {
+    pub task_ids: Vec<String>,
+    pub untagged: u32,
+}
+
+impl OccupiedList {
+    /// Normalized, deterministically sorted occupancy for a refusal detail
+    /// line. Any empty or control-only task id is counted as `untagged`
+    /// rather than emitted as a blank label.
+    pub fn new(task_ids: Vec<String>, untagged: u32) -> Self {
+        let mut clean = Vec::with_capacity(task_ids.len());
+        let mut total_untagged = untagged;
+        for raw in task_ids {
+            match sanitize_task_id(&raw) {
+                Some(id) => clean.push(id),
+                None => total_untagged = total_untagged.saturating_add(1),
+            }
+        }
+        clean.sort();
+        Self {
+            task_ids: clean,
+            untagged: total_untagged,
+        }
+    }
+
+    /// Total occupied slots represented by this list (`task_ids.len() + untagged`).
+    pub fn total(&self) -> u32 {
+        u32::try_from(self.task_ids.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.untagged)
+    }
+
+    /// Whether no occupancy entries were collected.
+    pub fn is_empty(&self) -> bool {
+        self.task_ids.is_empty() && self.untagged == 0
+    }
+
+    /// Renders the bounded `counted: ...` line (without a leading newline),
+    /// or `None` when empty.
+    fn format_counted_line(&self) -> Option<String> {
+        let mut ids: Vec<String> = Vec::with_capacity(self.task_ids.len());
+        let mut total_untagged = self.untagged;
+        for raw in &self.task_ids {
+            match sanitize_task_id(raw) {
+                Some(id) => ids.push(id),
+                None => total_untagged = total_untagged.saturating_add(1),
+            }
+        }
+        if ids.is_empty() {
+            if total_untagged == 0 {
+                return None;
+            }
+            return Some(format!("counted: {total_untagged} untagged"));
+        }
+        ids.sort();
+        let total_ids = ids.len();
+        let mut line = String::from("counted: ");
+        let mut shown = 0usize;
+        for raw_id in ids.iter().take(MAX_OCCUPIED_DISPLAY_IDS) {
+            let id = truncate_utf8(raw_id, MAX_OCCUPIED_ID_BYTES);
+            let sep = if shown == 0 { "" } else { ", " };
+            let remaining_after = total_ids - (shown + 1);
+            let trailer = occupied_trailer(remaining_after, total_untagged);
+            let needed = line.len() + sep.len() + id.len() + trailer.len();
+            if needed > MAX_OCCUPIED_DISPLAY_BYTES {
+                break;
+            }
+            line.push_str(sep);
+            line.push_str(&id);
+            shown += 1;
+        }
+        let omitted = total_ids - shown;
+        if shown == 0 {
+            let summary = if total_untagged > 0 {
+                format!("counted: +{omitted} more, +{total_untagged} untagged")
+            } else {
+                format!("counted: +{omitted} more")
+            };
+            return Some(summary);
+        }
+        line.push_str(&occupied_trailer(omitted, total_untagged));
+        Some(line)
+    }
+}
+
+fn sanitize_task_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    let budget = max_bytes.saturating_sub(ellipsis.len());
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let mut out = String::with_capacity(end + ellipsis.len());
+    out.push_str(&s[..end]);
+    out.push_str(ellipsis);
+    out
+}
+
+fn occupied_trailer(omitted: usize, untagged: u32) -> String {
+    match (omitted, untagged) {
+        (0, 0) => String::new(),
+        (m, 0) => format!(" (+{m} more)"),
+        (0, u) => format!(" (+{u} untagged)"),
+        (m, u) => format!(" (+{m} more, +{u} untagged)"),
+    }
+}
+
+impl fmt::Display for OccupiedList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(line) = self.format_counted_line() {
+            write!(f, "\n{line}")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Every typed refusal [`plan_dispatch`] and its helpers can raise.
@@ -1256,24 +1601,31 @@ pub enum DispatchError {
     /// `workers N/CAP` count `multiverse workers` prints (cards
     /// `20261122-b-4ad223`, `20261122-b-8a6be8`), so dispatch, council, and
     /// the `--wait-for-seat` progress line all name the number the panel
-    /// shows rather than a second phrasing of it.
+    /// shows rather than a second phrasing of it. When the caller collected
+    /// occupancy identities, the message names them (card
+    /// `20261207-b-4cee5a`) so a later mismatch report is diagnosable.
     #[error(
         "workers {running}/{cap}: {running} agent(s) already running and max_concurrent is {cap}; \
-         nothing was started"
+         nothing was started{occupied}"
     )]
-    FleetCapExceeded { running: u32, cap: u32 },
+    FleetCapExceeded {
+        running: u32,
+        cap: u32,
+        occupied: OccupiedList,
+    },
 
     /// Starting this batch would exceed `max_concurrent` once active operator
     /// lane reservations held by other projects are counted as occupied.
     #[error(
         "workers {running}/{cap} (+ {reserved} reserved by active grants): {} effective slot(s) \
-         occupied and max_concurrent is {cap}; nothing was started",
+         occupied and max_concurrent is {cap}; nothing was started{occupied}",
         running.saturating_add(*.reserved)
     )]
     FleetCapExceededWithGrants {
         running: u32,
         reserved: u32,
         cap: u32,
+        occupied: OccupiedList,
     },
 
     /// The selected seat's `roles_allowed` does not include this role and no
@@ -1287,6 +1639,45 @@ pub enum DispatchError {
     /// Starting this batch would exceed the project's own slot ceiling.
     #[error("project already has {open} agent(s) running and its ceiling is {ceiling}; nothing was started")]
     ProjectCeilingExceeded { open: u32, ceiling: u32 },
+
+    /// An own-queue project (`queue = "own"`) is already at its own
+    /// `max_lanes`; the fleet's `max_concurrent` is never consulted for it.
+    #[error(
+        "own queue {project} {open}/{max_lanes}: {open} lane(s) already running and the \
+         project's max_lanes is {max_lanes}; nothing was started"
+    )]
+    OwnQueueFull {
+        project: String,
+        open: u32,
+        max_lanes: u32,
+    },
+
+    /// A seat-pinned project was asked to exclude its only seat's vendor
+    /// for a role that may not borrow another one.
+    #[error(
+        "project {project:?} is pinned to seat {seat:?} (vendor {vendor:?}); excluding that \
+         vendor would leave this {role} no seat. Only a Critic may borrow another vendor, and \
+         only when the project sets borrow_critic = true"
+    )]
+    SeatPinExcluded {
+        project: String,
+        seat: String,
+        vendor: String,
+        role: String,
+    },
+
+    /// A seat-pinned project's only seat cannot take this dispatch now —
+    /// it never falls back to another seat.
+    #[error(
+        "project {project:?} is pinned to seat {seat:?} ({limit}); it never falls back to \
+         another seat, so nothing was started: {reason}"
+    )]
+    SeatPinUnavailable {
+        project: String,
+        seat: String,
+        limit: String,
+        reason: String,
+    },
 
     /// Starting this batch would borrow fleet capacity that another
     /// project still needs to reach its own configured floor.
@@ -1315,8 +1706,9 @@ pub enum DispatchError {
     /// `--wait-for-seat` spent its whole budget waiting on fleet or
     /// project capacity and `refusal` still stood (card
     /// `20261122-b-4c82c5`): the same refusal a synchronous check raises,
-    /// plus how long this dispatch waited for it to clear.
-    #[error("{refusal}{}", waited_note(*.waited_secs))]
+    /// plus how long this dispatch waited for it to clear on the first
+    /// line, keeping any trailing `counted:` detail line underneath.
+    #[error("{}", format_capacity_wait_timed_out(.refusal, *.waited_secs))]
     CapacityWaitTimedOut {
         refusal: Box<DispatchError>,
         waited_secs: f64,
@@ -1329,6 +1721,22 @@ pub enum DispatchError {
 /// refusal so all three say it the same way.
 pub fn waited_note(waited_secs: f64) -> String {
     format!(" (gave up after waiting {waited_secs:.0}s with --wait-for-seat)")
+}
+
+/// Appends [`waited_note`] to the first line of `refusal`, leaving any
+/// trailing detail lines (such as a fleet-cap refusal's `counted: ...`
+/// line) intact underneath so callers reading line 1 see the exact same
+/// first line as before.
+pub fn append_waited_note(refusal: &str, waited_secs: f64) -> String {
+    let note = waited_note(waited_secs);
+    match refusal.split_once('\n') {
+        Some((first, rest)) => format!("{first}{note}\n{rest}"),
+        None => format!("{refusal}{note}"),
+    }
+}
+
+fn format_capacity_wait_timed_out(refusal: &DispatchError, waited_secs: f64) -> String {
+    append_waited_note(&refusal.to_string(), waited_secs)
 }
 
 /// Polls `capacity` — a fresh re-count on every call, never a frozen
@@ -1547,13 +1955,16 @@ pub fn plan_dispatch_with_quota_and_grants(
         now,
     )?;
 
-    let trail = author_exclusions(
+    let mut trail = author_exclusions(
         req.project,
         req.reviewing,
         req.explicit_exclude_vendor,
         routing,
         accounts,
     )?;
+    if let Some(pinned) = req.pinned_vendor {
+        trail.vendors.retain(|vendor| vendor != pinned);
+    }
 
     let resolved_dispatch_prefer = resolve_preferred_seats(req.dispatch_prefer, accounts)?;
     let resolved_fleet_prefer = resolve_fleet_preferred_seats(req.fleet_prefer, accounts);
@@ -2356,6 +2767,7 @@ mod tests {
             explicit_exclude_vendor: &[],
             dispatch_prefer: &[],
             fleet_prefer: &[],
+            pinned_vendor: None,
             chain: &chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -2422,6 +2834,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         }
     }
@@ -2432,6 +2845,119 @@ mod tests {
         inputs.fleet_open = 5;
         let err = check_fleet_capacity(&inputs).unwrap_err();
         assert!(matches!(err, DispatchError::FleetCapExceeded { .. }));
+    }
+
+    #[test]
+    fn fleet_cap_refusal_lists_counted_occupancy() {
+        let mut inputs = capacity();
+        inputs.fleet_open = 5;
+        inputs.max_concurrent = 5;
+        inputs.occupied = OccupiedList::new(
+            vec![
+                "20261207-builder-bbbbbb".into(),
+                "20261207-builder-aaaaaa".into(),
+            ],
+            1,
+        );
+        let err = check_fleet_capacity(&inputs).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "workers 5/5: 5 agent(s) already running and max_concurrent is 5; nothing was started\n\
+             counted: 20261207-builder-aaaaaa, 20261207-builder-bbbbbb (+1 untagged)"
+        );
+
+        inputs.occupied = OccupiedList::new(Vec::new(), 2);
+        let err = check_fleet_capacity(&inputs).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "workers 5/5: 5 agent(s) already running and max_concurrent is 5; nothing was started\n\
+             counted: 2 untagged"
+        );
+
+        inputs.occupied = OccupiedList::default();
+        let err = check_fleet_capacity(&inputs).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "workers 5/5: 5 agent(s) already running and max_concurrent is 5; nothing was started"
+        );
+    }
+
+    #[test]
+    fn fleet_cap_refusal_bounds_item_count_and_byte_length() {
+        // More task ids than MAX_OCCUPIED_DISPLAY_IDS: bounded prefix + (+M more).
+        let mut inputs = capacity();
+        inputs.fleet_open = 14;
+        inputs.max_concurrent = 12;
+        inputs.occupied = OccupiedList::new(
+            (1..=12)
+                .rev()
+                .map(|i| format!("20261207-builder-{i:06}"))
+                .collect(),
+            2,
+        );
+        let err = check_fleet_capacity(&inputs).unwrap_err();
+        let text = err.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(
+            lines[0],
+            "workers 14/12: 14 agent(s) already running and max_concurrent is 12; nothing was started"
+        );
+        assert!(
+            lines[1].len() <= MAX_OCCUPIED_DISPLAY_BYTES,
+            "counted line exceeded byte cap: {} > {MAX_OCCUPIED_DISPLAY_BYTES}: {}",
+            lines[1].len(),
+            lines[1]
+        );
+        assert!(lines[1].contains("20261207-builder-000001"), "{text}");
+        assert!(lines[1].contains("20261207-builder-000008"), "{text}");
+        assert!(!lines[1].contains("20261207-builder-000009"), "{text}");
+        assert!(lines[1].ends_with(" (+4 more, +2 untagged)"), "{text}");
+
+        // Without untagged entries, trailer carries only (+M more).
+        inputs.occupied.untagged = 0;
+        let text_no_untagged = check_fleet_capacity(&inputs).unwrap_err().to_string();
+        let line2 = text_no_untagged.lines().nth(1).unwrap();
+        assert!(line2.ends_with(" (+4 more)"), "{text_no_untagged}");
+        assert!(!line2.contains("untagged"), "{text_no_untagged}");
+        assert!(line2.len() <= MAX_OCCUPIED_DISPLAY_BYTES, "{line2}");
+
+        // Overlong labels + embedded control/newline chars: bounded by byte
+        // ceiling and never adds extra lines.
+        let mut overlong: Vec<String> = (0..10)
+            .map(|i| format!("task-{i:02}-{}", "x".repeat(200)))
+            .collect();
+        overlong.push("20261207-builder-ctrl\ninjected-line".into());
+        inputs.occupied = OccupiedList::new(overlong, 0);
+        let text_long = check_fleet_capacity(&inputs).unwrap_err().to_string();
+        let long_lines: Vec<&str> = text_long.lines().collect();
+        assert_eq!(long_lines.len(), 2, "{text_long}");
+        assert!(
+            long_lines[1].len() <= MAX_OCCUPIED_DISPLAY_BYTES,
+            "overlong counted line exceeded byte cap: {} > {MAX_OCCUPIED_DISPLAY_BYTES}: {}",
+            long_lines[1].len(),
+            long_lines[1]
+        );
+        assert!(long_lines[1].contains("..."), "{text_long}");
+        assert!(long_lines[1].contains("(+"), "{text_long}");
+        assert!(long_lines[1].ends_with(" more)"), "{text_long}");
+
+        // CapacityWaitTimedOut keeps waited_note on the first line and the
+        // counted line underneath.
+        let timed_out = DispatchError::CapacityWaitTimedOut {
+            refusal: Box::new(DispatchError::FleetCapExceeded {
+                running: 1,
+                cap: 1,
+                occupied: OccupiedList::new(vec!["20261207-builder-aaaaaa".into()], 0),
+            }),
+            waited_secs: 5.0,
+        };
+        assert_eq!(
+            timed_out.to_string(),
+            "workers 1/1: 1 agent(s) already running and max_concurrent is 1; nothing was started \
+             (gave up after waiting 5s with --wait-for-seat)\n\
+             counted: 20261207-builder-aaaaaa"
+        );
     }
 
     #[test]
@@ -2559,6 +3085,7 @@ mod tests {
             explicit_exclude_vendor: &[],
             dispatch_prefer: &[],
             fleet_prefer: &[],
+            pinned_vendor: None,
             chain: &chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -2606,6 +3133,7 @@ mod tests {
             explicit_exclude_vendor: &[],
             dispatch_prefer: &[],
             fleet_prefer: &[],
+            pinned_vendor: None,
             chain: &chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -2656,6 +3184,7 @@ mod tests {
             explicit_exclude_vendor: &[],
             dispatch_prefer: &[],
             fleet_prefer: &[],
+            pinned_vendor: None,
             chain: &chain,
             policy: FallbackPolicy::Queue,
             review_policy: ReviewPolicy::default(),
@@ -2706,6 +3235,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         }
     }
@@ -2776,7 +3306,11 @@ mod tests {
         };
         assert!(matches!(
             **refusal,
-            DispatchError::FleetCapExceeded { running: 1, cap: 1 }
+            DispatchError::FleetCapExceeded {
+                running: 1,
+                cap: 1,
+                ..
+            }
         ));
         assert_eq!(*waited_secs, 5.0);
         assert_eq!(
@@ -2838,6 +3372,7 @@ mod tests {
             explicit_exclude_vendor: &[],
             dispatch_prefer: &[],
             fleet_prefer: &[],
+            pinned_vendor: None,
             chain,
             policy: FallbackPolicy::Degrade,
             review_policy: ReviewPolicy::default(),
@@ -3598,6 +4133,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
 
@@ -3612,7 +4148,8 @@ mod tests {
             DispatchError::FleetCapExceededWithGrants {
                 running: 3,
                 reserved: 1,
-                cap: 4
+                cap: 4,
+                ..
             }
         ));
         assert!(err
@@ -3645,6 +4182,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: Some(2),
             other_floor_gaps: vec![("project-b".into(), 1)],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
 
@@ -3667,6 +4205,7 @@ mod tests {
             project_min_slots: 1,
             project_max_slots: None,
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
         let view_b = grant_capacity_view(&state, "project-b", "builder", 50);
@@ -3677,7 +4216,8 @@ mod tests {
             DispatchError::FleetCapExceededWithGrants {
                 running: 0,
                 reserved: 6,
-                cap: 4
+                cap: 4,
+                ..
             }
         ));
     }
@@ -3703,6 +4243,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: vec![("project-b".into(), 1), ("project-c".into(), 1)],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
         // effective_open = 1 + 2 = 3; batch 1 would leave free_after = 0,
@@ -3760,6 +4301,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: Some(1),
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
 
@@ -3811,6 +4353,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
         let view_wild = grant_capacity_view(&wildcard_only, "project-a", "builder", 50);
@@ -3873,6 +4416,7 @@ mod tests {
             explicit_exclude_vendor: &[],
             dispatch_prefer: &[],
             fleet_prefer: &[],
+            pinned_vendor: None,
             chain: &chain,
             policy: FallbackPolicy::Warn,
             review_policy: ReviewPolicy::default(),
@@ -3962,6 +4506,7 @@ mod tests {
             project_min_slots: 0,
             project_max_slots: None,
             other_floor_gaps: vec![],
+            occupied: OccupiedList::default(),
             batch_count: 1,
         };
         let ordinary_sel = plan_dispatch_with_quota_and_grants(
@@ -4004,5 +4549,211 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, DispatchError::ChainExhausted(_)));
+    }
+
+    // --- Card 20261207-b-540d0a: single-seat projects -----------------------
+
+    #[test]
+    fn an_unpinned_project_is_unpinned_for_every_role() {
+        for role in ["builder", "critic", "nexus"] {
+            assert_eq!(
+                resolve_seat_pin("demo", None, "codex", false, role, "critic", &[]).unwrap(),
+                SeatPin::Unpinned
+            );
+        }
+    }
+
+    #[test]
+    fn a_pinned_project_pins_every_role_and_flags_a_same_vendor_critic() {
+        for role in ["builder", "scout", "nexus", "seer"] {
+            let pin = resolve_seat_pin("demo", Some("seat-a"), "codex", false, role, "critic", &[])
+                .unwrap();
+            assert_eq!(pin.pinned_seat(), Some("seat-a"), "{role}");
+            assert!(!pin.single_vendor_review(), "{role}");
+        }
+        let critic = resolve_seat_pin(
+            "demo",
+            Some("seat-a"),
+            "codex",
+            false,
+            "critic",
+            "critic",
+            &["codex".to_string()],
+        )
+        .unwrap();
+        assert_eq!(critic.pinned_seat(), Some("seat-a"));
+        assert!(critic.single_vendor_review());
+    }
+
+    #[test]
+    fn only_a_borrowing_critic_excluding_the_pinned_vendor_leaves_the_pin() {
+        let excluded = ["codex".to_string()];
+        let borrowed = resolve_seat_pin(
+            "demo",
+            Some("seat-a"),
+            "codex",
+            true,
+            "critic",
+            "critic",
+            &excluded,
+        )
+        .unwrap();
+        assert_eq!(
+            borrowed,
+            SeatPin::BorrowedCritic {
+                seat: "seat-a".into()
+            }
+        );
+        assert_eq!(borrowed.pinned_seat(), None);
+        // borrow_critic without the exclusion still reviews on the pin.
+        let same_seat = resolve_seat_pin(
+            "demo",
+            Some("seat-a"),
+            "codex",
+            true,
+            "critic",
+            "critic",
+            &[],
+        )
+        .unwrap();
+        assert!(same_seat.single_vendor_review());
+        // A non-Critic role may never exclude its only seat.
+        let err = resolve_seat_pin(
+            "demo",
+            Some("seat-a"),
+            "codex",
+            true,
+            "builder",
+            "critic",
+            &excluded,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DispatchError::SeatPinExcluded { .. }));
+        assert!(err.to_string().contains("seat-a"), "{err}");
+    }
+
+    #[test]
+    fn seat_limit_is_the_lower_of_state_cap_and_seat_ceiling() {
+        assert_eq!(seat_limit(None, None), None);
+        assert_eq!(seat_limit(Some(3), None), Some(3));
+        assert_eq!(seat_limit(None, Some(4)), Some(4));
+        assert_eq!(seat_limit(Some(6), Some(4)), Some(4));
+        assert_eq!(seat_limit(Some(2), Some(4)), Some(2));
+    }
+
+    #[test]
+    fn a_full_project_seat_cap_binds_even_with_global_headroom() {
+        // Project cap 1 with 1 lane open: full, though the seat has room.
+        assert_eq!(
+            bind_project_seat_cap(Some(4), Some(1), Some(1), 1),
+            (Some(1), Some(1))
+        );
+        // Project cap with room: the fleet-wide pair decides.
+        assert_eq!(
+            bind_project_seat_cap(Some(4), Some(3), Some(2), 0),
+            (Some(4), Some(3))
+        );
+        assert_eq!(
+            bind_project_seat_cap(Some(4), Some(4), Some(2), 0),
+            (Some(4), Some(4))
+        );
+        // No project cap: unchanged, including an unknown count.
+        assert_eq!(
+            bind_project_seat_cap(Some(4), None, None, 9),
+            (Some(4), None)
+        );
+        // Uncapped seat, capped project.
+        assert_eq!(
+            bind_project_seat_cap(None, None, Some(2), 2),
+            (Some(2), Some(2))
+        );
+        assert_eq!(bind_project_seat_cap(None, None, Some(2), 1), (None, None));
+    }
+
+    fn fleet_at_max() -> FleetCapacityInputs {
+        FleetCapacityInputs {
+            max_concurrent: 2,
+            fleet_open: 2,
+            project_open: 0,
+            project_min_slots: 0,
+            project_max_slots: None,
+            other_floor_gaps: vec![("other".into(), 2)],
+            occupied: OccupiedList::default(),
+            batch_count: 1,
+        }
+    }
+
+    #[test]
+    fn an_own_queue_dispatch_ignores_a_full_fleet() {
+        let fleet = fleet_at_max();
+        assert!(matches!(
+            check_fleet_capacity(&fleet),
+            Err(DispatchError::FleetCapExceeded { .. })
+        ));
+        let own = own_queue_capacity_inputs(&fleet, 1, 2);
+        assert!(check_fleet_capacity(&own).is_ok());
+    }
+
+    #[test]
+    fn an_own_queue_at_max_lanes_refuses_naming_its_own_queue() {
+        let own = own_queue_capacity_inputs(&fleet_at_max(), 2, 2);
+        let err = own_queue_error(check_fleet_capacity(&own).unwrap_err(), "demo");
+        assert!(
+            matches!(
+                err,
+                DispatchError::OwnQueueFull {
+                    open: 2,
+                    max_lanes: 2,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().starts_with("own queue demo 2/2"), "{err}");
+        assert!(!err.to_string().contains("max_concurrent"), "{err}");
+    }
+
+    #[test]
+    fn an_own_queue_does_not_count_other_projects_grants() {
+        let view = GrantCapacityView {
+            own_queue: false,
+            other_project_remaining: 5,
+            other_project_reserved: [("other".to_string(), 5)].into_iter().collect(),
+            matching_grants: Vec::new(),
+        };
+        let own = own_queue_capacity_inputs(&fleet_at_max(), 0, 2);
+        assert!(check_fleet_capacity_with_grants(&own, &view).is_err());
+        assert!(check_fleet_capacity_with_grants(&own, &own_queue_grant_view(&view)).unwrap());
+    }
+    #[test]
+    fn matching_grant_never_bypasses_own_queue_max_lanes() {
+        let state = grant_state_with(vec![active_grant(
+            "own-grant",
+            "demo",
+            2,
+            100,
+            Some("seat-a"),
+            Some("scout"),
+        )]);
+        let view = own_queue_grant_view(&grant_capacity_view(&state, "demo", "scout", 50));
+        let full = own_queue_capacity_inputs(&fleet_at_max(), 2, 2);
+        assert!(check_fleet_capacity_with_grants(&full, &view).is_err());
+        for role_bypass in [false, true] {
+            assert!(
+                evaluate_final_admission_with_grants(&full, &view, "seat-a", role_bypass).is_err()
+            );
+        }
+        let room = own_queue_capacity_inputs(&fleet_at_max(), 1, 2);
+        assert_eq!(
+            evaluate_final_admission_with_grants(&room, &view, "seat-a", false).unwrap(),
+            GrantCapacityDecision::Ordinary
+        );
+        assert!(matches!(
+            evaluate_final_admission_with_grants(&room, &view, "seat-a", true).unwrap(),
+            GrantCapacityDecision::Granted {
+                bypassed_capacity: false,
+                ..
+            }
+        ));
     }
 }

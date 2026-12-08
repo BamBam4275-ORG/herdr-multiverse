@@ -42,15 +42,12 @@
 //!   empty Herdr listing renders `(none)`. `read_inbox` is never called:
 //!   it writes `activity.lastseen`, which `--read-only` must not do.
 //! - Every account now gets a quota window line (`LiveSource::read_quota`,
-//!   card `20261102-b-c1a2e5`): Codex keeps its live session-log reader
-//!   (`limits::read_and_record_codex_usage`, or `limits::read_codex_usage`
-//!   under `--read-only` / `MULTIVERSE_READ_ONLY=1`); Grok reads passively
-//!   from `mv_state::gauge` and Home's seat-usage file without spawning
-//!   `grok usage --json`; every other kind reads back whatever the shared
-//!   `mv_state::gauge` store already holds for that pool (plain structs,
-//!   not `serde_json::Value` — no new dependency needed), falling back to
-//!   the same `"window: n/a (not reported)"` line `board.py`'s
-//!   `_window_lines` does when nothing has been recorded yet.
+//!   card `20261102-b-c1a2e5`) through the shared read-only
+//!   `accounts::read_seat_gauge` view: configured `[accounts.<name>.usage]`
+//!   providers read their normalized `gauge-state.json` entry; unconfigured
+//!   seats read their passive vendor source without spawning a provider,
+//!   `curl`, or `grok`, and without writing `gauge-state.json`. Missing or
+//!   stale readings fall back to `"window: n/a (...)"`.
 //! - Claude accounts now get a real 24h token total (`claude_tokens_24h`,
 //!   card `20261102-b-2c4922`'s token-usage half): every `*.jsonl` under
 //!   `<config_dir>/projects/`, summed with `mv_engine::usage::
@@ -85,7 +82,7 @@ use mv_board::card::{
 };
 use mv_board::render::{BoardSnapshot, FleetHealth, FleetSnapshot, ProjectSnapshot};
 use mv_board::status_cards::{
-    GrantEntry, GrantsSnapshot, LastCycleEntry, MailEntry, OwedReply, SeatsSnapshot,
+    GrantEntry, GrantsSnapshot, LastCycleEntry, MailEntry, OwedReply, ReviewEntry, SeatsSnapshot,
 };
 use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
@@ -100,9 +97,9 @@ use mv_state::tasks::{AgentPanes, ReconcileRequest, TaskStatus};
 use super::board::{BoardDataSource, BoardScope, BoardView};
 use super::doctor::state_dir_from_config;
 use super::fleet_facts::{
-    configured_projects, cycle_stamps, cycling_and_parked, interactive_account, last_mail_look,
-    mail_state, owed_asks, project_short, projects_in_declaration_order, seat_open_count,
-    worker_counts, LiveAgent, MailState, WorkerCounts,
+    configured_projects, cycle_stamps, cycling_and_parked, last_mail_look, mail_state, owed_asks,
+    project_short, projects_in_declaration_order, seat_open_count, worker_counts, LiveAgent,
+    MailState, WorkerCounts,
 };
 use super::run_herdr;
 use super::workers::GrantReservations;
@@ -422,11 +419,6 @@ impl QuotaReading {
         self
     }
 
-    /// Whether the primary window is stale under [`super::accounts::gauge_is_stale`].
-    fn primary_is_stale(&self, now: OffsetDateTime) -> bool {
-        super::accounts::gauge_is_stale(self.resets_at, self.observed_at, self.window_minutes, now)
-    }
-
     /// Whether either *fresh* window is at or below `floor` — `board.py`'s
     /// `is_draining` check, which treats either window crossing the fleet
     /// quota floor as draining, not only the primary one. A window
@@ -675,6 +667,56 @@ fn cwd_project_at(config: &Config, cwd: &Path) -> Option<Project> {
 
 // --- the real data source -------------------------------------------------
 
+type Tokens24hKey = (String, PathBuf);
+
+struct CachedTokens24h {
+    computed_at: OffsetDateTime,
+    value: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GAUGE_LOADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TOKEN_24H_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CLAUDE_TRANSCRIPT_PARSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_gauge_load_count() {
+    GAUGE_LOADS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn gauge_load_count() -> u32 {
+    GAUGE_LOADS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_token_24h_read_count() {
+    TOKEN_24H_READS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn token_24h_read_count() -> u32 {
+    TOKEN_24H_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_claude_transcript_parse_count() {
+    CLAUDE_TRANSCRIPT_PARSES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn claude_transcript_parse_count() -> u32 {
+    CLAUDE_TRANSCRIPT_PARSES.with(std::cell::Cell::get)
+}
+
+fn load_gauges(state_dir: &Path) -> mv_state::gauge::GaugeMap {
+    #[cfg(test)]
+    GAUGE_LOADS.with(|count| count.set(count.get() + 1));
+    mv_state::gauge::load(state_dir)
+}
+
 /// The real [`super::board::BoardDataSource`] — see the module doc above
 /// for what it wires together and narrows relative to the Python oracle.
 pub(crate) struct LiveSource {
@@ -683,7 +725,9 @@ pub(crate) struct LiveSource {
     active: bool,
     reconcile: bool,
     read_only: bool,
+    watch_tick: Option<std::time::Duration>,
     agent_fingerprint: std::cell::Cell<u64>,
+    tokens_24h_cache: std::cell::RefCell<HashMap<Tokens24hKey, CachedTokens24h>>,
 }
 
 impl LiveSource {
@@ -699,15 +743,25 @@ impl LiveSource {
         let state_dir = state_dir_from_config(&path);
         let read_only = args.get_flag("read-only")
             || std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
+        let watch_tick = match args.get_one::<crate::args::WatchArg>("watch") {
+            Some(crate::args::WatchArg::Seconds(seconds)) => Some(
+                std::time::Duration::try_from_secs_f64(*seconds)
+                    .unwrap_or(std::time::Duration::MAX),
+            ),
+            Some(crate::args::WatchArg::FromConfig) => Some(std::time::Duration::from_secs(
+                u64::from(config.board.refresh_seconds.max(1)),
+            )),
+            None => None,
+        };
         Ok(Self {
             config,
             state_dir,
             active: args.get_flag("active"),
-            reconcile: !args.get_flag("no-reconcile")
-                && !read_only
-                && args.get_one::<crate::args::WatchArg>("watch").is_none(),
+            reconcile: !args.get_flag("no-reconcile") && !read_only && watch_tick.is_none(),
             read_only,
+            watch_tick,
             agent_fingerprint: std::cell::Cell::new(0),
+            tokens_24h_cache: std::cell::RefCell::new(HashMap::new()),
         })
     }
 
@@ -791,6 +845,9 @@ impl LiveSource {
                     }
                 }
                 if !unknown.is_empty() {
+                    if let Some(err) = super::renamed_projects_error(&self.config, &unknown) {
+                        return Err(err);
+                    }
                     let mut known: Vec<&str> =
                         self.config.projects.keys().map(String::as_str).collect();
                     known.sort_unstable();
@@ -850,12 +907,27 @@ impl LiveSource {
         }
     }
 
+    #[cfg(test)]
     fn account_snapshot(
+        &self,
+        account: &Account,
+        agents: Option<&[LiveAgent]>,
+        as_of: &str,
+        now: OffsetDateTime,
+    ) -> AccountSnapshot {
+        let gauges = load_gauges(&self.state_dir);
+        let mut poll_tokens = HashMap::new();
+        self.account_snapshot_with(account, agents, as_of, now, &gauges, &mut poll_tokens)
+    }
+
+    fn account_snapshot_with(
         &self,
         account: &Account,
         agents: Option<&[LiveAgent]>,
         _as_of: &str,
         now: OffsetDateTime,
+        gauges: &mv_state::gauge::GaugeMap,
+        poll_tokens: &mut HashMap<Tokens24hKey, Option<String>>,
     ) -> AccountSnapshot {
         let status = breaker::pool_status(&self.state_dir, &account.pool);
         // Both cap and lend are seat-state, written by `accounts limit`/
@@ -887,7 +959,7 @@ impl LiveSource {
         // `HERDR_BIN_PATH`, where Python's board reads it as full.
         let at_cap = cap.is_some_and(|cap| open.is_none_or(|open| open >= cap));
 
-        let quota = self.read_quota(account, now);
+        let (quota, provider_error) = self.read_quota(account, gauges, now);
         let floor = self.config.dispatch_min_quota_percent;
         let draining = floor > 0
             && quota
@@ -1004,149 +1076,65 @@ impl LiveSource {
             over_cap,
             detail,
             quota_windows,
-            tokens_24h: self.tokens_24h(account, now),
+            tokens_24h: self.tokens_24h(account, now, poll_tokens),
             as_of: None,
             // Filled by `fleet_health` from the shared grant read; stays
             // unknown rather than none if that never happens.
             grants: GrantsSnapshot::Unknown,
+            provider_error: provider_error.map(str::to_owned),
         }
     }
 
     /// `account`'s most recent quota reading, for the ACCOUNTS card's
-    /// window lines and DRAINING check. Codex reads its session logs;
-    /// Antigravity reads Home's passive gauge. Grok reads its file/store
-    /// without a live probe. Claude reads an explicitly configured pool
-    /// usage file, falling back to its own statusLine sidecar/store. A
-    /// missing or stale reading is no gauge, never an error. Board reads
-    /// never persist Claude or Grok gauge updates.
-    fn read_quota(&self, account: &Account, now: OffsetDateTime) -> Option<QuotaReading> {
-        if account.kind == "antigravity" {
-            let entry = usage::antigravity_gauge(&self.state_dir, now)?;
-            return entry.percent_left.map(|primary| {
-                QuotaReading {
-                    primary: Some(primary),
-                    secondary: entry.percent_left_secondary,
-                    ..Default::default()
-                }
-                .with_clocks(&entry)
-            });
-        }
-        if account.kind == "grok" || account.vendor == "grok" {
-            // Card `20261204-b-a2324e`: `board` is a read path and must never
-            // spawn `grok usage --json`. Read passively from the stored gauge
-            // (`gauge-state.json`) and Home's seat-usage file (`grok.json` or
-            // per-account `usage_file`), preferring the newer observation.
-            let stored = mv_state::gauge::load(&self.state_dir).remove(&account.pool);
-            let path = usage::grok_usage_path(
-                &self.state_dir,
-                account.usage_file.as_deref().map(Path::new),
-            );
-            let file_reading =
-                usage::read_grok_usage_raw_with(|| None, &path, now, mv_core::time::local_datetime)
-                    .filter(|reading| !reading.is_stale(now));
-            let entry = match file_reading {
-                Some(reading) => limits::grok_seat_gauge(&reading, stored.as_ref()).or(stored),
-                None => stored,
-            }?;
-            let reading = entry.percent_left.map(|primary| {
-                QuotaReading {
-                    primary: Some(primary),
-                    secondary: entry.percent_left_secondary,
-                    ..Default::default()
-                }
-                .with_clocks(&entry)
-            })?;
-            return (!reading.primary_is_stale(now)).then_some(reading);
-        }
-        if account.kind == "claude" || account.vendor == "claude" {
-            if let Some(entry) = super::accounts::claude_seat_gauge(
-                &self.state_dir,
-                account.usage_file.as_deref().map(Path::new),
-                now,
-            ) {
-                return entry.percent_left.map(|primary| {
-                    QuotaReading {
-                        primary: Some(primary),
-                        secondary: entry.percent_left_secondary,
-                        summary: entry.label.clone(),
-                        ..Default::default()
-                    }
-                    .with_clocks(&entry)
-                });
-            }
-            let stored = mv_state::gauge::load(&self.state_dir)
-                .remove(&account.pool)
-                .filter(|entry| super::accounts::claude_gauge_matches_account(account, entry));
-            let entry = if account.kind == "claude" {
-                usage::read_claude_usage_sidecar(&self.state_dir, &account.pool)
-                    .and_then(|reading| limits::claude_statusline_gauge(&reading, stored.as_ref()))
-                    .or(stored)
-            } else {
-                stored
-            }?;
-            let reading = entry.percent_left.map(|primary| {
-                QuotaReading {
-                    primary: Some(primary),
-                    secondary: entry.percent_left_secondary,
-                    summary: entry
-                        .label
-                        .clone()
-                        .filter(|label| label.starts_with("pool ")),
-                    ..Default::default()
-                }
-                .with_clocks(&entry)
-            })?;
-            let secondary_fresh = reading.secondary.is_some()
-                && !super::accounts::gauge_is_stale(
-                    reading.resets_at_secondary,
-                    reading.observed_at_secondary,
-                    reading.window_minutes_secondary,
-                    now,
-                );
-            return (!reading.primary_is_stale(now) || secondary_fresh).then_some(reading);
-        }
-        if account.kind == "codex" {
-            if let Some(dir) = account.config_dir.value() {
-                let reading = if self.read_only {
-                    limits::read_codex_usage(Path::new(dir))
-                } else {
-                    limits::read_and_record_codex_usage(
-                        Path::new(dir),
-                        &self.state_dir,
-                        &account.pool,
-                    )
-                };
-                if let Some(reading) = reading {
-                    // Live percents keep this reading's own reset clocks —
-                    // overlaying the persisted gauge would mix a newer
-                    // store's clocks onto an older transcript when
-                    // `read_and_record_codex_usage` skips the write.
-                    return Some(QuotaReading {
-                        primary: Some(reading.primary_percent_left),
-                        secondary: reading.secondary_percent_left,
-                        resets_at: reading
-                            .resets_at
-                            .as_deref()
-                            .and_then(breaker::parse_stored_timestamp),
-                        resets_at_secondary: reading
-                            .resets_at_secondary
-                            .as_deref()
-                            .and_then(breaker::parse_stored_timestamp),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        let gauges = mv_state::gauge::load(&self.state_dir);
-        let entry = gauges.get(&account.pool)?;
-        entry.percent_left.map(|primary| {
+    /// window lines and DRAINING check, read through the shared read-only
+    /// [`super::accounts::read_seat_gauge`] view, paired with that view's
+    /// stored configured-provider error kind (the card's `provider error`
+    /// marker). Never spawns a usage provider, `curl`, or `grok`, and never
+    /// writes `gauge-state.json`.
+    fn read_quota(
+        &self,
+        account: &Account,
+        gauges: &mv_state::gauge::GaugeMap,
+        now: OffsetDateTime,
+    ) -> (Option<QuotaReading>, Option<&'static str>) {
+        let view = super::accounts::read_seat_gauge(account, &self.state_dir, gauges, now);
+        let reading = view
+            .display
+            .and_then(|entry| Self::quota_reading(account, &entry, now));
+        (reading, view.provider_error)
+    }
+
+    /// One [`super::accounts::read_seat_gauge`] display entry as the
+    /// card's [`QuotaReading`], or `None` when it carries no usable window.
+    fn quota_reading(
+        account: &Account,
+        entry: &mv_state::gauge::GaugeEntry,
+        now: OffsetDateTime,
+    ) -> Option<QuotaReading> {
+        let reading = entry.percent_left.map(|primary| {
             QuotaReading {
                 primary: Some(primary),
                 secondary: entry.percent_left_secondary,
+                summary: (account.usage.is_none()
+                    && (account.kind == "claude" || account.vendor == "claude"))
+                    .then(|| {
+                        entry
+                            .label
+                            .clone()
+                            .filter(|label| label.starts_with("pool "))
+                    })
+                    .flatten(),
                 ..Default::default()
             }
             .with_clocks(entry)
-        })
+        })?;
+        if account.usage.is_none()
+            && (account.kind == "claude" || account.vendor == "claude")
+            && !super::accounts::entry_has_fresh_window(entry, now)
+        {
+            return None;
+        }
+        Some(reading)
     }
 
     /// `account`'s 24h token total for the ACCOUNTS card, or `None` for a
@@ -1155,15 +1143,54 @@ impl LiveSource {
     /// `codex` are wired today, matching Python's own `kind`-exact dispatch
     /// (`usage._compute_account_usage`: only those two kinds have an
     /// evidenced log source) — `claude-work`/`codex-work` sibling pools are not.
-    fn tokens_24h(&self, account: &Account, now: OffsetDateTime) -> Option<String> {
+    ///
+    /// Deduplicates accounts sharing `(kind, config_dir)` within a poll via
+    /// `poll_tokens`, and in watch mode caches the formatted total in
+    /// `self.tokens_24h_cache` for one watch tick (tokens are excluded from
+    /// the watch fingerprint and only appear when a redraw happens).
+    fn tokens_24h(
+        &self,
+        account: &Account,
+        now: OffsetDateTime,
+        poll_tokens: &mut HashMap<Tokens24hKey, Option<String>>,
+    ) -> Option<String> {
+        if !matches!(account.kind.as_str(), "claude" | "codex") {
+            return None;
+        }
         let dir = account.config_dir.value()?;
-        match account.kind.as_str() {
+        let key = (account.kind.clone(), PathBuf::from(dir));
+        if let Some(cached) = poll_tokens.get(&key) {
+            return cached.clone();
+        }
+        if let Some(tick) = self.watch_tick {
+            let tick = time::Duration::try_from(tick).unwrap_or(time::Duration::MAX);
+            if let Some(entry) = self.tokens_24h_cache.borrow().get(&key) {
+                if now >= entry.computed_at && (now - entry.computed_at) < tick {
+                    poll_tokens.insert(key, entry.value.clone());
+                    return entry.value.clone();
+                }
+            }
+        }
+        #[cfg(test)]
+        TOKEN_24H_READS.with(|count| count.set(count.get() + 1));
+        let value = match account.kind.as_str() {
             "claude" => {
                 claude_tokens_24h(dir, now, &self.state_dir, self.read_only).map(format_tokens_24h)
             }
             "codex" => codex_tokens_24h(dir, now).map(format_tokens_24h),
             _ => None,
+        };
+        if self.watch_tick.is_some() {
+            self.tokens_24h_cache.borrow_mut().insert(
+                key.clone(),
+                CachedTokens24h {
+                    computed_at: now,
+                    value: value.clone(),
+                },
+            );
         }
+        poll_tokens.insert(key, value.clone());
+        value
     }
 
     /// `agents` is `None` exactly when the live `herdr agent list` call
@@ -1212,10 +1239,23 @@ impl LiveSource {
         } else {
             Some(GrantReservations::default())
         };
+        let gauges = if accounts.is_empty() {
+            Default::default()
+        } else {
+            load_gauges(&self.state_dir)
+        };
+        let mut poll_tokens = HashMap::new();
         let accounts = accounts
             .iter()
             .map(|account| {
-                let mut snapshot = self.account_snapshot(account, agents, &as_of, now);
+                let mut snapshot = self.account_snapshot_with(
+                    account,
+                    agents,
+                    &as_of,
+                    now,
+                    &gauges,
+                    &mut poll_tokens,
+                );
                 let seat = reservations
                     .as_ref()
                     .map(|grants| grants.for_seat(Some(&account.name)));
@@ -1228,8 +1268,9 @@ impl LiveSource {
         // card with `?` placeholders rather than dropping the whole row
         // when the live listing failed (card `20261102-b-48f352`).
         let seats = Some(self.seats_snapshot(agents));
-        let (cycling, parked) = cycling_and_parked(view, agents, interactive_account(&self.config));
+        let (cycling, parked) = cycling_and_parked(&self.config, view, agents);
         let cycling_names: HashSet<String> = cycling.iter().map(|p| p.name.clone()).collect();
+        let herdr_ok = agents.is_some();
         FleetHealth {
             accounts,
             // `running` is only knowable once Herdr answered; `capacity` is
@@ -1240,23 +1281,49 @@ impl LiveSource {
             accounts_capacity: Some(self.config.max_concurrent),
             seats,
             owed_replies: self.owed_replies(view, now),
-            mail: self.mail_entries(view, &cycling_names, now),
-            last_cycle: self.last_cycle_entries(&cycling, &parked, now),
+            mail: self.mail_entries(view, &cycling_names, herdr_ok, now),
+            last_cycle: self.last_cycle_entries(view, &cycling_names, &parked, herdr_ok, now),
             grants: grants_snapshot(reservations.as_ref(), now),
+            review: self.review_entries(view),
         }
+    }
+
+    /// The REVIEW card: each project in view pinned to one seat, or with
+    /// borrowed-Critic dispatch records, in view order. The borrowed tasks
+    /// come from the same routing-log read `status` uses
+    /// ([`super::status::borrowed_critic_tasks`]).
+    fn review_entries(&self, view: &[Project]) -> Vec<ReviewEntry> {
+        view.iter()
+            .filter_map(|project| {
+                let placement = self.config.placement(&project.name);
+                let borrowed_critics = super::status::borrowed_critic_tasks(project);
+                if placement.seat.is_none() && borrowed_critics.is_empty() {
+                    return None;
+                }
+                Some(ReviewEntry {
+                    project: project_short(project),
+                    single_vendor_review: placement.single_vendor_review(),
+                    seat: placement.seat,
+                    borrowed_critics,
+                })
+            })
+            .collect()
     }
 
     fn mail_entries(
         &self,
         view: &[Project],
         cycling: &HashSet<String>,
+        herdr_ok: bool,
         now: OffsetDateTime,
     ) -> Vec<MailEntry> {
         // `board.py`'s `_mail_card_lines` sorts the board's own view by
         // name and emits one line per project, even at unread 0. A
         // project with no live orchestrator pane is offline: its unread
         // count still prints, but the age is replaced so old mail cannot
-        // read as a stale-cycle warning.
+        // read as a stale-cycle warning. An `autostart = false` project
+        // with no live Nexus shows `dormant (manual start)` instead of
+        // `offline (no live orchestrator)`.
         let mut projects: Vec<&Project> = view.iter().collect();
         projects.sort_by(|a, b| a.name.cmp(&b.name));
         projects
@@ -1268,6 +1335,7 @@ impl LiveSource {
             .map(|(project, root)| {
                 let label = project_short(project);
                 let offline = !cycling.contains(&project.name);
+                let dormant = herdr_ok && !project.autostart && offline;
                 match mail_state(project, &root) {
                     MailState::CursorAhead { cursor, high_water } => MailEntry {
                         project: format!("⚠ {label}"),
@@ -1280,7 +1348,9 @@ impl LiveSource {
                         last_look_age: Some("mail unreadable".into()),
                     },
                     MailState::Unread(unread) => {
-                        let last_look_age = if offline {
+                        let last_look_age = if dormant {
+                            Some("dormant (manual start)".into())
+                        } else if offline {
                             Some("offline (no live orchestrator)".into())
                         } else {
                             match last_mail_look(&root) {
@@ -1303,22 +1373,35 @@ impl LiveSource {
 
     fn last_cycle_entries(
         &self,
-        cycling: &[&Project],
+        view: &[Project],
+        cycling: &HashSet<String>,
         parked: &HashSet<String>,
+        herdr_ok: bool,
         now: OffsetDateTime,
     ) -> Vec<LastCycleEntry> {
-        // LAST CYCLE is scoped to cycling projects only — a project with
-        // no live orchestrator pane is dormant, not stale
-        // (`board.py` `render_status_cards`'s `cycling` argument). An
-        // empty cycling set renders the card's own `(none)` line.
+        // LAST CYCLE is scoped to cycling projects (plus `autostart = false`
+        // projects with no live Nexus, rendered as `dormant (manual start)`).
+        // An `autostart = true` project with no live orchestrator pane is
+        // omitted so an empty cycling set renders the card's own `(none)`.
         const STALE_SECS: u64 = (mv_board::layout::STALE_AFTER_MINUTES * 60) as u64;
-        cycling
-            .iter()
+        view.iter()
             .filter_map(|project| {
                 let path = project.path.value()?.to_owned();
-                Some((*project, PathBuf::from(path)))
-            })
-            .map(|(project, root)| {
+                if !cycling.contains(&project.name) {
+                    if herdr_ok && !project.autostart {
+                        return Some(LastCycleEntry {
+                            project: project_short(project),
+                            mail_at: None,
+                            reconcile_at: None,
+                            backlog_at: None,
+                            overdue: false,
+                            parked: false,
+                            dormant: true,
+                        });
+                    }
+                    return None;
+                }
+                let root = PathBuf::from(path);
                 let label = project_short(project);
                 let stamps = cycle_stamps(&root);
                 let mail_secs = stamps
@@ -1336,14 +1419,15 @@ impl LiveSource {
                 let overdue = [mail_secs, reconcile_secs, backlog_secs]
                     .into_iter()
                     .any(|secs| secs.is_none_or(|s| s >= STALE_SECS));
-                LastCycleEntry {
+                Some(LastCycleEntry {
                     project: label,
                     mail_at: mail_secs.map(compact_elapsed_u64),
                     reconcile_at: reconcile_secs.map(compact_elapsed_u64),
                     backlog_at: backlog_secs.map(compact_elapsed_u64),
                     overdue,
                     parked: parked.contains(&project.name),
-                }
+                    dormant: false,
+                })
             })
             .collect()
     }
@@ -1644,6 +1728,8 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, i64, i64) {
 /// hand-rolled `Json` reader in place of `serde_json::Value`, written
 /// before `serde_json` was a runtime dependency of `mv-cli`.
 fn extract_assistant_token_messages(transcript_jsonl: &str) -> Vec<(Option<i64>, u64)> {
+    #[cfg(test)]
+    CLAUDE_TRANSCRIPT_PARSES.with(|count| count.set(count.get() + 1));
     transcript_jsonl
         .lines()
         .filter_map(JsonParser::parse)
@@ -1671,12 +1757,20 @@ type TokenCacheEntry = (u64, i64, i64, Vec<(Option<i64>, u64)>);
 
 /// Where [`claude_tokens_24h`] keeps its per-file message cache — inside
 /// the plugin state dir (`HERDR_PLUGIN_STATE_DIR`), alongside
-/// `breaker-state.json`/`seat-state.json`/`gauge-state.json`, rather than
-/// a new `mv-state` store: no file in this crate's assigned list owns a
-/// usage cache yet (`mv_engine::usage`'s own module doc), and this cache
-/// is read and written by `mv-cli` alone, so it does not need one.
-fn claude_token_cache_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("claude-token-scan-cache.tsv")
+/// `breaker-state.json`/`seat-state.json`/`gauge-state.json`, keyed by a
+/// hash of `config_dir` so multiple Claude accounts pointing at different
+/// config directories each keep their own bounded cache file instead of
+/// evicting one another's entries on every poll.
+fn claude_token_cache_path(state_dir: &Path, config_dir: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for component in Path::new(config_dir).components() {
+        hasher.update(component.as_os_str().as_encoded_bytes());
+        hasher.update([0u8]);
+    }
+    let digest = hasher.finalize();
+    let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    state_dir.join(format!("claude-token-scan-cache-{hash}.tsv"))
 }
 
 /// `size\tmtime_sec\tmtime_nsec\tmessages\tpath` per line — `messages` is
@@ -1788,16 +1882,16 @@ fn claude_tokens_24h(
     let cutoff = now - time::Duration::hours(24);
     let cutoff_ms = cutoff.unix_timestamp() * 1000;
 
-    let cache_path = claude_token_cache_path(state_dir);
+    let cache_path = claude_token_cache_path(state_dir, config_dir);
     let previous = load_token_cache(&cache_path);
     let mut next = HashMap::with_capacity(paths.len());
     let mut total = 0u64;
     // Whether this pass found anything [`load_token_cache`] didn't already
     // have — a fully warm run (every candidate file already cached at its
-    // current size/mtime) has nothing new to persist, so it skips the
-    // fsync'd rewrite below entirely rather than paying that cost just to
-    // write back the same bytes it read.
-    let mut cache_changed = previous.len() != paths.len();
+    // current size/mtime, and no stale entries dropped) has nothing new to
+    // persist, so it skips the fsync'd rewrite below entirely rather than
+    // paying that cost just to write back the same bytes it read.
+    let mut cache_changed = false;
 
     for path in &paths {
         let Ok(metadata) = std::fs::metadata(path) else {
@@ -1835,6 +1929,7 @@ fn claude_tokens_24h(
         next.insert(path.clone(), (size, mtime_sec, mtime_nsec, messages));
     }
 
+    cache_changed |= previous.len() != next.len();
     if !read_only && cache_changed {
         save_token_cache(&cache_path, &next);
     }
@@ -2180,16 +2275,16 @@ fn latest_matching<'a>(
 /// dispatch/started/acknowledged, last result/supersede, and a full-log
 /// `limit` count) that [`resolve_one_task`] used to do — at fleet scale
 /// that was O(tasks × log lines) and dominated a warm `board --all`.
-struct TaskEvents<'a> {
-    dispatch: Option<&'a LogRecord>,
+pub(super) struct TaskEvents<'a> {
+    pub(super) dispatch: Option<&'a LogRecord>,
     /// `event=pane`'s own record — written the instant the pane exists,
     /// before `started` (`record_pane`, Scout 67a619 finding 1). The only
     /// pane [`TaskEvents::effective_pane`] has for a task killed between
     /// pane creation and `agent start` (card `20261118-b-c328a3` M2).
     pane: Option<&'a LogRecord>,
-    started: Option<&'a LogRecord>,
+    pub(super) started: Option<&'a LogRecord>,
     acknowledged: Option<&'a LogRecord>,
-    outcome: Option<&'a LogRecord>,
+    pub(super) outcome: Option<&'a LogRecord>,
     limited_count: u32,
 }
 
@@ -2202,14 +2297,14 @@ impl<'a> TaskEvents<'a> {
     /// task's live pane" goes through this one helper instead of reading
     /// `started`/`pane` directly, so the fallback cannot drift between
     /// call sites again (card `20261118-b-9226e1`).
-    fn effective_pane(&self) -> Option<&'a String> {
+    pub(super) fn effective_pane(&self) -> Option<&'a String> {
         self.started
             .and_then(|r| r.fields.get("pane"))
             .or_else(|| self.pane.and_then(|r| r.fields.get("pane")))
     }
 }
 
-fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEvents<'_>> {
+pub(super) fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEvents<'_>> {
     let mut map: HashMap<&str, TaskEvents<'_>> = HashMap::new();
     for record in records {
         let Some(task_id) = record.fields.get("task").map(String::as_str) else {
@@ -2358,7 +2453,7 @@ pub(super) fn resolve_tasks_with(
 /// private to its own crate; duplicated here rather than exposed, the same
 /// call this file already made for its own JSON reader (module doc) and
 /// `herdr_binary`'s format string.
-fn is_writing_role(role: &str) -> bool {
+pub(super) fn is_writing_role(role: &str) -> bool {
     matches!(role, "fixer" | "builder" | "designer" | "artisan")
 }
 
@@ -2376,12 +2471,12 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn reset_lane_git_probe_count() {
+pub(super) fn reset_lane_git_probe_count() {
     LANE_GIT_PROBES.with(|count| count.set(0));
 }
 
 #[cfg(test)]
-fn lane_git_probe_count() -> u32 {
+pub(super) fn lane_git_probe_count() -> u32 {
     LANE_GIT_PROBES.with(std::cell::Cell::get)
 }
 
@@ -2446,9 +2541,9 @@ fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
 /// work into that same branch/worktree), and each one reaching the
 /// UNRECORDED-done check below used to re-spawn `git` for a directory
 /// this same pass had already read.
-type LaneProbeCache = HashMap<String, Option<String>>;
+pub(super) type LaneProbeCache = HashMap<String, Option<String>>;
 
-fn cached_lane_porcelain(
+pub(super) fn cached_lane_porcelain(
     root: &Path,
     lane_task_id: &str,
     cache: &mut LaneProbeCache,
@@ -3485,7 +3580,7 @@ mod tests {
             claude_tokens_24h(dir.path().to_str().unwrap(), now, state_dir.path(), false),
             Some(15)
         );
-        assert!(claude_token_cache_path(state_dir.path()).is_file());
+        assert!(claude_token_cache_path(state_dir.path(), dir.path().to_str().unwrap()).is_file());
 
         // Same byte length, same digit counts, different sum (108, not
         // 15) — then the mtime is forced back to its pre-edit value so the
@@ -3603,6 +3698,7 @@ mod tests {
             min_slots: 0,
             max_slots: None,
             autostart: true,
+            previous_names: Vec::new(),
         };
         assert_eq!(
             scope_header(&[project]),
@@ -3621,6 +3717,7 @@ mod tests {
             min_slots: 0,
             max_slots: None,
             autostart: true,
+            previous_names: Vec::new(),
         };
         assert_eq!(
             scope_header(&[project("alpha"), project("bravo")]),
@@ -3639,6 +3736,7 @@ mod tests {
             min_slots: 0,
             max_slots: None,
             autostart: true,
+            previous_names: Vec::new(),
         };
         assert_eq!(project_short(&project), "Multi-Word");
     }
@@ -3654,6 +3752,7 @@ mod tests {
             min_slots: 0,
             max_slots: None,
             autostart: true,
+            previous_names: Vec::new(),
         };
         project.short = Some("sbx".into());
         assert_eq!(project_short(&project), "sbx");
@@ -5397,7 +5496,9 @@ short = "cl"
             active: false,
             reconcile: false,
             read_only: false,
+            watch_tick: None,
             agent_fingerprint: std::cell::Cell::new(0),
+            tokens_24h_cache: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -6299,7 +6400,7 @@ scout = ["seat"]
         std::fs::write(&path, original).unwrap();
         let now = OffsetDateTime::from_unix_timestamp(0).unwrap();
         let state_dir = tempfile::tempdir().unwrap();
-        let cache_path = claude_token_cache_path(state_dir.path());
+        let cache_path = claude_token_cache_path(state_dir.path(), dir.path().to_str().unwrap());
 
         // Cold cache in read-only mode computes the total without creating the cache file.
         assert_eq!(
@@ -6503,7 +6604,7 @@ scout = ["seat"]
             );
         })
         .unwrap();
-        let cache_path = claude_token_cache_path(&state_dir);
+        let cache_path = claude_token_cache_path(&state_dir, claude_home.to_str().unwrap());
         let gauge_path = mv_state::gauge::store_path(&state_dir);
         set_file_mtime_past(&cache_path, 30);
         set_file_mtime_past(&gauge_path, 30);
@@ -6677,5 +6778,565 @@ scout = ["seat"]
             !sentinel.exists(),
             "board with seat-usage file must never spawn MULTIVERSE_GROK_BIN"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_watch_poll_loop_never_spawns_provider_or_writes_gauge_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let project = dir.path().join("alpha");
+        std::fs::create_dir_all(&project).unwrap();
+        let codex_home = dir.path().join("codex-home");
+        let sessions = codex_home.join("sessions/2026/12/06");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("rollout-1.jsonl"),
+            r#"{"type":"token_count","payload":{"rate_limits":{"primary":{"used_percent":40}}}}"#,
+        )
+        .unwrap();
+
+        let sentinel = dir.path().join("provider-ran");
+        let provider = dir.path().join("fake-provider");
+        std::fs::write(
+            &provider,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nprintf '%s\\n' '{{\"left\":11}}'\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fake_herdr = dir.path().join("fake-herdr");
+        std::fs::write(
+            &fake_herdr,
+            "#!/bin/sh\nprintf '%s\\n' '{\"result\":{\"agents\":[]}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_herdr, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config_path = state_dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[accounts.provider-seat]
+kind = "claude"
+vendor = "claude"
+pool = "claude:provider"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = "<<PLACEHOLDER: path>>"
+
+[accounts.provider-seat.usage]
+kind = "command"
+argv = ["{}"]
+min_interval_s = 0
+
+[accounts.provider-seat.usage.map]
+pct_left = "/left"
+scale = "percent"
+
+[accounts.codex-seat]
+kind = "codex"
+vendor = "codex"
+pool = "codex:seat"
+config_dir_var = "CODEX_HOME"
+config_dir = "{}"
+
+[projects.alpha]
+path = "{}"
+"#,
+                provider.display(),
+                codex_home.display(),
+                project.display(),
+            ),
+        )
+        .unwrap();
+
+        let _state = StateDirEnvGuard::set(&state_dir);
+        let _ro = ScopedEnvVar::remove("MULTIVERSE_READ_ONLY");
+
+        // Repeated non-read-only snapshots (identical to `board --watch`'s
+        // poll loop) must never spawn the provider or create gauge-state.json.
+        let args = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "--config",
+                config_path.to_str().unwrap(),
+                "board",
+            ])
+            .unwrap();
+        let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+        assert!(!source.read_only);
+        for _ in 0..3 {
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake_herdr.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("expected project view");
+            };
+            let codex = snapshot
+                .fleet_health
+                .accounts
+                .iter()
+                .find(|a| a.name == "codex-seat")
+                .unwrap();
+            assert_eq!(codex.quota_windows, vec!["primary: 60% left"]);
+            let prov = snapshot
+                .fleet_health
+                .accounts
+                .iter()
+                .find(|a| a.name == "provider-seat")
+                .unwrap();
+            assert_eq!(prov.quota_windows, vec!["window: n/a (no usage gauge)"]);
+        }
+        assert!(
+            !sentinel.exists(),
+            "board --watch poll loop must never spawn configured provider"
+        );
+        assert!(
+            !mv_state::gauge::store_path(&state_dir).exists(),
+            "board --watch poll loop must never write gauge-state.json"
+        );
+
+        // Once a write path refreshes the normalized gauge, every board poll
+        // displays the exact normalized percent without modifying gauge-state.json.
+        let now = now_utc();
+        mv_state::gauge::with_locked(&state_dir, |map| {
+            map.insert(
+                "claude:provider".into(),
+                mv_state::gauge::GaugeEntry {
+                    vendor: Some("claude".into()),
+                    percent_left: Some(62.0),
+                    observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                    resets_at: Some(mv_core::time::format_seconds_utc(
+                        now + time::Duration::hours(2),
+                    )),
+                    window_minutes: Some(300),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let before = std::fs::read(mv_state::gauge::store_path(&state_dir)).unwrap();
+        for _ in 0..2 {
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake_herdr.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("expected project view");
+            };
+            let prov = snapshot
+                .fleet_health
+                .accounts
+                .iter()
+                .find(|a| a.name == "provider-seat")
+                .unwrap();
+            assert_eq!(prov.quota_windows, vec!["primary: 62% left"]);
+            assert_eq!(prov.provider_error, None);
+            let card = mv_board::accounts::render_account_cards(std::slice::from_ref(prov), 60);
+            assert!(
+                !card.iter().any(|line| line.contains("provider error")),
+                "{card:?}"
+            );
+        }
+        assert!(!sentinel.exists());
+        assert_eq!(
+            std::fs::read(mv_state::gauge::store_path(&state_dir)).unwrap(),
+            before
+        );
+
+        // Card `20261206-b-cf7898`: a later failed refresh keeps the old
+        // percent and stores only the error kind; the seat card marks it
+        // (read through the same `read_seat_gauge` view as `accounts
+        // usage`) and the builtin seat stays unmarked.
+        mv_state::gauge::with_locked(&state_dir, |map| {
+            map.get_mut("claude:provider")
+                .unwrap()
+                .extra
+                .insert("last_error".into(), "http_status".into());
+        })
+        .unwrap();
+        let before = std::fs::read(mv_state::gauge::store_path(&state_dir)).unwrap();
+        let (_, view) = source
+            .snapshot_with(&BoardScope::All, fake_herdr.to_str().unwrap())
+            .unwrap();
+        let BoardView::Project(snapshot) = view else {
+            panic!("expected project view");
+        };
+        let accounts = &snapshot.fleet_health.accounts;
+        let prov = accounts.iter().find(|a| a.name == "provider-seat").unwrap();
+        assert_eq!(prov.quota_windows, vec!["primary: 62% left"]);
+        assert_eq!(prov.provider_error.as_deref(), Some("http_status"));
+        let codex = accounts.iter().find(|a| a.name == "codex-seat").unwrap();
+        assert_eq!(codex.provider_error, None);
+        let card = mv_board::accounts::render_account_cards(accounts, 120).join("\n");
+        assert_eq!(
+            card.matches("provider error: http_status").count(),
+            1,
+            "{card}"
+        );
+        assert!(!sentinel.exists());
+        assert_eq!(
+            std::fs::read(mv_state::gauge::store_path(&state_dir)).unwrap(),
+            before
+        );
+    }
+
+    /// Slice 5 falsifier (Seer `20261207-seer-66336f`): two Claude accounts
+    /// pointing at different config dirs keep separate per-dir cache files
+    /// instead of evicting one another, so the second round re-parses 0 files
+    /// and matches an uncached scan.
+    #[test]
+    fn claude_tokens_24h_per_dir_cache_avoids_thrash_across_accounts() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let uncached_state = tempfile::tempdir().unwrap();
+        let now = now_utc();
+        let ts_ms = now.unix_timestamp() * 1000;
+
+        let proj_a = dir_a.path().join("projects").join("p1");
+        let proj_b = dir_b.path().join("projects").join("p2");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        for (idx, tokens) in [20u64, 50, 80].into_iter().enumerate() {
+            std::fs::write(
+                proj_a.join(format!("s{idx}.jsonl")),
+                format!(
+                    "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":{tokens}}}}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        // Include an aged-out transcript (>24h) to verify it does not force
+        // unnecessary cache rewrites on warm runs.
+        let old_path = proj_a.join("old.jsonl");
+        std::fs::write(
+            &old_path,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":999}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        set_file_mtime_past(&old_path, 48 * 3600);
+
+        for (idx, tokens) in [100u64, 120, 200].into_iter().enumerate() {
+            std::fs::write(
+                proj_b.join(format!("s{idx}.jsonl")),
+                format!(
+                    "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":{tokens}}}}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let dir_a_str = dir_a.path().to_str().unwrap();
+        let dir_b_str = dir_b.path().to_str().unwrap();
+        let expected_a = claude_tokens_24h(dir_a_str, now, uncached_state.path(), true);
+        let expected_b = claude_tokens_24h(dir_b_str, now, uncached_state.path(), true);
+        assert_eq!(expected_a, Some(150));
+        assert_eq!(expected_b, Some(420));
+
+        // Round 1: cold per-dir caches parse each of the 6 recent files once.
+        reset_claude_transcript_parse_count();
+        assert_eq!(
+            claude_tokens_24h(dir_a_str, now, state_dir.path(), false),
+            expected_a
+        );
+        assert_eq!(
+            claude_tokens_24h(dir_b_str, now, state_dir.path(), false),
+            expected_b
+        );
+        assert_eq!(claude_transcript_parse_count(), 6);
+
+        // Round 2: both caches remain warm -> 0 re-parses and identical totals.
+        reset_claude_transcript_parse_count();
+        assert_eq!(
+            claude_tokens_24h(dir_a_str, now, state_dir.path(), false),
+            expected_a
+        );
+        assert_eq!(
+            claude_tokens_24h(dir_b_str, now, state_dir.path(), false),
+            expected_b
+        );
+        assert_eq!(
+            claude_transcript_parse_count(),
+            0,
+            "second round must re-parse 0 files across both Claude config dirs"
+        );
+
+        let cache_a = claude_token_cache_path(state_dir.path(), dir_a_str);
+        let cache_b = claude_token_cache_path(state_dir.path(), dir_b_str);
+        assert_ne!(cache_a, cache_b);
+        assert!(cache_a.is_file());
+        assert!(cache_b.is_file());
+    }
+
+    /// Slice 5: within one poll, `gauge::load` runs once (not once per
+    /// account) and accounts sharing `(kind, config_dir)` share a single
+    /// `tokens_24h` computation.
+    #[test]
+    fn fleet_health_loads_gauge_once_and_deduplicates_shared_token_dirs_per_poll() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now = now_utc();
+        let ts_ms = now.unix_timestamp() * 1000;
+
+        let claude_a = root.path().join("claude-a");
+        let claude_b = root.path().join("claude-b");
+        let codex_a = root.path().join("codex-a");
+        std::fs::create_dir_all(claude_a.join("projects/p1")).unwrap();
+        std::fs::create_dir_all(claude_b.join("projects/p2")).unwrap();
+        std::fs::create_dir_all(codex_a.join("sessions/2026/12")).unwrap();
+
+        std::fs::write(
+            claude_a.join("projects/p1/s1.jsonl"),
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":1200}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            claude_b.join("projects/p2/s1.jsonl"),
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":3400}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            codex_a.join("sessions/2026/12/rollout.jsonl"),
+            "{\"type\":\"event_msg\",\"payload\":{\"info\":{\"total_token_usage\":{\"input_tokens\":2000,\"output_tokens\":500}}}}\n",
+        )
+        .unwrap();
+
+        let claude_a_slash = format!("{}/", claude_a.display());
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.demo]\npath = {:?}\n\n\
+                 [accounts.claude-a]\nkind = \"claude\"\nvendor = \"claude\"\nshort = \"ca\"\npool = \"claude:a\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\n\n\
+                 [accounts.claude-a-alias]\nkind = \"claude\"\nvendor = \"claude\"\nshort = \"cb\"\npool = \"claude:a-alias\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\n\n\
+                 [accounts.claude-b]\nkind = \"claude\"\nvendor = \"claude\"\nshort = \"cc\"\npool = \"claude:b\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\n\n\
+                 [accounts.codex-a]\nkind = \"codex\"\nvendor = \"codex\"\nshort = \"cx\"\npool = \"codex:a\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\n",
+                root.path().to_str().unwrap(),
+                claude_a.to_str().unwrap(),
+                claude_a_slash,
+                claude_b.to_str().unwrap(),
+                codex_a.to_str().unwrap(),
+            ),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+
+        let source = live_source(config, &state_dir);
+        reset_gauge_load_count();
+        reset_token_24h_read_count();
+        let health = source.fleet_health(&[], None, now);
+
+        assert_eq!(
+            gauge_load_count(),
+            1,
+            "gauge::load must run once per poll across all 4 accounts"
+        );
+        assert_eq!(
+            token_24h_read_count(),
+            3,
+            "4 accounts across 3 unique (kind, config_dir) keys must perform 3 token reads"
+        );
+
+        let by_name = |name: &str| {
+            health
+                .accounts
+                .iter()
+                .find(|a| a.name == name)
+                .unwrap()
+                .tokens_24h
+                .as_deref()
+        };
+        assert_eq!(by_name("claude-a"), Some("1.2K"));
+        assert_eq!(by_name("claude-a-alias"), Some("1.2K"));
+        assert_eq!(by_name("claude-b"), Some("3.4K"));
+        assert_eq!(by_name("codex-a"), Some("2.5K"));
+    }
+
+    /// Slice 5: in watch mode, `tokens_24h` is read once per unique
+    /// `(kind, config_dir)` per watch tick (0 reads on intermediate polls),
+    /// `gauge::load` stays once per poll, and live Herdr agent state is never
+    /// cached across polls.
+    #[test]
+    fn watch_mode_caches_tokens_24h_per_tick_without_caching_herdr_state() {
+        let root = temp_project("board-watch-tokens");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now = now_utc();
+        let ts_ms = now.unix_timestamp() * 1000;
+
+        let claude_dir = root.join("claude-home");
+        let codex_dir = root.join("codex-home");
+        std::fs::create_dir_all(claude_dir.join("projects/demo")).unwrap();
+        std::fs::create_dir_all(codex_dir.join("sessions/2026/12")).unwrap();
+
+        std::fs::write(
+            claude_dir.join("projects/demo/s1.jsonl"),
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":1000}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            codex_dir.join("sessions/2026/12/rollout.jsonl"),
+            "{\"type\":\"event_msg\",\"payload\":{\"info\":{\"total_token_usage\":{\"input_tokens\":400,\"output_tokens\":100}}}}\n",
+        )
+        .unwrap();
+
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[projects.demo]\npath = {:?}\n\n\
+                 [projects.demo.chains]\nbuilder = [\"claude-1\"]\n\n\
+                 [accounts.claude-1]\nkind = \"claude\"\nvendor = \"claude\"\nshort = \"cl\"\npool = \"claude:1\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\n\n\
+                 [accounts.claude-2]\nkind = \"claude\"\nvendor = \"claude\"\nshort = \"c2\"\npool = \"claude:2\"\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\n\n\
+                 [accounts.codex-1]\nkind = \"codex\"\nvendor = \"codex\"\nshort = \"cx\"\npool = \"codex:1\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\n",
+                root.to_str().unwrap(),
+                claude_dir.to_str().unwrap(),
+                claude_dir.to_str().unwrap(),
+                codex_dir.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let herdr_payload = root.join("herdr-agents.json");
+        std::fs::write(&herdr_payload, r#"{"result":{"agents":[]}}"#).unwrap();
+        let fake = fake_board_herdr(&root, &format!("cat {:?}", herdr_payload.to_str().unwrap()));
+
+        let _state = StateDirEnvGuard::set(&state_dir);
+        let args = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "--config",
+                config_path.to_str().unwrap(),
+                "board",
+                "--watch",
+                "300",
+            ])
+            .unwrap();
+        let source = LiveSource::load(args.subcommand_matches("board").unwrap()).unwrap();
+        assert_eq!(source.watch_tick, Some(std::time::Duration::from_secs(300)));
+
+        // Poll 1: 1 gauge load, 2 token reads (1 for shared claude dir, 1 for codex).
+        reset_gauge_load_count();
+        reset_token_24h_read_count();
+        let (_, view1) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+        assert_eq!(gauge_load_count(), 1);
+        assert_eq!(token_24h_read_count(), 2);
+        let BoardView::Project(snap1) = view1 else {
+            panic!("expected single-project board view");
+        };
+        assert_eq!(snap1.fleet_health.accounts_running, Some(0));
+        let cl1 = snap1
+            .fleet_health
+            .accounts
+            .iter()
+            .find(|a| a.name == "claude-1")
+            .unwrap();
+        assert_eq!(cl1.tokens_24h.as_deref(), Some("1.0K"));
+        assert_eq!(cl1.seats_open, Some(0));
+
+        // Poll 2 inside the same 300s watch tick, with updated live Herdr state:
+        // 0 token reads, 1 gauge load, and live Herdr state reflects immediately.
+        std::fs::write(
+            &herdr_payload,
+            r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"demo-buil-cl","agent_status":"working"}]}}"#,
+        )
+        .unwrap();
+        reset_gauge_load_count();
+        reset_token_24h_read_count();
+        let (_, view2) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+        assert_eq!(gauge_load_count(), 1);
+        assert_eq!(
+            token_24h_read_count(),
+            0,
+            "intermediate watch poll inside the tick must not re-read transcripts"
+        );
+        let BoardView::Project(snap2) = view2 else {
+            panic!("expected single-project board view");
+        };
+        assert_eq!(snap2.fleet_health.accounts_running, Some(1));
+        let cl1 = snap2
+            .fleet_health
+            .accounts
+            .iter()
+            .find(|a| a.name == "claude-1")
+            .unwrap();
+        assert_eq!(cl1.seats_open, Some(1));
+        assert_eq!(cl1.tokens_24h.as_deref(), Some("1.0K"));
+
+        // Add a new transcript and advance past the 300s watch tick:
+        // exactly 1 token read per unique (kind, config_dir), and only the new
+        // Claude transcript is parsed (the unchanged s1.jsonl hits disk cache).
+        // Anchor `after_tick` to the cache's own `computed_at` (and the
+        // post-snapshot clock) rather than the pre-setup `now` so any stall
+        // between setup and `snapshot_with` cannot pull `after_tick` back
+        // inside the 300s watch tick.
+        let cached_at = source
+            .tokens_24h_cache
+            .borrow()
+            .values()
+            .map(|entry| entry.computed_at)
+            .max()
+            .expect("watch poll must populate tokens_24h_cache");
+        let after_tick = cached_at.max(now_utc()) + time::Duration::seconds(305);
+        let after_ts_ms = after_tick.unix_timestamp() * 1000;
+        std::fs::write(
+            claude_dir.join("projects/demo/s2.jsonl"),
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp_ms\":{after_ts_ms},\"message\":{{\"usage\":{{\"input_tokens\":500}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        reset_gauge_load_count();
+        reset_token_24h_read_count();
+        reset_claude_transcript_parse_count();
+        let health3 = source.fleet_health(&[], None, after_tick);
+        assert_eq!(gauge_load_count(), 1);
+        assert_eq!(token_24h_read_count(), 2);
+        assert_eq!(claude_transcript_parse_count(), 1);
+        let cl1 = health3
+            .accounts
+            .iter()
+            .find(|a| a.name == "claude-1")
+            .unwrap();
+        let cl2 = health3
+            .accounts
+            .iter()
+            .find(|a| a.name == "claude-2")
+            .unwrap();
+        assert_eq!(cl1.tokens_24h.as_deref(), Some("1.5K"));
+        assert_eq!(cl2.tokens_24h.as_deref(), Some("1.5K"));
+
+        // Another poll inside the new tick does 0 token reads again.
+        reset_gauge_load_count();
+        reset_token_24h_read_count();
+        let _ = source.fleet_health(&[], None, after_tick + time::Duration::seconds(10));
+        assert_eq!(gauge_load_count(), 1);
+        assert_eq!(token_24h_read_count(), 0);
     }
 }

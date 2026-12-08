@@ -161,6 +161,14 @@ fn acquire_rate_lock(state_dir: &Path) -> Result<mv_core::lock::LockGuard, Notif
     .map_err(lock_err)
 }
 
+/// Acquire the fleet rate lock (`notify-state.json.lock` in `state_dir`)
+/// for a caller that reads and rewrites `notify-state.json` or
+/// `notify-outbox.jsonl` itself — `projects rename` holds it from the read
+/// through the write and any rollback, the same span [`enqueue`] covers.
+pub fn lock_rate_state(state_dir: &Path) -> Result<mv_core::lock::LockGuard, NotifyError> {
+    acquire_rate_lock(state_dir)
+}
+
 /// Whether a priority bypasses the per-project cap. The fleet-wide cap is
 /// never bypassed by either value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,10 +279,8 @@ impl NotifyState {
     /// feature, so `Value::Object` is backed by a `BTreeMap` and always
     /// serializes in key order.
     pub fn save(&self, path: &Path) -> Result<(), NotifyError> {
-        let value = serde_json::to_value(self).expect("NotifyState always serializes");
-        let mut text = serde_json::to_string_pretty(&value).expect("Value always serializes");
-        text.push('\n');
-        support::atomic_write(path, text.as_bytes(), 0o600)?;
+        let bytes = serialize_state(self);
+        support::atomic_write(path, &bytes, 0o600)?;
         Ok(())
     }
 
@@ -488,10 +494,713 @@ fn to_py_json_line(value: &serde_json::Value) -> String {
     String::from_utf8(buf).expect("JSON output is always valid UTF-8")
 }
 
-/// Full rewrite, oldest-dropped-first past [`OUTBOX_MAX_LINES`],
-/// `json.dumps(record, sort_keys=True)` per line (same `Value` round-trip
-/// as [`NotifyState::save`], for the same sorted-keys reason).
-pub fn save_outbox(path: &Path, records: &[QueuedNotification]) -> io::Result<()> {
+/// Serialize `state` to the exact sorted-keys pretty JSON bytes [`NotifyState::save`] writes.
+pub fn serialize_state(state: &NotifyState) -> Vec<u8> {
+    let value = serde_json::to_value(state).expect("NotifyState always serializes");
+    let mut text = serde_json::to_string_pretty(&value).expect("Value always serializes");
+    text.push('\n');
+    text.into_bytes()
+}
+
+/// Minimal RFC 8259 JSON object-member span scanner and disjoint-span
+/// editor, shared with [`crate::notify_episodes`] so project renames rewrite
+/// only the affected key/value spans and keep every other byte (whitespace,
+/// key order, number spelling, escape spelling, unknown records) verbatim.
+pub(crate) mod json_span {
+    use std::ops::Range;
+
+    const MAX_DEPTH: usize = 128;
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct ObjectMember {
+        pub key: String,
+        pub key_span: Range<usize>,
+        pub value_span: Range<usize>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct SpanEdit {
+        pub range: Range<usize>,
+        pub replacement: String,
+    }
+
+    struct Scanner<'a> {
+        text: &'a str,
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn new(text: &'a str) -> Self {
+            Self {
+                text,
+                bytes: text.as_bytes(),
+                pos: 0,
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+                self.pos += 1;
+            }
+        }
+
+        fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), String> {
+            if self.bytes[self.pos..].starts_with(expected) {
+                self.pos += expected.len();
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected {:?} at byte {}",
+                    String::from_utf8_lossy(expected),
+                    self.pos
+                ))
+            }
+        }
+
+        fn scan_string(&mut self) -> Result<Range<usize>, String> {
+            let start = self.pos;
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected JSON string at byte {}", self.pos));
+            }
+            self.pos += 1;
+            while let Some(byte) = self.peek() {
+                match byte {
+                    b'"' => {
+                        self.pos += 1;
+                        return Ok(start..self.pos);
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        let Some(escaped) = self.peek() else {
+                            return Err("unterminated escape in JSON string".into());
+                        };
+                        match escaped {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                                self.pos += 1;
+                            }
+                            b'u' => {
+                                self.pos += 1;
+                                if self.pos + 4 > self.bytes.len()
+                                    || !self.bytes[self.pos..self.pos + 4]
+                                        .iter()
+                                        .all(u8::is_ascii_hexdigit)
+                                {
+                                    return Err(format!(
+                                        "invalid unicode escape at byte {}",
+                                        self.pos
+                                    ));
+                                }
+                                self.pos += 4;
+                            }
+                            _ => {
+                                return Err(format!("invalid string escape at byte {}", self.pos));
+                            }
+                        }
+                    }
+                    0x00..=0x1F => {
+                        return Err(format!(
+                            "unescaped control byte 0x{byte:02x} in JSON string"
+                        ));
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+            Err("unterminated JSON string".into())
+        }
+
+        fn scan_number(&mut self) -> Result<(), String> {
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(format!("invalid JSON number at byte {}", self.pos)),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid JSON fraction at byte {}", self.pos));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid JSON exponent at byte {}", self.pos));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn scan_array(&mut self, depth: usize) -> Result<(), String> {
+            if depth > MAX_DEPTH {
+                return Err("JSON nesting depth exceeded".into());
+            }
+            if self.peek() != Some(b'[') {
+                return Err(format!("expected '[' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.scan_value(depth + 1)?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+                }
+            }
+        }
+
+        fn scan_object(
+            &mut self,
+            depth: usize,
+            collect_members: bool,
+        ) -> Result<(Range<usize>, Vec<ObjectMember>), String> {
+            if depth > MAX_DEPTH {
+                return Err("JSON nesting depth exceeded".into());
+            }
+            self.skip_ws();
+            let start = self.pos;
+            if self.peek() != Some(b'{') {
+                return Err(format!("expected '{{' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let mut members = Vec::new();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok((start..self.pos, members));
+            }
+            loop {
+                self.skip_ws();
+                let key_span = self.scan_string()?;
+                let key = if collect_members {
+                    serde_json::from_str::<String>(&self.text[key_span.clone()])
+                        .map_err(|e| format!("cannot decode JSON key string: {e}"))?
+                } else {
+                    String::new()
+                };
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' at byte {}", self.pos));
+                }
+                self.pos += 1;
+                let value_span = self.scan_value(depth + 1)?;
+                if collect_members {
+                    members.push(ObjectMember {
+                        key,
+                        key_span,
+                        value_span,
+                    });
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok((start..self.pos, members));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+                }
+            }
+        }
+
+        fn scan_value(&mut self, depth: usize) -> Result<Range<usize>, String> {
+            if depth > MAX_DEPTH {
+                return Err("JSON nesting depth exceeded".into());
+            }
+            self.skip_ws();
+            let start = self.pos;
+            match self.peek() {
+                Some(b'"') => {
+                    self.scan_string()?;
+                }
+                Some(b'{') => {
+                    self.scan_object(depth, false)?;
+                }
+                Some(b'[') => {
+                    self.scan_array(depth)?;
+                }
+                Some(b't') => self.expect_bytes(b"true")?,
+                Some(b'f') => self.expect_bytes(b"false")?,
+                Some(b'n') => self.expect_bytes(b"null")?,
+                Some(b'-' | b'0'..=b'9') => self.scan_number()?,
+                _ => return Err(format!("unexpected JSON token at byte {}", self.pos)),
+            }
+            Ok(start..self.pos)
+        }
+    }
+
+    /// Scan a root JSON object and return its exact span plus every direct
+    /// member's decoded key, raw key span, and raw value span.
+    pub(crate) fn scan_root_object(
+        text: &str,
+    ) -> Result<(Range<usize>, Vec<ObjectMember>), String> {
+        let mut scanner = Scanner::new(text);
+        let (obj_span, members) = scanner.scan_object(0, true)?;
+        scanner.skip_ws();
+        if scanner.pos != text.len() {
+            return Err(format!(
+                "trailing content after JSON object at byte {}",
+                scanner.pos
+            ));
+        }
+        Ok((obj_span, members))
+    }
+
+    /// Scan a JSON object located at `range` inside `text`, returning direct
+    /// members with byte spans expressed relative to `text`.
+    pub(crate) fn scan_object_at(
+        text: &str,
+        range: Range<usize>,
+    ) -> Result<Vec<ObjectMember>, String> {
+        let slice = text
+            .get(range.clone())
+            .ok_or_else(|| "JSON object span out of bounds".to_string())?;
+        let (local_span, mut members) = scan_root_object(slice)?;
+        if local_span != (0..slice.len()) {
+            return Err("JSON object span did not match exact object bounds".into());
+        }
+        let base = range.start;
+        for member in &mut members {
+            member.key_span.start += base;
+            member.key_span.end += base;
+            member.value_span.start += base;
+            member.value_span.end += base;
+        }
+        Ok(members)
+    }
+
+    /// Apply non-overlapping byte-range edits to `text`, verifying edit
+    /// bounds, non-overlap, and that the resulting document is valid JSON.
+    pub(crate) fn apply_edits(text: &str, mut edits: Vec<SpanEdit>) -> Result<String, String> {
+        edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
+        let mut prev_end = 0usize;
+        for edit in &edits {
+            if edit.range.start > edit.range.end || edit.range.end > text.len() {
+                return Err("span edit out of bounds".into());
+            }
+            if !text.is_char_boundary(edit.range.start) || !text.is_char_boundary(edit.range.end) {
+                return Err("span edit does not align with UTF-8 char boundaries".into());
+            }
+            if edit.range.start < prev_end {
+                return Err("overlapping span edits".into());
+            }
+            prev_end = edit.range.end;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for edit in edits {
+            out.push_str(&text[cursor..edit.range.start]);
+            out.push_str(&edit.replacement);
+            cursor = edit.range.end;
+        }
+        out.push_str(&text[cursor..]);
+        serde_json::from_str::<serde_json::Value>(&out)
+            .map_err(|e| format!("post-edit JSON validation failed: {e}"))?;
+        Ok(out)
+    }
+}
+
+/// Rename project `old`'s per-project rate-limit/dedup entry in raw
+/// `notify-state.json` text to `new`, for `projects rename`.
+///
+/// Rewrites only the affected key/value spans inside `text` so every
+/// untouched span — unknown top-level keys, `fleet_sends`, unrelated project
+/// entries, and untouched per-project fields — survives byte-for-byte
+/// (whitespace, key order, number spelling, and string escapes intact).
+///
+/// - When `new` does not already exist under `projects`, only `old`'s key
+///   string literal is replaced; `old`'s own value bytes also remain
+///   unchanged.
+/// - When `new` already exists under `projects`, `old` is removed and merged
+///   into `new` in place: overlapping known fields (`sends` concatenated and
+///   sorted, `titles` keeping the later timestamp, `suppressed_count`
+///   summed, `suppressed_since` keeping the earlier timestamp) update only
+///   their own value spans, `new`'s unknown/unmerged fields keep their exact
+///   bytes, and fields present only on `old` are spliced in verbatim.
+///
+/// Refuses without modification if the document is malformed or if an
+/// affected span cannot be located safely (for example, duplicate `projects`,
+/// `old`, `new`, or merged-entry keys). Returns `Ok(None)` when `old` has no
+/// entry (nothing to write), else the surgically rewritten UTF-8 bytes.
+/// Callers must hold [`lock_rate_state`] from the read through the write.
+pub fn rename_project_in_state_text(
+    text: &str,
+    old: &str,
+    new: &str,
+) -> Result<Option<Vec<u8>>, NotifyError> {
+    let invalid_data =
+        |msg: String| NotifyError::Io(io::Error::new(io::ErrorKind::InvalidData, msg));
+
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(NotifyError::MalformedState)?;
+    if !root.is_object() {
+        return Ok(None);
+    }
+
+    let (_, root_members) = json_span::scan_root_object(text).map_err(invalid_data)?;
+    let projects_matches: Vec<&json_span::ObjectMember> = root_members
+        .iter()
+        .filter(|member| member.key == "projects")
+        .collect();
+    let projects_member = match projects_matches.as_slice() {
+        [] => return Ok(None),
+        [member] => *member,
+        _ => {
+            return Err(invalid_data(
+                "notify state has duplicate `projects` keys; refusing to rewrite".into(),
+            ));
+        }
+    };
+
+    let projects_slice = text
+        .get(projects_member.value_span.clone())
+        .ok_or_else(|| invalid_data("notify state `projects` span out of bounds".into()))?;
+    if !projects_slice.starts_with('{') {
+        return Err(invalid_data(
+            "notify state `projects` is not a JSON object".into(),
+        ));
+    }
+    let project_members = json_span::scan_object_at(text, projects_member.value_span.clone())
+        .map_err(invalid_data)?;
+
+    let old_indices: Vec<usize> = project_members
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, member)| (member.key == old).then_some(idx))
+        .collect();
+    let old_idx = match old_indices.as_slice() {
+        [] => return Ok(None),
+        [idx] => *idx,
+        _ => {
+            return Err(invalid_data(format!(
+                "notify state `projects` has duplicate {old:?} keys; refusing to rewrite"
+            )));
+        }
+    };
+    if old == new {
+        return Ok(None);
+    }
+
+    let new_indices: Vec<usize> = project_members
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, member)| (member.key == new).then_some(idx))
+        .collect();
+    let new_idx = match new_indices.as_slice() {
+        [] => None,
+        [idx] => Some(*idx),
+        _ => {
+            return Err(invalid_data(format!(
+                "notify state `projects` has duplicate {new:?} keys; refusing to rewrite"
+            )));
+        }
+    };
+
+    let mut edits = Vec::new();
+    match new_idx {
+        None => {
+            edits.push(json_span::SpanEdit {
+                range: project_members[old_idx].key_span.clone(),
+                replacement: serde_json::to_string(new).expect("string always serializes"),
+            });
+        }
+        Some(target_idx) => {
+            // Remove `old`'s member span (including its separator comma)
+            // without touching neighboring entries' own spans.
+            let removal_range = if old_idx + 1 < project_members.len() {
+                project_members[old_idx].key_span.start..project_members[old_idx + 1].key_span.start
+            } else {
+                // `old` is the last member; since `new` also exists, `old_idx >= 1`.
+                project_members[old_idx - 1].value_span.end..project_members[old_idx].value_span.end
+            };
+            edits.push(json_span::SpanEdit {
+                range: removal_range,
+                replacement: String::new(),
+            });
+
+            let source_span = project_members[old_idx].value_span.clone();
+            let target_span = project_members[target_idx].value_span.clone();
+            let merge_edits = plan_merge_project_entry_edits(text, target_span, source_span)
+                .map_err(invalid_data)?;
+            edits.extend(merge_edits);
+        }
+    }
+
+    let out = json_span::apply_edits(text, edits).map_err(invalid_data)?;
+    Ok(Some(out.into_bytes()))
+}
+
+fn plan_merge_project_entry_edits(
+    text: &str,
+    target_span: std::ops::Range<usize>,
+    source_span: std::ops::Range<usize>,
+) -> Result<Vec<json_span::SpanEdit>, String> {
+    use serde_json::Value;
+
+    let is_object =
+        |span: &std::ops::Range<usize>| text.get(span.clone()).is_some_and(|s| s.starts_with('{'));
+    if !is_object(&target_span) || !is_object(&source_span) {
+        return Err("notify state project entry is not a JSON object".into());
+    }
+
+    let target_members = json_span::scan_object_at(text, target_span.clone())?;
+    let source_members = json_span::scan_object_at(text, source_span)?;
+
+    let mut target_by_key = std::collections::HashMap::with_capacity(target_members.len());
+    for member in &target_members {
+        if target_by_key.insert(member.key.as_str(), member).is_some() {
+            return Err(format!(
+                "notify state target project entry has duplicate {:?} key; refusing to merge",
+                member.key
+            ));
+        }
+    }
+    let mut seen_source = std::collections::HashSet::with_capacity(source_members.len());
+    for member in &source_members {
+        if !seen_source.insert(member.key.as_str()) {
+            return Err(format!(
+                "notify state source project entry has duplicate {:?} key; refusing to merge",
+                member.key
+            ));
+        }
+    }
+
+    let mut edits = Vec::new();
+    let mut appended_raw = Vec::new();
+
+    for source_field in &source_members {
+        let Some(target_field) = target_by_key.get(source_field.key.as_str()).copied() else {
+            // Field exists only on `old`: copy its exact raw `"key": value` slice.
+            appended_raw.push(&text[source_field.key_span.start..source_field.value_span.end]);
+            continue;
+        };
+
+        let replacement = match source_field.key.as_str() {
+            "sends" => {
+                let mine: Value = serde_json::from_str(&text[target_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse target `sends`: {e}"))?;
+                let theirs: Value = serde_json::from_str(&text[source_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse source `sends`: {e}"))?;
+                match (mine, theirs) {
+                    (Value::Array(mut mine), Value::Array(theirs)) => {
+                        mine.extend(theirs);
+                        mine.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                        Some(serde_json::to_string(&Value::Array(mine)).expect("always serializes"))
+                    }
+                    _ => None,
+                }
+            }
+            "titles" => {
+                let mine: Value = serde_json::from_str(&text[target_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse target `titles`: {e}"))?;
+                let theirs: Value = serde_json::from_str(&text[source_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse source `titles`: {e}"))?;
+                match (mine, theirs) {
+                    (Value::Object(mut mine), Value::Object(theirs)) => {
+                        let mut changed = false;
+                        for (title, stamp) in theirs {
+                            let later = match mine.get(&title) {
+                                Some(existing) => existing.as_str() < stamp.as_str(),
+                                None => true,
+                            };
+                            if later {
+                                mine.insert(title, stamp);
+                                changed = true;
+                            }
+                        }
+                        changed.then(|| {
+                            serde_json::to_string(&Value::Object(mine)).expect("always serializes")
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            "suppressed_count" => {
+                let mine: Value = serde_json::from_str(&text[target_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse target `suppressed_count`: {e}"))?;
+                let theirs: Value = serde_json::from_str(&text[source_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse source `suppressed_count`: {e}"))?;
+                match (mine.as_u64(), theirs.as_u64()) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b).to_string()),
+                    _ => None,
+                }
+            }
+            "suppressed_since" => {
+                let mine: Value = serde_json::from_str(&text[target_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse target `suppressed_since`: {e}"))?;
+                let theirs: Value = serde_json::from_str(&text[source_field.value_span.clone()])
+                    .map_err(|e| format!("cannot parse source `suppressed_since`: {e}"))?;
+                let take_source = match (mine.as_str(), theirs.as_str()) {
+                    (Some(a), Some(b)) => b < a,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                take_source.then(|| text[source_field.value_span.clone()].to_string())
+            }
+            // Any other key keeps `new`'s exact raw bytes untouched.
+            _ => None,
+        };
+
+        if let Some(replacement) = replacement {
+            edits.push(json_span::SpanEdit {
+                range: target_field.value_span.clone(),
+                replacement,
+            });
+        }
+    }
+
+    if !appended_raw.is_empty() {
+        let joined = appended_raw.join(", ");
+        if let Some(last) = target_members.last() {
+            let insert_at = last.value_span.end;
+            edits.push(json_span::SpanEdit {
+                range: insert_at..insert_at,
+                replacement: format!(", {joined}"),
+            });
+        } else {
+            let insert_at = target_span.end - 1;
+            edits.push(json_span::SpanEdit {
+                range: insert_at..insert_at,
+                replacement: joined,
+            });
+        }
+    }
+
+    Ok(edits)
+}
+
+/// Why [`rename_project_in_outbox_text`] refused to produce a rewrite.
+#[derive(Debug, thiserror::Error)]
+pub enum OutboxRenameError {
+    /// A non-blank line is not a JSON object yet mentions the project being
+    /// renamed, so it may be a row that must change and cannot be safely.
+    #[error("notify outbox line {line} is not a parseable JSON object but mentions {needle:?}; refusing to rewrite the outbox")]
+    UnparseableRow { line: usize, needle: String },
+}
+
+/// Rename queued notifications targeting `old` (and, when the repo moves,
+/// `episode_state` paths under `old_path`) in raw `notify-outbox.jsonl`
+/// text, line by line. Every line that needs no change — including blank
+/// lines and lines this port cannot parse — is kept byte-for-byte; only a
+/// changed row is re-serialized, in [`save_outbox`]'s own sorted-keys line
+/// format. Never applies [`OUTBOX_MAX_LINES`]: a rename drops nothing.
+///
+/// Refuses (no bytes returned) when a line that cannot be parsed as a JSON
+/// object mentions `old` or `old_path`, because such a row might need the
+/// rename and cannot be rewritten safely. Returns `Ok(None)` when nothing
+/// changes, else the new bytes and the number of rows rewritten. Callers
+/// must hold [`lock_rate_state`] from the read through the write.
+pub fn rename_project_in_outbox_text(
+    text: &str,
+    old: &str,
+    new: &str,
+    old_path: Option<&Path>,
+    new_path: Option<&Path>,
+) -> Result<Option<(Vec<u8>, usize)>, OutboxRenameError> {
+    let old_picker_prefix = format!("picker_blocked|{old}|");
+    let new_picker_prefix = format!("picker_blocked|{new}|");
+    let old_path_text = old_path.map(|p| p.to_string_lossy().into_owned());
+    let mut out = String::with_capacity(text.len());
+    let mut changed = 0usize;
+    for (idx, segment) in text.split_inclusive('\n').enumerate() {
+        let (content, terminator) = match segment.strip_suffix('\n') {
+            Some(content) => (content, "\n"),
+            None => (segment, ""),
+        };
+        if content.trim().is_empty() {
+            out.push_str(segment);
+            continue;
+        }
+        let mut object = match serde_json::from_str::<serde_json::Value>(content) {
+            Ok(serde_json::Value::Object(object)) => object,
+            _ => {
+                let needle = if content.contains(old) {
+                    Some(old.to_string())
+                } else {
+                    old_path_text
+                        .as_ref()
+                        .filter(|p| content.contains(p.as_str()))
+                        .cloned()
+                };
+                if let Some(needle) = needle {
+                    return Err(OutboxRenameError::UnparseableRow {
+                        line: idx + 1,
+                        needle,
+                    });
+                }
+                out.push_str(segment);
+                continue;
+            }
+        };
+        let mut touched = false;
+        for field in ["project", "subject"] {
+            if object.get(field).and_then(|v| v.as_str()) == Some(old) {
+                object.insert(field.to_string(), serde_json::Value::from(new));
+                touched = true;
+            }
+        }
+        if let Some(rest) = object
+            .get("episode_key")
+            .and_then(|v| v.as_str())
+            .and_then(|key| key.strip_prefix(&old_picker_prefix))
+        {
+            let renamed = format!("{new_picker_prefix}{rest}");
+            object.insert("episode_key".into(), serde_json::Value::from(renamed));
+            touched = true;
+        }
+        if let (Some(old_p), Some(new_p)) = (old_path, new_path) {
+            let moved = object
+                .get("episode_state")
+                .and_then(|v| v.as_str())
+                .and_then(|state| Path::new(state).strip_prefix(old_p).ok())
+                .map(|rel| new_p.join(rel).to_string_lossy().into_owned());
+            if let Some(moved) = moved {
+                object.insert("episode_state".into(), serde_json::Value::from(moved));
+                touched = true;
+            }
+        }
+        if touched {
+            changed += 1;
+            out.push_str(&to_py_json_line(&serde_json::Value::Object(object)));
+            out.push_str(terminator);
+        } else {
+            out.push_str(segment);
+        }
+    }
+    Ok((changed > 0).then(|| (out.into_bytes(), changed)))
+}
+
+/// Serialize outbox records to the exact sorted-keys JSONL bytes [`save_outbox`] writes.
+pub fn serialize_outbox(records: &[QueuedNotification]) -> Vec<u8> {
     let start = records.len().saturating_sub(OUTBOX_MAX_LINES);
     let mut text = String::new();
     for record in &records[start..] {
@@ -499,7 +1208,15 @@ pub fn save_outbox(path: &Path, records: &[QueuedNotification]) -> io::Result<()
         text.push_str(&to_py_json_line(&value));
         text.push('\n');
     }
-    support::atomic_write(path, text.as_bytes(), 0o600)
+    text.into_bytes()
+}
+
+/// Full rewrite, oldest-dropped-first past [`OUTBOX_MAX_LINES`],
+/// `json.dumps(record, sort_keys=True)` per line (same `Value` round-trip
+/// as [`NotifyState::save`], for the same sorted-keys reason).
+pub fn save_outbox(path: &Path, records: &[QueuedNotification]) -> io::Result<()> {
+    let bytes = serialize_outbox(records);
+    support::atomic_write(path, &bytes, 0o600)
 }
 
 /// Load, append, cap, and rewrite in one call — the shape every caller
@@ -1796,5 +2513,159 @@ mod tests {
         assert!(truncated.len() <= BODY_MAX_BYTES);
         assert!(truncated.ends_with("…[truncated]"));
         assert_eq!(truncate_body("short"), "short");
+    }
+
+    #[test]
+    fn rename_in_state_text_preserves_unknown_keys_and_merges() {
+        // Distinctive whitespace, non-alphabetical key order (`z` before `a`),
+        // number spellings (`1.00`, `1e2`, `-0`), and JSON escapes (`\/`,
+        // `\u0061`) in unknown top-level entries, unrelated project entries,
+        // and unknown per-project fields.
+        let future_top_span =
+            r#""future_top_level":   {"z": 1.00,  "a": "\u0061\/b", "exp": 1e2, "neg_zero": -0}"#;
+        let fleet_sends_span = r#""fleet_sends":   ["2026-12-06T10:00:00Z"]"#;
+        let gamma_span = r#""gamma":   {"z": 2.50, "sends": [],  "titles": {}, "unknown": "untouched\/raw", "n": 3e1}"#;
+        let alpha_extra_span = r#""future_field": [1.00,  2e0, "\u0061\/c"]"#;
+        let beta_extra_span = r#""beta_extra":  {"z": 9.00, "a": "\u0078\/y"}"#;
+
+        // 1. Merge case (`alpha` before `beta`, `gamma` last).
+        let text = format!(
+            "{{\n  {fleet_sends_span},\n  {future_top_span},\n  \"projects\": {{\n    \"alpha\": {{\"sends\": [\"2026-12-06T10:00:00Z\"], \"titles\": {{\"t\": \"2026-12-06T10:00:00Z\"}}, \"suppressed_count\": 2, \"suppressed_since\": \"2026-12-06T09:00:00Z\", {alpha_extra_span}}},\n    \"beta\": {{\"sends\": [\"2026-12-06T09:30:00Z\"], \"titles\": {{\"t\": \"2026-12-06T11:00:00Z\"}}, \"suppressed_count\": 1, \"suppressed_since\": \"2026-12-06T09:30:00Z\", {beta_extra_span}}},\n    {gamma_span}\n  }}\n}}\n"
+        );
+        let bytes = rename_project_in_state_text(&text, "alpha", "beta")
+            .unwrap()
+            .expect("alpha present, so a rewrite is produced");
+        let out = String::from_utf8(bytes).unwrap();
+        // Original raw spans for unknown top-level, fleet_sends, unrelated
+        // project, and unknown fields on both entries survive byte-for-byte.
+        assert!(
+            out.contains(fleet_sends_span),
+            "fleet_sends altered:\n{out}"
+        );
+        assert!(
+            out.contains(future_top_span),
+            "future_top_level altered:\n{out}"
+        );
+        assert!(out.contains(gamma_span), "gamma altered:\n{out}");
+        assert!(out.contains(beta_extra_span), "beta_extra altered:\n{out}");
+        assert!(
+            out.contains(alpha_extra_span),
+            "alpha future_field altered:\n{out}"
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["future_top_level"]["a"], "a/b");
+        assert!(value["projects"].get("alpha").is_none());
+        let beta = &value["projects"]["beta"];
+        assert_eq!(
+            beta["sends"],
+            serde_json::json!(["2026-12-06T09:30:00Z", "2026-12-06T10:00:00Z"])
+        );
+        assert_eq!(beta["titles"]["t"], "2026-12-06T11:00:00Z");
+        assert_eq!(beta["suppressed_count"], 3);
+        assert_eq!(beta["suppressed_since"], "2026-12-06T09:00:00Z");
+        assert_eq!(beta["future_field"], serde_json::json!([1.0, 2.0, "a/c"]));
+        assert_eq!(value["projects"]["gamma"]["unknown"], "untouched/raw");
+
+        // 2. Merge case with `alpha` LAST in `projects` (trailing-member comma removal).
+        let text_last = format!(
+            "{{\n  {future_top_span},\n  \"projects\": {{\n    {gamma_span},\n    \"beta\": {{\"sends\": [\"2026-12-06T09:30:00Z\"], {beta_extra_span}}},\n    \"alpha\": {{\"sends\": [\"2026-12-06T10:00:00Z\"], {alpha_extra_span}}}\n  }}\n}}"
+        );
+        let bytes_last = rename_project_in_state_text(&text_last, "alpha", "beta")
+            .unwrap()
+            .expect("alpha last merges into beta");
+        let out_last = String::from_utf8(bytes_last).unwrap();
+        assert!(out_last.contains(future_top_span), "{out_last}");
+        assert!(out_last.contains(gamma_span), "{out_last}");
+        assert!(out_last.contains(beta_extra_span), "{out_last}");
+        assert!(out_last.contains(alpha_extra_span), "{out_last}");
+        let value_last: serde_json::Value = serde_json::from_str(&out_last).unwrap();
+        assert!(value_last["projects"].get("alpha").is_none());
+        assert_eq!(
+            value_last["projects"]["beta"]["sends"],
+            serde_json::json!(["2026-12-06T09:30:00Z", "2026-12-06T10:00:00Z"])
+        );
+
+        // 3. Simple rename (target `delta` absent): ONLY the key span changes;
+        // every other byte in the file (including `alpha`'s own value) is verbatim.
+        let alpha_value_span =
+            r#"{"z": 4.00, "sends": ["2026-12-06T10:00:00Z"],  "esc": "\u0062\/d"}"#;
+        let text_simple = format!(
+            "{{\n  {future_top_span},\n  \"projects\": {{\n    \"alpha\": {alpha_value_span},\n    {gamma_span}\n  }}\n}}\n"
+        );
+        let bytes_simple = rename_project_in_state_text(&text_simple, "alpha", "delta")
+            .unwrap()
+            .expect("simple rename produces bytes");
+        let out_simple = String::from_utf8(bytes_simple).unwrap();
+        assert_eq!(
+            out_simple,
+            text_simple.replacen("\"alpha\"", "\"delta\"", 1),
+            "simple rename must change ONLY the key literal"
+        );
+
+        // 4. Duplicate affected keys refuse without modification.
+        let dup_projects =
+            r#"{"projects": {"alpha": {"sends": []}}, "projects": {"gamma": {"sends": []}}}"#;
+        assert!(rename_project_in_state_text(dup_projects, "alpha", "beta").is_err());
+        let dup_alpha = r#"{"projects": {"alpha": {"sends": []}, "alpha": {"sends": []}}}"#;
+        assert!(rename_project_in_state_text(dup_alpha, "alpha", "beta").is_err());
+
+        assert!(rename_project_in_state_text(&text, "missing", "beta")
+            .unwrap()
+            .is_none());
+        assert!(rename_project_in_state_text("not json", "alpha", "beta").is_err());
+    }
+
+    #[test]
+    fn rename_in_outbox_text_rewrites_only_matching_rows_and_keeps_others_byte_identical() {
+        let untouched = r#"{"title":"x","project":"gamma",   "future":{"nested":1}}"#;
+        let malformed = r#"{"oops": this is not json"#;
+        let matching = r#"{"body": "b", "episode_key": "picker_blocked|alpha|q", "episode_state": "/repo/old/.multiverse/notify-state.json", "project": "alpha", "subject": "alpha", "unknown_key": [1, "two"]}"#;
+        let text = format!("{untouched}\n\n{malformed}\n{matching}\n");
+        let (bytes, count) = rename_project_in_outbox_text(
+            &text,
+            "alpha",
+            "beta",
+            Some(Path::new("/repo/old")),
+            Some(Path::new("/repo/new")),
+        )
+        .unwrap()
+        .expect("one matching row");
+        assert_eq!(count, 1);
+        let out = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(
+            lines[0], untouched,
+            "untouched row must stay byte-identical"
+        );
+        assert_eq!(lines[1], "", "blank line kept");
+        assert_eq!(
+            lines[2], malformed,
+            "unparseable unrelated row kept verbatim"
+        );
+        let rewritten: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(rewritten["project"], "beta");
+        assert_eq!(rewritten["subject"], "beta");
+        assert_eq!(rewritten["episode_key"], "picker_blocked|beta|q");
+        assert_eq!(
+            rewritten["episode_state"],
+            "/repo/new/.multiverse/notify-state.json"
+        );
+        assert_eq!(rewritten["unknown_key"], serde_json::json!([1, "two"]));
+        assert_eq!(lines[4], "");
+        assert_eq!(lines.len(), 5);
+
+        assert!(
+            rename_project_in_outbox_text(untouched, "alpha", "beta", None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rename_in_outbox_text_refuses_when_an_unparseable_row_mentions_the_project() {
+        let text = "{\"project\": \"alpha\", \"title\": \"ok\"}\n{\"project\": \"alpha\", broken\n";
+        let err = rename_project_in_outbox_text(text, "alpha", "beta", None, None).unwrap_err();
+        assert!(err.to_string().contains("line 2"), "{err}");
     }
 }

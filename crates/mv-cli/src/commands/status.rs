@@ -6,11 +6,28 @@
 //! fields can ever appear: `fleet` (with `halt`), `seats`, `projects`, and
 //! `blocked`.
 //!
-//! `--json` reads only; `--write` atomically replaces `<state>/status/status.json`
-//! at mode 0600, using the same serialized document. Neither mode reconciles, stamps
-//! `orchestrator-pass`, runs a seat-usage provider, spawns `grok`, or touches
-//! the Claude token cache. Seat usage comes from the stored gauge
-//! (`<state>/gauge-state.json`) only. Herdr is asked `agent list`, plus
+//! Plain `status` (neither `--json` nor `--write`) prints a short text view
+//! instead: each project's queue, seat pin, single-vendor-review flag, and
+//! borrowed Critics, read from config and routing logs only. It never asks
+//! Herdr and never writes.
+//!
+//! `--json` reads only; `--write` refreshes configured `[accounts.<name>.usage]`
+//! providers (throttled by `min_interval_s`) and atomically replaces
+//! `<state>/status/status.json` at mode 0600, using the same serialized
+//! document. Concurrent writers take a monotonic collection-start generation
+//! from `<state>/status/status.generation` and sample `generated_at` while
+//! holding `<state>/status/status.lock` before collecting. They reacquire
+//! that lock for compare-and-replace, advancing the published generation
+//! sidecar before replacing the snapshot. A crash between those writes
+//! leaves the sidecar ahead, so older writers still skip with exit 0.
+//! The lock is never held across collection.
+//! `--write` is refused under `MULTIVERSE_READ_ONLY=1` before any
+//! provider runs or anything is written; a periodic writer passes the
+//! hidden `--interval-seconds N`, recorded as `producer.interval_s`.
+//! Neither mode reconciles, stamps `orchestrator-pass`, spawns `grok`, or
+//! touches the Claude token cache. `--json` alone never runs a
+//! seat-usage provider or writes `gauge-state.json`. Seat usage comes from
+//! the stored gauge (`<state>/gauge-state.json`) only. Herdr is asked `agent list`, plus
 //! exactly one visible pane read per agent Herdr reports `blocked` (never
 //! for non-blocked panes); each read is classified through the shared
 //! vendor-aware classifiers (`blocking_prompt::classify_prompt`, then
@@ -20,6 +37,14 @@
 //! (`fleet.workers`, `fleet.working`, `fleet.unrecognized`, `seats[].open`,
 //! `projects[].nexus.*`, `projects[].lanes.*`, `blocked`) is `null`, never
 //! `0` or `[]`.
+//!
+//! `fleet.heavy_slots` (§4b, D4) is likewise a state-file fact, read from
+//! `heavy_store::snapshot` without taking `heavy.lock` or creating anything
+//! under `<state>/heavy/`. Each configured pool (`local` always, `remote` only
+//! with `[heavy] build_host`) reports capacity, held, holders and waiters;
+//! no `heavy/` directory reads as an idle pool, while an unreadable or
+//! corrupt heavy store is `null`, never an idle pool. An external holder of
+//! the configured `[heavy] host_lock` is `external`, not `orphaned`.
 //!
 //! `fleet.grants` (§4a) is a state-file fact, so Herdr being down never
 //! nulls it. Grants are read from an atomic snapshot without taking or
@@ -37,28 +62,36 @@
 //! 3339 UTC with `Z`; an unparsable one becomes `null` rather than being
 //! echoed.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use time::OffsetDateTime;
 
+#[cfg(test)]
 use mv_board::card::{DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome};
 use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_engine::breaker;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::grant_store;
+use mv_state::heavy_store;
+use mv_state::index::{records as index_records, Selector};
+use mv_state::log::LogRecord;
 use mv_state::pane_watch_store::PaneMap;
-use mv_state::tasks::SweepTask;
+use mv_state::paths::is_valid_task_id;
+use mv_state::tasks::{StatusRead, SweepTask, TaskRef, TaskStatus};
 
-use super::board_data::{fetch_live_agents, herdr_binary, resolve_tasks_with};
+use super::board_data::{
+    cached_lane_porcelain, fetch_live_agents, herdr_binary, index_task_events, is_writing_role,
+    LaneProbeCache, TaskEvents,
+};
 use super::doctor::state_dir_from_config;
 use super::fleet_facts::{
-    configured_projects, cycle_stamps, cycling_and_parked, interactive_account, mail_state,
-    owed_asks, project_short, projects_in_declaration_order, seat_open_count, worker_counts,
-    LiveAgent, MailState, WorkerCounts,
+    configured_projects, cycle_stamps, cycling_and_parked, mail_state, owed_asks, project_short,
+    projects_in_declaration_order, seat_open_count, worker_counts, LiveAgent, MailState,
+    WorkerCounts,
 };
 use super::workers::GrantReservations;
 use crate::exit::Failure;
@@ -66,6 +99,9 @@ use crate::exit::Failure;
 /// Bumped only on a removal, rename, or change of meaning (§4 Versioning).
 const SCHEMA_VERSION: u32 = 1;
 const KIND: &str = "multiverse.status";
+const STATUS_SNAPSHOT_FILENAME: &str = "status.json";
+const STATUS_GENERATION_FILENAME: &str = "status.generation";
+const STATUS_LOCK_FILENAME: &str = "status.lock";
 /// `read_halt_state`'s own fail-closed placeholder reason.
 const UNREADABLE_HALT_REASON: &str = "halt state is unreadable";
 /// The reason prefixes `down` and `upgrade-prep` write (`lifecycle.rs`).
@@ -119,10 +155,30 @@ struct Fleet {
     working: Option<u32>,
     unrecognized: Option<u32>,
     halt: Halt,
-    /// Reserved: no runtime source yet (§4, decision D4).
-    heavy_slots: Option<u32>,
+    /// `null` when the heavy-slot state is unknown (§4b), never idle.
+    heavy_slots: Option<HeavySlots>,
     /// `null` when the grant state is unknown (§4a), never zero.
     grants: Option<Grants>,
+    /// Own-queue projects' lanes against their own `max_lanes` (§4c); these
+    /// lanes never count toward `max_concurrent`.
+    own_queues: Vec<OwnQueue>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct OwnQueue {
+    project: String,
+    used: u32,
+    max_lanes: u32,
+    seat: Option<String>,
+}
+
+/// One seat's lanes in one project against that project's own cap (§4c).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ProjectSeatLanes {
+    seat: String,
+    used: u32,
+    /// `seat_caps[seat]`; `null` when the project sets no cap on it.
+    cap: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -145,6 +201,48 @@ struct GrantEntry {
     state: &'static str,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavySlots {
+    pools: Vec<HeavyPool>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyPool {
+    pool: &'static str,
+    capacity: u32,
+    held: u32,
+    /// Slot held with no live admitted ticket: a descendant that outlived its
+    /// wrapper.
+    orphaned: bool,
+    /// The configured `[heavy] host_lock` is held by something outside this
+    /// fleet's queue while the slot itself is free.
+    external: bool,
+    holders: Vec<HeavyHolder>,
+    waiting: Vec<HeavyWaiter>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyHolder {
+    request_id: String,
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    label: String,
+    since: Option<String>,
+    age_s: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyWaiter {
+    request_id: String,
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    label: String,
+    queued_at: Option<String>,
+    position: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct Halt {
     halted: bool,
@@ -164,6 +262,11 @@ struct Seat {
     preferred: bool,
     available: bool,
     breaker: Breaker,
+    /// `[seats.<seat>] max_lanes`, the operator ceiling (§4c).
+    max_lanes: Option<u32>,
+    /// The cap dispatch enforces across every project: the lower of `cap`
+    /// and `max_lanes`; `null` when neither is set.
+    effective_cap: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -176,7 +279,7 @@ struct Usage {
     resets_at: Option<String>,
     observed_at: Option<String>,
     stale: bool,
-    /// Always `null` until slice 5's providers exist.
+    /// Fixed error kind from a configured usage provider's last failed refresh.
     last_error: Option<&'static str>,
     secondary: Option<SecondaryUsage>,
 }
@@ -199,6 +302,12 @@ struct Breaker {
 }
 
 #[derive(Debug, Serialize)]
+struct BorrowedCritic {
+    task: String,
+    borrowed_critic: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct ProjectStatus {
     name: String,
     short: String,
@@ -209,6 +318,20 @@ struct ProjectStatus {
     unread_mail: Option<u32>,
     p1_open: Option<u32>,
     last_cycle_at: Option<String>,
+    /// The project's `seat` pin (§4c).
+    seat: Option<String>,
+    /// `"own"` or `"fleet"`.
+    queue: &'static str,
+    /// Own-queue lane ceiling; `null` on the fleet queue.
+    max_lanes: Option<u32>,
+    seat_caps: BTreeMap<String, u32>,
+    /// A pinned project whose Critic reviews on the pinned seat's vendor.
+    single_vendor_review: bool,
+    /// Dispatch records that used the explicit cross-vendor Critic exception.
+    borrowed_critics: Vec<BorrowedCritic>,
+    /// This project's lanes per capped or pinned seat; `null` when the
+    /// project's history cannot be read (placeholder path).
+    seat_lanes: Option<Vec<ProjectSeatLanes>>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -236,9 +359,14 @@ fn serialize_percent<S: Serializer>(value: &Option<f64>, serializer: S) -> Resul
 
 pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let write = args.get_flag("write");
-    if !args.get_flag("json") && !write {
+    let text = !args.get_flag("json") && !write;
+    // Refused before any config read, provider refresh, or write: a
+    // read-only shell may still read the feed with `--json` alone.
+    if write && std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1") {
         return Err(Failure::Operation(
-            "status has no text view yet; pass --json or --write".to_owned(),
+            "status --write refreshes usage providers and writes the status snapshot; \
+             refused under MULTIVERSE_READ_ONLY=1 (use --json to read)"
+                .to_owned(),
         ));
     }
     let path = mv_config::load::resolve_config_path_from_env(
@@ -247,17 +375,33 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
     .map_err(|error| Failure::Config(format!("could not resolve the config path: {error}")))?;
     let config =
         mv_config::load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
+    if text {
+        print!("{}", render_text(&projects(&config, None)));
+        return Ok(());
+    }
     let state_dir = state_dir_from_config(&path);
-    let mut doc = collect(&config, &state_dir);
+    let (generation, now) = if write {
+        mv_engine::usage::refresh_configured_usage_providers(
+            config.accounts.values(),
+            &state_dir,
+            mv_core::time::now_utc(),
+        );
+        let (generation, now) = next_generation(&state_dir)?;
+        (Some(generation), now)
+    } else {
+        (None, mv_core::time::now_utc())
+    };
+    let mut doc = collect(&config, &state_dir, now);
     doc.producer.trigger = match args.get_one::<String>("trigger").map(String::as_str) {
         Some("event") => "event",
         Some("tick") => "tick",
         Some("timer") => "timer",
         _ => "command",
     };
+    doc.producer.interval_s = args.get_one::<u32>("interval-seconds").copied();
     let line = encode(&doc)?;
-    if write {
-        write_snapshot(&state_dir, &line)?;
+    if let Some(generation) = generation {
+        write_snapshot(&state_dir, generation, &line)?;
     }
     if args.get_flag("json") {
         print!("{line}");
@@ -265,16 +409,43 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
-fn collect(config: &Config, state_dir: &Path) -> StatusDoc {
+/// Plain `status`: each configured project's placement, its Critic-review
+/// policy, and any borrowed Critics, in declaration order. Config and
+/// routing logs only — Herdr is never asked, and nothing is written; the
+/// full feed stays `--json`.
+fn render_text(projects: &[ProjectStatus]) -> String {
+    if projects.is_empty() {
+        return "projects: (none)\n".to_owned();
+    }
+    let mut out = String::from("projects:\n");
+    for project in projects {
+        let mut parts = Vec::new();
+        if let Some(seat) = &project.seat {
+            parts.push(format!("seat {seat}"));
+        }
+        parts.push(match project.max_lanes {
+            Some(max) => format!("{} queue (max {max} lanes)", project.queue),
+            None => format!("{} queue", project.queue),
+        });
+        if project.single_vendor_review {
+            parts.push("single-vendor review".to_owned());
+        } else if project.seat.is_some() {
+            parts.push("critic may borrow".to_owned());
+        }
+        out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
+        for borrowed in &project.borrowed_critics {
+            out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
+        }
+    }
+    out
+}
+
+fn collect(config: &Config, state_dir: &Path, now: OffsetDateTime) -> StatusDoc {
     let binary = herdr_binary();
     let agents = fetch_live_agents(&binary).ok();
-    build(
-        config,
-        state_dir,
-        agents.as_deref(),
-        mv_core::time::now_utc(),
-        |agent| read_blocked_pane(&binary, agent),
-    )
+    build(config, state_dir, agents.as_deref(), now, |agent| {
+        read_blocked_pane(&binary, agent)
+    })
 }
 
 fn encode(doc: &StatusDoc) -> Result<String, Failure> {
@@ -283,30 +454,121 @@ fn encode(doc: &StatusDoc) -> Result<String, Failure> {
         .map_err(|error| Failure::Operation(format!("could not encode status: {error}")))
 }
 
-/// Refresh after sweep's writes, including during a halt. No provider runs.
-pub(super) fn write_tick(config: &Config, state_dir: &Path) -> Result<(), Failure> {
-    let mut doc = collect(config, state_dir);
-    doc.producer.trigger = "tick";
-    write_snapshot(state_dir, &encode(&doc)?)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct GenerationSidecar {
+    allocated: u64,
+    published: u64,
 }
 
-fn write_snapshot(state_dir: &Path, line: &str) -> Result<(), Failure> {
+/// Refresh the status snapshot after sweep's writes (including configured
+/// usage-provider refreshes), including during a halt.
+pub(super) fn write_tick(config: &Config, state_dir: &Path) -> Result<(), Failure> {
+    let (generation, now) = next_generation(state_dir)?;
+    let mut doc = collect(config, state_dir, now);
+    doc.producer.trigger = "tick";
+    write_snapshot(state_dir, generation, &encode(&doc)?)
+}
+
+fn ensure_status_dir(state_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = state_dir.join("status");
+    std::fs::create_dir_all(state_dir)?;
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    // Do not follow a pre-existing status-directory symlink outside state.
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "status snapshot directory must be a real directory",
+        ));
+    }
+    Ok(dir)
+}
+
+fn acquire_status_lock(dir: &Path) -> std::io::Result<mv_core::lock::LockGuard> {
+    mv_core::lock::acquire_default(&dir.join(STATUS_LOCK_FILENAME), "status").map_err(|error| {
+        match error {
+            mv_core::lock::LockError::Timeout(timeout) => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, timeout.to_string())
+            }
+            mv_core::lock::LockError::Io(io_err) => io_err,
+        }
+    })
+}
+
+fn read_generation_sidecar(path: &Path) -> std::io::Result<GenerationSidecar> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GenerationSidecar::default());
+        }
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "status generation sidecar must be a regular file",
+        ));
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Ok(GenerationSidecar::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_generation_sidecar(path: &Path, state: GenerationSidecar) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(&state)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    bytes.push(b'\n');
+    mv_core::atomic::write_atomic(path, &bytes)
+}
+
+/// Allocate a strictly monotonic collection-start generation and sample its
+/// timestamp under the same lock, so concurrent writers order their publishes
+/// without holding the status-writer lock across collection.
+fn next_generation(state_dir: &Path) -> Result<(u64, OffsetDateTime), Failure> {
+    let allocate = || -> std::io::Result<(u64, OffsetDateTime)> {
+        let dir = ensure_status_dir(state_dir)?;
+        let _lock = acquire_status_lock(&dir)?;
+        let sidecar_path = dir.join(STATUS_GENERATION_FILENAME);
+        let mut state = read_generation_sidecar(&sidecar_path)?;
+        let generation = state
+            .allocated
+            .max(state.published)
+            .checked_add(1)
+            .ok_or_else(|| {
+                std::io::Error::other("status snapshot generation counter overflowed")
+            })?;
+        state.allocated = generation;
+        write_generation_sidecar(&sidecar_path, state)?;
+        let now = mv_core::time::now_utc();
+        Ok((generation, now))
+    };
+    // Same CLI contract as `write_snapshot`: allocation is part of writing.
+    allocate()
+        .map_err(|error| Failure::Operation(format!("could not write status snapshot: {error}")))
+}
+
+fn write_snapshot(state_dir: &Path, generation: u64, line: &str) -> Result<(), Failure> {
     let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(state_dir)?;
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        let dir = ensure_status_dir(state_dir)?;
+        let _lock = acquire_status_lock(&dir)?;
+        let sidecar_path = dir.join(STATUS_GENERATION_FILENAME);
+        let mut state = read_generation_sidecar(&sidecar_path)?;
+        if state.published > generation {
+            return Ok(());
         }
-        // Do not follow a pre-existing status-directory symlink outside state.
-        if !std::fs::symlink_metadata(&dir)?.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "status snapshot directory must be a real directory",
-            ));
-        }
-        mv_core::atomic::write_atomic(&dir.join("status.json"), line.as_bytes())
+        state.allocated = state.allocated.max(generation);
+        state.published = generation;
+        // Reserve publication first: a crash or failed snapshot write must
+        // still prevent an older collection from publishing afterward.
+        write_generation_sidecar(&sidecar_path, state)?;
+        mv_core::atomic::write_atomic(&dir.join(STATUS_SNAPSHOT_FILENAME), line.as_bytes())
     };
     write().map_err(|error| Failure::Operation(format!("could not write status snapshot: {error}")))
 }
@@ -343,11 +605,12 @@ fn build(
             working: counts.map(|WorkerCounts { working, .. }| working),
             unrecognized,
             halt: halt(state_dir),
-            heavy_slots: None,
+            heavy_slots: heavy_slots(config, state_dir, now),
             grants: grants(state_dir, now),
+            own_queues: own_queues(config),
         },
         seats: seats(config, state_dir, agents, now),
-        projects: projects(config, agents, now),
+        projects: projects(config, agents),
         blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane)),
     }
 }
@@ -402,6 +665,69 @@ fn halt(state_dir: &Path) -> Halt {
             .then(|| redacted.chars().take(HALT_REASON_MAX_CHARS).collect()),
         since: normalized_stamp(state.at.as_deref()),
     }
+}
+
+/// D4 `fleet.heavy_slots`: one entry per configured pool, from the
+/// lock-free store snapshot plus a read-only probe of `[heavy] host_lock`.
+/// Any store or probe error is `None`: a broken store must never read as an
+/// idle pool. Labels are redacted and cut like a halt reason; no pid, path,
+/// or build-host alias is emitted.
+fn heavy_slots(config: &Config, state_dir: &Path, now: OffsetDateTime) -> Option<HeavySlots> {
+    let projected = heavy_store::project_pools(state_dir, &config.heavy).ok()?;
+    let label = |raw: &str| {
+        mv_core::redact::redact(raw)
+            .chars()
+            .take(HALT_REASON_MAX_CHARS)
+            .collect::<String>()
+    };
+    let role = |raw: Option<&String>| {
+        raw.and_then(|key| Role::from_any_config_key(key).ok())
+            .map(|role| role.config_key().to_owned())
+    };
+    let pools = projected
+        .into_iter()
+        .map(|pool| {
+            let holders = pool
+                .holders
+                .into_iter()
+                .map(|holder| {
+                    let since = breaker::parse_stored_timestamp(&holder.admitted_at);
+                    HeavyHolder {
+                        request_id: holder.ticket.request_id,
+                        project: holder.ticket.project,
+                        task: holder.ticket.task_id,
+                        role: role(holder.ticket.role.as_ref()),
+                        label: label(&holder.ticket.label),
+                        since: since.map(rfc3339_z),
+                        age_s: since.map(|then| (now - then).whole_seconds().max(0) as u64),
+                    }
+                })
+                .collect();
+            let waiting = pool
+                .waiting
+                .into_iter()
+                .map(|waiter| HeavyWaiter {
+                    request_id: waiter.ticket.request_id,
+                    project: waiter.ticket.project,
+                    task: waiter.ticket.task_id,
+                    role: role(waiter.ticket.role.as_ref()),
+                    label: label(&waiter.ticket.label),
+                    queued_at: normalized_stamp(Some(&waiter.ticket.queued_at)),
+                    position: waiter.position,
+                })
+                .collect();
+            HeavyPool {
+                pool: pool.pool,
+                capacity: pool.capacity,
+                held: pool.held,
+                orphaned: pool.orphaned,
+                external: pool.external,
+                holders,
+                waiting,
+            }
+        })
+        .collect();
+    Some(HeavySlots { pools })
 }
 
 /// §4a `fleet.grants`: every entry still in the store's `active` map, in ID
@@ -460,7 +786,8 @@ fn usage(account: &Account, gauges: &GaugeMap, now: OffsetDateTime) -> Option<Us
     let entry: &GaugeEntry = gauges.get(&account.pool)?;
     // The board and `accounts` drop a stale gateway summary left on an
     // independent Claude subscription; the feed must not show it either.
-    if (account.kind == "claude" || account.vendor == "claude")
+    if account.usage.is_none()
+        && (account.kind == "claude" || account.vendor == "claude")
         && !super::accounts::claude_gauge_matches_account(account, entry)
     {
         return None;
@@ -475,14 +802,14 @@ fn usage(account: &Account, gauges: &GaugeMap, now: OffsetDateTime) -> Option<Us
             resets_at: normalized_stamp(entry.resets_at_secondary.as_deref()),
         });
     Some(Usage {
-        source: format!("builtin:{}", account.vendor),
+        source: mv_engine::usage::usage_provider_source(account),
         pct_left: entry.percent_left,
         window: window_name(entry.window_minutes),
         window_minutes: entry.window_minutes,
         resets_at: resets_at.map(rfc3339_z),
         observed_at: observed_at.map(rfc3339_z),
         stale: super::accounts::gauge_is_stale(resets_at, observed_at, entry.window_minutes, now),
-        last_error: None,
+        last_error: mv_engine::usage::usage_provider_last_error(entry),
         secondary,
     })
 }
@@ -545,14 +872,165 @@ fn seats(
                 preferred,
                 available,
                 breaker: breaker_view(&breaker::pool_status(state_dir, &account.pool)),
+                max_lanes: config.seat_max_lanes(&account.name),
+                effective_cap: mv_engine::dispatch::seat_limit(
+                    mv_engine::seatstate::get_cap(state_dir, &account.name),
+                    config.seat_max_lanes(&account.name),
+                ),
             }
         })
         .collect()
 }
 
+/// Where one dispatched task lands in [`Lanes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Running,
+    Blocked,
+    Awaiting,
+}
+
+/// A project's running/blocked/awaiting lane counts, straight from its
+/// `routing.log` index and status files — the counts `lane_counts` would
+/// give over `board_data::resolve_tasks_with(root, Some(agents), now, None)`,
+/// without building a board snapshot per task: no `brief.md` title read, no
+/// card corner, elapsed text or state note (card `20261206-b-725202`).
+///
+/// The one subprocess left is the dirty-lane `git --no-optional-locks status
+/// --porcelain`, and only where it can change the count: an unrecorded
+/// `done` writing-role lane whose pane is neither still working nor
+/// confirmed gone (a dirty lane counts blocked, a clean one running). A
+/// confirmed-gone pane is blocked either way, so it is checked first and
+/// never probed; the board probes before it checks, since its card also
+/// shows the dirty detail. [`LaneProbeCache`] keeps the probe to one per
+/// distinct lane, so `--into` tasks sharing a worktree ask git once.
+fn project_lane_counts(root: &Path, agents: &[LiveAgent]) -> Lanes {
+    let records: Vec<LogRecord> =
+        index_records(&root.join(".multiverse/routing.log"), Selector::Tasks)
+            .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
+            .unwrap_or_default();
+    let events = index_task_events(&records);
+    let mut newest_name = HashMap::new();
+    for record in &records {
+        if record.event() == "dispatch" {
+            if let (Some(name), Some(task)) =
+                (record.fields.get("agent"), record.fields.get("task"))
+            {
+                newest_name.insert(name.as_str(), task.as_str());
+            }
+        }
+    }
+    let mut lane_probe_cache: LaneProbeCache = HashMap::new();
+    let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
+    for (task_id, event) in &events {
+        let Some(dispatch) = event.dispatch else {
+            continue;
+        };
+        if !is_valid_task_id(task_id) {
+            continue;
+        }
+        let legacy_owner = dispatch
+            .fields
+            .get("agent")
+            .is_some_and(|name| newest_name.get(name.as_str()) == Some(task_id));
+        match task_lane(
+            task_id,
+            root,
+            dispatch,
+            event,
+            agents,
+            legacy_owner,
+            &mut lane_probe_cache,
+        ) {
+            Some(Lane::Running) => running += 1,
+            Some(Lane::Blocked) => blocked += 1,
+            Some(Lane::Awaiting) => awaiting += 1,
+            None => {}
+        }
+    }
+    Lanes {
+        running: Some(running),
+        blocked: Some(blocked),
+        awaiting: Some(awaiting),
+    }
+}
+
+/// `board_data::resolve_one_task` (with a reachable Herdr listing and no
+/// prompt probe) followed by `lane_counts`, reduced to the branch each
+/// task's count depends on. `None` for a task the board drops: a recorded
+/// outcome other than `blocked`.
+fn task_lane(
+    task_id: &str,
+    root: &Path,
+    dispatch: &LogRecord,
+    event: &TaskEvents<'_>,
+    agents: &[LiveAgent],
+    legacy_owner: bool,
+    lane_probe_cache: &mut LaneProbeCache,
+) -> Option<Lane> {
+    if let Some(recorded) = event.outcome.and_then(|r| r.fields.get("status")) {
+        return (recorded == "blocked").then_some(Lane::Blocked);
+    }
+    let pane = event.effective_pane().filter(|p| !p.is_empty());
+    let matched = pane.and_then(|pane| agents.iter().find(|agent| &agent.pane_id == pane));
+    let branch = dispatch.fields.get("branch").map(String::as_str);
+    let lane_task_id = branch
+        .and_then(|b| b.strip_prefix("multiverse/"))
+        .unwrap_or(task_id);
+    let dispatched_at = mv_core::time::parse_flexible(&dispatch.when).ok();
+    let started_at = event
+        .started
+        .and_then(|r| mv_core::time::parse_flexible(&r.when).ok());
+    match mv_state::tasks::read_writer_status_verbose(
+        root,
+        TaskRef {
+            task_id,
+            lane_task_id,
+        },
+        started_at.or(dispatched_at),
+    ) {
+        StatusRead::Unrecognized(_) => Some(Lane::Blocked),
+        StatusRead::Terminal(status) => {
+            if matched.is_some_and(|agent| agent.status == "working") {
+                return Some(Lane::Running);
+            }
+            if pane.is_some() && matched.is_none() {
+                return Some(Lane::Blocked);
+            }
+            let role = dispatch.fields.get("role").map_or("", String::as_str);
+            let dirty = status == TaskStatus::Done
+                && is_writing_role(role)
+                && cached_lane_porcelain(root, lane_task_id, lane_probe_cache)
+                    .is_some_and(|porcelain| !porcelain.is_empty());
+            Some(if dirty { Lane::Blocked } else { Lane::Running })
+        }
+        StatusRead::Absent => {
+            let recorded_agent = dispatch.fields.get("agent");
+            let legacy_live = pane.is_none()
+                && legacy_owner
+                && recorded_agent.is_some_and(|name| agents.iter().any(|a| &a.name == name));
+            if matched.is_none() && !legacy_live {
+                return Some(Lane::Awaiting);
+            }
+            let herdr_blocked = recorded_agent.is_some_and(|name| {
+                agents
+                    .iter()
+                    .any(|agent| agent.status == "blocked" && &agent.name == name)
+            });
+            Some(if herdr_blocked {
+                Lane::Blocked
+            } else {
+                Lane::Running
+            })
+        }
+    }
+}
+
 /// `split_dispatched`'s BLOCKED/IN PROGRESS rule (`mv_board::card`), with
 /// IN PROGRESS split into awaiting and running. Recorded `done`/`failed`
-/// tasks count nowhere.
+/// tasks count nowhere. The board-snapshot reference
+/// [`project_lane_counts`] is tested against.
+#[cfg(test)]
 fn lane_counts(tasks: &[DispatchedTaskSnapshot]) -> Lanes {
     let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
     for task in tasks {
@@ -621,19 +1099,125 @@ fn last_cycle_at(root: &Path) -> Option<String> {
         .map(rfc3339_z)
 }
 
-fn projects(
-    config: &Config,
-    agents: Option<&[LiveAgent]>,
-    now: OffsetDateTime,
-) -> Vec<ProjectStatus> {
+fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus> {
     let view = projects_in_declaration_order(config);
-    let (cycling, parked) = cycling_and_parked(&view, agents, interactive_account(config));
+    let (cycling, parked) = cycling_and_parked(config, &view, agents);
     let mut owed: HashMap<String, u32> = HashMap::new();
     for ask in owed_asks(config, &view) {
         *owed.entry(ask.project).or_default() += 1;
     }
     view.iter()
-        .map(|project| project_status(project, agents, &cycling, &parked, &owed, now))
+        .map(|project| {
+            let mut status = project_status(project, agents, &cycling, &parked, &owed);
+            fill_placement(config, project, &mut status);
+            status
+        })
+        .collect()
+}
+
+/// A project's routing-log history, or `None` for a placeholder path.
+fn project_tasks(project: &Project) -> Option<Vec<mv_state::tasks::SweepTask>> {
+    project
+        .path
+        .value()
+        .map(|raw| mv_state::tasks::sweep_tasks(Path::new(raw)))
+}
+
+/// §4c: the project's placement keys and its own lanes per capped or
+/// pinned seat, counted the way dispatch enforces `seat_caps`.
+fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus) {
+    let placement = config.placement(&project.name);
+    let mut seats: Vec<String> = placement.seat_caps.keys().cloned().collect();
+    if let Some(pinned) = &placement.seat {
+        if !seats.contains(pinned) {
+            seats.push(pinned.clone());
+        }
+    }
+    seats.sort();
+    status.seat_lanes = if seats.is_empty() {
+        Some(Vec::new())
+    } else {
+        project_tasks(project).map(|tasks| {
+            let lanes = super::dispatch::project_seat_lanes(config, &tasks);
+            seats
+                .iter()
+                .map(|seat| ProjectSeatLanes {
+                    seat: seat.clone(),
+                    used: lanes.get(seat).copied().unwrap_or(0),
+                    cap: placement.seat_caps.get(seat).copied(),
+                })
+                .collect()
+        })
+    };
+    status.borrowed_critics = borrowed_critic_tasks(project)
+        .into_iter()
+        .map(|task| BorrowedCritic {
+            task,
+            borrowed_critic: true,
+        })
+        .collect();
+    status.single_vendor_review = placement.single_vendor_review();
+    status.queue = placement.queue.as_str();
+    status.max_lanes = placement.max_lanes;
+    status.seat = placement.seat;
+    status.seat_caps = placement.seat_caps;
+}
+
+/// Every task `project`'s routing log records as dispatched under the
+/// explicit cross-vendor Critic exception (`borrowed_critic=true`), oldest
+/// first; empty for a placeholder path or an unreadable log. A `task` that
+/// is not a valid task id is dropped, so no free text from the log reaches
+/// the feed or a terminal. Shared with the board's REVIEW card so both
+/// read the same records.
+pub(super) fn borrowed_critic_tasks(project: &Project) -> Vec<String> {
+    project
+        .path
+        .value()
+        .map(|root| {
+            index_records(
+                &Path::new(root).join(".multiverse/routing.log"),
+                Selector::Tasks,
+            )
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|indexed| {
+                let record = indexed.parse().ok()?;
+                if record.event() != "dispatch"
+                    || record
+                        .fields
+                        .get("borrowed_critic")
+                        .is_none_or(|v| v != "true")
+                {
+                    return None;
+                }
+                record
+                    .fields
+                    .get("task")
+                    .filter(|task| is_valid_task_id(task))
+                    .cloned()
+            })
+            .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// §4c `fleet.own_queues`, in declaration order.
+fn own_queues(config: &Config) -> Vec<OwnQueue> {
+    projects_in_declaration_order(config)
+        .iter()
+        .filter_map(|project| {
+            let placement = config.placement(&project.name);
+            let max_lanes = placement.max_lanes?;
+            let used = project_tasks(project)
+                .map(|tasks| super::dispatch::worker_lane_count(&tasks))
+                .unwrap_or(0);
+            Some(OwnQueue {
+                project: project.name.clone(),
+                used,
+                max_lanes,
+                seat: placement.seat,
+            })
+        })
         .collect()
 }
 
@@ -643,7 +1227,6 @@ fn project_status(
     cycling: &[&Project],
     parked: &std::collections::HashSet<String>,
     owed: &HashMap<String, u32>,
-    now: OffsetDateTime,
 ) -> ProjectStatus {
     let nexus = match agents {
         None => Nexus::default(),
@@ -665,6 +1248,13 @@ fn project_status(
         unread_mail: None,
         p1_open: None,
         last_cycle_at: None,
+        seat: None,
+        queue: "fleet",
+        max_lanes: None,
+        seat_caps: BTreeMap::new(),
+        single_vendor_review: false,
+        borrowed_critics: Vec::new(),
+        seat_lanes: None,
     };
     let Some(raw_path) = project.path.value() else {
         return status;
@@ -672,9 +1262,9 @@ fn project_status(
     let root = Path::new(raw_path);
     status.passdown_state = Some(passdown_state(root));
     if let Some(live) = agents {
-        // `None` context: non-blocked lanes never trigger a pane read;
-        // Herdr-`blocked` panes are read once in `blocked()`.
-        status.lanes = lane_counts(&resolve_tasks_with(root, Some(live), now, None));
+        // Counts only, never a pane read; Herdr-`blocked` panes are read
+        // once in `blocked()`.
+        status.lanes = project_lane_counts(root, live);
     }
     status.owed_replies = Some(owed.get(&project.name).copied().unwrap_or(0));
     status.unread_mail = match mail_state(project, root) {
@@ -765,9 +1355,11 @@ fn resolve_nexus_identity(config: &Config, name: &str) -> Option<BlockedIdentity
         return None;
     }
     let view = projects_in_declaration_order(config);
+    // Card `20261207-b-be6aa4`: each project's own Nexus seat — its `seat`
+    // pin, else the interactive account.
     for project in &view {
         let short = project.short.as_deref().unwrap_or("");
-        for account in config.accounts.values().filter(|a| a.interactive) {
+        if let Some(account) = config.nexus_account(&project.name) {
             let matches = [
                 mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
                 mv_engine::fleet_start::nexus_legacy_agent_name(
@@ -791,28 +1383,30 @@ fn resolve_nexus_identity(config: &Config, name: &str) -> Option<BlockedIdentity
             }
         }
     }
-    if let Some(seat) = interactive_account(config) {
-        let is_orch = name.contains("-orch-") || name.contains("-nexu-");
-        if is_orch && name.ends_with(&format!("-{}", seat.short)) {
-            for project in &view {
-                let short = project_short(project);
-                if name.starts_with(&format!("{short}-"))
-                    || name.starts_with(&format!("{}-", project.name))
-                {
-                    return Some(BlockedIdentity {
-                        project: Some(project.name.clone()),
-                        task: None,
-                        role: Some(Role::Nexus.config_key().to_owned()),
-                        seat: Some(seat.name.clone()),
-                        kind: seat.kind.clone(),
-                        task_base_at: None,
-                    });
-                }
+    let is_orch = name.contains("-orch-") || name.contains("-nexu-");
+    if is_orch {
+        for project in &view {
+            let Some(seat) = config.nexus_account(&project.name) else {
+                continue;
+            };
+            let short = project_short(project);
+            if name.ends_with(&format!("-{}", seat.short))
+                && (name.starts_with(&format!("{short}-"))
+                    || name.starts_with(&format!("{}-", project.name)))
+            {
+                return Some(BlockedIdentity {
+                    project: Some(project.name.clone()),
+                    task: None,
+                    role: Some(Role::Nexus.config_key().to_owned()),
+                    seat: Some(seat.name.clone()),
+                    kind: seat.kind.clone(),
+                    task_base_at: None,
+                });
             }
         }
     }
     if let Some(project) = config.projects.get(name) {
-        let seat = interactive_account(config);
+        let seat = config.nexus_account(name);
         return Some(BlockedIdentity {
             project: Some(project.name.clone()),
             task: None,
@@ -1056,7 +1650,8 @@ mod tests {
         let command = encode(&doc).unwrap();
         for trigger in ["command", "event", "tick", "timer"] {
             doc.producer.trigger = trigger;
-            write_snapshot(temp.path(), &encode(&doc).unwrap()).unwrap();
+            let (generation, _) = next_generation(temp.path()).unwrap();
+            write_snapshot(temp.path(), generation, &encode(&doc).unwrap()).unwrap();
             let snapshot = std::fs::read_to_string(temp.path().join("status/status.json")).unwrap();
             assert_eq!(
                 snapshot.replace(
@@ -1135,6 +1730,414 @@ mod tests {
         );
         // Only the unrecorded row Herdr leaves awaiting counts as awaiting.
         assert_eq!(lanes.awaiting, Some(1));
+    }
+
+    fn init_git_lane(lane_root: &Path, dirty: bool) {
+        std::fs::create_dir_all(lane_root).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(lane_root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(lane_root.join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+        if dirty {
+            std::fs::write(lane_root.join("uncommitted.txt"), "oops\n").unwrap();
+        }
+    }
+
+    /// One dispatched task in a lane-count fixture. `status` is written to
+    /// the task's own status file; `lane` is the worktree (with git state)
+    /// its `branch=` names; `result` is a recorded `event=result` outcome.
+    struct LaneTask {
+        id: &'static str,
+        role: &'static str,
+        agent: Option<&'static str>,
+        pane: Option<&'static str>,
+        status: Option<&'static str>,
+        result: Option<&'static str>,
+        lane: Option<(&'static str, bool)>,
+    }
+
+    fn lane_task(id: &'static str, role: &'static str) -> LaneTask {
+        LaneTask {
+            id,
+            role,
+            agent: None,
+            pane: None,
+            status: None,
+            result: None,
+            lane: None,
+        }
+    }
+
+    fn lane_fixture(root: &Path, tasks: &[LaneTask]) {
+        let mut log = String::new();
+        for task in tasks {
+            let id = task.id;
+            let mut dispatch = format!(
+                "2026-11-02T00:00:00Z\tevent=dispatch\ttask={id}\trole={}\taccount=seat-a",
+                task.role
+            );
+            if let Some(agent) = task.agent {
+                dispatch.push_str(&format!("\tagent={agent}"));
+            }
+            if let Some((lane, dirty)) = task.lane {
+                dispatch.push_str(&format!("\tbranch=multiverse/{lane}"));
+                let lane_root = root.join(".multiverse/worktrees").join(lane);
+                if !lane_root.exists() {
+                    init_git_lane(&lane_root, dirty);
+                }
+            }
+            log.push_str(&dispatch);
+            log.push('\n');
+            if let Some(pane) = task.pane {
+                log.push_str(&format!(
+                    "2026-11-02T00:00:01Z\tevent=started\ttask={id}\tpane={pane}\n"
+                ));
+            }
+            if let Some(result) = task.result {
+                log.push_str(&format!(
+                    "2026-11-02T00:05:00Z\tevent=result\ttask={id}\tstatus={result}\n"
+                ));
+            }
+            let dir = root.join(".multiverse/tasks").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("brief.md"), "# Task\n\n## Goal\nA title\n").unwrap();
+            if let Some(status) = task.status {
+                std::fs::write(dir.join("status"), status).unwrap();
+            }
+        }
+        std::fs::write(root.join(".multiverse/routing.log"), log).unwrap();
+    }
+
+    fn live(pane_id: &str, name: &str, status: &str) -> LiveAgent {
+        LiveAgent {
+            pane_id: pane_id.into(),
+            name: name.into(),
+            status: status.into(),
+        }
+    }
+
+    /// The board path `project_lane_counts` replaced: every task resolved
+    /// into a full board snapshot, then counted. Returns its counts and
+    /// the lane `git` probes it cost.
+    fn board_lane_counts(root: &Path, agents: &[LiveAgent]) -> (Lanes, u32) {
+        super::super::board_data::reset_lane_git_probe_count();
+        let tasks = super::super::board_data::resolve_tasks_with(
+            root,
+            Some(agents),
+            time::macros::datetime!(2026-12-06 00:00:00 UTC),
+            None,
+        );
+        let lanes = lane_counts(&tasks);
+        let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
+        assert_eq!(lanes.blocked, Some(blocked.len() as u32));
+        assert_eq!(
+            lanes.running.unwrap() + lanes.awaiting.unwrap(),
+            in_progress.len() as u32
+        );
+        (lanes, super::super::board_data::lane_git_probe_count())
+    }
+
+    fn counts_only(root: &Path, agents: &[LiveAgent]) -> (Lanes, u32) {
+        super::super::board_data::reset_lane_git_probe_count();
+        let lanes = project_lane_counts(root, agents);
+        (lanes, super::super::board_data::lane_git_probe_count())
+    }
+
+    /// Card `20261206-b-725202`: the counts-only path gives the board's
+    /// counts over every lane shape that decides one, and asks `git` only
+    /// for an unrecorded-done writing lane whose pane is neither working
+    /// nor confirmed gone — once per distinct lane, so the `--into` pair
+    /// sharing a worktree costs one probe. The board path still probes the
+    /// confirmed-gone dirty lane (it shows the dirty detail); this path
+    /// must not. Falsifier: moving the confirmed-gone check after the probe
+    /// makes this path's probe count 4.
+    #[test]
+    fn counts_only_lanes_match_the_board_and_probe_only_irreducible_lanes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let tasks = [
+            // Running: no status file, pane working.
+            LaneTask {
+                agent: Some("w-run"),
+                pane: Some("p:run"),
+                ..lane_task("20261102-builder-run001", "builder")
+            },
+            // Awaiting: no status file, pane absent from the listing.
+            LaneTask {
+                agent: Some("w-await"),
+                pane: Some("p:await"),
+                ..lane_task("20261102-scout-await1", "scout")
+            },
+            // Stalled (idle pane, no status file): counts running.
+            LaneTask {
+                agent: Some("w-idle"),
+                pane: Some("p:idle"),
+                ..lane_task("20261102-scout-stall1", "scout")
+            },
+            // Herdr-blocked recorded agent: blocked.
+            LaneTask {
+                agent: Some("w-hblk"),
+                pane: Some("p:hblk"),
+                ..lane_task("20261102-scout-hblk01", "scout")
+            },
+            // Legacy dispatch with no pane, agent still listed: running.
+            LaneTask {
+                agent: Some("w-legacy"),
+                ..lane_task("20261102-scout-legacy", "scout")
+            },
+            // Recorded blocked: blocked.
+            LaneTask {
+                result: Some("blocked"),
+                ..lane_task("20261102-scout-recblk", "scout")
+            },
+            // Recorded done on a dirty lane: dropped, never probed.
+            LaneTask {
+                result: Some("done"),
+                lane: Some(("20261102-builder-recdon", true)),
+                ..lane_task("20261102-builder-recdon", "builder")
+            },
+            // Garbled status file: blocked.
+            LaneTask {
+                status: Some("donedone"),
+                ..lane_task("20261102-scout-garbl1", "scout")
+            },
+            // Unrecorded done, clean lane, pane listed idle: running, 1 probe.
+            LaneTask {
+                agent: Some("w-clean"),
+                pane: Some("p:clean"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-clean1", false)),
+                ..lane_task("20261102-builder-clean1", "builder")
+            },
+            // Unrecorded done, dirty lane, pane listed idle: blocked, 1 probe.
+            LaneTask {
+                agent: Some("w-dirty"),
+                pane: Some("p:dirty"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-dirty1", true)),
+                ..lane_task("20261102-builder-dirty1", "builder")
+            },
+            // Unrecorded done, dirty lane, pane confirmed gone: blocked, no probe.
+            LaneTask {
+                agent: Some("w-gone"),
+                pane: Some("p:gone"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-gone01", true)),
+                ..lane_task("20261102-builder-gone01", "builder")
+            },
+            // Unrecorded failed, pane confirmed gone: blocked.
+            LaneTask {
+                pane: Some("p:gone2"),
+                status: Some("failed"),
+                ..lane_task("20261102-scout-gone02", "scout")
+            },
+            // Unrecorded done, dirty lane, pane still working: running, no probe.
+            LaneTask {
+                agent: Some("w-work"),
+                pane: Some("p:work"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-work01", true)),
+                ..lane_task("20261102-builder-work01", "builder")
+            },
+            // `--into` pair sharing one dirty lane, panes listed idle:
+            // both blocked, one probe between them.
+            LaneTask {
+                agent: Some("w-into1"),
+                pane: Some("p:into1"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-shared", true)),
+                ..lane_task("20261102-builder-shared", "builder")
+            },
+            LaneTask {
+                agent: Some("w-into2"),
+                pane: Some("p:into2"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-shared", true)),
+                ..lane_task("20261103-builder-into02", "builder")
+            },
+        ];
+        lane_fixture(root, &tasks);
+        let agents = [
+            live("p:run", "w-run", "working"),
+            live("p:idle", "w-idle", "idle"),
+            live("p:hblk", "w-hblk", "blocked"),
+            live("p:legacy", "w-legacy", "working"),
+            live("p:clean", "w-clean", "idle"),
+            live("p:dirty", "w-dirty", "done"),
+            live("p:work", "w-work", "working"),
+            live("p:into1", "w-into1", "idle"),
+            live("p:into2", "w-into2", "idle"),
+        ];
+
+        let (board, board_probes) = board_lane_counts(root, &agents);
+        let (counts, probes) = counts_only(root, &agents);
+        assert_eq!(counts, board);
+        assert_eq!(
+            counts,
+            Lanes {
+                running: Some(5),
+                blocked: Some(8),
+                awaiting: Some(1),
+            }
+        );
+        assert_eq!(board_probes, 4, "the board also probes the gone lane");
+        assert_eq!(
+            probes, 3,
+            "one probe per irreducible lane, none for the gone one"
+        );
+    }
+
+    /// Lanes whose count no `git` answer can change — recorded, confirmed
+    /// gone, still working, non-writing — cost the counts-only path zero
+    /// `git` spawns, even with real, dirty worktrees behind them.
+    #[test]
+    fn counts_only_lanes_probe_nothing_outside_the_irreducible_case() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let tasks = [
+            LaneTask {
+                result: Some("done"),
+                lane: Some(("20261102-builder-recdon", true)),
+                ..lane_task("20261102-builder-recdon", "builder")
+            },
+            LaneTask {
+                result: Some("blocked"),
+                lane: Some(("20261102-builder-recblk", true)),
+                ..lane_task("20261102-builder-recblk", "builder")
+            },
+            LaneTask {
+                pane: Some("p:gone"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-gone01", true)),
+                ..lane_task("20261102-builder-gone01", "builder")
+            },
+            LaneTask {
+                agent: Some("w-work"),
+                pane: Some("p:work"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-work01", true)),
+                ..lane_task("20261102-builder-work01", "builder")
+            },
+            LaneTask {
+                agent: Some("w-scout"),
+                pane: Some("p:scout"),
+                status: Some("done"),
+                lane: Some(("20261102-scout-done01", true)),
+                ..lane_task("20261102-scout-done01", "scout")
+            },
+            LaneTask {
+                agent: Some("w-fail"),
+                pane: Some("p:fail"),
+                status: Some("failed"),
+                lane: Some(("20261102-builder-fail01", true)),
+                ..lane_task("20261102-builder-fail01", "builder")
+            },
+        ];
+        lane_fixture(root, &tasks);
+        let agents = [
+            live("p:work", "w-work", "working"),
+            live("p:scout", "w-scout", "idle"),
+            live("p:fail", "w-fail", "idle"),
+        ];
+
+        let (board, _) = board_lane_counts(root, &agents);
+        let (counts, probes) = counts_only(root, &agents);
+        assert_eq!(counts, board);
+        assert_eq!(probes, 0);
+    }
+
+    /// Dirty worktrees cannot block non-writing roles. Falsifier: removing
+    /// `is_writing_role(role)` from `task_lane` must change both the counts
+    /// and the probe count for each of these unrecorded-done, idle lanes.
+    #[test]
+    fn dirty_non_writing_lanes_are_running_in_status_json_and_board_without_git_probes() {
+        for (id, role) in [
+            ("20261102-critic-dirty1", "critic"),
+            ("20261102-scout-dirty1", "scout"),
+            ("20261102-seer-dirty01", "seer"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            lane_fixture(
+                root,
+                &[LaneTask {
+                    agent: Some("w-idle"),
+                    pane: Some("p:idle"),
+                    status: Some("done"),
+                    lane: Some((id, true)),
+                    ..lane_task(id, role)
+                }],
+            );
+            let lane_root = root.join(".multiverse/worktrees").join(id);
+            let porcelain = std::process::Command::new("git")
+                .arg("--no-optional-locks")
+                .arg("-C")
+                .arg(&lane_root)
+                .args(["status", "--porcelain"])
+                .output()
+                .unwrap();
+            assert!(porcelain.status.success(), "role={role}");
+            assert!(
+                !porcelain.stdout.is_empty(),
+                "fixture must be dirty: {role}"
+            );
+            let agents = [live("p:idle", "w-idle", "idle")];
+            let expected = Lanes {
+                running: Some(1),
+                blocked: Some(0),
+                awaiting: Some(0),
+            };
+
+            let (counts, probes) = counts_only(root, &agents);
+            assert_eq!(probes, 0, "status must not probe a {role} lane");
+            assert_eq!(counts, expected, "role={role}");
+
+            let config = mv_config::load::load_config_str(
+                &format!("max_concurrent = 4\n[projects.alpha]\npath = {root:?}\n"),
+                &root.join("config.toml"),
+            )
+            .unwrap();
+            super::super::board_data::reset_lane_git_probe_count();
+            // The same builder and encoder used by `status --json`, with
+            // the live listing injected so no real Herdr can be reached.
+            let doc = build(
+                &config,
+                &root.join("runtime"),
+                Some(&agents),
+                time::macros::datetime!(2026-12-06 00:00:00 UTC),
+                |_| panic!("an idle non-writing lane must not read a pane"),
+            );
+            let json: serde_json::Value = serde_json::from_str(&encode(&doc).unwrap()).unwrap();
+            assert_eq!(
+                super::super::board_data::lane_git_probe_count(),
+                0,
+                "role={role}"
+            );
+            assert_eq!(json["projects"].as_array().unwrap().len(), 1);
+            assert_eq!(json["projects"][0]["name"], "alpha");
+            assert_eq!(
+                json["projects"][0]["lanes"],
+                serde_json::json!({
+                    "running": 1, "blocked": 0, "awaiting": 0,
+                }),
+                "role={role}"
+            );
+
+            let (board, board_probes) = board_lane_counts(root, &agents);
+            assert_eq!(board_probes, 0, "board must not probe a {role} lane");
+            assert_eq!(board, expected, "role={role}");
+        }
     }
 
     #[test]
@@ -1615,11 +2618,12 @@ mod tests {
         held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let started = std::time::Instant::now();
+        let (generation, _) = next_generation(dir.path()).unwrap();
         let snapshot = build(&config, dir.path(), None, at(1_000), |_| {
             panic!("Herdr is down")
         });
         let line = encode(&snapshot).unwrap();
-        write_snapshot(dir.path(), &line).unwrap();
+        write_snapshot(dir.path(), generation, &line).unwrap();
         let waited = started.elapsed();
         release_tx.send(()).unwrap();
         holder.join().unwrap();
@@ -1636,5 +2640,134 @@ mod tests {
             std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
             line,
         );
+    }
+
+    #[test]
+    fn write_snapshot_skips_older_generation_and_accepts_newer_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gen_a, _) = next_generation(dir.path()).unwrap();
+        let (gen_b, _) = next_generation(dir.path()).unwrap();
+        assert!(gen_a < gen_b);
+
+        let line_a = "{\"writer\":\"a\"}\n";
+        let line_b = "{\"writer\":\"b\"}\n";
+        let line_c = "{\"writer\":\"c\"}\n";
+
+        write_snapshot(dir.path(), gen_b, line_b).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line_b,
+        );
+
+        // Older writer A finishes later and skips without error.
+        write_snapshot(dir.path(), gen_a, line_a).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line_b,
+        );
+        assert_eq!(
+            read_generation_sidecar(&dir.path().join("status/status.generation")).unwrap(),
+            GenerationSidecar {
+                allocated: gen_b,
+                published: gen_b,
+            }
+        );
+
+        // A newer writer C still replaces B's snapshot.
+        let (gen_c, _) = next_generation(dir.path()).unwrap();
+        assert!(gen_b < gen_c);
+        write_snapshot(dir.path(), gen_c, line_c).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line_c,
+        );
+        assert_eq!(
+            read_generation_sidecar(&dir.path().join("status/status.generation")).unwrap(),
+            GenerationSidecar {
+                allocated: gen_c,
+                published: gen_c,
+            }
+        );
+    }
+
+    #[test]
+    fn write_snapshot_sidecar_ahead_of_snapshot_blocks_older_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_dir = dir.path().join("status");
+        std::fs::create_dir(&status_dir).unwrap();
+        let snapshot_path = status_dir.join("status.json");
+        let sidecar_path = status_dir.join("status.generation");
+
+        // Force replacement to fail, exposing the state between the two
+        // writes. Reversing their order leaves published at 0 and fails here.
+        std::fs::write(&sidecar_path, r#"{"allocated":7,"published":0}"#).unwrap();
+        std::fs::create_dir(&snapshot_path).unwrap();
+        assert!(write_snapshot(dir.path(), 5, "{\"writer\":\"newer\"}\n").is_err());
+        assert_eq!(
+            read_generation_sidecar(&sidecar_path).unwrap(),
+            GenerationSidecar {
+                allocated: 7,
+                published: 5,
+            }
+        );
+        std::fs::remove_dir(&snapshot_path).unwrap();
+
+        // Seed the crash window by hand, with the snapshot either absent
+        // or still containing an older document. Generation 4 must skip both.
+        for original in [None, Some("{\"writer\":\"previous\"}\n")] {
+            std::fs::write(&sidecar_path, r#"{"allocated":5,"published":5}"#).unwrap();
+            if let Some(line) = original {
+                std::fs::write(&snapshot_path, line).unwrap();
+            }
+            write_snapshot(dir.path(), 4, "{\"writer\":\"older\"}\n").unwrap();
+            match original {
+                Some(line) => assert_eq!(std::fs::read_to_string(&snapshot_path).unwrap(), line),
+                None => assert!(!snapshot_path.exists()),
+            }
+            assert_eq!(
+                read_generation_sidecar(&sidecar_path).unwrap(),
+                GenerationSidecar {
+                    allocated: 5,
+                    published: 5,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn write_snapshot_recovers_from_corrupt_generation_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_dir = dir.path().join("status");
+        std::fs::create_dir(&status_dir).unwrap();
+        std::fs::write(status_dir.join("status.generation"), "{corrupt").unwrap();
+
+        let (generation, _) = next_generation(dir.path()).unwrap();
+        assert_eq!(generation, 1);
+        write_snapshot(dir.path(), generation, "{\"ok\":true}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(status_dir.join("status.json")).unwrap(),
+            "{\"ok\":true}\n",
+        );
+        assert_eq!(
+            read_generation_sidecar(&status_dir.join("status.generation")).unwrap(),
+            GenerationSidecar {
+                allocated: 1,
+                published: 1,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_generation_refuses_symlinked_generation_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_dir = dir.path().join("status");
+        std::fs::create_dir(&status_dir).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&outside, status_dir.join("status.generation")).unwrap();
+
+        assert!(next_generation(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
     }
 }

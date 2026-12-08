@@ -5,8 +5,10 @@
 # if set, else $HOME/.config/multiverse/private-names.txt when that file
 # exists. If neither is present, prints one skip line and continues. A hit
 # refuses the push with the checker's own output; this hook never prints
-# the list. Installed via scripts/hooks/install.sh (opt-in; see
-# CONTRIBUTING.md's dev setup).
+# the list. When MV_REQUIRE_GATE=1, each non-deletion local ref must have
+# a minisign-signed gate receipt that scripts/ci/verify-gate.sh accepts
+# before the gitleaks scan. Installed via scripts/hooks/install.sh
+# (opt-in; see CONTRIBUTING.md's dev setup).
 #
 # Git's pre-push protocol (githooks(5)) feeds one line per updated ref on
 # stdin: "<local ref> <local sha1> <remote ref> <remote sha1>".
@@ -76,6 +78,19 @@ fi
 
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ "$local_sha" = "$ZERO" ] && continue # deleting a ref: nothing to scan
+
+    if [ "${MV_REQUIRE_GATE:-}" = 1 ]; then
+        if [ ! -f "$REPO_ROOT/scripts/ci/verify-gate.sh" ]; then
+            echo "pre-push: scripts/ci/verify-gate.sh is missing -- refusing to push without a gate check." >&2
+            fail=1
+            continue
+        fi
+        if ! sh "$REPO_ROOT/scripts/ci/verify-gate.sh" "$local_sha" </dev/null; then
+            echo "pre-push: gate receipt for $local_ref is missing or invalid -- push refused." >&2
+            fail=1
+            continue
+        fi
+    fi
 
     if [ "$remote_sha" = "$ZERO" ]; then
         range="$local_sha" # new ref: scan its full ancestry

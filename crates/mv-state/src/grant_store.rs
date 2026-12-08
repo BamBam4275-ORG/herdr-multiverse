@@ -17,6 +17,15 @@
 //! changed transactions replace the JSON (0600, same-directory staging,
 //! fsync, rename, directory fsync). As with `mv_core::atomic`, an error syncing
 //! the directory *after* rename has an indeterminate durability outcome.
+//!
+//! Readers are forward-compatible within a schema version: [`GrantState`] and
+//! [`Grant`] ignore unknown fields, so a file written by a newer binary still
+//! loads, while an unrecognized `schema_version` is still refused. A field
+//! added to either must be optional with `#[serde(default)]` and must never
+//! change the meaning of an existing field; a semantic change bumps
+//! [`SCHEMA_VERSION`] instead. Unknown fields are not preserved: the next
+//! changed transaction rewrites the file from the known fields only. The
+//! nested notice records still reject unknown fields.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -95,7 +104,6 @@ pub struct NoticeState {
 
 /// A reservation, or an immutable capacity record after termination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub id: String,
     pub project: String,
@@ -134,7 +142,6 @@ impl Grant {
 
 /// Serialized snapshot. Mutations are only persisted through [`with_locked`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GrantState {
     pub schema_version: u32,
     pub active: BTreeMap<String, Grant>,
@@ -371,6 +378,33 @@ impl LockedGrants {
         self.state.history.drain(..excess);
         grant
     }
+}
+
+/// Rename every active and historical grant belonging to `old` to `new`.
+/// Returns the number of grants updated.
+pub fn rename_project_in_state(state: &mut GrantState, old: &str, new: &str) -> usize {
+    let mut updated = 0;
+    for grant in state.active.values_mut() {
+        if grant.project == old {
+            grant.project = new.to_string();
+            updated += 1;
+        }
+    }
+    for grant in &mut state.history {
+        if grant.project == old {
+            grant.project = new.to_string();
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Validate and serialize `state` into the exact JSON bytes `save` writes.
+pub fn serialize_state(state: &GrantState) -> Result<Vec<u8>, StoreError> {
+    validate_state(state)?;
+    let mut bytes = serde_json::to_vec_pretty(state)?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// JSON authority in the caller's resolved fleet runtime state directory.
@@ -677,7 +711,6 @@ mod tests {
             ("status", serde_json::json!("revoked")),
             ("id", serde_json::json!("another-id")),
             ("role", serde_json::json!("unknown-role")),
-            ("new_field", serde_json::json!(true)),
         ] {
             let mut corrupt = good.clone();
             corrupt["active"]["g"][field] = value;
@@ -1211,5 +1244,77 @@ mod tests {
         let mut bad_brief = request("20261206-grant-dddddf", 1);
         bad_brief.brief = Some("line1\nline2".into());
         assert!(with_locked(dir.path(), |store| store.create(bad_brief, 10)).is_err());
+    }
+
+    #[test]
+    fn unknown_grant_and_top_level_fields_load_and_round_trip_but_new_schema_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        let mut with_target = request("g", 2);
+        with_target.card = Some("20261206-b-123456".into());
+        with_target.brief = Some("docs/briefs/job.md".into());
+        let created = with_locked(dir.path(), |store| store.create(with_target, 10)).unwrap();
+        let known: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+        // A newer binary's schema v1 file with fields this binary does not know.
+        let mut newer = known.clone();
+        newer["future_top_level"] = serde_json::json!({ "nested": [1, 2] });
+        newer["active"]["g"]["future_grant_field"] = serde_json::json!("value");
+        let bytes = serde_json::to_vec(&newer).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded, load_snapshot(dir.path()).unwrap());
+        assert_eq!(loaded.active["g"], created);
+        assert_eq!(
+            loaded.active["g"].card.as_deref(),
+            Some("20261206-b-123456")
+        );
+        assert_eq!(
+            loaded.active["g"].brief.as_deref(),
+            Some("docs/briefs/job.md")
+        );
+        // An unchanged read leaves the newer file untouched.
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        // A changed transaction succeeds and rewrites only the known fields:
+        // unknown fields are deliberately dropped on write.
+        with_locked(dir.path(), |store| {
+            Ok(store.consume("g", "project-a", None, None, 11))
+        })
+        .unwrap()
+        .unwrap();
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(rewritten.get("future_top_level").is_none());
+        assert!(rewritten["active"]["g"].get("future_grant_field").is_none());
+        assert_eq!(
+            rewritten["active"]["g"]["card"],
+            known["active"]["g"]["card"]
+        );
+        assert_eq!(
+            rewritten["active"]["g"]["brief"],
+            known["active"]["g"]["brief"]
+        );
+        let reloaded = load(dir.path()).unwrap();
+        assert_eq!(reloaded.active["g"].consumed_lanes, 1);
+        assert_eq!(reloaded.active["g"].card, created.card);
+        assert_eq!(reloaded.active["g"].brief, created.brief);
+
+        // An unrecognized schema version is still refused and never rewritten.
+        let mut unsupported = newer;
+        unsupported["schema_version"] = serde_json::json!(2);
+        let bytes = serde_json::to_vec(&unsupported).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            load(dir.path()),
+            Err(StoreError::UnsupportedSchema(2))
+        ));
+        assert!(matches!(
+            load_snapshot(dir.path()),
+            Err(StoreError::UnsupportedSchema(2))
+        ));
+        assert!(with_locked(dir.path(), |store| Ok(store.revoke("g", 12))).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }

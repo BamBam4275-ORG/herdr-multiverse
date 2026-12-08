@@ -724,6 +724,9 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
         let cwd = std::env::current_dir().ok();
         let (resolved, unknown) = resolve_requested_projects(&config, cwd.as_deref(), &named);
         if !unknown.is_empty() {
+            if let Some(err) = super::renamed_projects_error(&config, &unknown) {
+                return Err(err);
+            }
             let mut known: Vec<&str> = config.projects.keys().map(String::as_str).collect();
             known.sort_unstable();
             let known = if known.is_empty() {
@@ -1449,7 +1452,7 @@ fn close_stranded_and_report(
 /// is still idle/done under the same agent; WORKING/BLOCKED/unknown fail
 /// closed (`cli.py:7583-7616` / `_reclaim_pane_confirmation`).
 ///
-/// Card `20261115-b-9815fe` / Mike's kill rule: leftover listing is
+/// Card `20261115-b-9815fe` / the operator's kill rule: leftover listing is
 /// checked only after a candidate's own pane is actually confirmed
 /// `"closed"` this pass — never for `"NOT closed"`, where the pane safety
 /// check itself refused, and the process this lane still shows may belong
@@ -2938,6 +2941,136 @@ mod tests {
         let err = run(&args).unwrap_err();
         assert_eq!(err.code(), 1);
         assert!(err.to_string().contains("has no outcome record at line 99"));
+    }
+
+    /// Backlog `20261206-b-696f73`: every `--supersede`/`--acknowledge`
+    /// refusal past argument parsing exits with an exact code and leading
+    /// text — 3 (`Failure::Config`) when the project to correct cannot be
+    /// resolved, 1 (`Failure::Operation`) when the record or the request
+    /// itself is refused — and writes nothing.
+    #[test]
+    fn supersede_and_acknowledge_refusals_carry_their_exact_exit_codes() {
+        let dir = temp_dir("supersede-acknowledge-exit-codes");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let task = "20261101-fixer-ffffff";
+        write_result(&project, task);
+        let config = write_config(&dir, &project, "sandbox");
+        let log_path = project.join(".multiverse/routing.log");
+        let supersede = |extra: &[&str]| {
+            let mut words = vec![
+                "tasks",
+                "--supersede",
+                task,
+                "--supersedes",
+                "1",
+                "--status",
+                "blocked",
+                "--state",
+                "reconciled-by-merge",
+            ];
+            words.extend_from_slice(extra);
+            matches_cfg(&words, &config)
+        };
+        let acknowledge = |extra: &[&str]| {
+            let mut words = vec!["tasks", "--acknowledge", task];
+            words.extend_from_slice(extra);
+            matches_cfg(&words, &config)
+        };
+        let before = std::fs::read_to_string(&log_path).unwrap();
+        let cases: Vec<(clap::ArgMatches, u8, String)> = vec![
+            (
+                supersede(&["sandbox", "--yes"]),
+                1,
+                format!("refusing to supersede {task}@line 1 with no reason"),
+            ),
+            (
+                supersede(&["ghost", "--reason", "r", "--yes"]),
+                3,
+                "config error: unknown project \"ghost\"".to_string(),
+            ),
+            (
+                acknowledge(&["one", "two", "--acknowledges", "1"]),
+                3,
+                "config error: --acknowledge marks one record in one project; name exactly one \
+                 (got 2: one, two)."
+                    .to_string(),
+            ),
+            (
+                acknowledge(&["ghost", "--acknowledges", "1"]),
+                3,
+                "config error: unknown project \"ghost\"".to_string(),
+            ),
+            (
+                acknowledge(&["sandbox", "--acknowledges", "99", "--yes"]),
+                1,
+                format!("{task} has no outcome record at line 99 to acknowledge."),
+            ),
+            (
+                acknowledge(&["sandbox", "--acknowledges=-1", "--yes"]),
+                1,
+                format!("{task} has no outcome record at line -1 to acknowledge."),
+            ),
+        ];
+        for (args, code, prefix) in cases {
+            let err = run(&args).unwrap_err();
+            assert_eq!(err.code(), code, "{err}");
+            assert!(
+                err.to_string().starts_with(&prefix),
+                "{err:?} vs {prefix:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), before);
+
+        // A second, different correction of the same target is refused
+        // (1) rather than recorded beside the first.
+        run(&supersede(&["sandbox", "--reason", "first", "--yes"])).unwrap();
+        let after_first = std::fs::read_to_string(&log_path).unwrap();
+        let mut words = vec![
+            "tasks",
+            "sandbox",
+            "--supersede",
+            task,
+            "--supersedes",
+            "1",
+            "--status",
+            "done",
+            "--state",
+            "verified",
+            "--reason",
+            "second",
+            "--yes",
+        ];
+        let err = run(&matches_cfg(&words, &config)).unwrap_err();
+        assert_eq!(err.code(), 1, "{err}");
+        assert!(
+            err.to_string().starts_with(&format!(
+                "{task}@line 1 (2026-11-01T00:00:00+00:00) was already superseded with \
+                 status=blocked state=reconciled-by-merge; refusing"
+            )),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), after_first);
+
+        // No project named and the cwd outside every configured project:
+        // a refusal to span the fleet silently (3), for both flags.
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        words.retain(|word| *word != "sandbox");
+        let guard = CwdGuard::set(&outside);
+        let supersede_err = run(&matches_cfg(&words, &config)).unwrap_err();
+        let acknowledge_err = run(&acknowledge(&["--acknowledges", "1"])).unwrap_err();
+        drop(guard);
+        for err in [supersede_err, acknowledge_err] {
+            assert_eq!(err.code(), 3, "{err}");
+            assert!(
+                err.to_string().starts_with(
+                    "config error: no project named, and cwd is outside every configured project"
+                ),
+                "{err}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), after_first);
     }
 
     #[test]

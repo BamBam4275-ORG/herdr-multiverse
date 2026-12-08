@@ -9,6 +9,7 @@ pub mod breaker_store;
 pub mod gauge;
 pub mod grant_store;
 pub mod halt;
+pub mod heavy_store;
 pub mod hostsleep_store;
 pub mod index;
 pub mod lifecycle;

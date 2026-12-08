@@ -16,10 +16,55 @@ import tempfile
 import termios
 import tomllib
 import unittest
+from unittest import mock
 import zlib
 
 
 REPO = Path(__file__).resolve().parent.parent
+
+
+def _resolve_path(raw, repo):
+    path = Path(raw)
+    if not path.is_absolute():
+        path = repo / path
+    return Path(os.path.abspath(path))
+
+
+def _cli_required(env=None):
+    env = os.environ if env is None else env
+    if env.get("MV_TEST_PLUGIN_REQUIRE_CLI") == "1":
+        return True
+    ci = env.get("CI", "").strip().lower()
+    return bool(ci) and ci not in ("0", "false")
+
+
+def resolve_multiverse_bin(env=None, repo=REPO):
+    """Locate the multiverse CLI binary for real-CLI plugin tests.
+
+    Precedence:
+      1. MULTIVERSE_TEST_BIN, if set and non-empty (no fallback when set).
+      2. ${CARGO_TARGET_DIR:-REPO/target}/debug/multiverse
+      3. ${CARGO_TARGET_DIR:-REPO/target}/release/multiverse
+      4. REPO/bin/multiverse
+
+    Returns (path_or_none, searched_paths).
+    """
+    env = os.environ if env is None else env
+    override = env.get("MULTIVERSE_TEST_BIN", "").strip()
+    if override:
+        candidates = [_resolve_path(override, repo)]
+    else:
+        target_raw = env.get("CARGO_TARGET_DIR", "").strip()
+        target_dir = _resolve_path(target_raw, repo) if target_raw else repo / "target"
+        candidates = [
+            target_dir / "debug/multiverse",
+            target_dir / "release/multiverse",
+            repo / "bin/multiverse",
+        ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate, candidates
+    return None, candidates
 
 
 class PluginTests(unittest.TestCase):
@@ -301,10 +346,20 @@ class PluginTests(unittest.TestCase):
         for script in ("inspect-task.sh", "reclaim-preview.sh"):
             self.assertNotIn("--yes", (REPO / "scripts" / script).read_text())
 
+    def _require_multiverse_bin(self, purpose, env=None, repo=REPO):
+        cli, searched = resolve_multiverse_bin(env=env, repo=repo)
+        if cli is not None:
+            return cli
+        checked = ", ".join(str(p) for p in searched)
+        message = f"multiverse CLI not found to {purpose}; checked: {checked}"
+        if _cli_required(env=env):
+            self.fail(
+                f"{message} (required because CI or MV_TEST_PLUGIN_REQUIRE_CLI=1 is set)"
+            )
+        self.skipTest(message)
+
     def test_task_actions_with_real_reader_and_isolated_herdr(self):
-        reader = REPO / "target/debug/multiverse"
-        if not reader.is_file():
-            self.skipTest("build mv-cli into target/debug to check the real task reader")
+        reader = self._require_multiverse_bin("check the real task reader")
         project = Path(self.temp.name) / "project"
         history = project / ".multiverse"
         history.mkdir(parents=True)
@@ -828,9 +883,7 @@ class PluginTests(unittest.TestCase):
         self.assertNotIn("unexpected bootstrap", result.stderr)
 
     def test_reconcile_events_with_real_cli_and_isolated_herdr(self):
-        cli = REPO / "target/debug/multiverse"
-        if not cli.is_file():
-            self.skipTest("build mv-cli into target/debug to check real event reconcile")
+        cli = self._require_multiverse_bin("check real event reconcile")
         project = Path(self.temp.name) / "project"
         history = project / ".multiverse"
         history.mkdir(parents=True)
@@ -942,9 +995,7 @@ class PluginTests(unittest.TestCase):
         assert_snapshot()
 
     def test_hub_start_board_tab_defaults_watch_opt_in_and_stale_reopen(self):
-        cli = REPO / "target/debug/multiverse"
-        if not cli.is_file():
-            self.skipTest("build mv-cli into target/debug to check hub start board tab")
+        cli = self._require_multiverse_bin("check hub start board tab")
         state_file = Path(self.temp.name) / "fake-herdr-hub-state.json"
         calls_file = Path(self.temp.name) / "fake-herdr-hub-calls.jsonl"
         state_file.write_text(json.dumps({
@@ -1088,9 +1139,7 @@ class PluginTests(unittest.TestCase):
         self.assertIn("board --all --watch --read-only", pane_runs4[0][-1])
 
     def test_one_shot_board_clears_screen_and_fits_real_tty_height(self):
-        cli = REPO / "target/debug/multiverse"
-        if not cli.is_file():
-            self.skipTest("build mv-cli into target/debug to check real tty board height/clear")
+        cli = self._require_multiverse_bin("check real tty board height/clear")
         project = Path(self.temp.name) / "board-proj"
         history = project / ".multiverse"
         history.mkdir(parents=True)
@@ -1212,15 +1261,200 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(piped.stdout.startswith(clear_seq))
 
 
+class CliResolverTests(unittest.TestCase):
+    REAL_CLI_TESTS = (
+        "test_task_actions_with_real_reader_and_isolated_herdr",
+        "test_reconcile_events_with_real_cli_and_isolated_herdr",
+        "test_hub_start_board_tab_defaults_watch_opt_in_and_stale_reopen",
+        "test_one_shot_board_clears_screen_and_fits_real_tty_height",
+    )
+
+    def _make_executable(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        return path
+
+    def test_resolver_precedence(self):
+        with tempfile.TemporaryDirectory(prefix="cli-resolver-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            custom_target = root / "custom-target"
+            override_abs = self._make_executable(root / "pinned/multiverse")
+            override_rel = self._make_executable(repo / "rel-bin/multiverse")
+            custom_debug = self._make_executable(custom_target / "debug/multiverse")
+            custom_release = self._make_executable(custom_target / "release/multiverse")
+            repo_debug = self._make_executable(repo / "target/debug/multiverse")
+            repo_release = self._make_executable(repo / "target/release/multiverse")
+            repo_bin = self._make_executable(repo / "bin/multiverse")
+
+            # 1. MULTIVERSE_TEST_BIN wins over everything else (absolute and relative).
+            found, searched = resolve_multiverse_bin(
+                env={
+                    "MULTIVERSE_TEST_BIN": str(override_abs),
+                    "CARGO_TARGET_DIR": str(custom_target),
+                },
+                repo=repo,
+            )
+            self.assertEqual(found, override_abs)
+            self.assertEqual(searched, [override_abs])
+
+            found, searched = resolve_multiverse_bin(
+                env={
+                    "MULTIVERSE_TEST_BIN": "rel-bin/multiverse",
+                    "CARGO_TARGET_DIR": str(custom_target),
+                },
+                repo=repo,
+            )
+            self.assertEqual(found, override_rel)
+            self.assertEqual(searched, [override_rel])
+
+            # Nonexistent MULTIVERSE_TEST_BIN does not silently fall back.
+            missing = root / "does-not-exist/multiverse"
+            found, searched = resolve_multiverse_bin(
+                env={
+                    "MULTIVERSE_TEST_BIN": str(missing),
+                    "CARGO_TARGET_DIR": str(custom_target),
+                },
+                repo=repo,
+            )
+            self.assertIsNone(found)
+            self.assertEqual(searched, [missing])
+
+            # 2. CARGO_TARGET_DIR/debug beats CARGO_TARGET_DIR/release, REPO/target, and REPO/bin.
+            found, _ = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": str(custom_target)},
+                repo=repo,
+            )
+            self.assertEqual(found, custom_debug)
+
+            # Relative CARGO_TARGET_DIR resolves against repo.
+            rel_target = self._make_executable(repo / "alt-target/release/multiverse")
+            found, _ = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": "alt-target"},
+                repo=repo,
+            )
+            self.assertEqual(found, rel_target)
+
+            # 3. CARGO_TARGET_DIR/release beats REPO/target/debug and REPO/bin when debug is absent.
+            custom_debug.unlink()
+            found, _ = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": str(custom_target)},
+                repo=repo,
+            )
+            self.assertEqual(found, custom_release)
+
+            # 4. Empty CARGO_TARGET_DIR falls back to REPO/bin/multiverse (not REPO/target).
+            custom_release.unlink()
+            found, searched = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": str(custom_target)},
+                repo=repo,
+            )
+            self.assertEqual(found, repo_bin)
+            self.assertEqual(
+                searched,
+                [custom_debug, custom_release, repo_bin],
+            )
+
+            # 5. Without CARGO_TARGET_DIR: REPO/target/debug -> /release -> REPO/bin/multiverse.
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_debug)
+
+            # Non-executable debug file is skipped in favor of executable release binary.
+            repo_debug.chmod(0o644)
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_release)
+            repo_debug.unlink()
+
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_release)
+
+            repo_release.unlink()
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_bin)
+
+            repo_bin.unlink()
+            found, searched = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertIsNone(found)
+            self.assertEqual(searched, [repo_debug, repo_release, repo_bin])
+
+    def test_require_mode_fails_with_nonexistent_multiverse_test_bin(self):
+        with tempfile.TemporaryDirectory(prefix="cli-require-") as tmp:
+            missing = Path(tmp) / "no-such-multiverse"
+
+            def run_real_cli_tests(env_overrides):
+                env = os.environ.copy()
+                env.pop("CI", None)
+                env.pop("MV_TEST_PLUGIN_REQUIRE_CLI", None)
+                env.pop("CARGO_TARGET_DIR", None)
+                env["MULTIVERSE_TEST_BIN"] = str(missing)
+                env.update(env_overrides)
+                result = unittest.TestResult()
+                with mock.patch.dict(os.environ, env, clear=True):
+                    for name in self.REAL_CLI_TESTS:
+                        PluginTests(name).run(result)
+                return result
+
+            for label, overrides in (
+                ("MV_TEST_PLUGIN_REQUIRE_CLI=1", {"MV_TEST_PLUGIN_REQUIRE_CLI": "1"}),
+                ("CI=true", {"CI": "true"}),
+            ):
+                with self.subTest(require=label):
+                    result = run_real_cli_tests(overrides)
+                    self.assertEqual(result.errors, [], result.errors)
+                    self.assertEqual(result.skipped, [], result.skipped)
+                    self.assertEqual(len(result.failures), len(self.REAL_CLI_TESTS))
+                    for _, trace in result.failures:
+                        self.assertIn(str(missing), trace)
+                        self.assertIn("MV_TEST_PLUGIN_REQUIRE_CLI=1", trace)
+
+            for label, overrides in (
+                ("unset", {}),
+                ("CI=false", {"CI": "false", "MV_TEST_PLUGIN_REQUIRE_CLI": "0"}),
+            ):
+                with self.subTest(optional=label):
+                    result = run_real_cli_tests(overrides)
+                    self.assertEqual(result.errors, [], result.errors)
+                    self.assertEqual(result.failures, [], result.failures)
+                    self.assertEqual(len(result.skipped), len(self.REAL_CLI_TESTS))
+                    for _, reason in result.skipped:
+                        self.assertIn(str(missing), reason)
+
+
 def load_tests(loader, tests, _pattern):
+    # Pass top_level_dir on every discover: Python 3.12 keeps the first
+    # call's top-level directory, so a later start dir outside it fails
+    # with "Start directory is not importable".
     tests_dir = REPO / "scripts/tests"
     # Keep bootstrap lifecycle regressions in the plugin boundary check.
-    tests.addTests(loader.discover(str(tests_dir), pattern="test_bootstrap.py"))
+    tests.addTests(loader.discover(str(tests_dir), pattern="test_bootstrap.py", top_level_dir=str(tests_dir)))
     # Keep private-name regressions (git-grep ERE validity) in the plugin boundary check.
-    tests.addTests(loader.discover(str(tests_dir), pattern="test_private_names.py"))
+    tests.addTests(loader.discover(str(tests_dir), pattern="test_private_names.py", top_level_dir=str(tests_dir)))
     # Keep changelog-fragment-collector regressions in the plugin boundary check.
     tests.addTests(
-        loader.discover(str(REPO / "scripts/release"), pattern="test_collect_changelog.py")
+        loader.discover(
+            str(REPO / "scripts/release"),
+            pattern="test_collect_changelog.py",
+            top_level_dir=str(REPO / "scripts/release"),
+        )
+    )
+    # Keep local signed-gate regressions in the required plugin boundary check.
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/ci"),
+            pattern="test_gate.py",
+            top_level_dir=str(REPO / "scripts/ci"),
+        )
+    )
+    # Keep self-hosted host-role coordinator regressions in the required plugin
+    # boundary check (python3 only; fake ssh, no cargo).
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/ci"),
+            pattern="test_orchestrate.py",
+            top_level_dir=str(REPO / "scripts/ci"),
+        )
     )
     # test_release.py imports BootstrapTests into its own module namespace, so
     # a plain loader.discover(pattern="test_release.py") would also re-collect
@@ -1259,4 +1493,8 @@ def load_tests(loader, tests, _pattern):
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
-    unittest.main()
+    program = unittest.main(exit=False)
+    skipped = len(program.result.skipped)
+    if skipped:
+        sys.stderr.write(f"SKIP: {skipped} test(s) skipped\n")
+    sys.exit(0 if program.result.wasSuccessful() else 1)

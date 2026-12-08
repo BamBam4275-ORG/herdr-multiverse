@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "mv-board"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "crc32fast",
  "crossterm",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "mv-cli"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "clap",
@@ -913,6 +913,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "signal-hook",
  "tempfile",
  "time",
  "toml_edit",
@@ -920,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "mv-config"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "dirs",
  "mv-core",
@@ -934,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "mv-core"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "crc32fast",
  "regex",
@@ -947,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "mv-engine"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "mv-config",
  "mv-core",
@@ -964,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "mv-herdr"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "mv-core",
  "serde",
@@ -974,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "mv-state"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "crc32fast",
  "mv-config",
@@ -1560,9 +1561,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

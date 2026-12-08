@@ -1,8 +1,8 @@
 # Day-one cheat sheet
 
 Commands a first-run user actually runs, plus the words `board`,
-`workers`, and `check` print that are easy to misread. The same command
-list is printed at the end of `multiverse onboard`
+`workers`, and `check` print that are easy to misread. A shorter subset
+of this command list is printed at the end of `multiverse onboard`
 (`crates/mv-cli/src/commands/onboard.rs`, `CHEAT_SHEET`).
 
 ## Commands
@@ -24,7 +24,12 @@ list is printed at the end of `multiverse onboard`
 | `multiverse check [--verbose]` | Read-only readiness report; exit 0 ready, 3 needs config | After any config edit, and when something will not dispatch |
 | `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
 | `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), writes `<state_dir>/lifecycle/upgrade-resume.json`, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
-| `multiverse timer install/status/uninstall` | Host clock for `sweep --tick` after a quota park. `status` ends with `backup tick: needed` or `not needed`. Dispatch refuses a `quota-pending`/`quota-wrapped` project until a backup seat or the reset; `--force` overrides | After a weekly-quota park, so a parked fleet still wakes |
+| `multiverse timer install/status/uninstall` | Host clock for `sweep --tick` after a quota park. `install --status-interval-seconds N` (10–3600) adds a second unit running `status --write --trigger timer --interval-seconds N` every N seconds; without it, `install` writes only the tick. `status` reports both units and the snapshot's last write before `backup tick: needed` or `not needed`; `uninstall` removes both, never an unmarked file. Dispatch refuses a `quota-pending`/`quota-wrapped` project until a backup seat or the reset; `--force` overrides | After a weekly-quota park, so a parked fleet still wakes, or to keep `status.json` fresh |
+| `multiverse status --json` / `--write` | `--json` prints one line of schema v1 fleet status JSON without writing; `--write` atomically writes the same document to `$HERDR_PLUGIN_STATE_DIR/status/status.json` (mode `0600`). Combine both to write and print identical bytes. Plain `status` prints a short text view of each project's seat, queue, and Critic review mode from config and routing logs only | Feeding status widgets or scripts without scraping text tables |
+| `multiverse heavy run [--pool local\|remote\|auto] [--wait 30m \| --no-wait] [--task ID] [--label TEXT] -- <command>...` / `multiverse heavy status [--json] [--pool local\|remote]` | Runs `<command>` only once it holds the pool's FIFO slot (one per pool, configured in [`[heavy]`](configuration.md#heavy-heavy-job-slots)); busy or timed out exits 1, the child's exit code passes through. `status` lists holders and waiters without creating state | Before a cargo build, a full suite, or any other check that should not overlap another one on the same host |
+| `multiverse add <path> [--name NAME] [--seat SEAT]` / `multiverse new <name> [--path PATH] [--seat SEAT] --yes` | Registers an existing project, or creates, registers and starts a new one. `--seat` pins it with `seat = "SEAT"` (an unknown seat exits 2, writing nothing). With global `--config <path>`, `new` registers into and starts from that same file | Adding a project, optionally on one seat only ([single-seat projects](configuration.md#single-seat-projects)) |
+| `multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R] [--reason TEXT] [--card CARD_ID] [--brief PATH]` | Reserves fleet lanes in `<state>/grant-state.json` and notifies the project's Nexus (mail + safe nudge); `--list [<project>]`, `--revoke <id>`, and `--notify <id>` inspect, release unused lanes, or retry notices | Giving one project temporary capacity past `max_concurrent` / `max_slots` |
+| `multiverse projects [--names]` / `multiverse projects rename <old> <new> [--path <new-dir>] [--dry-run] [--wait <dur>]` | Lists configured projects, or transactionally renames a registered project (and optionally moves its repo directory with `git worktree repair`) while preserving history, open cards, grants, directives, and Herdr workspace label. Holds every rewritten store's lock in one order, refuses if running lanes cannot be verified, writes a timestamped backup under `<state_dir>/backups/`, and rolls back on any file or worktree-repair failure; Herdr failure warns without rollback | Inspecting registered projects or renaming a project without losing history or breaking running lanes |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
 | `multiverse dispatch <path> --from-revise <task-id> [--dry-run]` | Re-dispatches a task from its original brief plus its `revise` sidecar, reusing its lane via `--into` when present (`--yes` to run) | A Builder stopped with a `revise` sidecar asking for wider write scope |
@@ -122,28 +127,75 @@ STATUS `stalled` / `waiting-on-shell` are display-only overlays on the
 table (see `workers.rs` module docs). `done` on STATUS is Herdr's idle
 state, not "the session ended".
 
+`workers --json` rows also carry `last_activity`: the newest of the lane
+branch `multiverse/<task>`'s last commit time and the mtimes of the task's
+`status`/`result.md` and the lane worktree's `HEAD`/`index`, as RFC 3339
+UTC (`2026-01-02T08:04:05+00:00`). It is `null` when none of those exist
+(a Scout with no branch, a row with no joined task), never `0` or the
+epoch. Herdr's `agent list` carries no output timestamp, so pane activity
+is not part of it, and computing it makes no extra Herdr call. The text
+table has no such column.
+
 ## `status --json` feed
 
 `multiverse status --json` prints one line of versioned JSON for status
 widgets and scripts (`crates/mv-cli/src/commands/status.rs`; schema v1 in
-`docs/proposals/status-feed.md` §4). It never writes: no reconcile, no
-`orchestrator-pass` stamp, no usage provider, no `grok` spawn, no token
-cache, no pane read. Plain `status` without `--json` exits 1, because there is no text view yet.
+`docs/proposals/status-feed.md` §4 and §4a). `multiverse status --write`
+atomically writes that exact same JSON line to
+`$HERDR_PLUGIN_STATE_DIR/status/status.json` (`<state>/status/status.json`,
+mode `0600`, refusing a symlinked `status` directory); `--json --write`
+writes and prints the identical bytes, while `--write` alone is silent.
+Plain `status` with neither `--json` nor `--write` prints a short text view
+instead: one line per project with its seat, its queue (`own queue (max N
+lanes)` or `fleet queue`), and `single-vendor review` or `critic may borrow`
+for a pinned project, followed by any `borrowed critic: <task>` lines. It
+reads only config and routing logs, never asks Herdr, and writes nothing.
+
+`status --json` never writes or runs a seat-usage provider;
+`status --write` first refreshes configured `[accounts.<name>.usage]`
+providers (throttled by `min_interval_s`) and is refused with exit 1 under
+`MULTIVERSE_READ_ONLY=1` before refreshing or writing. Neither mode
+reconciles, stamps `orchestrator-pass`, spawns `grok`, or touches the
+Claude token cache. Herdr is queried with one `agent list`,
+plus exactly one visible pane read per agent Herdr reports `blocked`
+(zero pane reads for non-blocked panes); each blocked pane's text is
+classified in memory and immediately discarded, never emitted.
 
 | Field | Meaning |
 |---|---|
 | `schema_version`, `kind` | `1` and `multiverse.status`. A consumer refuses a version it does not know and ignores unknown fields |
-| `producer.herdr_ok` | Whether `herdr agent list` answered. When `false`, every Herdr-derived field (`fleet.workers`/`working`/`unrecognized`, `seats[].open`, `projects[].nexus.*`, `projects[].lanes.*`) is `null`, never `0` |
+| `producer.herdr_ok` | Whether `herdr agent list` answered. When `false`, every Herdr-derived field (`fleet.workers`/`working`/`unrecognized`, `seats[].open`, `projects[].nexus.*`, `projects[].lanes.*`, `blocked`) is `null`, never `0` or `[]` |
 | `fleet.halt` | `halted`, `kind` (`fleet_down` for `down`/`upgrade-prep`, `manual`, `unreadable`, which fails closed as halted), the reason (redacted and cut to 120 characters), and `since` |
-| `fleet.heavy_slots` | Always `null` in v1 |
-| `seats[].usage` | The stored gauge for the seat's pool only, or `null`. It never makes a live vendor read. `window` comes from the window length (`5h`, `weekly`); `stale` follows `accounts`' rule |
+| `fleet.heavy_slots` | `pools[]` per configured pool (`local`; `remote` only with `[heavy] build_host`): `capacity`, `held`, `orphaned` (slot held by a process that outlived its `heavy run`), `external` (the `[heavy] host_lock` held outside the queue), `holders[]`, `waiting[]` in FIFO order. No `heavy/` dir reads as idle; an unreadable heavy store is `null`, never `held: 0`; Herdr unreachable does not null it |
+| `fleet.grants` | `reserved` (remaining lanes over active grants) and `entries[]` (unfinished grants in ID order, `state`: `active` or `expired` awaiting sweep). Read lock-free from `<state>/grant-state.json` without creating `dispatch.lock`: absent is `{"reserved": 0, "entries": []}`, unreadable is `null` (never zero), and Herdr unreachable does not null it. Never emits `reason`, `operator`, or notice state |
+| `seats[].usage` | The stored gauge (`<state>/gauge-state.json`) for the seat's pool only, or `null`. The document itself never makes a live vendor read; `--json` alone reads only the store, while `--write` refreshes configured providers into it before reading (`source` is `builtin:<vendor>` or `provider:file`/`provider:command`/`provider:http-json` for a configured `[accounts.<name>.usage]` table; `last_error` is the provider's last fixed error kind — `timeout`, `http_status`, `parse`, `auth_missing`, `spawn` — or `null`). `window` comes from the window length (`5h`, `weekly`); `stale` follows `accounts`' rule |
 | `seats[].available` | Config `available`, no future `unavailable_until`, and lent. The breaker and cap have their own fields |
+| `fleet.own_queues`, `seats[].max_lanes` / `effective_cap`, `projects[].seat` / `queue` / `max_lanes` / `seat_caps` / `single_vendor_review` / `borrowed_critics` / `seat_lanes` | [Single-seat project](configuration.md#where-to-see-it) placement and lane counts. Own-queue lanes are reported under `fleet.own_queues` and excluded from `fleet.workers` |
 | `projects[].last_cycle_at` | The oldest of the Nexus mail look and the reconcile and backlog stamps, or `null` if any is missing |
+| `blocked[]` | One entry per Herdr-`blocked` agent: `project`, `task` (`null` for a blocked Nexus), `role`, `seat`, `dialog_kind` (`money`, `permission`, `update`, `trust`, `other`), `rule`, `since`, and `age_s`; `null` when Herdr is unreachable |
 
 All timestamps are UTC RFC 3339 ending in `Z`. The feed emits names,
 counts, percentages, enums and timestamps only. It never emits a path, URL,
-credential, account identity, pane, brief or mail text, gauge label, or
-breaker evidence path. `blocked[]` (slice 2) is not emitted yet.
+credential, account identity, pane, dialog/brief/mail text, gauge label, or
+breaker evidence path.
+
+Who writes `$HERDR_PLUGIN_STATE_DIR/status/status.json`:
+
+- Manual `multiverse status --write` (`producer.trigger = "command"`).
+- The Herdr event hook `scripts/reconcile-event.sh` (on
+  `pane.agent_status_changed` and `pane.exited`), after its debounced
+  `tasks --reconcile` (`producer.trigger = "event"`; runs even if reconcile
+  fails, preserving reconcile's exit code).
+- `multiverse sweep --tick` (`producer.trigger = "tick"`, including during
+  a halt; skipped under `--dry-run` or `MULTIVERSE_READ_ONLY=1`).
+- Optional host timer job: `multiverse timer install --status-interval-seconds N`
+  (10–3600, e.g. `60`) writes `multiverse.status-write.plist` (macOS) or
+  `multiverse-status-write.{service,timer}` (Linux, with `AccuracySec=1s`
+  and `UnsetEnvironment=MULTIVERSE_READ_ONLY`) beside the sweep tick,
+  running `status --write --trigger timer --interval-seconds N`
+  (`producer.trigger = "timer"`, `producer.interval_s = N`)
+  with the same environment and never `MULTIVERSE_READ_ONLY`. Without
+  `systemd --user` it prints a crontab line, which needs a multiple of 60.
 
 ## Board legend
 
@@ -171,6 +223,7 @@ Rendered by `crates/mv-board` (`accounts.rs`, `status_cards.rs`,
 | `window: n/a (no usage gauge)` | Claude with nothing in the gauge store. This is not an API-billing warning; a Claude subscription seat has no usage window to show until something records one |
 | `window: n/a (not reported)` | Non-Claude seat with no gauge |
 | `tok 24h n/a` | No 24h token reading yet |
+| `provider error: <kind>` | Last refresh failure kind (`timeout`, `http_status`, `parse`, `auth_missing`, `spawn`) for a configured `[accounts.<name>.usage]` provider |
 
 ### STATUS cards
 

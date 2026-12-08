@@ -1,6 +1,8 @@
 //! The STATUS row: SEATS, OWED REPLIES, MAIL, and NEXUS LAST PASS, plus a
 //! GRANTS card whenever operator lane grants are active or their state is
-//! unreadable. With no active grants the row is exactly the four cards.
+//! unreadable, and a REVIEW card whenever a project in view is pinned to one
+//! seat or has borrowed a Critic. Without either the row is exactly the
+//! four cards.
 
 use crate::accounts::{AccountSnapshot, AccountState};
 use crate::layout::{
@@ -58,6 +60,7 @@ pub struct LastCycleEntry {
     pub backlog_at: Option<String>,
     pub overdue: bool,
     pub parked: bool,
+    pub dormant: bool,
 }
 
 /// One active operator lane grant, already resolved by the caller from the
@@ -82,6 +85,19 @@ pub struct GrantEntry {
 pub enum GrantsSnapshot {
     Known(Vec<GrantEntry>),
     Unknown,
+}
+
+/// One pinned project's Critic-review policy for the REVIEW card, or an
+/// unpinned project that still has borrowed-Critic dispatch records.
+/// `borrowed_critics` is every recorded borrowed-Critic task, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewEntry {
+    pub project: String,
+    /// The project's `seat` pin, if any.
+    pub seat: Option<String>,
+    /// The project's Critic reviews on the pinned seat's own vendor.
+    pub single_vendor_review: bool,
+    pub borrowed_critics: Vec<String>,
 }
 
 impl Default for GrantsSnapshot {
@@ -228,12 +244,16 @@ fn last_cycle_card_lines(cycles: &[LastCycleEntry], width: usize) -> Vec<String>
     let inner = width.saturating_sub(4);
     let narrow = inner < 28;
     let mut lines: Vec<String> = Vec::new();
-    if !narrow && !cycles.is_empty() {
+    if !narrow && cycles.iter().any(|c| !c.dormant) {
         lines.push(
             "mail/reconcile/backlog (? never, 0s just now) · ⚠ overdue · warn=overdue".to_string(),
         );
     }
     for c in cycles {
+        if c.dormant {
+            lines.push(format!("{}  dormant (manual start)", c.project));
+            continue;
+        }
         let age = last_cycle_age(c, narrow);
         if c.parked {
             lines.push(format!("{}  ✗ parked  {age}", c.project));
@@ -288,6 +308,45 @@ fn grants_card_lines(grants: &GrantsSnapshot, width: usize) -> Option<Vec<String
     Some(section_card(&format!("GRANTS ({reserved})"), &lines, width))
 }
 
+/// `None` when no project in view is pinned or has borrowed a Critic. A
+/// pinned project reads `single-vendor review` unless it opted into
+/// `borrow_critic`; borrowed Critics show as a count and the latest task.
+fn review_card_lines(review: &[ReviewEntry], width: usize) -> Option<Vec<String>> {
+    if review.is_empty() {
+        return None;
+    }
+    let narrow = width.saturating_sub(4) < 28;
+    let mut lines = Vec::new();
+    for entry in review {
+        if let Some(seat) = &entry.seat {
+            let policy = match (entry.single_vendor_review, narrow) {
+                (true, true) => "1-vendor",
+                (true, false) => "single-vendor review",
+                (false, true) => "may borrow",
+                (false, false) => "critic may borrow",
+            };
+            lines.push(if narrow {
+                format!("{}  {policy}", entry.project)
+            } else {
+                format!("{}  {seat} · {policy}", entry.project)
+            });
+        }
+        if let Some(latest) = entry.borrowed_critics.last() {
+            let count = entry.borrowed_critics.len();
+            lines.push(if narrow {
+                format!("{}  {count} borrowed", entry.project)
+            } else {
+                format!(
+                    "{}  {count} borrowed critic{} · latest {latest}",
+                    entry.project,
+                    if count == 1 { "" } else { "s" }
+                )
+            });
+        }
+    }
+    Some(section_card("REVIEW", &lines, width))
+}
+
 /// Render the four STATUS cards (five with GRANTS), wrapping to further
 /// rows of the same column count once `width` cannot hold them all at
 /// [`SECTION_CARD_MIN_WIDTH`] — `board.py`'s `_card_row_dims`.
@@ -300,9 +359,34 @@ pub fn render_status_cards(
     grants: &GrantsSnapshot,
     total_width: usize,
 ) -> Vec<String> {
+    render_status_cards_with_review(
+        seats,
+        owed_replies,
+        mail,
+        last_cycle,
+        accounts,
+        grants,
+        &[],
+        total_width,
+    )
+}
+
+/// [`render_status_cards`] plus a trailing REVIEW card when `review` is
+/// non-empty.
+#[allow(clippy::too_many_arguments)]
+pub fn render_status_cards_with_review(
+    seats: &SeatsSnapshot,
+    owed_replies: &[OwedReply],
+    mail: &[MailEntry],
+    last_cycle: &[LastCycleEntry],
+    accounts: &[AccountSnapshot],
+    grants: &GrantsSnapshot,
+    review: &[ReviewEntry],
+    total_width: usize,
+) -> Vec<String> {
     let show_grants = !matches!(grants, GrantsSnapshot::Known(entries) if entries.is_empty());
     let (cols, per_card) = card_row_dims(
-        if show_grants { 5 } else { 4 },
+        4 + usize::from(show_grants) + usize::from(!review.is_empty()),
         total_width,
         SECTION_CARD_MIN_WIDTH.min(total_width.max(1)),
     );
@@ -313,6 +397,7 @@ pub fn render_status_cards(
         last_cycle_card_lines(last_cycle, per_card),
     ];
     blocks.extend(grants_card_lines(grants, per_card));
+    blocks.extend(review_card_lines(review, per_card));
     let mut out = Vec::new();
     // Group the four cards into rows of `cols` cards each, stretch every
     // card in a row to that row's tallest card so their bottom borders
@@ -407,6 +492,7 @@ mod tests {
             backlog_at: None,
             overdue: true,
             parked: false,
+            dormant: false,
         }];
         for width in [20usize, 24, 40, 80, 120, 200] {
             let lines = render_status_cards(
@@ -455,6 +541,7 @@ mod tests {
             backlog_at: None,
             overdue: true,
             parked: false,
+            dormant: false,
         }];
         let lines = last_cycle_card_lines(&cycles, SECTION_CARD_MIN_WIDTH);
         assert!(
@@ -474,6 +561,7 @@ mod tests {
             backlog_at: None,
             overdue: false,
             parked: false,
+            dormant: false,
         }];
         for width in [SECTION_CARD_MIN_WIDTH, 80] {
             let lines = last_cycle_card_lines(&cycles, width);
@@ -500,11 +588,32 @@ mod tests {
             backlog_at: None,
             overdue: false,
             parked: true,
+            dormant: false,
         }];
         let lines = last_cycle_card_lines(&cycles, SECTION_CARD_MIN_WIDTH);
         let rendered = lines.join("\n");
         assert!(rendered.contains("proj  \u{2717} parked"), "{rendered:?}");
         assert!(!rendered.contains('\u{26a0}'), "{rendered:?}");
+    }
+
+    #[test]
+    fn last_cycle_dormant_renders_manual_start_label() {
+        let cycles = vec![LastCycleEntry {
+            project: "proj".into(),
+            mail_at: None,
+            reconcile_at: None,
+            backlog_at: None,
+            overdue: false,
+            parked: false,
+            dormant: true,
+        }];
+        let rendered = last_cycle_card_lines(&cycles, 80).join("\n");
+        assert!(
+            rendered.contains("proj  dormant (manual start)"),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains('\u{26a0}'), "{rendered:?}");
+        assert!(!rendered.contains("mail/reconcile/backlog"), "{rendered:?}");
     }
 
     #[test]
@@ -649,5 +758,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn review(project: &str, single: bool, borrowed: &[&str]) -> ReviewEntry {
+        ReviewEntry {
+            project: project.into(),
+            seat: Some("seat-a".into()),
+            single_vendor_review: single,
+            borrowed_critics: borrowed.iter().map(|t| (*t).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn review_card_golden_render() {
+        let entries = vec![
+            review("project-a", true, &[]),
+            review("project-b", false, &["task-1", "task-2"]),
+            ReviewEntry {
+                project: "project-c".into(),
+                seat: None,
+                single_vendor_review: false,
+                borrowed_critics: vec!["task-3".into()],
+            },
+        ];
+        let lines = review_card_lines(&entries, 60).expect("pinned projects render a card");
+        let golden = [
+            "┌─ REVIEW ─────────────────────────────────────────────────┐",
+            "│ project-a  seat-a · single-vendor review                 │",
+            "│ project-b  seat-a · critic may borrow                    │",
+            "│ project-b  2 borrowed critics · latest task-2            │",
+            "│ project-c  1 borrowed critic · latest task-3             │",
+            "└──────────────────────────────────────────────────────────┘",
+        ];
+        assert_eq!(lines, golden);
+        let narrow = review_card_lines(&entries, 30).unwrap();
+        let narrow = narrow.join("\n");
+        assert!(narrow.contains("project-a  1-vendor"), "{narrow}");
+        assert!(narrow.contains("project-b  2 borrowed"), "{narrow}");
+    }
+
+    #[test]
+    fn review_card_joins_the_status_row_only_when_a_project_needs_it() {
+        let none = render_status_cards_with_review(
+            &seats(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &GrantsSnapshot::default(),
+            &[],
+            120,
+        );
+        assert!(none.iter().all(|l| !l.contains("REVIEW")), "{none:?}");
+        assert_eq!(none[0].matches('┌').count(), 4, "{none:?}");
+        let entries = vec![review("project-a", true, &[])];
+        for width in [20usize, 40, 80, 120, 200] {
+            let row = render_status_cards_with_review(
+                &seats(),
+                &[],
+                &[],
+                &[],
+                &[],
+                &GrantsSnapshot::default(),
+                &entries,
+                width,
+            );
+            assert!(row.iter().any(|l| l.contains("REVIEW")), "{row:?}");
+            for line in &row {
+                assert!(
+                    cell_width(line) <= width.max(SECTION_CARD_MIN_WIDTH),
+                    "{line:?}"
+                );
+            }
+        }
+        let wide = render_status_cards_with_review(
+            &seats(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &GrantsSnapshot::default(),
+            &entries,
+            200,
+        );
+        assert_eq!(wide[0].matches('┌').count(), 5, "{wide:?}");
     }
 }

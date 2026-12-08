@@ -38,7 +38,8 @@ in the right place.
    `herdr plugin link` skips the `[[build]]` hook, so run `cargo build
    --release` yourself first.
 
-4. Opt in to the repository's git hooks (currently a pre-push secrets scan):
+4. Opt in to the repository's git hooks (currently a pre-push secrets and
+   private-names scan):
 
    ```sh
    sh scripts/hooks/install.sh
@@ -46,8 +47,14 @@ in the right place.
 
    This sets `core.hooksPath` to `scripts/hooks` for this checkout only;
    nothing runs it automatically. The hook requires `gitleaks` on `PATH` (see
-   the `secrets` job in `.github/workflows/ci.yml` for the pinned version)
-   and refuses to push unscanned or flagged commits rather than skip the scan.
+   `scripts/release/gitleaks-version.sh` for the pinned minimum version,
+   which the `secrets` job in `.github/workflows/ci.yml` also sources) and
+   refuses to push unscanned or flagged commits rather than skip the scan.
+   It also runs `scripts/check-private-names.sh` against `MV_PRIVATE_NAMES`
+   (or `~/.config/multiverse/private-names.txt` when that file exists),
+   printing one skip line when neither is present. With
+   `MV_REQUIRE_GATE=1`, it also refuses any ref without a gate receipt that
+   `scripts/ci/verify-gate.sh` accepts (see [Gate receipts](#gate-receipts)).
 
 ## Required checks
 
@@ -56,16 +63,44 @@ Run these before opening a pull request; CI enforces all of them:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
+cargo test --workspace --all-features --locked --no-fail-fast
 python3 conformance/run_all.py
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo deny check
 ```
 
+Changes to packaging, plugin actions, or lifecycle behavior also need
+`python3 scripts/test_plugin.py`. To keep one heavy build from overlapping
+another on a shared host, wrap it in the binary's FIFO slot queue (see
+[`[heavy]`](docs/configuration.md#heavy-heavy-job-slots)):
+
+```sh
+multiverse heavy run -- cargo test --workspace --all-features --locked --no-fail-fast
+```
+
 See the [Python/Rust parity reference](docs/parity.md) when changing CLI
 behavior, and the install guide's
 [verification reference](docs/install.md#verification-and-troubleshooting)
-for current passing test and conformance counts.
+for how to run the workspace, plugin, and conformance verification
+commands.
+
+### Gate receipts
+
+`scripts/ci/gate.sh` runs `cargo build --workspace --locked` and the
+required checks above in a fixed order, together with `MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py`,
+`python3 scripts/release/test_export.py`, and
+`scripts/check-private-names.sh`. If every one passes on a clean tree, it
+writes a minisign-signed receipt for `HEAD` under
+`$MV_GATE_RECEIPT_DIR/<commit>/`. It writes no receipt on a dirty or
+untracked tree or a failing check. It needs `MV_GATE_KEY_FILE` (a secret
+key with no group or other permissions), `MV_GATE_RECEIPT_DIR`,
+`MV_GATE_HOST_ROLE`, and a non-empty private-names list; the script's
+header documents every variable. `scripts/ci/verify-gate.sh <commit>
+[public-key]` checks a receipt's signature, schema, check order, artifacts,
+and age. Receipts are optional unless you set `MV_REQUIRE_GATE=1`, which
+the pre-push hook and `scripts/release/sync-public.sh` both honor. Both call
+`verify-gate.sh` with its default key, `docs/release/keys/gate.pub`, which
+is not committed yet, so `MV_REQUIRE_GATE=1` currently refuses every ref.
 
 ## Commit and PR conventions
 

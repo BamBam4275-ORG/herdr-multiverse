@@ -2537,7 +2537,7 @@ mod tests {
         let retitled_at = datetime!(2026-12-04 11:30:00 UTC);
         let item = add(
             &project.0,
-            "FOR MIKE: pick a deployment strategy",
+            "FOR OPERATOR: pick a deployment strategy",
             "example",
             "needed before release",
             Some("2026-12-10"),
@@ -2571,7 +2571,7 @@ mod tests {
         assert_eq!(outcome.item.annotations.len(), 1);
         assert_eq!(
             outcome.item.annotations[0].note,
-            "retitled from: FOR MIKE: pick a deployment strategy"
+            "retitled from: FOR OPERATOR: pick a deployment strategy"
         );
         assert_eq!(outcome.item.annotations[0].by, "example");
         assert_eq!(
@@ -2668,7 +2668,7 @@ mod tests {
         let options = vec!["option A".to_string(), "option B".to_string()];
         let item = ask(
             &project.0,
-            "FOR MIKE: old question",
+            "FOR OPERATOR: old question",
             &options,
             1,
             "example",
@@ -2690,7 +2690,7 @@ mod tests {
         assert_eq!(outcome.item.recommendation, Some(1));
         assert_eq!(
             outcome.item.annotations[0].note,
-            "retitled from: FOR MIKE: old question"
+            "retitled from: FOR OPERATOR: old question"
         );
     }
 

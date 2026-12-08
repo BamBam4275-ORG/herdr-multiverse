@@ -475,6 +475,9 @@ fn validate(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     }) {
         return Err(RunnerError::Refused("invalid auth variable name".into()));
     }
+    if let Some(command) = &launch.command {
+        command_words(command)?;
+    }
     Ok(())
 }
 
@@ -534,18 +537,14 @@ fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
 /// shell, same env and cwd, and a configured shell-function wrapper still
 /// resolves. Holds nothing the typed line did not already carry, in the
 /// same owner-only task directory as `brief.md`. Rewritten (not
-/// `create_new`) so the never-started retry can reuse it.
+/// `create_new`) so the never-started retry can reuse it — atomically,
+/// and kept at `0700`.
 fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, RunnerError> {
     let path = task_dir(launch).join("launch.sh");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o700)
-        .open(&path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o700))?;
-    file.write_all(format!("{line}\n").as_bytes())?;
-    file.sync_all()?;
+    // Replaced by rename with `0700` already set on the temp fd before
+    // fsync and rename, so a pane sourcing `launch.sh` never sees a
+    // truncated script or a non-executable `0600` window.
+    mv_core::atomic::write_atomic_with_mode(&path, format!("{line}\n").as_bytes(), 0o700)?;
     Ok(path)
 }
 
@@ -587,6 +586,66 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+/// Shell quote removal and escapes only: expansions, operators and comment
+/// markers remain literal data for `quote_command_words` to quote safely.
+/// Kept local so this runner-only fix needs no manifest or lockfile changes.
+fn command_words(command: &str) -> Result<Vec<String>, RunnerError> {
+    let invalid =
+        |reason| RunnerError::Refused(format!("config error: invalid launch command: {reason}"));
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quoted = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quoted = None,
+            (Some('\''), _) => word.push(c),
+            (Some('"'), '\\') => {
+                if matches!(chars.peek(), Some('"' | '\\' | '$' | '`' | '\n')) {
+                    let escaped = chars.next().expect("peeked escape");
+                    if escaped != '\n' {
+                        word.push(escaped);
+                    }
+                } else {
+                    word.push(c);
+                }
+            }
+            (Some(_), _) => word.push(c),
+            (None, '\'' | '"') => {
+                quoted = Some(c);
+                started = true;
+            }
+            (None, '\\') => {
+                let escaped = chars.next().ok_or_else(|| invalid("trailing escape"))?;
+                if escaped != '\n' {
+                    word.push(escaped);
+                    started = true;
+                }
+            }
+            (None, _) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, _) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    match quoted {
+        Some('\'') => return Err(invalid("unbalanced single quote")),
+        Some(_) => return Err(invalid("unbalanced double quote")),
+        None => {}
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
 /// Quotes a config `command` word by word before it is spliced into a
 /// `pane run` script (Herdr's own argv takes a single script string; there
 /// is no argv seam to hand it instead). A bare `NAME=value` prefix — the
@@ -599,11 +658,12 @@ fn quote(value: &str) -> String {
 /// itself, is quoted in full, the same way `native_args` already are —
 /// quoting survives function-name lookup (quote removal happens before a
 /// command word is resolved), so a configured shell-function wrapper still
-/// runs.
-fn quote_command_words(command: &str) -> String {
+/// runs. Shell quotes and escapes are removed before re-quoting each word;
+/// malformed quoting is a configuration error, never a whitespace fallback.
+fn quote_command_words(command: &str) -> Result<String, RunnerError> {
     let mut quoted = Vec::new();
     let mut in_prefix = true;
-    for word in command.split_whitespace() {
+    for word in command_words(command)? {
         if in_prefix {
             if let Some((name, value)) = word.split_once('=') {
                 if is_shell_identifier(name) {
@@ -613,9 +673,9 @@ fn quote_command_words(command: &str) -> String {
             }
             in_prefix = false;
         }
-        quoted.push(quote(word));
+        quoted.push(quote(&word));
     }
-    quoted.join(" ")
+    Ok(quoted.join(" "))
 }
 
 fn is_shell_identifier(name: &str) -> bool {
@@ -794,7 +854,7 @@ fn rectangles(result: &CommandResult) -> Option<Vec<Rectangle>> {
             // itself) — reading the flat fields silently finds nothing,
             // which always sent `placement`/`equalize` down their
             // layout-unavailable fallback: every dispatch split "right" off
-            // the caller's own pane forever, which is exactly Mike's report
+            // the caller's own pane forever, which is exactly the operator's report
             // of panes piling up in the hub tab instead of stacking in a
             // column.
             let rect = &p["rect"];
@@ -1416,7 +1476,7 @@ fn is_brief_not_delivered(error: &RunnerError) -> bool {
     )
 }
 
-fn is_antigravity_kind(kind: &str) -> bool {
+pub(crate) fn is_antigravity_kind(kind: &str) -> bool {
     matches!(kind, "antigravity" | "agy")
 }
 
@@ -1483,6 +1543,17 @@ fn attention(agent: &str, pane: &str, reason: impl Into<String>) -> RunnerError 
         pane: pane.into(),
         reason: reason.into(),
     }
+}
+
+/// `name`'s current `(agent_status, state_change_seq)` in `pane`, read
+/// fresh with `agent get`; `None` when Herdr cannot answer or the agent
+/// that answers is not `name` in `pane`. Card `20261207-b-c5c711`: a
+/// caller about to send a prompt captures this as its pre-send baseline,
+/// so evidence of delivery is a change relative to *now*, never relative
+/// to zero.
+pub fn agent_snapshot(herdr: &mut impl Herdr, name: &str, pane: &str) -> Option<(AgentState, u64)> {
+    let result = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT).ok()?;
+    snapshot(&result.payload.as_ref()?["result"]["agent"], name, pane)
 }
 
 fn snapshot(value: &Value, agent: &str, pane: &str) -> Option<(AgentState, u64)> {
@@ -1967,9 +2038,6 @@ fn deliver_prompt(
 ) -> Result<(), RunnerError> {
     let prompt = format!("Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
         brief.display(), brief.with_file_name("result.md").display(), brief.with_file_name("status").display());
-    if is_antigravity_kind(&task.launch.kind) {
-        return deliver_agy_brief(herdr, task, &prompt, timing);
-    }
     deliver_prompt_to(
         herdr,
         &task.launch.agent_name,
@@ -1986,16 +2054,29 @@ fn deliver_prompt(
 /// screen shows the brief, and retry that send once if it did not land.
 /// Never presses a key — a trust dialog is reported, not answered. Two
 /// failed sends become [`BRIEF_NOT_DELIVERED`].
+///
+/// Card `20261207-b-c5c711`: takes plain arguments rather than a
+/// [`Dispatched`], so [`deliver_prompt_to`] routes every Antigravity prompt
+/// here — a first dispatch and a later reseed, nudge, grant, or wrap
+/// prompt alike. Before the first send it reads the agent's own pre-send
+/// [`agent_snapshot`]: the confirmation baseline is the later of that
+/// sequence and `baseline_seq`, so a caller's stale or zero baseline can
+/// never turn an old sequence into evidence, and the pre-send state lets
+/// [`confirm_agy_delivered`] refuse a `Working` that was already there.
 fn deliver_agy_brief(
     herdr: &mut impl Herdr,
-    task: &Dispatched,
+    name: &str,
+    pane: &str,
     prompt: &str,
+    kind: &str,
+    baseline_seq: u64,
     timing: &Timing,
 ) -> Result<(), RunnerError> {
-    let name = task.launch.agent_name.as_str();
-    let pane = task.pane.as_str();
+    let before = agent_snapshot(herdr, name, pane);
+    let pre_state = before.map(|(state, _)| state);
+    let baseline_seq = before.map_or(baseline_seq, |(_, seq)| seq.max(baseline_seq));
     for _ in 0..2 {
-        visible(herdr, name, pane, &task.launch.kind)?;
+        visible(herdr, name, pane, kind)?;
         match herdr.call(
             &argv::agent_prompt(name, prompt, false, None),
             Duration::from_secs(120),
@@ -2010,7 +2091,7 @@ fn deliver_agy_brief(
             }
             Ok(_) | Err(_) => {}
         }
-        match confirm_agy_delivered(herdr, name, pane, prompt, task.baseline_seq, timing) {
+        match confirm_agy_delivered(herdr, name, pane, prompt, pre_state, baseline_seq, timing) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => return Err(error),
@@ -2032,6 +2113,22 @@ const AGY_ATTENTION_RECHECKS: u32 = 4;
 /// move into idle/done, or the brief visible on the screen. `Ok(false)`
 /// means the budget observed no such evidence — retry, do not press Enter.
 ///
+/// Card `20261207-b-c5c711`: `Working` counts on its own only as a
+/// transition — `pre_state` read before the send was known and not
+/// `Working`. An agent that was already working, or whose pre-send state
+/// could not be read, needs `state_change_seq` past `baseline_seq` or the
+/// prompt on screen instead.
+///
+/// Card `20261207-b-5484f2`: for that same already-working (or unknown)
+/// agent, a sequence move into idle/done is *not* delivery — it is the
+/// previous turn finishing, not the new prompt starting. Its sequence is
+/// recorded and polling continues; only a later `Working` reading whose
+/// `state_change_seq` is past that recorded idle/done sequence, or the
+/// prompt on screen, confirms delivery, and a budget that sees neither is
+/// `Ok(false)` so the caller retries. When `pre_state` was known and not
+/// `Working`, a move into idle/done still counts (a turn fast enough to
+/// finish between polls).
+///
 /// A trust dialog is returned at once. Any other needs-attention screen is
 /// re-read up to [`AGY_ATTENTION_RECHECKS`] more times, even past
 /// `timing.prompt` (card `20261206-b-f80020`): the brief visible on that
@@ -2042,11 +2139,16 @@ fn confirm_agy_delivered(
     name: &str,
     pane: &str,
     prompt: &str,
+    pre_state: Option<AgentState>,
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<bool, RunnerError> {
     let start = Instant::now();
     let mut attention_reads = 0;
+    let was_working = pre_state.is_none_or(|state| state == AgentState::Working);
+    // The sequence of the latest idle/done reading past `baseline_seq` while
+    // `was_working` — the previous turn ending, never this prompt's evidence.
+    let mut finished_seq = None;
     loop {
         if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
             if let Some((state, seq)) = result
@@ -2054,11 +2156,15 @@ fn confirm_agy_delivered(
                 .as_ref()
                 .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
             {
-                if state == AgentState::Working {
+                let moved = seq > finished_seq.unwrap_or(baseline_seq);
+                if state == AgentState::Working && (moved || !was_working) {
                     return Ok(true);
                 }
-                if seq > baseline_seq && matches!(state, AgentState::Idle | AgentState::Done) {
-                    return Ok(true);
+                if moved && matches!(state, AgentState::Idle | AgentState::Done) {
+                    if !was_working {
+                        return Ok(true);
+                    }
+                    finished_seq = Some(seq);
                 }
             }
         }
@@ -2207,6 +2313,13 @@ fn confirm_submitted(
 /// already up *before* anything was sent is refused at once, unchanged, so
 /// a nudge/reseed caller skips a parked pane instead of blocking on it —
 /// [`prompt_dispatch`] does its own wait for that case.
+///
+/// An Antigravity `kind` goes to `deliver_agy_brief` instead (card
+/// `20261207-b-c5c711`): its `>` composer has no `composer_marker` arm,
+/// so the composer check above could never see a stuck prompt and a send
+/// that never landed would come back `Ok`. That path needs positive
+/// evidence — `Working`, a moved sequence, or the prompt on screen — and
+/// reports `BRIEF_NOT_DELIVERED` after two sends without it.
 pub fn deliver_prompt_to(
     herdr: &mut impl Herdr,
     name: &str,
@@ -2216,6 +2329,9 @@ pub fn deliver_prompt_to(
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<(), RunnerError> {
+    if is_antigravity_kind(kind) {
+        return deliver_agy_brief(herdr, name, pane, prompt, kind, baseline_seq, timing);
+    }
     let mut last_error = "prompt did not land".to_string();
     let mut baseline_seq = baseline_seq;
     let mut trust_resend_left = true;
@@ -2783,7 +2899,7 @@ fn start_agent_in_pane<S: DispatchStore>(
 ) -> Result<(), RunnerError> {
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
     if let Some(command) = &launch.command {
-        let command = quote_command_words(command);
+        let command = quote_command_words(command)?;
         let args = launch
             .native_args
             .iter()
@@ -2895,6 +3011,19 @@ fn wait_ready_or_trust_cleared(
         }
     }
     Ok(seq)
+}
+
+/// [`wait_agy_interactive_ready`] for a pane outside dispatch — the
+/// project Nexus that `fleet_start::launch_script_and_seed` seeds after a
+/// `pane run` launch (card `20261207-b-c5c711`). Herdr lists that agent
+/// idle before Antigravity's TUI accepts input, too.
+pub(crate) fn wait_agy_ready_for_seed(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    wait_agy_interactive_ready(herdr, agent, pane, timing)
 }
 
 /// Poll until Antigravity's idle prompt is on the pane, bounded by
@@ -5652,7 +5781,7 @@ mod tests {
         let cwd = quote(&task.launch.cwd.to_string_lossy());
         let joined = format!(
             "cd {cwd} && {} {}",
-            quote_command_words("CACHE=1 codex-wrapper"),
+            quote_command_words("CACHE=1 codex-wrapper").unwrap(),
             task.launch
                 .native_args
                 .iter()
@@ -5678,6 +5807,115 @@ mod tests {
             &format!("cd {cwd} && . {}", quote(&path.to_string_lossy()))
         );
         assert!(line.len() < argv::PANE_RUN_LINE_LIMIT, "{}", line.len());
+    }
+
+    /// Card `20261206-b-c52281` (c): a retry's rewrite of `launch.sh`
+    /// replaces it by rename and keeps it `0700`. A reader holding the
+    /// earlier script open still reads all of it, never an empty or
+    /// half-written file. Revert check: put back the `truncate(true)` open
+    /// and the held reader sees the rewritten line instead.
+    #[test]
+    fn launch_script_rewrite_is_atomic_and_stays_executable() {
+        use std::io::Read;
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("first-wrapper".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let path = task_dir(&task.launch).join("launch.sh");
+        let earlier = fs::read_to_string(&path).unwrap();
+        assert!(earlier.contains("first-wrapper"), "{earlier}");
+        let mut held = File::open(&path).unwrap();
+
+        assert_eq!(
+            write_launch_script(&task.launch, "second line").unwrap(),
+            path
+        );
+
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, earlier);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second line\n");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "launch.sh mode was {mode:o}");
+    }
+
+    /// Card `20261206-b-c52281`: `launch.sh` must already be `0700` at the
+    /// instant the rename publishes it, with no post-rename `chmod`
+    /// window. Falsifier: change `write_launch_script` to call
+    /// `write_atomic` then `fs::set_permissions(&path, from_mode(0o700))`,
+    /// and the concurrent reader observes `0o600` during the post-rename
+    /// window.
+    #[test]
+    fn launch_script_publishes_already_executable_without_post_rename_chmod() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("first-wrapper".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let path = task_dir(&task.launch).join("launch.sh");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let observations = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let reader_path = path.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_observations = Arc::clone(&observations);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader = std::thread::spawn(move || {
+            let mut wrong_modes = Vec::new();
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                match fs::metadata(&reader_path) {
+                    Ok(meta) => {
+                        let mode = meta.permissions().mode() & 0o777;
+                        reader_observations.fetch_add(1, Ordering::Relaxed);
+                        if mode != 0o700 {
+                            wrong_modes.push(mode);
+                        }
+                    }
+                    Err(e) => panic!("launch.sh disappeared during atomic rewrite: {e}"),
+                }
+            }
+            wrong_modes
+        });
+
+        barrier.wait();
+        for i in 0..25 {
+            write_launch_script(&task.launch, &format!("attempt {i}")).unwrap();
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
+
+        let wrong_modes = reader.join().unwrap();
+        assert!(
+            observations.load(Ordering::Relaxed) > 0,
+            "reader observed no stats during rewrites"
+        );
+        let distinct_wrong: Vec<_> = wrong_modes
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|m| format!("{m:04o}"))
+            .collect();
+        assert!(
+            wrong_modes.is_empty(),
+            "observed {} transient stat(s) with mode other than 0700 on launch.sh: {:?}",
+            wrong_modes.len(),
+            distinct_wrong
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     /// Card `20261124-b-258fad`: the non-command route still types its own
@@ -5853,13 +6091,149 @@ mod tests {
     #[test]
     fn quote_command_words_keeps_assignment_prefixes_unquoted_but_quotes_their_values() {
         assert_eq!(
-            quote_command_words("CACHE=1 claude-interactive"),
+            quote_command_words("CACHE=1 claude-interactive").unwrap(),
             "CACHE='1' 'claude-interactive'"
         );
         assert_eq!(
-            quote_command_words("A=1 B=two claude-interactive"),
+            quote_command_words("A=1 B=two claude-interactive").unwrap(),
             "A='1' B='two' 'claude-interactive'"
         );
+    }
+
+    #[test]
+    fn quote_command_words_preserves_quoted_spaces_and_embedded_single_quotes() {
+        assert_eq!(
+            quote_command_words(r#"WRAPPER='a b' tool --prompt 'two words'"#).unwrap(),
+            "WRAPPER='a b' 'tool' '--prompt' 'two words'"
+        );
+        assert_eq!(
+            quote_command_words(r#"wrapper 'it'"'"'s ready' "it's ready" it\'s"#).unwrap(),
+            r#"'wrapper' 'it'"'"'s ready' 'it'"'"'s ready' 'it'"'"'s'"#
+        );
+        assert_eq!(
+            quote_command_words(r#"A='one two' B="it's ready" wrapper C='three four'"#).unwrap(),
+            r#"A='one two' B='it'"'"'s ready' 'wrapper' 'C=three four'"#
+        );
+    }
+
+    #[test]
+    fn quote_command_words_keeps_plain_commands_byte_identical() {
+        assert_eq!(
+            quote_command_words(" \tA=1 B=two wrapper --prompt two words\n").unwrap(),
+            "A='1' B='two' 'wrapper' '--prompt' 'two' 'words'"
+        );
+        assert_eq!(
+            quote_command_words("A= _B2=x wrapper C=three").unwrap(),
+            "A='' _B2='x' 'wrapper' 'C=three'"
+        );
+        assert_eq!(quote_command_words(" \t\n").unwrap(), "");
+    }
+
+    #[test]
+    fn command_words_handles_empty_words_adjacent_quotes_and_shell_escapes() {
+        for (command, expected) in [
+            (
+                r#"wrapper '' "" pre'two words'post"#,
+                vec!["wrapper", "", "", "pretwo wordspost"],
+            ),
+            (
+                r#"wrapper two\ words 'a\b' "a\qb" "a\"b" "a\\b""#,
+                vec!["wrapper", "two words", "a\\b", "a\\qb", "a\"b", "a\\b"],
+            ),
+            (
+                r#"wrapper "\$value" "\`value\`""#,
+                vec!["wrapper", "$value", "`value`"],
+            ),
+            (
+                "wrapper one\\\ntwo \\\n \"three\\\nfour\"",
+                vec!["wrapper", "onetwo", "threefour"],
+            ),
+        ] {
+            assert_eq!(command_words(command).unwrap(), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn quote_command_words_round_trips_values_through_an_isolated_shell() {
+        let (sandbox, _store, fake) = fixture();
+        let command = quote_command_words(
+            r#"WRAPPER='a b' OTHER="it's ready" wrapper --prompt 'two words' '' "a\qb" "\$literal" '$(ignored)' '; ignored' '# literal'"#,
+        ).unwrap();
+        let script =
+            format!("wrapper() {{ printf '%s\\n' \"$WRAPPER\" \"$OTHER\" \"$@\"; }}; {command}");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("HERDR_BIN_PATH", &fake.script)
+            .env("HOME", &sandbox.0)
+            .env("HERDR_PLUGIN_CONFIG_DIR", sandbox.0.join("config"))
+            .env("HERDR_PLUGIN_STATE_DIR", sandbox.0.join("runtime"))
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "a b\nit's ready\n--prompt\ntwo words\n\na\\qb\n$literal\n$(ignored)\n; ignored\n# literal\n"
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn quote_command_words_rejects_unbalanced_quotes_and_trailing_escapes() {
+        for (command, reason) in [
+            ("wrapper 'two words", "unbalanced single quote"),
+            ("A=\"two words", "unbalanced double quote"),
+            ("wrapper two\\", "trailing escape"),
+        ] {
+            let error = quote_command_words(command).unwrap_err();
+            assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!("config error: invalid launch command: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_launch_command_is_rejected_before_brief_or_herdr_calls() {
+        for command in ["wrapper 'two words", "A=\"two words", "wrapper two\\"] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.launch.command = Some(command.into());
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("config error: invalid launch command:"),
+                "{error}"
+            );
+            assert!(fake.calls.is_empty());
+            assert!(!task_dir(&store.launch).exists());
+            assert!(store.dispatched.is_empty());
+            assert_eq!(store.locks.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn command_route_writes_shell_quoted_wrapper_arguments() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command =
+            Some(r#"WRAPPER='a b' tool --prompt 'two words' "it's ready""#.into());
+        store.launch.native_args = vec!["--native".into(), "three words".into()];
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert_eq!(
+            script,
+            format!(
+                "cd {} && {}\n",
+                quote(&task.launch.cwd.to_string_lossy()),
+                r#"WRAPPER='a b' 'tool' '--prompt' 'two words' 'it'"'"'s ready' '--native' 'three words'"#
+            )
+        );
+        assert_eq!(fake.called("pane", "run").len(), 1);
+        assert!(fake.called("agent", "start").is_empty());
     }
 
     #[test]
@@ -5869,10 +6243,10 @@ mod tests {
         // raw into the pane's shell string — an injected `;`, `$(...)`,
         // or backtick becomes an inert literal argument, not executable
         // shell syntax, once it is inside single quotes.
-        let script = quote_command_words("CACHE=1 wrapper; rm -rf /tmp/pwned");
+        let script = quote_command_words("CACHE=1 wrapper; rm -rf /tmp/pwned").unwrap();
         assert_eq!(script, "CACHE='1' 'wrapper;' 'rm' '-rf' '/tmp/pwned'");
 
-        let script = quote_command_words("$(touch /tmp/pwned)");
+        let script = quote_command_words("$(touch /tmp/pwned)").unwrap();
         assert_eq!(script, "'$(touch' '/tmp/pwned)'");
     }
 
@@ -5882,7 +6256,7 @@ mod tests {
         // a digit), so it is quoted whole like any other word, and every
         // following word is treated as past the prefix too.
         assert_eq!(
-            quote_command_words("2=weird CACHE=1 wrapper"),
+            quote_command_words("2=weird CACHE=1 wrapper").unwrap(),
             "'2=weird' 'CACHE=1' 'wrapper'"
         );
     }
@@ -9153,15 +9527,31 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         assert_eq!(menu_fake.prompt_calls, 0);
 
         // `deliver_prompt_to` also passes `kind` through `visible`: an
-        // Antigravity generating screen is not refused as `menu`.
-        let mut prompt_fake = HeartbeatFake {
+        // Antigravity generating screen is not refused as `menu`. Advance
+        // the sequence on send so delivery has evidence beyond `Working`.
+        struct AdvancingPromptFake(HeartbeatFake);
+
+        impl Herdr for AdvancingPromptFake {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                if command.argv[1] == "agent" && command.argv[2] == "prompt" {
+                    self.0.seq += 1;
+                }
+                self.0.call(command, timeout)
+            }
+        }
+
+        let mut prompt_fake = AdvancingPromptFake(HeartbeatFake {
             text: AGY_GENERATING,
             prompt_error_code: None,
             prompt_ok: true,
             state: AgentState::Working,
             seq: 5,
             prompt_calls: 0,
-        };
+        });
         deliver_prompt_to(
             &mut prompt_fake,
             "demo-nexus",
@@ -9172,6 +9562,256 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             &timing(),
         )
         .unwrap();
-        assert_eq!(prompt_fake.prompt_calls, 1);
+        assert_eq!(prompt_fake.0.prompt_calls, 1);
+        assert_eq!(prompt_fake.0.seq, 6);
+    }
+
+    /// Card `20261207-b-c5c711`: a reseed, nudge, grant, or wrap prompt to
+    /// an Antigravity pane that never lands — the sequence never moves and
+    /// the screen shows the idle prompt without the text — is reported as
+    /// `brief-not-delivered` after one retry. Before the agy branch in
+    /// `deliver_prompt_to`, the composer check could not see agy's `>`
+    /// composer and this returned `Ok(())`.
+    #[test]
+    fn deliver_prompt_to_an_agy_pane_that_never_lands_is_brief_not_delivered() {
+        for kind in ["antigravity", "agy"] {
+            let mut fake = HeartbeatFake {
+                text: AGY_1_5_25_IDLE,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Idle,
+                seq: 5,
+                prompt_calls: 0,
+            };
+            let error = deliver_prompt_to(
+                &mut fake,
+                "demo-nexus",
+                "w1:p1",
+                "Re-read your seed and continue.",
+                kind,
+                5,
+                &timing(),
+            )
+            .unwrap_err();
+            assert!(is_brief_not_delivered(&error), "{kind}: {error}");
+            assert_eq!(
+                fake.prompt_calls, 2,
+                "{kind}: one retry, never a third send"
+            );
+        }
+    }
+
+    /// Critic `20261207-critic-3ebe2d` (a): the sweep trust-redelivery
+    /// caller used to pass a zero baseline. An idle Antigravity agent whose
+    /// sequence was already past zero, and whose prompt never lands, must
+    /// still be `brief-not-delivered` — its old sequence is not evidence.
+    #[test]
+    fn an_idle_agy_pane_with_an_old_sequence_and_a_zero_baseline_is_brief_not_delivered() {
+        for kind in ["antigravity", "agy"] {
+            let mut fake = HeartbeatFake {
+                text: AGY_1_5_25_IDLE,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Idle,
+                seq: 7,
+                prompt_calls: 0,
+            };
+            let error = deliver_prompt_to(
+                &mut fake,
+                "demo-nexus",
+                "w1:p1",
+                "Re-read your brief and execute it.",
+                kind,
+                0,
+                &timing(),
+            )
+            .unwrap_err();
+            assert!(is_brief_not_delivered(&error), "{kind}: {error}");
+            assert_eq!(
+                fake.prompt_calls, 2,
+                "{kind}: one retry, never a third send"
+            );
+        }
+    }
+
+    /// Critic `20261207-critic-3ebe2d` (b): an Antigravity agent that was
+    /// already `Working` before the send, whose sequence never moves and
+    /// whose screen never shows the prompt, has given no evidence the
+    /// prompt landed. `Working` alone used to confirm it.
+    #[test]
+    fn an_already_working_agy_pane_with_no_new_evidence_is_brief_not_delivered() {
+        for kind in ["antigravity", "agy"] {
+            let mut fake = HeartbeatFake {
+                text: AGY_1_5_25_IDLE,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Working,
+                seq: 4,
+                prompt_calls: 0,
+            };
+            let error = deliver_prompt_to(
+                &mut fake,
+                "demo-nexus",
+                "w1:p1",
+                "Wrap up your current task now.",
+                kind,
+                4,
+                &timing(),
+            )
+            .unwrap_err();
+            assert!(is_brief_not_delivered(&error), "{kind}: {error}");
+            assert_eq!(
+                fake.prompt_calls, 2,
+                "{kind}: one retry, never a third send"
+            );
+        }
+    }
+
+    // --- `confirm_agy_delivered` (card `20261207-b-5484f2`): an agent that
+    // was already working finishing its previous turn is not the new prompt
+    // delivered. ---
+
+    /// A [`Herdr`] for [`confirm_agy_delivered`] alone: each `agent get`
+    /// answers the next `(state, seq)` reading in turn and then repeats the
+    /// last; every `pane read` answers `text`.
+    struct AgyReadingsFake {
+        readings: Vec<(AgentState, u64)>,
+        next: usize,
+        text: &'static str,
+    }
+
+    impl Herdr for AgyReadingsFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("agent", "get") => {
+                    let (state, seq) = self.readings[self.next.min(self.readings.len() - 1)];
+                    self.next += 1;
+                    Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: Some(json!({"result": {"agent": {
+                            "name": "demo-nexus",
+                            "pane_id": "w1:p1",
+                            "agent_status": state.as_str(),
+                            "state_change_seq": seq,
+                        }}})),
+                        protocol_error: None,
+                    })
+                }
+                ("pane", "read") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: self.text.to_string(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                }),
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+    }
+
+    /// A short real budget, so a scripted run of readings is polled through.
+    fn agy_confirm_timing() -> Timing {
+        Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::from_millis(100),
+            poll: Duration::from_millis(1),
+        }
+    }
+
+    fn confirm_agy_readings(
+        pre_state: Option<AgentState>,
+        readings: Vec<(AgentState, u64)>,
+    ) -> (Result<bool, RunnerError>, usize) {
+        let mut fake = AgyReadingsFake {
+            readings,
+            next: 0,
+            text: AGY_1_5_25_IDLE,
+        };
+        let outcome = confirm_agy_delivered(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "Wrap up your current task now.",
+            pre_state,
+            4,
+            &agy_confirm_timing(),
+        );
+        (outcome, fake.next)
+    }
+
+    /// Done-means (a) and (d): a pane already `Working` (or of unknown
+    /// state) before the send whose sequence then moves into idle/done,
+    /// with the prompt nowhere on screen, has only finished its previous
+    /// turn — `Ok(false)`, so the caller retries.
+    #[test]
+    fn an_already_working_agy_pane_moving_into_idle_is_not_delivery() {
+        for pre_state in [Some(AgentState::Working), None] {
+            for finished in [AgentState::Idle, AgentState::Done] {
+                let (outcome, reads) =
+                    confirm_agy_readings(pre_state, vec![(AgentState::Working, 4), (finished, 5)]);
+                assert!(
+                    !outcome.expect("a readable agent must not error"),
+                    "{pre_state:?} -> {finished:?}: the previous turn ending is not delivery"
+                );
+                assert!(
+                    reads > 2,
+                    "{pre_state:?}: must keep polling past the idle reading"
+                );
+            }
+        }
+    }
+
+    /// Done-means (b) and (d): after that idle/done reading, a later
+    /// `Working` whose sequence is past it is the new prompt starting.
+    #[test]
+    fn an_already_working_agy_pane_working_again_after_idle_is_delivery() {
+        for pre_state in [Some(AgentState::Working), None] {
+            let (outcome, _) = confirm_agy_readings(
+                pre_state,
+                vec![
+                    (AgentState::Working, 4),
+                    (AgentState::Idle, 5),
+                    (AgentState::Working, 6),
+                ],
+            );
+            assert!(
+                outcome.expect("a readable agent must not error"),
+                "{pre_state:?}: Working past the recorded idle sequence confirms delivery"
+            );
+        }
+    }
+
+    /// A `Working` reading past `baseline_seq` but not past the recorded
+    /// idle sequence is still the previous turn — comparing it against the
+    /// baseline instead of the idle sequence would accept it.
+    #[test]
+    fn an_already_working_agy_pane_working_at_the_idle_sequence_is_not_delivery() {
+        let (outcome, _) = confirm_agy_readings(
+            Some(AgentState::Working),
+            vec![(AgentState::Idle, 5), (AgentState::Working, 5)],
+        );
+        assert!(
+            !outcome.expect("a readable agent must not error"),
+            "Working must move past the recorded idle sequence, not just the baseline"
+        );
+    }
+
+    /// Done-means (c): a pane known idle before the send that moves into
+    /// done ran a turn fast enough to finish between polls — still
+    /// delivery, exactly as before.
+    #[test]
+    fn an_idle_agy_pane_moving_into_done_is_still_a_fast_turn() {
+        let (outcome, reads) =
+            confirm_agy_readings(Some(AgentState::Idle), vec![(AgentState::Done, 5)]);
+        assert!(outcome.expect("a readable agent must not error"));
+        assert_eq!(reads, 1, "the first moved reading confirms at once");
     }
 }

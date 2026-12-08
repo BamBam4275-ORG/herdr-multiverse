@@ -36,9 +36,8 @@
       "transcript": [],
       "expect": {
         "exit": 3,
-        "stderr_contains": [
-          "lane"
-        ]
+        "stdout": "",
+        "stderr": "\"<ID>\" has no branch to diff against — it may never have been dispatched as a writer, or its lane was already reclaimed"
       }
     }
   ],

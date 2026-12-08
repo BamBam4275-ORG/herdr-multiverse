@@ -96,7 +96,7 @@ fn run_ioreg() -> Option<String> {
 }
 
 /// Card `20261103-b-15d3ca`: `pub(super)` (was crate-private) so
-/// `commands::sweep`'s own picker-alert gate — Python's `_mike_is_idle`,
+/// `commands::sweep`'s own picker-alert gate — Python's operator-idle check,
 /// consulted at `_report_blocked_picker`'s one-minute threshold rather than
 /// this command's own five-minute `PRESENCE_AWAY_AFTER_SECONDS` — can reuse
 /// this exact probe instead of shelling out to `ioreg` a second way.
@@ -113,11 +113,12 @@ pub(crate) fn hid_idle_seconds() -> Option<f64> {
     None
 }
 
-/// Render `cmd_presence`'s report for a given idle reading, byte-for-byte
-/// matching Python's `json.dumps({...}, sort_keys=True)` and
-/// `f"Mike HID idle: {idle} seconds ({status})"`. Pulled out of `run` so
-/// every branch (unknown/active/away, json/text) is testable without a
-/// real HID probe.
+/// Render `cmd_presence`'s report for a given idle reading: JSON matches
+/// Python's `json.dumps({...}, sort_keys=True)` byte-for-byte, and plain
+/// text emits `Operator HID idle: {idle} seconds ({status})` (replacing the
+/// frozen Python reference's personal-name prefix with role wording).
+/// Pulled out of `run` so every branch (unknown/active/away, json/text) is
+/// testable without a real HID probe.
 fn render(idle_seconds: Option<f64>, json: bool) -> (String, u8) {
     let (status, code) = match idle_seconds {
         None => ("unknown", UNKNOWN),
@@ -133,7 +134,7 @@ fn render(idle_seconds: Option<f64>, json: bool) -> (String, u8) {
         let idle = idle_seconds
             .map(|seconds| format!("{seconds:.1}"))
             .unwrap_or_else(|| "unknown".to_string());
-        format!("Mike HID idle: {idle} seconds ({status})")
+        format!("Operator HID idle: {idle} seconds ({status})")
     };
     (text, code)
 }
@@ -198,7 +199,7 @@ mod tests {
         assert_eq!(code, UNKNOWN);
 
         let (text, code) = render(None, false);
-        assert_eq!(text, "Mike HID idle: unknown seconds (unknown)");
+        assert_eq!(text, "Operator HID idle: unknown seconds (unknown)");
         assert_eq!(code, UNKNOWN);
     }
 
@@ -209,19 +210,19 @@ mod tests {
         assert_eq!(code, OK);
 
         let (text, code) = render(Some(125.5), false);
-        assert_eq!(text, "Mike HID idle: 125.5 seconds (active)");
+        assert_eq!(text, "Operator HID idle: 125.5 seconds (active)");
         assert_eq!(code, OK);
     }
 
     #[test]
     fn render_reports_away_at_and_above_the_five_minute_threshold() {
-        // Python's `_mike_is_idle` uses `>=`, so the boundary itself is away.
+        // Python's operator-idle check uses `>=`, so the boundary itself is away.
         let (json, code) = render(Some(PRESENCE_AWAY_AFTER_SECONDS), true);
         assert_eq!(json, r#"{"idle_seconds": 300.0, "status": "away"}"#);
         assert_eq!(code, ERROR);
 
         let (text, code) = render(Some(301.25), false);
-        assert_eq!(text, "Mike HID idle: 301.2 seconds (away)");
+        assert_eq!(text, "Operator HID idle: 301.2 seconds (away)");
         assert_eq!(code, ERROR);
     }
 

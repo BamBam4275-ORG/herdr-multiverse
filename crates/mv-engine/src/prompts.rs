@@ -533,10 +533,27 @@ mod tests {
             assert!(body.contains("3 cpu-hog processes"), "{role}");
             assert!(body.contains("10-minute wall-clock cap"), "{role}");
             assert!(body.contains("uptime"), "{role}");
-            assert!(body.contains("above 16"), "{role}");
             assert!(body.contains("trap on exit"), "{role}");
             assert!(body.contains("every 30s"), "{role}");
-            assert!(body.contains("passes 24"), "{role}");
+            for rule in [
+                "never stop or refuse on the 1-minute load",
+                "5-minute load > 3*n",
+                "5-minute load > 4*n",
+                "sustained for 5+ minutes",
+                "available ram < 6 gb",
+                "available ram < 3 gb",
+                "responsiveness probe",
+                "takes > 15 s twice in a row",
+                "ssh <host> true",
+                "ls /",
+                "getconf _nprocessors_onln",
+                "sysctl -n hw.ncpu",
+                "memavailable",
+                "free+inactive pages",
+                "vm_stat",
+            ] {
+                assert!(body.contains(rule), "{role}: missing {rule}");
+            }
             assert!(body.contains("sysctl -n vm.loadavg"), "{role}");
         }
     }

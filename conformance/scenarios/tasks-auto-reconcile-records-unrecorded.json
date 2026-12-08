@@ -28,10 +28,11 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": [
-          "recorded",
-          "done #2"
-        ]
+        "stdout": "(cwd is inside project 'sandbox' — scoping to it. Name other projects, or run from outside any project, for the whole fleet.)\n\nsandbox\n    <ID>      builder    old-seat   recorded    done #2",
+        "stdout_not_contains": [
+          "unrecorded"
+        ],
+        "stderr": ""
       }
     }
   ],

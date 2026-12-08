@@ -38,11 +38,11 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout_contains": [
-          "alpha",
-          "unrecorded",
-          "recorded 1 outcome(s) that were finished but unlogged"
-        ]
+        "stdout": "\nalpha\n  * <ID>      builder    old-seat   unrecorded  done\n      finished as 'done' after its dispatch gave up. `--reconcile` records it.\n  recorded 1 outcome(s) that were finished but unlogged\n\n1 task(s) marked * need a look.",
+        "stdout_not_contains": [
+          "beta"
+        ],
+        "stderr": ""
       }
     }
   ],

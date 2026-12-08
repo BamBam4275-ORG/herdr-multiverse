@@ -24,6 +24,7 @@ mod fleet_facts;
 mod grant;
 mod halt;
 mod health;
+mod heavy;
 mod import_python;
 mod inspect;
 mod lifecycle;
@@ -258,15 +259,43 @@ pub(crate) fn current_project_root(args: &ArgMatches) -> Result<PathBuf, Failure
     }
 }
 
+/// If `token` is a recorded `previous_names` alias of a renamed project,
+/// returns an exit-3 `Failure::Config` with a clear `renamed to <new>` message.
+pub(crate) fn renamed_project_error(
+    config: &mv_config::load::Config,
+    token: &str,
+) -> Option<Failure> {
+    config.renamed_to(token).map(|current| {
+        Failure::Config(format!(
+            "project {token} was renamed to {current}; use {current} instead"
+        ))
+    })
+}
+
+/// First renamed-project error among `tokens`, if any.
+pub(crate) fn renamed_projects_error<S: AsRef<str>>(
+    config: &mv_config::load::Config,
+    tokens: &[S],
+) -> Option<Failure> {
+    tokens
+        .iter()
+        .find_map(|token| renamed_project_error(config, token.as_ref()))
+}
+
 /// A configured project's root, by name, from an already-loaded config.
 pub(crate) fn project_root_by_name(
     config: &mv_config::load::Config,
     name: &str,
 ) -> Result<PathBuf, Failure> {
-    let project = config
-        .projects
-        .get(name)
-        .ok_or_else(|| Failure::Config(format!("unknown project {name:?}")))?;
+    let project = match config.projects.get(name) {
+        Some(project) => project,
+        None => {
+            if let Some(err) = renamed_project_error(config, name) {
+                return Err(err);
+            }
+            return Err(Failure::Config(format!("unknown project {name:?}")));
+        }
+    };
     let value = project.path.value().ok_or_else(|| {
         Failure::Config(format!("project {name:?} has an unfilled path placeholder"))
     })?;
@@ -478,6 +507,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "directives" => directives::run(args),
         "workers" => workers::run(args),
         "grant" => grant::run(args),
+        "heavy" => heavy::run(args),
         "config" => migrate::run_default(args),
         _ => unreachable!("clap only accepts commands in the routing table"),
     }

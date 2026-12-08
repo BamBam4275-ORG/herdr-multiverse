@@ -145,8 +145,10 @@ inside the managed plugin checkout.
 
 The plugin id stays `multiverse`. After install, invoke the rewrite's
 `bin/multiverse` for the remaining steps. Plugin actions exist for
-`doctor`, `check`, `start --all`, `board`, and `import-python`; they do
-not exist for `config migrate`, `halt`, or `sweep`.
+`doctor`, `check`, `accounts`, `tasks`, `board`, `workers`,
+`start multiverse` (the home hub only, not `start --all`),
+`import-python`, `dashboard`, `inspect-task`, and `reclaim-preview`; they
+do not exist for `config migrate`, `halt`, or `sweep`.
 
 ## Step 3 — Import your Python config and state (Herdr-managed installs only)
 
@@ -301,8 +303,9 @@ hand in `config.toml`.
 
 **`kind` and `write_scope` must be in a fixed set (exit code 3).**
 `[accounts.<name>].kind` only accepts `claude`, `codex`, `grok`, `antigravity`,
-`local` (`crates/mv-config/src/load.rs:683,734`); `[roles.<key>].write_scope`
-only accepts `none`, `declared` (`load.rs:914,1024`). The refusal
+`local` (`ACCOUNT_KINDS` in `crates/mv-config/src/load.rs`, checked in
+`parse_account`); `[roles.<key>].write_scope` only accepts `none`,
+`declared` (`WRITE_SCOPES`, checked in `parse_role_settings`). The refusal
 names the key, the bad value, the accepted set, and a "did you mean"
 suggestion when the value is a close typo or mis-casing:
 
@@ -320,14 +323,15 @@ loading wrong.
 **An explicitly written account `vendor` must also be in a fixed set
 (exit code 3) — a `pool`-derived one is not checked.** When you write
 `[accounts.<name>].vendor` yourself, it only accepts `claude`, `codex`,
-`grok`, `chatgpt`, `local` (`load.rs:695`, checked at `load.rs:750-753`):
+`grok`, `chatgpt`, `antigravity`, `local` (`KNOWN_VENDORS` in `load.rs`,
+checked in `parse_account`):
 
 ```
-accounts.a: vendor must be one of claude, codex, grok, chatgpt, local; got "Grok" (did you mean "grok"?)
+accounts.a: vendor must be one of claude, codex, grok, chatgpt, antigravity, local; got "Grok" (did you mean "grok"?)
 ```
 
 If you leave `vendor` unset, it defaults to `pool`'s prefix before the
-first `:` (`load.rs:754-755`), and that derived value is never checked
+first `:` (also in `parse_account`), and that derived value is never checked
 against this set — `pool` is free-form grouping and need not resemble
 a vendor name. Fix: only touch a `vendor` line that is both present
 and wrong; an absent `vendor` key never needs this fix.
@@ -337,11 +341,12 @@ refusal.** `[roles.<key>].effort` and `[review_policy].review_effort`
 are checked against `minimal`, `low`, `medium`, `high`, `xhigh`,
 `max` — the values multiverse has seen vendor CLIs accept — but the
 config still loads either way, since the vendor CLI, not this list, is
-the real authority (`load.rs:697-711`). An unrecognized value prints
-one load warning naming the value, the known values, and — for a
-role's `effort` — which `[roles.<key>.models]` kind(s) it would be
-forwarded to (`load.rs:554-585`, called at `load.rs:1025-1033` for
-roles and `load.rs:1408-1418` for `review_policy`):
+the real authority (`KNOWN_EFFORT_LEVELS` in `load.rs`). An unrecognized
+value prints one load warning naming the value, the known values, and —
+for a role's `effort` — which `[roles.<key>.models]` kind(s) it would be
+forwarded to (`warn_unrecognized_effort`, called from
+`parse_role_settings` for roles and `parse_review_policy` for
+`review_policy`):
 
 ```
 roles.scout: effort "extreme" is not one of the values multiverse has seen accepted (minimal, low, medium, high, xhigh, max) for kind(s) claude; the vendor CLI is the authority, so the value is still passed through
@@ -356,7 +361,8 @@ error, unchanged from before.
 **`[activity]` and `[mail]` now warn on an unknown key.** Both
 sections previously had no unknown-key checking at all, so a typo like
 `piars` for `pairs` loaded silently with that section's pairs left
-empty (`load.rs:1655-1662`, checked at `load.rs:1870` and `load.rs:1882`):
+empty (`ACTIVITY_KEYS` and `MAIL_KEYS` in `load.rs`, checked by
+`warn_unknown_keys` in `load_config_str`):
 
 ```
 activity: unknown key "piars" (did you mean "pairs"?)
@@ -443,8 +449,11 @@ mean from `--all`, an explicit name, or your current working directory
 What to check on each start: the command exits 0, prints a `handoff:`
 line for that project, and the summary line is `opened N of M`. A
 project whose workspace is already open prints `already open` and
-counts toward `M` but not toward `N`. Seats are named
-`<project>-nexus`.
+counts toward `M` but not toward `N`. Nexus seats use Python's
+agent-naming budget with the current `nexu` role code
+(`mv_engine::fleet_start::nexus_agent_name`); a lookup also matches
+Python-era `orch` panes, so a cutover finds them rather than opening a
+duplicate.
 
 `start` opens a live Nexus pane through `mv-engine::fleet_start`.
 `--reseed` on a project whose workspace is already open now re-points
@@ -455,14 +464,12 @@ re-seeding a clear pane through
 confirmation — rather than only rewriting the seed file. The
 project-level concurrency lock around the check-then-create race, the
 Claude deny-list launch wrapper (`mv-engine::trust::claude_orchestrator_launch`),
-and the dashboard tab (`--dashboard`) are all ported now. **What is still
-short of full Python parity**: the per-role dispatch-availability table
-the seed would otherwise render (it renders empty, described as "No
-configured role is currently routable" rather than claiming availability
-it hasn't checked); and Python's exact agent-naming scheme (seats are
-named `<project>-nexus` instead). See
-`crates/mv-cli/src/commands/start.rs`'s own module doc for the complete
-list.
+the dashboard tab (`--dashboard`), the seed's per-role
+dispatch-availability table (each configured chain walked through the
+same selector a real dispatch uses, `dispatchable_roles`), and Python's
+agent-naming budget are all ported now; no Python-parity scope cuts
+remain for `start`. See `crates/mv-cli/src/commands/start.rs`'s own
+module doc for details.
 
 A Codex seat's own directory-trust prompt is handled automatically —
 `ensure_codex_trusted` writes `trust_level = "trusted"` into that seat's

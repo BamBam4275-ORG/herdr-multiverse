@@ -69,6 +69,21 @@ struct HeldLock {
     path: PathBuf,
 }
 
+impl LockGuard {
+    /// The open, flocked lock file this guard holds, or `None` for a
+    /// reentrant guard (one acquired while this thread already held the
+    /// lock), which opened no descriptor of its own.
+    ///
+    /// Write lock-file diagnostics (a holder PID, say) through this
+    /// descriptor rather than by path: the descriptor is the file the lock
+    /// was actually taken on, while the path can have been swapped for a
+    /// symlink since. The file was opened for append, so truncate it
+    /// (`set_len(0)`) before writing to replace its contents.
+    pub fn file(&self) -> Option<&File> {
+        self.held.as_ref().map(|held| &held.file)
+    }
+}
+
 impl Drop for LockGuard {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
@@ -94,17 +109,41 @@ pub fn acquire(path: &Path, lock_name: &str, timeout: Duration) -> Result<LockGu
         set_owner_only(parent)?;
     }
 
+    acquire_with(path, lock_name, timeout, || open_lock_file(path))
+}
+
+/// Acquire an exclusive, reentrant lock keyed by `path`, delegating how the
+/// underlying lock file descriptor is opened to `open` instead of creating
+/// missing parent directories or the lock file itself.
+///
+/// Shares the per-thread reentrancy table with [`acquire`]: if this thread
+/// already holds `path`, `open` is not called and a no-op reentrant
+/// [`LockGuard`] is returned. Use this when the caller must refuse rather
+/// than recreate a moved or missing directory (for example by opening the
+/// lock file via `openat` relative to an identity-verified directory
+/// descriptor).
+pub fn acquire_with<F>(
+    path: &Path,
+    lock_name: &str,
+    timeout: Duration,
+    open: F,
+) -> Result<LockGuard, LockError>
+where
+    F: FnOnce() -> io::Result<File>,
+{
     let path = path.to_path_buf();
     let already_held = HELD_LOCKS.with(|locks| locks.borrow().contains(&path));
     if already_held {
         return Ok(LockGuard { held: None });
     }
 
+    let file = open()?;
+
     HELD_LOCKS.with(|locks| {
         locks.borrow_mut().insert(path.clone());
     });
 
-    match acquire_os_lock(&path, lock_name, timeout) {
+    match flock_file(file, &path, lock_name, timeout) {
         Ok(file) => Ok(LockGuard {
             held: Some(HeldLock { file, path }),
         }),
@@ -123,13 +162,12 @@ pub fn acquire_default(path: &Path, lock_name: &str) -> Result<LockGuard, LockEr
     acquire(path, lock_name, LOCK_ACQUIRE_TIMEOUT)
 }
 
-fn acquire_os_lock(path: &Path, lock_name: &str, timeout: Duration) -> Result<File, LockError> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-
+fn flock_file(
+    file: File,
+    path: &Path,
+    lock_name: &str,
+    timeout: Duration,
+) -> Result<File, LockError> {
     let deadline = Instant::now() + timeout;
     loop {
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
@@ -154,6 +192,37 @@ fn acquire_os_lock(path: &Path, lock_name: &str, timeout: Duration) -> Result<Fi
             Err(errno) => return Err(io::Error::from(errno).into()),
         }
     }
+}
+
+/// Open (creating if needed) the lock file itself, refusing to follow a
+/// symlink at `path` on unix (`O_NOFOLLOW`, which fails with `ELOOP`), so a
+/// symlink swapped in after a caller's own lexical check cannot redirect
+/// the lock — or its mode change — onto another file. The `0600` mode is
+/// applied to the opened descriptor (`fchmod`), never by path, and is
+/// best-effort: a filesystem that refuses it still gets a working lock.
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    use rustix::fs::{fchmod, Mode, OFlags};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
+    let _ = fchmod(&file, Mode::from_raw_mode(0o600));
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
 }
 
 #[cfg(unix)]
@@ -302,6 +371,99 @@ mod tests {
         let _ = child.wait();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_path_is_refused_and_its_target_is_untouched() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("victim");
+        fs::write(&target, b"keep me\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let path = dir.path().join("lock");
+        symlink(&target, &path).unwrap();
+
+        match acquire(&path, "test", Duration::from_secs(5)) {
+            Err(LockError::Io(_)) => {}
+            Ok(_guard) => panic!("acquired a lock through a symlink"),
+            Err(other) => panic!("expected an io error, got {other:?}"),
+        }
+
+        assert_eq!(fs::read(&target).unwrap(), b"keep me\n");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // A refused acquire must not leave the path marked as held, or the
+        // next acquire on it would silently "re-enter" without a lock.
+        fs::remove_file(&path).unwrap();
+        let _guard = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_lock_file_is_a_regular_file_at_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+
+        let _guard = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_lock_file_is_tightened_to_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _guard = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn the_outermost_guard_exposes_its_file_and_a_reentrant_one_does_not() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        fs::write(&path, b"stale contents\n").unwrap();
+
+        let outer = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+        let inner = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+        assert!(inner.file().is_none(), "a reentrant guard holds no file");
+
+        let mut file = outer.file().expect("the outermost guard holds the file");
+        file.set_len(0).unwrap();
+        file.write_all(b"1234\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"1234\n");
+
+        let mut contents = String::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "1234\n");
+
+        drop(inner);
+        drop(outer);
+    }
+
     #[test]
     fn creates_a_missing_parent_directory_at_mode_0700() {
         let dir = tempfile::tempdir().unwrap();
@@ -318,5 +480,55 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn acquire_with_does_not_create_missing_parents_when_opener_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_parent = dir.path().join("moved-root");
+        let path = missing_parent.join(".multiverse/routing.log.lock");
+
+        let result = acquire_with(&path, "test", Duration::from_secs(5), || {
+            Err(io::Error::new(io::ErrorKind::NotFound, "root moved"))
+        });
+        assert!(matches!(
+            result,
+            Err(LockError::Io(ref e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(
+            fs::symlink_metadata(&missing_parent).is_err(),
+            "acquire_with must not create missing parent directories"
+        );
+    }
+
+    #[test]
+    fn acquire_with_shares_reentrancy_and_contention_with_acquire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+
+        let outer = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+        // Same thread re-enters without calling the opener.
+        let inner = acquire_with(&path, "test", Duration::from_secs(5), || {
+            panic!("reentrant acquire_with must not invoke opener")
+        })
+        .unwrap();
+        assert!(inner.file().is_none());
+
+        // Another thread contends against the same inode.
+        let path_for_thread = path.clone();
+        let contended = thread::spawn(move || {
+            acquire_with(&path_for_thread, "test", Duration::from_millis(100), || {
+                OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(&path_for_thread)
+            })
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(contended, Err(LockError::Timeout(_))));
+
+        drop(inner);
+        drop(outer);
     }
 }

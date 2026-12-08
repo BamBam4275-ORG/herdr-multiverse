@@ -155,6 +155,14 @@ fn move_aside(path: &Path) {
     let _ = fs::rename(path, &corrupt_path);
 }
 
+/// Serialize `table` to the exact sorted-keys pretty JSON bytes [`save`] writes.
+pub fn serialize_table(table: &EpisodeTable) -> Vec<u8> {
+    let value = serde_json::to_value(table).expect("EpisodeTable always serializes");
+    let mut text = serde_json::to_string_pretty(&value).expect("Value always serializes");
+    text.push('\n');
+    text.into_bytes()
+}
+
 /// Persist the table atomically (temp file, then rename) — the same shape
 /// `_save_state`'s own `os.replace` gets. Sorted through [`serde_json::Value`]
 /// rather than the struct directly (this crate enables no `preserve_order`
@@ -163,10 +171,8 @@ fn move_aside(path: &Path) {
 /// at every level, not just the table's own top-level keys.
 pub fn save(hub_root: &Path, table: &EpisodeTable) -> io::Result<()> {
     let path = state_path(hub_root);
-    let value = serde_json::to_value(table).expect("EpisodeTable always serializes");
-    let mut text = serde_json::to_string_pretty(&value).expect("Value always serializes");
-    text.push('\n');
-    support::atomic_write(&path, text.as_bytes(), 0o600)
+    let bytes = serialize_table(table);
+    support::atomic_write(&path, &bytes, 0o600)
 }
 
 /// Acquire this hub project's non-blocking episode-table lock — the same
@@ -356,6 +362,96 @@ pub fn close_picker_episode(table: &mut EpisodeTable, project_name: &str) -> boo
     changed
 }
 
+/// Why [`rename_project_in_table_text`] refused to produce a rewrite.
+#[derive(Debug, thiserror::Error)]
+pub enum EpisodeRenameError {
+    #[error("episode table is not valid JSON: {0}")]
+    Malformed(#[source] serde_json::Error),
+    #[error("episode table is not a JSON object")]
+    NotAnObject,
+    #[error("episode key {0:?} already exists; refusing to overwrite it")]
+    Collision(String),
+    #[error("episode table cannot be safely rewritten in place: {0}")]
+    UnsafeSpan(String),
+}
+
+/// Rename `old`'s picker episode keys to `new` in raw episode-table text,
+/// for `projects rename`. Pure: unlike [`load`], it never moves a corrupt
+/// file aside, so planning (and `--dry-run`) stays side-effect free.
+///
+/// Performs raw-span key surgery on the root JSON object: replaces only the
+/// affected `"picker_blocked|<old>|..."` key string literals in place so
+/// every other byte — unknown entries like Python's `_host_disk_readings`,
+/// unrelated episodes, the renamed episodes' own values, whitespace, key
+/// order, number spelling, and string escapes — survives byte-for-byte.
+/// Refuses without modification on a key collision or when an affected key
+/// span cannot be located safely (for example, duplicate affected keys).
+///
+/// Returns `Ok(None)` when no key changes, else the surgically rewritten
+/// UTF-8 bytes plus the number of keys renamed. Callers must hold
+/// [`lock_blocking`] from the read through the write.
+pub fn rename_project_in_table_text(
+    text: &str,
+    old: &str,
+    new: &str,
+) -> Result<Option<(Vec<u8>, usize)>, EpisodeRenameError> {
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(EpisodeRenameError::Malformed)?;
+    if !root.is_object() {
+        return Err(EpisodeRenameError::NotAnObject);
+    }
+
+    let (_, members) =
+        crate::notify::json_span::scan_root_object(text).map_err(EpisodeRenameError::UnsafeSpan)?;
+    let old_prefix = picker_prefix(old);
+    let new_prefix = picker_prefix(new);
+
+    let mut matching_indices = Vec::new();
+    let mut seen_old_keys = std::collections::HashSet::new();
+    for (idx, member) in members.iter().enumerate() {
+        if member.key.starts_with(&old_prefix) {
+            if !seen_old_keys.insert(member.key.as_str()) {
+                return Err(EpisodeRenameError::UnsafeSpan(format!(
+                    "duplicate episode key {:?}",
+                    member.key
+                )));
+            }
+            matching_indices.push(idx);
+        }
+    }
+    if matching_indices.is_empty() {
+        return Ok(None);
+    }
+
+    let mut edits = Vec::with_capacity(matching_indices.len());
+    for idx in &matching_indices {
+        let old_key = &members[*idx].key;
+        let new_key = format!("{new_prefix}{}", &old_key[old_prefix.len()..]);
+        if members.iter().any(|member| member.key == new_key) {
+            return Err(EpisodeRenameError::Collision(new_key));
+        }
+        edits.push(crate::notify::json_span::SpanEdit {
+            range: members[*idx].key_span.clone(),
+            replacement: serde_json::to_string(&new_key).expect("string always serializes"),
+        });
+    }
+
+    let out = crate::notify::json_span::apply_edits(text, edits)
+        .map_err(EpisodeRenameError::UnsafeSpan)?;
+    Ok(Some((out.into_bytes(), matching_indices.len())))
+}
+
+/// Acquire this hub project's episode-table lock, waiting up to the fleet
+/// default timeout rather than `try_lock`'s skip-this-tick posture — for
+/// `projects rename`, which must not skip its rewrite. A sweep that loses
+/// the race to it skips its own tick, exactly as it would against another
+/// sweep.
+pub fn lock_blocking(
+    hub_root: &Path,
+) -> Result<mv_core::lock::LockGuard, mv_core::lock::LockError> {
+    mv_core::lock::acquire_default(&lock_path(hub_root), "notify-episodes")
+}
+
 /// Load, advance, and persist one project's picker episode under the hub
 /// project's own lock — the on-disk counterpart to
 /// [`advance_picker_episode`]. `None` means either no hub project is
@@ -380,7 +476,7 @@ pub fn report_picker_episode(
 /// The full counterpart to `notify.picker_alert` (`notify.py:1503-1615`):
 /// [`report_picker_episode`]'s own load/advance/save, plus the hub activity
 /// post and ntfy push that function also makes once a picker episode has
-/// stood open at least [`PICKER_ALERT_AFTER`] *and* `mike_idle` says Mike
+/// stood open at least [`PICKER_ALERT_AFTER`] *and* `operator_idle` says the operator
 /// is away. `apply = false` mirrors `picker_alert`'s own `dry_run`
 /// parameter: both sends are skipped and nothing is persisted at all — the
 /// same no-op posture a `--dry-run` sweep takes everywhere else in this
@@ -409,7 +505,7 @@ pub fn report_and_alert_picker_episode(
     question: &str,
     now: OffsetDateTime,
     apply: bool,
-    mike_idle: bool,
+    operator_idle: bool,
     mut post_activity: impl FnMut() -> bool,
     mut push_ntfy: impl FnMut() -> bool,
 ) -> Option<bool> {
@@ -423,7 +519,7 @@ pub fn report_and_alert_picker_episode(
         .and_then(|entry| support::parse_flexible(&entry.first_seen))
         .is_some_and(|first_seen| now - first_seen >= PICKER_ALERT_AFTER);
 
-    if apply && age_ready && mike_idle {
+    if apply && age_ready && operator_idle {
         if !table.get(&key).is_some_and(|entry| entry.activity_posted) && post_activity() {
             if let Some(entry) = table.get_mut(&key) {
                 entry.activity_posted = true;
@@ -862,7 +958,7 @@ mod tests {
     // --- report_and_alert_picker_episode ---------------------------------
 
     #[test]
-    fn under_min_age_neither_closure_runs_even_with_mike_idle_and_apply() {
+    fn under_min_age_neither_closure_runs_even_with_operator_idle_and_apply() {
         let root = temp_dir("alert-under-age");
         let now = datetime!(2026-11-02 12:00:00 UTC);
         let mut activity_calls = 0;
@@ -889,8 +985,8 @@ mod tests {
     }
 
     #[test]
-    fn mike_present_suppresses_both_sends_past_min_age() {
-        let root = temp_dir("alert-mike-present");
+    fn operator_present_suppresses_both_sends_past_min_age() {
+        let root = temp_dir("alert-operator-present");
         let start = datetime!(2026-11-02 12:00:00 UTC);
         report_picker_episode(&root, "proj", "Q?", start);
         let ready_at = start + PICKER_ALERT_AFTER;
@@ -913,8 +1009,11 @@ mod tests {
                 true
             },
         );
-        assert_eq!(activity_calls, 0, "mike is present, nothing should page");
-        assert_eq!(ntfy_calls, 0, "mike is present, nothing should page");
+        assert_eq!(
+            activity_calls, 0,
+            "operator is present, nothing should page"
+        );
+        assert_eq!(ntfy_calls, 0, "operator is present, nothing should page");
     }
 
     #[test]
@@ -954,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn past_min_age_with_mike_idle_sends_both_and_marks_the_episode() {
+    fn past_min_age_with_operator_idle_sends_both_and_marks_the_episode() {
         let root = temp_dir("alert-sends");
         let start = datetime!(2026-11-02 12:00:00 UTC);
         report_picker_episode(&root, "proj", "Q?", start);
@@ -1085,5 +1184,84 @@ mod tests {
 
         release_tx.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn rename_in_table_text_preserves_unknown_entries_and_never_quarantines() {
+        // Distinctive whitespace, non-alphabetical key order (`z` before `a`),
+        // numeric spellings (`12.50`, `1e3`, `-0`), and JSON escapes (`\/`,
+        // `\u0061`) across unknown records, unrelated records, and even the
+        // renamed episode's own value.
+        let host_disk_span = r#""_host_disk_readings":  [{"free_gb": 12.50,  "at": "2026-12-06T10:00:00Z", "raw": "\u0061\/b", "n": 1e3}]"#;
+        let unknown_cond_span = r#""future_condition|alpha":   {"z": -0, "first_seen": "2026-12-06T10:00:00Z",  "alerted": false, "a": "\u0078\/y"}"#;
+        let renamed_value_span = r#"{"z_flag":  "kept\/raw", "first_seen": "2026-12-06T10:00:00Z", "alerted": true, "score": 2.00}"#;
+        let unrelated_span = r#""picker_blocked|gamma|Other": {"alerted": false,   "first_seen": "2026-12-06T10:00:00Z", "count": 4e0}"#;
+        let text = format!(
+            "{{\n  {host_disk_span},\n  {unknown_cond_span},\n  \"picker_blocked|alpha|Pick one\": {renamed_value_span},\n  {unrelated_span}\n}}\n"
+        );
+
+        let (bytes, count) = rename_project_in_table_text(&text, "alpha", "beta")
+            .unwrap()
+            .expect("one picker key to rename");
+        assert_eq!(count, 1);
+        let out = String::from_utf8(bytes).unwrap();
+        // Every untouched span — including unknown records, unrelated records,
+        // and the renamed entry's own value — must survive byte-for-byte.
+        assert!(
+            out.contains(host_disk_span),
+            "host_disk_span altered:\n{out}"
+        );
+        assert!(
+            out.contains(unknown_cond_span),
+            "unknown_cond_span altered:\n{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "\"picker_blocked|beta|Pick one\": {renamed_value_span}"
+            )),
+            "renamed entry value or key surgery altered:\n{out}"
+        );
+        assert!(
+            out.contains(unrelated_span),
+            "unrelated_span altered:\n{out}"
+        );
+        // Only the affected key bytes changed; everything else in `text` is identical.
+        assert_eq!(
+            out,
+            text.replacen(
+                "\"picker_blocked|alpha|Pick one\"",
+                "\"picker_blocked|beta|Pick one\"",
+                1
+            )
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(value.get("picker_blocked|alpha|Pick one").is_none());
+        assert_eq!(value["picker_blocked|beta|Pick one"]["z_flag"], "kept/raw");
+
+        // A collision refuses rather than overwriting the existing key.
+        let collide = r#"{"picker_blocked|alpha|q": {"first_seen": "x"}, "picker_blocked|beta|q": {"first_seen": "y"}}"#;
+        assert!(matches!(
+            rename_project_in_table_text(collide, "alpha", "beta"),
+            Err(EpisodeRenameError::Collision(_))
+        ));
+
+        // Duplicate affected keys cannot be located safely and must refuse.
+        let dup = r#"{"picker_blocked|alpha|q": {"first_seen": "x"}, "picker_blocked|alpha|q": {"first_seen": "y"}}"#;
+        assert!(matches!(
+            rename_project_in_table_text(dup, "alpha", "beta"),
+            Err(EpisodeRenameError::UnsafeSpan(_))
+        ));
+
+        // Malformed input is an error, and being a pure function it never
+        // touches a file — contrast `load`, which moves a corrupt file aside.
+        assert!(matches!(
+            rename_project_in_table_text("{not json", "alpha", "beta"),
+            Err(EpisodeRenameError::Malformed(_))
+        ));
+        assert!(matches!(
+            rename_project_in_table_text("[1]", "alpha", "beta"),
+            Err(EpisodeRenameError::NotAnObject)
+        ));
     }
 }

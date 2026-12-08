@@ -23,5 +23,11 @@ time = { workspace = true }
 regex = { workspace = true }
 toml_edit = { workspace = true }
 
+[features]
+# Test-only (card 20261207-b-5f828f): honour MULTIVERSE_TEST_GROK_TIMEOUT_MS
+# in place of the production 2s GROK_USAGE_CMD_TIMEOUT. Enabled only from
+# mv-cli's [dev-dependencies], never by a release build.
+test-support = []
+
 [dev-dependencies]
 tempfile = { workspace = true }
