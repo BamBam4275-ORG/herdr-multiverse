@@ -253,19 +253,23 @@ fact.
    `CARGO_HOME` and `CARGO_TARGET_DIR` on the remote host only when set;
    otherwise the remote host's own Cargo environment and config are left
    untouched (remote commands never create `<MV_EXPORT_VERIFY_DIR>/target`
-   and never unset `CARGO_BUILD_BUILD_DIR`). `export-fresh.sh` streams a
-   `git archive` of the export's single commit over `ssh` into
-   `<MV_EXPORT_VERIFY_DIR>/<export-id>`, runs `cargo build --locked`,
-   `cargo test --workspace --locked`, and `python3 conformance/run_all.py`
-   there with `HERDR_*` unset, `CARGO_BUILD_JOBS=4`, and
-   `RUST_TEST_THREADS=4`, runs `gitleaks` remotely against the streamed
-   tree if an eligible `gitleaks` binary is on the remote `PATH` (falling
-   back to local `gitleaks` only when the `ssh` probe proved the remote
-   binary missing or older, or refusing without ever invoking Docker; a
-   failed probe is `FAIL: gitleaks dir scan`), and removes `<export-id>`
-   afterward as the `remote cleanup` check — a failed removal is
-   `FAIL: remote cleanup` and an overall `FAIL`, naming the directory to
-   remove by hand. The light checks (`changelog.d`
+   and never unset `CARGO_BUILD_BUILD_DIR`). `export-fresh.sh` takes an
+   atomic remote lock at `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` (refusing
+   immediately without waiting or stealing if held, and printing the exact
+   `rmdir` command to clear a stale lock after a crash), streams a
+   `git archive` of the export's single commit over `ssh` into a fixed
+   `<MV_EXPORT_VERIFY_DIR>/mv-export` workspace (reusing one path so the
+   build host's shared Cargo build-dir reuses one tree), runs
+   `cargo build --locked`, `cargo test --workspace --locked`, and
+   `python3 conformance/run_all.py` there with `HERDR_*` unset,
+   `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4`, runs `gitleaks`
+   remotely against the streamed tree if an eligible `gitleaks` binary is
+   on the remote `PATH` (falling back to local `gitleaks` only when the
+   `ssh` probe proved the remote binary missing or older, or refusing
+   without ever invoking Docker; a failed probe is `FAIL: gitleaks dir
+   scan`), and removes `mv-export` and releases `mv-export.lock` afterward
+   as the `remote cleanup` check — a failed removal is `FAIL: remote
+   cleanup` and an overall `FAIL`, naming what to remove by hand. The light checks (`changelog.d`
    fragments, `check-private-names.sh`, and tracked-tree-unchanged) remain
    local, and `sync-public.sh` does not create or use a local Cargo build
    cache. Leaving `MV_EXPORT_VERIFY` unset preserves the default local

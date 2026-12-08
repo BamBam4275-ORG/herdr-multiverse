@@ -197,6 +197,12 @@ pub struct Plan {
     /// (or a fake, in tests) — `run` prints it verbatim rather than
     /// re-deriving a summary from `role`/`seat`/`task_id`.
     pub dry_run_report: String,
+    /// Set when `render_card` surfaced a runner refusal on the `--dry-run`
+    /// preview (such as malformed `accounts.<name>.command` quoting), so
+    /// [`run`] returns the same [`EngineError::Refused`] -> [`Failure::Operation`]
+    /// failure after printing the preview instead of exiting 0 (card
+    /// `20261207-b-942d0e`). `None` for READY and UNRESOLVED previews.
+    pub dry_run_refusal: Option<String>,
     /// "reconciled"/"reclaimed"/"superseded"/"lease-expired" lines from the
     /// pre-admission fleet convergence pass, pre-formatted (each already
     /// starts with its own two-space indent) and printed before the
@@ -702,6 +708,9 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         // trailing blank line, so the dry-run card always ends with a blank
         // line on screen (conformance seeds 9001-9004).
         let _ = writeln!(out, "{}", plan.dry_run_report);
+        if let Some(reason) = plan.dry_run_refusal {
+            return Err(to_failure(EngineError::Refused(reason)));
+        }
         return Ok(());
     }
     let outcome = engine.dispatch(&request, plan).map_err(to_failure)?;
@@ -997,7 +1006,10 @@ fn rebind_free_task_id(
 /// any later result. Prefix matches (`task=foo` vs `task=foo-2`) are not
 /// records of `foo`.
 fn routing_log_names_task(project_root: &Path, task_id: &str) -> bool {
-    let Ok(log) = std::fs::read_to_string(project_root.join(".multiverse/routing.log")) else {
+    let Ok(log_path) = mv_state::log::routing_log_path_for_root(project_root) else {
+        return false;
+    };
+    let Ok(log) = std::fs::read_to_string(log_path) else {
         return false;
     };
     log.lines().any(|line| {
@@ -2362,9 +2374,21 @@ fn task_prompt(task_dir: &Path) -> String {
         task_dir.join("brief.md").display(), task_dir.join("result.md").display(), task_dir.join("status").display())
 }
 
+/// Seat `command` on [`PreparedLaunch`]: `Some` when the account command has
+/// a non-whitespace program, `None` when it is empty or whitespace-only so
+/// [`runner::pane_label`] falls back to `kind`. Shared by the `--dry-run`
+/// preview and [`RealDispatchStore::prepare`] so the pane-rename line cannot
+/// drift (card `20261208-b-5f847a`).
+fn launch_command(account: &Account) -> Option<String> {
+    (!account.command.trim().is_empty()).then(|| account.command.clone())
+}
+
 /// The complete Python plan-card structure. All work here is prediction or
 /// local reading: no store preparation, pane calls, copies, or log writes.
-fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineError> {
+fn render_card(
+    resolved: &Resolved,
+    request: &Request,
+) -> Result<(String, Option<String>), EngineError> {
     let refused = |e: RunnerError| EngineError::Refused(e.to_string());
     let mut store = RealDispatchStore::new(resolved.clone(), request);
     store.isolated = store.write_scope != "none";
@@ -2581,6 +2605,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         Some("right"),
         false,
     )];
+    let command = launch_command(account);
     let launch = PreparedLaunch {
         project_root: resolved.project_root.clone(),
         cwd: cwd.clone(),
@@ -2594,7 +2619,7 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         native_args: native.clone(),
         environment: Vec::new(),
         clear_auth: Vec::new(),
-        command: None,
+        command: command.clone(),
     };
     commands.push(argv::pane_rename(
         "<new-pane>",
@@ -2602,39 +2627,23 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
     ));
     let cd = format!("cd {}", shell_quote(&cwd.to_string_lossy()));
     let mut launcher = None;
-    if !account.command.trim().is_empty() {
-        let mut words = Vec::new();
-        let mut in_prefix = true;
-        for word in account.command.split_whitespace() {
-            if in_prefix {
-                if let Some((key, value)) = word.split_once('=') {
-                    if !key.is_empty()
-                        && key.chars().enumerate().all(|(i, c)| {
-                            c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
-                        })
-                    {
-                        words.push(format!("{key}={}", shell_quote(value)));
-                        continue;
-                    }
-                }
-            }
-            in_prefix = false;
-            words.push(shell_quote(word));
-        }
-        words.extend(native.iter().map(|s| shell_quote(s)));
+    let mut refusal = None;
+    if let Some(command) = command.as_deref() {
         // Card 20261124-b-258fad: the runner writes this line to the task's
         // `launch.sh` and types only a short line sourcing it, since Herdr
-        // refuses a typed line of 1024 bytes or more.
+        // refuses a typed line of 1024 bytes or more. Card
+        // 20261207-b-942d0e: the line comes from the runner's own quoting,
+        // so it byte-equals what `launch.sh` would hold, and malformed
+        // quoting surfaces the runner's own refusal instead of READY.
         let script = cwd
             .join(".multiverse/tasks")
             .join(&resolved.task_id)
             .join("launch.sh");
         let line = format!("{cd} && . {}", shell_quote(&script.to_string_lossy()));
-        launcher = Some((
-            commands.len(),
-            script,
-            format!("{cd} && {}", words.join(" ")),
-        ));
+        match runner::command_launch_line(&cwd, command, &native) {
+            Ok(full) => launcher = Some((commands.len(), script, full)),
+            Err(error) => refusal = Some(error.to_string()),
+        }
         commands.push(argv::pane_run("<new-pane>", &line));
         commands.push(argv::agent_rename("<new-pane>", &name));
     } else {
@@ -2690,9 +2699,18 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
     if mv_config::placeholder::is_placeholder(&account.kind) {
         unresolved.push(format!("accounts.{}.kind = {}", account.name, account.kind));
     }
+    if let Some(reason) = &refusal {
+        section(&mut out, "REFUSED  (the runner would not launch this card)");
+        out.push_str(&format!(
+            "  {reason}\n\n  Fix accounts.{}.command before dispatching this card.\n",
+            account.name
+        ));
+    }
     if unresolved.is_empty() {
-        section(&mut out, "READY");
-        out.push_str("  Every value is resolved. This card is dispatchable.\n");
+        if refusal.is_none() {
+            section(&mut out, "READY");
+            out.push_str("  Every value is resolved. This card is dispatchable.\n");
+        }
     } else {
         section(&mut out, "UNRESOLVED  (config values still to fill in)");
         for item in unresolved {
@@ -2700,7 +2718,13 @@ fn render_card(resolved: &Resolved, request: &Request) -> Result<String, EngineE
         }
         out.push_str("\n  This card cannot be dispatched for real until these are set.\n  Multiverse will not guess them (spec §0). They are printed\n  verbatim above so you can see exactly what reaches the agent.\n");
     }
-    Ok(out)
+    let dry_run_refusal = refusal.map(|reason| {
+        format!(
+            "dispatch: {} on {}: {reason}",
+            resolved.role_display, account.name
+        )
+    });
+    Ok((out, dry_run_refusal))
 }
 
 fn shell_quote(value: &str) -> String {
@@ -3491,13 +3515,14 @@ impl Engine for RealEngine {
         if let Some(warning) = &resolved.scope_warning {
             eprintln!("{warning}");
         }
-        let report = render_card(&resolved, request)?;
+        let (report, dry_run_refusal) = render_card(&resolved, request)?;
 
         Ok(Plan {
             role: resolved.minted_role_key.to_string(),
             seat: resolved.selection.seat.name.clone(),
             task_id: resolved.task_id,
             dry_run_report: report,
+            dry_run_refusal,
             pre_dispatch_notes: Vec::new(),
             worktree: None,
             branch: None,
@@ -3873,6 +3898,7 @@ impl Engine for RealEngine {
                     seat: dispatched.launch.seat.clone(),
                     task_id: dispatched.launch.task_id.clone(),
                     dry_run_report: String::new(),
+                    dry_run_refusal: None,
                     pre_dispatch_notes: {
                         fallthrough_notes.append(&mut store.reconcile_notes);
                         fallthrough_notes
@@ -5675,6 +5701,10 @@ impl DispatchStore for RealDispatchStore {
         Ok(())
     }
 
+    fn hub_root(&self) -> Result<Option<PathBuf>, String> {
+        runner::configured_hub_root(&self.config)
+    }
+
     /// Allocate/verify the lane (a fresh worktree for a writer, the shared
     /// checkout for a reader), mint the agent name, and render the brief —
     /// everything [`PreparedLaunch`] carries. Runs under both locks.
@@ -5816,8 +5846,7 @@ impl DispatchStore for RealDispatchStore {
                 self.config_dir.display().to_string(),
             ),
         ];
-        let command =
-            (!self.account.command.trim().is_empty()).then(|| self.account.command.clone());
+        let command = launch_command(&self.account);
         let clear_auth = if command.is_some() {
             Vec::new()
         } else {
@@ -6270,6 +6299,7 @@ mod tests {
             seat: "claude".into(),
             task_id: "20261102-builder-abc123".into(),
             dry_run_report: "Would dispatch builder on claude (20261102-builder-abc123).\n".into(),
+            dry_run_refusal: None,
             pre_dispatch_notes: Vec::new(),
             worktree: None,
             branch: None,
@@ -7595,6 +7625,262 @@ review_scope = "repo"
         assert!(run.contains("&& . "), "{run}");
         assert!(!run.contains("'wrap'"), "{run}");
         assert!(run.len() < argv::PANE_RUN_LINE_LIMIT, "{run}");
+    }
+
+    /// Writes `command` into the selected `author` seat of a
+    /// [`parity_fixture`] config.
+    fn set_author_command(dir: &Path, command: &str) {
+        let config = dir.join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replacen(
+                "short = \"cx\"",
+                &format!("short = \"cx\"\ncommand = \"{command}\""),
+                1,
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Card `20261207-b-942d0e`: a quoted wrapper argument previews through
+    /// the runner's shell-aware quoting — byte-for-byte the line the runner
+    /// writes to `launch.sh` — not as whitespace-split quote fragments.
+    #[test]
+    fn dry_run_launch_line_byte_equals_the_runner_launch_script_line() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, request) = parity_fixture("builder");
+        let command = "WRAPPER='a b' tool --flag 'x y'";
+        set_author_command(dir.path(), command);
+        let plan = RealEngine.plan(&request).unwrap();
+        let report = &plan.dry_run_report;
+        let cwd = std::fs::canonicalize(&request.project_path)
+            .unwrap()
+            .join(".multiverse/worktrees")
+            .join(&plan.task_id);
+        let native = argv::native_args("gpt-test", "codex", Some("high"), &cwd);
+        let expected = runner::command_launch_line(&cwd, command, &native).unwrap();
+        assert!(
+            expected.starts_with(&format!(
+                "cd {} && WRAPPER='a b' 'tool' '--flag' 'x y' ",
+                shell_quote(&cwd.to_string_lossy())
+            )),
+            "{expected}"
+        );
+        let shown = report
+            .lines()
+            .skip_while(|line| !line.contains("(mode 0700) for `pane run` to source"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no launch line in {report}"));
+        assert_eq!(shown, format!("  {expected}"));
+        assert!(report.contains("\nREADY\n"), "{report}");
+    }
+
+    /// Card `20261207-b-942d0e`: malformed quoting the runner refuses is
+    /// a refusal in the preview too, never READY.
+    #[test]
+    fn dry_run_reports_the_runner_refusal_for_malformed_command_quoting() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, request) = parity_fixture("builder");
+        set_author_command(dir.path(), "wrapper 'two words");
+        let plan = RealEngine.plan(&request).unwrap();
+        let report = &plan.dry_run_report;
+        assert!(
+            report.contains("\nREFUSED  (the runner would not launch this card)\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("  config error: invalid launch command: unbalanced single quote\n"),
+            "{report}"
+        );
+        assert_eq!(
+            plan.dry_run_refusal.as_deref(),
+            Some(
+                "dispatch: Builder on author: config error: invalid launch command: unbalanced single quote"
+            )
+        );
+        assert!(!report.contains("\nREADY\n"), "{report}");
+        assert!(!report.contains("(mode 0700)"), "{report}");
+        assert!(!Path::new(&request.project_path)
+            .join(".multiverse")
+            .exists());
+    }
+
+    /// Dry-run pane-rename line and `runner::pane_label` of the real
+    /// [`PreparedLaunch`] for a scout seat whose `command` is `command`.
+    fn dry_run_and_real_pane_label(command: &str) -> (String, String) {
+        let (dir, request) = parity_fixture("scout");
+        set_author_command(dir.path(), command);
+        let plan = RealEngine.plan(&request).unwrap();
+        let resolved = RealEngine.resolve(&request).unwrap();
+        let mut store = RealDispatchStore::new(resolved, &request);
+        let launch = store.prepare().unwrap();
+        let label = runner::pane_label(&launch);
+        let rename = plan
+            .dry_run_report
+            .lines()
+            .find(|line| line.contains(" pane rename "))
+            .unwrap_or_else(|| panic!("no pane rename in {}", plan.dry_run_report))
+            .to_string();
+        (rename, label)
+    }
+
+    /// Card `20261208-b-5f847a`: a seat with `command` set names the program
+    /// on the dry-run pane rename line, matching `runner::pane_label` of the
+    /// real `PreparedLaunch`.
+    // Revert-mutation: set the preview command back to None -> fails.
+    #[test]
+    fn dry_run_pane_rename_label_matches_real_launch_for_a_command_seat() {
+        let _state_dir = StateDirEnvGuard::new();
+        for (command, program) in [
+            ("'/opt/my tool/bin' --x", "/opt/my tool/bin"),
+            ("ENV=1 tool --y", "tool"),
+        ] {
+            let (rename, label) = dry_run_and_real_pane_label(command);
+            assert!(
+                rename.contains(&label),
+                "command={command:?}\nrename={rename}\nlabel={label}"
+            );
+            assert!(
+                label.contains(&format!(" · {program} · ")),
+                "command={command:?} label={label}"
+            );
+            assert!(
+                rename.contains(&format!(" · {program} · ")),
+                "command={command:?} rename={rename}"
+            );
+        }
+    }
+
+    /// Empty or whitespace-only commands select the native route; real
+    /// commands retain their exact bytes for the command route.
+    // Revert-mutation: return Some(account.command.clone()) unconditionally
+    // from launch_command -> the blank-command assertions fail.
+    #[test]
+    fn launch_command_preserves_real_commands_and_skips_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut account = seat_account(dir.path());
+        for (command, expected) in [
+            ("", None),
+            ("   ", None),
+            ("\t", None),
+            ("\n", None),
+            (" \t\r\n ", None),
+            ("ENV=1 tool --y", Some("ENV=1 tool --y")),
+            (
+                " \t'/opt/my tool/bin' --x \n",
+                Some(" \t'/opt/my tool/bin' --x \n"),
+            ),
+        ] {
+            account.command = command.to_string();
+            assert_eq!(launch_command(&account).as_deref(), expected, "{command:?}");
+        }
+    }
+
+    /// Real preparation of a blank command must select the native route,
+    /// including clearing inherited auth and keeping the resolved environment.
+    // Revert-mutation: return Some(account.command.clone()) unconditionally
+    // from launch_command -> command is Some and clear_auth is empty.
+    #[test]
+    fn prepare_uses_native_route_when_command_is_empty() {
+        let _state_dir = StateDirEnvGuard::new();
+        for command in ["", "   "] {
+            let (dir, request) = parity_fixture("scout");
+            set_author_command(dir.path(), command);
+            let resolved = RealEngine.resolve(&request).unwrap();
+            let mut store = RealDispatchStore::new(resolved, &request);
+            let environment = vec![
+                (
+                    "CODEX_HOME".to_string(),
+                    store.account.config_dir.as_raw().to_string(),
+                ),
+                (
+                    "MULTIVERSE_CONFIG".to_string(),
+                    store.config.source_path.display().to_string(),
+                ),
+                (
+                    "MULTIVERSE_STATE_DIR".to_string(),
+                    store.config_dir.display().to_string(),
+                ),
+            ];
+            let launch = store.prepare().unwrap();
+            assert_eq!(launch.command, None, "{command:?}");
+            assert_eq!(
+                launch.clear_auth,
+                [
+                    "CLAUDE_CODE_AUTH_TOKEN",
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                ],
+                "{command:?}"
+            );
+            assert_eq!(launch.environment, environment, "{command:?}");
+        }
+    }
+
+    /// Card `20261208-b-5f847a`: empty or whitespace-only command still
+    /// names the harness kind on the dry-run pane rename line.
+    #[test]
+    fn dry_run_pane_rename_falls_back_to_kind_when_command_is_empty() {
+        let _state_dir = StateDirEnvGuard::new();
+        for command in ["", "   "] {
+            let (rename, label) = dry_run_and_real_pane_label(command);
+            assert!(
+                rename.contains(&label),
+                "command={command:?}\nrename={rename}\nlabel={label}"
+            );
+            assert!(
+                label.contains(" · codex · "),
+                "command={command:?} label={label}"
+            );
+            assert!(
+                rename.contains(" · codex · "),
+                "command={command:?} rename={rename}"
+            );
+        }
+    }
+
+    /// Card `20261207-b-942d0e`: `dispatch::run` prints the refusal preview
+    /// and returns `Failure::Operation` (exit 1) when `dry_run_refusal` is
+    /// set, while a READY preview (`dry_run_refusal: None`) still exits 0.
+    // Revert-mutation: drop the dry_run_refusal check in dispatch::run so every dry-run returns Ok(()) and the refused preview fails to return Err(Failure::Operation(_)).
+    #[test]
+    fn dry_run_returns_operation_failure_when_preview_is_refused() {
+        let mut refused_plan = plan();
+        refused_plan.dry_run_refusal = Some(
+            "dispatch: Builder on author: config error: invalid launch command: unbalanced single quote"
+                .into(),
+        );
+        let fake = Fake {
+            plan: Ok(refused_plan.clone()),
+            dispatch: Err(EngineError::Refused("dispatch must not run".into())),
+        };
+        let args = matches(&["dispatch", "proj", "task", "--dry-run"]);
+        let mut out = Vec::new();
+        let err = run(&args, &fake, &mut out).unwrap_err();
+        assert_eq!(err.code(), crate::exit::ERROR);
+        assert!(
+            matches!(
+                &err,
+                Failure::Operation(message)
+                    if message
+                        == "dispatch: Builder on author: config error: invalid launch command: unbalanced single quote"
+            ),
+            "{err:?}"
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains(&refused_plan.dry_run_report));
+
+        let ready_fake = Fake {
+            plan: Ok(plan()),
+            dispatch: Err(EngineError::Refused("dispatch must not run".into())),
+        };
+        let mut ready_out = Vec::new();
+        run(&args, &ready_fake, &mut ready_out).unwrap();
+        assert!(String::from_utf8(ready_out)
+            .unwrap()
+            .contains(&plan().dry_run_report));
     }
 
     // --- card 20261110-b-f29855: worker panes must get the dispatcher's

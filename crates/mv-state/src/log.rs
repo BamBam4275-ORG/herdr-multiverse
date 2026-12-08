@@ -12,19 +12,33 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use mv_core::atomic::fsync_dir;
 use mv_core::crc32::crc32_hex;
 use mv_core::lock::{self, LockError, LockGuard};
 use mv_core::time::parse_flexible;
+use rustix::fs::{fchmod, Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::index::{self, Selector};
+
+/// Subdirectory under the hub project's `.multiverse/` that holds its mail
+/// routing log, lock, index sidecars, and atomic index rewrite temp files.
+pub const HUB_MAIL_SUBDIR: &str = "mail";
+
+/// Filename of the append-only routing log inside its mail directory.
+pub const ROUTING_LOG_FILENAME: &str = "routing.log";
+
+/// Filename of the sibling project lock beside `routing.log`.
+pub const ROUTING_LOG_LOCK_FILENAME: &str = "routing.log.lock";
 
 /// An invalid envelope is evidence to report, never a valid activity record.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -199,9 +213,404 @@ pub enum LogError {
     SequenceExhausted,
 }
 
+fn normalize_path_best_effort(path: &Path) -> PathBuf {
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            return normalize_path_best_effort(parent).join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Resolve the configured `HUB_PROJECT_NAME` root via `mv-config`, including
+/// its pathless default, without hard-coding the state path. An unconfigured
+/// hub (including a missing config file) is `Ok(None)`, not a resolution
+/// failure. Results are memoized per resolved config path for this process;
+/// restart long-running callers after configuration changes. Callers own diagnostics.
+pub fn resolve_configured_hub_root(
+    config_override: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let path = mv_config::load::resolve_config_path_from_env(config_override)
+        .map_err(|error| error.to_string())?;
+    type HubRoots = BTreeMap<PathBuf, Result<Option<PathBuf>, String>>;
+    static HUB_ROOTS: OnceLock<Mutex<HubRoots>> = OnceLock::new();
+    let mut roots = HUB_ROOTS
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("hub root cache poisoned");
+    roots
+        .entry(path.clone())
+        .or_insert_with(|| load_configured_hub_root(&path))
+        .clone()
+}
+
+fn load_configured_hub_root(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    let config = mv_config::load::load_config(path).map_err(|error| error.to_string())?;
+    let Some(project) = config.projects.get(crate::activity::HUB_PROJECT_NAME) else {
+        return Ok(None);
+    };
+    let root = project
+        .path
+        .value()
+        .ok_or_else(|| "hub project has no usable configured root".to_string())?;
+    Ok(Some(PathBuf::from(root)))
+}
+
+/// Whether `path` is the hub migration tombstone: an empty regular file at
+/// mode `0400` left at `<hub>/.multiverse/routing.log` after migrating into
+/// `.multiverse/mail/`.
+fn is_tombstone(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_file()
+                && meta.len() == 0
+                && (meta.permissions().mode() & 0o777) == 0o400
+        }
+        Err(_) => false,
+    }
+}
+
+fn tombstone_without_mail_dir_error(legacy_log: &Path, mail_dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "hub routing log tombstone found at {} (mode 0400, empty), but migrated mail directory {} is missing; restore the mail directory or inspect the hub before continuing",
+            legacy_log.display(),
+            mail_dir.display()
+        ),
+    )
+}
+
+fn reject_forked_hub_log(legacy_log: &Path, mail: &Path) -> io::Result<()> {
+    if legacy_log.exists() && !is_tombstone(legacy_log) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "forked hub routing logs: legacy {} is not a migration tombstone while {}/routing.log exists; stop old binaries and reconcile both logs before continuing",
+                legacy_log.display(), mail.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `project_root` identifies the configured hub project
+/// (`HUB_PROJECT_NAME` via `mv-config`), or already carries hub mail layout
+/// markers on disk (the `.multiverse/mail/` directory or the legacy migration
+/// tombstone at `.multiverse/routing.log`).
+pub fn is_hub_root_with_config(project_root: &Path, config_override: Option<&Path>) -> bool {
+    let state_dir = project_root.join(".multiverse");
+    if state_dir.join(HUB_MAIL_SUBDIR).is_dir()
+        || is_tombstone(&state_dir.join(ROUTING_LOG_FILENAME))
+    {
+        return true;
+    }
+    resolve_configured_hub_root(config_override)
+        .ok()
+        .flatten()
+        .is_some_and(|hub_root| {
+            normalize_path_best_effort(project_root) == normalize_path_best_effort(&hub_root)
+        })
+}
+
+/// Like [`is_hub_root_with_config`], resolving the config path from the
+/// process environment.
+pub fn is_hub_root(project_root: &Path) -> bool {
+    is_hub_root_with_config(project_root, None)
+}
+
+/// The single resolver for the directory holding `routing.log` (and its lock
+/// and index sidecars) for `project_root`.
+///
+/// - Ordinary projects (`is_hub == false`): `<project_root>/.multiverse`.
+/// - Hub project (`is_hub == true`):
+///   1. If `<hub>/.multiverse/mail/routing.log` exists, returns `mail/`,
+///      rejecting any non-tombstone legacy log as a fork.
+///   2. Otherwise, if `<hub>/.multiverse/routing.log` exists:
+///      - If it is the migration tombstone (empty file at mode `0400`):
+///        returns `mail/` when that directory exists, or a clear error when
+///        `mail/` is missing rather than treating the log as empty.
+///      - Otherwise (pre-migration legacy log): returns `<hub>/.multiverse`
+///        so reads and writes remain compatible before migration.
+///   3. Otherwise (fresh hub with no legacy log): returns `mail/`.
+pub fn mail_dir(project_root: &Path, is_hub: bool) -> io::Result<PathBuf> {
+    let state_dir = project_root.join(".multiverse");
+    if !is_hub {
+        return Ok(state_dir);
+    }
+    let mail = state_dir.join(HUB_MAIL_SUBDIR);
+    let legacy_log = state_dir.join(ROUTING_LOG_FILENAME);
+    if mail.join(ROUTING_LOG_FILENAME).exists() {
+        reject_forked_hub_log(&legacy_log, &mail)?;
+        return Ok(mail);
+    }
+    if legacy_log.exists() {
+        if is_tombstone(&legacy_log) {
+            if mail.is_dir() {
+                return Ok(mail);
+            }
+            return Err(tombstone_without_mail_dir_error(&legacy_log, &mail));
+        }
+        return Ok(state_dir);
+    }
+    Ok(mail)
+}
+
+/// Resolve the mail directory for `project_root`, identifying the hub via
+/// [`is_hub_root`].
+pub fn mail_dir_for_root(project_root: &Path) -> io::Result<PathBuf> {
+    mail_dir(project_root, is_hub_root(project_root))
+}
+
+/// Resolve `routing.log`'s path for `project_root` via [`mail_dir`].
+pub fn routing_log_path(project_root: &Path, is_hub: bool) -> io::Result<PathBuf> {
+    Ok(mail_dir(project_root, is_hub)?.join(ROUTING_LOG_FILENAME))
+}
+
+/// Resolve `routing.log`'s path for `project_root`, identifying the hub via
+/// [`is_hub_root`].
+pub fn routing_log_path_for_root(project_root: &Path) -> io::Result<PathBuf> {
+    Ok(mail_dir_for_root(project_root)?.join(ROUTING_LOG_FILENAME))
+}
+
+/// Resolve `routing.log.lock`'s path for `project_root` via [`mail_dir`].
+pub fn routing_log_lock_path(project_root: &Path, is_hub: bool) -> io::Result<PathBuf> {
+    Ok(mail_dir(project_root, is_hub)?.join(ROUTING_LOG_LOCK_FILENAME))
+}
+
+fn is_sandbox_or_readonly_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    if let Some(code) = error.raw_os_error() {
+        return code == Errno::ACCESS.raw_os_error()
+            || code == Errno::PERM.raw_os_error()
+            || code == Errno::ROFS.raw_os_error();
+    }
+    false
+}
+
+fn open_migration_lock_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
+    let _ = fchmod(&file, Mode::from_raw_mode(0o600));
+    Ok(file)
+}
+
+fn write_tombstone(legacy_log: &Path) -> io::Result<()> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(legacy_log)
+    {
+        Ok(file) => {
+            file.set_permissions(fs::Permissions::from_mode(0o400))?;
+            file.sync_all()?;
+            if let Some(parent) = legacy_log.parent() {
+                fsync_dir(parent)?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_tombstone(legacy_log) => {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn finish_post_rename_migration(
+    legacy_lock: &Path,
+    legacy_log: &Path,
+    mail: &Path,
+    mail_lock: &Path,
+) -> io::Result<()> {
+    let _legacy_guard = match lock::acquire_with(
+        legacy_lock,
+        "hub-mail-migration",
+        lock::LOCK_ACQUIRE_TIMEOUT,
+        || open_migration_lock_file(legacy_lock),
+    ) {
+        Ok(guard) => guard,
+        Err(LockError::Io(error)) if is_sandbox_or_readonly_error(&error) => return Ok(()),
+        Err(LockError::Io(error)) => return Err(error),
+        Err(LockError::Timeout(error)) => {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+        }
+    };
+    if !mail_lock.exists() {
+        open_migration_lock_file(mail_lock)?;
+        fsync_dir(mail)?;
+    }
+    reject_forked_hub_log(legacy_log, mail)?;
+    write_tombstone(legacy_log)?;
+    Ok(())
+}
+
+/// Idempotently and crash-safely migrate a hub project's legacy
+/// `.multiverse/routing.log` and sidecars into `.multiverse/mail/` under the
+/// legacy `routing.log.lock`, returning the active mail directory to use.
+///
+/// - If `<hub>/.multiverse/mail/routing.log` already exists, returns `mail/`
+///   (and finishes a missing tombstone if a prior run crashed
+///   right after the atomic rename). A non-tombstone legacy log is an error.
+/// - If a legacy tombstone exists without a `mail/` directory, returns a
+///   clear error rather than treating the log as empty.
+/// - If neither `mail/routing.log` nor legacy `routing.log` exists (a fresh
+///   hub), returns `mail/` without mutating disk.
+/// - If legacy `routing.log` exists and this process cannot open and lock
+///   the legacy `routing.log.lock` (for example, a sandboxed worker lane),
+///   skips migration silently and returns `<hub>/.multiverse`.
+/// - Otherwise, under the legacy lock: creates `mail/` at mode `0700`,
+///   creates and locks `mail/routing.log.lock` at mode `0600`, renames
+///   `routing.log.index` and `routing.log.index.fp` into `mail/`, atomically
+///   renames `routing.log` into `mail/`, fsyncs both directories, leaves an
+///   empty `0400` tombstone at legacy `routing.log` so stale old binaries
+///   fail loudly instead of splitting the log, and leaves the legacy lock in
+///   place.
+pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
+    let state_dir = hub_root.join(".multiverse");
+    let mail = state_dir.join(HUB_MAIL_SUBDIR);
+    let legacy_log = state_dir.join(ROUTING_LOG_FILENAME);
+    let legacy_lock = state_dir.join(ROUTING_LOG_LOCK_FILENAME);
+    let mail_log = mail.join(ROUTING_LOG_FILENAME);
+    let mail_lock = mail.join(ROUTING_LOG_LOCK_FILENAME);
+
+    if mail_log.exists() {
+        reject_forked_hub_log(&legacy_log, &mail)?;
+        if !legacy_log.exists() {
+            finish_post_rename_migration(&legacy_lock, &legacy_log, &mail, &mail_lock)?;
+        }
+        return Ok(mail);
+    }
+    if legacy_log.exists() && is_tombstone(&legacy_log) {
+        if mail.is_dir() {
+            return Ok(mail);
+        }
+        return Err(tombstone_without_mail_dir_error(&legacy_log, &mail));
+    }
+    if !legacy_log.exists() {
+        return Ok(mail);
+    }
+
+    let _legacy_guard = match lock::acquire_with(
+        &legacy_lock,
+        "hub-mail-migration",
+        lock::LOCK_ACQUIRE_TIMEOUT,
+        || open_migration_lock_file(&legacy_lock),
+    ) {
+        Ok(guard) => guard,
+        Err(LockError::Io(error)) if is_sandbox_or_readonly_error(&error) => {
+            return Ok(state_dir);
+        }
+        Err(LockError::Io(error)) => return Err(error),
+        Err(LockError::Timeout(error)) => {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+        }
+    };
+
+    if mail_log.exists() {
+        reject_forked_hub_log(&legacy_log, &mail)?;
+        if !mail_lock.exists() {
+            open_migration_lock_file(&mail_lock)?;
+            fsync_dir(&mail)?;
+        }
+        if !legacy_log.exists() {
+            write_tombstone(&legacy_log)?;
+        }
+        return Ok(mail);
+    }
+    if !legacy_log.exists() {
+        return Ok(mail);
+    }
+    if is_tombstone(&legacy_log) {
+        if mail.is_dir() {
+            return Ok(mail);
+        }
+        return Err(tombstone_without_mail_dir_error(&legacy_log, &mail));
+    }
+
+    match ensure_single_dir(&mail) {
+        Ok(()) => {}
+        Err(error) if is_sandbox_or_readonly_error(&error) => return Ok(state_dir),
+        Err(error) => return Err(error),
+    }
+    if let Err(error) = fs::set_permissions(&mail, fs::Permissions::from_mode(0o700)) {
+        if is_sandbox_or_readonly_error(&error) {
+            return Ok(state_dir);
+        }
+        return Err(error);
+    }
+
+    let _mail_guard = lock::acquire_with(
+        &mail_lock,
+        "hub-mail-migration-target",
+        lock::LOCK_ACQUIRE_TIMEOUT,
+        || {
+            let file = open_migration_lock_file(&mail_lock)?;
+            fsync_dir(&mail)?;
+            Ok(file)
+        },
+    )
+    .map_err(|error| match error {
+        LockError::Io(error) => error,
+        LockError::Timeout(error) => io::Error::new(io::ErrorKind::TimedOut, error),
+    })?;
+
+    for src in [
+        index::index_path(&legacy_log),
+        index::fingerprint_path(&legacy_log),
+    ] {
+        if let Some(name) = src.file_name() {
+            let dst = mail.join(name);
+            match fs::rename(&src, &dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fs::rename(&legacy_log, &mail_log)?;
+    fsync_dir(&mail)?;
+    fsync_dir(&state_dir)?;
+
+    write_tombstone(&legacy_log)?;
+    Ok(mail)
+}
+
+/// Prepare `<hub_root>/.multiverse/mail/` on a non-sandboxed host caller
+/// before launching a worker whose sandbox grants write access only to
+/// `mail/`: migrates any legacy hub `routing.log` first, and ensures `mail/`
+/// exists at mode `0700` on a fresh hub so the worker never needs write
+/// access on `<hub_root>/.multiverse`.
+pub fn prepare_hub_mail_dir(hub_root: &Path) -> io::Result<PathBuf> {
+    let dir = migrate_hub_mail(hub_root)?;
+    let mail = hub_root.join(".multiverse").join(HUB_MAIL_SUBDIR);
+    if dir == mail {
+        ensure_state_dir(&mail)?;
+        fs::set_permissions(&mail, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// The authoritative log lives in the project, never in fleet runtime state.
 #[derive(Debug, Clone)]
 pub struct ProjectLog {
+    root: PathBuf,
+    is_hub: bool,
     path: PathBuf,
 }
 
@@ -209,8 +618,25 @@ impl ProjectLog {
     /// Point at `project_root`'s `routing.log` without touching the
     /// filesystem; the directory and lock are only created on first use.
     pub fn new(project_root: impl AsRef<Path>) -> Self {
+        let root = project_root.as_ref();
+        Self::new_for_project(root, is_hub_root(root))
+    }
+
+    /// Like [`Self::new`], with hub status supplied explicitly by callers
+    /// that already know whether the project is `HUB_PROJECT_NAME`.
+    pub fn new_for_project(project_root: impl AsRef<Path>, is_hub: bool) -> Self {
+        let root = project_root.as_ref().to_path_buf();
+        let dir = mail_dir(&root, is_hub).unwrap_or_else(|_| {
+            if is_hub {
+                root.join(".multiverse").join(HUB_MAIL_SUBDIR)
+            } else {
+                root.join(".multiverse")
+            }
+        });
         Self {
-            path: project_root.as_ref().join(".multiverse/routing.log"),
+            root,
+            is_hub,
+            path: dir.join(ROUTING_LOG_FILENAME),
         }
     }
 
@@ -229,9 +655,13 @@ impl ProjectLog {
     /// separately from [`lock`] so tests (and callers that only want a
     /// quick "is this already locked" check) can pass a short timeout.
     pub fn lock_timeout(&self, timeout: Duration) -> Result<ProjectLock, LogError> {
-        let parent = self.path.parent().expect("project log has a parent");
-        ensure_state_dir(parent)?;
-        let path = fs::canonicalize(parent)?.join("routing.log");
+        let parent = if self.is_hub {
+            migrate_hub_mail(&self.root)?
+        } else {
+            mail_dir(&self.root, false)?
+        };
+        ensure_state_dir(&parent)?;
+        let path = fs::canonicalize(&parent)?.join(ROUTING_LOG_FILENAME);
         let lock_path = path.with_extension("log.lock");
         // Reuse an already-held guard for this thread so a nested call
         // (e.g. an outer append holding the lock while an inner lookup
@@ -280,11 +710,12 @@ impl ProjectLog {
 }
 
 /// Read the newest `event=dispatch` record for `task_id` from
-/// `project_root/.multiverse/routing.log` without creating an index or
+/// `project_root`'s `routing.log` without creating an index or
 /// writing anything to disk. Returns `None` when the log is absent,
 /// unreadable, or contains no dispatch record for `task_id`.
 pub fn latest_dispatch_record(project_root: &Path, task_id: &str) -> Option<LogRecord> {
-    let log = fs::read_to_string(ProjectLog::new(project_root).path()).ok()?;
+    let path = routing_log_path_for_root(project_root).ok()?;
+    let log = fs::read_to_string(path).ok()?;
     log.lines()
         .filter_map(|line| parse(line).ok())
         .rfind(|record| {
@@ -465,7 +896,7 @@ fn validate_append_line(line: &str) -> Result<&str, DamagedRecord> {
     Ok(line)
 }
 
-fn ensure_state_dir(path: &Path) -> io::Result<()> {
+fn ensure_single_dir(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {
             // Durably create the new state dir: fsync the directory
@@ -477,6 +908,20 @@ fn ensure_state_dir(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn ensure_state_dir(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if path.file_name() == Some(OsStr::new(HUB_MAIL_SUBDIR)) {
+        if let Some(state_dir) = path.parent() {
+            if state_dir.file_name() == Some(OsStr::new(".multiverse")) && !state_dir.is_dir() {
+                ensure_single_dir(state_dir)?;
+            }
+        }
+    }
+    ensure_single_dir(path)
 }
 
 pub(crate) fn private_file(path: &Path, append: bool) -> io::Result<File> {
@@ -945,5 +1390,285 @@ pub(crate) mod tests {
         assert_eq!(indexed[1].offset, offsets[0]);
         assert_eq!(indexed[2].offset, offsets[1]);
         assert_eq!(indexed[3].offset, offsets[2]);
+    }
+
+    // Revert note: returning `.multiverse` for the hub or `mail/` for non-hub projects breaks the path assertions.
+    #[test]
+    fn mail_dir_selects_mail_subdir_for_hub_and_legacy_for_other_projects() {
+        let hub = TempProject::new();
+        let other = TempProject::new();
+        let config_dir = TempProject::new();
+        let config = config_dir.0.join("config.toml");
+        fs::write(
+            &config,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n\n[projects.other]\npath = {:?}\n",
+                hub.0.to_str().unwrap(),
+                other.0.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+
+        assert!(is_hub_root_with_config(&hub.0, Some(&config)));
+        assert!(!is_hub_root_with_config(&other.0, Some(&config)));
+        assert_eq!(
+            mail_dir(&hub.0, true).unwrap(),
+            hub.0.join(".multiverse/mail")
+        );
+        assert_eq!(
+            mail_dir(&other.0, false).unwrap(),
+            other.0.join(".multiverse")
+        );
+        assert_eq!(
+            routing_log_path(&hub.0, true).unwrap(),
+            hub.0.join(".multiverse/mail/routing.log")
+        );
+        assert_eq!(
+            routing_log_lock_path(&other.0, false).unwrap(),
+            other.0.join(".multiverse/routing.log.lock")
+        );
+    }
+
+    // Revert note: reparsing a cached config or sharing one root across config paths breaks the snapshot assertions.
+    #[test]
+    fn configured_hub_root_is_cached_per_config_path() {
+        let temp = TempProject::new();
+        let first = temp.0.join("first.toml");
+        let second = temp.0.join("second.toml");
+        fs::write(
+            &first,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                temp.0.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(&second, "[projects]\n").unwrap();
+        let root = resolve_configured_hub_root(Some(&first)).unwrap();
+        assert_eq!(root, Some(temp.0.clone()));
+        fs::write(&first, "invalid config [").unwrap();
+        assert_eq!(resolve_configured_hub_root(Some(&first)).unwrap(), root);
+        assert_eq!(resolve_configured_hub_root(Some(&second)).unwrap(), None);
+    }
+
+    // Revert note: recognizing only mail/routing.log misses a prepared fresh hub; treating a mail file as a marker misidentifies ordinary projects.
+    #[test]
+    fn empty_mail_directory_marks_a_fresh_hub_without_config() {
+        let hub = TempProject::new();
+        let config = hub.0.join("missing.toml");
+        let mail = prepare_hub_mail_dir(&hub.0).unwrap();
+        assert!(mail.is_dir());
+        assert!(!mail.join(ROUTING_LOG_FILENAME).exists());
+        assert!(is_hub_root_with_config(&hub.0, Some(&config)));
+        assert!(is_hub_root(&hub.0));
+        assert_eq!(
+            ProjectLog::new(&hub.0).path(),
+            mail.join(ROUTING_LOG_FILENAME)
+        );
+        fs::remove_dir(&mail).unwrap();
+        fs::write(&mail, b"not a directory").unwrap();
+        assert!(!is_hub_root_with_config(&hub.0, Some(&config)));
+    }
+
+    // Revert note: omitting sidecar moves, tombstone mode 0400, legacy lock retention, or idempotency fails the migration assertions.
+    #[test]
+    fn hub_mail_migration_moves_files_leaves_tombstone_and_is_idempotent() {
+        let hub = TempProject::new();
+        let legacy_log = ProjectLog::new_for_project(&hub.0, false);
+        let first = legacy_log
+            .append_versioned(WHEN, "message", &[("body", "\"before\"")])
+            .unwrap();
+        assert_eq!(first.seq, Some(1));
+
+        let state_dir = hub.0.join(".multiverse");
+        let old_log = state_dir.join("routing.log");
+        let old_lock = state_dir.join("routing.log.lock");
+        let old_index = index::index_path(&old_log);
+        let old_fp = index::fingerprint_path(&old_log);
+        let original_bytes = fs::read(&old_log).unwrap();
+        assert!(old_index.is_file());
+        assert!(old_fp.is_file());
+        assert!(old_lock.is_file());
+
+        // Before migration, the resolver still points at the legacy layout.
+        assert_eq!(mail_dir(&hub.0, true).unwrap(), state_dir);
+
+        let migrated = migrate_hub_mail(&hub.0).unwrap();
+        let mail = state_dir.join("mail");
+        assert_eq!(migrated, mail);
+        assert_eq!(
+            fs::metadata(&mail).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(mail.join("routing.log")).unwrap(), original_bytes);
+        assert!(mail.join("routing.log.lock").is_file());
+        assert_eq!(
+            fs::metadata(mail.join("routing.log.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(mail.join("routing.log.index").is_file());
+        assert!(mail.join("routing.log.index.fp").is_file());
+        assert!(!old_index.exists());
+        assert!(!old_fp.exists());
+        assert!(old_lock.is_file(), "legacy lock must remain in place");
+
+        // Tombstone at legacy routing.log: empty, mode 0400, refuses appends.
+        let tomb_meta = fs::symlink_metadata(&old_log).unwrap();
+        assert_eq!(tomb_meta.len(), 0);
+        assert_eq!(tomb_meta.permissions().mode() & 0o777, 0o400);
+        assert!(
+            OpenOptions::new().append(true).open(&old_log).is_err(),
+            "stale old binary appending to tombstone must fail loudly"
+        );
+
+        // Idempotent: a second migration call succeeds and changes nothing.
+        assert_eq!(migrate_hub_mail(&hub.0).unwrap(), mail);
+        assert_eq!(mail_dir(&hub.0, true).unwrap(), mail);
+        assert_eq!(fs::read(mail.join("routing.log")).unwrap(), original_bytes);
+        assert_eq!(fs::symlink_metadata(&old_log).unwrap().len(), 0);
+    }
+
+    // Revert note: propagating PermissionDenied from the legacy lock breaks the silent-skip assertion.
+    #[test]
+    fn hub_mail_migration_skips_silently_when_legacy_lock_cannot_be_opened() {
+        let hub = TempProject::new();
+        let state_dir = hub.0.join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        let old_log = state_dir.join("routing.log");
+        let old_lock = state_dir.join("routing.log.lock");
+        let line = encode_versioned(WHEN, 1, "message", &[("body", "\"legacy\"")]).unwrap();
+        fs::write(&old_log, format!("{line}\n")).unwrap();
+        fs::write(&old_lock, b"").unwrap();
+        fs::set_permissions(&old_lock, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let dir = migrate_hub_mail(&hub.0).unwrap();
+        // Restore lock mode before assertions so TempProject drop always cleans up.
+        let _ = fs::set_permissions(&old_lock, fs::Permissions::from_mode(0o600));
+
+        assert_eq!(dir, state_dir);
+        assert!(!state_dir.join("mail").exists());
+        assert!(old_log.is_file());
+        assert!(!is_tombstone(&old_log));
+    }
+
+    // Revert note: returning legacy path or empty success on a missing mail/ dir fails the error assertion.
+    #[test]
+    fn tombstone_without_mail_dir_reports_clear_error() {
+        let hub = TempProject::new();
+        let state_dir = hub.0.join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        let old_log = state_dir.join("routing.log");
+        write_tombstone(&old_log).unwrap();
+
+        let err = mail_dir(&hub.0, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains("tombstone") && msg.contains("mail"), "{msg}");
+
+        let migrate_err = migrate_hub_mail(&hub.0).unwrap_err();
+        assert_eq!(migrate_err.kind(), io::ErrorKind::InvalidData);
+
+        let lock_err = ProjectLog::new_for_project(&hub.0, true)
+            .lock()
+            .unwrap_err();
+        assert!(matches!(lock_err, LogError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    // Revert note: breaking pre-migration legacy compatibility fails the pre-migration read/write assertions.
+    #[test]
+    fn old_layout_reads_and_writes_work_before_migration() {
+        let hub = TempProject::new();
+        let legacy_writer = ProjectLog::new_for_project(&hub.0, false);
+        legacy_writer
+            .append_versioned(WHEN, "message", &[("body", "\"one\"")])
+            .unwrap();
+        legacy_writer
+            .append_versioned(WHEN, "message", &[("body", "\"two\"")])
+            .unwrap();
+
+        // Pre-migration reads resolve the legacy file without migrating.
+        let resolved = routing_log_path(&hub.0, true).unwrap();
+        assert_eq!(resolved, hub.0.join(".multiverse/routing.log"));
+        let records = index::records(&resolved, Selector::All).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(!hub.0.join(".multiverse/mail").exists());
+
+        // First hub-aware write migrates once and preserves all prior records.
+        let hub_log = ProjectLog::new_for_project(&hub.0, true);
+        let third = hub_log
+            .append_versioned(WHEN, "message", &[("body", "\"three\"")])
+            .unwrap();
+        assert_eq!(third.seq, Some(3));
+        let post = routing_log_path(&hub.0, true).unwrap();
+        assert_eq!(post, hub.0.join(".multiverse/mail/routing.log"));
+        let all = index::records(&post, Selector::All).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(is_tombstone(&hub.0.join(".multiverse/routing.log")));
+    }
+
+    // Revert note: skipping post-rename tombstone completion breaks the crash-recovery assertion.
+    #[test]
+    fn crash_after_rename_before_tombstone_recovers_idempotently() {
+        let hub = TempProject::new();
+        let state_dir = hub.0.join(".multiverse");
+        let mail = state_dir.join("mail");
+        fs::create_dir_all(&mail).unwrap();
+        let line = encode_versioned(WHEN, 1, "message", &[("body", "\"moved\"")]).unwrap();
+        fs::write(mail.join("routing.log"), format!("{line}\n")).unwrap();
+        fs::write(state_dir.join("routing.log.lock"), b"").unwrap();
+
+        assert_eq!(mail_dir(&hub.0, true).unwrap(), mail);
+        assert_eq!(migrate_hub_mail(&hub.0).unwrap(), mail);
+        assert!(is_tombstone(&state_dir.join("routing.log")));
+        assert!(mail.join("routing.log.lock").is_file());
+    }
+
+    // Revert note: choosing mail/ despite a recreated legacy log hides the fork and makes these error assertions fail.
+    #[test]
+    fn crash_after_rename_with_recreated_legacy_log_reports_fork() {
+        let hub = TempProject::new();
+        let state = hub.0.join(".multiverse");
+        let mail = state.join("mail");
+        fs::create_dir_all(&mail).unwrap();
+        let legacy = state.join("routing.log");
+        fs::write(&legacy, b"migrated history\n").unwrap();
+        fs::write(state.join("routing.log.lock"), b"").unwrap();
+        fs::rename(&legacy, mail.join("routing.log")).unwrap();
+        // An old binary recreates the legacy file before the tombstone is written.
+        fs::write(&legacy, b"new legacy history\n").unwrap();
+        for result in [mail_dir(&hub.0, true), migrate_hub_mail(&hub.0)] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let message = error.to_string();
+            assert!(message.contains("forked hub routing logs"), "{message}");
+            assert!(message.contains("reconcile both logs"), "{message}");
+        }
+        assert!(ProjectLog::new_for_project(&hub.0, true).lock().is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), b"new legacy history\n");
+        assert_eq!(
+            fs::read(mail.join("routing.log")).unwrap(),
+            b"migrated history\n"
+        );
+    }
+
+    // Revert note: discarding write_tombstone's result turns this failed crash-recovery write into success.
+    #[test]
+    fn post_rename_recovery_propagates_tombstone_write_failure() {
+        let hub = TempProject::new();
+        let state = hub.0.join(".multiverse");
+        let mail = state.join("mail");
+        fs::create_dir_all(&mail).unwrap();
+        let error = finish_post_rename_migration(
+            &state.join("routing.log.lock"),
+            &state.join("missing-parent/routing.log"),
+            &mail,
+            &mail.join("routing.log.lock"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }

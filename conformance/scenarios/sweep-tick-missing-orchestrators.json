@@ -1,6 +1,6 @@
 {
   "id": "sweep-tick-missing-orchestrators",
-  "description": "Sweep reuses its initial roster to skip missing named orchestrators before gauge and tick fleet queries, including with an interactive account and unrelated live specialists. One agent-list call serves both projects; exact output pins summary, host, and tick order. Exercises apply and dry-run paths without a real fleet.",
+  "description": "Sweep reuses its initial roster to skip missing named orchestrators before gauge and tick fleet queries, including with an interactive account and unrelated live specialists. One agent-list call serves both projects; exact output pins summary, host, and tick order. Exercises apply and dry-run paths without a real fleet. Since card 20261208-b-a5d59a (task `20261208-builder-8d5ea4`), `[docker] context` is unset in this scenario's config so Rust reports `docker: not configured ([docker] context unset)` without spawning docker.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -45,7 +45,7 @@
       },
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\ndocker: unavailable\nsandbox: skipped (no Nexus)\nsandbox2: skipped (no Nexus)\n",
+        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\nsandbox: skipped (no Nexus)\nsandbox2: skipped (no Nexus)\n",
         "stderr": ""
       }
     },
@@ -84,7 +84,7 @@
       },
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\ndocker: unavailable\nsandbox: skipped (no Nexus)\nsandbox2: skipped (no Nexus)\n",
+        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\nsandbox: skipped (no Nexus)\nsandbox2: skipped (no Nexus)\n",
         "stderr": ""
       }
     }

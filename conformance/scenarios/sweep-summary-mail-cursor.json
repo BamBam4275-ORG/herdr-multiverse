@@ -1,6 +1,6 @@
 {
   "id": "sweep-summary-mail-cursor",
-  "description": "After a peek leaves mail unacknowledged, sweep reports the mail cursor gap on the recipient summary, before its process warning. Preview and apply both report it without acknowledging mail. Reproduces the additional sweep mismatch in seed 60001.",
+  "description": "After a peek leaves mail unacknowledged, sweep reports the mail cursor gap on the recipient summary, before its process warning. Preview and apply both report it without acknowledging mail. Reproduces the additional sweep mismatch in seed 60001. Since card 20261208-b-a5d59a (task `20261208-builder-8d5ea4`), `[docker] context` is unset in this scenario's config so Rust reports `docker: not configured ([docker] context unset)` without spawning docker.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -78,7 +78,7 @@
       },
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; mail cursor behind by 1; warning: process-cwd probe unknown\ndocker: unavailable\n",
+        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; mail cursor behind by 1; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\n",
         "stderr": ""
       }
     },
@@ -106,7 +106,7 @@
       },
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; mail cursor behind by 1; warning: process-cwd probe unknown\ndocker: unavailable\n",
+        "stdout": "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; warning: process-cwd probe unknown\nsandbox2: in progress 0 -> 0, recorded 0, reclaimed 0; mail cursor behind by 1; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\n",
         "stderr": ""
       }
     }

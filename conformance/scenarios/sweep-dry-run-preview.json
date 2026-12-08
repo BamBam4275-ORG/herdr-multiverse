@@ -1,6 +1,6 @@
 {
   "id": "sweep-dry-run-preview",
-  "description": "`multiverse sweep --dry-run` (cli.py cmd_sweep/_sweep) previews the same UNRECORDED task `sweep-reconcile-records-outcome` actually reconciles: `_reconcile_and_reclaim`'s dry-run branch just filters `found` for TaskState.UNRECORDED (cli.py:2686) rather than calling `tasklog.reconcile`, so `recorded` in the summary line still counts it as a would-be write but the task's own state, and the routing log on disk, are both left exactly as they were. Distinct from `sweep-under-halt-tick-skipped`: this exercises the --dry-run preview path itself, not the halted-fleet `--tick` skip. Exact stdout also pins the host-wide Docker block after the project summary and rejects extra healthy/unknown disk lines. Docker and df are explicit failing fakes, independent of installed host utilities. Plain shell fixtures exercise populated Docker facts without executing Docker; a successful empty probe must print no host lines. The tick preview must follow the host block.",
+  "description": "`multiverse sweep --dry-run` (cli.py cmd_sweep/_sweep) previews the same UNRECORDED task `sweep-reconcile-records-outcome` actually reconciles: `_reconcile_and_reclaim`'s dry-run branch just filters `found` for TaskState.UNRECORDED (cli.py:2686) rather than calling `tasklog.reconcile`, so `recorded` in the summary line still counts it as a would-be write but the task's own state, and the routing log on disk, are both left exactly as they were. Distinct from `sweep-under-halt-tick-skipped`: this exercises the --dry-run preview path itself, not the halted-fleet `--tick` skip. Exact stdout also pins the host-wide Docker block after the project summary and rejects extra healthy/unknown disk lines. Since card 20261208-b-a5d59a (task `20261208-builder-8d5ea4`), read-only Docker probes require `[docker] context`; with `[docker]` unset in this scenario's config, Rust never spawns `MULTIVERSE_DOCKER_BIN` and emits `docker: not configured ([docker] context unset)` instead of probing the default context. The tick preview must follow the host block.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -42,7 +42,7 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 1 -> 1, recorded 1, reclaimed 0; warning: process-cwd probe unknown\ndocker: unavailable\n",
+        "stdout": "sandbox: in progress 1 -> 1, recorded 1, reclaimed 0; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\n",
         "stderr": ""
       },
       "env": {
@@ -72,7 +72,7 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 1 -> 1, recorded 1, reclaimed 0; warning: process-cwd probe unknown\ndocker: stopped container stopped (unknown age) owner=sandbox/orch\ndocker: local keeps 3 images (deployed + previous is the rule)\ndocker: volume labeled project=sandbox (compose label)\ndocker: volume shared project=sandbox (via mount)\ndocker: volume unowned unattributed\ndocker: images 2GB (50%) reclaimable, build cache 3GB (100%) reclaimable, volumes 4GB total, 1GB reclaimable\nsandbox: skipped (no Nexus)\n",
+        "stdout": "sandbox: in progress 1 -> 1, recorded 1, reclaimed 0; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\nsandbox: skipped (no Nexus)\n",
         "stderr": ""
       },
       "env": {
@@ -101,7 +101,7 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout": "sandbox: in progress 1 -> 1, recorded 1, reclaimed 0; warning: process-cwd probe unknown\n",
+        "stdout": "sandbox: in progress 1 -> 1, recorded 1, reclaimed 0; warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\n",
         "stderr": ""
       },
       "env": {

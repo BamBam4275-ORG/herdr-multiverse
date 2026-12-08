@@ -905,10 +905,11 @@ enum Lane {
 /// shows the dirty detail. [`LaneProbeCache`] keeps the probe to one per
 /// distinct lane, so `--into` tasks sharing a worktree ask git once.
 fn project_lane_counts(root: &Path, agents: &[LiveAgent]) -> Lanes {
-    let records: Vec<LogRecord> =
-        index_records(&root.join(".multiverse/routing.log"), Selector::Tasks)
-            .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
-            .unwrap_or_default();
+    let records: Vec<LogRecord> = mv_state::log::routing_log_path_for_root(root)
+        .ok()
+        .and_then(|log_path| index_records(&log_path, Selector::Tasks).ok())
+        .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
+        .unwrap_or_default();
     let events = index_task_events(&records);
     let mut newest_name = HashMap::new();
     for record in &records {
@@ -1170,33 +1171,32 @@ fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus
 /// the feed or a terminal. Shared with the board's REVIEW card so both
 /// read the same records.
 pub(super) fn borrowed_critic_tasks(project: &Project) -> Vec<String> {
+    let is_hub = project.name == mv_state::activity::HUB_PROJECT_NAME;
     project
         .path
         .value()
-        .map(|root| {
-            index_records(
-                &Path::new(root).join(".multiverse/routing.log"),
-                Selector::Tasks,
-            )
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|indexed| {
-                let record = indexed.parse().ok()?;
-                if record.event() != "dispatch"
-                    || record
+        .and_then(|root| mv_state::log::routing_log_path(Path::new(root), is_hub).ok())
+        .map(|log_path| {
+            index_records(&log_path, Selector::Tasks)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|indexed| {
+                    let record = indexed.parse().ok()?;
+                    if record.event() != "dispatch"
+                        || record
+                            .fields
+                            .get("borrowed_critic")
+                            .is_none_or(|v| v != "true")
+                    {
+                        return None;
+                    }
+                    record
                         .fields
-                        .get("borrowed_critic")
-                        .is_none_or(|v| v != "true")
-                {
-                    return None;
-                }
-                record
-                    .fields
-                    .get("task")
-                    .filter(|task| is_valid_task_id(task))
-                    .cloned()
-            })
-            .collect()
+                        .get("task")
+                        .filter(|task| is_valid_task_id(task))
+                        .cloned()
+                })
+                .collect()
         })
         .unwrap_or_default()
 }

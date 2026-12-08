@@ -9,6 +9,74 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-08
+
+### Added
+
+- Config/engine: add optional `[docker] context = "<name>"` so read-only Docker
+  probes in `dockerreport` and `hostdisk` pass `--context <name>` as their
+  first arguments instead of falling back to the default Docker context. When
+  unset or empty, no `docker` process is spawned and probes report
+  `docker: not configured ([docker] context unset)`. Cached host reports in
+  `.multiverse/dockerreport-cache.json` require a matching `"context"` field and
+  miss (re-probing) when the field is absent or names a different context.
+
+### Fixed
+
+- CLI: the `dispatch --dry-run` preview of a command-routed seat now prints
+  the runner's own `launch.sh` line byte for byte (shell-aware quoting of
+  the account `command`, so `WRAPPER='a b' tool --flag 'x y'` previews as it
+  runs), shows the runner's `config error: invalid launch command` refusal
+  instead of READY for malformed quoting, and exits non-zero with the same
+  refusal failure as a real dispatch. The pane title now names the program
+  after a quoted assignment (`ENV='a b' tool` → `tool`).
+- CLI: `dispatch --dry-run` now names the pane after the seat command's
+  program (the same rule as a real launch), falling back to the harness
+  kind when the command is empty or whitespace-only.
+- Release: `scripts/release/export-fresh.sh` in `MV_EXPORT_VERIFY=remote` mode
+  now reuses a single fixed `<MV_EXPORT_VERIFY_DIR>/mv-export` workspace path
+  so the build host's shared Cargo build-dir reuses one tree instead of
+  orphaning a per-release tree, guarded by an atomic
+  `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` directory that refuses concurrent
+  exports without waiting and prints the exact `rmdir` command for stale locks.
+- State: open `routing.log.lock` inside verified project roots with an
+  existing-file `openat` followed by `O_CREAT | O_EXCL` and a bounded retry on
+  `EEXIST`, avoiding the macOS (XNU VFS) concurrent non-exclusive
+  `openat(..., O_CREAT)` race that surfaced a spurious `Io(NotFound)` to a
+  concurrent `activity reply` loser instead of `ActivityError::AskNotFound`.
+- Tests: scrub `MV_TEST_PLUGIN_REQUIRE_CLI`, `MV_GATE_*`, and other
+  orchestrator/shim environment variables from subprocess environments in
+  `scripts/ci/test_orchestrate.py`, so parent-shell variables (such as
+  `MV_TEST_PLUGIN_REQUIRE_CLI=1` or `MV_GATE_HOST_ROLE` in CI) do not leak
+  into remote-role check or env logs.
+- Worker mail to Home: moved only the hub project's mail files
+  (`routing.log`, `routing.log.lock`, `routing.log.index`,
+  `routing.log.index.fp`, and index temp files) into `<hub>/.multiverse/mail/`
+  via a single resolver in `mv-state`, with idempotent, crash-safe one-time
+  migration under the legacy lock and a `0400` empty tombstone at legacy
+  `routing.log` to prevent split brain. Retargeted Codex and Antigravity
+  sandbox grants to `<hub>/.multiverse/mail` only, with no write access on
+  `<hub>/.multiverse` itself for lanes from other projects.
+- Hub mail follow-up: reject forked legacy logs, propagate crash-recovery
+  errors, warn once when dispatch cannot migrate the live mail directory,
+  grant same-project hub mail access, cache config-derived hub detection,
+  and preserve Antigravity lane trust when its mail policy is malformed.
+- Upgrade operators: stop old Multiverse binaries and restart board watch,
+  sweep loops, and hub panes after installing. Old binaries show the empty
+  tombstone as a hub with no tasks or mail, and mixed versions no longer
+  share the hub project lock for start, scratch, or backlog. Sandboxed reads
+  can fall back to legacy history, but writes fail until a non-sandboxed
+  caller migrates the hub. See the configuration guide's hub-mail migration
+  steps.
+- `council`: seating and convene-time admission now limit each seat the
+  way dispatch does — the lower of `accounts limit` and
+  `[seats.<seat>] max_lanes`, bound further by the project's `seat_caps`
+  — so a seat at either limit is not seated. An own-queue project's
+  council is admitted against its own `max_lanes` (refusing with
+  `own queue <project> N/M`) instead of the fleet's `max_concurrent`. A
+  pinned project may still convene a cross-vendor council; its foreign
+  seats must also fit under `max_concurrent`.
+
 ## [0.1.33] - 2026-12-08
 
 ### Added
@@ -2993,6 +3061,7 @@ section for the exact, current boundary between the two.
   the new keys.
 
 [Unreleased]: https://github.com/BamBam4275/herdr-multiverse/compare/main...HEAD
+[0.1.34]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.34
 [0.1.33]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.33
 [0.1.32]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.32
 [0.1.31]: https://github.com/BamBam4275/herdr-multiverse/releases/tag/v0.1.31

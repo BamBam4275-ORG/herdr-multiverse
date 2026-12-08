@@ -107,6 +107,12 @@ pub trait DispatchStore {
     /// held — see the trait-level doc above for everything this must do
     /// before returning.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
+    /// Hub root resolved from this dispatch's already loaded configuration.
+    /// Stores without a configured hub grant no additional access. Never load
+    /// ambient configuration here; the adapter owns the dispatch's inputs.
+    fn hub_root(&self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
     /// Names of agents with no terminal outcome recorded yet, used as the
     /// starting "taken" set for [`unique_agent_name`](Self::unique_agent_name)
     /// so a freshly minted name can't collide with one still running.
@@ -678,6 +684,51 @@ fn quote_command_words(command: &str) -> Result<String, RunnerError> {
     Ok(quoted.join(" "))
 }
 
+#[cfg(test)]
+type CommandLaunchLineHook = fn(&str, &str, &[String]) -> Result<String, RunnerError>;
+
+#[cfg(test)]
+std::thread_local! {
+    static COMMAND_LAUNCH_LINE_HOOK: std::cell::Cell<Option<CommandLaunchLineHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Builds the command route's `launch.sh` line from an already-formatted
+/// `cd <cwd>` prefix so `start_agent_in_pane` builds `cd` once and reuses it
+/// for both `launch.sh` and the `pane run` sourcing line.
+fn command_launch_line_with_cd(
+    cd: &str,
+    command: &str,
+    native_args: &[String],
+) -> Result<String, RunnerError> {
+    #[cfg(test)]
+    if let Some(hook) = COMMAND_LAUNCH_LINE_HOOK.get() {
+        return hook(cd, command, native_args);
+    }
+    let command = quote_command_words(command)?;
+    let args = native_args
+        .iter()
+        .map(|s| quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!("{cd} && {command} {args}"))
+}
+
+/// The command route's full launch line — `cd`, the shell-quoted
+/// `command` words and every quoted native arg — byte-for-byte what
+/// `start_agent_in_pane` writes to the task's `launch.sh` (card
+/// `20261207-b-942d0e`). Public so the dispatch dry-run preview prints this
+/// exact line, and refuses malformed quoting with the same error, instead
+/// of re-deriving it.
+pub fn command_launch_line(
+    cwd: &Path,
+    command: &str,
+    native_args: &[String],
+) -> Result<String, RunnerError> {
+    let cd = format!("cd {}", quote(&cwd.to_string_lossy()));
+    command_launch_line_with_cd(&cd, command, native_args)
+}
+
 fn is_shell_identifier(name: &str) -> bool {
     !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
@@ -686,13 +737,24 @@ fn is_shell_identifier(name: &str) -> bool {
 
 /// Human-readable pane title: the running program (the first word of
 /// `launch.command` that isn't an env assignment, falling back to `kind`),
-/// alongside the agent/model/seat/role/task identifiers.
+/// alongside the agent/model/seat/role/task identifiers. Words are split by
+/// the same shell-aware `command_words` the launch line uses, so a quoted
+/// assignment value (`ENV='a b' tool`) is never mistaken for the program
+/// (card `20261207-b-942d0e`); an assignment is a word
+/// `quote_command_words` keeps as one, a shell-identifier `NAME=`.
 pub fn pane_label(launch: &PreparedLaunch) -> String {
     let program = launch
         .command
         .as_deref()
-        .and_then(|command| command.split_whitespace().find(|word| !word.contains('=')))
-        .unwrap_or(&launch.kind);
+        .and_then(|command| command_words(command).ok())
+        .and_then(|words| {
+            words.into_iter().find(|word| {
+                !word
+                    .split_once('=')
+                    .is_some_and(|(name, _)| is_shell_identifier(name))
+            })
+        })
+        .unwrap_or_else(|| launch.kind.clone());
     format!(
         "{} · {} · {} · {} · {} {}",
         launch.agent_name, program, launch.model, launch.seat, launch.role, launch.task_id
@@ -779,9 +841,16 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
     let Some(home) = home.filter(|home| home.is_absolute()) else {
         return;
     };
-    if let Err(error) =
-        agy_trust::ensure_trusted(&home, &launch.cwd, &launch.project_root, &launch.task_id)
-    {
+    let hub_root = resolve_dispatch_hub_root(store);
+    let hub_root = prepare_dispatch_hub_mail(store, hub_root);
+    if let Err(error) = agy_trust::ensure_trusted_with_warning(
+        &home,
+        &launch.cwd,
+        &launch.project_root,
+        &launch.task_id,
+        hub_root.as_deref(),
+        &mut |warning| store.warn(warning),
+    ) {
         store.warn(&format!(
             "could not pre-trust Antigravity lane {}: {error}; leaving any trust dialog for a human",
             launch.cwd.display()
@@ -812,7 +881,10 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
 /// the filesystem table cannot be built. The select and the profile
 /// therefore cannot diverge. A table that cannot be expressed (card
 /// `20261124-b-2498b4`) refuses the launch instead of running without it.
-fn apply_codex_worktree_permissions(launch: &mut PreparedLaunch) -> Result<(), RunnerError> {
+fn apply_codex_worktree_permissions(
+    store: &mut impl DispatchStore,
+    launch: &mut PreparedLaunch,
+) -> Result<(), RunnerError> {
     if launch.kind != "codex" {
         return Ok(());
     }
@@ -820,10 +892,13 @@ fn apply_codex_worktree_permissions(launch: &mut PreparedLaunch) -> Result<(), R
     launch
         .native_args
         .push(codex_worktree_permissions::CODEX_FLEET_PROFILE_EXTENDS.to_string());
+    let hub_root = resolve_dispatch_hub_root(store);
+    let hub_root = prepare_dispatch_hub_mail(store, hub_root);
     if let Some(permissions) = codex_worktree_permissions::codex_worktree_permissions(
         &launch.cwd,
         &launch.project_root,
         &launch.task_id,
+        hub_root.as_deref(),
     )
     .map_err(|e| RunnerError::Refused(e.to_string()))?
     {
@@ -831,6 +906,60 @@ fn apply_codex_worktree_permissions(launch: &mut PreparedLaunch) -> Result<(), R
         launch.native_args.push(permissions);
     }
     Ok(())
+}
+
+/// Resolve mail access from the same loaded config that selected the project.
+/// `mv-config` already supplies the pathless hub's default root.
+///
+/// # Errors
+///
+/// Returns an error if the configured hub is unresolved or cannot be canonicalized.
+pub fn configured_hub_root(config: &mv_config::load::Config) -> Result<Option<PathBuf>, String> {
+    let Some(project) = config.projects.get(mv_state::activity::HUB_PROJECT_NAME) else {
+        return Ok(None);
+    };
+    let root = project
+        .path
+        .value()
+        .ok_or_else(|| "hub project has no usable configured root".to_string())?;
+    Path::new(root)
+        .canonicalize()
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// An absent hub needs no grant or warning. Resolution failures use the same
+/// dispatch warning channel as other launch preparation failures.
+fn resolve_dispatch_hub_root(store: &mut impl DispatchStore) -> Option<PathBuf> {
+    match store.hub_root() {
+        Ok(root) => root,
+        Err(error) => {
+            store.warn(&format!(
+                "could not resolve hub mail root: {error}; granting no extra hub access"
+            ));
+            None
+        }
+    }
+}
+
+/// Prepare the hub's live mail directory before granting sandbox access,
+/// including when the lane belongs to the hub project itself.
+fn prepare_dispatch_hub_mail(
+    store: &mut impl DispatchStore,
+    hub_root: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let hub = hub_root?;
+    let mail = hub.join(".multiverse").join(mv_state::log::HUB_MAIL_SUBDIR);
+    let reason = match mv_state::log::prepare_hub_mail_dir(&hub) {
+        Ok(dir) if dir == mail => return Some(hub),
+        Ok(dir) => format!("the live log remains in {}", dir.display()),
+        Err(error) => error.to_string(),
+    };
+    store.warn(&format!(
+        "could not prepare hub mail directory {}: {reason}; granting no extra hub access; the lane will not be able to mail home until a non-sandboxed caller migrates the hub",
+        mail.display()
+    ));
+    None
 }
 
 #[derive(Debug)]
@@ -2765,7 +2894,7 @@ pub fn start_dispatch(
         ensure_codex_trust(&launch)?;
         ensure_grok_trust(&launch)?;
         ensure_agy_trust(store, &launch);
-        apply_codex_worktree_permissions(&mut launch)?;
+        apply_codex_worktree_permissions(store, &mut launch)?;
         match start_agent_in_pane(store, herdr, &launch, &pane, timing, &mut fleet) {
             Ok(()) => drop(fleet),
             Err(first) if is_never_started(&first) => {
@@ -2899,14 +3028,10 @@ fn start_agent_in_pane<S: DispatchStore>(
 ) -> Result<(), RunnerError> {
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
     if let Some(command) = &launch.command {
-        let command = quote_command_words(command)?;
-        let args = launch
-            .native_args
-            .iter()
-            .map(|s| quote(s))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = write_launch_script(launch, &format!("{cd} && {command} {args}"))?;
+        let script = write_launch_script(
+            launch,
+            &command_launch_line_with_cd(&cd, command, &launch.native_args)?,
+        )?;
         let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
         checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
         // Herdr has to *notice* the agent before it can be renamed; that
@@ -3678,6 +3803,7 @@ mod tests {
     }
     struct Store {
         launch: PreparedLaunch,
+        hub_root: Result<Option<PathBuf>, String>,
         locks: Arc<AtomicU8>,
         released: usize,
         setup_failed: bool,
@@ -3733,6 +3859,9 @@ mod tests {
             // Simulate the missing state adapter's worktree creation step.
             fs::create_dir_all(&self.launch.cwd)?;
             Ok(self.launch.clone())
+        }
+        fn hub_root(&self) -> Result<Option<PathBuf>, String> {
+            self.hub_root.clone()
         }
         fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
             Ok(self.taken.clone())
@@ -5012,6 +5141,7 @@ mod tests {
         };
         let store = Store {
             launch,
+            hub_root: Ok(None),
             locks: locks.clone(),
             released: 0,
             setup_failed: false,
@@ -5377,6 +5507,293 @@ mod tests {
         );
     }
 
+    fn hub_resolution_fixture() -> (Sandbox, Store, PathBuf) {
+        let (sandbox, mut store, _fake) = fixture();
+        let config = sandbox.0.join("hub-config.toml");
+        store.launch.cwd = store
+            .launch
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&store.launch.task_id);
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        store.launch.environment.extend([
+            ("MULTIVERSE_CONFIG".into(), config.to_string_lossy().into()),
+            (
+                "HOME".into(),
+                sandbox.0.join("home").to_string_lossy().into(),
+            ),
+        ]);
+        (sandbox, store, config)
+    }
+
+    // Revert note: restoring ambient config lookup adds the hub warning to
+    // the startup-failure fixture on a host with a populated HOME config.
+    #[test]
+    fn hub_default_fixture_dispatch_has_no_hub_warning() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    // Revert note: reloading launch.environment's MULTIVERSE_CONFIG reads
+    // this conflicting, unresolved hub and breaks the no-warning assertion.
+    #[test]
+    fn hub_resolution_without_a_configured_hub_is_none_without_warnings() {
+        let (sandbox, mut store, config) = hub_resolution_fixture();
+        let loaded = mv_config::load::load_config_str("[projects]\n", &config).unwrap();
+        assert_eq!(configured_hub_root(&loaded).unwrap(), None);
+        fs::write(
+            &config,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                sandbox.0.join("missing-hub").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        for config_present in [true, false] {
+            if !config_present {
+                store
+                    .launch
+                    .environment
+                    .retain(|(key, _)| key != "MULTIVERSE_CONFIG");
+            }
+            for kind in ["codex", "antigravity", "agy"] {
+                let mut launch = store.launch.clone();
+                launch.kind = kind.into();
+                ensure_agy_trust(&mut store, &launch);
+                apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+                assert!(store.warnings.is_empty(), "{kind}: {:?}", store.warnings);
+            }
+        }
+    }
+
+    // Revert note: ignoring the store's resolution error, reloading the
+    // empty config file, or warning twice fails the exact one-warning check.
+    #[test]
+    fn hub_resolution_of_an_unresolvable_configured_hub_warns_once() {
+        let (sandbox, mut store, config) = hub_resolution_fixture();
+        fs::write(&config, "[projects]\n").unwrap();
+        for content in [
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                sandbox.0.join("missing-hub").to_str().unwrap()
+            ),
+            "[projects.multiverse]\npath = \"<<PLACEHOLDER: hub root>>\"\n".into(),
+        ] {
+            let loaded = mv_config::load::load_config_str(&content, &config).unwrap();
+            store.hub_root = configured_hub_root(&loaded);
+            assert!(store.hub_root.is_err());
+            for kind in ["codex", "antigravity", "agy"] {
+                store.warnings.clear();
+                let mut launch = store.launch.clone();
+                launch.kind = kind.into();
+                ensure_agy_trust(&mut store, &launch);
+                apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+                assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+                assert!(store.warnings[0].starts_with("could not resolve hub mail root: "));
+                assert!(store.warnings[0].ends_with("; granting no extra hub access"));
+            }
+        }
+    }
+
+    // Revert note: ignoring the supplied root (or rereading the conflicting
+    // config on disk) drops the Codex mail grant and Antigravity allow rule.
+    #[test]
+    fn hub_root_from_loaded_dispatch_config_gets_mail_grants() {
+        let (sandbox, mut store, config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        fs::create_dir(&hub).unwrap();
+        let hub = hub.canonicalize().unwrap();
+        let loaded = mv_config::load::load_config_str(
+            &format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                hub.to_str().unwrap()
+            ),
+            &config,
+        )
+        .unwrap();
+        fs::write(&config, "[projects]\n").unwrap();
+        store.hub_root = configured_hub_root(&loaded);
+        assert_eq!(store.hub_root, Ok(Some(hub.clone())));
+        let mail = hub.join(".multiverse/mail");
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        let mut launch = store.launch.clone();
+        apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+        let table = launch
+            .native_args
+            .iter()
+            .find(|arg| arg.starts_with("permissions.fleet.filesystem="))
+            .expect("Codex filesystem table");
+        assert!(
+            table.contains(&format!("\"{}\"=\"write\"", mail.display())),
+            "{table}"
+        );
+        assert!(
+            !table.contains(&format!(
+                "\"{}\"=\"write\"",
+                hub.join(".multiverse").display()
+            )),
+            "{table}"
+        );
+        assert!(
+            mail.is_dir(),
+            "the host must prepare the narrow mail directory"
+        );
+        for kind in ["antigravity", "agy"] {
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            let rule = Value::String(format!("write_file({})", mail.display()));
+            assert!(doc["permissions"]["allow"]
+                .as_array()
+                .unwrap()
+                .contains(&rule));
+        }
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        fs::remove_dir_all(&hub).unwrap();
+        assert!(configured_hub_root(&loaded).is_err());
+    }
+
+    // Revert note: granting mail/ after a permission-denied legacy fallback drops this warning and emits an inactive mail grant.
+    #[test]
+    fn legacy_hub_migration_fallback_warns_once_and_grants_no_mail_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        let state = hub.join(".multiverse");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("routing.log"), b"legacy\n").unwrap();
+        let lock = state.join("routing.log.lock");
+        fs::write(&lock, b"").unwrap();
+        store.hub_root = Ok(Some(hub.canonicalize().unwrap()));
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        for kind in ["codex", "antigravity", "agy"] {
+            fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+            store.warnings.clear();
+            let mut launch = store.launch.clone();
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            let result = apply_codex_worktree_permissions(&mut store, &mut launch);
+            fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+            result.unwrap();
+            assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+            assert!(store.warnings[0].contains("the live log remains in"));
+            assert!(store.warnings[0].contains("granting no extra hub access"));
+            assert!(store.warnings[0]
+                .contains("will not be able to mail home until a non-sandboxed caller migrates"));
+            assert!(!state.join("mail").exists());
+            assert!(!launch
+                .native_args
+                .iter()
+                .any(|arg| arg.contains("/mail\"=\"write\"")));
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
+        }
+    }
+
+    // Revert note: bypassing preparation failures at either dispatch caller emits a mail grant or loses the warning.
+    #[test]
+    fn forked_hub_dispatch_warns_once_and_grants_no_mail_access() {
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        let mail = hub.join(".multiverse/mail");
+        fs::create_dir_all(&mail).unwrap();
+        fs::write(mail.join("routing.log"), b"migrated\n").unwrap();
+        fs::write(hub.join(".multiverse/routing.log"), b"fork\n").unwrap();
+        store.hub_root = Ok(Some(hub.canonicalize().unwrap()));
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        for kind in ["codex", "antigravity", "agy"] {
+            store.warnings.clear();
+            let mut launch = store.launch.clone();
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+            assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+            assert!(store.warnings[0].contains("forked hub routing logs"));
+            assert!(!launch
+                .native_args
+                .iter()
+                .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", mail.display()))));
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
+        }
+    }
+
+    // Revert note: skipping hub == project leaves its legacy log unmigrated and drops mail access for writer/reader Codex and Agy lanes.
+    #[test]
+    fn dispatch_into_hub_project_migrates_before_granting_mail() {
+        for kind in ["codex", "antigravity", "agy"] {
+            for reader in [false, true] {
+                if reader && kind != "codex" {
+                    continue;
+                }
+                let (sandbox, mut store, _config) = hub_resolution_fixture();
+                let root = store.launch.project_root.canonicalize().unwrap();
+                fs::write(root.join(".multiverse/routing.log"), b"legacy\n").unwrap();
+                store.hub_root = Ok(Some(root.clone()));
+                let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+                let mut launch = store.launch.clone();
+                launch.kind = kind.into();
+                if reader {
+                    launch.cwd = root.clone();
+                }
+                ensure_agy_trust(&mut store, &launch);
+                apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+                let mail = root.join(".multiverse/mail");
+                assert_eq!(fs::read(mail.join("routing.log")).unwrap(), b"legacy\n");
+                assert!(fs::read(root.join(".multiverse/routing.log"))
+                    .unwrap()
+                    .is_empty());
+                if kind == "codex" {
+                    assert!(launch
+                        .native_args
+                        .iter()
+                        .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", mail.display()))));
+                } else {
+                    let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+                    assert_eq!(
+                        doc["permissions"]["allow"],
+                        json!([format!("write_file({})", mail.display())])
+                    );
+                }
+                assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+            }
+        }
+    }
+
+    // Revert note: discarding the malformed-policy warning or aborting the trust update breaks the dispatch warning/trust assertions.
+    #[test]
+    fn agy_malformed_hub_policy_warns_through_dispatch_and_keeps_lane_trust() {
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        fs::create_dir(&hub).unwrap();
+        store.hub_root = Ok(Some(hub.canonicalize().unwrap()));
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        fs::write(
+            &settings,
+            serde_json::to_vec(
+                &json!({"trustedWorkspaces": [root], "permissions": {"allow": false}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut launch = store.launch.clone();
+        launch.kind = "agy".into();
+        ensure_agy_trust(&mut store, &launch);
+        let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert!(doc["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(launch.cwd.canonicalize().unwrap())));
+        assert_eq!(doc["permissions"], json!({"allow": false}));
+        assert_eq!(store.warnings.len(), 1);
+        assert!(store.warnings[0].contains("malformed permissions/allow/ask/deny"));
+    }
+
     /// Card `20261122-b-a8b112`: `native_args` always selects
     /// `default_permissions="fleet"`, but the filesystem table is `None`
     /// when `cwd` does not exist. Codex refuses an undefined profile, so
@@ -5384,7 +5801,7 @@ mod tests {
     /// the None branch to a no-op fails this test.
     #[test]
     fn a_missing_codex_cwd_still_defines_the_fleet_profile_native_args_selects() {
-        let sandbox = Sandbox::new();
+        let (sandbox, mut store, _fake) = fixture();
         let missing = sandbox.0.join("not-created-yet");
         let mut launch = PreparedLaunch {
             project_root: sandbox.0.clone(),
@@ -5405,7 +5822,7 @@ mod tests {
             !missing.exists(),
             "this test is the None path: cwd must not exist"
         );
-        apply_codex_worktree_permissions(&mut launch).unwrap();
+        apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
 
         let selected = launch
             .native_args
@@ -6234,6 +6651,134 @@ mod tests {
         );
         assert_eq!(fake.called("pane", "run").len(), 1);
         assert!(fake.called("agent", "start").is_empty());
+    }
+
+    /// Card `20261207-b-942d0e`: the public helper the dispatch preview
+    /// prints is byte-for-byte the line the runner writes to `launch.sh`
+    /// for a quoted wrapper, and refuses malformed quoting with the same
+    /// error the runner's dispatch does.
+    #[test]
+    fn command_launch_line_is_the_launch_script_line_byte_for_byte() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let command = "WRAPPER='a b' tool --flag 'x y'";
+        store.launch.kind = "claude".into();
+        store.launch.command = Some(command.into());
+        store.launch.native_args = vec!["--native".into(), "three words".into()];
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        let line =
+            command_launch_line(&task.launch.cwd, command, &task.launch.native_args).unwrap();
+        assert_eq!(script, format!("{line}\n"));
+        assert!(
+            line.ends_with(" && WRAPPER='a b' 'tool' '--flag' 'x y' '--native' 'three words'"),
+            "{line}"
+        );
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("wrapper 'two words".into());
+        let refused = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        let previewed =
+            command_launch_line(&store.launch.cwd, "wrapper 'two words", &[]).unwrap_err();
+        assert_eq!(
+            previewed.to_string(),
+            "config error: invalid launch command: unbalanced single quote"
+        );
+        assert!(
+            refused.to_string().starts_with(&previewed.to_string()),
+            "{refused}"
+        );
+    }
+
+    /// Card `20261207-b-942d0e`: the pane title names the program after a
+    /// quoted assignment, not a fragment of the assignment's value, and a
+    /// malformed command falls back to `kind`.
+    #[test]
+    fn pane_label_names_the_program_after_a_quoted_assignment() {
+        let (_sandbox, mut store, _fake) = fixture();
+        store.launch.kind = "claude".into();
+        for command in ["ENV='a b' tool", "A=1 B=\"x y\" tool --k=v", "tool"] {
+            store.launch.command = Some(command.into());
+            let label = pane_label(&store.launch);
+            assert!(label.contains(" · tool · "), "{command:?} -> {label}");
+        }
+        store.launch.command = Some("ENV='a b tool".into());
+        assert!(pane_label(&store.launch).contains(" · claude · "));
+    }
+
+    /// Card `20261207-b-942d0e`: proves `start_agent_in_pane` and
+    /// `command_launch_line` share one launch-line builder rather than
+    /// duplicating quoting logic that merely happens to agree.
+    // Revert-mutation: inline quote_command_words + native_args in start_agent_in_pane (or duplicate it in command_launch_line) and launch.sh misses the distinctive sentinel returned by command_launch_line.
+    #[test]
+    fn start_agent_in_pane_routes_launch_sh_through_command_launch_line() {
+        struct HookGuard(Option<CommandLaunchLineHook>);
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                COMMAND_LAUNCH_LINE_HOOK.set(self.0);
+            }
+        }
+        fn distinctive_line(
+            cd: &str,
+            command: &str,
+            native_args: &[String],
+        ) -> Result<String, RunnerError> {
+            Ok(format!(
+                "{cd} && SENTINEL_SINGLE_SOURCE {command} [{}]",
+                native_args.join("|")
+            ))
+        }
+
+        let _guard = HookGuard(
+            COMMAND_LAUNCH_LINE_HOOK.replace(Some(distinctive_line as CommandLaunchLineHook)),
+        );
+        let (_sandbox, mut store, mut fake) = fixture();
+        let command = "WRAPPER='a b' tool --flag 'x y'";
+        store.launch.kind = "claude".into();
+        store.launch.command = Some(command.into());
+        store.launch.native_args = vec!["--native".into(), "three words".into()];
+        fake.command_route = true;
+
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let expected =
+            command_launch_line(&task.launch.cwd, command, &task.launch.native_args).unwrap();
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert!(expected.contains("SENTINEL_SINGLE_SOURCE"), "{expected}");
+        assert_eq!(script, format!("{expected}\n"));
+    }
+
+    /// Card `20261207-b-942d0e`: a quoted program path containing spaces
+    /// renders as the unquoted path in the pane title, not a whitespace split.
+    // Revert-mutation: revert pane_label from command_words to split_whitespace and "'/opt/my tool/bin' --x" labels as "'/opt/my" instead of "/opt/my tool/bin".
+    #[test]
+    fn pane_label_unquotes_a_quoted_program_path() {
+        let (_sandbox, mut store, _fake) = fixture();
+        store.launch.kind = "claude".into();
+        for command in [
+            "'/opt/my tool/bin' --x",
+            "ENV='a b' '/opt/my tool/bin' --x",
+            "\"/opt/my tool/bin\" --x",
+        ] {
+            store.launch.command = Some(command.into());
+            let label = pane_label(&store.launch);
+            assert!(
+                label.contains(" · /opt/my tool/bin · "),
+                "{command:?} -> {label}"
+            );
+        }
+    }
+
+    /// Card `20261207-b-942d0e`: empty or whitespace-only commands (and
+    /// assignment-only commands with no program word) fall back to `kind`.
+    // Revert-mutation: drop the launch.kind fallback in pane_label (e.g. default to "") and empty/whitespace-only commands no longer label as "claude".
+    #[test]
+    fn pane_label_falls_back_to_kind_for_empty_or_whitespace_only_commands() {
+        let (_sandbox, mut store, _fake) = fixture();
+        store.launch.kind = "claude".into();
+        for command in ["", "   ", "\t\n  ", "ENV='a b'"] {
+            store.launch.command = Some(command.into());
+            let label = pane_label(&store.launch);
+            assert!(label.contains(" · claude · "), "{command:?} -> {label}");
+        }
     }
 
     #[test]

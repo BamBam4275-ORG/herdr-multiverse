@@ -186,15 +186,19 @@ pub fn report_with(
         }
     }
     if report.level == Some(Level::Critical) {
-        if let Some(text) = probe("docker", &["system", "df"]) {
-            if let Some(line) = text
-                .lines()
-                .find(|line| line.trim().to_ascii_lowercase().starts_with("build cache"))
-            {
-                if let Some(reclaimable) = line.split_whitespace().last() {
-                    report.lines.push(format!(
-                        "disk: docker Build Cache reclaimable {reclaimable}"
-                    ));
+        if let Some(docker_context) =
+            dockerreport::normalized_context(config.docker.context.as_deref())
+        {
+            if let Some(text) = probe("docker", &["--context", docker_context, "system", "df"]) {
+                if let Some(line) = text
+                    .lines()
+                    .find(|line| line.trim().to_ascii_lowercase().starts_with("build cache"))
+                {
+                    if let Some(reclaimable) = line.split_whitespace().last() {
+                        report.lines.push(format!(
+                            "disk: docker Build Cache reclaimable {reclaimable}"
+                        ));
+                    }
                 }
             }
         }
@@ -1163,8 +1167,10 @@ mod tests {
 
     #[test]
     fn critical_scan_uses_one_minimum_reading_and_python_reclaim_wording() {
+        // Revert-mutation: drop --context <name> from hostdisk's critical docker system df probe or any dockerreport probe -> prefix assertion fails.
         let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
+        let mut config = config(dir.path());
+        config.docker.context = Some("build-host".into());
         let tmp = dir.path().join("tmp");
         std::fs::create_dir_all(tmp.join("b")).unwrap();
         std::fs::create_dir_all(tmp.join("a")).unwrap();
@@ -1182,11 +1188,13 @@ mod tests {
                     args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
                 ));
                 Some(match (program, args) {
-                    ("docker", ["system", "df"]) => "Build Cache 10 0 4GB 3GB (75%)\n".into(),
-                    ("docker", ["system", "df", ..]) => {
+                    ("docker", ["--context", "build-host", "system", "df"]) => {
+                        "Build Cache 10 0 4GB 3GB (75%)\n".into()
+                    }
+                    ("docker", ["--context", "build-host", "system", "df", ..]) => {
                         "{\"Type\":\"Images\",\"Reclaimable\":\"4GB (50%)\"}".into()
                     }
-                    ("docker", _) => String::new(),
+                    ("docker", ["--context", "build-host", ..]) => String::new(),
                     ("df", _) if args[1].ends_with("demo") => {
                         df(12).replace("/dev/fake", "/dev/other")
                     }
@@ -1196,7 +1204,14 @@ mod tests {
                 })
             },
         );
-        assert_eq!(calls.iter().filter(|(p, _)| p == "docker").count(), 5);
+        let docker_calls: Vec<_> = calls.iter().filter(|(p, _)| p == "docker").collect();
+        assert_eq!(docker_calls.len(), 5);
+        assert!(
+            docker_calls.iter().all(|(_, args)| {
+                args.len() >= 2 && args[0] == "--context" && args[1] == "build-host"
+            }),
+            "every docker probe must begin with --context build-host: {docker_calls:?}"
+        );
         assert_eq!(calls.iter().filter(|(p, _)| p == "df").count(), 2);
         assert_eq!(calls.iter().filter(|(p, _)| p == "du").count(), 3);
         assert_eq!(
@@ -1211,6 +1226,44 @@ mod tests {
             ]
         );
         assert!(!dir.path().join("hub/.multiverse").exists());
+    }
+
+    #[test]
+    fn critical_scan_with_unset_docker_context_spawns_no_docker_and_reports_not_configured() {
+        // Revert-mutation: move the unset-context guard after the docker probe in report_with or report_for_sweep_with -> probe panics and test fails.
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        assert_eq!(config.docker.context, None);
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut calls = Vec::new();
+        let report = sweep_report_with(
+            &config,
+            false,
+            OffsetDateTime::UNIX_EPOCH,
+            dir.path(),
+            &tmp,
+            &mut |program, args| {
+                if program == "docker" {
+                    panic!("unset [docker] context must never invoke docker: {args:?}");
+                }
+                calls.push(program.to_owned());
+                Some(match (program, args) {
+                    ("df", _) => df(10),
+                    ("du", ["-sh", _]) => "1.5G cache\n".into(),
+                    _ => panic!("unexpected probe {program} {args:?}"),
+                })
+            },
+        );
+        assert!(calls.iter().all(|program| program != "docker"));
+        assert_eq!(
+            report,
+            vec![
+                dockerreport::NOT_CONFIGURED_LINE.to_owned(),
+                "disk: 10 GB free (10%) CRITICAL".into(),
+                "disk: ~/Library/Caches/go-build 1.5G".into(),
+            ]
+        );
     }
 
     #[test]

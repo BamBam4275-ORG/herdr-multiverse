@@ -2150,6 +2150,7 @@ fn activity_reply_resolves_a_hub_sent_ask_via_project_hash_seq() {
         diagnostic.contains("sandbox#1"),
         "refusal must suggest the holder's qualifier: {diagnostic}"
     );
+    assert!(!hub.join(".multiverse/mail/routing.log").exists());
     assert!(!hub.join(".multiverse/routing.log").exists());
 
     let qualified = sandbox.cli_in(&hub, &["activity", "reply", "sandbox#1", "seat-a"]);
@@ -2160,7 +2161,7 @@ fn activity_reply_resolves_a_hub_sent_ask_via_project_hash_seq() {
          stdout must say so: {:?}",
         stdout(&qualified)
     );
-    let hub_log = fs::read_to_string(hub.join(".multiverse/routing.log")).unwrap();
+    let hub_log = fs::read_to_string(hub.join(".multiverse/mail/routing.log")).unwrap();
     assert!(
         hub_log.contains("from=sandbox") && hub_log.contains("seat-a"),
         "the reply must land where the asker (the hub) reads it: {hub_log}"
@@ -2344,7 +2345,7 @@ fn activity_reply_resolves_a_recipients_bare_or_sender_qualified_seq() {
         );
 
         // The answer lands where the asker (the hub) reads it...
-        let hub_log = fs::read_to_string(hub.join(".multiverse/routing.log")).unwrap();
+        let hub_log = fs::read_to_string(hub.join(".multiverse/mail/routing.log")).unwrap();
         assert!(
             hub_log.contains("from=sandbox") && hub_log.contains("seat-a"),
             "reply {raw_seq:?}: {hub_log}"
@@ -2404,7 +2405,8 @@ fn activity_reply_refuses_sender_hash_seq_for_a_project_the_ask_never_reached() 
         "nothing must be written into the uninvolved caller's own log"
     );
     assert!(
-        !hub.join(".multiverse/routing.log").exists(),
+        !hub.join(".multiverse/mail/routing.log").exists()
+            && !hub.join(".multiverse/routing.log").exists(),
         "nothing must be written into the asker's log"
     );
     let holder_log = fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap();
@@ -2602,7 +2604,7 @@ fn activity_broadcast_ask_reaches_every_recipient_as_its_own_open_ask() {
         "{:?}",
         stdout(&reply)
     );
-    let hub_log = fs::read_to_string(hub.join(".multiverse/routing.log")).unwrap();
+    let hub_log = fs::read_to_string(hub.join(".multiverse/mail/routing.log")).unwrap();
     assert!(
         hub_log.contains("from=sandbox")
             && hub_log.contains("re=1")

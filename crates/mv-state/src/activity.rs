@@ -752,18 +752,19 @@ fn classify_close(env: &RawEnvelope) -> Result<Option<CloseRecord>, ActivityErro
     }))
 }
 
-/// A single project's `.multiverse/routing.log`: the append-under-lock
+/// A single project's `routing.log` (`.multiverse/routing.log`, or
+/// `.multiverse/mail/routing.log` for the hub): the append-under-lock
 /// primitive this file uses until `log.rs` (L7) lands. One project, one
 /// file, one sibling `.lock`.
 pub struct ProjectLog {
     project: String,
     aliases: Vec<String>,
     root: PathBuf,
+    is_hub: bool,
     /// `(dev, ino)` of `root` when this handle was opened, if it existed —
     /// see [`Self::with_lock`]'s moved-root check.
     root_identity: Option<(u64, u64)>,
     log_path: PathBuf,
-    lock_path: PathBuf,
 }
 
 #[cfg(unix)]
@@ -787,13 +788,110 @@ fn moved_root_error(root: &Path) -> io::Error {
     )
 }
 
-/// Open `<root>/.multiverse/routing.log.lock` relative to an opened,
+#[cfg(all(unix, test))]
+type LockOpenAtResult = Result<std::os::fd::OwnedFd, rustix::io::Errno>;
+
+#[cfg(all(unix, test))]
+type LockOpenAtHook = Box<
+    dyn FnMut(
+        &std::os::fd::OwnedFd,
+        &str,
+        rustix::fs::OFlags,
+        rustix::fs::Mode,
+    ) -> Option<LockOpenAtResult>,
+>;
+
+#[cfg(all(unix, test))]
+thread_local! {
+    static LOCK_OPENAT_HOOK: std::cell::RefCell<Option<LockOpenAtHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn lock_openat(
+    dirfd: &std::os::fd::OwnedFd,
+    name: &str,
+    flags: rustix::fs::OFlags,
+    mode: rustix::fs::Mode,
+) -> Result<std::os::fd::OwnedFd, rustix::io::Errno> {
+    #[cfg(test)]
+    {
+        let hook = LOCK_OPENAT_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            let override_result = hook(dirfd, name, flags, mode);
+            LOCK_OPENAT_HOOK.with(|slot| {
+                let mut current = slot.borrow_mut();
+                if current.is_none() {
+                    *current = Some(hook);
+                }
+            });
+            if let Some(result) = override_result {
+                return result;
+            }
+        }
+    }
+    rustix::fs::openat(dirfd, name, flags, mode)
+}
+
+/// Open or create `name` inside an already-verified `.multiverse/` directory
+/// descriptor without calling `openat(..., O_CREAT)` without `O_EXCL`.
+///
+/// On macOS (XNU VFS), concurrent `openat(dirfd, name, O_CREAT | ...)` calls
+/// without `O_EXCL` for a lock file that does not yet exist can hit a kernel
+/// VFS race where the losing creator gets a spurious `ENOENT` instead of
+/// opening the file the winner just created. Opening the existing file first,
+/// falling back to `O_CREAT | O_EXCL` on `ENOENT`, and retrying the
+/// existing-file open on `EEXIST` avoids XNU's non-exclusive `O_CREAT` path
+/// while preserving `O_NOFOLLOW` symlink refusal and propagating genuine
+/// `ENOENT` failures (such as a removed directory) immediately.
+#[cfg(unix)]
+fn open_or_create_lock_at(
+    state_dir_fd: &std::os::fd::OwnedFd,
+    name: &str,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+
+    let open_flags = OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let create_flags = open_flags | OFlags::CREATE | OFlags::EXCL;
+    let mode = Mode::from_raw_mode(0o600);
+
+    // Bounded so an external actor repeatedly unlinking the lock file cannot
+    // spin forever; ordinary concurrent creation settles in a single retry.
+    const MAX_ATTEMPTS: usize = 8;
+    let mut attempts = 0;
+    loop {
+        match lock_openat(state_dir_fd, name, open_flags, Mode::empty()) {
+            Ok(fd) => return Ok(fd),
+            Err(rustix::io::Errno::NOENT) => {
+                match lock_openat(state_dir_fd, name, create_flags, mode) {
+                    Ok(fd) => return Ok(fd),
+                    Err(rustix::io::Errno::EXIST) if attempts + 1 < MAX_ATTEMPTS => {
+                        attempts += 1;
+                    }
+                    Err(errno) => return Err(io::Error::from(errno)),
+                }
+            }
+            Err(errno) => return Err(io::Error::from(errno)),
+        }
+    }
+}
+
+/// Open `<root>/.multiverse/[mail/]routing.log.lock` relative to an opened,
 /// `(dev, ino)`-verified descriptor for `root` — never calling
 /// `create_dir_all` on `root` itself. If `root` was moved away or replaced
 /// by a different directory inode, this refuses immediately with
 /// `NotFound` without recreating `root` (or touching the replacement).
+///
+/// When `use_mail_subdir` is true (the hub's `.multiverse/mail/` layout),
+/// the `0700` `fchmod` applies only to `mail/` — never to `.multiverse`, so
+/// a sandboxed worker lane with write access only on `mail/` never needs
+/// directory-level write permission on the hub's `.multiverse`.
 #[cfg(unix)]
-fn open_lock_file_in_verified_root(root: &Path, expected: (u64, u64)) -> io::Result<File> {
+fn open_lock_file_in_verified_root(
+    root: &Path,
+    expected: (u64, u64),
+    use_mail_subdir: bool,
+) -> io::Result<File> {
     use rustix::fs::{fchmod, mkdirat, open, openat, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
 
@@ -836,22 +934,48 @@ fn open_lock_file_in_verified_root(root: &Path, expected: (u64, u64)) -> io::Res
         }
         Err(errno) => return Err(io::Error::from(errno)),
     };
-    let _ = fchmod(&state_dir_fd, Mode::from_raw_mode(0o700));
 
-    let lock_fd = openat(
-        &state_dir_fd,
-        "routing.log.lock",
-        OFlags::CREATE | OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(io::Error::from)?;
+    let lock_dir_fd = if use_mail_subdir {
+        match openat(
+            &state_dir_fd,
+            crate::log::HUB_MAIL_SUBDIR,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                match mkdirat(
+                    &state_dir_fd,
+                    crate::log::HUB_MAIL_SUBDIR,
+                    Mode::from_raw_mode(0o700),
+                ) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(errno) => return Err(io::Error::from(errno)),
+                }
+                openat(
+                    &state_dir_fd,
+                    crate::log::HUB_MAIL_SUBDIR,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)?
+            }
+            Err(errno) => return Err(io::Error::from(errno)),
+        }
+    } else {
+        state_dir_fd
+    };
+    let _ = fchmod(&lock_dir_fd, Mode::from_raw_mode(0o700));
+
+    let lock_fd = open_or_create_lock_at(&lock_dir_fd, crate::log::ROUTING_LOG_LOCK_FILENAME)?;
     let _ = fchmod(&lock_fd, Mode::from_raw_mode(0o600));
     Ok(File::from(lock_fd))
 }
 
 impl ProjectLog {
-    /// `project_root/.multiverse/routing.log` (`accounts.py:2367`,
-    /// `routing_log_path`, cited by `.multiverse/input/spec-mail.md`).
+    /// `project_root/.multiverse/routing.log` (or `.multiverse/mail/routing.log`
+    /// for the hub project) (`accounts.py:2367`, `routing_log_path`, cited by
+    /// `.multiverse/input/spec-mail.md`).
     pub fn open(project: impl Into<String>, project_root: &Path) -> Self {
         Self::open_with_aliases(project, &[], project_root)
     }
@@ -864,14 +988,25 @@ impl ProjectLog {
         aliases: &[String],
         project_root: &Path,
     ) -> Self {
-        let state_dir = project_root.join(".multiverse");
+        let project = project.into();
+        let is_hub = project == HUB_PROJECT_NAME
+            || (project.is_empty() && crate::log::is_hub_root(project_root));
+        let mail_dir = crate::log::mail_dir(project_root, is_hub).unwrap_or_else(|_| {
+            if is_hub {
+                project_root
+                    .join(".multiverse")
+                    .join(crate::log::HUB_MAIL_SUBDIR)
+            } else {
+                project_root.join(".multiverse")
+            }
+        });
         Self {
-            project: project.into(),
+            project,
             aliases: aliases.to_vec(),
             root: project_root.to_path_buf(),
+            is_hub,
             root_identity: dir_identity(project_root),
-            log_path: state_dir.join("routing.log"),
-            lock_path: state_dir.join("routing.log.lock"),
+            log_path: mail_dir.join(crate::log::ROUTING_LOG_FILENAME),
         }
     }
 
@@ -901,8 +1036,15 @@ impl ProjectLog {
         &self.log_path
     }
 
+    fn resolved_mail_dir(&self) -> io::Result<PathBuf> {
+        crate::log::mail_dir(&self.root, self.is_hub)
+    }
+
     fn read_raw(&self) -> io::Result<String> {
-        match fs::read_to_string(&self.log_path) {
+        let log_path = self
+            .resolved_mail_dir()?
+            .join(crate::log::ROUTING_LOG_FILENAME);
+        match fs::read_to_string(&log_path) {
             Ok(text) => Ok(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
             Err(e) => Err(e),
@@ -965,6 +1107,15 @@ impl ProjectLog {
             }
             mv_core::lock::LockError::Io(error) => error,
         };
+        let mail_dir = if self.is_hub {
+            crate::log::migrate_hub_mail(&self.root)?
+        } else {
+            crate::log::mail_dir(&self.root, false)?
+        };
+        let lock_path = mail_dir.join(crate::log::ROUTING_LOG_LOCK_FILENAME);
+        #[cfg(unix)]
+        let use_mail_subdir = self.is_hub
+            && mail_dir.file_name() == Some(std::ffi::OsStr::new(crate::log::HUB_MAIL_SUBDIR));
         // `projects rename --path` moves a project root while holding this
         // lock. When this handle saw an existing root at `open` time, open
         // `routing.log.lock` via an identity-verified descriptor for `root`
@@ -975,17 +1126,17 @@ impl ProjectLog {
         #[cfg(unix)]
         let _lock = match self.root_identity {
             Some(expected) => {
-                mv_core::lock::acquire_with(&self.lock_path, "activity", LOCK_TIMEOUT, || {
-                    open_lock_file_in_verified_root(&self.root, expected)
+                mv_core::lock::acquire_with(&lock_path, "activity", LOCK_TIMEOUT, || {
+                    open_lock_file_in_verified_root(&self.root, expected, use_mail_subdir)
                 })
                 .map_err(map_lock_err)?
             }
-            None => mv_core::lock::acquire(&self.lock_path, "activity", LOCK_TIMEOUT)
+            None => mv_core::lock::acquire(&lock_path, "activity", LOCK_TIMEOUT)
                 .map_err(map_lock_err)?,
         };
         #[cfg(not(unix))]
-        let _lock = mv_core::lock::acquire(&self.lock_path, "activity", LOCK_TIMEOUT)
-            .map_err(map_lock_err)?;
+        let _lock =
+            mv_core::lock::acquire(&lock_path, "activity", LOCK_TIMEOUT).map_err(map_lock_err)?;
         if let Some(expected) = self.root_identity {
             if dir_identity(&self.root) != Some(expected) {
                 return Err(ActivityError::Io(moved_root_error(&self.root)));
@@ -995,20 +1146,21 @@ impl ProjectLog {
     }
 
     /// Append `line` + `\n` durably: open append-only, write, fsync file,
-    /// fsync the `.multiverse/` dir on first creation
+    /// fsync the mail directory on first creation
     /// (`accounts._append`, `accounts.py:3769-3833`).
     fn append_line(&self, line: &str) -> io::Result<()> {
-        let dir = self.log_path.parent().expect("log path has a parent");
+        let dir = self.resolved_mail_dir()?;
+        let log_path = dir.join(crate::log::ROUTING_LOG_FILENAME);
         let dir_existed = dir.exists();
         // Corrected unconditionally, matching Python's "again before
         // append" (`accounts.py:3804-3807`) — this must not be skipped
         // just because `with_lock`'s own lock-file open already created
         // the directory first.
         #[cfg(unix)]
-        support::ensure_dir_mode(dir, 0o700)?;
+        support::ensure_dir_mode(&dir, 0o700)?;
         #[cfg(not(unix))]
-        fs::create_dir_all(dir)?;
-        let log_existed = self.log_path.exists();
+        fs::create_dir_all(&dir)?;
+        let log_existed = log_path.exists();
         #[cfg(unix)]
         let mut file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1016,13 +1168,13 @@ impl ProjectLog {
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .open(&self.log_path)?
+                .open(&log_path)?
         };
         #[cfg(not(unix))]
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.log_path)?;
+            .open(&log_path)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
         #[cfg(unix)]
@@ -1034,7 +1186,7 @@ impl ProjectLog {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         if !dir_existed || !log_existed {
-            if let Ok(dir_file) = File::open(dir) {
+            if let Ok(dir_file) = File::open(&dir) {
                 let _ = dir_file.sync_all();
             }
         }
@@ -2395,7 +2547,11 @@ mod tests {
     fn activity_lock_reenters_the_shared_project_lock() {
         let dir = tempfile::tempdir().unwrap();
         let log = ProjectLog::open("demo", dir.path());
-        let _held = mv_core::lock::acquire_default(&log.lock_path, "test").unwrap();
+        let lock_path = log
+            .resolved_mail_dir()
+            .unwrap()
+            .join(crate::log::ROUTING_LOG_LOCK_FILENAME);
+        let _held = mv_core::lock::acquire_default(&lock_path, "test").unwrap();
         log.with_lock(|| -> io::Result<()> { Ok(()) }).unwrap();
     }
 
@@ -4234,5 +4390,267 @@ mod tests {
             "old root must remain absent after waiting writer wakes"
         );
         assert!(!new_root.join(".multiverse/routing.log").exists());
+    }
+
+    #[cfg(unix)]
+    struct LockOpenAtHookGuard;
+
+    #[cfg(unix)]
+    impl LockOpenAtHookGuard {
+        fn install(hook: LockOpenAtHook) -> Self {
+            LOCK_OPENAT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(hook);
+            });
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LockOpenAtHookGuard {
+        fn drop(&mut self) {
+            LOCK_OPENAT_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    /// Card `20261208-b-a7bf2b`: deterministic reproducer for the macOS CI
+    /// failure in `concurrent_replies_to_the_same_ask_land_exactly_one_answer_and_close`.
+    ///
+    /// When two threads reply to the same ask while the asker's `.multiverse/`
+    /// has not been created yet, both race into `open_lock_file_in_verified_root`
+    /// to create `asker/.multiverse/routing.log.lock`. On macOS (XNU VFS), a
+    /// non-exclusive `openat(dirfd, "routing.log.lock", O_CREAT | ...)` without
+    /// `O_EXCL` can return a spurious `ENOENT` to the losing creator when the
+    /// winner creates the lock file first.
+    ///
+    /// This hook deterministically interleaves the winner's full `reply()`
+    /// right as the loser attempts to create `asker/.multiverse/routing.log.lock`:
+    /// - With `open_or_create_lock_at` (`O_CREAT | O_EXCL`), the hook lets the
+    ///   real `openat` observe `EEXIST` from the winner's new lock file, retry
+    ///   the existing-file open, acquire the lock, and return
+    ///   `ActivityError::AskNotFound(1)`.
+    /// - Revert mutation: replace `open_or_create_lock_at(&state_dir_fd, "routing.log.lock")`
+    ///   in `open_lock_file_in_verified_root` with
+    ///   `lock_openat(&state_dir_fd, "routing.log.lock", OFlags::CREATE | OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)).map_err(io::Error::from)?`.
+    ///   Under that revert, the hook observes non-exclusive `O_CREAT` after the
+    ///   winner created the lock file and returns XNU's `Errno::NOENT`, failing
+    ///   this test with `Err(ActivityError::Io(Os { code: 2, kind: NotFound, .. }))`.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_reply_losing_lock_file_creation_race_gets_ask_not_found_not_enoent() {
+        use rustix::fs::OFlags;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let asker_dir = tempdir().unwrap();
+        let holder_dir = tempdir().unwrap();
+        let asker_root = asker_dir.path().to_path_buf();
+        let holder_root = holder_dir.path().to_path_buf();
+        let holder_log = log_in(&holder_root, "holder");
+
+        send_message(
+            &holder_log,
+            "ask-1",
+            "asker",
+            "holder",
+            "will you do X?",
+            true,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+
+        let winner_outcome = Arc::new(Mutex::new(None));
+        let winner_outcome_hook = Arc::clone(&winner_outcome);
+        let winner_asker_root = asker_root.clone();
+        let winner_holder_root = holder_root.clone();
+        let mut raced = false;
+        let _hook = LockOpenAtHookGuard::install(Box::new(move |_dirfd, name, flags, _mode| {
+            if !raced && name == "routing.log.lock" && flags.contains(OFlags::CREATE) {
+                raced = true;
+                let asker_root = winner_asker_root.clone();
+                let holder_root = winner_holder_root.clone();
+                let outcome = thread::spawn(move || {
+                    let holder_log = log_in(&holder_root, "holder");
+                    let asker_log = log_in(&asker_root, "asker");
+                    reply(
+                        &holder_log,
+                        &asker_log,
+                        1,
+                        "reply-winner",
+                        "yes",
+                        None,
+                        true,
+                        &no_redact,
+                    )
+                })
+                .join()
+                .unwrap();
+                *winner_outcome_hook.lock().unwrap() = Some(outcome);
+                if !flags.contains(OFlags::EXCL) {
+                    // Simulate XNU's spurious ENOENT when a concurrent creator
+                    // wins a non-exclusive `openat(..., O_CREAT)` race.
+                    return Some(Err(rustix::io::Errno::NOENT));
+                }
+            }
+            None
+        }));
+
+        let asker_log = log_in(&asker_root, "asker");
+        let loser_result = reply(
+            &holder_log,
+            &asker_log,
+            1,
+            "reply-loser",
+            "yes",
+            None,
+            true,
+            &no_redact,
+        );
+
+        let winner = winner_outcome
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook must fire when loser attempts to create asker's lock file");
+        assert_eq!(winner.unwrap(), SendOutcome::Sent { seq: 1 });
+        assert!(
+            matches!(loser_result, Err(ActivityError::AskNotFound(1))),
+            "loser must get AskNotFound(1), not Io(NotFound): {loser_result:?}"
+        );
+        assert_eq!(asker_log.inbox_messages().unwrap().len(), 1);
+        let close_count = holder_log
+            .envelopes()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event == "close")
+            .count();
+        assert_eq!(close_count, 1);
+    }
+
+    /// `open_or_create_lock_at` must keep refusing symlinks (`O_NOFOLLOW`) and
+    /// must propagate genuine `NotFound` errors (e.g. a `.multiverse/` directory
+    /// removed beneath an open descriptor) as `ActivityError::Io` rather than
+    /// masking them as `AskNotFound`.
+    #[cfg(unix)]
+    #[test]
+    fn verified_lock_open_refuses_symlinks_and_propagates_genuine_enoent() {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"keep\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        let lock_path = state_dir.join("routing.log.lock");
+        symlink(&victim, &lock_path).unwrap();
+
+        let log = log_in(dir.path(), "alpha");
+        let err = log.with_lock(|| -> io::Result<()> { Ok(()) }).unwrap_err();
+        assert!(
+            matches!(err, ActivityError::Io(_)),
+            "symlinked lock file must fail with Io, got {err:?}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep\n");
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        fs::remove_file(&lock_path).unwrap();
+        symlink(dir.path().join("nonexistent-target"), &lock_path).unwrap();
+        let err = log.with_lock(|| -> io::Result<()> { Ok(()) }).unwrap_err();
+        assert!(
+            matches!(err, ActivityError::Io(_)),
+            "dangling symlinked lock file must fail with Io, got {err:?}"
+        );
+        assert!(!dir.path().join("nonexistent-target").exists());
+
+        let unlinked_dir = tempdir().unwrap();
+        let unlinked_state = unlinked_dir.path().join(".multiverse");
+        let mut removed = false;
+        let _hook = LockOpenAtHookGuard::install(Box::new(move |_dirfd, name, flags, _mode| {
+            if !removed && name == "routing.log.lock" && flags.contains(OFlags::CREATE) {
+                removed = true;
+                fs::remove_dir(&unlinked_state).unwrap();
+            }
+            None
+        }));
+        let unlinked_log = log_in(unlinked_dir.path(), "beta");
+        let err = unlinked_log
+            .with_lock(|| -> io::Result<()> { Ok(()) })
+            .unwrap_err();
+        assert!(
+            matches!(err, ActivityError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound),
+            "genuine ENOENT from removed state dir must surface as Io(NotFound), got {err:?}"
+        );
+    }
+
+    // Revert note: chmodding `.multiverse` instead of `mail/` or writing to legacy breaks the mode/path assertions.
+    #[cfg(unix)]
+    #[test]
+    fn hub_activity_log_uses_mail_subdir_and_chmods_only_mail_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join(".multiverse");
+        let mail_dir = state_dir.join("mail");
+        fs::create_dir_all(&mail_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mail_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hub_log = ProjectLog::open(HUB_PROJECT_NAME, dir.path());
+        assert_eq!(hub_log.log_path(), mail_dir.join("routing.log"));
+        send_message(
+            &hub_log,
+            "hub-msg-1",
+            "project-a",
+            HUB_PROJECT_NAME,
+            "hello home",
+            false,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+
+        assert!(mail_dir.join("routing.log").is_file());
+        assert!(mail_dir.join("routing.log.lock").is_file());
+        assert!(!state_dir.join("routing.log").exists());
+        assert_eq!(
+            fs::metadata(&mail_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "mail/ must be tightened to 0700"
+        );
+        assert_eq!(
+            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "hub .multiverse must not be chmodded when lock lives in mail/"
+        );
+    }
+
+    // Revert note: treating a tombstone without `mail/` as an empty log breaks the InvalidData error assertion.
+    #[cfg(unix)]
+    #[test]
+    fn hub_activity_reader_errors_loudly_on_tombstone_without_mail_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        let legacy = state_dir.join("routing.log");
+        fs::write(&legacy, b"").unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let hub_log = ProjectLog::open(HUB_PROJECT_NAME, dir.path());
+        let err = hub_log.inbox_messages().unwrap_err();
+        assert!(
+            matches!(err, ActivityError::Io(ref io_err) if io_err.kind() == io::ErrorKind::InvalidData),
+            "tombstone without mail/ must surface a clear error, got {err:?}"
+        );
     }
 }

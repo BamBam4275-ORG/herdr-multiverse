@@ -272,11 +272,9 @@ pub fn lane_task_for(project_root: &Path, task: &str) -> Result<Option<String>> 
     if lane_exists(task)? {
         return Ok(Some(task.to_string()));
     }
-    let records = crate::index::records(
-        &project_root.join(".multiverse/routing.log"),
-        crate::index::Selector::Tasks,
-    )
-    .unwrap_or_default();
+    let log_path = crate::log::routing_log_path_for_root(project_root)?;
+    let records =
+        crate::index::records(&log_path, crate::index::Selector::Tasks).unwrap_or_default();
     let adopted = records.iter().rev().find_map(|record| {
         let parsed = record.parse().ok()?;
         (parsed.event() == "dispatch"
@@ -1346,10 +1344,10 @@ fn deep_prune_terminal(status: &str) -> bool {
 
 fn deep_prune_records(project: &Path) -> BTreeMap<String, DeepPruneRecord> {
     let mut tasks = BTreeMap::<String, DeepPruneRecord>::new();
-    let Ok(records) = crate::index::records(
-        &project.join(".multiverse/routing.log"),
-        crate::index::Selector::Tasks,
-    ) else {
+    let Ok(log_path) = crate::log::routing_log_path_for_root(project) else {
+        return tasks;
+    };
+    let Ok(records) = crate::index::records(&log_path, crate::index::Selector::Tasks) else {
         return tasks;
     };
     for record in records {
@@ -3127,11 +3125,10 @@ impl Worktrees {
     /// the whole call, not once per lane — see `prune_with_ignored`'s own
     /// `build_scope`, computed the same way for the same reason.
     fn task_records(&self) -> Vec<crate::index::IndexedRecord> {
-        crate::index::records(
-            &self.project.join(".multiverse/routing.log"),
-            crate::index::Selector::Tasks,
-        )
-        .unwrap_or_default()
+        let Ok(log_path) = crate::log::routing_log_path_for_root(&self.project) else {
+            return Vec::new();
+        };
+        crate::index::records(&log_path, crate::index::Selector::Tasks).unwrap_or_default()
     }
 
     /// `skip_never_dispatched`: when true, an occupant whose
@@ -4517,7 +4514,8 @@ impl Worktrees {
     /// there is only ever one task to check and sharing a cache across
     /// calls would not save anything.
     fn retirement_authorized(&self, task: &str, tip: &str) -> Result<bool> {
-        let recorded = recorded_task_outcomes(&self.project.join(".multiverse/routing.log"));
+        let log_path = crate::log::routing_log_path_for_root(&self.project)?;
+        let recorded = recorded_task_outcomes(&log_path);
         let candidates = self.retirement_candidates()?;
         self.retirement_authorized_with(task, tip, &recorded, &candidates)
     }
@@ -5352,9 +5350,12 @@ fn occupant_tasks(project: &Path, lane: &Lane) -> Result<Vec<String>> {
             }
         }
     }
-    let log = project.join(".multiverse/routing.log");
+    let log = crate::log::routing_log_path_for_root(project)?;
     if log.try_exists()? {
-        let history = read_regular(project, Path::new(".multiverse/routing.log"))?;
+        let relative = log
+            .strip_prefix(project)
+            .unwrap_or(Path::new(".multiverse/routing.log"));
+        let history = read_regular(project, relative)?;
         for line in history.lines() {
             let fields: BTreeMap<_, _> =
                 line.split('\t').filter_map(|v| v.split_once('=')).collect();
@@ -5399,11 +5400,14 @@ fn occupant_status_text(project: &Path, lane: &Lane, task: &str) -> Result<Optio
 /// was never started or the log doesn't exist. The log's *last* matching
 /// line wins, same as every other routing-log reader in this crate.
 fn dispatch_pane(project: &Path, task: &str) -> Result<Option<String>> {
-    let log = project.join(".multiverse/routing.log");
+    let log = crate::log::routing_log_path_for_root(project)?;
     if !log.try_exists()? {
         return Ok(None);
     }
-    let history = read_regular(project, Path::new(".multiverse/routing.log"))?;
+    let relative = log
+        .strip_prefix(project)
+        .unwrap_or(Path::new(".multiverse/routing.log"));
+    let history = read_regular(project, relative)?;
     let mut pane = None;
     for line in history.lines() {
         let fields: BTreeMap<_, _> = line.split('\t').filter_map(|v| v.split_once('=')).collect();
@@ -5650,7 +5654,9 @@ fn record_prune_outcomes(
 /// task_records`] and call [`has_terminal_outcome_in`] directly instead, so
 /// the ledger is scanned once for the whole call rather than once per task.
 fn has_terminal_outcome(project: &Path, task: &str) -> bool {
-    let log = project.join(".multiverse/routing.log");
+    let Ok(log) = crate::log::routing_log_path_for_root(project) else {
+        return false;
+    };
     let Ok(records) = crate::index::records(&log, crate::index::Selector::Tasks) else {
         return false;
     };
@@ -5770,7 +5776,9 @@ pub(crate) fn read_regular(root: &Path, relative: &Path) -> Result<String> {
     let path = guarded_path(root, relative, false)?;
     let before = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
     // Task artifacts are bounded; the append-only ledger grows with history.
-    let limit = if relative == Path::new(".multiverse/routing.log") {
+    let limit = if relative == Path::new(".multiverse/routing.log")
+        || relative == Path::new(".multiverse/mail/routing.log")
+    {
         u64::MAX
     } else {
         4 * 1024 * 1024

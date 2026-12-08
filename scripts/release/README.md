@@ -122,8 +122,14 @@ unchanged.
 
 In remote mode:
 
-- The exporter stages a `git archive` of the export's single commit and
-  streams it over `ssh` into `<MV_EXPORT_VERIFY_DIR>/<export-id>`.
+- The exporter acquires an atomic lock directory at
+  `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` (`mkdir`, failing if it already
+  exists, refusing immediately without waiting or stealing, and printing
+  the exact `rmdir` command if a stale lock remains after a crash), then
+  stages a `git archive` of the export's single commit and streams it over
+  `ssh` into the fixed `<MV_EXPORT_VERIFY_DIR>/mv-export` workspace
+  (emptied before unpack so Cargo's shared build-dir reuses one build tree
+  across releases).
 - Over `ssh`, from that directory, with all `HERDR_*` variables unset,
   `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4`, it runs
   `cargo build --locked`, `cargo test --workspace --locked`, and
@@ -141,13 +147,14 @@ In remote mode:
   invoking Docker). Any nonzero `ssh` status from the probe (`255` for a
   transport failure) or an unrecognized probe reply is `FAIL: gitleaks dir
   scan`, never a local fallback.
-- After those steps finish, the temporary
-  `<MV_EXPORT_VERIFY_DIR>/<export-id>` directory is removed and reported as
-  the `remote cleanup` check: if that `ssh` fails, `FAIL: remote cleanup`
-  names the directory left behind and makes the overall status `FAIL`. On
-  an abnormal exit (a failed stream or a signal), removal is still
-  attempted, best-effort, with only a warning, since the run has already
-  failed.
+- After those steps finish, `<MV_EXPORT_VERIFY_DIR>/mv-export` is removed
+  and `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` is released (always attempted
+  even if workspace removal fails) and reported as the `remote cleanup`
+  check: if either removal fails, `FAIL: remote cleanup` names what was
+  left behind and makes the overall status `FAIL`. On an abnormal exit (a
+  failed stream or a signal), workspace removal and lock release are still
+  attempted in the `EXIT` trap, best-effort, with only a warning, since
+  the run has already failed.
 - Lightweight checks (`changelog.d` fragments, `check-private-names.sh`,
   and tracked-tree-unchanged) remain local.
 - `sync-public.sh` neither creates nor uses its local Cargo build cache

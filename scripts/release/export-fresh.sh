@@ -37,8 +37,9 @@
 #   MV_EXPORT_VERIFY_HOST   ssh destination (e.g. build-host); required when
 #                           MV_EXPORT_VERIFY=remote.
 #   MV_EXPORT_VERIFY_DIR    remote base directory (e.g. /srv/verify); required
-#                           when MV_EXPORT_VERIFY=remote. Each run extracts to
-#                           <dir>/<export-id> and removes it afterward.
+#                           when MV_EXPORT_VERIFY=remote. Each run takes an
+#                           atomic lock at <dir>/mv-export.lock, extracts to
+#                           <dir>/mv-export, and removes both afterward.
 #   MV_EXPORT_VERIFY_CARGO_HOME
 #                           optional remote CARGO_HOME override (e.g.
 #                           /var/cache/cargo-home) when MV_EXPORT_VERIFY=remote;
@@ -192,16 +193,22 @@ UNSET_HERDR_SH='for _v in $(export -p | while IFS= read -r _l; do case "$_l" in 
 
 REMOTE_ARCHIVE=""
 REMOTE_UPLOADED=0
+REMOTE_LOCKED=0
+REMOTE_BASE_Q=""
 REMOTE_WORK=""
 REMOTE_WORK_Q=""
+REMOTE_LOCK=""
+REMOTE_LOCK_Q=""
 REMOTE_CARGO_EXPORTS=""
-EXPORT_ID=""
 
-# Returns nonzero when the remote <export-id> directory could not be removed
+# Removes the remote mv-export directory (if unpacked) and releases the
+# mv-export.lock directory (if acquired). Always attempts lock release even
+# if workspace removal fails. Returns nonzero if either remote removal fails
 # (any nonzero ssh status, including a 255 transport failure). The normal
 # path turns that into a failed "remote cleanup" check; the EXIT trap only
 # runs on an abnormal exit that has already failed, so it stays best-effort.
 cleanup_remote_work() {
+    _cleanup_rc=0
     if [ -n "$REMOTE_ARCHIVE" ]; then
         rm -f "$REMOTE_ARCHIVE"
         REMOTE_ARCHIVE=""
@@ -214,10 +221,21 @@ cleanup_remote_work() {
         else
             _rm_status=$?
             echo "export-fresh: could not remove remote directory $REMOTE_WORK on $REMOTE_HOST (ssh exit $_rm_status)" >&2
-            return 1
+            _cleanup_rc=1
         fi
     fi
-    return 0
+    if [ "$REMOTE_LOCKED" -eq 1 ]; then
+        REMOTE_LOCKED=0
+        _unlock_script="rmdir -- $REMOTE_LOCK_Q"
+        if ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_unlock_script")" </dev/null; then
+            :
+        else
+            _unlock_status=$?
+            echo "export-fresh: could not remove remote verify lock $REMOTE_LOCK on $REMOTE_HOST (ssh exit $_unlock_status); if no export is running, remove it manually on $REMOTE_HOST: rmdir -- $REMOTE_LOCK_Q" >&2
+            _cleanup_rc=1
+        fi
+    fi
+    return "$_cleanup_rc"
 }
 
 run_remote_step() {
@@ -275,10 +293,11 @@ BEFORE_STATUS=$(git -C "$OUT_DIR" status --porcelain --untracked-files=no)
 BEFORE_TREE=$(git -C "$OUT_DIR" rev-parse HEAD^{tree})
 
 if [ "$VERIFY_MODE" = remote ]; then
-    EXPORT_COMMIT=$(git -C "$OUT_DIR" rev-parse --short HEAD)
-    EXPORT_ID="mv-export-${EXPORT_COMMIT}-$$"
-    REMOTE_WORK="$REMOTE_BASE/$EXPORT_ID"
+    REMOTE_BASE_Q=$(sh_quote "$REMOTE_BASE")
+    REMOTE_WORK="$REMOTE_BASE/mv-export"
     REMOTE_WORK_Q=$(sh_quote "$REMOTE_WORK")
+    REMOTE_LOCK="$REMOTE_BASE/mv-export.lock"
+    REMOTE_LOCK_Q=$(sh_quote "$REMOTE_LOCK")
     REMOTE_CARGO_EXPORTS=""
     if [ -n "$REMOTE_CARGO_HOME" ]; then
         REMOTE_CARGO_EXPORTS="${REMOTE_CARGO_EXPORTS}export CARGO_HOME=$(sh_quote "$REMOTE_CARGO_HOME"); "
@@ -287,11 +306,29 @@ if [ "$VERIFY_MODE" = remote ]; then
         REMOTE_CARGO_EXPORTS="${REMOTE_CARGO_EXPORTS}export CARGO_TARGET_DIR=$(sh_quote "$REMOTE_TARGET_DIR"); "
     fi
 
-    REMOTE_ARCHIVE=$(mktemp "${TMPDIR:-/tmp}/multiverse-remote-export.XXXXXX")
+    REMOTE_LOCKED=0
     REMOTE_UPLOADED=0
     trap 'cleanup_remote_work || :' 0
     trap 'exit 1' HUP INT TERM
 
+    # Guard the shared remote workspace with an atomic mkdir lock; never wait
+    # or steal an existing lock.
+    _lock_script="mkdir -p -- $REMOTE_BASE_Q || exit 2; if _lock_err=\$(mkdir -- $REMOTE_LOCK_Q 2>&1); then exit 0; fi; if [ -e $REMOTE_LOCK_Q ] || [ -L $REMOTE_LOCK_Q ]; then exit 3; fi; printf '%s\\n' \"\$_lock_err\" >&2; exit 2"
+    if ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_lock_script")" </dev/null; then
+        _lock_status=0
+    else
+        _lock_status=$?
+    fi
+    if [ "$_lock_status" -eq 3 ]; then
+        echo "export-fresh: remote verify lock $REMOTE_LOCK is already held on $REMOTE_HOST (another export may be running); refusing without waiting. If the lock is stale after a crash, remove it manually on $REMOTE_HOST: rmdir -- $REMOTE_LOCK_Q" >&2
+        exit 1
+    elif [ "$_lock_status" -ne 0 ]; then
+        echo "export-fresh: could not acquire remote verify lock $REMOTE_LOCK on $REMOTE_HOST (ssh exit $_lock_status)" >&2
+        exit 1
+    fi
+    REMOTE_LOCKED=1
+
+    REMOTE_ARCHIVE=$(mktemp "${TMPDIR:-/tmp}/multiverse-remote-export.XXXXXX")
     if ! git -C "$OUT_DIR" archive --output="$REMOTE_ARCHIVE" HEAD; then
         echo "export-fresh: could not archive export commit for remote verify" >&2
         exit 1

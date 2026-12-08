@@ -2283,6 +2283,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "quota_wrap_percent_used",
     "quota_backup_accounts",
     "heavy",
+    "docker",
     "host_disk_warn_gb",
     "host_disk_critical_gb",
     "board",
@@ -2486,6 +2487,30 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
     })
 }
 
+/// `[docker]`: configuration for read-only Docker probes (`dockerreport`,
+/// `hostdisk`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Docker {
+    /// Docker context name passed as `--context <name>` to every read-only
+    /// `docker` probe. `None` (absent or empty) disables Docker probes
+    /// rather than falling back to the default context.
+    pub context: Option<String>,
+}
+
+const DOCKER_KEYS: &[&str] = &["context"];
+
+fn parse_docker(root: &Table, warnings: &mut Vec<String>) -> Result<Docker, ConfigError> {
+    let Some(value) = root.get("docker") else {
+        return Ok(Docker::default());
+    };
+    let table = require_table(value, "docker")?;
+    warn_unknown_keys(table, "docker", DOCKER_KEYS, warnings);
+    let context = optional_str(table, "docker", "context")?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Ok(Docker { context })
+}
+
 /// The whole loaded, validated `config.toml` (spec-config.md §B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -2519,6 +2544,7 @@ pub struct Config {
     /// names the interactive seat itself.
     pub quota_backup_accounts: Vec<String>,
     pub heavy: Heavy,
+    pub docker: Docker,
     pub host_disk_warn_gb: u32,
     pub host_disk_critical_gb: u32,
     pub board: Board,
@@ -2657,6 +2683,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
             .map_err(|e| ConfigError::at(path, e.message()))?;
     let heavy =
         parse_heavy(&root, &mut warnings).map_err(|e| ConfigError::at(path, e.message()))?;
+    let docker =
+        parse_docker(&root, &mut warnings).map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_warn_gb = u32_with_default(&root, "<config>", "host_disk_warn_gb", 1, 30)
         .map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_critical_gb = u32_with_default(&root, "<config>", "host_disk_critical_gb", 1, 15)
@@ -2733,6 +2761,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         quota_wrap_percent_used,
         quota_backup_accounts,
         heavy,
+        docker,
         host_disk_warn_gb,
         host_disk_critical_gb,
         board,
@@ -5767,6 +5796,153 @@ previous_names = ["alpha", "alpha-v0"]
                 "expected error for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn docker_context_parses_set_empty_absent_comments_and_rejects_bad_types() {
+        let path = Path::new("config.toml");
+
+        // Absent [docker] table leaves context unset with no warnings.
+        let absent = load_config_str("", path).unwrap();
+        assert_eq!(absent.docker, Docker::default());
+        assert_eq!(absent.docker.context, None);
+        assert!(absent.warnings.is_empty(), "{:?}", absent.warnings);
+
+        // Empty [docker] table also leaves context unset.
+        let empty_table = load_config_str("[docker]\n", path).unwrap();
+        assert_eq!(empty_table.docker.context, None);
+        assert!(
+            empty_table.warnings.is_empty(),
+            "{:?}",
+            empty_table.warnings
+        );
+
+        // Configured context with surrounding and inline TOML comments.
+        let configured = load_config_str(
+            "# top comment\n[docker]\n# target daemon\ncontext = \"build-host\" # remote host\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(configured.docker.context.as_deref(), Some("build-host"));
+        assert!(configured.warnings.is_empty(), "{:?}", configured.warnings);
+
+        // Empty or whitespace-only string counts as unset.
+        for raw in [
+            "[docker]\ncontext = \"\"\n",
+            "[docker]\ncontext = \"   \"\n",
+        ] {
+            let parsed = load_config_str(raw, path).unwrap();
+            assert_eq!(parsed.docker.context, None, "for {raw:?}");
+            assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        }
+
+        // Unknown key under [docker] warns with a did-you-mean hint.
+        let typo = load_config_str("[docker]\ncontxt = \"build-host\"\n", path).unwrap();
+        assert_eq!(typo.docker.context, None);
+        assert!(
+            typo.warnings
+                .iter()
+                .any(|w| w.contains("docker: unknown key \"contxt\"") && w.contains("context")),
+            "{:?}",
+            typo.warnings
+        );
+
+        // Wrong types fail at load time.
+        for bad in ["docker = \"build-host\"\n", "[docker]\ncontext = 42\n"] {
+            assert!(
+                load_config_str(bad, path).is_err(),
+                "expected config error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_context_block_and_comments_survive_toml_edit_writers_byte_identical() {
+        // Revert-mutation: have any toml_edit writer rewrite or drop lines in an untouched block (e.g. [accounts.claude-personal], [docker], or max_concurrent) -> byte-identical span assertion fails.
+        let top_block = "\
+# Top comment
+max_concurrent = 3 # keep me
+";
+        let docker_block = "\
+# Docker host probe settings
+[docker] # explicit daemon target
+# Never fall back to the default local context.
+context = \"build-host\" # remote daemon
+";
+        let account_block = "\
+[accounts.claude-personal]
+# Keep account comment
+kind = \"claude\"
+config_dir_var = \"CLAUDE_CONFIG_DIR\"
+config_dir = \"<<PLACEHOLDER: personal claude>>\"
+";
+        let untouched_prefix = format!("{top_block}\n{docker_block}\n{account_block}");
+        let raw = format!(
+            "\
+{untouched_prefix}
+[projects.alpha]
+# Keep project comment
+path = \"/tmp/alpha\"
+"
+        );
+        let before_spans = [
+            ("top-level settings", top_block),
+            ("[docker] block", docker_block),
+            ("[accounts.claude-personal] block", account_block),
+            ("full untouched prefix", untouched_prefix.as_str()),
+            ("renamed project comment", "# Keep project comment\n"),
+        ];
+        for (label, span) in before_spans {
+            assert!(
+                raw.contains(span),
+                "precondition: pre-edit config must contain {label}"
+            );
+        }
+
+        let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+        // Exercise the three user-facing toml_edit writers (onboard, add, project rename).
+        crate::edit::append_account(
+            &mut doc,
+            "codex-work",
+            &[
+                ("kind", "codex"),
+                ("config_dir_var", "CODEX_HOME"),
+                ("config_dir", "<<PLACEHOLDER: work codex>>"),
+            ],
+        )
+        .unwrap();
+        crate::edit::append_project(&mut doc, "beta", &[("path", "/tmp/beta")]).unwrap();
+        crate::edit::rename_project(&mut doc, "alpha", "gamma", Some("/tmp/gamma")).unwrap();
+
+        let rendered = doc.to_string();
+        for (label, span) in before_spans {
+            assert!(
+                rendered.contains(span),
+                "{label} must stay byte-identical after toml_edit writers:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered.starts_with(&untouched_prefix),
+            "untouched prefix before edited/appended tables must stay byte-identical:\n{rendered}"
+        );
+
+        let reloaded = load_config_str(&rendered, Path::new("config.toml")).unwrap();
+        assert_eq!(reloaded.max_concurrent, 3);
+        assert_eq!(reloaded.docker.context.as_deref(), Some("build-host"));
+        assert!(reloaded.warnings.is_empty(), "{:?}", reloaded.warnings);
+        let personal = reloaded
+            .accounts
+            .get("claude-personal")
+            .expect("untouched [accounts.claude-personal] must still load after reload");
+        assert_eq!(personal.kind, "claude");
+        assert_eq!(personal.config_dir_var, "CLAUDE_CONFIG_DIR");
+        assert_eq!(
+            personal.config_dir,
+            MaybePlaceholder::Placeholder("<<PLACEHOLDER: personal claude>>".into())
+        );
+        assert!(reloaded.accounts.contains_key("codex-work"));
+        assert!(reloaded.projects.contains_key("beta"));
+        assert!(reloaded.projects.contains_key("gamma"));
     }
 }
 

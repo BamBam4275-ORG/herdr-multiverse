@@ -309,10 +309,12 @@ them automatically.
 
 #### Routing log size
 
-A project's `.multiverse/routing.log` is append-only. Past 10,000 lines
-or 2 MB, `check` mentions its size. Nothing is wrong, and there is no
-compaction command. When you want it smaller, archive or truncate it by
-hand.
+A project's `.multiverse/routing.log` (or `.multiverse/mail/routing.log`
+for the `multiverse` hub — see
+[`docs/configuration.md#hub-mail-directory-migration`](configuration.md#hub-mail-directory-migration))
+is append-only. Past 10,000 lines or 2 MB, `check` mentions its size.
+Nothing is wrong, and there is no compaction command. When you want it
+smaller, archive or truncate it by hand.
 
 #### Outside a Herdr pane
 

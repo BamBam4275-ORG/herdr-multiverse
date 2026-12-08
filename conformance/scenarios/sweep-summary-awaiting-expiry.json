@@ -1,6 +1,6 @@
 {
   "id": "sweep-summary-awaiting-expiry",
-  "description": "Sweep findings share a semicolon-separated summary per project, before host reports. Preview retains awaiting tasks and reports lease expiry without writing; apply expires the tasks and removes them from in-progress. Preview timestamp ages are intentionally unpinned; exact apply output pins both project lines, note separators, and host-report ordering. The transcript is a single shared empty fleet listing.",
+  "description": "Sweep findings share a semicolon-separated summary per project, before host reports. Preview retains awaiting tasks and reports lease expiry without writing; apply expires the tasks and removes them from in-progress. Preview timestamp ages are intentionally unpinned; exact apply output pins both project lines, note separators, and host-report ordering. The transcript is a single shared empty fleet listing. Since card 20261208-b-a5d59a (task `20261208-builder-8d5ea4`), `[docker] context` is unset in this scenario's config so Rust reports `docker: not configured ([docker] context unset)` without spawning docker.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -51,7 +51,7 @@
         "stdout_contains": [
           "sandbox: in progress 1 -> 1, recorded 0, reclaimed 0; awaiting, pane gone: <ID> (",
           "); expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\nsandbox2: in progress 1 -> 1, recorded 0, reclaimed 0; awaiting, pane gone: <ID> (",
-          "); expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\ndocker: unavailable"
+          "); expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)"
         ],
         "stderr": ""
       }
@@ -81,7 +81,7 @@
       "expect": {
         "exit": 0,
         "stderr": "",
-        "stdout": "sandbox: in progress 1 -> 0, recorded 0, reclaimed 0; expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\nsandbox2: in progress 1 -> 0, recorded 0, reclaimed 0; expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\ndocker: unavailable\n"
+        "stdout": "sandbox: in progress 1 -> 0, recorded 0, reclaimed 0; expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\nsandbox2: in progress 1 -> 0, recorded 0, reclaimed 0; expired: <ID> (abandoned: pane gone, no status file, lease expired after 60m); warning: process-cwd probe unknown\ndocker: not configured ([docker] context unset)\n"
       }
     }
   ],

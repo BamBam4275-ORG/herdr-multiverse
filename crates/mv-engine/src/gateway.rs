@@ -63,7 +63,9 @@ fn read_text(files: &impl SecureFiles, path: &Path) -> io::Result<String> {
 /// `task_id` validation itself — `gateway.py`'s own `_lane_paths` treats any
 /// of these as "nothing to fall back to", not as the fallback itself.
 fn lane_task_id(files: &impl SecureFiles, task_id: &str) -> String {
-    let Ok(log) = read_text(files, Path::new(".multiverse/routing.log")) else {
+    let Ok(log) = read_text(files, Path::new(".multiverse/mail/routing.log"))
+        .or_else(|_| read_text(files, Path::new(".multiverse/routing.log")))
+    else {
         return task_id.to_string();
     };
     let mut branch = String::new();

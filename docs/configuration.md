@@ -86,6 +86,8 @@ intended fleet-wide schema:
   [Board colour](#board-colour).
 - `[heavy]` — slot capacity, default wait, remote build host, and host lock
   for `multiverse heavy run`; see [`[heavy]`: heavy-job slots](#heavy-heavy-job-slots).
+- `[docker]` — Docker context for read-only sweep and host-disk probes; see
+  [`[docker]`: read-only Docker probes](#docker-read-only-docker-probes).
 - `[accounts.<name>]` — one seat per vendor login (`kind`,
   `config_dir_var`, `config_dir`, `pool`, `available`, optional `vendor`,
   `short`, `interactive`, `command`, `model`, `health_url`,
@@ -919,6 +921,37 @@ labels are redacted before they are stored. `status --json` reports the
 same queue as `fleet.heavy_slots`, adding `external` for a `host_lock`
 held outside this queue; `build_host` is never emitted.
 
+## `[docker]`: read-only Docker probes
+
+Read-only Docker probes (`multiverse sweep`'s host Docker scan and the
+critical-disk build-cache probe) never fall back to the default Docker
+context. Set `[docker] context` to name the Docker context every probe
+passes as `--context <name>`:
+
+```toml
+[docker]
+context = "build-host"
+```
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `context` | string; empty or whitespace-only counts as unset | unset | Docker context name passed as `--context <name>` as the first arguments to every read-only `docker` invocation (`dockerreport` and `hostdisk`). |
+
+When `[docker]` is absent or `context` is unset or empty, Multiverse does
+not spawn `docker` at all and reports
+`docker: not configured ([docker] context unset)` in the same places and
+with the same exit codes as an unavailable Docker daemon. A non-string
+`context` or a non-table `docker` entry is a load-time config error (exit
+code 3); an unknown key under `[docker]` emits a warning like other
+unknown keys.
+
+When hub tooling outside Multiverse writes a cached host report at
+`.multiverse/dockerreport-cache.json`, `multiverse sweep` accepts it only
+when the JSON record carries a non-empty `"context"` string equal to the
+configured `[docker] context`. Any record missing `"context"` or naming a
+different context is treated as a miss, and `sweep` re-probes with
+`--context <name>`.
+
 ## `[secrets_scan]`: the merge gate
 
 `multiverse worktrees <path> --merge <task>` refuses to merge a lane whose
@@ -1182,6 +1215,18 @@ consulted for it:
   `result.md`/`status` and append to the routing log. Only the code
   root gets complement globs for a reader; a new child of the project or
   its `.multiverse` created after launch stays writable to it.
+- For cross-project worker mail to Home (`[projects.multiverse]`, resolved
+  through `mv-config` including its pathless default), a lane in another
+  project gets `write` only on `<hub>/.multiverse/mail` and its mail files
+  (`routing.log`, `routing.log.lock`, `routing.log.index`,
+  `routing.log.index.fp`, and `.tmp*` staging files inside `mail/`). The
+  hub's `.multiverse` directory itself stays `read` (no directory-level
+  `write` there; the `0700` lock-directory `chmod` applies to `mail/`),
+  and complement globs deny every other existing or future entry directly
+  under `<hub>/.multiverse` — including fleet-control tune scripts, trust
+  helpers, the HEAVY queue, legacy `routing.log`, and other hub state — as
+  well as non-mail names inside `mail/`. A hub equal to the project or an
+  unresolved hub adds no extra grant.
 
 Git rebase and ref transactions in a Codex writer lane can lock
 `.git/packed-refs` through the shared `packed-refs`/`packed-refs.lock`
@@ -1256,13 +1301,19 @@ Reader launches at the project root add nothing. The dummy
 commands are skipped because they can change HOME or settings themselves.
 
 The Antigravity edit is atomic and preserves existing trust entries and
-other settings. A dispatch lock beside `settings.json` serializes these
-pre-writes. Missing settings, an untrusted project, malformed settings, or
-linked settings files are left untouched; read/write errors produce a
-warning and launch continues with the usual trust-dialog handling. Entries
-already present are a byte-identical no-op. To undo a pre-trust decision,
-remove just that lane's string from `trustedWorkspaces`; it can be added
-again on dispatch while the project root remains trusted.
+other settings. When `[projects.multiverse]` resolves to a different root,
+dispatch also adds the single `permissions.allow` rule
+`write_file(<hub>/.multiverse/mail)` so a sandboxed lane can mail Home
+without ever granting write access to `<hub>/.multiverse` itself (which
+holds fleet-control scripts and the HEAVY queue), the hub root, the fleet
+state directory, or `HOME`. A dispatch lock beside `settings.json`
+serializes these pre-writes. Missing settings, an untrusted project,
+malformed settings, or linked settings files are left untouched; read/write
+errors produce a warning and launch continues with the usual trust-dialog
+handling. Entries already present are a byte-identical no-op. To undo a
+pre-trust decision, remove just that lane's string from
+`trustedWorkspaces`; it can be added again on dispatch while the project
+root remains trusted.
 
 If a trust dialog shows up anyway (a seat not configured as above, or a
 Claude "Do you trust the files in this folder?"), the dispatch never
@@ -1382,6 +1433,71 @@ multiverse config migrate [--config PATH] [--dry-run] [--backup]
   to migrate a file in place without a safety copy.
 - Running it again against an already-migrated file reports nothing to do
   and writes neither a backup nor a new file.
+
+### Hub mail directory migration
+
+Ordinary projects keep their routing log directly under
+`<project>/.multiverse/routing.log` alongside its lock and index sidecars.
+The hub project (`multiverse`, resolved via `mv-config` including its
+pathless default) isolates its mail files in a dedicated subdirectory,
+`<hub>/.multiverse/mail/`, holding `routing.log`, `routing.log.lock`,
+`routing.log.index`, `routing.log.index.fp`, and the `.tmp*` staging files
+used for atomic index rewrites. Keeping those files out of
+`<hub>/.multiverse` lets worker sandboxes (Codex and Antigravity) from
+other projects write only `<hub>/.multiverse/mail` without gaining write
+access to fleet-control scripts or the HEAVY queue in `<hub>/.multiverse`.
+Lanes dispatched into the hub itself retain their normal project-state
+permissions and also receive the live mail-directory grant.
+
+After installing this version:
+
+1. Stop old Multiverse binaries and restart long-running processes with the
+   new binary, including board watch, sweep loops, and hub panes. Old binaries
+   read the empty tombstone as an empty hub log, showing no tasks or mail.
+   Mixing old and new binaries also breaks mutual exclusion for the hub's
+   other project-lock users (`start`, `scratch`, and `backlog`): they use
+   different lock paths after migration.
+2. Let a non-sandboxed caller migrate the hub before relying on worker mail.
+   Dispatch prepares the hub's live mail directory before granting access,
+   including dispatches into the hub project itself. If migration fails or
+   falls back to the legacy layout, dispatch warns once and grants no extra
+   mail access; the lane cannot mail home until a non-sandboxed caller migrates.
+3. Restart long-running processes again after changing the configured hub
+   root: config-derived hub detection is cached per config path for each
+   process. An existing `mail/` directory also marks a hub, including a fresh
+   hub whose routing log has not been created yet.
+
+The resolver (`mv_state::log::mail_dir`) and automatic migration
+(`mv_state::log::migrate_hub_mail`) prevent split brain across upgrades:
+
+1. **Migrated or fresh hub:** if `<hub>/.multiverse/mail/routing.log`
+   exists and the legacy log is absent or is the migration tombstone (or
+   neither log exists), all callers use `<hub>/.multiverse/mail/`.
+2. **Legacy hub and one-time atomic migration:** if only the legacy
+   `<hub>/.multiverse/routing.log` exists, readers and writers remain
+   compatible with the legacy layout until a non-sandboxed caller acquires
+   the legacy `<hub>/.multiverse/routing.log.lock`. Under that lock it
+   creates `mail/` at mode `0700`, creates and locks
+   `mail/routing.log.lock` at mode `0600`, renames `routing.log.index` and
+   `routing.log.index.fp` into `mail/`, atomically renames `routing.log`
+   into `mail/` (same filesystem), fsyncs both directories, leaves an empty
+   mode-`0400` tombstone at `<hub>/.multiverse/routing.log`, and leaves the
+   legacy lock file in place. A stale old binary that tries to append to
+   the legacy path fails loudly on the `0400` tombstone instead of silently
+   splitting the log. A sandboxed lane that cannot open or lock the legacy
+   lock falls back to the legacy directory for reads; its writes still fail
+   until a non-sandboxed caller migrates the hub.
+3. **Crash safety and tombstone guard:** a crash before the atomic
+   `routing.log` rename leaves the legacy layout working; a crash after it
+   leaves `mail/` complete (and the next non-sandboxed caller finishes
+   writing the tombstone idempotently). If a reader or writer finds the
+   `0400` empty tombstone at `<hub>/.multiverse/routing.log` without a
+   `<hub>/.multiverse/mail` directory, it returns a clear error instead of
+   treating the log as empty. If `mail/routing.log` coexists with a legacy
+   log that is not the tombstone (for example, recreated by an old binary
+   after a crash), resolution and migration report a fork error. Stop old
+   binaries and reconcile both logs before continuing; neither log is
+   overwritten automatically. Errors finishing the tombstone are propagated.
 
 ## See also
 

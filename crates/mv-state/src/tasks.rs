@@ -1166,8 +1166,10 @@ struct TaskEvents {
 /// without touching the pane (`read_log` never updates `task.pane` from a
 /// `supersede` line either).
 fn task_events(root: &Path) -> HashMap<String, TaskEvents> {
-    let log_path = root.join(".multiverse/routing.log");
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
+    let Ok(log_path) = crate::log::routing_log_path_for_root(root) else {
+        return by_task;
+    };
     let Ok(records) = read_task_index_records(&log_path) else {
         return by_task;
     };
@@ -2050,7 +2052,9 @@ fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
     if pending_ids.is_empty() {
         return recorded;
     }
-    let log_path = root.join(".multiverse/routing.log");
+    let Ok(log_path) = crate::log::routing_log_path_for_root(root) else {
+        return recorded;
+    };
     let Ok(records) = read_task_index_records(&log_path) else {
         return recorded;
     };
@@ -2103,7 +2107,9 @@ fn format_outcome_line(
 /// folded away by the log's own last-result-wins read; a false positive
 /// would lose an outcome permanently.
 fn has_recorded_result(root: &Path, task_id: &str) -> bool {
-    let log_path = root.join(".multiverse/routing.log");
+    let Ok(log_path) = crate::log::routing_log_path_for_root(root) else {
+        return false;
+    };
     let Ok(records) = read_task_index_records(&log_path) else {
         return false;
     };

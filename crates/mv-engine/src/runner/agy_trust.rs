@@ -2,6 +2,16 @@
 //! project. Antigravity's own store is `$HOME/.gemini/antigravity-cli/settings.json`;
 //! `trustedWorkspaces` is a string array (the official CLI settings reference).
 //! No config-dir environment variable selects this store.
+//! `auto` mode also enables its terminal sandbox. A `permissions.allow`
+//! `write_file(<hub>/.multiverse/mail)` rule mounts only Home's dedicated
+//! mail subdirectory writable — never `<hub>/.multiverse` itself, which also
+//! holds fleet-control scripts and the HEAVY queue. Agy's path rules are
+//! recursive, without Codex's complement globs: mounting `mail/` covers the
+//! log, lock chmod, index sidecars, and atomic sidecar temp files inside it.
+//! Never mount `<hub>/.multiverse`, the hub root, fleet state directory or
+//! HOME. Existing ask/deny rules still take precedence. See the
+//! [sandbox documentation](https://antigravity.google/docs/sandbox/?tab=cli)
+//! and [permission rules](https://antigravity.google/docs/permissions/?tab=cli).
 
 use std::fs;
 use std::io;
@@ -23,11 +33,24 @@ pub(super) enum TrustError {
 /// again here; neither a sibling task nor a symlink escaping the worktrees
 /// directory can acquire trust through this helper. A skipped pre-write leaves
 /// the usual needs-attention handling in charge of any trust dialog.
+#[cfg(test)]
 pub(super) fn ensure_trusted(
     home: &Path,
     worktree: &Path,
     project_root: &Path,
     task_id: &str,
+    hub_root: Option<&Path>,
+) -> Result<bool, TrustError> {
+    ensure_trusted_with_warning(home, worktree, project_root, task_id, hub_root, &mut |_| {})
+}
+
+pub(super) fn ensure_trusted_with_warning(
+    home: &Path,
+    worktree: &Path,
+    project_root: &Path,
+    task_id: &str,
+    hub_root: Option<&Path>,
+    warn: &mut impl FnMut(&str),
 ) -> Result<bool, TrustError> {
     let mut components = Path::new(task_id).components();
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
@@ -39,6 +62,15 @@ pub(super) fn ensure_trusted(
     if lane != expected || !lane.is_dir() {
         return Ok(false);
     }
+    let hub_mail = hub_root
+        .and_then(|hub| fs::canonicalize(hub).ok())
+        .map(|hub| hub.join(".multiverse").join(mv_state::log::HUB_MAIL_SUBDIR));
+    // Do not serialize an unrepresentable permission target. Parentheses
+    // delimit Agy rules and `*` has global wildcard semantics.
+    let hub_rule = hub_mail.as_ref().and_then(|mail| {
+        let path = mail.to_str()?;
+        (!path.contains(['(', ')', '*', '\n', '\r'])).then(|| format!("write_file({path})"))
+    });
     let settings = home.join(".gemini/antigravity-cli/settings.json");
     // Do not replace a linked settings file or create a store for a user who
     // has never trusted the project. Even the lock is created only if eligible.
@@ -52,7 +84,20 @@ pub(super) fn ensure_trusted(
     let (Some(root), Some(lane)) = (root.to_str(), lane.to_str()) else {
         return Ok(false);
     };
-    if eligible_settings(&settings, root, lane)?.is_none() {
+    let mut skipped_hub_rule = false;
+    let warning = "could not add Antigravity hub mail rule: malformed permissions/allow/ask/deny; preserving policy and lane trust";
+    if eligible_settings(
+        &settings,
+        root,
+        lane,
+        hub_rule.as_deref(),
+        &mut skipped_hub_rule,
+    )?
+    .is_none()
+    {
+        if skipped_hub_rule {
+            warn(warning);
+        }
         return Ok(false);
     }
     // Serialize dispatches sharing this HOME, then re-read the trust decision.
@@ -60,36 +105,87 @@ pub(super) fn ensure_trusted(
         &settings.with_file_name(".settings.json.multiverse.lock"),
         "agy-trust",
     )?;
-    let Some(mut doc) = eligible_settings(&settings, root, lane)? else {
+    skipped_hub_rule = false;
+    let doc = eligible_settings(
+        &settings,
+        root,
+        lane,
+        hub_rule.as_deref(),
+        &mut skipped_hub_rule,
+    )?;
+    if skipped_hub_rule {
+        warn(warning);
+    }
+    let Some(doc) = doc else {
         return Ok(false);
     };
-    let folders = doc["trustedWorkspaces"]
-        .as_array_mut()
-        .expect("eligible_settings checked the string array");
-    folders.push(Value::String(lane.to_owned()));
     let mut bytes = serde_json::to_vec_pretty(&doc)?;
     bytes.push(b'\n');
     mv_core::atomic::write_atomic(&settings, &bytes)?;
     Ok(true)
 }
 
-fn eligible_settings(settings: &Path, root: &str, lane: &str) -> Result<Option<Value>, TrustError> {
+fn eligible_settings(
+    settings: &Path,
+    root: &str,
+    lane: &str,
+    hub_rule: Option<&str>,
+    skipped_hub_rule: &mut bool,
+) -> Result<Option<Value>, TrustError> {
     let bytes = match fs::read(settings) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let doc: Value = serde_json::from_slice(&bytes)?;
+    let mut doc: Value = serde_json::from_slice(&bytes)?;
     let Some(folders) = doc.get("trustedWorkspaces").and_then(Value::as_array) else {
         return Ok(None);
     };
     if folders.iter().any(|value| !value.is_string())
         || !folders.iter().any(|value| value.as_str() == Some(root))
-        || folders.iter().any(|value| value.as_str() == Some(lane))
     {
         return Ok(None);
     }
-    Ok(Some(doc))
+    let mut changed = false;
+    if !folders.iter().any(|value| value.as_str() == Some(lane)) {
+        doc["trustedWorkspaces"]
+            .as_array_mut()
+            .expect("checked string array")
+            .push(Value::String(lane.to_owned()));
+        changed = true;
+    }
+    if let Some(rule) = hub_rule {
+        let permissions = doc
+            .as_object_mut()
+            .expect("trustedWorkspaces requires an object")
+            .entry("permissions")
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(permissions) = permissions.as_object_mut() else {
+            *skipped_hub_rule = true;
+            return Ok(changed.then_some(doc));
+        };
+        // Refuse malformed policy rather than silently replacing it.
+        if ["allow", "ask", "deny"].iter().any(|key| {
+            permissions.get(*key).is_some_and(|rules| {
+                !rules
+                    .as_array()
+                    .is_some_and(|rules| rules.iter().all(Value::is_string))
+            })
+        }) {
+            *skipped_hub_rule = true;
+            return Ok(changed.then_some(doc));
+        }
+        let rules = permissions
+            .entry("allow")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .expect("checked rule array");
+        if !rules.iter().any(|value| value.as_str() == Some(rule)) {
+            rules.push(Value::String(rule.to_owned()));
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(doc))
 }
 
 #[cfg(test)]
@@ -132,8 +228,149 @@ mod tests {
         }
 
         fn trust(&self) -> Result<bool, TrustError> {
-            ensure_trusted(&self.home, &self.lane, &self.root, "own-task")
+            ensure_trusted(&self.home, &self.lane, &self.root, "own-task", None)
         }
+    }
+
+    // Revert note: mounting hub `.multiverse` instead of `.multiverse/mail` fails the exact rule assertion.
+    #[test]
+    fn hub_mail_mount_preserves_trust_and_existing_policy() {
+        let f = Fixture::new();
+        let hub = f.home.join("state/home");
+        fs::create_dir_all(&hub).unwrap();
+        let hub = hub.canonicalize().unwrap();
+        let before = json!({
+            "trustedWorkspaces": [f.root, f.lane],
+            "permissions": {
+                "allow": ["command(git status)"],
+                "ask": ["command(git push)"],
+                "deny": ["write_file(.env)"]
+            },
+            "model": "kept"
+        });
+        f.seed(before.clone());
+        // A previously trusted lane must still acquire the new mail mount.
+        assert!(ensure_trusted(&f.home, &f.lane, &f.root, "own-task", Some(&hub)).unwrap());
+        let expected_rule = format!("write_file({})", hub.join(".multiverse/mail").display());
+        let forbidden_root_rule = format!("write_file({})", hub.join(".multiverse").display());
+        let mut expected = before;
+        expected["permissions"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(expected_rule));
+        let bytes = fs::read(&f.settings).unwrap();
+        let actual: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(actual, expected);
+        assert!(
+            !actual["permissions"]["allow"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(forbidden_root_rule.as_str())),
+            "hub .multiverse root must never be granted to Agy"
+        );
+        assert!(!ensure_trusted(&f.home, &f.lane, &f.root, "own-task", Some(&hub)).unwrap());
+        assert_eq!(fs::read(&f.settings).unwrap(), bytes);
+        // Equality above proves no mount/trust was added for HOME, state,
+        // the hub root, hub `.multiverse`, tune scripts, HEAVY queue, or another lane.
+    }
+
+    // Revert note: emitting a rule for an unresolved hub breaks the no-policy assertion.
+    #[test]
+    fn unresolved_hub_adds_no_mail_policy() {
+        let f = Fixture::new();
+        let missing = f.home.join("missing-hub");
+        for hub in [Some(missing.as_path()), None] {
+            f.seed(json!({"trustedWorkspaces": [f.root]}));
+            assert!(ensure_trusted(&f.home, &f.lane, &f.root, "own-task", hub).unwrap());
+            let doc: Value = serde_json::from_slice(&fs::read(&f.settings).unwrap()).unwrap();
+            assert_eq!(doc, json!({"trustedWorkspaces": [f.root, f.lane]}));
+        }
+    }
+
+    // Revert note: emitting anything other than the single `mail/` write_file rule fails the exact settings assertion.
+    #[test]
+    fn new_lane_and_hub_mount_are_added_together() {
+        let f = Fixture::new();
+        let hub = f.home.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        let hub = hub.canonicalize().unwrap();
+        f.seed(json!({"trustedWorkspaces": [f.root], "model": "kept"}));
+        assert!(ensure_trusted(&f.home, &f.lane, &f.root, "own-task", Some(&hub)).unwrap());
+        let doc: Value = serde_json::from_slice(&fs::read(&f.settings).unwrap()).unwrap();
+        assert_eq!(
+            doc,
+            json!({
+                "trustedWorkspaces": [f.root, f.lane],
+                "model": "kept",
+                "permissions": {"allow": [format!("write_file({})", hub.join(".multiverse/mail").display())]}
+            })
+        );
+    }
+
+    // Revert note: dropping policy validation mounts an untrusted project or replaces its malformed policy.
+    #[test]
+    fn untrusted_project_gets_no_hub_mount() {
+        let f = Fixture::new();
+        let hub = f.home.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        let bytes = f.seed(json!({"trustedWorkspaces": [], "permissions": {}}));
+        assert!(!ensure_trusted(&f.home, &f.lane, &f.root, "own-task", Some(&hub)).unwrap());
+        assert_eq!(fs::read(&f.settings).unwrap(), bytes);
+        assert!(!f
+            .settings
+            .with_file_name(".settings.json.multiverse.lock")
+            .exists());
+    }
+
+    // Revert note: returning None for malformed policy drops lane trust; rewriting policy or warning twice fails these assertions.
+    #[test]
+    fn malformed_policy_preserves_lane_trust_and_warns_once() {
+        let f = Fixture::new();
+        for policy in [
+            json!(false),
+            json!({"allow": false}),
+            json!({"ask": [false]}),
+            json!({"deny": [false]}),
+        ] {
+            f.seed(json!({"trustedWorkspaces": [f.root], "permissions": policy}));
+            for already_trusted in [false, true] {
+                let mut warnings = Vec::new();
+                let changed = ensure_trusted_with_warning(
+                    &f.home,
+                    &f.lane,
+                    &f.root,
+                    "own-task",
+                    Some(&f.root),
+                    &mut |message| warnings.push(message.to_owned()),
+                )
+                .unwrap();
+                assert_eq!(changed, !already_trusted);
+                let doc: Value = serde_json::from_slice(&fs::read(&f.settings).unwrap()).unwrap();
+                assert_eq!(
+                    doc,
+                    json!({"trustedWorkspaces": [f.root, f.lane], "permissions": policy})
+                );
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].contains("malformed permissions/allow/ask/deny"));
+            }
+        }
+    }
+
+    // Revert note: filtering out the project's own hub omits its live mail mount.
+    #[test]
+    fn same_project_hub_adds_mail_policy() {
+        let f = Fixture::new();
+        f.seed(json!({"trustedWorkspaces": [f.root]}));
+        assert!(ensure_trusted(&f.home, &f.lane, &f.root, "own-task", Some(&f.root)).unwrap());
+        let doc: Value = serde_json::from_slice(&fs::read(&f.settings).unwrap()).unwrap();
+        assert_eq!(
+            doc,
+            json!({
+                "trustedWorkspaces": [f.root, f.lane],
+                "permissions": {"allow": [format!("write_file({})", f.root.join(".multiverse/mail").display())]}
+            })
+        );
     }
 
     #[test]
@@ -207,11 +444,11 @@ mod tests {
             f.home.join(".multiverse/worktrees/own-task"),
         ] {
             fs::create_dir_all(&path).unwrap();
-            assert!(!ensure_trusted(&f.home, &path, &f.root, "own-task").unwrap());
+            assert!(!ensure_trusted(&f.home, &path, &f.root, "own-task", None).unwrap());
             assert_eq!(fs::read(&f.settings).unwrap(), before);
         }
         for task in ["", ".", "..", "../own-task", "own-task/nested", "/own-task"] {
-            assert!(!ensure_trusted(&f.home, &f.lane, &f.root, task).unwrap());
+            assert!(!ensure_trusted(&f.home, &f.lane, &f.root, task, None).unwrap());
         }
     }
 
@@ -263,7 +500,7 @@ mod tests {
         fs::create_dir_all(&lane).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let before = f.seed(json!({"trustedWorkspaces": [root.to_string_lossy()]}));
-        assert!(!ensure_trusted(&f.home, &lane, &root, "own-task").unwrap());
+        assert!(!ensure_trusted(&f.home, &lane, &root, "own-task", None).unwrap());
         assert_eq!(fs::read(&f.settings).unwrap(), before);
     }
 
@@ -292,7 +529,7 @@ mod tests {
         let barrier = std::sync::Barrier::new(2);
         let run = |lane: &Path, task: &str| {
             barrier.wait();
-            assert!(ensure_trusted(&f.home, lane, &f.root, task).unwrap());
+            assert!(ensure_trusted(&f.home, lane, &f.root, task, None).unwrap());
         };
         std::thread::scope(|scope| {
             scope.spawn(|| run(&f.lane, "own-task"));

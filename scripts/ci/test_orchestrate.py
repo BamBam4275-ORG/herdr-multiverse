@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -81,6 +82,39 @@ FORBIDDEN_PLAN_TOKENS = (
     "ubuntu-latest",
     "macos-latest",
 )
+
+
+SCRUBBED_ENV_EXACT = (
+    "GH_REPO",
+    "GH_TOKEN",
+    "MV_GATE_ARTIFACTS",
+    "MV_GATE_ARTIFACTS_DIR",
+    "MV_GATE_HOST_ROLE",
+    "MV_GATE_KEY_FILE",
+    "MV_GATE_RECEIPT_DIR",
+    "MV_GATE_TARGET",
+    "MV_PRIVATE_NAMES",
+    "MV_TEST_PLUGIN_REQUIRE_CLI",
+    "REAL_PYTHON",
+    "RUSTDOCFLAGS",
+    "RUSTUP_TOOLCHAIN",
+    "SSH_PRIVATE_KEY",
+)
+
+SCRUBBED_ENV_PREFIXES = (
+    "GITHUB_",
+    "MV_ORCH_",
+    "ORCH_",
+)
+
+
+def _scrubbed_env():
+    """Copy os.environ without variables inspected by orchestrate.sh, gate.sh, or test shims."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in SCRUBBED_ENV_EXACT and not key.startswith(SCRUBBED_ENV_PREFIXES)
+    }
 
 
 def _path_without(*binaries):
@@ -260,37 +294,7 @@ class _OrchFixtureBase(unittest.TestCase):
         ssh.chmod(0o755)
 
     def orch_env(self, extra=None, unset=()):
-        env = os.environ.copy()
-        for var in (
-            "GITHUB_TOKEN",
-            "GH_TOKEN",
-            "GITHUB_ACTIONS",
-            "GITHUB_OUTPUT",
-            "GITHUB_ENV",
-            "GITHUB_PATH",
-            "MV_ORCH_SSH_KEY",
-            "SSH_PRIVATE_KEY",
-            "MV_ORCH_CONFIG",
-            "MV_ORCH_TEST_MISSING_ROLE",
-            "MV_ORCH_TEST_EMPTY_ROLE",
-            "MV_ORCH_TEST_INVALID_JSON_ROLE",
-            "MV_ORCH_TEST_PARTIAL_ROLE",
-            "MV_ORCH_TEST_PARTIAL_KIND",
-            "MV_ORCH_TEST_PARTIAL_NAME",
-            "MV_ORCH_TEST_FORCE_COMPLETE",
-            "MV_ORCH_TEST_FAIL_ROLE",
-            "MV_ORCH_TEST_FAIL_KIND",
-            "MV_ORCH_TEST_FAIL_NAME",
-            "MV_ORCH_TEST_BAD_COMMIT_ROLE",
-            "MV_ORCH_TEST_BAD_COMMIT_VALUE",
-            "MV_ORCH_TEST_BAD_ROLE_TARGET",
-            "MV_ORCH_TEST_BAD_ROLE_VALUE",
-            "MV_ORCH_TEST_BAD_SCHEMA_ROLE",
-            "MV_ORCH_TEST_BAD_EXIT_CODE_ROLE",
-            "MV_ORCH_TEST_BAD_EXIT_CODE_KIND",
-            "MV_ORCH_TEST_BAD_EXIT_CODE_VALUE",
-        ):
-            env.pop(var, None)
+        env = _scrubbed_env()
         env.update(self.env)
         if extra:
             env.update(extra)
@@ -708,7 +712,7 @@ class RemoteRoleTests(unittest.TestCase):
         }
 
     def _git(self, *args):
-        env = os.environ.copy()
+        env = _scrubbed_env()
         env["HOME"] = str(self.work / "home")
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         return subprocess.run(
@@ -733,6 +737,7 @@ class RemoteRoleTests(unittest.TestCase):
             "#!/bin/sh\n"
             'printf "RUSTUP_TOOLCHAIN=%s\\n" "${RUSTUP_TOOLCHAIN-}" >> "$MV_ORCH_TEST_ENV_LOG"\n'
             'printf "RUSTDOCFLAGS=%s\\n" "${RUSTDOCFLAGS-}" >> "$MV_ORCH_TEST_ENV_LOG"\n'
+            'printf "MV_GATE_HOST_ROLE=%s\\n" "${MV_GATE_HOST_ROLE-}" >> "$MV_ORCH_TEST_ENV_LOG"\n'
             'if [ "${MV_ORCH_TEST_NOISY_STDOUT:-}" = "1" ]; then\n'
             '    printf "cargo stdout noise: %s\\n" "$*"\n'
             "fi\n"
@@ -791,8 +796,7 @@ class RemoteRoleTests(unittest.TestCase):
             self.check_log_path.unlink()
         if self.env_log_path.exists():
             self.env_log_path.unlink()
-        env = os.environ.copy()
-        env.pop("MV_ORCH_TEST_NOISY_STDOUT", None)
+        env = _scrubbed_env()
         env.update(self.env)
         env["MV_ORCH_ROLE"] = role
         if extra:
@@ -807,7 +811,7 @@ class RemoteRoleTests(unittest.TestCase):
         )
 
     def plan_commands_for_role(self, role, msrv="1.99"):
-        env = os.environ.copy()
+        env = _scrubbed_env()
         env.update(self.env)
         plan_proc = subprocess.run(
             ["sh", str(self.repo / "scripts/ci/orchestrate.sh"), "--plan"],
@@ -859,6 +863,26 @@ class RemoteRoleTests(unittest.TestCase):
         env_log = self.env_log_path.read_text()
         self.assertIn("RUSTDOCFLAGS=-D warnings", env_log)
         self.assertIn("RUSTUP_TOOLCHAIN=1.99", env_log)
+
+    def test_parent_env_does_not_leak_into_remote_checks(self):
+        """Revert: drop _scrubbed_env() or MV_GATE_* entries -> fails with leaked parent env in check/env logs."""
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MV_TEST_PLUGIN_REQUIRE_CLI": "1",
+                "MV_GATE_HOST_ROLE": "bogus",
+                "RUSTDOCFLAGS": "-D leaked",
+                "RUSTUP_TOOLCHAIN": "leaked-toolchain",
+            },
+        ):
+            for role in ("mac-runner", "linux-build"):
+                with self.subTest(role=role):
+                    result = self.run_remote(role)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.check_log(), self.plan_commands_for_role(role))
+                    env_lines = self.env_log_path.read_text().splitlines()
+                    self.assertIn("MV_GATE_HOST_ROLE=", env_lines)
+                    self.assertNotIn("MV_GATE_HOST_ROLE=bogus", env_lines)
 
     def test_remote_noisy_stdout_does_not_corrupt_json(self):
         for role in ("mac-runner", "linux-build"):

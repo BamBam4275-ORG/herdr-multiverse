@@ -247,9 +247,15 @@ fn focus_if_open<H: Herdr>(
 }
 
 /// `accounts._routing_log_lock_path`: the same `routing.log.lock` every
-/// other project-level transaction holds (`accounts._project_lock`).
-fn project_lock_path(project_root: &Path) -> PathBuf {
-    project_root.join(".multiverse").join("routing.log.lock")
+/// other project-level transaction holds (`accounts._project_lock`). For the
+/// hub project, migrates any legacy layout into `.multiverse/mail/` first.
+fn project_lock_path(project_root: &Path, is_hub: bool) -> std::io::Result<PathBuf> {
+    if is_hub {
+        Ok(mv_state::log::migrate_hub_mail(project_root)?
+            .join(mv_state::log::ROUTING_LOG_LOCK_FILENAME))
+    } else {
+        mv_state::log::routing_log_lock_path(project_root, false)
+    }
 }
 
 /// `config.dashboard_for` (`config.py:1623-1627`): `--dashboard` is the
@@ -1624,7 +1630,15 @@ fn launch_project<H: Herdr>(
     // runs can both pass the snapshot check above. `_project_lock` plus a
     // fresh listing taken under it lets the second run see the first's
     // workspace instead of creating a duplicate.
-    let lock_path = project_lock_path(path);
+    let is_hub = name == mv_state::activity::HUB_PROJECT_NAME;
+    let lock_path = match project_lock_path(path, is_hub) {
+        Ok(lock_path) => lock_path,
+        Err(error) => {
+            return Outcome::Failed {
+                message: format!("  {name:<20} FAILED — {error}"),
+            };
+        }
+    };
     let _lock = match mv_core::lock::acquire_default(&lock_path, "project") {
         Ok(guard) => guard,
         Err(error) => {

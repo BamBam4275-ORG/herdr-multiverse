@@ -137,9 +137,11 @@ impl TaskEvents {
 /// few lines of fold logic here costs less than reshaping either shape
 /// to fit the other.
 fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>) {
-    let log_path = root.join(".multiverse/routing.log");
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    let Ok(log_path) = mv_state::log::routing_log_path_for_root(root) else {
+        return (by_task, order);
+    };
     let Ok(records) = index_records(&log_path, Selector::Tasks) else {
         return (by_task, order);
     };
@@ -1942,16 +1944,17 @@ fn auto_reconcile_project(
         // A newly reconciled BLOCKED task can also be superseded in this
         // pass. Retain its reconciliation result's line, before the later
         // correction, just as Python's intermediate re-read does.
-        for record in index_records(&root.join(".multiverse/routing.log"), Selector::Tasks)
-            .unwrap_or_default()
-        {
-            let Ok(parsed) = record.parse() else {
-                continue;
-            };
-            if parsed.event() == "result" {
-                if let Some(id) = parsed.fields.get("task") {
-                    if outcome.recorded.contains(id) {
-                        outcome_lines.insert(id.clone(), Some(record.entry.ordinal as usize + 1));
+        if let Ok(log_path) = mv_state::log::routing_log_path_for_root(root) {
+            for record in index_records(&log_path, Selector::Tasks).unwrap_or_default() {
+                let Ok(parsed) = record.parse() else {
+                    continue;
+                };
+                if parsed.event() == "result" {
+                    if let Some(id) = parsed.fields.get("task") {
+                        if outcome.recorded.contains(id) {
+                            outcome_lines
+                                .insert(id.clone(), Some(record.entry.ordinal as usize + 1));
+                        }
                     }
                 }
             }

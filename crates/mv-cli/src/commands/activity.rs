@@ -1787,7 +1787,7 @@ mod tests {
     fn update_then_inbox_round_trip_on_one_project_log() {
         let root = temp_dir("update-inbox");
         let log = ProjectLog::open("multiverse".to_owned(), &root);
-        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::create_dir_all(log.log_path().parent().unwrap()).unwrap();
         std::fs::write(
             log.log_path(),
             "2026-01-01T00:00:00+00:00\tv=1\tseq=1\tevent=dispatch\ttask=20261101-fixer-abcdef\n",

@@ -18,10 +18,43 @@ pub const OWNER_LABEL: &str = "multiverse.owner";
 /// Docker label marking a workload as one this module may ever report on
 /// for cleanup purposes; absent or not `"1"` means "not ours to touch".
 pub const TEMP_LABEL: &str = "multiverse.temp";
+/// Reason emitted when `[docker] context` is unset and no `docker` probe is run.
+pub const NOT_CONFIGURED_REASON: &str = "not configured ([docker] context unset)";
+/// Host-report line emitted in place of `"docker: unavailable"` when
+/// `[docker] context` is unset.
+pub const NOT_CONFIGURED_LINE: &str = "docker: not configured ([docker] context unset)";
+
+/// Normalizes an optional Docker context name: `None`, empty, and
+/// whitespace-only values all mean "unset".
+pub(crate) fn normalized_context(context: Option<&str>) -> Option<&str> {
+    context.map(str::trim).filter(|ctx| !ctx.is_empty())
+}
+
+fn not_configured_host_report() -> HostReport {
+    HostReport {
+        lines: vec![NOT_CONFIGURED_LINE.into()],
+        ..HostReport::default()
+    }
+}
+
+fn probe_docker<'a>(
+    docker_context: &'a str,
+    args: &[&'a str],
+    probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+) -> Option<String> {
+    let mut full_args: Vec<&'a str> = Vec::with_capacity(args.len() + 2);
+    full_args.push("--context");
+    full_args.push(docker_context);
+    full_args.extend_from_slice(args);
+    probe("docker", &full_args)
+}
 
 /// Why a labelled-workload probe or parse failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DockerReportError {
+    /// `[docker] context` is unset, so no `docker` subprocess was spawned.
+    #[error("docker: not configured ([docker] context unset)")]
+    NotConfigured,
     /// The `docker ps` subprocess itself could not be run.
     #[error("Docker report probe failed: {0}")]
     Probe(#[from] HerdrError),
@@ -71,8 +104,13 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Explicit executable seam for isolated probes and tests. The runner supplies
 /// capture, no-shell argv execution, and a bounded synchronous timeout.
-pub fn collect_with(binary: &Path) -> Result<DockerReport, DockerReportError> {
-    collect_with_timeout(binary, DEFAULT_TIMEOUT)
+/// When `docker_context` is unset or empty, returns
+/// [`DockerReportError::NotConfigured`] without spawning `binary`.
+pub fn collect_with(
+    binary: &Path,
+    docker_context: Option<&str>,
+) -> Result<DockerReport, DockerReportError> {
+    collect_with_timeout(binary, docker_context, DEFAULT_TIMEOUT)
 }
 
 /// Same as [`collect_with`], but with an explicit timeout bound. Lets a test
@@ -81,11 +119,17 @@ pub fn collect_with(binary: &Path) -> Result<DockerReport, DockerReportError> {
 /// delay into a probe timeout, without loosening the real default.
 pub fn collect_with_timeout(
     binary: &Path,
+    docker_context: Option<&str>,
     timeout: Duration,
 ) -> Result<DockerReport, DockerReportError> {
+    let Some(docker_context) = normalized_context(docker_context) else {
+        return Err(DockerReportError::NotConfigured);
+    };
     let command = HerdrCommand {
         argv: vec![
             binary.to_string_lossy().into_owned(),
+            "--context".into(),
+            docker_context.into(),
             "ps".into(),
             "--all".into(),
             "--no-trunc".into(),
@@ -104,9 +148,12 @@ pub fn collect_with_timeout(
     parse_ps(&output.stdout)
 }
 
-/// Production entry point: probes the real `docker` binary on `PATH`.
-pub fn collect() -> Result<DockerReport, DockerReportError> {
-    collect_with(Path::new("docker"))
+/// Production entry point: probes the real `docker` binary on `PATH` using
+/// `docker_context` (`--context <name>`). When `docker_context` is unset or
+/// empty, returns [`DockerReportError::NotConfigured`] without spawning
+/// `docker`.
+pub fn collect(docker_context: Option<&str>) -> Result<DockerReport, DockerReportError> {
+    collect_with(Path::new("docker"), docker_context)
 }
 
 /// Parse `docker ps --all --no-trunc --format '{{json .}}'`. Unknown Docker
@@ -259,18 +306,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn isolated_probe_uses_only_read_argv_and_propagates_failure() {
+        // Revert-mutation: drop --context <name> from collect_with_timeout -> fake-docker exits 9 and test fails.
         use crate::directives::tests::TempDir;
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let binary = dir.0.join("fake-docker");
-        std::fs::write(&binary, "#!/bin/sh\n[ \"$#\" -eq 5 ] || exit 9\n[ \"$1\" = ps ] || exit 9\n[ \"$2\" = --all ] || exit 9\n[ \"$3\" = --no-trunc ] || exit 9\n[ \"$4\" = --format ] || exit 9\n[ \"$5\" = '{{json .}}' ] || exit 9\nprintf '%s\\n' '{\"ID\":\"fake\",\"Names\":\"test\",\"Image\":\"test:1\",\"Status\":\"Up\",\"Labels\":\"multiverse.owner=demo/orch,multiverse.temp=1\"}'\n").unwrap();
+        std::fs::write(&binary, "#!/bin/sh\n[ \"$#\" -eq 7 ] || exit 9\n[ \"$1\" = --context ] || exit 9\n[ \"$2\" = build-host ] || exit 9\n[ \"$3\" = ps ] || exit 9\n[ \"$4\" = --all ] || exit 9\n[ \"$5\" = --no-trunc ] || exit 9\n[ \"$6\" = --format ] || exit 9\n[ \"$7\" = '{{json .}}' ] || exit 9\nprintf '%s\\n' '{\"ID\":\"fake\",\"Names\":\"test\",\"Image\":\"test:1\",\"Status\":\"Up\",\"Labels\":\"multiverse.owner=demo/orch,multiverse.temp=1\"}'\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         // A generous bound: this only runs a trivial echo-only fake binary, so
         // the real 10s production default stays tight while this test tolerates
         // scheduling delay under host contention instead of flaking on it.
         let timeout = Duration::from_secs(60);
         assert_eq!(
-            collect_with_timeout(&binary, timeout)
+            collect_with_timeout(&binary, Some("build-host"), timeout)
                 .unwrap()
                 .containers
                 .len(),
@@ -278,10 +326,44 @@ mod tests {
         );
         std::fs::write(&binary, "#!/bin/sh\nexit 7\n").unwrap();
         assert!(matches!(
-            collect_with_timeout(&binary, timeout),
+            collect_with_timeout(&binary, Some("build-host"), timeout),
             Err(DockerReportError::Exit(7))
         ));
-        assert!(collect_with_timeout(&dir.0.join("missing"), timeout).is_err());
+        assert!(collect_with_timeout(&dir.0.join("missing"), Some("build-host"), timeout).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_with_unset_context_spawns_no_docker_and_reports_not_configured() {
+        // Revert-mutation: move the unset-context guard after mv_herdr::run::run in collect_with_timeout -> marker file is created and test fails.
+        use crate::directives::tests::TempDir;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let binary = dir.0.join("fake-docker");
+        let marker = dir.0.join("spawned");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let timeout = Duration::from_secs(60);
+        for context in [None, Some(""), Some("   ")] {
+            let err = collect_with_timeout(&binary, context, timeout)
+                .expect_err("unset context must not run docker");
+            assert!(
+                matches!(err, DockerReportError::NotConfigured),
+                "for {context:?}: {err:?}"
+            );
+            assert!(
+                err.to_string().contains(NOT_CONFIGURED_REASON),
+                "for {context:?}: {err}"
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "docker binary must never be spawned when context is unset"
+        );
     }
 }
 
@@ -315,19 +397,26 @@ pub fn host_probe(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// Production entry point for the host-wide advisory scan: probes the real
-/// `docker` binary on `PATH` via [`host_probe`].
-pub fn report() -> HostReport {
-    report_with(&mut host_probe)
+/// `docker` binary on `PATH` via [`host_probe`] with `--context <name>`, or
+/// reports Docker unconfigured without spawning `docker` when `docker_context`
+/// is unset.
+pub fn report(docker_context: Option<&str>) -> HostReport {
+    report_with(docker_context, &mut host_probe)
 }
 
 /// Sweep also accepts Python's existing hub cache. Reading it stays
-/// advisory: expired, future, and incomplete records fall back to a probe.
-/// Rendering uses this pass's clock and task owners, even on a cache hit.
+/// advisory: expired, future, incomplete, and missing- or mismatched-context
+/// records fall back to a probe. Rendering uses this pass's clock and task
+/// owners, even on a cache hit. When `[docker] context` is unset, returns
+/// the unconfigured report without spawning `docker`.
 pub fn report_for_sweep_with(
     config: &mv_config::load::Config,
     now: time::OffsetDateTime,
     probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
 ) -> HostReport {
+    let Some(docker_context) = normalized_context(config.docker.context.as_deref()) else {
+        return not_configured_host_report();
+    };
     let owners = config
         .projects
         .values()
@@ -351,20 +440,32 @@ pub fn report_for_sweep_with(
         .and_then(|project| project.path.value())
         .filter(|root| !root.is_empty())
     {
-        if let Some(report) = cached_report(Path::new(root), now, &owners) {
+        if let Some(report) = cached_report(Path::new(root), now, &owners, docker_context) {
             return report;
         }
     }
-    report_with_context(now, Some(&owners), probe)
+    report_with_context(now, Some(&owners), Some(docker_context), probe)
 }
 
+/// Reads the hub project's `.multiverse/dockerreport-cache.json`, which is
+/// produced by hub tooling outside this repository (no code here writes it).
+///
+/// Cache contract: the JSON record must carry a non-empty `"context"` string
+/// equal (after trimming) to the configured `[docker] context`. Otherwise the
+/// lookup is a miss and `sweep` re-probes with `--context <name>`.
 fn cached_report(
     root: &Path,
     now: time::OffsetDateTime,
     owners: &std::collections::BTreeSet<String>,
+    docker_context: &str,
 ) -> Option<HostReport> {
+    let docker_context = normalized_context(Some(docker_context))?;
     let text = std::fs::read_to_string(root.join(".multiverse/dockerreport-cache.json")).ok()?;
     let facts: Value = serde_json::from_str(&text).ok()?;
+    let cached_context = normalized_context(facts.get("context").and_then(Value::as_str))?;
+    if cached_context != docker_context {
+        return None;
+    }
     let when = mv_core::time::parse_flexible(facts.get("when")?.as_str()?).ok()?;
     if now < when || now >= when + time::Duration::minutes(30) {
         return None;
@@ -405,9 +506,13 @@ fn cached_report(
 
 /// Fresh host facts rendered with Python's sweep wording and silence rules.
 /// A failed core probe collapses the whole report; volume failures preserve
-/// the core facts and name only that unavailable section.
-pub fn report_with(probe: &mut impl FnMut(&str, &[&str]) -> Option<String>) -> HostReport {
-    report_with_context(mv_core::time::now_utc(), None, probe)
+/// the core facts and name only that unavailable section. When
+/// `docker_context` is unset or empty, no `docker` probe is invoked.
+pub fn report_with(
+    docker_context: Option<&str>,
+    probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+) -> HostReport {
+    report_with_context(mv_core::time::now_utc(), None, docker_context, probe)
 }
 
 /// Same as [`report_with`], but with an explicit clock and the set of
@@ -418,21 +523,26 @@ pub fn report_with(probe: &mut impl FnMut(&str, &[&str]) -> Option<String>) -> H
 pub fn report_with_context(
     now: time::OffsetDateTime,
     in_progress_owners: Option<&std::collections::BTreeSet<String>>,
+    docker_context: Option<&str>,
     probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
 ) -> HostReport {
+    let Some(docker_context) = normalized_context(docker_context) else {
+        return not_configured_host_report();
+    };
     let unavailable = || HostReport {
         lines: vec!["docker: unavailable".into()],
         ..HostReport::default()
     };
-    let Some(containers) = probe(
-        "docker",
+    let Some(containers) = probe_docker(
+        docker_context,
         &["ps", "-a", "--no-trunc", "--format", "{{json .}}"],
+        probe,
     )
     .map(|text| host_rows(&text)) else {
         return unavailable();
     };
-    let Some(images) =
-        probe("docker", &["images", "--format", "{{json .}}"]).map(|text| host_rows(&text))
+    let Some(images) = probe_docker(docker_context, &["images", "--format", "{{json .}}"], probe)
+        .map(|text| host_rows(&text))
     else {
         return unavailable();
     };
@@ -451,7 +561,7 @@ pub fn report_with_context(
     for (repo, ids) in ids.into_iter().filter(|(_, ids)| ids.len() > 2) {
         let mut args = vec!["image", "inspect", "--format", "{{json .RepoDigests}}"];
         args.extend(ids.iter().map(String::as_str));
-        let Some(text) = probe("docker", &args) else {
+        let Some(text) = probe_docker(docker_context, &args, probe) else {
             return unavailable();
         };
         let digests: Vec<Value> = text
@@ -469,9 +579,12 @@ pub fn report_with_context(
             ));
         }
     }
-    let Some(usage) =
-        probe("docker", &["system", "df", "--format", "{{json .}}"]).map(|text| host_rows(&text))
-    else {
+    let Some(usage) = probe_docker(
+        docker_context,
+        &["system", "df", "--format", "{{json .}}"],
+        probe,
+    )
+    .map(|text| host_rows(&text)) else {
         return unavailable();
     };
     let find = |kind: &str| {
@@ -517,7 +630,11 @@ pub fn report_with_context(
             field(volumes, "Reclaimable")
         ));
     }
-    if let Some(text) = probe("docker", &["volume", "ls", "--format", "{{json .}}"]) {
+    if let Some(text) = probe_docker(
+        docker_context,
+        &["volume", "ls", "--format", "{{json .}}"],
+        probe,
+    ) {
         let mut mounts: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
         for row in &containers {
             let labels = host_labels(row);
@@ -780,11 +897,13 @@ mod host_tests {
 
     #[test]
     fn host_scan_reports_only_excess_local_images_attributed_volumes_and_one_summary() {
+        // Revert-mutation: drop --context from any host probe (ps, images, image inspect, system df, or volume ls) -> prefix assertion fails.
         let mut calls = Vec::new();
-        let report = report_with_context(now(), None, &mut |program, args| {
+        let report = report_with_context(now(), None, Some("build-host"), &mut |program, args| {
             assert_eq!(program, "docker");
             calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
-            Some(match args {
+            assert_eq!(&args[..2], ["--context", "build-host"]);
+            Some(match &args[2..] {
                 ["ps", "-a", "--no-trunc", "--format", "{{json .}}"] => concat!(
                     "{\"Names\":\"compose\",\"State\":\"running\",\"Labels\":\"com.docker.compose.project=demo\",\"Mounts\":\"shared\"}\n",
                     "{\"Names\":\"owned\",\"Labels\":\"multiverse.owner=other/orch\",\"Mounts\":\"shared\"}\n",
@@ -813,6 +932,12 @@ mod host_tests {
             })
         });
         assert_eq!(calls.len(), 6);
+        assert!(
+            calls
+                .iter()
+                .all(|argv| argv.len() >= 2 && argv[0] == "--context" && argv[1] == "build-host"),
+            "every docker probe must begin with --context build-host: {calls:?}"
+        );
         assert_eq!(report.lines, [
             "docker: local keeps 3 images (deployed + previous is the rule)",
             "docker: volume labeled project=label (compose label)",
@@ -825,14 +950,21 @@ mod host_tests {
 
     #[test]
     fn core_failures_collapse_but_volume_failure_preserves_core_facts() {
+        // Revert-mutation: drop --context from any core or volume probe in report_with_context -> prefix assertion fails.
         for failing in ["ps", "images", "system"] {
-            let report = report_with(&mut |_, args| (args[0] != failing).then(String::new));
+            let report = report_with(Some("build-host"), &mut |_, args| {
+                assert_eq!(&args[..2], ["--context", "build-host"]);
+                (args[2] != failing).then(String::new)
+            });
             assert_eq!(report.lines, ["docker: unavailable"]);
         }
-        let report = report_with(&mut |_, args| match args[0] {
-            "volume" => None,
-            "system" => Some("{\"Type\":\"Build Cache\",\"Reclaimable\":\"1GB\"}".into()),
-            _ => Some(String::new()),
+        let report = report_with(Some("build-host"), &mut |_, args| {
+            assert_eq!(&args[..2], ["--context", "build-host"]);
+            match args[2] {
+                "volume" => None,
+                "system" => Some("{\"Type\":\"Build Cache\",\"Reclaimable\":\"1GB\"}".into()),
+                _ => Some(String::new()),
+            }
         });
         assert_eq!(
             report.lines,
@@ -842,12 +974,17 @@ mod host_tests {
             ]
         );
         assert_eq!(
-            report_with(&mut |_, _| Some("not JSON\n[]\n{}\n".into())).lines,
+            report_with(Some("build-host"), &mut |_, _| Some(
+                "not JSON\n[]\n{}\n".into()
+            ))
+            .lines,
             ["docker: volume  unattributed"]
         );
-        assert!(report_with(&mut |_, _| Some("not JSON\n[]\n".into()))
-            .lines
-            .is_empty());
+        assert!(report_with(Some("build-host"), &mut |_, _| Some(
+            "not JSON\n[]\n".into()
+        ))
+        .lines
+        .is_empty());
     }
 
     #[test]
@@ -856,43 +993,52 @@ mod host_tests {
         let path = dir.path().join(".multiverse/dockerreport-cache.json");
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         let facts = json!({
+            "context": "build-host",
             "when": "2026-11-06T11:50:00+00:00", "available": true,
             "containers": [container("old", "exited", "", "2026-11-06 10:00:00 +0000 UTC")],
             "images": [], "volumes": [], "summary": "docker: images 1GB reclaimable, build cache unknown reclaimable",
         });
         std::fs::write(&path, facts.to_string()).unwrap();
-        assert_eq!(cached_report(dir.path(), now(), &BTreeSet::new()).unwrap().lines, [
-            "docker: stopped container old (2 hr) unlabeled (as of 10 min ago)",
-            "docker: images 1GB reclaimable, build cache unknown reclaimable (as of 10 min ago)",
-        ]);
+        assert_eq!(
+            cached_report(dir.path(), now(), &BTreeSet::new(), "build-host")
+                .unwrap()
+                .lines,
+            [
+                "docker: stopped container old (2 hr) unlabeled (as of 10 min ago)",
+                "docker: images 1GB reclaimable, build cache unknown reclaimable (as of 10 min ago)",
+            ]
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), facts.to_string());
         assert!(cached_report(
             dir.path(),
             now() + time::Duration::minutes(20),
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            "build-host",
         )
         .is_none());
         assert!(cached_report(
             dir.path(),
             now() - time::Duration::minutes(11),
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            "build-host",
         )
         .is_none());
         let mut partial = facts.clone();
         partial.as_object_mut().unwrap().remove("volumes");
         std::fs::write(&path, partial.to_string()).unwrap();
-        assert!(cached_report(dir.path(), now(), &BTreeSet::new()).is_none());
+        assert!(cached_report(dir.path(), now(), &BTreeSet::new(), "build-host").is_none());
         partial["volumes"] = json!([]);
         partial["containers"][0]["Names"] = json!(42);
         std::fs::write(&path, partial.to_string()).unwrap();
-        assert!(cached_report(dir.path(), now(), &BTreeSet::new()).is_none());
+        assert!(cached_report(dir.path(), now(), &BTreeSet::new(), "build-host").is_none());
         std::fs::write(
             &path,
-            json!({"when":"2026-11-06T11:50:00Z", "available":false}).to_string(),
+            json!({"context": "build-host", "when":"2026-11-06T11:50:00Z", "available":false})
+                .to_string(),
         )
         .unwrap();
         assert_eq!(
-            cached_report(dir.path(), now(), &BTreeSet::new())
+            cached_report(dir.path(), now(), &BTreeSet::new(), "build-host")
                 .unwrap()
                 .lines,
             ["docker: unavailable"]
@@ -900,25 +1046,261 @@ mod host_tests {
     }
 
     #[test]
-    fn failed_image_inspect_does_not_publish_a_partial_report() {
+    fn cached_report_misses_without_context_or_on_context_mismatch_and_hits_same_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".multiverse/dockerreport-cache.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+
+        // Old-format cache with no "context" field must be a miss, not an error.
+        let old_format = json!({
+            "when": "2026-11-06T11:50:00+00:00",
+            "available": true,
+            "containers": [container("old", "exited", "", "2026-11-06 10:00:00 +0000 UTC")],
+            "images": [],
+            "volumes": [],
+            "summary": "docker: images 1GB reclaimable, build cache unknown reclaimable",
+        });
+        std::fs::write(&path, old_format.to_string()).unwrap();
+        assert!(cached_report(dir.path(), now(), &BTreeSet::new(), "ctx-b").is_none());
+
+        // Null, non-string, empty, and whitespace-only context values are also misses.
+        for bad_context in [json!(null), json!(42), json!(""), json!("   ")] {
+            let mut record = old_format.clone();
+            record["context"] = bad_context;
+            std::fs::write(&path, record.to_string()).unwrap();
+            assert!(cached_report(dir.path(), now(), &BTreeSet::new(), "ctx-b").is_none());
+        }
+
+        // Unavailable cache from old format or another context must also miss.
+        for unavailable in [
+            json!({"when": "2026-11-06T11:50:00Z", "available": false}),
+            json!({"context": "ctx-a", "when": "2026-11-06T11:50:00Z", "available": false}),
+        ] {
+            std::fs::write(&path, unavailable.to_string()).unwrap();
+            assert!(cached_report(dir.path(), now(), &BTreeSet::new(), "ctx-b").is_none());
+        }
+
+        // Cache for context A misses when asking for context B, and hits for context A.
+        let mut ctx_a = old_format;
+        ctx_a["context"] = json!("ctx-a");
+        std::fs::write(&path, ctx_a.to_string()).unwrap();
+        assert!(cached_report(dir.path(), now(), &BTreeSet::new(), "ctx-b").is_none());
         assert_eq!(
-            report_with(&mut |_, args| match args[0] {
-                "images" => Some(
-                    ["a", "b", "c"]
-                        .map(|id| json!({"Repository":"local", "ID":id}).to_string())
-                        .join("\n")
+            cached_report(dir.path(), now(), &BTreeSet::new(), "ctx-a")
+                .unwrap()
+                .lines,
+            [
+                "docker: stopped container old (2 hr) unlabeled (as of 10 min ago)",
+                "docker: images 1GB reclaimable, build cache unknown reclaimable (as of 10 min ago)",
+            ]
+        );
+    }
+
+    #[test]
+    fn report_for_sweep_with_cache_misses_old_or_other_context_and_hits_same_context() {
+        // Revert-mutation: skip the context check in cached_report or omit --context on re-probe -> stale cache is served or prefix check fails.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = dir.path().join("hub");
+        let cache_path = hub.join(".multiverse/dockerreport-cache.json");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+
+        let config_for = |context: Option<&str>| {
+            let toml_text = match context {
+                Some(ctx) => format!(
+                    "[projects.multiverse]\npath = {:?}\n[docker]\ncontext = {ctx:?}\n",
+                    hub.to_string_lossy()
                 ),
-                "image" => None,
-                _ => Some(String::new()),
+                None => format!(
+                    "[projects.multiverse]\npath = {:?}\n",
+                    hub.to_string_lossy()
+                ),
+            };
+            mv_config::load::load_config_str(&toml_text, &dir.path().join("config.toml")).unwrap()
+        };
+        let config_b = config_for(Some("ctx-b"));
+
+        let live_probe =
+            |calls: &mut Vec<Vec<String>>, program: &str, args: &[&str]| -> Option<String> {
+                assert_eq!(program, "docker");
+                calls.push(args.iter().map(|arg| (*arg).to_owned()).collect());
+                Some(match args {
+                    ["--context", "ctx-b", "system", "df", "--format", "{{json .}}"] => {
+                        "{\"Type\":\"Images\",\"Reclaimable\":\"1GB (50%)\"}\n".into()
+                    }
+                    ["--context", "ctx-b", ..] => String::new(),
+                    _ => panic!("expected --context ctx-b re-probe, got {args:?}"),
+                })
+            };
+
+        // 1. Old-format cache with no context -> miss and re-probe with --context ctx-b.
+        let old_format = json!({
+            "when": "2026-11-06T11:50:00+00:00",
+            "available": true,
+            "containers": [container("stale-old", "exited", "", "2026-11-06 10:00:00 +0000 UTC")],
+            "images": [],
+            "volumes": [],
+            "summary": "docker: images 9GB reclaimable, build cache unknown reclaimable",
+        });
+        std::fs::write(&cache_path, old_format.to_string()).unwrap();
+        let mut calls = Vec::new();
+        let report = report_for_sweep_with(&config_b, now(), &mut |program, args| {
+            live_probe(&mut calls, program, args)
+        });
+        assert_eq!(calls.len(), 4);
+        assert!(calls
+            .iter()
+            .all(|argv| argv.len() >= 2 && argv[0] == "--context" && argv[1] == "ctx-b"));
+        assert_eq!(
+            report.lines,
+            ["docker: images 1GB (50%) reclaimable, build cache unknown reclaimable"]
+        );
+
+        // 2. Cache for context A while config says B -> miss and re-probe with --context ctx-b.
+        let mut ctx_a_cache = old_format.clone();
+        ctx_a_cache["context"] = json!("ctx-a");
+        ctx_a_cache["containers"] = json!([container(
+            "from-ctx-a",
+            "exited",
+            "",
+            "2026-11-06 10:00:00 +0000 UTC"
+        )]);
+        std::fs::write(&cache_path, ctx_a_cache.to_string()).unwrap();
+        let mut calls = Vec::new();
+        let report = report_for_sweep_with(&config_b, now(), &mut |program, args| {
+            live_probe(&mut calls, program, args)
+        });
+        assert_eq!(calls.len(), 4);
+        assert!(calls
+            .iter()
+            .all(|argv| argv.len() >= 2 && argv[0] == "--context" && argv[1] == "ctx-b"));
+        assert_eq!(
+            report.lines,
+            ["docker: images 1GB (50%) reclaimable, build cache unknown reclaimable"]
+        );
+
+        // 3. Cache for context B while config says B -> hit with zero probes spawned.
+        let mut ctx_b_cache = old_format;
+        ctx_b_cache["context"] = json!("ctx-b");
+        ctx_b_cache["containers"] = json!([container(
+            "from-ctx-b",
+            "exited",
+            "",
+            "2026-11-06 10:00:00 +0000 UTC"
+        )]);
+        std::fs::write(&cache_path, ctx_b_cache.to_string()).unwrap();
+        let mut hit_calls = 0usize;
+        let report = report_for_sweep_with(&config_b, now(), &mut |program, args| {
+            hit_calls += 1;
+            panic!("matching cache hit must not probe {program} {args:?}");
+        });
+        assert_eq!(hit_calls, 0);
+        assert_eq!(
+            report.lines,
+            [
+                "docker: stopped container from-ctx-b (2 hr) unlabeled (as of 10 min ago)",
+                "docker: images 9GB reclaimable, build cache unknown reclaimable (as of 10 min ago)",
+            ]
+        );
+
+        // 4. Unset config context with fresh cache still on disk -> not configured, zero probes.
+        let config_unset = config_for(None);
+        let mut unset_calls = 0usize;
+        let report = report_for_sweep_with(&config_unset, now(), &mut |program, args| {
+            unset_calls += 1;
+            panic!("unset [docker] context must never probe {program} {args:?}");
+        });
+        assert_eq!(unset_calls, 0);
+        assert_eq!(report.lines, [NOT_CONFIGURED_LINE]);
+    }
+
+    #[test]
+    fn failed_image_inspect_does_not_publish_a_partial_report() {
+        // Revert-mutation: drop --context from the image-inspect call -> prefix assertion fails.
+        assert_eq!(
+            report_with(Some("build-host"), &mut |_, args| {
+                assert_eq!(&args[..2], ["--context", "build-host"]);
+                match args[2] {
+                    "images" => Some(
+                        ["a", "b", "c"]
+                            .map(|id| json!({"Repository":"local", "ID":id}).to_string())
+                            .join("\n"),
+                    ),
+                    "image" => None,
+                    _ => Some(String::new()),
+                }
             })
             .lines,
             ["docker: unavailable"]
         );
     }
 
+    #[test]
+    fn unset_docker_context_spawns_no_probe_and_reports_not_configured() {
+        // Revert-mutation: move the unset-context guard after the probe in report_with_context or report_for_sweep_with -> probe panics and test fails.
+        for context in [None, Some(""), Some("   ")] {
+            let mut calls = 0usize;
+            let report = report_with(context, &mut |program, args| {
+                calls += 1;
+                panic!("unset context must never probe {program} {args:?}");
+            });
+            assert_eq!(calls, 0);
+            assert_eq!(report.lines, [NOT_CONFIGURED_LINE]);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for toml_text in ["", "[docker]\ncontext = \"\"\n"] {
+            let config =
+                mv_config::load::load_config_str(toml_text, &dir.path().join("config.toml"))
+                    .unwrap();
+            let mut calls = 0usize;
+            let report = report_for_sweep_with(&config, now(), &mut |program, args| {
+                calls += 1;
+                panic!("unset [docker] context must never probe {program} {args:?}");
+            });
+            assert_eq!(calls, 0);
+            assert_eq!(report.lines, [NOT_CONFIGURED_LINE]);
+        }
+    }
+
+    #[test]
+    fn report_for_sweep_with_configured_context_prefixes_every_docker_call() {
+        // Revert-mutation: drop --context from report_for_sweep_with or any probe it invokes -> prefix assertion fails.
+        let dir = tempfile::tempdir().unwrap();
+        let config = mv_config::load::load_config_str(
+            "[docker]\ncontext = \"build-host\"\n",
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let mut calls = Vec::new();
+        let report = report_for_sweep_with(&config, now(), &mut |program, args| {
+            assert_eq!(program, "docker");
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            Some(match args {
+                ["--context", "build-host", "images", ..] => ["a", "b", "c"]
+                    .map(|id| json!({"Repository":"local", "ID":id}).to_string())
+                    .join("\n"),
+                ["--context", "build-host", "image", "inspect", ..] => "[]\n[]\n[]\n".into(),
+                ["--context", "build-host", ..] => String::new(),
+                _ => panic!("expected --context build-host prefix, got {args:?}"),
+            })
+        });
+        assert_eq!(calls.len(), 5);
+        assert!(
+            calls
+                .iter()
+                .all(|argv| argv.len() >= 2 && argv[0] == "--context" && argv[1] == "build-host"),
+            "every docker call must begin with --context build-host: {calls:?}"
+        );
+        assert_eq!(
+            report.lines,
+            ["docker: local keeps 3 images (deployed + previous is the rule)"]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn subprocess_probe_captures_only_fake_docker_output() {
+        // Revert-mutation: drop or alter forwarded argv in host_probe -> fake-docker exits 9 and test fails.
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("fake-docker");

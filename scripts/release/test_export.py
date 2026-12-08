@@ -157,7 +157,7 @@ class ExportFixture(unittest.TestCase):
         ssh_log = self.work / "ssh-calls.jsonl"
         remote_check_log = self.work / "remote-checks.jsonl"
 
-        for name in ("dirname", "find", "mkdir", "mktemp", "rm", "sh", "tar"):
+        for name in ("dirname", "find", "mkdir", "mktemp", "rm", "rmdir", "sh", "tar"):
             link = remote_tools / name
             if not link.exists():
                 link.symlink_to(shutil.which(name))
@@ -899,11 +899,11 @@ class SyncTests(ExportFixture):
             self.assertEqual(rec["cargo_target_dir"], str(host_cargo_target))
             self.assertEqual(rec["readme"], "public source\n")
 
-        # Remote <export-id> cleaned up; nothing created <dir>/target.
+        # Remote mv-export and lock cleaned up; nothing created <dir>/target.
         self.assertEqual(list(remote_dir.iterdir()), [])
         self.assertFalse((remote_dir / "target").exists())
         ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-        self.assertEqual(len(ssh_calls), 6)
+        self.assertEqual(len(ssh_calls), 8)
         self.assertTrue(all(call["host"] == "build-host" for call in ssh_calls))
         for call in ssh_calls:
             self.assertNotIn("CARGO_TARGET_DIR", call["remote_cmd"])
@@ -974,8 +974,8 @@ class RemoteVerifyTests(ExportFixture):
             self.assertIn(expected, result.stdout)
 
         ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-        # unpack, cargo build, cargo test, conformance, remote gitleaks probe, cleanup
-        self.assertEqual(len(ssh_calls), 6)
+        # lock, unpack, cargo build, cargo test, conformance, remote gitleaks probe, cleanup rm, cleanup rmdir
+        self.assertEqual(len(ssh_calls), 8)
         self.assertTrue(all(call["host"] == "build-host" for call in ssh_calls))
         # Remote commands must never set CARGO_TARGET_DIR/CARGO_HOME or unset
         # CARGO_BUILD_BUILD_DIR unless explicitly overridden via env vars.
@@ -984,12 +984,13 @@ class RemoteVerifyTests(ExportFixture):
             self.assertNotIn("CARGO_HOME", call["remote_cmd"])
             self.assertNotIn("CARGO_BUILD_BUILD_DIR", call["remote_cmd"])
             self.assertNotIn("/target", call["remote_cmd"])
-        # First call streams the git archive on stdin; later calls pass empty stdin.
-        self.assertGreater(ssh_calls[0]["stdin_len"], 0)
-        with tarfile.open(ssh_calls[0]["stdin_file"], "r:") as tf:
+        # Lock call passes empty stdin; unpack call streams the git archive; later calls pass empty stdin.
+        self.assertEqual(ssh_calls[0]["stdin_len"], 0)
+        self.assertGreater(ssh_calls[1]["stdin_len"], 0)
+        with tarfile.open(ssh_calls[1]["stdin_file"], "r:") as tf:
             self.assertIn("README.md", tf.getnames())
             self.assertEqual(tf.extractfile("README.md").read(), b"public source\n")
-        for call in ssh_calls[1:]:
+        for call in ssh_calls[2:]:
             self.assertEqual(call["stdin_len"], 0)
 
         remote_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
@@ -1000,8 +1001,8 @@ class RemoteVerifyTests(ExportFixture):
         remote_cwds = {rec["cwd"] for rec in remote_records}
         self.assertEqual(len(remote_cwds), 1)
         remote_work = Path(next(iter(remote_cwds)))
-        self.assertEqual(remote_work.parent.resolve(), remote_dir.resolve())
-        self.assertFalse(remote_work.exists(), "remote <export-id> dir must be removed after checks")
+        self.assertEqual(remote_work, (remote_dir / "mv-export").resolve())
+        self.assertFalse(remote_work.exists(), "remote mv-export dir must be removed after checks")
         self.assertEqual(list(remote_dir.iterdir()), [])
         self.assertFalse((remote_dir / "target").exists())
 
@@ -1050,13 +1051,13 @@ class RemoteVerifyTests(ExportFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-        # Calls 1..3 are cargo build, cargo test, conformance.
-        for call in ssh_calls[1:4]:
+        # Calls 2..4 are cargo build, cargo test, conformance.
+        for call in ssh_calls[2:5]:
             self.assertIn("export CARGO_HOME=", call["remote_cmd"])
             self.assertIn("export CARGO_TARGET_DIR=", call["remote_cmd"])
             self.assertNotIn("CARGO_BUILD_BUILD_DIR", call["remote_cmd"])
-        # Unpack, gitleaks probe, and cleanup must not set Cargo vars or <dir>/target.
-        for call in (ssh_calls[0], ssh_calls[4], ssh_calls[5]):
+        # Lock, unpack, gitleaks probe, and cleanup must not set Cargo vars or <dir>/target.
+        for call in (ssh_calls[0], ssh_calls[1], ssh_calls[5], ssh_calls[6], ssh_calls[7]):
             self.assertNotIn("CARGO_TARGET_DIR", call["remote_cmd"])
             self.assertNotIn("CARGO_HOME", call["remote_cmd"])
 
@@ -1116,8 +1117,8 @@ class RemoteVerifyTests(ExportFixture):
         # Streamed directory cleaned up after remote gitleaks finished.
         self.assertEqual(list(remote_dir.iterdir()), [])
         ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-        # unpack, cargo build, cargo test, conformance, probe, remote gitleaks, cleanup
-        self.assertEqual(len(ssh_calls), 7)
+        # lock, unpack, cargo build, cargo test, conformance, probe, remote gitleaks, cleanup rm, cleanup rmdir
+        self.assertEqual(len(ssh_calls), 9)
 
     def test_remote_mode_remote_gitleaks_failure_does_not_fall_back_to_local(self):
         """When remote gitleaks is eligible and its scan fails, export-fresh.sh
@@ -1238,8 +1239,8 @@ class RemoteVerifyTests(ExportFixture):
     def test_remote_cargo_test_failure_yields_fail_and_cleans_up(self):
         """A failing remote `cargo test --workspace --locked` produces the
         same FAIL check line and overall FAIL status as local mode, still
-        removes the remote <export-id> working directory, and never creates
-        <dir>/target."""
+        removes the remote mv-export working directory and lock, and never
+        creates <dir>/target."""
         _, _, _ = self.install_fake_ssh(fail_local_heavy=True)
         remote_dir = self.work / "remote-fail"
         self.env["MV_EXPORT_VERIFY"] = "remote"
@@ -1329,12 +1330,16 @@ class RemoteVerifyTests(ExportFixture):
         self.assertIn("could not stream export to build-host:", result.stderr)
         self.assertFalse(remote_check_log.exists(), "no remote check may run after a failed unpack")
         ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-        # failed unpack, then the EXIT trap's best-effort cleanup
-        self.assertEqual(len(ssh_calls), 2)
-        self.assertTrue(ssh_calls[0]["transport_failed"])
-        self.assertIn("tar -x", ssh_calls[0]["remote_cmd"])
-        self.assertIn("rm -rf", ssh_calls[1]["remote_cmd"])
-        self.assertNotIn("tar -x", ssh_calls[1]["remote_cmd"])
+        # lock, failed unpack, then the EXIT trap's best-effort rm -rf and rmdir
+        self.assertEqual(len(ssh_calls), 4)
+        self.assertFalse(ssh_calls[0]["transport_failed"])
+        self.assertIn("mv-export.lock", ssh_calls[0]["remote_cmd"])
+        self.assertTrue(ssh_calls[1]["transport_failed"])
+        self.assertIn("tar -x", ssh_calls[1]["remote_cmd"])
+        self.assertIn("rm -rf", ssh_calls[2]["remote_cmd"])
+        self.assertNotIn("tar -x", ssh_calls[2]["remote_cmd"])
+        self.assertIn("rmdir", ssh_calls[3]["remote_cmd"])
+        self.assertEqual(list(remote_dir.iterdir()), [])
         self.assertEqual(list(self.work.glob("multiverse-remote-export.*")), [])
 
     def test_remote_heavy_step_transport_failure_fails_that_check(self):
@@ -1367,19 +1372,19 @@ class RemoteVerifyTests(ExportFixture):
         self.assertEqual(list(remote_dir.iterdir()), [])
 
     def test_remote_cleanup_transport_failure_fails_overall(self):
-        """When only the final cleanup ssh fails (exit 255), every check
-        still passes but `FAIL: remote cleanup` makes overall FAIL, the
-        error names the <export-id> left behind, and the EXIT trap does not
-        retry it.
+        """When only the final cleanup rm ssh fails (exit 255), every check
+        still passes and the lock is released, but `FAIL: remote cleanup`
+        makes overall FAIL, the error names mv-export left behind, and the
+        EXIT trap does not retry it.
 
         Revert mutation: restoring cleanup_remote_work to only warn (with
         the normal path ignoring its status) prints overall PASS while
-        <export-id> stays behind, failing this test."""
+        mv-export stays behind, failing this test."""
         ssh_log, _, _ = self.install_fake_ssh(fail_local_heavy=True)
         remote_dir = self.work / "remote-cleanup-transport-failure"
         self.enable_remote_mode(remote_dir)
-        # unpack, cargo build, cargo test, conformance, gitleaks probe, cleanup
-        self.env["FAKE_SSH_FAIL_ON"] = "6"
+        # lock, unpack, cargo build, cargo test, conformance, gitleaks probe, cleanup rm, cleanup rmdir
+        self.env["FAKE_SSH_FAIL_ON"] = "7"
 
         result = self.export()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1396,15 +1401,204 @@ class RemoteVerifyTests(ExportFixture):
             self.assertIn(expected, result.stdout)
         self.assertNotIn("overall: PASS", result.stdout)
         ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-        self.assertEqual(len(ssh_calls), 6)
-        self.assertTrue(ssh_calls[5]["transport_failed"])
-        self.assertIn("rm -rf", ssh_calls[5]["remote_cmd"])
-        self.assertNotIn("tar -x", ssh_calls[5]["remote_cmd"])
+        self.assertEqual(len(ssh_calls), 8)
+        self.assertTrue(ssh_calls[6]["transport_failed"])
+        self.assertIn("rm -rf", ssh_calls[6]["remote_cmd"])
+        self.assertNotIn("tar -x", ssh_calls[6]["remote_cmd"])
+        self.assertFalse(ssh_calls[7]["transport_failed"])
+        self.assertIn("rmdir", ssh_calls[7]["remote_cmd"])
         left_behind = list(remote_dir.iterdir())
-        self.assertEqual(len(left_behind), 1)
-        self.assertTrue(left_behind[0].name.startswith("mv-export-"))
+        self.assertEqual(left_behind, [remote_dir / "mv-export"])
         self.assertIn(f"could not remove remote directory {left_behind[0]}", result.stderr)
         self.assertIn("ssh exit 255", result.stderr)
+
+    def test_remote_workspace_path_is_fixed_across_commits(self):
+        """Two remote exports of different commits both unpack and run checks
+        in the single fixed <dir>/mv-export path so Cargo's shared build-dir
+        reuses one build tree.
+
+        Revert note: restoring per-commit mv-export-<commit>-<pid> workspace
+        paths makes the two runs use different cwds, failing this test."""
+        _, remote_check_log, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote fixed's dir"
+        self.enable_remote_mode(remote_dir)
+
+        first_commit = self.git(self.source, "rev-parse", "HEAD")
+        first = self.export()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        first_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        remote_check_log.unlink()
+        self.assertEqual(
+            {rec["cwd"] for rec in first_records},
+            {str((remote_dir / "mv-export").resolve())},
+        )
+        self.assertEqual({rec["readme"] for rec in first_records}, {"public source\n"})
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+        (self.source / "README.md").write_text("second release commit\n")
+        self.git(self.source, "add", "README.md")
+        self.git(self.source, "commit", "-q", "-m", "second commit")
+        second_commit = self.git(self.source, "rev-parse", "HEAD")
+        self.assertNotEqual(first_commit, second_commit)
+
+        self.output = self.work / "public export's second files"
+        second = self.export()
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        second_records = [json.loads(line) for line in remote_check_log.read_text().splitlines()]
+        self.assertEqual(
+            {rec["cwd"] for rec in second_records},
+            {str((remote_dir / "mv-export").resolve())},
+        )
+        self.assertEqual({rec["readme"] for rec in second_records}, {"second release commit\n"})
+        self.assertEqual(list(remote_dir.iterdir()), [])
+
+    def test_remote_held_lock_refuses_before_unpack_and_leaves_state_untouched(self):
+        """A pre-existing <dir>/mv-export.lock refuses before any unpack,
+        prints the exact rmdir command for a stale lock, and leaves both the
+        lock and any existing mv-export workspace completely untouched.
+
+        Revert note: skipping the atomic mkdir lock check or removing an
+        unowned lock in the EXIT trap unpacks over or deletes the lock/sentinel,
+        failing this test."""
+        ssh_log, remote_check_log, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote lock's dir"
+        lock_dir = remote_dir / "mv-export.lock"
+        existing_work = remote_dir / "mv-export"
+        lock_dir.mkdir(parents=True)
+        existing_work.mkdir(parents=True)
+        sentinel = existing_work / "in-flight.txt"
+        sentinel.write_text("do not touch\n")
+        self.enable_remote_mode(remote_dir)
+
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("overall: PASS", result.stdout)
+        self.assertNotIn("== cargo build --locked ==", result.stdout)
+        expected_quoted = "'" + str(lock_dir).replace("'", "'\\''") + "'"
+        self.assertIn(f"rmdir -- {expected_quoted}", result.stderr)
+        self.assertIn("already held", result.stderr)
+        self.assertFalse(remote_check_log.exists(), "no remote check may run when lock is held")
+
+        ssh_calls = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+        self.assertEqual(len(ssh_calls), 1, "only the lock probe ssh call may run")
+        self.assertEqual(ssh_calls[0]["stdin_len"], 0)
+        self.assertIn("BatchMode=yes", ssh_calls[0]["argv"])
+        self.assertIn("ClearAllForwardings=yes", ssh_calls[0]["argv"])
+        self.assertNotIn("tar -x", ssh_calls[0]["remote_cmd"])
+        self.assertNotIn("rm -rf", ssh_calls[0]["remote_cmd"])
+        self.assertTrue(lock_dir.is_dir(), "held lock must not be removed automatically")
+        self.assertEqual(sentinel.read_text(), "do not touch\n")
+        self.assertEqual(list(self.work.glob("multiverse-remote-export.*")), [])
+
+    def test_remote_lock_released_on_success_check_failure_and_cleanup_failure(self):
+        """The remote mv-export.lock is released on a passing run, on a
+        failing remote check, and even when remote workspace cleanup fails.
+
+        Revert note: omitting rmdir from cleanup_remote_work or skipping
+        rmdir after rm -rf fails leaves mv-export.lock behind, failing this test."""
+        _, _, _ = self.install_fake_ssh(fail_local_heavy=True)
+        remote_dir = self.work / "remote-lock-release"
+        lock_dir = remote_dir / "mv-export.lock"
+        work_dir = remote_dir / "mv-export"
+        self.enable_remote_mode(remote_dir)
+
+        with self.subTest(outcome="success"):
+            self.output = self.work / "out-lock-success"
+            result = self.export()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(lock_dir.exists(), "lock must be released on success")
+            self.assertFalse(work_dir.exists())
+
+        with self.subTest(outcome="failing_check"):
+            self.output = self.work / "out-lock-check-fail"
+            self.env["FAIL_REMOTE_CHECK"] = "cargo test --workspace --locked"
+            try:
+                result = self.export()
+            finally:
+                self.env.pop("FAIL_REMOTE_CHECK", None)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("FAIL: cargo test --workspace --locked", result.stdout)
+            self.assertFalse(lock_dir.exists(), "lock must be released on failing check")
+            self.assertFalse(work_dir.exists())
+
+        with self.subTest(outcome="cleanup_failure"):
+            self.output = self.work / "out-lock-cleanup-fail"
+            real_rm = shutil.which("rm")
+            remote_rm = Path(self.env["REMOTE_TOOLS_DIR"]) / "rm"
+            remote_rm.unlink()
+            remote_rm.write_text(
+                '#!/bin/sh\n'
+                f'if [ -f "{work_dir}/README.md" ]; then\n'
+                '    echo "simulated remote rm failure" >&2\n'
+                '    exit 1\n'
+                'fi\n'
+                f'exec "{real_rm}" "$@"\n'
+            )
+            remote_rm.chmod(0o755)
+            result = self.export()
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("FAIL: remote cleanup", result.stdout)
+            self.assertIn("overall: FAIL", result.stdout)
+            self.assertFalse(lock_dir.exists(), "lock must be released even when rm -rf fails")
+            self.assertTrue(work_dir.is_dir(), "simulated rm failure should leave mv-export behind")
+
+    def test_remote_cleanup_failure_still_fails_run(self):
+        """A remote cleanup failure — whether rm -rf exits nonzero on the
+        remote host or rmdir fails to release the lock — reports FAIL: remote
+        cleanup and exits 1 with overall: FAIL.
+
+        Revert note: ignoring rm -rf or rmdir status in cleanup_remote_work
+        reports PASS: remote cleanup and overall PASS, failing this test."""
+        with self.subTest(failure="rm_nonzero"):
+            _, _, _ = self.install_fake_ssh(fail_local_heavy=True)
+            remote_dir = self.work / "remote-cleanup-rm-fail"
+            work_dir = remote_dir / "mv-export"
+            lock_dir = remote_dir / "mv-export.lock"
+            self.enable_remote_mode(remote_dir)
+            self.output = self.work / "out-cleanup-rm-fail"
+            real_rm = shutil.which("rm")
+            remote_rm = Path(self.env["REMOTE_TOOLS_DIR"]) / "rm"
+            remote_rm.unlink()
+            remote_rm.write_text(
+                '#!/bin/sh\n'
+                f'if [ -f "{work_dir}/README.md" ]; then\n'
+                '    echo "cannot unlink workspace" >&2\n'
+                '    exit 1\n'
+                'fi\n'
+                f'exec "{real_rm}" "$@"\n'
+            )
+            remote_rm.chmod(0o755)
+
+            result = self.export()
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("FAIL: remote cleanup", result.stdout)
+            self.assertIn("overall: FAIL", result.stdout)
+            self.assertNotIn("overall: PASS", result.stdout)
+            self.assertIn(f"could not remove remote directory {work_dir}", result.stderr)
+            self.assertFalse(lock_dir.exists())
+
+        with self.subTest(failure="rmdir_transport_fail"):
+            # Restore real rm symlink and fail the rmdir lock-release call.
+            remote_rm = Path(self.env["REMOTE_TOOLS_DIR"]) / "rm"
+            remote_rm.unlink()
+            remote_rm.symlink_to(shutil.which("rm"))
+            remote_dir = self.work / "remote-cleanup-rmdir-fail"
+            lock_dir = remote_dir / "mv-export.lock"
+            self.enable_remote_mode(remote_dir)
+            self.output = self.work / "out-cleanup-rmdir-fail"
+            self.env["FAKE_SSH_FAIL_ON"] = "rmdir --"
+            try:
+                result = self.export()
+            finally:
+                self.env.pop("FAKE_SSH_FAIL_ON", None)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("FAIL: remote cleanup", result.stdout)
+            self.assertIn("overall: FAIL", result.stdout)
+            self.assertNotIn("overall: PASS", result.stdout)
+            self.assertIn(f"could not remove remote verify lock {lock_dir}", result.stderr)
+            expected_quoted = "'" + str(lock_dir).replace("'", "'\\''") + "'"
+            self.assertIn(f"rmdir -- {expected_quoted}", result.stderr)
+            self.assertTrue(lock_dir.is_dir())
 
     def test_default_mode_unchanged_with_ssh_on_path(self):
         """When MV_EXPORT_VERIFY is unset, export-fresh.sh runs all checks

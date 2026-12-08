@@ -37,6 +37,12 @@
 //! against it). Counts are keyed by account **name** (Python
 //! `open_agent_counts` / `recheck_seat_caps`), never by a trailing name
 //! segment, and `unknown` is not an open state (`accounts.py:623`).
+//!
+//! Card `20261207-b-25b1e7`: a council seat is limited exactly as a
+//! dispatch's is — `[seats.<seat>] max_lanes` joins the state-file cap and
+//! the project's `seat_caps` bind on top ([`limited_seats`]) — and an
+//! own-queue project's council is admitted against its own `max_lanes`
+//! rather than the fleet's `max_concurrent` ([`check_council_capacity`]).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -555,8 +561,15 @@ fn seat_from_account(
     account: &Account,
     config_dir: &Path,
     live_counts: &Option<HashMap<String, u32>>,
+    seat_max_lanes: Option<u32>,
 ) -> selector::Seat {
-    let cap = mv_engine::seatstate::get_cap(config_dir, &account.name);
+    // Card 20261207-b-25b1e7: the operator's `[seats.<seat>] max_lanes`
+    // ceiling joins the state-file cap, the lower of the two applying —
+    // `commands::dispatch`'s own `seat_from_account` reads the same pair.
+    let cap = engine_dispatch::seat_limit(
+        mv_engine::seatstate::get_cap(config_dir, &account.name),
+        seat_max_lanes,
+    );
     let open_count = cap.and_then(|_| {
         live_counts
             .as_ref()
@@ -593,6 +606,69 @@ fn seat_from_account(
         local_alive: (account.vendor == "local")
             .then(|| selector::HttpLocalLivenessProbe.probe(&account.name, &account.health_url)),
     }
+}
+
+/// Whether any of `names` has a fleet-wide seat limit — the gate on asking
+/// Herdr for live open counts, the same one `commands::dispatch`'s own
+/// `resolve` uses: a project's `seat_caps` count its own history, never
+/// the listing, so they alone never pay for an `agent list`.
+fn any_seat_limited<'a>(
+    config: &Config,
+    config_dir: &Path,
+    mut names: impl Iterator<Item = &'a str>,
+) -> bool {
+    names.any(|name| {
+        engine_dispatch::seat_limit(
+            mv_engine::seatstate::get_cap(config_dir, name),
+            config.seat_max_lanes(name),
+        )
+        .is_some()
+    })
+}
+
+/// `names`' seats for a council of `project_name`, each limited the way
+/// `commands::dispatch` limits a dispatch's seat (card
+/// `20261207-b-25b1e7`): [`seat_from_account`]'s fleet-wide limit against
+/// the seat's open lanes across every project, unless this project's own
+/// `seat_caps` entry for that seat is already full, in which case that
+/// pair binds instead ([`engine_dispatch::bind_project_seat_cap`]). A seat
+/// at either limit reads as at capacity, so the selector never seats it.
+/// A pinned project's council still seats every vendor in its council
+/// chain: the pin restricts dispatch, while a council is cross-vendor by
+/// design and only ever convened explicitly — each foreign seat is bound
+/// by its own limits here all the same.
+fn limited_seats(
+    config: &Config,
+    config_dir: &Path,
+    project_name: &str,
+    project_root: &Path,
+    names: &[String],
+    live_counts: &Option<HashMap<String, u32>>,
+) -> Vec<selector::Seat> {
+    let placement = config.placement(project_name);
+    let project_lanes = if placement.seat_caps.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        super::dispatch::project_seat_lanes(config, &mv_state::tasks::sweep_tasks(project_root))
+    };
+    names
+        .iter()
+        .map(|name| {
+            let mut seat = seat_from_account(
+                &config.accounts[name],
+                config_dir,
+                live_counts,
+                config.seat_max_lanes(name),
+            );
+            (seat.cap, seat.open_count) = engine_dispatch::bind_project_seat_cap(
+                seat.cap,
+                seat.open_count,
+                placement.seat_caps.get(name).copied(),
+                project_lanes.get(name).copied().unwrap_or(0),
+            );
+            seat
+        })
+        .collect()
 }
 
 /// Account `model`, else `[roles.council.models.<kind>]`. `[roles.council]`
@@ -854,15 +930,18 @@ impl RealEngine {
         // Only ask Herdr when something in this chain is actually capped —
         // the same gate `commands::dispatch`'s own `resolve` uses, so an
         // uncapped council never pays for a listing it has no use for.
-        let live_counts = chain_names
-            .iter()
-            .any(|name| mv_engine::seatstate::get_cap(&config_dir, name).is_some())
-            .then(|| live_open_counts(&config, &mut runner::ProcessHerdr))
-            .flatten();
-        let seats: Vec<selector::Seat> = chain_names
-            .iter()
-            .map(|name| seat_from_account(&config.accounts[name], &config_dir, &live_counts))
-            .collect();
+        let live_counts =
+            any_seat_limited(&config, &config_dir, chain_names.iter().map(String::as_str))
+                .then(|| live_open_counts(&config, &mut runner::ProcessHerdr))
+                .flatten();
+        let seats = limited_seats(
+            &config,
+            &config_dir,
+            &project_name,
+            &project_root,
+            &chain_names,
+            &live_counts,
+        );
 
         let role_settings = config.roles.get(&Role::Council);
         let on_exhausted = role_settings
@@ -1006,6 +1085,55 @@ fn fleet_capacity_inputs(
     }
 }
 
+/// One convene's capacity admission, under the fleet lock (card
+/// `20261207-b-25b1e7`), mirroring `commands::dispatch`'s queue split. A
+/// fleet-queue project's whole council is checked against the fleet's
+/// `max_concurrent` as before. An own-queue project's council is checked
+/// against [`engine_dispatch::own_queue_capacity_inputs`] — its own worker
+/// lanes against its own `max_lanes`, never the fleet's count — and a
+/// refusal there is renamed by [`engine_dispatch::own_queue_error`]. A
+/// pinned own-queue project may still seat other vendors, but those
+/// foreign seats are borrowed from the fleet, so they must also fit under
+/// `max_concurrent`: only the seats on its pinned seat ride its own queue
+/// alone.
+fn check_council_capacity(
+    council: &council::Council,
+    config: &Config,
+    project_name: &str,
+    project_root: &Path,
+) -> Result<(), EngineError> {
+    let capacity = fleet_capacity_inputs(council, config, project_name, project_root);
+    let placement = config.placement(project_name);
+    let Some(max_lanes) = placement.max_lanes else {
+        return council::capacity_or_raise(council, capacity)
+            .map_err(|e| EngineError::Refused(e.to_string()));
+    };
+    let own = engine_dispatch::own_queue_capacity_inputs(
+        &capacity,
+        super::dispatch::project_worker_lanes(project_root),
+        max_lanes,
+    );
+    council::capacity_or_raise(council, own).map_err(|e| {
+        EngineError::Refused(engine_dispatch::own_queue_error(e, project_name).to_string())
+    })?;
+    let Some(pinned) = placement.seat.as_deref() else {
+        return Ok(());
+    };
+    let foreign = council
+        .councillors
+        .iter()
+        .filter(|c| !c.skipped && c.seat.account != pinned)
+        .count() as u32;
+    if foreign == 0 {
+        return Ok(());
+    }
+    engine_dispatch::check_fleet_capacity(&engine_dispatch::FleetCapacityInputs {
+        batch_count: foreign,
+        ..capacity
+    })
+    .map_err(|e| EngineError::Refused(e.to_string()))
+}
+
 impl Engine for RealEngine {
     fn plan(&self, request: &Request) -> Result<Roster, EngineError> {
         let resolved = self.resolve(request)?;
@@ -1069,18 +1197,6 @@ impl Engine for RealEngine {
         let config_dir = &resolved.config_dir;
         let project_name = &resolved.project_name;
         let project_root = &resolved.project_root;
-        let mut chain_selector = council::ChainSelector::new(
-            &resolved.seats,
-            project_name,
-            Role::Critic.config_key(),
-            Role::Nexus.config_key(),
-            floors,
-            policy,
-            &task_id,
-            &breaker,
-            Instant::now(),
-        );
-
         council::convene_with_admission(
             &mut seated,
             stores,
@@ -1089,20 +1205,53 @@ impl Engine for RealEngine {
             &timing,
             timeout,
             |council| {
-                let live_counts = council
+                let active: Vec<String> = council
                     .councillors
                     .iter()
                     .filter(|c| !c.skipped)
-                    .any(|c| mv_engine::seatstate::get_cap(config_dir, &c.seat.account).is_some())
-                    .then(|| live_open_counts(config, &mut runner::ProcessHerdr))
-                    .flatten();
+                    .map(|c| c.seat.account.clone())
+                    .collect();
+                let live_counts =
+                    any_seat_limited(config, config_dir, active.iter().map(String::as_str))
+                        .then(|| live_open_counts(config, &mut runner::ProcessHerdr))
+                        .flatten();
                 council::recheck_seat_caps(council, config_dir, live_counts.as_ref())
                     .map_err(|e| EngineError::TooSmallRoster(e.to_string()))?;
+                // Card 20261207-b-25b1e7: the availability recheck reads
+                // seats limited under this lock, so a `[seats.<seat>]
+                // max_lanes` ceiling or this project's `seat_caps` entry
+                // filled since seating skips that seat here. An unreadable
+                // listing fails closed for a fleet-wide limit, the same
+                // posture `recheck_seat_caps` takes for the state cap.
+                let mut seats = limited_seats(
+                    config,
+                    config_dir,
+                    project_name,
+                    project_root,
+                    &active,
+                    &live_counts,
+                );
+                if live_counts.is_none() {
+                    for seat in &mut seats {
+                        if seat.open_count.is_none() {
+                            seat.open_count = seat.cap;
+                        }
+                    }
+                }
+                let mut chain_selector = council::ChainSelector::new(
+                    &seats,
+                    project_name,
+                    Role::Critic.config_key(),
+                    Role::Nexus.config_key(),
+                    floors,
+                    policy,
+                    &task_id,
+                    &breaker,
+                    Instant::now(),
+                );
                 council::recheck_seat_availability(council, &mut chain_selector)
                     .map_err(|e| EngineError::TooSmallRoster(e.to_string()))?;
-                let capacity = fleet_capacity_inputs(council, config, project_name, project_root);
-                council::capacity_or_raise(council, capacity)
-                    .map_err(|e| EngineError::Refused(e.to_string()))?;
+                check_council_capacity(council, config, project_name, project_root)?;
                 Ok(())
             },
         )?;
@@ -1628,8 +1777,8 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["claude-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["claude-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -1678,8 +1827,8 @@ mod tests {
 
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -1743,8 +1892,8 @@ mod tests {
 
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -1798,6 +1947,7 @@ mod tests {
             &config.accounts["claude-a"],
             config_dir.path(),
             &Some(live_counts),
+            None,
         );
         assert_eq!(seat.cap, Some(2));
         assert_eq!(
@@ -1808,7 +1958,7 @@ mod tests {
 
         // An uncapped seat never consults the live counts at all — matching
         // `commands::dispatch`'s own `seat_from_account`.
-        let uncapped = seat_from_account(&config.accounts["claude-a"], dir.path(), &None);
+        let uncapped = seat_from_account(&config.accounts["claude-a"], dir.path(), &None, None);
         assert_eq!(uncapped.cap, None);
         assert_eq!(uncapped.open_count, None);
     }
@@ -2290,8 +2440,8 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -2329,8 +2479,8 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -2367,8 +2517,8 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -2449,9 +2599,9 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["grok-c"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["grok-c"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),
@@ -2518,8 +2668,8 @@ mod tests {
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
-                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None),
-                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None),
+                seat_from_account(&config.accounts["claude-a"], config_dir.path(), &None, None),
+                seat_from_account(&config.accounts["codex-b"], config_dir.path(), &None, None),
             ],
             config,
             config_dir: config_dir.path().to_path_buf(),

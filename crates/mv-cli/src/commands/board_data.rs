@@ -2393,8 +2393,13 @@ pub(super) fn resolve_tasks_with(
     now: OffsetDateTime,
     context: Option<(&Config, &str)>,
 ) -> Vec<DispatchedTaskSnapshot> {
-    let log_path = root.join(".multiverse/routing.log");
-    let records: Vec<LogRecord> = index_records(&log_path, Selector::Tasks)
+    let is_hub = context.map_or_else(
+        || mv_state::log::is_hub_root(root),
+        |(_, name)| name == mv_state::activity::HUB_PROJECT_NAME,
+    );
+    let records: Vec<LogRecord> = mv_state::log::routing_log_path(root, is_hub)
+        .ok()
+        .and_then(|log_path| index_records(&log_path, Selector::Tasks).ok())
         .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
         .unwrap_or_default();
 

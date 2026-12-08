@@ -286,10 +286,14 @@ fn with_onboarding_link(line: String, kind: NoteKind) -> String {
 /// Cheap, read-only filesystem advisories (`cli.py:10689-10695,10766-10772`).
 fn project_advisories(name: &str, root: &Path) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Ok(log) = std::fs::read(root.join(".multiverse/routing.log")) {
-        let lines = log.split(|byte| *byte == b'\n').count() - usize::from(log.ends_with(b"\n"));
-        if lines > 10_000 || log.len() > 2 * 1024 * 1024 {
-            notes.push(with_onboarding_link(format!("note: {name}'s routing log is {} lines ({:.1} MB). Nothing is wrong and nothing trims it automatically — there is no compaction command, deliberately. Archive or truncate it by hand when you want it smaller; anything already recorded stays true.", super::accounts::with_commas(lines as u64), log.len() as f64 / 1024.0 / 1024.0), NoteKind::RoutingLogSize));
+    let is_hub = name == mv_state::activity::HUB_PROJECT_NAME;
+    if let Ok(log_path) = mv_state::log::routing_log_path(root, is_hub) {
+        if let Ok(log) = std::fs::read(log_path) {
+            let lines =
+                log.split(|byte| *byte == b'\n').count() - usize::from(log.ends_with(b"\n"));
+            if lines > 10_000 || log.len() > 2 * 1024 * 1024 {
+                notes.push(with_onboarding_link(format!("note: {name}'s routing log is {} lines ({:.1} MB). Nothing is wrong and nothing trims it automatically — there is no compaction command, deliberately. Archive or truncate it by hand when you want it smaller; anything already recorded stays true.", super::accounts::with_commas(lines as u64), log.len() as f64 / 1024.0 / 1024.0), NoteKind::RoutingLogSize));
+            }
         }
     }
     if root.join("Dockerfile").is_file() {
