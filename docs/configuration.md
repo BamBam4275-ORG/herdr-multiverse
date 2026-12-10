@@ -781,17 +781,30 @@ The concurrency budget then depends on the queue:
 - `queue = "fleet"`: the existing `max_concurrent`, `max_slots`, and
   `min_slots` checks.
 - `queue = "own"`: the project's own worker lanes must be below its
-  `max_lanes`. These lanes are not counted toward `max_concurrent`, so a
-  fleet at `max_concurrent` still admits an own-queue dispatch, and own-queue
-  lanes never refuse a fleet project. A full own queue refuses with
-  `own queue <project> N/M` (exit code 3, like a full fleet).
+  `max_lanes`. On-pin lanes (every lane of an unpinned own queue, and a
+  pinned project's lanes on its own `seat`) are not counted toward
+  `max_concurrent`, so a fleet at `max_concurrent` still admits an on-pin
+  dispatch, and on-pin lanes never refuse a fleet project. A full own queue
+  refuses with `own queue <project> N/M` (exit code 3, like a full fleet).
+- Off-pin lanes of a pinned own-queue project (a council's foreign seats,
+  or a borrowed Critic) are borrowed from the fleet. Each one is admitted
+  only if the fleet has room under `max_concurrent` and leaves room for
+  other projects' unmet `min_slots` floors, at planning and again at final
+  admission. A full fleet refuses with its own `workers N/CAP` refusal;
+  unmet floors use the fleet's floor-borrowing refusal. This project's
+  open count and `max_slots` do not constrain this fleet check; its own
+  ceiling is `max_lanes`. Once running it counts in `workers N/CAP` and the
+  status and board fleet counts. It also still uses one of the project's own
+  `max_lanes`: an off-pin lane counts against both limits. A lane whose seat
+  cannot be told (no recorded account and an unrecognized pane name) counts
+  as off-pin, so an unknown never frees a fleet slot.
 
 Own-queue `max_lanes` is a hard limit at planning and final admission.
 Operator grants cannot bypass it, project `seat_caps`, or the global seat
 cap. An own queue does not consume a grant for fleet capacity; an explicit
 role grant may still authorize a role that its seat otherwise disallows.
-Status and board fleet worker/working counts exclude own-queue lanes,
-matching `workers` and dispatch admission.
+Status and board fleet worker/working counts exclude on-pin own-queue
+lanes and include off-pin ones, matching `workers` and dispatch admission.
 
 A pinned project whose seat has no room refuses with a message that names
 the seat, its cap, and the project's cap, and exits 1. It does not try any
@@ -837,7 +850,8 @@ vendor is refused (exit code 1), because that would leave it no seat.
 - `multiverse workers` adds three lines when any of these keys are set:
   `seat caps (all projects)` (open/cap per capped seat), `project seat caps`
   (each project's lanes against its own cap), and `own queues` (lanes
-  against `max_lanes`). `workers N/CAP` excludes own-queue lanes.
+  against `max_lanes`). `workers N/CAP` excludes on-pin own-queue lanes
+  and includes off-pin ones.
   `workers --json` adds the matching `seat_caps`, `project_seat_caps`, and
   `own_queues` keys.
 - `multiverse status --json` reports each project's `seat`, `queue`,
@@ -855,6 +869,94 @@ vendor is refused (exit code 1), because that would leave it no seat.
   project's seat, `single-vendor review` or `critic may borrow`, and
   `N borrowed critics · latest <task>`. When no project needs it, the row
   stays the same as before.
+
+## `[queue]`: the fleet dispatch queue
+
+The queue is enabled by default. A real `dispatch --yes` that would be
+refused at the fleet's `max_concurrent`, a project's slot ceiling or floor,
+or an own queue's `max_lanes` is parked in the fleet state directory
+(`<state dir>/dispatch-queue/`) instead, and started later once there is
+room. `dispatch --no-queue`, or `enabled = false`, restores the refusal.
+The design is in [the dispatch-queue proposal](proposals/dispatch-queue.md).
+The table is optional; a config without it gets the defaults below.
+
+```toml
+[queue]
+enabled = true          # false restores the refusal at cap
+max_per_project = 1     # 0 disables the per-project fairness skip
+round_robin = true
+tie_order = "fifo"      # the only accepted value
+```
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `enabled` | boolean | `true` | Park a dispatch refused at fleet, project, or own-queue cap instead of refusing it. `false` restores the refusal. |
+| `max_per_project` | integer >= 0 | `1` | Running fleet workers one project may hold before its later fleet tickets yield to another project's. `0` turns that skip off. |
+| `round_robin` | boolean | `true` | After starting one project's ticket, prefer another project's next. |
+| `tie_order` | `"fifo"` | `"fifo"` | Ticket order. Any other value is a load-time config error (exit code 3). |
+
+**What starts a queued ticket.** Only the drain does, and only from
+commands that already write: `multiverse sweep` (bare and `--tick`, after
+its reconcile, reclaim, and breaker recovery) and
+`multiverse tasks --reconcile` (which the plugin's event hook runs when a
+worker's status file turns terminal). `status`, `board`, and other
+read-only commands never start work. The drain holds the fleet
+`dispatch.lock`, then the queue's own lock, re-counts live workers the way
+admission does, and walks tickets oldest first:
+
+- A ticket whose backlog card is closed, or whose project left the config,
+  is dropped without starting.
+- A ticket with no room in its own frozen seat chain or pin (every seat at
+  its cap, fenced, unavailable, below a quota floor, or vendor-excluded), or
+  whose pool is full, is skipped and stays queued; later tickets may still
+  start. A Critic whose non-author seats are all below
+  `[review_policy] min_quota_percent` waits with reason
+  `critic-quota-floor`; the floor is never lowered for it.
+- A `fleet` ticket yields while another project has a ticket ready and its
+  own project already holds `max_per_project` running fleet workers (or,
+  with `round_robin`, was the last project started). When no other project
+  is ready, the yield lifts. An `own:<project>` ticket competes only with
+  that project's `max_lanes`, never with fleet room.
+
+`multiverse queue` (or `queue list`) prints the waiting tickets
+lock-free: position, task, project, role, wait, eta, and the last skip
+reason. `--json` emits `schema_version`, `waiting[]`, and
+`wait_seconds_by_project` (p50/max/count from start events plus live
+tickets) and never includes brief text. `multiverse queue cancel <task>`
+removes one waiting ticket by exact id under the fleet lock.
+
+The started ticket runs from its frozen brief and request, under its
+already-minted task id, and is recorded exactly as a live dispatch is. It
+opens beside a live pane of its project (its Nexus pane first, otherwise
+any pane whose directory is inside the project). A project with no live
+pane gets a new Herdr workspace named after it. A fleet halt,
+`MULTIVERSE_READ_ONLY=1`, or an unreachable Herdr means the drain starts
+nothing and every ticket stays queued. Every enqueue, skip, start, and drop
+appends one line to `dispatch-queue/telemetry.jsonl`.
+
+**Without a running Nexus**, nothing runs `sweep` on a schedule unless the
+host timer is installed (`multiverse timer install`). While the queue is
+enabled and that timer is missing, `multiverse check` prints a warning
+naming the install command; its exit status does not change.
+
+**What a parked dispatch does.** It mints its task id as a live dispatch
+does, renders the same brief (a Critic's `--reviewing` diff section and an
+`--into` lane included), and freezes the brief and a copy of the request
+under `dispatch-queue/briefs/` and `dispatch-queue/requests/`. It prints one
+line on stdout, `queued <task_id> position <N>`, and exits 0. It does not
+write a routing-log line or a task directory, and it creates no pane. A
+ticket records its pool: `own:<project>` for an own-queue dispatch on its
+project's pin, and `fleet` for everything else, including a borrowed Critic.
+It also records the seat pin as `unpinned`, `pinned:<seat>`, or
+`borrowed_critic:<seat>`.
+
+**What still refuses.** `--no-queue` keeps today's refusal and exit code.
+`--dry-run` never parks. `--wait-for-seat` and `--wait-for-seat-seconds`
+keep their in-process wait, and a timed-out wait still refuses. A
+`multiverse council` convene still refuses at cap. A dispatch whose seats
+could not take it even with room (every seat exhausted, fenced, or below its
+quota floor) is not parked either: its cap refusal stands. The role's
+`on_exhausted = "queue"` setting is unrelated and keeps its meaning.
 
 ## `[heavy]`: heavy-job slots
 

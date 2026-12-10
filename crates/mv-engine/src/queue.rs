@@ -1,0 +1,1368 @@
+//! The fleet dispatch queue's enqueue rules (card `20261208-b-b9ced6`,
+//! slice 2; `docs/proposals/dispatch-queue.md` §2.5, §2.7, §2.10).
+//!
+//! With `[queue] enabled = true`, a real `dispatch --yes` refused at fleet,
+//! project, or own-queue cap parks a ticket in
+//! [`mv_state::queue_store`] instead: the task id is minted as for a live
+//! dispatch, the brief is rendered by the same builder, and both are frozen
+//! beside a [`FrozenRequest`]. Nothing else is written. There is no
+//! `event=dispatch` routing-log line, no task directory, and no pane, so
+//! sweep never reads a queued task as abandoned. [`drain`] (slice 3)
+//! starts queued work from those frozen bytes; `[queue] enabled` defaults
+//! to true now that it does.
+//!
+//! What never enqueues, so its behaviour is unchanged: `--dry-run`,
+//! `--wait-for-seat`/`--wait-for-seat-seconds` (the in-process wait and its
+//! timeout stay), `--no-queue`, a council (`multiverse council` refuses at
+//! cap, operator decision 2), and seat-chain exhaustion
+//! (`on_exhausted = "queue"` keeps its meaning; it is not a cap). The cap
+//! is the only trigger: a ticket gets no quota-floor bypass (decision 3).
+//!
+//! [`drain`] (slice 3, §2.2-§2.4, §2.6) is the only thing that starts a
+//! queued ticket. It runs from `multiverse sweep` (bare and `--tick`,
+//! under `sweep.lock`) and `multiverse tasks --reconcile` — never from a
+//! read-only command — and holds the fleet `dispatch.lock`, then
+//! `queue.lock`, while it re-counts, picks, and starts. The rules it
+//! applies live here; the start itself, which needs the dispatch command's
+//! own store, is a [`DrainHost`].
+//!
+//! [`list_view`] (slice 4, §2.10-§2.11) is the lock-free roll-up
+//! `multiverse queue` prints: wait, skip reason, ETA, and
+//! `wait_seconds_by_project`. The clap command only formats that view.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use mv_state::queue_store::{
+    QueueSnapshot, QueueStore, StoreError, TelemetryEvent, TelemetryKind, Ticket,
+};
+
+use crate::dispatch::{DispatchError, FleetCapacityInputs, OccupiedList, SeatPin};
+
+/// Current schema of a frozen request (`dispatch-queue/requests/<task>.json`).
+pub const REQUEST_SCHEMA_VERSION: u32 = 1;
+
+/// Whether `error` is a capacity refusal the queue may park: the fleet's
+/// `max_concurrent` (with or without grant reservations), the project's
+/// slot ceiling, another project's unmet floor, or an own queue's
+/// `max_lanes`. Every other refusal, including a `--wait-for-seat`
+/// timeout and seat-chain exhaustion, is not.
+pub fn is_capacity_refusal(error: &DispatchError) -> bool {
+    matches!(
+        error,
+        DispatchError::FleetCapExceeded { .. }
+            | DispatchError::FleetCapExceededWithGrants { .. }
+            | DispatchError::ProjectCeilingExceeded { .. }
+            | DispatchError::ProjectFloorBorrowRefused { .. }
+            | DispatchError::OwnQueueFull { .. }
+    )
+}
+
+/// The inputs that decide whether a dispatch refused at cap may enqueue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnqueueGate {
+    /// `[queue] enabled`.
+    pub enabled: bool,
+    pub dry_run: bool,
+    /// `--wait-for-seat` or `--wait-for-seat-seconds`.
+    pub wait_for_seat: bool,
+    /// `--no-queue`.
+    pub no_queue: bool,
+}
+
+impl EnqueueGate {
+    /// True only when the queue is enabled and the caller asked neither
+    /// for a preview, an in-process wait, nor today's refusal.
+    pub fn allows(&self) -> bool {
+        self.enabled && !self.dry_run && !self.wait_for_seat && !self.no_queue
+    }
+}
+
+/// Capacity inputs that never refuse, for re-planning a dispatch already
+/// refused at cap: the selection that follows names the seat its frozen
+/// brief is rendered for. Seat-level checks (caps, breakers, quota floors,
+/// vendor exclusions, pins) still apply in full.
+pub fn unbounded_capacity_inputs() -> FleetCapacityInputs {
+    FleetCapacityInputs {
+        max_concurrent: u32::MAX,
+        fleet_open: 0,
+        project_open: 0,
+        project_min_slots: 0,
+        project_max_slots: None,
+        other_floor_gaps: Vec::new(),
+        batch_count: 1,
+        occupied: OccupiedList::default(),
+    }
+}
+
+/// A ticket's frozen `pin`: `unpinned`, `pinned:<seat>`, or
+/// `borrowed_critic:<seat>` (the project's own pinned seat).
+pub fn pin_label(pin: &SeatPin) -> String {
+    match pin {
+        SeatPin::Unpinned => "unpinned".to_string(),
+        SeatPin::Pinned { seat, .. } => format!("pinned:{seat}"),
+        SeatPin::BorrowedCritic { seat } => format!("borrowed_critic:{seat}"),
+    }
+}
+
+/// A ticket's `pool`: `own:<project>` for an own-queue dispatch on its
+/// project's pin (it competes only with that project's `max_lanes`),
+/// otherwise `fleet` — including an own-queue project's off-pin seat, such
+/// as a borrowed Critic, which is a fleet resource.
+pub fn pool_label(project: &str, own_queue: bool, off_pin: bool) -> String {
+    if own_queue && !off_pin {
+        format!("own:{project}")
+    } else {
+        "fleet".to_string()
+    }
+}
+
+/// The one stdout line an enqueued dispatch prints. Stable and parseable:
+/// `queued <task_id> position <N>`.
+pub fn queued_line(task_id: &str, position: usize) -> String {
+    format!("queued {task_id} position {position}")
+}
+
+/// A structured copy of the dispatch request, frozen beside the ticket so
+/// a drain never re-reads the operator's argv. Paths are absolute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenRequest {
+    pub schema_version: u32,
+    /// The resolved project root.
+    pub project_path: String,
+    /// The `config.toml` this dispatch was planned from.
+    pub config_path: String,
+    /// The goal the frozen brief carries: the positional task, or the
+    /// `--from-revise` source's goal already expanded.
+    pub task: String,
+    /// A current role config key.
+    pub role: String,
+    /// The lane the brief was rendered for: `--into`, or a `--from-revise`
+    /// writer's existing lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+    /// Provenance only; `task` already holds the expanded goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_revise: Option<String>,
+    /// `--input` files, resolved against the enqueuing directory.
+    pub inputs: Vec<String>,
+    pub scope: Vec<String>,
+    pub exclude_vendor: Vec<String>,
+    pub prefer: Vec<String>,
+    pub reviewing: Vec<String>,
+    pub commits: Vec<String>,
+    pub full: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    pub timeout_seconds: f64,
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub wait: bool,
+    pub no_reconcile: bool,
+}
+
+/// What [`enqueue`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enqueued {
+    /// 1-based queue position.
+    pub position: usize,
+    /// Set when the ticket was queued but its `telemetry.jsonl` line could
+    /// not be appended. Never a reason to fail the enqueue.
+    pub telemetry_warning: Option<String>,
+}
+
+/// Queue `ticket` with its frozen brief and request, then append one
+/// `enqueue` telemetry line (best effort). The caller holds the fleet
+/// `dispatch.lock`; the store takes `queue.lock` inside it.
+pub fn enqueue(
+    store: &QueueStore,
+    ticket: &Ticket,
+    brief_md: &str,
+    request: &FrozenRequest,
+) -> Result<Enqueued, StoreError> {
+    let request_json = serde_json::to_value(request)?;
+    let position = store.enqueue(ticket, brief_md, &request_json)?;
+    let telemetry_warning = store
+        .append_telemetry(&TelemetryEvent {
+            at: ticket.enqueued_at.clone(),
+            task_id: ticket.task_id.clone(),
+            project: ticket.project.clone(),
+            event: TelemetryKind::Enqueue,
+            wait_seconds: 0,
+            reason: None,
+        })
+        .err()
+        .map(|error| error.to_string());
+    Ok(Enqueued {
+        position,
+        telemetry_warning,
+    })
+}
+
+/// A queued ticket's frozen brief and request, exactly as [`enqueue`]
+/// wrote them, for a drain to start from.
+pub fn read_frozen(state_dir: &Path, task_id: &str) -> Result<(String, FrozenRequest), StoreError> {
+    let brief = std::fs::read_to_string(mv_state::queue_store::brief_path(state_dir, task_id))?;
+    let request: FrozenRequest = serde_json::from_slice(&std::fs::read(
+        mv_state::queue_store::request_path(state_dir, task_id),
+    )?)?;
+    if request.schema_version != REQUEST_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema(request.schema_version));
+    }
+    Ok((brief, request))
+}
+
+/// The skip reason a Critic gets when every non-author seat left in its
+/// chain is below `[review_policy].min_quota_percent` (operator decision
+/// 3): it waits, and work behind it may start.
+pub const CRITIC_QUOTA_FLOOR: &str = "critic-quota-floor";
+
+/// The skip reason a fleet ticket gets while it yields to another
+/// project's (`[queue] max_per_project` or `round_robin`).
+pub const FAIRNESS: &str = "fairness";
+
+/// The skip reason a fleet ticket gets when the fleet is already at
+/// `max_concurrent`, including workers started earlier in this drain.
+pub const WORKERS_FULL: &str = "workers full";
+
+/// The skip reason a ticket gets when Herdr could not list the agents or
+/// panes its placement is chosen from: it stays queued rather than opening a second
+/// workspace beside a Nexus nobody could see.
+pub const PLACEMENT_UNKNOWN: &str = "placement-unknown";
+
+/// The drop reason a ticket gets when the routing log already names its id
+/// as dispatched or started: an earlier drain started it but could not
+/// remove its ticket.
+pub const ALREADY_STARTED: &str = "already-started";
+
+/// `[queue]`'s drain settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainSettings {
+    /// Running fleet workers one project may hold before its later fleet
+    /// tickets yield to another project's. `0` disables that skip.
+    pub max_per_project: u32,
+    /// After starting one project's ticket, prefer another project's.
+    pub round_robin: bool,
+}
+
+/// What [`DrainHost::probe`] says about one ticket, starting nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// It would start now.
+    Ready,
+    /// Leave it queued, without blocking later tickets: no seat in its
+    /// frozen chain or pin has room, or its pool is full.
+    Skip(String),
+    /// Remove it without starting: its card is closed, or its project left
+    /// the config.
+    Drop(String),
+}
+
+/// What [`DrainHost::start`] did with one ticket.
+#[derive(Debug)]
+pub enum StartOutcome<S> {
+    /// The agent is started and countable (`event=dispatch` and its pane
+    /// recorded); only its prompt is left, for [`DrainHost::finish`].
+    Started(S),
+    /// Nothing was recorded; leave it queued.
+    Skip(String),
+    /// The ticket can never start (or its id is already recorded); remove it.
+    Drop(String),
+}
+
+/// The fleet the drain starts work on: the dispatch command's own start
+/// path, its live counts, and its config. [`drain`] calls every method
+/// except [`DrainHost::finish`] while holding `dispatch.lock` then
+/// `queue.lock`.
+pub trait DrainHost {
+    /// A started ticket waiting for its prompt.
+    type Started;
+    /// Why nothing may start at all right now (a fleet halt, Herdr
+    /// unreachable), checked once before any lock is taken.
+    fn blocked(&mut self) -> Option<String>;
+    /// Whether the routing log already names `ticket`'s id as dispatched
+    /// or started. [`drain`] drops such a ticket ([`ALREADY_STARTED`])
+    /// before probing it, never starting it a second time.
+    fn already_started(&mut self, ticket: &Ticket) -> bool;
+    /// Whether `ticket` could start now, from its frozen request.
+    fn probe(&mut self, ticket: &Ticket) -> Probe;
+    /// Running fleet workers attributed to `project`, counted as admission
+    /// counts them (an own queue's on-pin lanes are not fleet workers).
+    fn fleet_workers(&mut self, project: &str) -> u32;
+    /// Whether the fleet has no free worker slot, counted as admission
+    /// counts them and including workers this drain already started.
+    fn at_fleet_capacity(&mut self) -> bool;
+    /// Admit and start `ticket` from its frozen brief and request, under
+    /// the caller's fleet lock (`FleetLock::AlreadyHeld`).
+    fn start(&mut self, ticket: &Ticket) -> StartOutcome<Self::Started>;
+    /// After both locks are released: deliver the started ticket's prompt.
+    /// `Ok` is a one-line summary of where it runs; `Err` why the prompt
+    /// failed (the dispatch is already recorded failed-to-start).
+    fn finish(&mut self, started: Self::Started) -> Result<String, String>;
+}
+
+/// One ticket [`drain`] started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainedStart {
+    pub task_id: String,
+    pub project: String,
+    /// [`DrainHost::finish`]'s answer.
+    pub outcome: Result<String, String>,
+}
+
+/// What one [`drain`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Set when the drain did nothing: read-only mode, a fleet halt, or
+    /// Herdr unreachable.
+    pub blocked: Option<String>,
+    pub started: Vec<DrainedStart>,
+    /// `(task_id, reason)`, removed without starting.
+    pub dropped: Vec<(String, String)>,
+    /// `(task_id, reason)`, left queued.
+    pub skipped: Vec<(String, String)>,
+    /// Telemetry lines that could not be appended. Never a reason to fail.
+    pub warnings: Vec<String>,
+}
+
+/// Start queued tickets while there is room (§2.3, §2.4).
+///
+/// Takes no lock and touches nothing when the queue is empty. Otherwise
+/// does nothing under `MULTIVERSE_READ_ONLY=1` or while
+/// [`DrainHost::blocked`]. Each round holds `dispatch.lock` (30s), then
+/// `queue.lock`, walks the queue in `seq` order, and:
+///
+/// - drops a ticket whose id the routing log already names as dispatched
+///   or started ([`DrainHost::already_started`], [`ALREADY_STARTED`]);
+/// - drops a ticket the host says can never start ([`Probe::Drop`]);
+/// - skips, without blocking later tickets, one with no room in its own
+///   chain, pin, or pool ([`Probe::Skip`]), recording the reason;
+/// - among the rest, starts the oldest that need not yield: a `fleet`
+///   ticket yields while another project has a ready fleet ticket and its
+///   own project already holds `max_per_project` running fleet workers,
+///   or (with `round_robin`) was the last project started. When every
+///   ready ticket would yield, the oldest starts anyway. `own:<project>`
+///   tickets never yield; their own `max_lanes` is the host's to check.
+/// - skips remaining fleet tickets when [`DrainHost::at_fleet_capacity`]
+///   (workers started earlier in this drain count), without blocking
+///   `own:` tickets.
+///
+/// A started ticket is removed under `queue.lock` before the locks are
+/// released, then prompted; a failed removal is retried once, and a ticket
+/// still left behind is dropped as [`ALREADY_STARTED`] by the next drain
+/// rather than started twice. Rounds repeat until nothing is ready or the
+/// fleet is at cap. A ticket skipped or dropped once is not retried in the
+/// same drain, so the walk is bounded by the queue's length.
+pub fn drain<H: DrainHost>(
+    store: &QueueStore,
+    settings: DrainSettings,
+    host: &mut H,
+) -> Result<DrainReport, StoreError> {
+    let mut report = DrainReport::default();
+    if store.snapshot()?.waiting.is_empty() {
+        return Ok(report);
+    }
+    if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
+        report.blocked = Some("MULTIVERSE_READ_ONLY=1".to_string());
+        return Ok(report);
+    }
+    if let Some(reason) = host.blocked() {
+        report.blocked = Some(reason);
+        return Ok(report);
+    }
+    let mut settled: HashSet<String> = HashSet::new();
+    let mut last_started: Option<String> = None;
+    loop {
+        let picked = {
+            let _fleet = mv_core::lock::acquire(
+                &mv_state::grant_store::lock_path(store.state_dir()),
+                "fleet",
+                mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+            )?;
+            store.with_lock(|| {
+                start_next(
+                    store,
+                    settings,
+                    host,
+                    &mut settled,
+                    last_started.as_deref(),
+                    &mut report,
+                )
+            })?
+        };
+        let Some((ticket, started)) = picked else {
+            return Ok(report);
+        };
+        let outcome = host.finish(started);
+        last_started = Some(ticket.project.clone());
+        report.started.push(DrainedStart {
+            task_id: ticket.task_id,
+            project: ticket.project,
+            outcome,
+        });
+    }
+}
+
+/// One drain round, under both locks: probe every unsettled ticket, pick
+/// one by [`choose`], and start it. `None` when nothing is ready.
+fn start_next<H: DrainHost>(
+    store: &QueueStore,
+    settings: DrainSettings,
+    host: &mut H,
+    settled: &mut HashSet<String>,
+    last_started: Option<&str>,
+    report: &mut DrainReport,
+) -> Result<Option<(Ticket, H::Started)>, StoreError> {
+    loop {
+        let mut ready: Vec<Ticket> = Vec::new();
+        for entry in store.snapshot()?.waiting {
+            let ticket = entry.ticket;
+            if settled.contains(&ticket.task_id) {
+                continue;
+            }
+            if host.already_started(&ticket) {
+                remove(store, settled, report, &ticket, ALREADY_STARTED.to_string())?;
+                continue;
+            }
+            match host.probe(&ticket) {
+                Probe::Ready => ready.push(ticket),
+                Probe::Skip(reason) => skip(store, settled, report, &ticket, reason),
+                Probe::Drop(reason) => remove(store, settled, report, &ticket, reason)?,
+            }
+        }
+        if host.at_fleet_capacity() {
+            let (fleet, rest): (Vec<_>, Vec<_>) =
+                ready.into_iter().partition(|ticket| ticket.pool == "fleet");
+            for ticket in fleet {
+                skip(store, settled, report, &ticket, WORKERS_FULL.to_string());
+            }
+            ready = rest;
+        }
+        let Some(index) = choose(&ready, settings, host, last_started) else {
+            return Ok(None);
+        };
+        for ticket in &ready[..index] {
+            // Older tickets that yielded this round: recorded, still queued,
+            // and probed afresh next round.
+            report
+                .skipped
+                .push((ticket.task_id.clone(), FAIRNESS.to_string()));
+            telemetry(store, report, ticket, TelemetryKind::Skip, Some(FAIRNESS));
+        }
+        let ticket = ready.remove(index);
+        match host.start(&ticket) {
+            StartOutcome::Started(started) => {
+                settled.insert(ticket.task_id.clone());
+                // The worker is running whatever happens here, so its prompt
+                // is still delivered: never return early with it unsent.
+                if let Err(error) = store
+                    .cancel(&ticket.task_id)
+                    .or_else(|_| store.cancel(&ticket.task_id))
+                {
+                    report.warnings.push(format!(
+                        "dispatch queue: started {} but could not remove its ticket ({error}); \
+                         the next drain drops it as {ALREADY_STARTED}",
+                        ticket.task_id
+                    ));
+                }
+                telemetry(store, report, &ticket, TelemetryKind::Start, None);
+                return Ok(Some((ticket, started)));
+            }
+            StartOutcome::Skip(reason) => skip(store, settled, report, &ticket, reason),
+            StartOutcome::Drop(reason) => remove(store, settled, report, &ticket, reason)?,
+        }
+    }
+}
+
+/// The index in `ready` (seq order) of the ticket to start, per the
+/// fairness rules on [`drain`]; `None` only when `ready` is empty.
+fn choose<H: DrainHost>(
+    ready: &[Ticket],
+    settings: DrainSettings,
+    host: &mut H,
+    last_started: Option<&str>,
+) -> Option<usize> {
+    let is_fleet = |ticket: &Ticket| ticket.pool == "fleet";
+    let mut workers: HashMap<&str, u32> = HashMap::new();
+    for (index, ticket) in ready.iter().enumerate() {
+        let others_ready = ready
+            .iter()
+            .any(|other| is_fleet(other) && other.project != ticket.project);
+        if !is_fleet(ticket) || !others_ready {
+            return Some(index);
+        }
+        let running = *workers
+            .entry(ticket.project.as_str())
+            .or_insert_with(|| host.fleet_workers(&ticket.project));
+        let at_limit = settings.max_per_project > 0 && running >= settings.max_per_project;
+        let just_started = settings.round_robin && last_started == Some(ticket.project.as_str());
+        if !at_limit && !just_started {
+            return Some(index);
+        }
+    }
+    (!ready.is_empty()).then_some(0)
+}
+
+fn skip(
+    store: &QueueStore,
+    settled: &mut HashSet<String>,
+    report: &mut DrainReport,
+    ticket: &Ticket,
+    reason: String,
+) {
+    settled.insert(ticket.task_id.clone());
+    telemetry(store, report, ticket, TelemetryKind::Skip, Some(&reason));
+    report.skipped.push((ticket.task_id.clone(), reason));
+}
+
+fn remove(
+    store: &QueueStore,
+    settled: &mut HashSet<String>,
+    report: &mut DrainReport,
+    ticket: &Ticket,
+    reason: String,
+) -> Result<(), StoreError> {
+    settled.insert(ticket.task_id.clone());
+    store.cancel(&ticket.task_id)?;
+    telemetry(store, report, ticket, TelemetryKind::Drop, Some(&reason));
+    report.dropped.push((ticket.task_id.clone(), reason));
+    Ok(())
+}
+
+/// Append one telemetry line for `ticket`, best effort.
+fn telemetry(
+    store: &QueueStore,
+    report: &mut DrainReport,
+    ticket: &Ticket,
+    event: TelemetryKind,
+    reason: Option<&str>,
+) {
+    let now = mv_core::time::now_utc();
+    let wait_seconds = mv_core::time::parse_flexible(&ticket.enqueued_at)
+        .map(|at| (now - at).whole_seconds().max(0) as u64)
+        .unwrap_or(0);
+    if let Err(error) = store.append_telemetry(&TelemetryEvent {
+        at: mv_core::time::now_stamp(),
+        task_id: ticket.task_id.clone(),
+        project: ticket.project.clone(),
+        event,
+        wait_seconds,
+        reason: reason.map(|reason| first_line(reason).to_string()),
+    }) {
+        report
+            .warnings
+            .push(format!("dispatch queue telemetry: {error}"));
+    }
+}
+
+/// A refusal's first non-empty line: telemetry and skip reasons stay one
+/// line long.
+pub fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+/// Current schema of `multiverse queue --json`.
+pub const LIST_SCHEMA_VERSION: u32 = 1;
+
+/// One waiting ticket in [`QueueList`]. Null JSON fields stay present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueListEntry {
+    pub position: usize,
+    pub task_id: String,
+    pub project: String,
+    pub role: String,
+    pub enqueued_at: String,
+    pub wait_seconds: u64,
+    pub eta_seconds: Option<u64>,
+    pub skip_reason: Option<String>,
+    pub own_queue: Option<String>,
+}
+
+/// Per-project wait roll-up in [`QueueList`]: start-event waits plus
+/// currently waiting tickets. `p50` is the nearest-rank median
+/// (`sorted[(n - 1) / 2]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectWaitStats {
+    pub p50: u64,
+    pub max: u64,
+    pub count: u64,
+}
+
+/// The `queue --json` object: live tickets plus telemetry, never brief text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueList {
+    pub schema_version: u32,
+    pub waiting: Vec<QueueListEntry>,
+    pub wait_seconds_by_project: BTreeMap<String, ProjectWaitStats>,
+}
+
+/// Inputs [`list_view`] needs. `free_slots` is `None` when occupancy is
+/// unknown (Herdr unreachable, or the caller skipped the live count
+/// because fewer than three start events make ETA `"?"` anyway).
+pub struct ListInputs<'a> {
+    pub snapshot: &'a QueueSnapshot,
+    pub telemetry: &'a [TelemetryEvent],
+    pub now: time::OffsetDateTime,
+    pub free_slots: Option<u32>,
+}
+
+/// Lock-free list roll-up: wait, last skip reason, ETA, and per-project
+/// wait stats. Creates nothing.
+pub fn list_view(inputs: ListInputs<'_>) -> QueueList {
+    let start_waits: Vec<u64> = inputs
+        .telemetry
+        .iter()
+        .filter(|event| event.event == TelemetryKind::Start)
+        .map(|event| event.wait_seconds)
+        .collect();
+    let mut waiting = Vec::with_capacity(inputs.snapshot.waiting.len());
+    for entry in &inputs.snapshot.waiting {
+        let wait_seconds = wait_seconds_since(&entry.ticket.enqueued_at, inputs.now);
+        waiting.push(QueueListEntry {
+            position: entry.position,
+            task_id: entry.ticket.task_id.clone(),
+            project: entry.ticket.project.clone(),
+            role: entry.ticket.role.clone(),
+            enqueued_at: entry.ticket.enqueued_at.clone(),
+            wait_seconds,
+            eta_seconds: eta_seconds(entry.position, inputs.free_slots, &start_waits),
+            skip_reason: last_skip_reason(inputs.telemetry, &entry.ticket.task_id),
+            own_queue: own_queue_project(&entry.ticket.pool).map(str::to_string),
+        });
+    }
+    QueueList {
+        schema_version: LIST_SCHEMA_VERSION,
+        wait_seconds_by_project: wait_seconds_by_project(inputs.telemetry, &waiting),
+        waiting,
+    }
+}
+
+/// Seconds from `enqueued_at` until `now`, floored at zero. An unparseable
+/// stamp (already refused on write) counts as zero so a display cannot fail.
+pub fn wait_seconds_since(enqueued_at: &str, now: time::OffsetDateTime) -> u64 {
+    mv_core::time::parse_flexible(enqueued_at)
+        .map(|at| (now - at).whole_seconds().max(0) as u64)
+        .unwrap_or(0)
+}
+
+/// The last telemetry `skip` reason for `task_id`, if any.
+pub fn last_skip_reason(telemetry: &[TelemetryEvent], task_id: &str) -> Option<String> {
+    telemetry
+        .iter()
+        .rev()
+        .find(|event| event.event == TelemetryKind::Skip && event.task_id == task_id)
+        .and_then(|event| event.reason.clone())
+}
+
+/// `own:<project>` → `Some(project)`; anything else (including `fleet`) is
+/// `None`.
+pub fn own_queue_project(pool: &str) -> Option<&str> {
+    pool.strip_prefix("own:")
+        .filter(|project| !project.is_empty())
+}
+
+/// ETA in seconds: `median(start waits) * ceil(position / free_slots)`.
+///
+/// `None` (the text `"?"`) when there are fewer than three start events,
+/// or when `free_slots` is unknown. A known zero slot count uses `1` for
+/// the ceil so the result is at least the median, never zero-from-division.
+pub fn eta_seconds(position: usize, free_slots: Option<u32>, start_waits: &[u64]) -> Option<u64> {
+    if start_waits.len() < 3 {
+        return None;
+    }
+    let slots = usize::try_from(free_slots?).unwrap_or(usize::MAX).max(1);
+    let median = median_u64(start_waits)?;
+    let rounds = position.div_ceil(slots).max(1);
+    Some(median.saturating_mul(rounds as u64))
+}
+
+/// Nearest-rank median: `sorted[(n - 1) / 2]`. `None` on an empty slice.
+pub fn median_u64(values: &[u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    Some(sorted[(sorted.len() - 1) / 2])
+}
+
+/// Per-project `{p50, max, count}` from start-event waits plus live tickets.
+pub fn wait_seconds_by_project(
+    telemetry: &[TelemetryEvent],
+    waiting: &[QueueListEntry],
+) -> BTreeMap<String, ProjectWaitStats> {
+    let mut samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for event in telemetry {
+        if event.event == TelemetryKind::Start {
+            samples
+                .entry(event.project.clone())
+                .or_default()
+                .push(event.wait_seconds);
+        }
+    }
+    for entry in waiting {
+        samples
+            .entry(entry.project.clone())
+            .or_default()
+            .push(entry.wait_seconds);
+    }
+    samples
+        .into_iter()
+        .filter_map(|(project, waits)| {
+            let p50 = median_u64(&waits)?;
+            let max = waits.iter().copied().max()?;
+            Some((
+                project,
+                ProjectWaitStats {
+                    p50,
+                    max,
+                    count: waits.len() as u64,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Whether a routing-log body names `task_id` as `event=dispatch` or
+/// `event=started`, with an exact `task=` field (not a prefix).
+pub fn routing_log_names_start(log: &str, task_id: &str) -> bool {
+    log.lines().any(|line| {
+        let mut fields = line.split('\t');
+        let started = fields
+            .clone()
+            .any(|field| field == "event=dispatch" || field == "event=started");
+        started && fields.any(|field| field.strip_prefix("task=") == Some(task_id))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ticket(task_id: &str) -> Ticket {
+        Ticket {
+            schema_version: mv_state::queue_store::SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            project: "alpha".to_string(),
+            card: String::new(),
+            role: "builder".to_string(),
+            priority: 0,
+            enqueued_at: "2026-12-08T00:00:00Z".to_string(),
+            seat_chain: vec!["seat-a".to_string()],
+            prefer: Vec::new(),
+            pin: "unpinned".to_string(),
+            pool: "fleet".to_string(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: Some("Build it".to_string()),
+            column: None,
+            full: false,
+            from_revise: None,
+        }
+    }
+
+    fn request() -> FrozenRequest {
+        FrozenRequest {
+            schema_version: REQUEST_SCHEMA_VERSION,
+            project_path: "/repo".to_string(),
+            config_path: "/config/config.toml".to_string(),
+            task: "Build it".to_string(),
+            role: "builder".to_string(),
+            into: None,
+            from_revise: None,
+            inputs: Vec::new(),
+            scope: vec!["src".to_string()],
+            exclude_vendor: Vec::new(),
+            prefer: Vec::new(),
+            reviewing: Vec::new(),
+            commits: Vec::new(),
+            full: false,
+            column: None,
+            timeout_seconds: 900.0,
+            force: false,
+            title: None,
+            wait: false,
+            no_reconcile: false,
+        }
+    }
+
+    /// Revert: drop `OwnQueueFull` from the match and an own queue at its
+    /// `max_lanes` refuses instead of queuing.
+    #[test]
+    fn only_capacity_refusals_are_parked() {
+        let parked = [
+            DispatchError::FleetCapExceeded {
+                running: 3,
+                cap: 3,
+                occupied: OccupiedList::default(),
+            },
+            DispatchError::FleetCapExceededWithGrants {
+                running: 2,
+                reserved: 1,
+                cap: 3,
+                occupied: OccupiedList::default(),
+            },
+            DispatchError::ProjectCeilingExceeded {
+                open: 1,
+                ceiling: 1,
+            },
+            DispatchError::ProjectFloorBorrowRefused {
+                free_after: 0,
+                max_concurrent: 3,
+                needed_elsewhere: 1,
+                limiting: vec![("beta".to_string(), 1)],
+            },
+            DispatchError::OwnQueueFull {
+                project: "alpha".to_string(),
+                open: 2,
+                max_lanes: 2,
+            },
+        ];
+        for error in &parked {
+            assert!(is_capacity_refusal(error), "{error}");
+        }
+        let refused = [
+            DispatchError::ReviewerVendorUnknown,
+            DispatchError::CapacityWaitTimedOut {
+                refusal: Box::new(parked[0].clone()),
+                waited_secs: 1.0,
+            },
+            DispatchError::SeatPinUnavailable {
+                project: "alpha".to_string(),
+                seat: "seat-a".to_string(),
+                limit: "no seat cap".to_string(),
+                reason: "breaker open".to_string(),
+            },
+        ];
+        for error in &refused {
+            assert!(!is_capacity_refusal(error), "{error}");
+        }
+    }
+
+    /// Revert: ignore `no_queue` (or `wait_for_seat`) and `allows` opens
+    /// for a caller who asked for today's refusal (or wait).
+    #[test]
+    fn the_gate_opens_only_for_an_enabled_plain_dispatch() {
+        let open = EnqueueGate {
+            enabled: true,
+            dry_run: false,
+            wait_for_seat: false,
+            no_queue: false,
+        };
+        assert!(open.allows());
+        for closed in [
+            EnqueueGate {
+                enabled: false,
+                ..open
+            },
+            EnqueueGate {
+                dry_run: true,
+                ..open
+            },
+            EnqueueGate {
+                wait_for_seat: true,
+                ..open
+            },
+            EnqueueGate {
+                no_queue: true,
+                ..open
+            },
+        ] {
+            assert!(!closed.allows(), "{closed:?}");
+        }
+    }
+
+    #[test]
+    fn unbounded_inputs_never_refuse() {
+        assert!(crate::dispatch::check_fleet_capacity(&unbounded_capacity_inputs()).is_ok());
+    }
+
+    #[test]
+    fn pins_and_pools_use_the_ticket_vocabulary() {
+        assert_eq!(pin_label(&SeatPin::Unpinned), "unpinned");
+        assert_eq!(
+            pin_label(&SeatPin::Pinned {
+                seat: "seat-a".to_string(),
+                single_vendor_review: true,
+            }),
+            "pinned:seat-a"
+        );
+        assert_eq!(
+            pin_label(&SeatPin::BorrowedCritic {
+                seat: "seat-a".to_string(),
+            }),
+            "borrowed_critic:seat-a"
+        );
+        assert_eq!(pool_label("alpha", true, false), "own:alpha");
+        assert_eq!(pool_label("alpha", true, true), "fleet");
+        assert_eq!(pool_label("alpha", false, false), "fleet");
+        assert_eq!(
+            queued_line("20261208-builder-abcdef", 2),
+            "queued 20261208-builder-abcdef position 2"
+        );
+    }
+
+    /// Revert: write the request without the ticket's telemetry line, or
+    /// freeze the request in a shape `FrozenRequest` cannot read back, and
+    /// the assertions on disk fail.
+    #[test]
+    fn enqueue_freezes_the_brief_request_and_a_telemetry_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        let first = enqueue(
+            &store,
+            &ticket("20261208-builder-aaaaaa"),
+            "# brief\n",
+            &request(),
+        )
+        .unwrap();
+        assert_eq!(first.position, 1);
+        assert_eq!(first.telemetry_warning, None);
+        let second = enqueue(
+            &store,
+            &ticket("20261208-builder-bbbbbb"),
+            "# brief\n",
+            &request(),
+        )
+        .unwrap();
+        assert_eq!(second.position, 2);
+
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.waiting.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(mv_state::queue_store::brief_path(
+                dir.path(),
+                "20261208-builder-aaaaaa"
+            ))
+            .unwrap(),
+            "# brief\n"
+        );
+        let frozen: FrozenRequest = serde_json::from_slice(
+            &std::fs::read(mv_state::queue_store::request_path(
+                dir.path(),
+                "20261208-builder-aaaaaa",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(frozen, request());
+        let telemetry =
+            std::fs::read_to_string(mv_state::queue_store::telemetry_path(dir.path())).unwrap();
+        assert_eq!(telemetry.lines().count(), 2);
+        assert!(telemetry.contains("\"event\":\"enqueue\""), "{telemetry}");
+        assert!(!telemetry.contains("# brief"), "{telemetry}");
+    }
+
+    /// A scripted fleet: `ready` probes say start, `skip`/`drop` name a
+    /// reason, `room` caps how many starts succeed, `workers` is each
+    /// project's running fleet count, and `cap` is the drain-level fleet
+    /// ceiling [`DrainHost::at_fleet_capacity`] consults (rises after a
+    /// fleet start).
+    #[derive(Default)]
+    struct FakeHost {
+        skip: HashMap<String, String>,
+        drop: HashMap<String, String>,
+        workers: HashMap<String, u32>,
+        room: usize,
+        /// `Some(n)`: the fleet is full once [`workers`] sums to `n`.
+        cap: Option<u32>,
+        blocked: Option<String>,
+        started: Vec<String>,
+        /// Ids the routing log already names as dispatched or started.
+        recorded: HashSet<String>,
+    }
+
+    impl DrainHost for FakeHost {
+        type Started = String;
+        fn blocked(&mut self) -> Option<String> {
+            self.blocked.clone()
+        }
+        fn already_started(&mut self, ticket: &Ticket) -> bool {
+            self.recorded.contains(&ticket.task_id)
+        }
+        fn probe(&mut self, ticket: &Ticket) -> Probe {
+            if let Some(reason) = self.drop.get(&ticket.task_id) {
+                return Probe::Drop(reason.clone());
+            }
+            if let Some(reason) = self.skip.get(&ticket.task_id) {
+                return Probe::Skip(reason.clone());
+            }
+            if self.started.len() >= self.room && ticket.pool == "fleet" {
+                return Probe::Skip("workers full".to_string());
+            }
+            Probe::Ready
+        }
+        fn fleet_workers(&mut self, project: &str) -> u32 {
+            self.workers.get(project).copied().unwrap_or(0)
+        }
+        fn at_fleet_capacity(&mut self) -> bool {
+            self.cap
+                .is_some_and(|cap| self.workers.values().copied().sum::<u32>() >= cap)
+        }
+        fn start(&mut self, ticket: &Ticket) -> StartOutcome<String> {
+            self.started.push(ticket.task_id.clone());
+            if ticket.pool == "fleet" {
+                *self.workers.entry(ticket.project.clone()).or_default() += 1;
+            }
+            StartOutcome::Started(ticket.task_id.clone())
+        }
+        fn finish(&mut self, started: String) -> Result<String, String> {
+            Ok(format!("prompted {started}"))
+        }
+    }
+
+    fn queued(store: &QueueStore, task_id: &str, project: &str, pool: &str) {
+        let mut ticket = ticket(task_id);
+        ticket.project = project.to_string();
+        ticket.pool = pool.to_string();
+        enqueue(store, &ticket, "# brief\n", &request()).unwrap();
+    }
+
+    fn settings() -> DrainSettings {
+        DrainSettings {
+            max_per_project: 1,
+            round_robin: true,
+        }
+    }
+
+    fn waiting(store: &QueueStore) -> Vec<String> {
+        store
+            .snapshot()
+            .unwrap()
+            .waiting
+            .into_iter()
+            .map(|entry| entry.ticket.task_id)
+            .collect()
+    }
+
+    /// Revert: take any lock (or create the queue directory) before the
+    /// empty check and the state directory gains files.
+    #[test]
+    fn an_empty_queue_drains_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        let mut host = FakeHost {
+            room: 3,
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report, DrainReport::default());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Revert: ignore workers started earlier in this drain (probe stays
+    /// Ready because `room` is still open, and skip the
+    /// [`DrainHost::at_fleet_capacity`] filter) and both tickets start.
+    #[test]
+    fn a_host_whose_fleet_count_rises_after_a_start_starts_exactly_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 2,
+            cap: Some(1),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-aaaaaa"]);
+        assert_eq!(waiting(&store), vec!["20261209-builder-bbbbbb"]);
+        assert!(
+            report.skipped.iter().any(|(task, reason)| {
+                task == "20261209-builder-bbbbbb" && reason == WORKERS_FULL
+            }),
+            "{report:?}"
+        );
+    }
+
+    /// Revert: start every ready ticket regardless of room, or start the
+    /// newest first, and the started list changes.
+    #[test]
+    fn one_slot_starts_only_the_oldest_ticket_and_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 1,
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-aaaaaa"]);
+        assert_eq!(report.started.len(), 1);
+        assert_eq!(
+            report.started[0].outcome,
+            Ok("prompted 20261209-builder-aaaaaa".to_string())
+        );
+        assert_eq!(waiting(&store), vec!["20261209-builder-bbbbbb"]);
+        assert!(!mv_state::queue_store::brief_path(dir.path(), "20261209-builder-aaaaaa").exists());
+        let telemetry =
+            std::fs::read_to_string(mv_state::queue_store::telemetry_path(dir.path())).unwrap();
+        assert!(telemetry.contains("\"event\":\"start\""), "{telemetry}");
+        assert!(telemetry.contains("\"event\":\"skip\""), "{telemetry}");
+    }
+
+    /// Revert: stop the walk at the first skipped ticket and the tail never
+    /// starts; drop a skipped ticket and the head disappears.
+    #[test]
+    fn a_skipped_head_does_not_block_the_tail_and_a_dropped_ticket_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-critic-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
+        queued(&store, "20261209-builder-cccccc", "beta", "fleet");
+        let mut host = FakeHost {
+            room: 1,
+            skip: HashMap::from([(
+                "20261209-critic-aaaaaa".to_string(),
+                CRITIC_QUOTA_FLOOR.to_string(),
+            )]),
+            drop: HashMap::from([(
+                "20261209-builder-cccccc".to_string(),
+                "card closed".to_string(),
+            )]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-bbbbbb"]);
+        assert_eq!(waiting(&store), vec!["20261209-critic-aaaaaa"]);
+        assert!(report.skipped.contains(&(
+            "20261209-critic-aaaaaa".to_string(),
+            CRITIC_QUOTA_FLOOR.to_string()
+        )));
+        assert_eq!(
+            report.dropped,
+            vec![(
+                "20261209-builder-cccccc".to_string(),
+                "card closed".to_string()
+            )]
+        );
+    }
+
+    /// Revert: ignore `max_per_project` in `choose` and alpha's second
+    /// ticket starts ahead of beta's.
+    #[test]
+    fn a_project_at_its_limit_yields_to_another_and_the_skip_lifts_when_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "beta", "fleet");
+        let mut host = FakeHost {
+            room: 1,
+            workers: HashMap::from([("alpha".to_string(), 1)]),
+            ..FakeHost::default()
+        };
+        drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-bbbbbb"]);
+        assert_eq!(waiting(&store), vec!["20261209-builder-aaaaaa"]);
+
+        // Alone in the queue, alpha's ticket uses the leftover slot.
+        let mut host = FakeHost {
+            room: 1,
+            workers: HashMap::from([("alpha".to_string(), 1)]),
+            ..FakeHost::default()
+        };
+        drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-aaaaaa"]);
+        assert!(waiting(&store).is_empty());
+    }
+
+    /// Revert: let an own-queue ticket yield (or count against fleet room)
+    /// and it is not started while the fleet is full.
+    #[test]
+    fn own_queue_tickets_ignore_fleet_room_and_fairness() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "beta", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "alpha", "own:alpha");
+        let mut host = FakeHost {
+            room: 0,
+            ..FakeHost::default()
+        };
+        drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-bbbbbb"]);
+        assert_eq!(waiting(&store), vec!["20261209-builder-aaaaaa"]);
+    }
+
+    /// Revert: drop the `already_started` check from `start_next` and the
+    /// recorded ticket is started a second time (and stays queued).
+    #[test]
+    fn a_ticket_already_recorded_as_started_is_dropped_not_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 3,
+            recorded: HashSet::from(["20261209-builder-aaaaaa".to_string()]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-bbbbbb"]);
+        assert!(waiting(&store).is_empty());
+        assert_eq!(
+            report.dropped,
+            vec![(
+                "20261209-builder-aaaaaa".to_string(),
+                ALREADY_STARTED.to_string()
+            )]
+        );
+        let telemetry =
+            std::fs::read_to_string(mv_state::queue_store::telemetry_path(dir.path())).unwrap();
+        assert!(
+            telemetry
+                .lines()
+                .any(|line| line.contains("\"event\":\"drop\"")
+                    && line.contains("20261209-builder-aaaaaa")
+                    && line.contains(ALREADY_STARTED)),
+            "{telemetry}"
+        );
+    }
+
+    /// Revert: drop the `blocked` check and a halted fleet starts work.
+    #[test]
+    fn a_blocked_fleet_starts_nothing_and_keeps_every_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 3,
+            blocked: Some("fleet halted".to_string()),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.blocked.as_deref(), Some("fleet halted"));
+        assert!(host.started.is_empty());
+        assert_eq!(waiting(&store), vec!["20261209-builder-aaaaaa"]);
+    }
+
+    fn start_event(project: &str, wait: u64) -> TelemetryEvent {
+        TelemetryEvent {
+            at: "2026-12-09T10:00:00+00:00".into(),
+            task_id: "20261209-builder-zzzzzz".into(),
+            project: project.into(),
+            event: TelemetryKind::Start,
+            wait_seconds: wait,
+            reason: None,
+        }
+    }
+
+    fn queued_entry(
+        position: usize,
+        task_id: &str,
+        project: &str,
+        pool: &str,
+    ) -> mv_state::queue_store::QueuedTicket {
+        let mut ticket = ticket(task_id);
+        ticket.project = project.into();
+        ticket.pool = pool.into();
+        mv_state::queue_store::QueuedTicket {
+            position,
+            seq: position as u64,
+            ticket,
+        }
+    }
+
+    /// Revert: average the two middle values, or pick `sorted[n / 2]`, and
+    /// even-length p50 changes.
+    #[test]
+    fn median_is_the_nearest_rank_value() {
+        assert_eq!(median_u64(&[]), None);
+        assert_eq!(median_u64(&[7]), Some(7));
+        assert_eq!(median_u64(&[10, 30, 20]), Some(20));
+        assert_eq!(median_u64(&[10, 20, 30, 40]), Some(20));
+    }
+
+    /// Revert: drop the `< 3` gate, divide by zero slots, or skip the
+    /// `max(1)` on a zero occupancy, and ETA becomes a number too early,
+    /// panics, or 0 ("now").
+    #[test]
+    fn eta_is_none_until_three_starts_and_never_now_at_zero_slots() {
+        assert_eq!(eta_seconds(1, Some(2), &[10, 20]), None);
+        assert_eq!(eta_seconds(1, None, &[10, 20, 30]), None);
+        assert_eq!(eta_seconds(1, Some(2), &[10, 20, 30]), Some(20));
+        assert_eq!(eta_seconds(3, Some(2), &[10, 20, 30]), Some(40));
+        assert_eq!(eta_seconds(1, Some(0), &[10, 20, 30]), Some(20));
+        assert_eq!(eta_seconds(2, Some(0), &[10, 20, 30]), Some(40));
+    }
+
+    /// Revert: roll p50 from live tickets only (or starts only) and a
+    /// project that has both changes its count and p50.
+    #[test]
+    fn wait_seconds_by_project_rolls_starts_plus_live_tickets() {
+        let snapshot = QueueSnapshot {
+            waiting: vec![
+                queued_entry(1, "20261209-builder-aaaaaa", "alpha", "fleet"),
+                queued_entry(2, "20261209-builder-bbbbbb", "beta", "own:beta"),
+            ],
+        };
+        let telemetry = [
+            start_event("alpha", 10),
+            start_event("alpha", 50),
+            start_event("alpha", 30),
+            TelemetryEvent {
+                event: TelemetryKind::Skip,
+                task_id: "20261209-builder-aaaaaa".into(),
+                project: "alpha".into(),
+                reason: Some("fairness".into()),
+                ..start_event("alpha", 0)
+            },
+        ];
+        let now = time::OffsetDateTime::parse(
+            "2026-12-08T00:02:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let view = list_view(ListInputs {
+            snapshot: &snapshot,
+            telemetry: &telemetry,
+            now,
+            free_slots: Some(1),
+        });
+        assert_eq!(view.schema_version, 1);
+        assert_eq!(view.waiting.len(), 2);
+        assert_eq!(view.waiting[0].position, 1);
+        assert_eq!(view.waiting[0].task_id, "20261209-builder-aaaaaa");
+        assert_eq!(view.waiting[0].wait_seconds, 120);
+        assert_eq!(view.waiting[0].eta_seconds, Some(30));
+        assert_eq!(view.waiting[0].skip_reason.as_deref(), Some("fairness"));
+        assert_eq!(view.waiting[0].own_queue, None);
+        assert_eq!(view.waiting[1].own_queue.as_deref(), Some("beta"));
+        assert_eq!(view.waiting[1].eta_seconds, Some(60));
+        let alpha = &view.wait_seconds_by_project["alpha"];
+        assert_eq!(alpha.count, 4);
+        assert_eq!(alpha.max, 120);
+        assert_eq!(alpha.p50, 30);
+        let beta = &view.wait_seconds_by_project["beta"];
+        assert_eq!(beta.count, 1);
+        assert_eq!(beta.p50, 120);
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(
+            json.contains("\"eta_seconds\":null") || json.contains("\"skip_reason\":\"fairness\"")
+        );
+        assert!(!json.contains("Build it"), "{json}");
+    }
+
+    /// Revert: treat a prefix of the task id as a match.
+    #[test]
+    fn routing_log_start_match_is_exact() {
+        let log = "2026-12-09T00:00:00Z\tevent=dispatch\ttask=20261209-builder-aaaaaa\n";
+        assert!(routing_log_names_start(log, "20261209-builder-aaaaaa"));
+        assert!(!routing_log_names_start(log, "20261209-builder-aaaa"));
+        assert!(!routing_log_names_start(
+            "2026-12-09T00:00:00Z\tevent=result\ttask=20261209-builder-aaaaaa\n",
+            "20261209-builder-aaaaaa",
+        ));
+    }
+}

@@ -16,8 +16,8 @@
 //! trait, never the subprocess.
 //!
 //! Per the brief: sweep always records (reconciles) and reclaims, even
-//! while the fleet is halted; it only skips `--tick`'s maintenance pass
-//! while halted — it never resumes paused work.
+//! while the fleet is halted. Breaker recovery also runs while halted;
+//! `--tick` skips heartbeats and work-starting maintenance under halt.
 //!
 //! Finding 1 (critic-sweep-board.md), card `20261102-b-4f86db`: `--tick`
 //! now sends the hub's own heartbeat — Python's `SWEEP_TICK_PROMPT` via
@@ -2654,6 +2654,7 @@ fn run_with(
     for line in grant_expiry_lines(&state_dir, now, dry_run) {
         println!("{line}");
     }
+    let read_only = std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
     let stale_only = args.get_flag("stale-only");
     let timing = Timing::default();
     let review_timeout_minutes = config.review_policy.timeout_minutes;
@@ -3097,7 +3098,6 @@ fn run_with(
     // statusLine sidecar folded in first (card `20261203-b-dca169`), then
     // each pane banner below, so `--dry-run` plans from the same reading a
     // real tick would have stored.
-    let read_only = std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1");
     if tick && !dry_run && !read_only {
         mv_engine::usage::refresh_configured_usage_providers(
             config.accounts.values(),
@@ -3114,6 +3114,27 @@ fn run_with(
     if quota_tick {
         fold_claude_sidecars(&config, &state_dir, &mut gauges, !dry_run);
         fold_grok_gauges(&config, &state_dir, &mut gauges, !dry_run, now);
+    }
+
+    // Closing recovered automatic fences frees seats without starting work,
+    // including on bare sweeps and while halted. Never persist a preview.
+    if !dry_run && !read_only {
+        let pools: HashSet<&str> = config.accounts.values().map(|a| a.pool.as_str()).collect();
+        for pool in pools {
+            mv_engine::breaker::pool_status_persisting(&state_dir, pool);
+        }
+    }
+
+    // Card `20261208-b-b9ced6` slice 3: start queued dispatches into the
+    // room this pass's reconcile, reclaim, and breaker recovery just freed,
+    // still under `sweep.lock` (the drain takes `dispatch.lock`, then
+    // `queue.lock`, after it). Bare and `--tick` alike; never a preview.
+    // An empty queue is a no-op with no output; a halt, read-only mode, or
+    // an unreachable Herdr starts nothing and keeps every ticket.
+    if !dry_run {
+        for line in super::dispatch::drain_queue(&config_path) {
+            println!("{line}");
+        }
     }
 
     let listed: Vec<bool> = projects

@@ -1,0 +1,1285 @@
+//! Card `20261208-b-b9ced6` slice 3: `multiverse sweep` (bare and
+//! `--tick`) and `multiverse tasks --reconcile` drain the fleet dispatch
+//! queue. Each drain starts the oldest eligible ticket into each free slot
+//! from its frozen brief and request, records the dispatch the way a live
+//! one does, and removes the ticket.
+//!
+//! Every run uses the repository's fake Herdr (`HERDR_BIN_PATH`) and the
+//! isolated sandbox: temporary HOME, config, state, and project checkouts.
+//! Never the real fleet.
+
+#[allow(dead_code)]
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use serde_json::Value;
+use support::{assert_code, stderr, stdout, KillOnDrop, Sandbox};
+
+/// A settled Builder lane in the sandbox project, authored on `seat-a`.
+const LANE: &str = "20250101-builder-abcdef";
+
+/// `local` is the sandbox project with `placement` in its table; `shared`
+/// is an ordinary fleet project in the recipient checkout. `seat-a` and
+/// `seat-b` are on different vendors (each pool's prefix). `extra` is
+/// top-level tables. The queue is left at its default (enabled).
+fn config_text(sandbox: &Sandbox, max_concurrent: u32, extra: &str, placement: &str) -> String {
+    format!(
+        r#"max_concurrent = {max_concurrent}
+{extra}
+
+[accounts.seat-a]
+kind = "codex"
+short = "sa"
+config_dir_var = "CODEX_HOME"
+config_dir = '{codex_home}'
+pool = "vendor-a:1"
+
+[accounts.seat-b]
+kind = "codex"
+short = "sb"
+config_dir_var = "CODEX_HOME"
+config_dir = '{codex_home}'
+pool = "vendor-b:1"
+
+[projects.local]
+path = '{project}'
+{placement}
+
+[projects.local.chains]
+scout = ["seat-a"]
+builder = ["seat-a"]
+critic = ["seat-b", "seat-a"]
+
+[projects.shared]
+path = '{recipient}'
+
+[projects.shared.chains]
+scout = ["seat-a"]
+
+[roles.scout]
+write_scope = "none"
+effort = "low"
+on_exhausted = "degrade"
+skills = []
+
+[roles.scout.models]
+codex = "gpt-test"
+
+[roles.builder]
+write_scope = "declared"
+effort = "low"
+on_exhausted = "degrade"
+skills = []
+
+[roles.builder.models]
+codex = "gpt-test"
+
+[roles.critic]
+write_scope = "none"
+effort = "low"
+on_exhausted = "degrade"
+skills = []
+
+[roles.critic.models]
+codex = "gpt-test"
+"#,
+        codex_home = sandbox.root.join("codex-home").display(),
+        project = sandbox.project.display(),
+        recipient = sandbox.recipient.display(),
+    )
+}
+
+fn configure(sandbox: &Sandbox, max_concurrent: u32, extra: &str, placement: &str) {
+    let path = sandbox.root.join("config/config.toml");
+    fs::write(
+        &path,
+        config_text(sandbox, max_concurrent, extra, placement),
+    )
+    .unwrap();
+    let config = mv_config::load::load_config(&path).expect("valid dispatch-queue fixture");
+    assert!(config.queue.enabled, "the queue is on by default");
+}
+
+/// Append a fleet lane dispatched now to `root`'s routing log: it holds a
+/// fleet slot through its startup grace whether or not Herdr lists it.
+fn running_lane(root: &Path, project: &str, task: &str, agent: &str) {
+    let log = root.join(".multiverse/routing.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let mut text = fs::read_to_string(&log).unwrap_or_default();
+    text.push_str(&format!(
+        "{}\tevent=dispatch\ttask={task}\tproject={project}\trole=scout\t\
+         account=seat-a\tpool=vendor-a:1\tagent={agent}\n",
+        mv_core::time::now_stamp()
+    ));
+    fs::write(log, text).unwrap();
+}
+
+/// `count` running lanes in `shared`, filling a fleet of that size.
+fn fill_fleet(sandbox: &Sandbox, count: u32) {
+    for index in 0..count {
+        running_lane(
+            &sandbox.recipient,
+            "shared",
+            &format!("20261208-scout-fffff{index}"),
+            &format!("shared-scou-fffff{index}"),
+        );
+    }
+}
+
+/// Free every slot [`fill_fleet`] took.
+fn free_fleet(sandbox: &Sandbox) {
+    fs::remove_file(sandbox.recipient.join(".multiverse/routing.log")).unwrap();
+}
+
+fn git(sandbox: &Sandbox, cwd: &Path, args: &[&str]) {
+    let output = sandbox
+        .command("git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=Integration Test",
+            "-c",
+            "user.email=integration@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+}
+
+/// Keep task state out of the project's Git status, so a Builder's
+/// worktree starts from a clean checkout.
+fn ignore_task_state(sandbox: &Sandbox) {
+    fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
+    git(sandbox, &sandbox.project, &["add", ".gitignore"]);
+    git(
+        sandbox,
+        &sandbox.project,
+        &["commit", "-qm", "ignore task state"],
+    );
+}
+
+/// [`LANE`]: a worktree with one commit, recorded as a finished Builder
+/// task on `seat-a`. Returns the lane's path.
+fn settled_lane(sandbox: &Sandbox) -> PathBuf {
+    ignore_task_state(sandbox);
+    let path = mv_state::worktrees::Worktrees::new(&sandbox.project)
+        .unwrap()
+        .create(LANE, "HEAD")
+        .unwrap()
+        .path;
+    fs::write(path.join("lane.txt"), "lane work\n").unwrap();
+    git(sandbox, &path, &["add", "lane.txt"]);
+    git(sandbox, &path, &["commit", "-qm", "lane work"]);
+    let log = sandbox.project.join(".multiverse/routing.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(
+        log,
+        format!(
+            "2025-01-01T00:00:00Z\tevent=dispatch\ttask={LANE}\tproject=local\trole=builder\t\
+             account=seat-a\tpool=vendor-a:1\tagent=local-buil-sa\tbranch=multiverse/{LANE}\n\
+             2025-01-01T00:01:00Z\tevent=started\ttask={LANE}\tpane=w9:p9\n\
+             2025-01-01T00:02:00Z\tevent=result\ttask={LANE}\tstatus=done\tstate=idle\trevisions=0\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn dispatch_in(sandbox: &Sandbox, project: &Path, args: &[&str]) -> Output {
+    let mut argv = vec!["dispatch", project.to_str().unwrap()];
+    argv.extend_from_slice(args);
+    sandbox.cli(&argv)
+}
+
+fn dispatch(sandbox: &Sandbox, args: &[&str]) -> Output {
+    dispatch_in(sandbox, &sandbox.project, args)
+}
+
+fn scout(sandbox: &Sandbox, task: &str) -> Output {
+    dispatch(sandbox, &[task, "--role", "scout", "--yes"])
+}
+
+/// The task id on the dispatch's `queued <task> position <N>` line.
+fn queued_task(output: &Output) -> String {
+    assert_code(output, 0);
+    let text = stdout(output);
+    text.lines()
+        .find_map(|line| line.strip_prefix("queued "))
+        .and_then(|rest| rest.split_once(" position "))
+        .map(|(task, _)| task.to_string())
+        .unwrap_or_else(|| panic!("not queued:\n{text}\nstderr:\n{}", stderr(output)))
+}
+
+fn queue_dir(sandbox: &Sandbox) -> PathBuf {
+    sandbox.root.join("runtime/dispatch-queue")
+}
+
+/// Task ids still waiting, in seq order.
+fn waiting(sandbox: &Sandbox) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(queue_dir(sandbox).join("tickets")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| name.split_once('-').unwrap().1.to_string())
+        .collect()
+}
+
+fn telemetry(sandbox: &Sandbox) -> Vec<Value> {
+    fs::read_to_string(queue_dir(sandbox).join("telemetry.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn telemetry_for(sandbox: &Sandbox, task: &str, event: &str) -> Vec<Value> {
+    telemetry(sandbox)
+        .into_iter()
+        .filter(|line| line["task_id"] == task && line["event"] == event)
+        .collect()
+}
+
+fn routing_log(root: &Path) -> String {
+    fs::read_to_string(root.join(".multiverse/routing.log")).unwrap_or_default()
+}
+
+/// The pane `root`'s routing log says `task` started in, if it started.
+fn started_pane(root: &Path, task: &str) -> Option<String> {
+    let marker = format!("event=started\ttask={task}\t");
+    routing_log(root)
+        .lines()
+        .find(|line| line.contains(&marker))
+        .and_then(|line| {
+            line.split('\t')
+                .find_map(|field| field.strip_prefix("pane="))
+                .map(str::to_owned)
+        })
+}
+
+fn reconcile(sandbox: &Sandbox) -> Output {
+    let output = sandbox.cli(&["tasks", "--reconcile"]);
+    assert_code(&output, 0);
+    output
+}
+
+fn fake_state(sandbox: &Sandbox) -> Value {
+    serde_json::from_slice(&fs::read(sandbox.root.join("fake-herdr.json")).unwrap()).unwrap()
+}
+
+/// Keep listed agents out of pre-dispatch reconcile by forcing `working`.
+fn set_listed_agents_status(sandbox: &Sandbox, status: &str) {
+    let mut state = fake_state(sandbox);
+    if let Some(agents) = state["agents"].as_array_mut() {
+        for agent in agents {
+            agent["agent_status"] = status.into();
+        }
+    }
+    fs::write(
+        sandbox.root.join("fake-herdr.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Revert: start every ready ticket in one round (ignore the re-plan after
+/// a start), or skip `store.cancel` on start, and the second ticket starts
+/// too or the first one stays queued.
+#[test]
+fn one_free_slot_starts_only_the_oldest_ticket_and_removes_it() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let first = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let second = queued_task(&scout(&sandbox, "Inspect the local project"));
+    assert_eq!(waiting(&sandbox), vec![first.clone(), second.clone()]);
+    assert_eq!(
+        second,
+        format!("{first}-2"),
+        "the -2 suffix is enqueue-time rebind of the same base id"
+    );
+
+    free_fleet(&sandbox);
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {first} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(started_pane(&sandbox.project, &first).is_some(), "{text}");
+    assert!(started_pane(&sandbox.project, &second).is_none(), "{text}");
+    assert_eq!(waiting(&sandbox), vec![second.clone()]);
+    assert!(
+        text.contains(&format!("queue: still queued {second}")),
+        "{text}"
+    );
+    assert_eq!(telemetry_for(&sandbox, &first, "start").len(), 1);
+    // The started task launched the brief frozen at enqueue, under the
+    // ticket's own id; the frozen copy is gone with the ticket.
+    assert!(sandbox
+        .project
+        .join(".multiverse/tasks")
+        .join(&first)
+        .join("brief.md")
+        .is_file());
+    assert!(!queue_dir(&sandbox)
+        .join("briefs")
+        .join(format!("{first}.md"))
+        .exists());
+}
+
+/// Revert: return from the drain on the first skipped ticket (or leave a
+/// skipped ticket out of `settled`) and the tail never starts.
+#[test]
+fn a_head_with_no_seat_is_skipped_and_the_tail_starts() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let head = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let tail = queued_task(&dispatch(
+        &sandbox,
+        &[
+            "Review the local project",
+            "--role",
+            "critic",
+            "--exclude-vendor",
+            "seat-a",
+            "--yes",
+        ],
+    ));
+
+    // The head's whole chain (`seat-a`) is now unusable; the tail's
+    // `seat-b` is not.
+    let path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&path).unwrap().replace(
+        "short = \"sa\"",
+        "short = \"sa\"\navailable = false\nunavailable_reason = \"maintenance\"",
+    );
+    fs::write(&path, config).unwrap();
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {tail} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(
+        text.contains(&format!("queue: still queued {head}")),
+        "{text}"
+    );
+    assert_eq!(waiting(&sandbox), vec![head.clone()]);
+    assert!(started_pane(&sandbox.project, &head).is_none());
+    assert!(!telemetry_for(&sandbox, &head, "skip").is_empty());
+}
+
+/// Revert: drop the `max_per_project` check from `choose` and the older
+/// `local` ticket takes the slot while `local` already holds a worker.
+#[test]
+fn a_project_at_its_limit_yields_the_slot_to_another_project() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "");
+    // `local` holds one fleet worker; `shared` holds the other slot.
+    running_lane(
+        &sandbox.project,
+        "local",
+        "20261208-scout-eeeee0",
+        "local-scou-eeeee0",
+    );
+    fill_fleet(&sandbox, 1);
+    let local = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let shared = queued_task(&dispatch_in(
+        &sandbox,
+        &sandbox.recipient,
+        &["Inspect the shared project", "--role", "scout", "--yes"],
+    ));
+    assert_eq!(waiting(&sandbox), vec![local.clone(), shared.clone()]);
+
+    free_fleet(&sandbox);
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {shared} for shared")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(
+        started_pane(&sandbox.recipient, &shared).is_some(),
+        "{text}"
+    );
+    assert!(started_pane(&sandbox.project, &local).is_none(), "{text}");
+    assert_eq!(waiting(&sandbox), vec![local.clone()]);
+    assert!(telemetry_for(&sandbox, &local, "skip")
+        .iter()
+        .any(|line| line["reason"] == "fairness"));
+}
+
+/// Revert: count an `own:` ticket against fleet room (or skip the
+/// re-plan's own-queue check) and it starts while its own queue is full.
+#[test]
+fn own_queue_tickets_wait_for_their_own_queue_not_fleet_room() {
+    let sandbox = Sandbox::new();
+    configure(
+        &sandbox,
+        2,
+        "",
+        "queue = \"own\"\nmax_lanes = 1\nseat = \"seat-a\"",
+    );
+    // One on-pin lane fills `local`'s own queue; the fleet is empty.
+    let own_log = sandbox.project.join(".multiverse/routing.log");
+    running_lane(
+        &sandbox.project,
+        "local",
+        "20261208-scout-aaaaaa",
+        "local-scou-sa",
+    );
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let ticket: Value = serde_json::from_slice(
+        &fs::read(
+            queue_dir(&sandbox)
+                .join("tickets")
+                .join(format!("000000000001-{task}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ticket["pool"], "own:local");
+
+    let output = reconcile(&sandbox);
+    assert!(
+        started_pane(&sandbox.project, &task).is_none(),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(waiting(&sandbox), vec![task.clone()]);
+
+    // Its own queue frees up: now it starts.
+    fs::remove_file(own_log).unwrap();
+    let output = reconcile(&sandbox);
+    assert!(
+        started_pane(&sandbox.project, &task).is_some(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Revert: take `queue.lock` without `dispatch.lock` around the start (or
+/// re-plan from a snapshot read before the lock) and both drains start a
+/// ticket into the one slot.
+#[test]
+fn two_concurrent_drains_with_one_free_slot_start_exactly_one() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let first = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let second = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+
+    let spawn = || {
+        KillOnDrop::new(
+            sandbox
+                .command(env!("CARGO_BIN_EXE_multiverse"))
+                .current_dir(&sandbox.project)
+                .args(["tasks", "--reconcile"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let (a, b) = (spawn(), spawn());
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert_code(&a, 0);
+    assert_code(&b, 0);
+
+    let started = [&first, &second]
+        .iter()
+        .filter(|task| started_pane(&sandbox.project, task).is_some())
+        .count();
+    assert_eq!(
+        started,
+        1,
+        "{}\n{}\n{}",
+        stdout(&a),
+        stdout(&b),
+        routing_log(&sandbox.project)
+    );
+    assert_eq!(
+        routing_log(&sandbox.project)
+            .matches("\tevent=started\t")
+            .count(),
+        1
+    );
+    assert_eq!(waiting(&sandbox).len(), 1);
+}
+
+/// Revert: drop `drop_reason`'s closed-card check and the ticket for a
+/// closed card starts.
+#[test]
+fn a_ticket_for_a_closed_card_is_dropped_not_started() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    let added = sandbox.cli(&["backlog", "add", "Inspect the queued card"]);
+    assert_code(&added, 0);
+    let card = stdout(&added)
+        .split_whitespace()
+        .nth(1)
+        .expect("added <id> to local")
+        .to_string();
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, &card));
+    let ticket: Value = serde_json::from_slice(
+        &fs::read(
+            queue_dir(&sandbox)
+                .join("tickets")
+                .join(format!("000000000001-{task}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ticket["card"], card.as_str());
+    assert_code(
+        &sandbox.cli(&["backlog", "done", &card, "--evidence", "closed elsewhere"]),
+        0,
+    );
+
+    free_fleet(&sandbox);
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: dropped {task} (card {card} is closed)")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(started_pane(&sandbox.project, &task).is_none());
+    assert!(waiting(&sandbox).is_empty());
+    assert!(!queue_dir(&sandbox)
+        .join("requests")
+        .join(format!("{task}.json"))
+        .exists());
+    assert_eq!(telemetry_for(&sandbox, &task, "drop").len(), 1);
+}
+
+/// Revert: drop the halt check from `RealDrainHost::blocked` and the halted
+/// fleet starts the ticket.
+#[test]
+fn a_halted_fleet_starts_nothing_and_keeps_every_ticket() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    assert_code(&sandbox.cli(&["halt", "on", "--reason", "maintenance"]), 0);
+    free_fleet(&sandbox);
+
+    let output = sandbox.cli(&["tasks", "--reconcile"]);
+    assert!(
+        started_pane(&sandbox.project, &task).is_none(),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(waiting(&sandbox), vec![task.clone()]);
+    if output.status.success() {
+        assert!(
+            stdout(&output).contains("queue: nothing started (fleet halted)"),
+            "{}",
+            stdout(&output)
+        );
+    }
+    assert!(telemetry_for(&sandbox, &task, "start").is_empty());
+
+    let sweep = sandbox.cli(&["sweep"]);
+    assert!(
+        started_pane(&sandbox.project, &task).is_none(),
+        "{}",
+        stdout(&sweep)
+    );
+    assert_eq!(waiting(&sandbox), vec![task]);
+}
+
+/// Revert: drain before reconcile in `tasks` (or skip the drain there) and
+/// the finished worker's slot is not reused by this run.
+#[test]
+fn a_finished_worker_reconciled_away_starts_the_next_ticket() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    let live = scout(&sandbox, "Inspect the local project");
+    assert_code(&live, 0);
+    let worker = routing_log(&sandbox.project)
+        .lines()
+        .find_map(|line| {
+            line.contains("\tevent=dispatch\t")
+                .then(|| line.split('\t').find_map(|f| f.strip_prefix("task=")))
+                .flatten()
+                .map(str::to_owned)
+        })
+        .expect("the live dispatch is recorded");
+    let pane = started_pane(&sandbox.project, &worker).expect("the worker started");
+    // Keep the live worker out of the next dispatch's pre-admission
+    // reconcile so the fleet is still full when that dispatch runs.
+    let task_dir = sandbox.project.join(".multiverse/tasks").join(&worker);
+    let _ = fs::remove_file(task_dir.join("result.md"));
+    let _ = fs::remove_file(task_dir.join("status"));
+    set_listed_agents_status(&sandbox, "working");
+    let task = queued_task(&scout(&sandbox, "Inspect the local project again"));
+
+    // The worker finishes: terminal status, result, pane gone, no mail.
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
+    fs::write(task_dir.join("status"), "done\n").unwrap();
+    sandbox.herdr(&["pane", "close", &pane]);
+
+    let output = reconcile(&sandbox);
+    assert!(
+        started_pane(&sandbox.project, &task).is_some(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Revert: gate the sweep drain on a listed Nexus (or on `HERDR_PANE_ID`)
+/// and this tick starts nothing.
+#[test]
+fn a_sweep_tick_with_no_nexus_pane_starts_a_ticket() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .current_dir(&sandbox.root)
+        .env_remove("HERDR_PANE_ID")
+        .args(["sweep", "--tick"])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(text.contains("local: skipped (no Nexus)"), "{text}");
+    assert!(
+        text.contains(&format!("queue: started {task} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(started_pane(&sandbox.project, &task).is_some());
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Revert: return the refusal text instead of `critic-quota-floor` from
+/// `drain_skip_reason`, or stop the drain at a skipped Critic, and this
+/// assertion (or the Builder's start) fails.
+#[test]
+fn a_critic_below_the_review_floor_is_skipped_and_a_builder_behind_it_starts() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "[dispatch_quota]\nenabled = false", "");
+    ignore_task_state(&sandbox);
+    fill_fleet(&sandbox, 1);
+    let critic = queued_task(&dispatch(
+        &sandbox,
+        &[
+            "Review the local project",
+            "--role",
+            "critic",
+            "--exclude-vendor",
+            "seat-a",
+            "--yes",
+        ],
+    ));
+    let builder = queued_task(&dispatch(
+        &sandbox,
+        &["Build the local feature", "--role", "builder", "--yes"],
+    ));
+
+    // `seat-b`, the Critic's only non-author seat, drops below the 20%
+    // review floor.
+    let now = mv_core::time::now_utc();
+    mv_state::gauge::with_locked(&sandbox.root.join("runtime"), |map| {
+        map.insert(
+            "vendor-b:1".into(),
+            mv_state::gauge::GaugeEntry {
+                vendor: Some("vendor-b".into()),
+                percent_left: Some(15.0),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                window_minutes: Some(300),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {builder} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(
+        text.contains(&format!(
+            "queue: still queued {critic} (critic-quota-floor)"
+        )),
+        "{text}"
+    );
+    assert_eq!(waiting(&sandbox), vec![critic.clone()]);
+    assert!(telemetry_for(&sandbox, &critic, "skip")
+        .iter()
+        .any(|line| line["reason"] == "critic-quota-floor"));
+}
+
+/// Revert: launch `build_brief(...).render()` instead of the frozen brief
+/// (or rebuild the request without `reviewing`/`into`) and the started
+/// task's brief no longer matches the frozen bytes.
+#[test]
+fn frozen_reviewing_and_into_survive_into_the_started_brief() {
+    for (role, flag, task_text) in [
+        ("critic", "--reviewing", "Review the lane"),
+        ("builder", "--into", "Continue the lane work"),
+    ] {
+        let sandbox = Sandbox::new();
+        configure(&sandbox, 1, "", "");
+        let lane = settled_lane(&sandbox);
+        fill_fleet(&sandbox, 1);
+        let task = queued_task(&dispatch(
+            &sandbox,
+            &[task_text, "--role", role, flag, LANE, "--yes"],
+        ));
+        let frozen = fs::read_to_string(
+            queue_dir(&sandbox)
+                .join("briefs")
+                .join(format!("{task}.md")),
+        )
+        .unwrap();
+        free_fleet(&sandbox);
+
+        let output = reconcile(&sandbox);
+        assert!(
+            started_pane(&sandbox.project, &task).is_some(),
+            "{role}: {}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        // A Builder `--into` runs in the adopted lane; a reviewing Critic
+        // in whichever checkout its launch chose.
+        let brief = [lane.clone(), sandbox.project.clone()]
+            .iter()
+            .map(|root| root.join(".multiverse/tasks").join(&task).join("brief.md"))
+            .find(|path| path.is_file())
+            .map(|path| fs::read_to_string(path).unwrap())
+            .unwrap_or_else(|| panic!("{role}: no started brief for {task}"));
+        if role == "builder" {
+            assert!(lane
+                .join(".multiverse/tasks")
+                .join(&task)
+                .join("brief.md")
+                .is_file());
+        }
+        assert_eq!(brief, frozen, "{role}");
+        if role == "critic" {
+            assert!(brief.contains(&format!("### Lane {LANE}")), "{brief}");
+        } else {
+            assert!(brief.contains(&lane.display().to_string()), "{brief}");
+        }
+    }
+}
+
+/// Revert: drop the Nexus preference from `drain_pane_placement` (or place
+/// beside `HERDR_PANE_ID`) and the ticket opens elsewhere.
+#[test]
+fn a_drained_ticket_opens_beside_its_projects_nexus_pane() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "");
+    fill_fleet(&sandbox, 2);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let project = sandbox.project.to_str().unwrap();
+    let workspace = |label: &str| -> String {
+        let created = sandbox.herdr(&[
+            "workspace",
+            "create",
+            "--label",
+            label,
+            "--cwd",
+            project,
+            "--no-focus",
+        ]);
+        let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+        created["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let _plain = workspace("plain");
+    let nexus = workspace("nexus");
+    sandbox.herdr(&[
+        "agent",
+        "start",
+        "local-nexu-sa",
+        "--pane",
+        &nexus,
+        "--kind",
+        "codex",
+    ]);
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let pane = started_pane(&sandbox.project, &task)
+        .unwrap_or_else(|| panic!("{}\n{}", stdout(&output), stderr(&output)));
+    let nexus_workspace = nexus.split(':').next().unwrap();
+    assert!(
+        pane.starts_with(&format!("{nexus_workspace}:")),
+        "{pane} is not beside {nexus}"
+    );
+    assert_ne!(pane, nexus);
+}
+
+/// Revert: fall back to `HERDR_PANE_ID` (or refuse) when no pane is in the
+/// project, and the ticket opens beside the caller or never starts.
+#[test]
+fn a_drained_ticket_with_no_project_pane_opens_a_new_workspace() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let pane = started_pane(&sandbox.project, &task)
+        .unwrap_or_else(|| panic!("{}\n{}", stdout(&output), stderr(&output)));
+    let state = fake_state(&sandbox);
+    let workspace = state["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|workspace| workspace["label"] == "local")
+        .unwrap_or_else(|| panic!("no `local` workspace: {state}"));
+    let id = workspace["workspace_id"].as_str().unwrap();
+    assert!(pane.starts_with(&format!("{id}:")), "{pane} is not in {id}");
+    assert!(!pane.starts_with("w52:"), "{pane} opened beside the caller");
+}
+
+/// Revert: make `start_dispatch` place an empty pane id the way
+/// `NewWorkspace` does and this live dispatch starts without a pane.
+#[test]
+fn a_live_dispatch_without_herdr_pane_id_is_still_refused() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .current_dir(&sandbox.project)
+        .env_remove("HERDR_PANE_ID")
+        .args([
+            "dispatch",
+            sandbox.project.to_str().unwrap(),
+            "Inspect the local project",
+            "--role",
+            "scout",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("HERDR_PANE_ID"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!routing_log(&sandbox.project).contains("\tevent=started\t"));
+}
+
+/// Revert: drop `queue_timer_warning` from `check` (or ignore the
+/// installed timer files, or `enabled = false`) and one of these three
+/// runs disagrees.
+#[test]
+fn check_warns_when_the_queue_is_on_and_the_sweep_timer_is_missing() {
+    let sandbox = Sandbox::new();
+    let combined = |output: &Output| format!("{}{}", stdout(output), stderr(output));
+
+    let missing = sandbox.cli(&["check"]);
+    assert!(
+        combined(&missing).contains("`multiverse timer install`"),
+        "{}",
+        combined(&missing)
+    );
+
+    // Both platforms' timer files, as `timer install` writes them.
+    let home = sandbox.root.join("home");
+    let agents = home.join("Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("multiverse.sweep-tick.plist"), "<plist/>\n").unwrap();
+    let units = home.join(".config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    for unit in ["service", "timer"] {
+        fs::write(units.join(format!("multiverse-sweep-tick.{unit}")), "\n").unwrap();
+    }
+    let installed = sandbox.cli(&["check"]);
+    assert!(
+        !combined(&installed).contains("timer install"),
+        "{}",
+        combined(&installed)
+    );
+    assert_eq!(installed.status.code(), missing.status.code());
+
+    fs::remove_dir_all(&agents).unwrap();
+    fs::remove_dir_all(&units).unwrap();
+    let path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{config}\n[queue]\nenabled = false\n")).unwrap();
+    let disabled = sandbox.cli(&["check"]);
+    assert!(
+        !combined(&disabled).contains("timer install"),
+        "{}",
+        combined(&disabled)
+    );
+    assert_eq!(disabled.status.code(), missing.status.code());
+}
+
+/// The repository fake Herdr the sandbox points `HERDR_BIN_PATH` at.
+fn repository_fake_herdr(sandbox: &Sandbox) -> PathBuf {
+    sandbox
+        .command("true")
+        .get_envs()
+        .find(|(key, _)| key.to_str() == Some("HERDR_BIN_PATH"))
+        .and_then(|(_, value)| value)
+        .map(PathBuf::from)
+        .expect("the sandbox points HERDR_BIN_PATH at the repository fake")
+}
+
+/// A `HERDR_BIN_PATH` wrapper: `body` (POSIX sh, `$REAL` names the
+/// repository fake) runs first; every call it does not answer is exec'd
+/// to the fake unchanged.
+fn herdr_wrapper(sandbox: &Sandbox, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = sandbox.root.join(name);
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nREAL='{}'\n{body}\nexec \"$REAL\" \"$@\"\n",
+            repository_fake_herdr(sandbox).display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+/// `tasks --reconcile` against `herdr` instead of the plain fake.
+fn reconcile_with_herdr(sandbox: &Sandbox, herdr: &Path) -> Output {
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("HERDR_BIN_PATH", herdr)
+        .args(["tasks", "--reconcile"])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    output
+}
+
+/// Every workspace label the fake Herdr holds; none before its first write.
+fn workspace_labels(sandbox: &Sandbox) -> Vec<String> {
+    let Ok(bytes) = fs::read(sandbox.root.join("fake-herdr.json")) else {
+        return Vec::new();
+    };
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    state["workspaces"]
+        .as_array()
+        .map(|workspaces| {
+            workspaces
+                .iter()
+                .filter_map(|workspace| workspace["label"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Finding 1: a start that fails after `prepare` created the writer lane
+/// and before `record_dispatch` (its frozen `--input` is gone) records
+/// nothing. Revert the rollback in `RealDrainHost::start` and the lane and
+/// branch stay; revert the pre-start discard too and the retry is refused
+/// as `already in use` on every drain.
+#[test]
+fn an_unrecorded_start_failure_rolls_back_and_the_retry_keeps_the_ticket_id() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    ignore_task_state(&sandbox);
+    fill_fleet(&sandbox, 1);
+    let input = sandbox.root.join("notes.md");
+    fs::write(&input, "notes\n").unwrap();
+    let task = queued_task(&dispatch(
+        &sandbox,
+        &[
+            "Build the local feature",
+            "--role",
+            "builder",
+            "--input",
+            input.to_str().unwrap(),
+            "--yes",
+        ],
+    ));
+    fs::remove_file(&input).unwrap();
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: still queued {task} (could not start:")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert_eq!(waiting(&sandbox), vec![task.clone()]);
+    assert!(!routing_log(&sandbox.project).contains(&format!("task={task}")));
+    assert!(!sandbox
+        .project
+        .join(".multiverse/worktrees")
+        .join(&task)
+        .exists());
+    assert!(!mv_state::worktrees::Worktrees::new(&sandbox.project)
+        .unwrap()
+        .branch_exists(&task)
+        .unwrap());
+
+    fs::write(&input, "notes\n").unwrap();
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {task} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(started_pane(&sandbox.project, &task).is_some(), "{text}");
+    assert!(!routing_log(&sandbox.project).contains(&format!("task={task}-2")));
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Finding 1: a task directory an unrecorded start of this very ticket
+/// left (a crash between `write_brief` and `record_dispatch`) is the
+/// ticket's own. Revert the pre-start discard and the ticket is refused as
+/// `already in use` forever.
+#[test]
+fn a_tickets_own_unrecorded_leftovers_do_not_refuse_it() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let frozen = fs::read_to_string(
+        queue_dir(&sandbox)
+            .join("briefs")
+            .join(format!("{task}.md")),
+    )
+    .unwrap();
+    let leftover = sandbox.project.join(".multiverse/tasks").join(&task);
+    fs::create_dir_all(&leftover).unwrap();
+    fs::write(leftover.join("brief.md"), "# an earlier attempt\n").unwrap();
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    assert!(
+        started_pane(&sandbox.project, &task).is_some(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(leftover.join("brief.md")).unwrap(),
+        frozen
+    );
+    assert!(!routing_log(&sandbox.project).contains(&format!("task={task}-2")));
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Finding 2: a new workspace whose reply names no root pane. Revert the
+/// `owned_workspace` close in `finalize_dispatch_attempt` and the `local`
+/// workspace is left behind with nothing recording it.
+#[test]
+fn a_new_workspace_with_no_root_pane_is_closed_and_the_ticket_dropped() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "no-root-pane-herdr.sh",
+        r#"if [ "$1" = workspace ] && [ "$2" = create ]; then
+  "$REAL" "$@" | sed 's/"root_pane"/"no_root_pane"/'
+  exit 0
+fi"#,
+    );
+
+    let output = reconcile_with_herdr(&sandbox, &herdr);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: dropped {task} (failed to start:")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(
+        !workspace_labels(&sandbox)
+            .iter()
+            .any(|label| label == "local"),
+        "{:?}",
+        workspace_labels(&sandbox)
+    );
+    let log = routing_log(&sandbox.project);
+    assert!(
+        log.lines()
+            .any(|line| line.contains(&format!("task={task}\t"))
+                && line.contains("state=failed-to-start")),
+        "{log}"
+    );
+    assert!(started_pane(&sandbox.project, &task).is_none());
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Finding 3: a pane listing Herdr cannot give is not "no project pane".
+/// Revert `drain_pane_placement`'s `?` on the listing and the ticket opens
+/// a new `local` workspace instead of waiting.
+#[test]
+fn a_failed_placement_listing_opens_no_workspace_and_keeps_the_ticket() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "no-pane-list-herdr.sh",
+        r#"if [ "$1" = pane ] && [ "$2" = list ]; then
+  echo 'pane list unavailable' >&2
+  exit 1
+fi"#,
+    );
+
+    let output = reconcile_with_herdr(&sandbox, &herdr);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: still queued {task} (placement-unknown)")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(!workspace_labels(&sandbox)
+        .iter()
+        .any(|label| label == "local"));
+    assert!(!routing_log(&sandbox.project).contains(&format!("task={task}")));
+    assert_eq!(waiting(&sandbox), vec![task.clone()]);
+    assert!(telemetry_for(&sandbox, &task, "skip")
+        .iter()
+        .any(|line| line["reason"] == "placement-unknown"));
+}
+
+/// Finding 4: a ticket whose id the routing log already records as
+/// dispatched (an earlier start whose ticket removal failed). Revert the
+/// `already_started` check in `start_next` and it is refused or started a
+/// second time instead of removed.
+#[test]
+fn a_ticket_already_recorded_as_started_is_removed_not_started_again() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "");
+    fill_fleet(&sandbox, 2);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+    running_lane(&sandbox.project, "local", &task, "local-scou-sa");
+
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: dropped {task} (already-started)")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+    assert_eq!(
+        routing_log(&sandbox.project)
+            .matches(&format!("\tevent=dispatch\ttask={task}\t"))
+            .count(),
+        1
+    );
+    assert!(started_pane(&sandbox.project, &task).is_none());
+    assert!(telemetry_for(&sandbox, &task, "drop")
+        .iter()
+        .any(|line| line["reason"] == "already-started"));
+}
+
+/// Finding (E): `has_commits` failing must fail closed, so the start
+/// skips and the leftover branch is not `worktree remove --force`'d.
+/// Revert `unwrap_or(false)` and an unrelated-history leftover branch is
+/// reclaimed.
+#[test]
+fn a_has_commits_error_skips_the_ticket_and_keeps_the_leftover_branch() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    ignore_task_state(&sandbox);
+    fill_fleet(&sandbox, 1);
+    let input = sandbox.root.join("notes.md");
+    fs::write(&input, "notes\n").unwrap();
+    let task = queued_task(&dispatch(
+        &sandbox,
+        &[
+            "Build the local feature",
+            "--role",
+            "builder",
+            "--input",
+            input.to_str().unwrap(),
+            "--yes",
+        ],
+    ));
+    git(
+        &sandbox,
+        &sandbox.project,
+        &["checkout", "-q", "--orphan", "tmp-orphan"],
+    );
+    git(
+        &sandbox,
+        &sandbox.project,
+        &["commit", "--allow-empty", "-qm", "unrelated history"],
+    );
+    git(
+        &sandbox,
+        &sandbox.project,
+        &["branch", "-m", &format!("multiverse/{task}")],
+    );
+    git(&sandbox, &sandbox.project, &["checkout", "-q", "main"]);
+    assert!(
+        mv_state::worktrees::has_commits(&sandbox.project, &task).is_err(),
+        "the leftover branch has no merge-base with HEAD"
+    );
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "queue: still queued {task} (leftovers of an earlier start:"
+        )),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert_eq!(waiting(&sandbox), vec![task.clone()]);
+    assert!(
+        mv_state::worktrees::Worktrees::new(&sandbox.project)
+            .unwrap()
+            .branch_exists(&task)
+            .unwrap(),
+        "the leftover branch must survive a has_commits error"
+    );
+    assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
+}

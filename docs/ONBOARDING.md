@@ -562,6 +562,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse start [<project>...] [--all]` | Starts or focuses the current project's Nexus (or lists projects with a hint if outside any registered project); names or `--all` open selected projects | Starting work in a project, after configuring, or after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards | Any time you want to see the state of the fleet |
 | `multiverse workers` | Every live worker pane: project, task, age, role, seat, STATUS, outcome; plus `workers N/CAP`. Records finished-but-unrecorded outcomes before printing; `--read-only` (or `MULTIVERSE_READ_ONLY=1`) skips that write | A card looks stuck, or the fleet looks full |
+| `multiverse queue` / `queue list` / `queue cancel <task>` | Waiting dispatch-queue tickets (position, task, project, role, wait, eta, skip); `--json` for the machine-readable roll-up. `cancel` takes an exact task id | A dispatch printed `queued … position N`, or you need to drop a waiting ticket |
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | A card says `unrecorded`, or `workers --read-only` still shows `done-unrecorded` |
 | `multiverse backlog list` | Open and asked cards for the project | Deciding what to do next |
 | `multiverse backlog add "<title>" --why "<evidence>"` | Files a durable card | You notice something that should not be lost |

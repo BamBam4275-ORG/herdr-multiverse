@@ -2041,37 +2041,8 @@ fn gauge_reading_is_before_reset(
     matches!((observed_at, reset_at), (Some(observed_at), Some(reset_at)) if observed_at <= reset_at)
 }
 
-/// `limits.GAUGE_MAX_AGE`: how long a reset-less gauge reading stays
-/// current on its observation timestamp alone.
-const GAUGE_MAX_AGE: time::Duration = time::Duration::hours(6);
-
-/// `limits.gauge_is_stale`: whether a gauge window has already reset
-/// (`resets_at` in the past), or — when it hasn't, or is unknown — its
-/// `observed_at` is older than the shorter of [`GAUGE_MAX_AGE`] and the
-/// window's own `window_minutes`. A missing `observed_at` cannot establish
-/// age and so never expires on its own.
-///
-/// `pub(crate)`: `board_data::QuotaReading::at_or_below` reuses this same
-/// helper for the ACCOUNTS card's DRAINING check, so a stale window the
-/// `accounts` listing would ignore cannot still read DRAINING on the board.
-pub(crate) fn gauge_is_stale(
-    resets_at: Option<time::OffsetDateTime>,
-    observed_at: Option<time::OffsetDateTime>,
-    window_minutes: Option<u32>,
-    now: time::OffsetDateTime,
-) -> bool {
-    if resets_at.is_some_and(|reset_at| reset_at <= now) {
-        return true;
-    }
-    let Some(observed_at) = observed_at else {
-        return false;
-    };
-    let mut max_age = GAUGE_MAX_AGE;
-    if let Some(minutes) = window_minutes.filter(|minutes| *minutes > 0) {
-        max_age = max_age.min(time::Duration::minutes(minutes.into()));
-    }
-    now - observed_at >= max_age
-}
+// Keep accounts and board quota decisions on the breaker's freshness rule.
+pub(crate) use mv_engine::breaker::gauge_is_stale;
 
 fn entry_is_stale(entry: &GaugeEntry, now: time::OffsetDateTime) -> bool {
     let resets_at = entry

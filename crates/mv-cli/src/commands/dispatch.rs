@@ -138,12 +138,27 @@ const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 pub trait Engine {
     fn plan(&self, request: &Request) -> Result<Plan, EngineError>;
     fn dispatch(&self, request: &Request, plan: Plan) -> Result<Plan, EngineError>;
+    /// Park `request` in the fleet dispatch queue after `plan` or
+    /// `dispatch` refused it with [`EngineError::AtCapacity`]. `Ok(None)`
+    /// leaves that refusal standing.
+    fn enqueue(&self, _request: &Request) -> Result<Option<Queued>, EngineError> {
+        Ok(None)
+    }
+}
+
+/// A dispatch parked in the fleet dispatch queue (card
+/// `20261208-b-b9ced6`): its minted task id and 1-based queue position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub task_id: String,
+    pub position: usize,
 }
 
 /// The caller-facing request, built from the flags this lane owns:
 /// `--role`, `--into`, `--from-revise`, `--input`, `--scope`, `--exclude-vendor`, `--force`,
 /// `--title`, `--reviewing`, `--full`, `--column`, `--timeout`,
-/// `--wait-for-seat`, `--wait-for-seat-seconds`, `--dry-run`, `--commits`.
+/// `--wait-for-seat`, `--wait-for-seat-seconds`, `--dry-run`, `--commits`,
+/// `--no-queue`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub project_path: String,
@@ -184,6 +199,9 @@ pub struct Request {
     /// (`commands::mod::config_override`) instead of only ever honoring
     /// `$MULTIVERSE_CONFIG`/the default (smoke finding 2).
     pub config_override: Option<String>,
+    /// `--no-queue`: refuse at fleet, project, or own-queue cap as before
+    /// the dispatch queue existed, even with `[queue] enabled = true`.
+    pub no_queue: bool,
 }
 
 /// A planned dispatch, rendered by `--dry-run` and, once started, returned
@@ -334,6 +352,26 @@ pub enum EngineError {
     /// `EXIT_NEEDS_CONFIG` — the role is spelled correctly, it is simply
     /// not a thing `dispatch` can start.
     RoleNotImplemented(String),
+    /// A fleet, project, or own-queue cap refusal of a dispatch the fleet
+    /// dispatch queue may park instead (`[queue] enabled`, a real
+    /// dispatch, no `--wait-for-seat` and no `--no-queue` —
+    /// [`mv_engine::queue::EnqueueGate`]). Wraps the refusal, unchanged,
+    /// that stands when the dispatch is not parked; never raised for any
+    /// other dispatch, so today's refusals keep their variant and exit.
+    AtCapacity(Box<EngineError>),
+}
+
+/// The refusal text any [`EngineError`] carries.
+fn engine_error_text(error: EngineError) -> String {
+    match error {
+        EngineError::FleetHalted(text)
+        | EngineError::QuotaParked(text)
+        | EngineError::ProjectResolution(text)
+        | EngineError::NeedsConfig(text)
+        | EngineError::Refused(text)
+        | EngineError::RoleNotImplemented(text) => text,
+        EngineError::AtCapacity(refusal) => engine_error_text(*refusal),
+    }
 }
 
 fn to_failure(error: EngineError) -> Failure {
@@ -345,6 +383,7 @@ fn to_failure(error: EngineError) -> Failure {
         EngineError::NeedsConfig(message) => Failure::AccountSelection(message),
         EngineError::Refused(message) => Failure::Operation(message),
         EngineError::RoleNotImplemented(message) => Failure::RoleNotImplemented(message),
+        EngineError::AtCapacity(refusal) => to_failure(*refusal),
     }
 }
 
@@ -672,6 +711,7 @@ fn request_from(args: &ArgMatches) -> Request {
         dry_run: args.get_flag("dry-run"),
         no_reconcile: args.get_flag("no-reconcile"),
         config_override: one(args, "config"),
+        no_queue: args.get_flag("no-queue"),
     }
 }
 
@@ -701,7 +741,12 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
     ) {
         eprintln!("{message}");
     }
-    let plan = planned.map_err(to_failure)?;
+    let plan = match planned {
+        Err(EngineError::AtCapacity(refusal)) => {
+            return enqueue_or_refuse(engine, &request, *refusal, out)
+        }
+        planned => planned.map_err(to_failure)?,
+    };
     if dry_run {
         // `render_card`'s own report already ends in a single `\n`; Python's
         // `print(render_dry_run(...))` adds a second one on top of its own
@@ -713,7 +758,12 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         }
         return Ok(());
     }
-    let outcome = engine.dispatch(&request, plan).map_err(to_failure)?;
+    let outcome = match engine.dispatch(&request, plan) {
+        Err(EngineError::AtCapacity(refusal)) => {
+            return enqueue_or_refuse(engine, &request, *refusal, out)
+        }
+        outcome => outcome.map_err(to_failure)?,
+    };
     // Python `cli.py:3547-3692`: the pre-admission convergence pass runs,
     // and prints, before `_run_dispatch`'s own announcement.
     for note in &outcome.pre_dispatch_notes {
@@ -847,6 +897,30 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         }
     }
     Ok(())
+}
+
+/// A dispatch refused at cap (card `20261208-b-b9ced6`): parked in the
+/// fleet dispatch queue when [`Engine::enqueue`] takes it, printing only
+/// the [`mv_engine::queue::queued_line`] on stdout and exiting 0, never the
+/// `workers N/CAP; nothing was started` refusal. Otherwise `refusal`
+/// stands with its exit code unchanged.
+fn enqueue_or_refuse(
+    engine: &dyn Engine,
+    request: &Request,
+    refusal: EngineError,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    match engine.enqueue(request).map_err(to_failure)? {
+        Some(queued) => {
+            let _ = writeln!(
+                out,
+                "{}",
+                mv_engine::queue::queued_line(&queued.task_id, queued.position)
+            );
+            Ok(())
+        }
+        None => Err(to_failure(refusal)),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1167,7 +1241,9 @@ fn live_pane_ids() -> Option<HashSet<String>> {
 /// `pub(super)`: `commands::council`'s own `RealEngine::seat` calls this
 /// too, so a council's roster and an ordinary dispatch read FENCED/
 /// AVAILABLE off the exact same decision rather than council keeping a
-/// second, independently-drifting `BreakerQuery` impl.
+/// second, independently-drifting `BreakerQuery` impl. Dispatch opts into
+/// the persisting adapter at its selection/recheck sites; the factory stays
+/// pure for council roster previews. The adapter respects read-only mode.
 pub(super) fn real_breaker(
     config_dir: &Path,
 ) -> breaker::StoreBreakerQuery<
@@ -1385,21 +1461,18 @@ fn fleet_histories(config: &Config) -> Vec<(PathBuf, Vec<mv_state::tasks::SweepT
     histories
 }
 
-/// [`fleet_worker_count_from_tagged`] over [`fleet_histories`]: an
-/// own-queue project's lanes never count toward `max_concurrent` (card
-/// `20261207-b-540d0a`).
+/// [`fleet_worker_count_from_tagged`] over [`fleet_histories`], with
+/// own-queue tasks attributed per seat by the shared counter.
 fn fleet_occupancy(
     config: &Config,
     histories: &[(PathBuf, Vec<mv_state::tasks::SweepTask>)],
     live_statuses: Option<&HashMap<String, String>>,
 ) -> engine_dispatch::OccupiedList {
-    let own_roots = own_queue_roots(config);
     fleet_worker_occupancy_from_tagged(
         config,
-        histories.iter().flat_map(|(root, tasks)| {
-            let counts = !own_roots.contains(root);
-            tasks.iter().map(move |task| (root.as_path(), task, counts))
-        }),
+        histories
+            .iter()
+            .flat_map(|(root, tasks)| tasks.iter().map(move |task| (root.as_path(), task, true))),
         live_statuses,
     )
 }
@@ -1408,11 +1481,9 @@ fn fleet_occupancy(
 /// tags as capacity, restricted to panes currently reported working.
 pub(super) fn fleet_working_count(config: &Config, working: &HashMap<String, String>) -> u32 {
     let histories = fleet_histories(config);
-    let own_roots = own_queue_roots(config);
     fleet_worker_count_from_tagged(
         config,
         histories.iter().flat_map(|(root, tasks)| {
-            let counts = !own_roots.contains(root);
             tasks
                 .iter()
                 .filter(|task| {
@@ -1420,19 +1491,60 @@ pub(super) fn fleet_working_count(config: &Config, working: &HashMap<String, Str
                         .as_ref()
                         .is_some_and(|name| working.contains_key(name))
                 })
-                .map(move |task| (root.as_path(), task, counts))
+                .map(move |task| (root.as_path(), task, true))
         }),
         Some(working),
     )
 }
 
-/// Canonical roots of every own-queue project (`queue = "own"`).
-pub(super) fn own_queue_roots(config: &Config) -> HashSet<PathBuf> {
+/// Whether a seat borrows fleet capacity from outside this project's pin.
+/// Unpinned own queues keep all their seats on their own queue.
+pub(super) fn seat_is_off_pin(config: &Config, project: &str, seat: &str) -> bool {
+    config
+        .placement(project)
+        .seat
+        .as_deref()
+        .is_some_and(|pinned| seat != pinned)
+}
+
+/// The fleet gate for an own-queue dispatch of `off_pin` seats off its
+/// project's pin: a foreign seat is a fleet resource, so those seats must
+/// fit under `max_concurrent` and leave room for other projects' unmet
+/// `min_slots` floors. This project's open count and fleet slot settings
+/// do not apply: its own queue already enforces `max_lanes`, including
+/// on-pin lanes that never use the fleet. `fleet` is the project's
+/// fleet-queue inputs, before [`engine_dispatch::own_queue_capacity_inputs`]
+/// substitutes its own queue. With no off-pin seats this always passes,
+/// so on-pin dispatches stay fleet-exempt. Shared by plan time, final
+/// admission, and `council::check_council_capacity`.
+pub(super) fn check_off_pin_fleet_capacity(
+    fleet: &engine_dispatch::FleetCapacityInputs,
+    off_pin: u32,
+) -> Result<(), engine_dispatch::DispatchError> {
+    if off_pin == 0 {
+        return Ok(());
+    }
+    engine_dispatch::check_fleet_capacity(&engine_dispatch::FleetCapacityInputs {
+        project_open: 0,
+        project_min_slots: 0,
+        project_max_slots: None,
+        batch_count: off_pin,
+        ..fleet.clone()
+    })
+}
+
+/// Own-queue projects keyed by canonical root, matching history deduplication.
+/// One root maps to one project: config load already refuses two entries
+/// that resolve to the same path (`mv_config::load`'s
+/// `validate_project_paths_and_shorts`), so no pin depends on iteration order.
+fn own_queue_projects(config: &Config) -> HashMap<PathBuf, &str> {
     config
         .projects
         .values()
         .filter(|project| config.placement(&project.name).is_own_queue())
-        .filter_map(canonical_project_root)
+        .filter_map(|project| {
+            canonical_project_root(project).map(|root| (root, project.name.as_str()))
+        })
         .collect()
 }
 
@@ -1446,6 +1558,8 @@ fn holds_worker_lane(task: &mv_state::tasks::SweepTask) -> bool {
 /// This project's own worker lanes, for an own queue's `max_lanes` (card
 /// `20261207-b-540d0a`). Like [`open_task_count`], read from history with
 /// no Herdr call, but a Nexus never takes one of the project's lanes.
+/// Foreign councillors also hold fleet slots; the project's lane ceiling
+/// still covers its whole council, as it does at convene admission.
 pub(super) fn project_worker_lanes(project_root: &Path) -> u32 {
     worker_lane_count(&mv_state::tasks::sweep_tasks(project_root))
 }
@@ -1493,12 +1607,12 @@ pub(super) fn project_seat_lanes(
 /// conservative reading [`fleet_open_counts`] documents: every unrecorded
 /// worker task holds its slot, and no untracked pane can be seen.
 ///
-/// Each task carries whether it counts toward `max_concurrent`. A task
-/// tagged `false` (an own-queue
-/// project's, card `20261207-b-540d0a`) still claims its agent name, so its
-/// live pane is not counted as an untracked one either; an untracked live
-/// pane whose dispatched name belongs to an own-queue project is skipped
-/// the same way.
+/// Each task carries whether it counts toward `max_concurrent`. Own-queue
+/// tags are refined per task here, including callers that still tag by root:
+/// only seats off a project's pin count toward the fleet, and a pinned
+/// project's task whose seat is unknown counts too. Excluded tasks
+/// still claim their agent names, so the live fallback cannot count them
+/// again. Untracked panes use the same seat-vs-pin rule.
 pub(super) fn fleet_worker_count_from_tagged<'a>(
     config: &Config,
     tagged: impl IntoIterator<Item = (&'a Path, &'a mv_state::tasks::SweepTask, bool)>,
@@ -1516,7 +1630,38 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
     tagged: impl IntoIterator<Item = (&'a Path, &'a mv_state::tasks::SweepTask, bool)>,
     live_statuses: Option<&HashMap<String, String>>,
 ) -> engine_dispatch::OccupiedList {
-    let tagged: Vec<(&Path, &mv_state::tasks::SweepTask, bool)> = tagged.into_iter().collect();
+    let own_projects = own_queue_projects(config);
+    let mut projects_by_root: HashMap<&Path, Option<&str>> = HashMap::new();
+    let tagged: Vec<(&Path, &mv_state::tasks::SweepTask, bool)> = tagged
+        .into_iter()
+        .map(|(root, task, counts)| {
+            let project = projects_by_root.entry(root).or_insert_with(|| {
+                std::fs::canonicalize(root)
+                    .ok()
+                    .and_then(|canonical| own_projects.get(&canonical).copied())
+            });
+            let counts = project.map_or(counts, |project| {
+                // The durable dispatch account is authoritative; only old
+                // records without one fall back to a recognized pane name.
+                // In a pinned project, a seat neither names counts, as an
+                // unrecognized untracked pane does: an unknown never frees a
+                // slot. An unpinned own queue keeps every seat.
+                task.account
+                    .as_deref()
+                    .or_else(|| {
+                        task.agent
+                            .as_deref()
+                            .and_then(|name| super::workers::recognize(config, name))
+                            .map(|(_, recognized)| recognized.seat)
+                    })
+                    .map_or_else(
+                        || config.placement(project).seat.is_some(),
+                        |seat| seat_is_off_pin(config, project, seat),
+                    )
+            });
+            (root, task, counts)
+        })
+        .collect();
     let tasks: Vec<&mv_state::tasks::SweepTask> = tagged.iter().map(|(_, task, _)| *task).collect();
     // Only the newest dispatch under a reissued agent name answers for
     // it, joined fleet-wide the way `workers` joins a live pane to history.
@@ -1576,8 +1721,10 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
             .filter(|name| !super::workers::is_nexus_session_name(config, name))
             .filter(|name| super::workers::is_dispatched_name(config, name))
             .filter(|name| {
-                super::workers::recognize(config, name)
-                    .is_none_or(|(project, _)| !config.placement(project).is_own_queue())
+                super::workers::recognize(config, name).is_none_or(|(project, recognized)| {
+                    !config.placement(project).is_own_queue()
+                        || seat_is_off_pin(config, project, recognized.seat)
+                })
             })
             .count() as u32;
         untagged = untagged.saturating_add(untracked_panes);
@@ -2294,6 +2441,24 @@ fn to_engine_error(
     }
 }
 
+/// [`to_engine_error`], wrapped in [`EngineError::AtCapacity`] when
+/// `queue_gate` is open and `error` is a cap refusal the fleet dispatch
+/// queue may park ([`mv_engine::queue::is_capacity_refusal`]).
+fn capacity_engine_error(
+    error: engine_dispatch::DispatchError,
+    queue_gate: bool,
+    role_display: &str,
+    project: &str,
+) -> EngineError {
+    let capped = queue_gate && mv_engine::queue::is_capacity_refusal(&error);
+    let refusal = to_engine_error(error, role_display, project);
+    if capped {
+        EngineError::AtCapacity(Box::new(refusal))
+    } else {
+        refusal
+    }
+}
+
 /// A minimal JSON string literal for `value` — `mv-cli` has no production
 /// `serde_json` dependency (it is a dev-dependency only, for tests), and
 /// widening `Cargo.toml` to add one is outside this file's write scope, so
@@ -2901,14 +3066,7 @@ fn no_seat_admitted(
          open-agent cap by admission: {seats}"
     );
     if let Some(error) = reselection {
-        let text = match error {
-            EngineError::FleetHalted(text)
-            | EngineError::QuotaParked(text)
-            | EngineError::ProjectResolution(text)
-            | EngineError::NeedsConfig(text)
-            | EngineError::Refused(text)
-            | EngineError::RoleNotImplemented(text) => text,
-        };
+        let text = engine_error_text(error);
         message.push_str(&format!("\nre-selection without them refused: {text}"));
     }
     EngineError::Refused(message)
@@ -2963,6 +3121,30 @@ impl RealEngine {
         already_waited: f64,
         grant_state_warned: &std::cell::Cell<bool>,
         refresh_providers: bool,
+    ) -> Result<Resolved, EngineError> {
+        self.resolve_planned(
+            request,
+            full_at_admission,
+            already_waited,
+            grant_state_warned,
+            refresh_providers,
+            false,
+        )
+    }
+
+    /// [`RealEngine::resolve_with`]'s body. `ignore_capacity` re-plans a
+    /// dispatch already refused at cap as if the fleet, project, and own
+    /// queue had room ([`mv_engine::queue::unbounded_capacity_inputs`]), so
+    /// [`RealEngine::enqueue`] learns the seat its frozen brief names;
+    /// every seat-level check still applies (card `20261208-b-b9ced6`).
+    fn resolve_planned(
+        &self,
+        request: &Request,
+        full_at_admission: &[FullAtAdmission],
+        already_waited: f64,
+        grant_state_warned: &std::cell::Cell<bool>,
+        refresh_providers: bool,
+        ignore_capacity: bool,
     ) -> Result<Resolved, EngineError> {
         if request.from_revise.is_some() && !request.task.trim().is_empty() {
             return Err(EngineError::Refused(
@@ -3227,10 +3409,10 @@ impl RealEngine {
         // every attempt, so a slot a Nexus reconciles mid-wait is seen the
         // next time around rather than only at the moment this dispatch
         // started waiting.
-        let mut capacity_source = || {
+        let fleet_capacity = || {
             let occupied = fleet_worker_occupancy(&config, None);
             let (_, other_floor_gaps) = fleet_open_counts(&config, &project_name, None);
-            let mut inputs = engine_dispatch::FleetCapacityInputs {
+            engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
                 fleet_open: occupied.total(),
                 project_open: open_task_count(&project_root),
@@ -3239,7 +3421,13 @@ impl RealEngine {
                 other_floor_gaps,
                 occupied,
                 batch_count: 1,
-            };
+            }
+        };
+        let mut capacity_source = || {
+            if ignore_capacity {
+                return mv_engine::queue::unbounded_capacity_inputs();
+            }
+            let mut inputs = fleet_capacity();
             // Card 20261207-b-540d0a: an own queue checks its own lanes
             // against its own `max_lanes`, never the fleet's count.
             if let Some(max_lanes) = placement.max_lanes {
@@ -3284,6 +3472,16 @@ impl RealEngine {
         // bare flag or an explicit `--wait-for-seat-seconds`.
         let wait_for_capacity =
             !request.dry_run && (request.wait_for_seat || request.wait_for_seat_seconds.is_some());
+        // Card 20261208-b-b9ced6: a cap refusal this dispatch may park in
+        // the fleet dispatch queue is returned as `EngineError::AtCapacity`.
+        let queue_gate = !ignore_capacity
+            && mv_engine::queue::EnqueueGate {
+                enabled: config.queue.enabled,
+                dry_run: request.dry_run,
+                wait_for_seat: request.wait_for_seat || request.wait_for_seat_seconds.is_some(),
+                no_queue: request.no_queue,
+            }
+            .allows();
         // Card `20261130-b-f39dae` slice 6: refuse a quota-parked project
         // (sidecar `quota-pending`/`quota-wrapped`) next to the fleet halt
         // check. `--dry-run` is not exempt; `--force` overrides and we
@@ -3326,7 +3524,9 @@ impl RealEngine {
             quota_park,
         };
 
-        let breaker = real_breaker(&config_dir);
+        let breaker = real_breaker(&config_dir)
+            .persisting()
+            .with_persistence(!request.dry_run);
         let halt = RealHalt {
             state_dir: &config_dir,
         };
@@ -3420,7 +3620,7 @@ impl RealEngine {
                 },
                 (_, e) => e,
             };
-            to_engine_error(e, &role_display, &project_name)
+            capacity_engine_error(e, queue_gate, &role_display, &project_name)
         })?;
         // `breaker` is an opaque `impl Trait` (closures capturing
         // `&config_dir`); the borrow checker conservatively extends such a
@@ -3442,6 +3642,30 @@ impl RealEngine {
             return Err(EngineError::NeedsConfig(
                 engine_dispatch::answered_items_unclosed_message(&project_name, &unclosed),
             ));
+        }
+
+        // A foreign seat is a fleet resource: an own-queue dispatch that
+        // selected a seat off its project's pin (a borrowed Critic) must
+        // also fit under `max_concurrent`, as foreign councillors must
+        // (`council::check_council_capacity`). On-pin dispatches stay
+        // fleet-exempt. Like `capacity_source`, a live listing is paid for
+        // only when the conservative count would refuse. A
+        // `--wait-for-seat` dispatch leaves this to final admission, whose
+        // fleet-full refusal it waits out and re-plans from.
+        if placement.is_own_queue()
+            && !wait_for_capacity
+            && !ignore_capacity
+            && seat_is_off_pin(&config, &project_name, &selection.seat.name)
+        {
+            let mut fleet = fleet_capacity();
+            if check_off_pin_fleet_capacity(&fleet, 1).is_err() {
+                let live_statuses = live_agent_statuses();
+                let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref());
+                fleet.fleet_open = occupied.total();
+                fleet.occupied = occupied;
+            }
+            check_off_pin_fleet_capacity(&fleet, 1)
+                .map_err(|e| capacity_engine_error(e, queue_gate, &role_display, &project_name))?;
         }
 
         let selected_account = &config.accounts[&selection.seat.name];
@@ -3604,6 +3828,17 @@ impl Engine for RealEngine {
             }
         }
 
+        // Card 20261208-b-b9ced6: an admission-time fleet-full refusal of a
+        // dispatch the queue may park is returned as `AtCapacity`.
+        let queue_gate = mv_engine::queue::EnqueueGate {
+            enabled: resolved.config.queue.enabled,
+            dry_run: request.dry_run,
+            wait_for_seat: waiting,
+            no_queue: request.no_queue,
+        }
+        .allows();
+        let mut admission_capped = false;
+
         let mut store = RealDispatchStore::new(resolved, request);
         let mut herdr = runner::ProcessHerdr;
         let current_pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
@@ -3650,6 +3885,7 @@ impl Engine for RealEngine {
                 .flatten()
             {
                 if !waiting {
+                    admission_capped = queue_gate;
                     break attempt;
                 }
                 if waited >= wait_budget {
@@ -3754,6 +3990,7 @@ impl Engine for RealEngine {
                 Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
                     return Err(halt)
                 }
+                Err(capped @ EngineError::AtCapacity(_)) => return Err(capped),
                 Err(other) => {
                     return Err(no_seat_admitted(
                         &role_display,
@@ -3938,10 +4175,928 @@ impl Engine for RealEngine {
             // cleanup. Reported like any other failed start: non-zero
             // exit, with the pane named (via `RunnerError`'s own
             // `Display`) so a human knows where to look.
-            Err(error) => Err(EngineError::Refused(format!(
-                "dispatch: {role_display} on {seat_name}: {error}"
-            ))),
+            Err(error) => {
+                let refusal = EngineError::Refused(format!(
+                    "dispatch: {role_display} on {seat_name}: {error}"
+                ));
+                if admission_capped {
+                    Err(EngineError::AtCapacity(Box::new(refusal)))
+                } else {
+                    Err(refusal)
+                }
+            }
         }
+    }
+
+    /// Card `20261208-b-b9ced6` slice 2: park a dispatch refused at fleet,
+    /// project, or own-queue cap. Re-plans it with capacity ignored, so
+    /// every seat-level rule still applies: a dispatch that would still
+    /// refuse on its own seats, inputs, or flags is not parked and its cap
+    /// refusal stands (`Ok(None)`). Mints the task id as a live dispatch
+    /// does — its collision rebind, plus any id already queued — renders
+    /// the brief through [`RealDispatchStore::build_brief`], and freezes
+    /// both with a [`mv_engine::queue::FrozenRequest`] under the fleet
+    /// lock. Writes no routing-log line, task directory, worktree, or
+    /// pane.
+    fn enqueue(&self, request: &Request) -> Result<Option<Queued>, EngineError> {
+        // Critic finding 9's check, as `dispatch` makes it before anything
+        // is created.
+        if let Some(title) = &request.title {
+            if title.contains(['\t', '\n', '\r']) {
+                return Err(EngineError::Refused(
+                    "--title must not contain a tab or newline".into(),
+                ));
+            }
+        }
+        // `plan` already warned about an unreadable grant state.
+        let grant_state_warned = std::cell::Cell::new(true);
+        let resolved =
+            match self.resolve_planned(request, &[], 0.0, &grant_state_warned, false, true) {
+                Ok(resolved) => resolved,
+                Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
+                    return Err(halt)
+                }
+                Err(_) => return Ok(None),
+            };
+        let role_display = resolved.role_display.clone();
+        let project_name = resolved.project_name.clone();
+        let project_root = resolved.project_root.clone();
+        let config_dir = resolved.config_dir.clone();
+        let config_path = resolved.config.source_path.display().to_string();
+        let chain = resolved.chain_names.clone();
+        let task_text = resolved.task_text.clone();
+        let placement = resolved.config.placement(&project_name);
+        let seat_pin = if resolved.borrowed_critic {
+            engine_dispatch::SeatPin::BorrowedCritic {
+                seat: placement.seat.clone().unwrap_or_default(),
+            }
+        } else if let Some(seat) = &resolved.pinned_seat {
+            engine_dispatch::SeatPin::Pinned {
+                seat: seat.clone(),
+                single_vendor_review: resolved.single_vendor_review,
+            }
+        } else {
+            engine_dispatch::SeatPin::Unpinned
+        };
+        let pool = mv_engine::queue::pool_label(
+            &project_name,
+            placement.is_own_queue(),
+            seat_is_off_pin(
+                &resolved.config,
+                &project_name,
+                &resolved.selection.seat.name,
+            ),
+        );
+
+        let mut store = RealDispatchStore::new(resolved, request);
+        // Nothing starts now: give back a half-open breaker trial the
+        // re-plan claimed.
+        if let Err(error) = store.release_trial() {
+            eprintln!("warning: {error}");
+        }
+        store.trial = None;
+        if store.into.is_some() && store.write_scope == "none" {
+            return Err(EngineError::Refused(format!(
+                "--into requires a writing role; {role_display} has write scope \"none\""
+            )));
+        }
+
+        // `dispatch.lock` before `queue.lock` (the queue store's lock
+        // order): no live dispatch or other enqueue can claim this id
+        // between the rebind and the ticket.
+        let _fleet = mv_core::lock::acquire(
+            &config_dir.join(FLEET_LOCK_FILENAME),
+            "fleet",
+            mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+        )
+        .map_err(|e| EngineError::Refused(format!("fleet lock: {e}")))?;
+        let queue = mv_state::queue_store::QueueStore::new(&config_dir);
+        let queued_ids: HashSet<String> = queue
+            .snapshot()
+            .map_err(|e| EngineError::Refused(format!("dispatch queue: {e}")))?
+            .waiting
+            .into_iter()
+            .map(|entry| entry.ticket.task_id)
+            .collect();
+        let task_id = rebind_free_task_id(&store.task_id_base, |candidate| {
+            Ok(queued_ids.contains(candidate) || store.task_id_taken(candidate)?)
+        })
+        .map_err(|e| EngineError::Refused(e.to_string()))?;
+        store.task_id = task_id;
+
+        let brief = queued_brief(&mut store, &role_display)?;
+        let invocation_cwd = std::env::current_dir().map_err(|e| {
+            EngineError::Refused(format!("could not read the current directory: {e}"))
+        })?;
+        let inputs = request
+            .inputs
+            .iter()
+            .map(|raw| {
+                resolve_user_path(raw, &invocation_cwd)
+                    .map(|path| path.display().to_string())
+                    .map_err(|e| EngineError::Refused(format!("--input {raw:?}: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let title = resolved_title(request.title.as_deref(), &task_text)?;
+        let backlog = mv_state::backlog::read_items(&project_root, false);
+        let card = item_id_candidates(&task_text)
+            .into_iter()
+            .find(|id| backlog.iter().any(|item| &item.item == id))
+            .unwrap_or_default();
+        let role_key = store.role.config_key().to_string();
+        let ticket = mv_state::queue_store::Ticket {
+            schema_version: mv_state::queue_store::SCHEMA_VERSION,
+            task_id: store.task_id.clone(),
+            project: project_name,
+            card,
+            role: role_key.clone(),
+            priority: 0,
+            enqueued_at: mv_core::time::now_stamp(),
+            seat_chain: chain,
+            prefer: request.prefer.clone(),
+            pin: mv_engine::queue::pin_label(&seat_pin),
+            pool,
+            reviewing: request.reviewing.clone(),
+            into: store.into.clone(),
+            exclude_vendor: request.exclude_vendor.clone(),
+            commits: request.commits.clone(),
+            scope: request.scope.clone(),
+            input: inputs.clone(),
+            title: (!title.is_empty()).then_some(title),
+            column: request.column.clone(),
+            full: request.full,
+            from_revise: request.from_revise.clone(),
+        };
+        let frozen = mv_engine::queue::FrozenRequest {
+            schema_version: mv_engine::queue::REQUEST_SCHEMA_VERSION,
+            project_path: project_root.display().to_string(),
+            config_path,
+            task: task_text,
+            role: role_key,
+            into: store.into.clone(),
+            from_revise: request.from_revise.clone(),
+            inputs,
+            scope: request.scope.clone(),
+            exclude_vendor: request.exclude_vendor.clone(),
+            prefer: request.prefer.clone(),
+            reviewing: request.reviewing.clone(),
+            commits: request.commits.clone(),
+            full: request.full,
+            column: request.column.clone(),
+            timeout_seconds: request.timeout_seconds,
+            force: request.force,
+            title: request.title.clone(),
+            wait: request.wait,
+            no_reconcile: request.no_reconcile,
+        };
+        let enqueued = mv_engine::queue::enqueue(&queue, &ticket, &brief, &frozen)
+            .map_err(|e| EngineError::Refused(format!("dispatch queue: {e}")))?;
+        if let Some(warning) = enqueued.telemetry_warning {
+            eprintln!("warning: dispatch queue telemetry: {warning}");
+        }
+        Ok(Some(Queued {
+            task_id: ticket.task_id,
+            position: enqueued.position,
+        }))
+    }
+}
+
+/// The brief a queued dispatch freezes (card `20261208-b-b9ced6`):
+/// [`RealDispatchStore::build_brief`], the builder a live launch uses, for
+/// the lane [`DispatchStore::prepare`] would use — a writer's own
+/// worktree, its `--into` lane, or the shared checkout for a reader — and
+/// the same `--input` context lines. Predicts paths only; creates nothing.
+fn queued_brief(store: &mut RealDispatchStore, role_display: &str) -> Result<String, EngineError> {
+    store.isolated = store.write_scope != "none";
+    let lanes = store.project_root.join(".multiverse/worktrees");
+    let cwd = match &store.into {
+        Some(into) => {
+            if !mv_state::paths::is_valid_task_id(into) {
+                return Err(EngineError::Refused(format!(
+                    "invalid --into task id {into:?}"
+                )));
+            }
+            let lane = lanes.join(into);
+            if !lane.join(".git").is_file() {
+                return Err(EngineError::Refused(format!(
+                    "--into {into:?}: no existing lane at {}",
+                    lane.display()
+                )));
+            }
+            lane
+        }
+        None if store.isolated => lanes.join(&store.task_id),
+        None => store.project_root.clone(),
+    };
+    let mut context = Vec::new();
+    if store.isolated && !store.inputs.is_empty() {
+        let invocation_cwd = std::env::current_dir().map_err(|e| {
+            EngineError::Refused(format!("could not read the current directory: {e}"))
+        })?;
+        let mut seen = HashSet::new();
+        for raw in &store.inputs {
+            let source = resolve_user_path(raw, &invocation_cwd)
+                .map_err(|e| EngineError::Refused(format!("--input {raw:?}: {e}")))?;
+            let basename = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    EngineError::Refused(format!("--input {raw:?} has no usable file name"))
+                })?
+                .to_string();
+            if !source.is_file() {
+                return Err(EngineError::Refused(format!("--input {raw:?}: not a file")));
+            }
+            if !seen.insert(basename.clone()) {
+                return Err(EngineError::Refused(format!(
+                    "--input {raw:?}: another --input already uses the basename {basename:?}"
+                )));
+            }
+            context.push(format!(".multiverse/inputs/{}/{basename}", store.task_id));
+        }
+    }
+    let brief = store
+        .build_brief(&cwd, context, role_display)
+        .map_err(|e| EngineError::Refused(e.to_string()))?;
+    Ok(brief.render())
+}
+
+// ---------------------------------------------------------------------
+// Queue drain: this file's start path, for mv_engine::queue::drain (card
+// 20261208-b-b9ced6 slice 3).
+// ---------------------------------------------------------------------
+
+/// Start queued dispatches while there is room, through
+/// [`mv_engine::queue::drain`] and this file's own start path. Called by
+/// `sweep` (bare and `--tick`, under `sweep.lock`) and `tasks --reconcile`;
+/// never by a read-only command. An empty queue returns at once: no config
+/// read, no lock, no Herdr call. Returns the stdout lines to print;
+/// warnings go to stderr here.
+pub(super) fn drain_queue(config_path: &Path) -> Vec<String> {
+    let state_dir = state_dir_from_config(config_path);
+    let store = mv_state::queue_store::QueueStore::new(&state_dir);
+    match store.snapshot() {
+        Ok(snapshot) if snapshot.waiting.is_empty() => return Vec::new(),
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("warning: dispatch queue: {error}");
+            return Vec::new();
+        }
+    }
+    let override_path = config_path.display().to_string();
+    let config = match load_config(Some(override_path.as_str())) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("warning: dispatch queue: {}", engine_error_text(error));
+            return Vec::new();
+        }
+    };
+    let settings = mv_engine::queue::DrainSettings {
+        max_per_project: config.queue.max_per_project,
+        round_robin: config.queue.round_robin,
+    };
+    let mut host = RealDrainHost {
+        config,
+        config_path: config_path.to_path_buf(),
+        state_dir,
+        started_this_drain: Vec::new(),
+    };
+    let report = match mv_engine::queue::drain(&store, settings, &mut host) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("warning: dispatch queue: {error}");
+            return Vec::new();
+        }
+    };
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    drain_lines(&report)
+}
+
+/// One stdout line per started, dropped, or still-queued ticket.
+fn drain_lines(report: &mv_engine::queue::DrainReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(reason) = &report.blocked {
+        lines.push(format!("queue: nothing started ({reason})"));
+    }
+    for start in &report.started {
+        lines.push(match &start.outcome {
+            Ok(summary) => format!(
+                "queue: started {} for {}: {summary}",
+                start.task_id, start.project
+            ),
+            Err(error) => format!(
+                "queue: started {} for {}, but it failed to start: {}",
+                start.task_id,
+                start.project,
+                compact_reason(error)
+            ),
+        });
+    }
+    for (task, reason) in &report.dropped {
+        lines.push(format!("queue: dropped {task} ({reason})"));
+    }
+    let started: HashSet<&str> = report
+        .started
+        .iter()
+        .map(|start| start.task_id.as_str())
+        .collect();
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (task, reason) in &report.skipped {
+        if started.contains(task.as_str()) {
+            continue;
+        }
+        match kept.iter().position(|(seen, _)| seen == task) {
+            Some(index) => kept[index].1 = reason.clone(),
+            None => kept.push((task.clone(), reason.clone())),
+        }
+    }
+    for (task, reason) in kept {
+        lines.push(format!("queue: still queued {task} ({reason})"));
+    }
+    lines
+}
+
+/// A refusal folded onto one line: its first few non-empty lines, trimmed.
+fn compact_reason(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Operator decision 3: a Critic's chain ran out only because every seat
+/// left after the author-vendor exclusion is below the review floor.
+fn is_critic_quota_floor(refusal: &str) -> bool {
+    let skipped: Vec<&str> = refusal
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- "))
+        .collect();
+    let below_floor = |seat: &&str| seat.contains("below reviewer's quota floor");
+    skipped.iter().any(below_floor)
+        && skipped
+            .iter()
+            .all(|seat| below_floor(seat) || seat.contains("excluded"))
+}
+
+/// The live [`Request`] a drained ticket starts from: its frozen fields,
+/// planned against the config whose state directory holds the queue. Never
+/// waits, never blocks on the agent's turn, never re-enqueues
+/// (`no_queue`), and skips the pre-admission reconcile the triggering
+/// `sweep` or `tasks --reconcile` already ran. `task` already holds a
+/// `--from-revise` goal, and `into` its lane.
+fn drain_request(frozen: &mv_engine::queue::FrozenRequest, config_path: &Path) -> Request {
+    Request {
+        project_path: frozen.project_path.clone(),
+        task: frozen.task.clone(),
+        role: Some(frozen.role.clone()),
+        into: frozen.into.clone(),
+        from_revise: None,
+        inputs: frozen.inputs.clone(),
+        scope: frozen.scope.clone(),
+        exclude_vendor: frozen.exclude_vendor.clone(),
+        prefer: frozen.prefer.clone(),
+        reviewing: frozen.reviewing.clone(),
+        commits: frozen.commits.clone(),
+        full: frozen.full,
+        column: frozen.column.clone(),
+        timeout_seconds: frozen.timeout_seconds,
+        force: frozen.force,
+        title: frozen.title.clone(),
+        wait_for_seat: false,
+        wait_for_seat_seconds: None,
+        wait: false,
+        dry_run: false,
+        no_reconcile: true,
+        config_override: Some(config_path.display().to_string()),
+        no_queue: true,
+    }
+}
+
+/// One Herdr listing's `result.<key>` records, or `None` when Herdr could
+/// not list them: a failed call, a non-`ok` reply, or a reply with no
+/// `<key>` array. A present, empty array is a real answer and stays `Some`.
+fn herdr_records(command: argv::HerdrCommand, key: &str) -> Option<Vec<serde_json::Value>> {
+    let mut herdr = runner::ProcessHerdr;
+    herdr
+        .call(&command, Duration::from_secs(10))
+        .ok()
+        .filter(|result| result.ok())
+        .and_then(|result| result.payload)
+        .and_then(|payload| payload["result"][key].as_array().cloned())
+}
+
+/// Whether a Herdr pane or agent record's working directory is `root` or
+/// inside it.
+fn cwd_inside(record: &serde_json::Value, root: &Path) -> bool {
+    record["cwd"].as_str().is_some_and(|cwd| {
+        std::fs::canonicalize(cwd)
+            .unwrap_or_else(|_| PathBuf::from(cwd))
+            .starts_with(root)
+    })
+}
+
+/// Where a drained ticket's pane opens (operator decision): beside its
+/// project's Nexus pane (a `-nexu-` agent, or the retired `-orch-`), else
+/// beside any live pane whose working directory is inside the project,
+/// else in a new workspace named after the project. Never `HERDR_PANE_ID`:
+/// whatever pane ran the trigger is not the project's.
+///
+/// `None` when either listing fails: an unknown placement is not "no
+/// project pane", and opening a workspace then could start the ticket in
+/// a second workspace beside a live Nexus. Only listings that succeeded
+/// and found no project pane open a new workspace.
+fn drain_pane_placement(project_name: &str, project_root: &Path) -> Option<runner::PanePlacement> {
+    let inside = |record: &serde_json::Value| cwd_inside(record, project_root);
+    let is_nexus = |record: &serde_json::Value| {
+        record["name"].as_str().is_some_and(|name| {
+            ["-nexu", "-orch"]
+                .iter()
+                .any(|code| name.contains(&format!("{code}-")) || name.ends_with(code))
+        })
+    };
+    let pane_of = |record: &serde_json::Value| {
+        record["pane_id"]
+            .as_str()
+            .filter(|pane| !pane.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let agents = herdr_records(argv::agent_list(), "agents")?;
+    if let Some(pane) = agents
+        .iter()
+        .filter(|&record| inside(record) && is_nexus(record))
+        .find_map(pane_of)
+    {
+        return Some(runner::PanePlacement::Beside(pane));
+    }
+    let panes = herdr_records(argv::pane_list(None), "panes")?;
+    if let Some(pane) = panes
+        .iter()
+        .filter(|&record| inside(record))
+        .find_map(pane_of)
+    {
+        return Some(runner::PanePlacement::Beside(pane));
+    }
+    Some(runner::PanePlacement::NewWorkspace {
+        label: project_name.to_string(),
+    })
+}
+
+/// Whether `project_root`'s routing log records `task_id` as dispatched or
+/// started (`event=dispatch` / `event=started`), with an exact `task=`
+/// field.
+fn routing_log_records_start(project_root: &Path, task_id: &str) -> bool {
+    let Ok(log_path) = mv_state::log::routing_log_path_for_root(project_root) else {
+        return false;
+    };
+    let Ok(log) = std::fs::read_to_string(log_path) else {
+        return false;
+    };
+    log.lines().any(|line| {
+        let mut fields = line.split('\t');
+        let started = fields
+            .clone()
+            .any(|field| field == "event=dispatch" || field == "event=started");
+        started && fields.any(|field| field.strip_prefix("task=") == Some(task_id))
+    })
+}
+
+/// Remove what an unrecorded start of a drained ticket left under the
+/// ticket's own id: a reader's task directory, an `--into` lane's task and
+/// input directories for it, or the fresh writer lane `prepare` created,
+/// with its branch and base ref. A failure between `prepare` and
+/// `record_dispatch` (or a crash there) leaves these, and
+/// [`RealDispatchStore::collision_rebind`] would otherwise read them as a
+/// collision and refuse the ticket forever (card `20261208-b-b9ced6`).
+///
+/// Only call this when the routing log does not name `task_id`: then no
+/// agent ever ran under it, and since a queued ticket reserves its id,
+/// nothing else can own these. A lane some live pane still has as its
+/// working directory, a lane branch holding commits, or a pane listing
+/// Herdr cannot give is left alone (`Err`), so the start is skipped.
+fn discard_unrecorded_leftovers(
+    project_root: &Path,
+    task_id: &str,
+    into: Option<&str>,
+) -> Result<(), String> {
+    let state = project_root.join(".multiverse");
+    let mut directories = vec![state.join("tasks").join(task_id)];
+    if let Some(into) = into {
+        let adopted = state.join("worktrees").join(into).join(".multiverse");
+        directories.push(adopted.join("tasks").join(task_id));
+        directories.push(adopted.join("inputs").join(task_id));
+    }
+    for directory in directories {
+        match std::fs::remove_dir_all(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("could not remove {}: {error}", directory.display()));
+            }
+        }
+    }
+    let lane = state.join("worktrees").join(task_id);
+    let worktrees = match mv_state::worktrees::Worktrees::new(project_root) {
+        Ok(worktrees) => worktrees,
+        // Not a repository root: no lane of this id can exist either.
+        Err(_) if !lane.exists() => return Ok(()),
+        Err(error) => return Err(format!("worktree: {error}")),
+    };
+    let branch = worktrees
+        .branch_exists(task_id)
+        .map_err(|error| format!("worktree: {error}"))?;
+    if !branch && !lane.exists() {
+        return Ok(());
+    }
+    if branch {
+        match mv_state::worktrees::has_commits(project_root, task_id) {
+            Ok(true) => return Err(format!("lane {task_id} already holds commits")),
+            Ok(false) => {}
+            Err(error) => return Err(format!("worktree: {error}")),
+        }
+    }
+    if lane.exists() {
+        let panes = herdr_records(argv::pane_list(None), "panes")
+            .ok_or_else(|| format!("herdr could not list panes to check lane {task_id}"))?;
+        if panes.iter().any(|pane| cwd_inside(pane, &lane)) {
+            return Err(format!("a live pane is inside lane {task_id}"));
+        }
+        let path = lane
+            .to_str()
+            .ok_or_else(|| format!("lane {task_id} has a non-UTF-8 path"))?;
+        lane_git(project_root, &["worktree", "remove", "--force", path])?;
+    }
+    if branch {
+        worktrees
+            .reclaim(task_id)
+            .map_err(|error| format!("lane {task_id}: {error}"))?;
+        // The lane's recorded cut point; a fresh `create` would rewrite it.
+        let base = format!("refs/multiverse/base/{task_id}");
+        let _ = lane_git(project_root, &["update-ref", "-d", base.as_str()]);
+    }
+    Ok(())
+}
+
+/// One `git -C project_root` call for [`discard_unrecorded_leftovers`];
+/// `Err` carries git's own stderr.
+fn lane_git(project_root: &Path, args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(args)
+        .output()
+        .map_err(|error| format!("git: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// The fleet [`mv_engine::queue::drain`] starts queued work on.
+struct RealDrainHost {
+    config: Config,
+    config_path: PathBuf,
+    state_dir: PathBuf,
+    /// Fleet tickets this drain already started (`task_id`, `project`).
+    /// Admission counts them even when a fresh Herdr listing has not
+    /// caught up yet — the live path's post-start grace window, held in
+    /// the drain itself.
+    started_this_drain: Vec<(String, String)>,
+}
+
+/// A drained ticket started and countable, waiting for its prompt.
+struct DrainStarted {
+    store: RealDispatchStore,
+    started: runner::StartedDispatch,
+    commits: Vec<String>,
+}
+
+/// Give back a half-open breaker trial a drain's re-plan claimed.
+fn release_drain_trial(store: &mut RealDispatchStore) {
+    if let Err(error) = store.release_trial() {
+        eprintln!("warning: {error}");
+    }
+    store.trial = None;
+}
+
+impl RealDrainHost {
+    /// Fleet occupancy plus workers this drain already started.
+    fn occupancy_including_drain_starts(&mut self) -> engine_dispatch::OccupiedList {
+        let live = live_agent_statuses();
+        let occupied = fleet_worker_occupancy(&self.config, live.as_ref());
+        let extra: Vec<String> = self
+            .started_this_drain
+            .iter()
+            .map(|(id, _)| id.clone())
+            .filter(|id| !occupied.task_ids.iter().any(|seen| seen == id))
+            .collect();
+        if extra.is_empty() {
+            occupied
+        } else {
+            let mut ids = occupied.task_ids;
+            ids.extend(extra);
+            engine_dispatch::OccupiedList::new(ids, occupied.untagged)
+        }
+    }
+
+    /// Why a fleet ticket must wait: the fleet is at `max_concurrent`,
+    /// counting workers started earlier in this drain.
+    fn fleet_full_reason(&mut self) -> Option<String> {
+        let occupied = self.occupancy_including_drain_starts();
+        let running = occupied.total();
+        (running >= self.config.max_concurrent).then(|| {
+            compact_reason(
+                &engine_dispatch::DispatchError::FleetCapExceeded {
+                    running,
+                    cap: self.config.max_concurrent,
+                    occupied,
+                }
+                .to_string(),
+            )
+        })
+    }
+
+    /// A ticket that can never start: its project left the config, or the
+    /// backlog card it names is closed.
+    fn drop_reason(&self, ticket: &mv_state::queue_store::Ticket) -> Option<String> {
+        let Some(project) = self.config.projects.get(&ticket.project) else {
+            return Some(format!(
+                "project {} is no longer configured",
+                ticket.project
+            ));
+        };
+        if ticket.card.is_empty() {
+            return None;
+        }
+        let root = canonical_project_root(project)?;
+        mv_state::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|item| item.item == ticket.card)
+            .filter(|item| item.state == "done")
+            .map(|item| format!("card {} is closed", item.item))
+    }
+
+    /// The ticket's frozen brief and request, re-planned: seat selection
+    /// within its frozen chain and pin, every capacity and seat check as a
+    /// live dispatch makes them, nothing else.
+    fn plan(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> Result<(String, Request, Resolved), String> {
+        let (brief, frozen) = mv_engine::queue::read_frozen(&self.state_dir, &ticket.task_id)
+            .map_err(|e| format!("frozen request unreadable: {e}"))?;
+        let request = drain_request(&frozen, &self.config_path);
+        // Planning warnings were printed when the ticket was queued.
+        let grant_state_warned = std::cell::Cell::new(true);
+        let resolved = RealEngine
+            .resolve_planned(&request, &[], 0.0, &grant_state_warned, false, false)
+            .map_err(|error| {
+                let text = engine_error_text(error);
+                let critic =
+                    Role::from_any_config_key(&ticket.role).is_ok_and(|r| r == Role::Critic);
+                if critic && is_critic_quota_floor(&text) {
+                    mv_engine::queue::CRITIC_QUOTA_FLOOR.to_string()
+                } else {
+                    compact_reason(&text)
+                }
+            })?;
+        let seat = resolved.selection.seat.name.clone();
+        let refusal = match ticket.pin.strip_prefix("pinned:") {
+            Some(pinned) if resolved.pinned_seat.as_deref() != Some(pinned) => Some(format!(
+                "seat {pinned} is no longer project {}'s pin",
+                ticket.project
+            )),
+            _ => (!ticket.seat_chain.contains(&seat))
+                .then(|| format!("seat {seat} is not in the ticket's frozen chain")),
+        };
+        if let Some(reason) = refusal {
+            release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
+            return Err(reason);
+        }
+        Ok((brief, request, resolved))
+    }
+}
+
+impl mv_engine::queue::DrainHost for RealDrainHost {
+    type Started = DrainStarted;
+
+    fn blocked(&mut self) -> Option<String> {
+        if mv_state::halt::read_halt_state(&self.state_dir).halted {
+            return Some("fleet halted".to_string());
+        }
+        live_agent_listing()
+            .is_none()
+            .then(|| "herdr unreachable".to_string())
+    }
+
+    fn already_started(&mut self, ticket: &mv_state::queue_store::Ticket) -> bool {
+        self.config
+            .projects
+            .get(&ticket.project)
+            .and_then(canonical_project_root)
+            .is_some_and(|root| routing_log_records_start(&root, &ticket.task_id))
+    }
+
+    fn probe(&mut self, ticket: &mv_state::queue_store::Ticket) -> mv_engine::queue::Probe {
+        if let Some(reason) = self.drop_reason(ticket) {
+            return mv_engine::queue::Probe::Drop(reason);
+        }
+        if ticket.pool == "fleet" {
+            if let Some(reason) = self.fleet_full_reason() {
+                return mv_engine::queue::Probe::Skip(reason);
+            }
+        }
+        match self.plan(ticket) {
+            Ok((_, request, resolved)) => {
+                release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
+                mv_engine::queue::Probe::Ready
+            }
+            Err(reason) => mv_engine::queue::Probe::Skip(reason),
+        }
+    }
+
+    fn fleet_workers(&mut self, project: &str) -> u32 {
+        let Some(root) = self
+            .config
+            .projects
+            .get(project)
+            .and_then(canonical_project_root)
+        else {
+            return 0;
+        };
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let live = live_agent_statuses();
+        let occupied = fleet_worker_occupancy_from_tagged(
+            &self.config,
+            tasks.iter().map(|task| (root.as_path(), task, true)),
+            live.as_ref(),
+        );
+        let extra: Vec<String> = self
+            .started_this_drain
+            .iter()
+            .filter(|(id, started_project)| {
+                started_project == project && !occupied.task_ids.iter().any(|seen| seen == id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if extra.is_empty() {
+            occupied.task_ids.len() as u32
+        } else {
+            let mut ids = occupied.task_ids;
+            ids.extend(extra);
+            engine_dispatch::OccupiedList::new(ids, occupied.untagged)
+                .task_ids
+                .len() as u32
+        }
+    }
+
+    fn at_fleet_capacity(&mut self) -> bool {
+        self.fleet_full_reason().is_some()
+    }
+
+    fn start(
+        &mut self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> mv_engine::queue::StartOutcome<DrainStarted> {
+        use mv_engine::queue::StartOutcome;
+        if let Some(reason) = self.drop_reason(ticket) {
+            return StartOutcome::Drop(reason);
+        }
+        if ticket.pool == "fleet" {
+            if let Some(reason) = self.fleet_full_reason() {
+                return StartOutcome::Skip(reason);
+            }
+        }
+        let (brief, request, resolved) = match self.plan(ticket) {
+            Ok(planned) => planned,
+            Err(reason) => return StartOutcome::Skip(reason),
+        };
+        let project_name = resolved.project_name.clone();
+        let project_root = resolved.project_root.clone();
+        let into = request.into.clone();
+        let mut store = RealDispatchStore::new(resolved, &request);
+        if store.task_id != ticket.task_id {
+            // The re-plan claimed any half-open trial under the id it
+            // derived itself, which this start no longer uses.
+            release_drain_trial(&mut store);
+        }
+        store.task_id = ticket.task_id.clone();
+        store.task_id_base = ticket.task_id.clone();
+        store.queued_task = Some(ticket.task_id.clone());
+        store.frozen_brief = Some(brief);
+        // The id is this ticket's own. Whatever an earlier, unrecorded start
+        // of it left behind is not another task's collision; clear it, or
+        // `collision_rebind` refuses the ticket on every drain.
+        if !routing_log_names_task(&project_root, &ticket.task_id) {
+            if let Err(reason) =
+                discard_unrecorded_leftovers(&project_root, &ticket.task_id, into.as_deref())
+            {
+                release_drain_trial(&mut store);
+                return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
+            }
+        }
+        // `FleetLock::AlreadyHeld` skips admission; run it here, under the
+        // drain's own `dispatch.lock`, re-counting as a live dispatch does.
+        if let Err(error) = store.recheck_admission() {
+            release_drain_trial(&mut store);
+            return StartOutcome::Skip(compact_reason(&error.to_string()));
+        }
+        let Some(placement) = drain_pane_placement(&project_name, &project_root) else {
+            release_drain_trial(&mut store);
+            return StartOutcome::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string());
+        };
+        let mut herdr = runner::ProcessHerdr;
+        let timing = runner::Timing::for_host();
+        match runner::start_dispatch_at(
+            &mut store,
+            &mut herdr,
+            &placement,
+            &timing,
+            runner::FleetLock::AlreadyHeld,
+        ) {
+            Ok(started) => {
+                if ticket.pool == "fleet" {
+                    self.started_this_drain
+                        .push((ticket.task_id.clone(), ticket.project.clone()));
+                }
+                StartOutcome::Started(DrainStarted {
+                    store,
+                    started,
+                    commits: request.commits,
+                })
+            }
+            // Recorded failed-to-start: the id is spent, so is the ticket.
+            Err(error) if routing_log_names_task(&project_root, &ticket.task_id) => {
+                StartOutcome::Drop(format!(
+                    "failed to start: {}",
+                    compact_reason(&error.to_string())
+                ))
+            }
+            // Nothing recorded: roll back what this attempt created under
+            // the ticket's id, so the next drain starts it under that id.
+            Err(error) => {
+                if let Err(cleanup) =
+                    discard_unrecorded_leftovers(&project_root, &ticket.task_id, into.as_deref())
+                {
+                    eprintln!(
+                        "warning: dispatch queue: {} left leftovers: {cleanup}",
+                        ticket.task_id
+                    );
+                }
+                StartOutcome::Skip(format!(
+                    "could not start: {}",
+                    compact_reason(&error.to_string())
+                ))
+            }
+        }
+    }
+
+    fn finish(&mut self, pending: DrainStarted) -> Result<String, String> {
+        let DrainStarted {
+            mut store,
+            started,
+            commits,
+        } = pending;
+        let mut herdr = runner::ProcessHerdr;
+        let timing = runner::Timing::for_host();
+        let dispatched = runner::prompt_dispatch(&mut store, &mut herdr, started, &timing)
+            .map_err(|error| error.to_string())?;
+        // What a live dispatch records once its agent has started.
+        let _ = record_dispatch_backlog_links(
+            &store.project_root,
+            &store.task_text,
+            &dispatched.launch.task_id,
+        );
+        if should_record_reviewed(
+            store.role,
+            &store.reviewing,
+            &store.config.review_policy.scope,
+        ) {
+            let reviewed_commit = commits.last().map(String::as_str);
+            for task_id in &store.reviewing {
+                let target =
+                    engine_dispatch::resolve_reviewing_lane_in_root(&store.project_root, task_id);
+                mv_state::worktrees::record_reviewed(
+                    &store.project_root,
+                    &target.lane_task_id,
+                    reviewed_commit,
+                );
+            }
+        }
+        Ok(format!(
+            "{} on {} in pane {}",
+            store.role.display_name(),
+            dispatched.launch.seat,
+            dispatched.pane
+        ))
     }
 }
 
@@ -4105,6 +5260,15 @@ pub(super) struct RealDispatchStore {
     /// [`Resolved::pinned_seat`], so an admission-time refusal names the
     /// pin too.
     pinned_seat: Option<String>,
+    /// A drained queue ticket's own, already-minted task id (card
+    /// `20261208-b-b9ced6`): [`Self::collision_rebind`] keeps it rather
+    /// than rebinding, and [`Self::task_id_taken`] does not count the
+    /// ticket itself as a holder. `None` for every live dispatch.
+    queued_task: Option<String>,
+    /// A drained queue ticket's frozen brief, which
+    /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
+    /// fresh one. `None` for every live dispatch.
+    frozen_brief: Option<String>,
 }
 
 impl RealDispatchStore {
@@ -4180,6 +5344,8 @@ impl RealDispatchStore {
             single_vendor_review: resolved.single_vendor_review,
             borrowed_critic: resolved.borrowed_critic,
             pinned_seat: resolved.pinned_seat,
+            queued_task: None,
+            frozen_brief: None,
         }
     }
 
@@ -4279,6 +5445,8 @@ impl RealDispatchStore {
             single_vendor_review: false,
             borrowed_critic: false,
             pinned_seat: None,
+            queued_task: None,
+            frozen_brief: None,
         }
     }
 
@@ -4568,7 +5736,19 @@ impl RealDispatchStore {
     /// `taken(base)` check returns it unchanged), which is what makes
     /// `prepare`'s own later call, under the project lock, a safe
     /// authoritative re-check rather than a second independent rebind.
+    ///
+    /// A drained queue ticket ([`Self::queued_task`]) never rebinds: its
+    /// frozen brief already names its id, so an id something else now
+    /// holds refuses the start instead.
     fn collision_rebind(&self, base: &str) -> Result<String, RunnerError> {
+        if self.queued_task.as_deref() == Some(base) {
+            if self.task_id_taken(base)? {
+                return Err(RunnerError::Refused(format!(
+                    "queued task id {base} is already in use"
+                )));
+            }
+            return Ok(base.to_string());
+        }
         rebind_free_task_id(base, |candidate| self.task_id_taken(candidate))
     }
 
@@ -4581,7 +5761,22 @@ impl RealDispatchStore {
     /// lane's *branch* as a collision, so without this check a second
     /// `--into` / `--from-revise` of the same material reuses the id and
     /// `write_brief`'s `create_new` fails with `File exists (os error 17)`.
+    /// A ticket waiting in the fleet dispatch queue also holds its id (card
+    /// `20261208-b-b9ced6`): enqueue creates none of the artifacts above.
     fn task_id_taken(&self, candidate: &str) -> Result<bool, RunnerError> {
+        // Lock-free snapshot: enqueue only writes a ticket under
+        // `dispatch.lock`, which a live dispatch also holds here. A drained
+        // ticket's own entry is not another holder of its id.
+        if self.queued_task.as_deref() != Some(candidate)
+            && mv_state::queue_store::QueueStore::new(&self.config_dir)
+                .snapshot()
+                .map_err(|e| RunnerError::Refused(format!("dispatch queue: {e}")))?
+                .waiting
+                .iter()
+                .any(|entry| entry.ticket.task_id == candidate)
+        {
+            return Ok(true);
+        }
         if self.write_scope != "none" && self.into.is_none() {
             let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
                 .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))?;
@@ -5530,6 +6725,11 @@ impl DispatchStore for RealDispatchStore {
             occupied,
             batch_count: 1,
         };
+        // The same off-pin fleet gate plan time applied, against this live
+        // count: kept before the own-queue substitution below replaces it.
+        let off_pin_fleet = (placement.is_own_queue()
+            && seat_is_off_pin(&self.config, &self.project_name, &self.account.name))
+        .then(|| capacity.clone());
         // Card 20261207-b-540d0a: the same own-queue substitution plan
         // time made — its own lanes against its hard `max_lanes`; grants
         // may authorize a role but cannot bypass this limit.
@@ -5574,6 +6774,15 @@ impl DispatchStore for RealDispatchStore {
                 return Err(RunnerError::Refused(text));
             }
         };
+        // A foreign seat is a fleet resource: it must also fit under
+        // `max_concurrent`, refused (and waited on) like a full fleet.
+        if let Some(fleet) = &off_pin_fleet {
+            if let Err(e) = check_off_pin_fleet_capacity(fleet, 1) {
+                let text = e.to_string();
+                self.admission_fleet_full = Some(text.clone());
+                return Err(RunnerError::Refused(text));
+            }
+        }
 
         if matches!(
             grant_decision,
@@ -5661,7 +6870,7 @@ impl DispatchStore for RealDispatchStore {
             trial_token: self.trial.as_ref().map(|(_, token)| token.as_str()),
             project: &self.project_name,
         };
-        let breaker = real_breaker(&self.config_dir);
+        let breaker = real_breaker(&self.config_dir).persisting();
         if let Err(skip) = selector::check_seat_with_quota_and_grants(
             &seat,
             &select_params,
@@ -5906,7 +7115,14 @@ impl DispatchStore for RealDispatchStore {
             short,
         )?;
 
-        let brief = self.build_brief(&cwd, context, self.role.display_name())?;
+        // A drained queue ticket launches the brief frozen at enqueue
+        // (card `20261208-b-b9ced6`), never a re-rendered one.
+        let brief = match &self.frozen_brief {
+            Some(frozen) => frozen.clone(),
+            None => self
+                .build_brief(&cwd, context, self.role.display_name())?
+                .render(),
+        };
 
         Ok(PreparedLaunch {
             project_root: self.project_root.clone(),
@@ -5917,7 +7133,7 @@ impl DispatchStore for RealDispatchStore {
             kind: self.account.kind.clone(),
             model: self.model.clone(),
             seat: self.account.name.clone(),
-            brief: brief.render(),
+            brief,
             native_args,
             environment,
             clear_auth,
@@ -6533,6 +7749,7 @@ mod tests {
             dry_run: false,
             no_reconcile: false,
             config_override: None,
+            no_queue: false,
         };
         for role in ["Scout", "Seer", "Archivist", "Critic"] {
             assert_eq!(check_read_only_flags(&request, role, "none").unwrap(), None);
@@ -8446,6 +9663,7 @@ review_scope = "repo"
                 dry_run: false,
                 no_reconcile: false,
                 config_override: None,
+                no_queue: false,
             };
             let error = RealEngine.dispatch(&request, plan()).unwrap_err();
             assert!(matches!(error, EngineError::Refused(_)), "{bad:?}");
@@ -9497,6 +10715,7 @@ review_scope = "repo"
             dry_run: true,
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
+            no_queue: false,
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match error {
@@ -10789,6 +12008,7 @@ review_scope = "repo"
             dry_run: false,
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
+            no_queue: false,
         };
         // A fully resolvable chain proves this is the `--into`/write-scope
         // refusal specifically, not a side effect of some other failure
@@ -10905,6 +12125,7 @@ review_scope = "repo"
             dry_run: true,
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
+            no_queue: false,
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match &error {
@@ -12951,6 +14172,7 @@ review_scope = "repo"
             force: false,
             dry_run,
             config_override: Some(config_path.display().to_string()),
+            no_queue: false,
         }
     }
 

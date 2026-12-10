@@ -9,6 +9,86 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.35] - 2026-12-10
+
+### Added
+
+- Dispatch queue store (slice 1 of the built-in dispatch queue): new
+  `mv_state::queue_store` keeps a durable FIFO under
+  `<HERDR_PLUGIN_STATE_DIR>/dispatch-queue/` (`queue.lock`, seq-named
+  tickets, frozen briefs and requests, `telemetry.jsonl`; directories
+  `0700`, files `0600`). Tickets outlive the enqueuing process, `snapshot`
+  is lock-free and creates nothing, and a corrupt ticket is an error naming
+  the file. Not yet wired into dispatch, sweep, the CLI, or the board.
+- Dispatch queue: a new optional `[queue]` config table (`enabled`,
+  `max_per_project`, `round_robin`, `tie_order`). With `enabled = true`, a
+  real `dispatch --yes` refused at fleet, project, or own-queue cap parks a
+  frozen ticket (minted task id, rendered brief, request copy) in the fleet
+  state directory, prints `queued <task_id> position <N>`, and exits 0. It
+  writes no routing-log line and creates no pane. `--no-queue`, `--dry-run`,
+  `--wait-for-seat`, and council keep today's refusal. `enabled` defaults to
+  `false` until queued work starts automatically. Any `tie_order` other than
+  `"fifo"` is a config error (exit 3).
+- CLI: `multiverse queue` (default `list`), `queue list`, and
+  `queue cancel <task>` list and cancel fleet dispatch-queue tickets.
+  `--json` emits schema 1 (`waiting[]`, `wait_seconds_by_project`) with no
+  brief text. ETA is `?` until telemetry has three start events. Cancel
+  requires an exact task id; already-started is exit 1, unknown is exit 3,
+  and `MULTIVERSE_READ_ONLY=1` refuses the write.
+- Dispatch queue: queued dispatches now start on their own. `multiverse
+  sweep` (bare and `--tick`) and `multiverse tasks --reconcile` start the
+  oldest eligible ticket from its frozen brief and request into each free
+  slot. Each start opens beside the project's Nexus pane, else any pane in
+  the project, else a new workspace. A ticket whose card is closed or whose
+  project left the config is dropped. A ticket with no seat room, a Critic
+  below the review floor (`critic-quota-floor`), or a project past
+  `max_per_project` is skipped without blocking the tickets behind it. A
+  halt, `MULTIVERSE_READ_ONLY=1`, or an unreachable Herdr starts nothing.
+  `[queue] enabled` now defaults to `true`; set it to `false` or pass
+  `dispatch --no-queue` to keep the refusal at cap. `multiverse check`
+  warns when the queue is on and the sweep timer is not installed.
+- Docs: add `docs/proposals/dispatch-queue.md`, the approved design for a
+  built-in fleet dispatch queue (enqueue at cap, drain from reconcile, sweep
+  and the host timer, seat-aware skip, per-project fairness, breaker
+  auto-close), with the operator decisions recorded.
+
+### Fixed
+
+- Fleet capacity and live worker counts now include off-pin lanes of pinned
+  own-queue projects (foreign council seats and borrowed Critics). Such a
+  lane is admitted only when the fleet has room under `max_concurrent` and
+  other projects' unmet `min_slots` floors still fit, at planning and at final
+  admission. This fleet check ignores the project's own open count and
+  `max_slots`; its `max_lanes` still applies. A pinned project's lane whose
+  seat cannot be told also counts.
+  On-pin lanes remain outside the fleet cap.
+- Dispatch and sweep now persist recovered automatic seat breakers as closed,
+  including bare sweeps and sweeps while halted. Sweeps also persist fresh
+  gauge-exhausted trips for configured pools. Stale quota readings no longer
+  re-trip expired fences. Manual fences and read-only previews stay unchanged.
+- Dispatch queue drain: when a ticket's start fails before the dispatch is
+  recorded, the drain removes what that start created under the ticket's id
+  (writer lane and branch, task directory). Before each start, it also clears
+  that id's leftovers when the routing log does not name the id and no live
+  pane is in its lane. The next drain starts the ticket under the same id
+  instead of refusing it as already in use on every pass.
+- Dispatch queue drain: a workspace opened for a drained ticket now belongs to
+  that dispatch from the moment it exists. If the reply has no root pane, or
+  the start fails with nothing kept open for a human, the workspace is closed.
+- Dispatch queue drain: if Herdr cannot list agents or panes, the ticket stays
+  queued and the skip reason is `placement-unknown`. A drain no longer opens a
+  new workspace beside a Nexus it could not see.
+- Dispatch queue drain: if the ticket of a started dispatch cannot be removed,
+  removal is retried once and the prompt is still delivered. Each drain now
+  drops a ticket whose id the routing log already records as dispatched or
+  started, with telemetry reason `already-started`.
+- `scripts/rehearsal/live_smoke.sh` dispatches with `--no-queue`, so a
+  dispatch at cap is refused instead of queued.
+- Dispatch queue drain: each round's admission counts workers started
+  earlier in the same drain, so one free slot starts exactly one ticket.
+  A `has_commits` error while discarding unrecorded leftovers now fails
+  closed: the start skips and the ticket stays queued.
+
 ## [0.1.34] - 2026-12-08
 
 ### Added

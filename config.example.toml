@@ -604,6 +604,33 @@ scout = ["claude-personal"]
 
 
 # ---------------------------------------------------------------------------
+# Fleet dispatch queue
+# ---------------------------------------------------------------------------
+#
+# Enabled by default: a `dispatch --yes` refused at the fleet's
+# max_concurrent, a project's slot ceiling, or an own queue's max_lanes is
+# parked as a frozen ticket instead. It prints `queued <task> position <N>`
+# and exits 0. `multiverse sweep` (bare or --tick) and
+# `multiverse tasks --reconcile` start queued tickets once there is room,
+# oldest first. `--dry-run` and `--wait-for-seat` keep today's behaviour,
+# and a council still refuses at cap. `dispatch --no-queue`, or
+# `enabled = false` below, restores the refusal. See docs/configuration.md.
+#
+# Without a running Nexus, queued work starts only when something runs
+# sweep: install the host timer with `multiverse timer install`
+# (`multiverse check` warns while it is missing).
+#
+# The block below spells out the defaults you already get with no [queue]
+# table at all.
+#
+# [queue]
+# enabled = true        # false restores the refusal at cap
+# max_per_project = 1   # 0 disables the per-project fairness skip
+# round_robin = true
+# tie_order = "fifo"    # the only accepted value; anything else is exit 3
+
+
+# ---------------------------------------------------------------------------
 # Review policy
 # ---------------------------------------------------------------------------
 #

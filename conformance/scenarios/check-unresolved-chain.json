@@ -13,7 +13,7 @@
     }
   },
   "home": {
-    "config_toml": "[accounts.primary]\nkind = \"claude\"\nshort = \"pr\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{{DIR:claude-home}}\"\npool = \"claude:primary\"\n\n[roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\nclaude = \"m\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nscout = [\"primary\"]\n"
+    "config_toml": "[accounts.primary]\nkind = \"claude\"\nshort = \"pr\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{{DIR:claude-home}}\"\npool = \"claude:primary\"\n\n[roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\nclaude = \"m\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nscout = [\"primary\"]\n\n[queue]\nenabled = false\n"
   },
   "steps": [
     {

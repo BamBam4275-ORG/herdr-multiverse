@@ -163,9 +163,10 @@ dispatch_and_check() {
     shift 2
     # Remaining args, if any, are extra dispatch flags (e.g. --scope).
 
-    note "== multiverse --config $CONFIG dispatch --yes --role $role $SANDBOX_REPO ... =="
+    note "== multiverse --config $CONFIG dispatch --yes --no-queue --role $role $SANDBOX_REPO ... =="
     set +e
-    OUTPUT=$("$BIN" --config "$CONFIG" dispatch --yes --role "$role" "$@" "$SANDBOX_REPO" "$task" 2>&1)
+    # --no-queue: a dispatch at cap must refuse here, not park a ticket.
+    OUTPUT=$("$BIN" --config "$CONFIG" dispatch --yes --no-queue --role "$role" "$@" "$SANDBOX_REPO" "$task" 2>&1)
     STATUS=$?
     set -e
     printf '%s\n' "$OUTPUT"

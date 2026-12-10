@@ -664,7 +664,25 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
 /// body, wired to the real [`HerdrAgents`] pane source. See `run_with`'s
 /// own doc comment for why the split exists.
 pub fn run(args: &ArgMatches) -> Result<(), Failure> {
-    run_with(args, &mut HerdrAgents)
+    run_with(args, &mut HerdrAgents)?;
+    // Card `20261208-b-b9ced6` slice 3: a reconcile that settled a worker
+    // starts the next queued dispatch into the room it freed (the drain
+    // takes `dispatch.lock`, then `queue.lock`). Never under `--read-only`
+    // or `MULTIVERSE_READ_ONLY=1`, and never for a plain listing. An empty
+    // queue is a no-op with no output.
+    if args.get_flag("reconcile") && !read_only_mode(args) {
+        let override_path = args.get_one::<String>("config").map(PathBuf::from);
+        if let Ok(config_path) =
+            mv_config::load::resolve_config_path_from_env(override_path.as_deref())
+        {
+            if config_path.is_file() {
+                for line in super::dispatch::drain_queue(&config_path) {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves `tasks`'s requested project tokens the same way `backlog

@@ -1046,7 +1046,10 @@ fn dispatch_refuses_a_fleet_workers_reads_as_full() {
     let routing_log = sandbox.project.join(".multiverse/routing.log");
     let before = fs::read_to_string(&routing_log).unwrap();
 
-    let output = sandbox.dispatch("Map the repository", &["--no-reconcile", "--yes"]);
+    let output = sandbox.dispatch(
+        "Map the repository",
+        &["--no-reconcile", "--yes", "--no-queue"],
+    );
     assert_code(&output, 1);
     let diagnostic = stderr(&output);
     assert!(

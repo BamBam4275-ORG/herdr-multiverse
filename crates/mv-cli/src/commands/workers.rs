@@ -1428,8 +1428,11 @@ fn build_report_with_histories(
                 .map(|agent| (agent.name.clone(), agent.status.clone()))
                 .collect();
             let mut seen_roots: HashSet<PathBuf> = HashSet::new();
-            // Card 20261207-b-540d0a: an own-queue project's lanes are
-            // shown in their own section, never in `workers N/CAP`.
+            // Card 20261207-b-540d0a: an own-queue project's on-pin lanes
+            // are shown in their own section, never in `workers N/CAP`.
+            // The shared counter refines this per-root tag per task, so
+            // off-pin lanes (foreign councillors, a borrowed Critic) and a
+            // pinned project's lanes on an unknown seat do count.
             let unique_tasks = histories
                 .iter()
                 .filter(|entry| {

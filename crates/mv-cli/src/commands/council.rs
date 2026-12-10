@@ -1116,22 +1116,15 @@ fn check_council_capacity(
     council::capacity_or_raise(council, own).map_err(|e| {
         EngineError::Refused(engine_dispatch::own_queue_error(e, project_name).to_string())
     })?;
-    let Some(pinned) = placement.seat.as_deref() else {
-        return Ok(());
-    };
     let foreign = council
         .councillors
         .iter()
-        .filter(|c| !c.skipped && c.seat.account != pinned)
+        .filter(|c| {
+            !c.skipped && super::dispatch::seat_is_off_pin(config, project_name, &c.seat.account)
+        })
         .count() as u32;
-    if foreign == 0 {
-        return Ok(());
-    }
-    engine_dispatch::check_fleet_capacity(&engine_dispatch::FleetCapacityInputs {
-        batch_count: foreign,
-        ..capacity
-    })
-    .map_err(|e| EngineError::Refused(e.to_string()))
+    super::dispatch::check_off_pin_fleet_capacity(&capacity, foreign)
+        .map_err(|e| EngineError::Refused(e.to_string()))
 }
 
 impl Engine for RealEngine {
@@ -1805,8 +1798,7 @@ mod tests {
     /// have happily seated it, handing council work to a rate-limited seat;
     /// the shared breaker must fence it on the gauge alone and shrink below
     /// `council::MINIMUM_COUNCILLORS`.
-    #[test]
-    fn seat_fences_a_gauge_exhausted_pool_with_no_breaker_entry_at_all() {
+    fn assert_gauge_exhausted_pool_admission(age: time::Duration, should_fence: bool) {
         let toml = "\
 [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: a>>\"\npool = \"claude:a\"\n\
 [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"<<PLACEHOLDER: b>>\"\npool = \"codex:b\"\n";
@@ -1819,7 +1811,9 @@ mod tests {
             "claude:a".to_string(),
             mv_state::gauge::GaugeEntry {
                 percent_left: Some(0.0),
-                observed_at: Some("2026-01-01T00:00:00Z".to_string()),
+                observed_at: Some(mv_core::time::format_seconds_utc(
+                    time::OffsetDateTime::now_utc() - age,
+                )),
                 ..Default::default()
             },
         );
@@ -1837,11 +1831,30 @@ mod tests {
             on_exhausted: ConfigFallbackPolicy::Degrade,
         };
 
-        let message = match RealEngine.seat(&resolved, "should we ship?").unwrap_err() {
-            EngineError::TooSmallRoster(message) => message,
-            other => panic!("expected TooSmallRoster, got {other:?}"),
-        };
-        assert!(message.contains("at least 2 distinct vendors"), "{message}");
+        assert!(mv_state::breaker_store::load(config_dir.path()).is_empty());
+        let result = RealEngine.seat(&resolved, "should we ship?");
+        if should_fence {
+            let message = match result.unwrap_err() {
+                EngineError::TooSmallRoster(message) => message,
+                other => panic!("expected TooSmallRoster, got {other:?}"),
+            };
+            assert!(message.contains("at least 2 distinct vendors"), "{message}");
+        } else {
+            result.expect("an old exhausted reading must not fence either councillor");
+        }
+        assert!(mv_state::breaker_store::load(config_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn seat_fences_a_gauge_exhausted_pool_with_no_breaker_entry_at_all() {
+        assert_gauge_exhausted_pool_admission(time::Duration::minutes(5), true);
+    }
+
+    // Revert: bypass stale-gauge rejection in both the stored-entry parser
+    // and the shared breaker decision, and council loses its second vendor.
+    #[test]
+    fn seat_ignores_an_old_zero_reading_with_no_breaker_entry_at_all() {
+        assert_gauge_exhausted_pool_admission(time::Duration::hours(7), false);
     }
 
     /// Critic finding critic-safety.md#1: before this task, `seat`'s shared

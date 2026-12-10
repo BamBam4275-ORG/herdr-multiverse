@@ -33,6 +33,7 @@ mod notify;
 mod onboard;
 mod presence;
 mod projects;
+mod queue;
 mod result;
 mod review_policy;
 mod scratch;
@@ -506,6 +507,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "inspect" => inspect::run(args),
         "directives" => directives::run(args),
         "workers" => workers::run(args),
+        "queue" => queue::run(args),
         "grant" => grant::run(args),
         "heavy" => heavy::run(args),
         "config" => migrate::run_default(args),

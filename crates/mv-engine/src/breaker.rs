@@ -148,20 +148,66 @@ pub struct GaugeReading {
     pub percent_left: f64,
     pub observed_at: OffsetDateTime,
     pub resets_at: Option<OffsetDateTime>,
+    pub window_minutes: Option<u32>,
 }
 
-/// Parse a stored [`GaugeEntry`] into a [`GaugeReading`]; `None` if the
-/// entry is missing the fields a reading needs (no percent, or no
-/// observation time).
+/// `limits.GAUGE_MAX_AGE`: how long a reset-less gauge reading stays
+/// current on its observation timestamp alone.
+const GAUGE_MAX_AGE: time::Duration = time::Duration::hours(6);
+
+/// `limits.gauge_is_stale`: whether a gauge window has already reset
+/// (`resets_at` in the past), or — when it hasn't, or is unknown — its
+/// `observed_at` is older than the shorter of six hours and the
+/// window's own `window_minutes`. A missing `observed_at` cannot establish
+/// age and so never expires on its own.
+///
+/// Shared by breaker decisions and the accounts/board quota displays.
+pub fn gauge_is_stale(
+    resets_at: Option<time::OffsetDateTime>,
+    observed_at: Option<time::OffsetDateTime>,
+    window_minutes: Option<u32>,
+    now: time::OffsetDateTime,
+) -> bool {
+    if resets_at.is_some_and(|reset_at| reset_at <= now) {
+        return true;
+    }
+    let Some(observed_at) = observed_at else {
+        return false;
+    };
+    let mut max_age = GAUGE_MAX_AGE;
+    if let Some(minutes) = window_minutes.filter(|minutes| *minutes > 0) {
+        max_age = max_age.min(time::Duration::minutes(minutes.into()));
+    }
+    now - observed_at >= max_age
+}
+
+/// Parse a stored [`GaugeEntry`] into a fresh [`GaugeReading`]; `None` if
+/// required fields are missing or the primary window is stale.
 pub fn gauge_reading_from_entry(entry: &GaugeEntry) -> Option<GaugeReading> {
-    Some(GaugeReading {
+    gauge_reading_from_entry_at(entry, OffsetDateTime::now_utc())
+}
+
+fn gauge_reading_from_entry_at(entry: &GaugeEntry, now: OffsetDateTime) -> Option<GaugeReading> {
+    let reading = GaugeReading {
         percent_left: entry.percent_left?,
         observed_at: entry
             .observed_at
             .as_deref()
             .and_then(parse_stored_timestamp)?,
         resets_at: entry.resets_at.as_deref().and_then(parse_stored_timestamp),
-    })
+        window_minutes: entry.window_minutes,
+    };
+    (!gauge_is_stale(
+        reading.resets_at,
+        Some(reading.observed_at),
+        entry.window_minutes,
+        now,
+    ))
+    .then_some(reading)
+}
+
+fn fresh_gauge(gauge: Option<&GaugeReading>, now: OffsetDateTime) -> Option<&GaugeReading> {
+    gauge.filter(|g| !gauge_is_stale(g.resets_at, Some(g.observed_at), g.window_minutes, now))
 }
 
 /// Parse a stored ISO-8601 timestamp, coercing a naive (offset-less) value
@@ -205,7 +251,7 @@ fn trip_from_gauge(
     last_change_at: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Option<BreakerStatus> {
-    let gauge = gauge?;
+    let gauge = fresh_gauge(gauge, now)?;
     if gauge.percent_left > 0.0 {
         return None;
     }
@@ -237,6 +283,7 @@ pub fn read_status(
     gauge: Option<&GaugeReading>,
     now: OffsetDateTime,
 ) -> BreakerStatus {
+    let gauge = fresh_gauge(gauge, now);
     let Some(entry) = entry else {
         return trip_from_gauge(gauge, None, now).unwrap_or_else(BreakerStatus::closed);
     };
@@ -809,27 +856,33 @@ pub fn reset(
 
 /// Read current pool admission state without mutating any store.
 pub fn pool_status(state_dir: &Path, pool: &str) -> BreakerStatus {
+    let now = OffsetDateTime::now_utc();
     let entries = breaker_store::load(state_dir);
     let gauges = mv_state::gauge::load(state_dir);
-    let gauge = gauges.get(pool).and_then(gauge_reading_from_entry);
-    read_status(entries.get(pool), gauge.as_ref(), OffsetDateTime::now_utc())
+    let gauge = gauges
+        .get(pool)
+        .and_then(|entry| gauge_reading_from_entry_at(entry, now));
+    read_status(entries.get(pool), gauge.as_ref(), now)
 }
 
 /// Same decision as [`pool_status`], but — like Python's
 /// `breaker.read_status(..., read_only=False)` — persists the two
-/// gauge-driven corrections `read_status` only computes: closing an
-/// **automatic** fence a fresh gauge reading shows reopened (step 3 in the
-/// module doc), and opening a pool straight from an exhausted gauge with no
-/// prior trip at all (step 4). A **manual** fence is never corrected this
+/// corrections `read_status` only computes: closing an **automatic** fence
+/// after its cooldown or when a fresh gauge shows recovery, and opening a
+/// pool straight from a fresh exhausted gauge with no prior trip (step 4). A **manual** fence is never corrected this
 /// way — it only ever surfaces `gauge_would_reopen` for a human to act on,
-/// same as [`read_status`] — and a legacy bare entry or one still short of
-/// its own `reset_at` has nothing to persist either. Callers that must
-/// leave the store untouched (a `--read-only`/`MULTIVERSE_READ_ONLY`
+/// same as [`read_status`]. A legacy bare entry stays open until its
+/// cooldown expires. Callers that must leave the store untouched (a `--read-only`/`MULTIVERSE_READ_ONLY`
 /// listing) use [`pool_status`] instead.
 pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
+    if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
+        return pool_status(state_dir, pool);
+    }
     let now = OffsetDateTime::now_utc();
     let gauge_entry = mv_state::gauge::load(state_dir).remove(pool);
-    let gauge = gauge_entry.as_ref().and_then(gauge_reading_from_entry);
+    let gauge = gauge_entry
+        .as_ref()
+        .and_then(|entry| gauge_reading_from_entry_at(entry, now));
     let entries = breaker_store::load(state_dir);
     let Some(entry) = entries.get(pool) else {
         return trip_from_gauge_persisting(
@@ -907,33 +960,27 @@ pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
         return status;
     }
 
-    close_from_gauge_reopen(
+    close_automatic(
         state_dir,
         pool,
         entry,
-        &gauge.expect("gauge_reopens is only true when gauge is Some"),
+        gauge.as_ref(),
         now,
+        "gauge shows window open",
     )
 }
 
-/// [`pool_status_persisting`]'s step-3 write: an automatic fence a fresh
-/// gauge reading shows reopened closes for real, mutating the existing
-/// entry's `open`/`closed_at`/`close_reason` (and `reset_at`, if the gauge
-/// names one) in place rather than replacing it with the bare three-field
-/// tombstone `reset`/`manual_reset` write — that would lose the `vendor`/
-/// `rule`/`kind`/`caller` history `_last_change_at` and `describe` still
-/// need. Mirrors Python's in-place `current["open"] = False` mutation,
-/// including its same race rule: `current != entry` means something else
-/// (most likely a genuine `trip`) wrote this pool between the lock-free
-/// snapshot and this lock, so the correction is dropped and the status is
-/// re-decided from whatever that write actually left, never layered on top
-/// of stale data.
-fn close_from_gauge_reopen(
+/// Persist a computed automatic close, retaining the trip's history. The
+/// compare under the breaker lock prevents overwriting a concurrent trip.
+/// No Herdr calls or fleet/project locks are taken inside its write span,
+/// so dispatch can call this with a fleet/project lock already held.
+fn close_automatic(
     state_dir: &Path,
     pool: &str,
     expected: &BreakerEntry,
-    gauge: &GaugeReading,
+    gauge: Option<&GaugeReading>,
     now: OffsetDateTime,
+    reason: &str,
 ) -> BreakerStatus {
     let wrote = breaker_store::with_locked(state_dir, |map| {
         if map.get(pool) != Some(expected) {
@@ -942,8 +989,8 @@ fn close_from_gauge_reopen(
         let current = map.get_mut(pool).expect("just matched Some(expected)");
         current.open = Some(false);
         current.closed_at = Some(format_seconds_utc(now));
-        current.close_reason = Some("gauge shows window open".to_string());
-        if let Some(resets_at) = gauge.resets_at {
+        current.close_reason = Some(reason.to_string());
+        if let Some(resets_at) = gauge.and_then(|g| g.resets_at) {
             current.reset_at = Some(format_seconds_utc(resets_at));
         }
         true
@@ -951,7 +998,9 @@ fn close_from_gauge_reopen(
     if !matches!(wrote, Ok(true)) {
         let entries = breaker_store::load(state_dir);
         let gauges = mv_state::gauge::load(state_dir);
-        let fresh_gauge = gauges.get(pool).and_then(gauge_reading_from_entry);
+        let fresh_gauge = gauges
+            .get(pool)
+            .and_then(|entry| gauge_reading_from_entry_at(entry, now));
         return read_status(entries.get(pool), fresh_gauge.as_ref(), now);
     }
     BreakerStatus::closed()
@@ -980,6 +1029,17 @@ fn trip_from_gauge_persisting(
             .and_then(parse_stored_timestamp)
     });
     let Some(status) = trip_from_gauge(gauge, last_change_at, now) else {
+        if let Some(entry) = expected.filter(|entry| {
+            entry.open != Some(false)
+                && entry.manual != Some(true)
+                && entry
+                    .reset_at
+                    .as_deref()
+                    .and_then(parse_stored_timestamp)
+                    .is_some_and(|reset_at| now >= reset_at)
+        }) {
+            return close_automatic(state_dir, pool, entry, None, now, "cooldown elapsed");
+        }
         return BreakerStatus::closed();
     };
     let reset_at = status
@@ -1006,7 +1066,9 @@ fn trip_from_gauge_persisting(
     if !matches!(wrote, Ok(true)) {
         let entries = breaker_store::load(state_dir);
         let gauges = mv_state::gauge::load(state_dir);
-        let fresh_gauge = gauges.get(pool).and_then(gauge_reading_from_entry);
+        let fresh_gauge = gauges
+            .get(pool)
+            .and_then(|entry| gauge_reading_from_entry_at(entry, now));
         return read_status(entries.get(pool), fresh_gauge.as_ref(), now);
     }
     status
@@ -1229,15 +1291,53 @@ pub struct StoreBreakerQuery<'a, G, L> {
     pub is_pane_live: L,
 }
 
-impl<G, L> selector::BreakerQuery for StoreBreakerQuery<'_, G, L>
+impl<'a, G, L> StoreBreakerQuery<'a, G, L>
 where
     G: Fn(&str) -> Option<GaugeReading>,
     L: Fn(&str) -> bool,
 {
-    fn status(&self, pool: &str) -> selector::BreakerStatus {
+    /// Opt into automatic-close persistence for dispatch selection.
+    /// The base query stays read-only for `check` and other snapshot callers.
+    pub fn persisting(self) -> PersistingStoreBreakerQuery<'a, G, L> {
+        PersistingStoreBreakerQuery {
+            query: self,
+            persist: true,
+        }
+    }
+
+    fn status_with_persistence(&self, pool: &str, persist: bool) -> selector::BreakerStatus {
         let map = breaker_store::load(self.config_dir);
         let gauge = (self.gauge_for_pool)(pool);
-        let status = read_status(map.get(pool), gauge.as_ref(), self.clock.wall_now);
+        let mut status = read_status(map.get(pool), gauge.as_ref(), self.clock.wall_now);
+        if persist && !status.open {
+            if let Some(entry) = map.get(pool).filter(|entry| {
+                entry.open != Some(false)
+                    && entry.manual != Some(true)
+                    && entry
+                        .reset_at
+                        .as_deref()
+                        .and_then(parse_stored_timestamp)
+                        .is_some()
+            }) {
+                let expired = entry
+                    .reset_at
+                    .as_deref()
+                    .and_then(parse_stored_timestamp)
+                    .is_some_and(|reset_at| self.clock.wall_now >= reset_at);
+                status = close_automatic(
+                    self.config_dir,
+                    pool,
+                    entry,
+                    if expired { None } else { gauge.as_ref() },
+                    self.clock.wall_now,
+                    if expired {
+                        "cooldown elapsed"
+                    } else {
+                        "gauge shows window open"
+                    },
+                );
+            }
+        }
         if !status.open {
             return selector::BreakerStatus::CLOSED;
         }
@@ -1252,6 +1352,11 @@ where
             None => (selector::ResetAt::None, None),
         };
         let trial_claimed_by = if status.half_open {
+            let map = if persist {
+                breaker_store::load(self.config_dir)
+            } else {
+                map
+            };
             map.get(pool).and_then(|entry| {
                 active_trial_claim(entry, self.clock.wall_now, &self.is_pane_live)
             })
@@ -1265,6 +1370,48 @@ where
             reset_display,
             trial_claimed_by,
         }
+    }
+}
+
+/// Dispatch's persisting adapter. Snapshot users retain [`StoreBreakerQuery`].
+pub struct PersistingStoreBreakerQuery<'a, G, L> {
+    query: StoreBreakerQuery<'a, G, L>,
+    persist: bool,
+}
+
+impl<G, L> PersistingStoreBreakerQuery<'_, G, L> {
+    /// Disable status writes for a dispatch preview while keeping the same query.
+    pub fn with_persistence(mut self, persist: bool) -> Self {
+        self.persist = persist;
+        self
+    }
+}
+
+impl<G, L> selector::BreakerQuery for PersistingStoreBreakerQuery<'_, G, L>
+where
+    G: Fn(&str) -> Option<GaugeReading>,
+    L: Fn(&str) -> bool,
+{
+    fn status(&self, pool: &str) -> selector::BreakerStatus {
+        let persist = self.persist && std::env::var("MULTIVERSE_READ_ONLY").as_deref() != Ok("1");
+        self.query.status_with_persistence(pool, persist)
+    }
+
+    fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String> {
+        if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
+            return None;
+        }
+        selector::BreakerQuery::claim_trial(&self.query, pool, task_id, token)
+    }
+}
+
+impl<G, L> selector::BreakerQuery for StoreBreakerQuery<'_, G, L>
+where
+    G: Fn(&str) -> Option<GaugeReading>,
+    L: Fn(&str) -> bool,
+{
+    fn status(&self, pool: &str) -> selector::BreakerStatus {
+        self.status_with_persistence(pool, false)
     }
 
     fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String> {
@@ -1467,6 +1614,8 @@ mod tests {
         assert_eq!(breaker_store::load(dir.path())["codex:test"], *entry);
     }
 
+    // Revert: allow a gauge recovery to close manual entries and this stored
+    // fence changes instead of only reporting gauge_would_reopen.
     #[test]
     fn pool_status_persisting_never_writes_over_a_manual_fence() {
         let dir = tempfile::tempdir().unwrap();
@@ -1526,11 +1675,395 @@ mod tests {
         );
     }
 
+    // Revert: remove the freshness gate in trip_from_gauge and the past-reset
+    // and six-hour readings below incorrectly fence an available pool.
+    #[test]
+    fn stale_exhausted_readings_never_trip_or_retrip() {
+        let now = datetime!(2026-12-08 12:00:00 UTC);
+        let stale = [
+            GaugeReading {
+                percent_left: 0.0,
+                observed_at: now - time::Duration::minutes(5),
+                resets_at: Some(now - time::Duration::minutes(1)),
+                window_minutes: None,
+            },
+            GaugeReading {
+                percent_left: 0.0,
+                observed_at: now - time::Duration::hours(6),
+                resets_at: Some(now + time::Duration::hours(2)),
+                window_minutes: None,
+            },
+            gauge(0.0, now - time::Duration::hours(7)),
+        ];
+        let expired = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(8))),
+            reset_at: Some(format_seconds_utc(now - time::Duration::minutes(1))),
+            ..Default::default()
+        };
+        let closed = BreakerEntry {
+            open: Some(false),
+            closed_at: expired.tripped_at.clone(),
+            ..Default::default()
+        };
+        for reading in stale {
+            assert!(trip_from_gauge(Some(&reading), None, now).is_none());
+            for entry in [None, Some(&expired), Some(&closed)] {
+                assert!(
+                    !read_status(entry, Some(&reading), now).open,
+                    "{entry:?} {reading:?}"
+                );
+            }
+        }
+        assert!(
+            read_status(None, Some(&gauge(0.0, now)), now).open,
+            "a fresh exhausted reading still fences the pool"
+        );
+    }
+
+    // Revert: bypass the shared staleness helper in the stored-entry parser
+    // and a short expired window (or one older than six hours) stays usable.
+    #[test]
+    fn stored_gauge_freshness_uses_the_boards_window_boundaries() {
+        let now = datetime!(2026-12-08 12:00:00 UTC);
+        let mut entry = GaugeEntry {
+            percent_left: Some(0.0),
+            observed_at: Some(format_seconds_utc(now - time::Duration::minutes(30))),
+            resets_at: Some(format_seconds_utc(now + time::Duration::hours(2))),
+            window_minutes: Some(30),
+            ..Default::default()
+        };
+        assert!(gauge_reading_from_entry_at(&entry, now).is_none());
+        entry.window_minutes = Some(60);
+        assert!(gauge_reading_from_entry_at(&entry, now).is_some());
+        entry.window_minutes = Some(0);
+        assert!(gauge_reading_from_entry_at(&entry, now).is_some());
+        entry.observed_at = Some(format_seconds_utc(now - time::Duration::hours(6)));
+        assert!(gauge_reading_from_entry_at(&entry, now).is_none());
+        entry.observed_at = Some(format_seconds_utc(now));
+        entry.resets_at = Some(format_seconds_utc(now));
+        assert!(gauge_reading_from_entry_at(&entry, now).is_none());
+        // Unknown observation time keeps the display's historical fail-open
+        // age rule, but cannot supply a breaker GaugeReading.
+        assert!(!gauge_is_stale(None, None, None, now));
+        entry.observed_at = None;
+        entry.resets_at = None;
+        assert!(gauge_reading_from_entry_at(&entry, now).is_none());
+    }
+
+    // Revert: stop filtering read_status's gauge and this old positive reading
+    // closes a still-current automatic fence (or suggests reopening a manual one).
+    #[test]
+    fn stale_positive_readings_cannot_reopen_a_fence() {
+        let now = datetime!(2026-12-08 12:00:00 UTC);
+        let mut entry = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(8))),
+            reset_at: Some(format_seconds_utc(now + time::Duration::hours(1))),
+            ..Default::default()
+        };
+        let reading = gauge(80.0, now - time::Duration::hours(7));
+        assert!(read_status(Some(&entry), Some(&reading), now).open);
+        entry.manual = Some(true);
+        let status = read_status(Some(&entry), Some(&reading), now);
+        assert!(status.open);
+        assert!(!status.gauge_would_reopen);
+    }
+
+    // Revert: return only the computed close when an automatic cooldown passes
+    // and the persisted entry remains open. Removing freshness also re-trips it.
+    #[test]
+    fn expired_automatic_fence_persists_closed_without_retripping_a_stale_zero() {
+        for old_observation in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let now = OffsetDateTime::now_utc();
+            let entry = BreakerEntry {
+                tripped_at: Some(format_seconds_utc(now - time::Duration::hours(8))),
+                reset_at: Some(format_seconds_utc(now - time::Duration::minutes(1))),
+                vendor: Some("codex".into()),
+                rule: Some("quota".into()),
+                ..Default::default()
+            };
+            breaker_store::save(
+                dir.path(),
+                &BreakerMap::from([("pool".into(), entry.clone())]),
+            )
+            .unwrap();
+            let gauge = GaugeEntry {
+                percent_left: Some(0.0),
+                observed_at: Some(format_seconds_utc(
+                    now - if old_observation {
+                        time::Duration::hours(7)
+                    } else {
+                        time::Duration::minutes(5)
+                    },
+                )),
+                resets_at: Some(format_seconds_utc(
+                    now + if old_observation {
+                        time::Duration::hours(2)
+                    } else {
+                        -time::Duration::minutes(1)
+                    },
+                )),
+                ..Default::default()
+            };
+            mv_state::gauge::save(
+                dir.path(),
+                &mv_state::gauge::GaugeMap::from([("pool".into(), gauge)]),
+            )
+            .unwrap();
+            let before = fs::read(breaker_store::store_path(dir.path())).unwrap();
+            assert!(!pool_status(dir.path(), "pool").open);
+            assert_eq!(
+                fs::read(breaker_store::store_path(dir.path())).unwrap(),
+                before
+            );
+            assert!(!pool_status_persisting(dir.path(), "pool").open);
+            let stored = &breaker_store::load(dir.path())["pool"];
+            assert_eq!(stored.open, Some(false));
+            assert_eq!(stored.rule, entry.rule);
+            assert_eq!(stored.vendor, entry.vendor);
+            assert_eq!(stored.close_reason.as_deref(), Some("cooldown elapsed"));
+            assert!(stored.closed_at.is_some());
+            let closed = fs::read(breaker_store::store_path(dir.path())).unwrap();
+            assert!(!pool_status_persisting(dir.path(), "pool").open);
+            assert_eq!(
+                fs::read(breaker_store::store_path(dir.path())).unwrap(),
+                closed
+            );
+        }
+    }
+
+    // Revert: drop close_automatic's expected-entry comparison and this stale
+    // recovery overwrites a newer manual fence inside the breaker lock.
+    #[test]
+    fn automatic_close_does_not_overwrite_a_newer_manual_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = OffsetDateTime::now_utc();
+        let automatic = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
+            reset_at: Some(format_seconds_utc(now + time::Duration::hours(2))),
+            ..Default::default()
+        };
+        let manual = BreakerEntry {
+            manual: Some(true),
+            ..automatic.clone()
+        };
+        breaker_store::save(
+            dir.path(),
+            &BreakerMap::from([("pool".into(), manual.clone())]),
+        )
+        .unwrap();
+        let reading = gauge(80.0, now - time::Duration::minutes(5));
+        let status = close_automatic(
+            dir.path(),
+            "pool",
+            &automatic,
+            Some(&reading),
+            now,
+            "gauge shows window open",
+        );
+        assert!(status.open);
+        assert!(status.manual);
+        assert_eq!(breaker_store::load(dir.path())["pool"], manual);
+    }
+
+    // Revert: use read_status alone in the persisting adapter and the query
+    // reports CLOSED while leaving the stored automatic trip open.
+    #[test]
+    fn dispatch_query_persists_recovery_but_snapshot_query_does_not() {
+        use selector::BreakerQuery;
+        for expired in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let now = OffsetDateTime::now_utc();
+            let entry = BreakerEntry {
+                tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
+                reset_at: Some(format_seconds_utc(
+                    now + if expired {
+                        -time::Duration::minutes(1)
+                    } else {
+                        time::Duration::hours(2)
+                    },
+                )),
+                ..Default::default()
+            };
+            breaker_store::save(dir.path(), &BreakerMap::from([("pool".into(), entry)])).unwrap();
+            let reading = (!expired).then(|| gauge(80.0, now - time::Duration::minutes(5)));
+            let query = StoreBreakerQuery {
+                config_dir: dir.path(),
+                clock: ClockBridge {
+                    wall_now: now,
+                    instant_now: Instant::now(),
+                },
+                gauge_for_pool: |_: &str| reading,
+                is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
+            };
+            let before = fs::read(breaker_store::store_path(dir.path())).unwrap();
+            assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+            assert_eq!(
+                fs::read(breaker_store::store_path(dir.path())).unwrap(),
+                before
+            );
+            let query = query.persisting().with_persistence(false);
+            assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+            assert_eq!(
+                fs::read(breaker_store::store_path(dir.path())).unwrap(),
+                before
+            );
+            assert_eq!(
+                query.with_persistence(true).status("pool"),
+                selector::BreakerStatus::CLOSED
+            );
+            assert_eq!(breaker_store::load(dir.path())["pool"].open, Some(false));
+        }
+    }
+
+    // Run only this test in a child with its own environment and one test
+    // thread. Mutating the parent's environment under a local mutex would
+    // still race every other breaker test that reads MULTIVERSE_READ_ONLY.
+    // Revert: remove the adapter's environment gate; persist=true then
+    // writes the recovered close and changes the stored bytes below.
+    #[test]
+    fn persisting_query_honors_read_only_environment_with_persistence_enabled() {
+        use selector::BreakerQuery;
+        const CHILD: &str = "MULTIVERSE_TEST_BREAKER_READ_ONLY_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "breaker::tests::persisting_query_honors_read_only_environment_with_persistence_enabled",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("MULTIVERSE_READ_ONLY", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        assert_eq!(std::env::var("MULTIVERSE_READ_ONLY").as_deref(), Ok("1"));
+        let dir = tempfile::tempdir().unwrap();
+        let now = OffsetDateTime::now_utc();
+        let entry = BreakerEntry {
+            open: Some(true),
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
+            reset_at: Some(format_seconds_utc(now + time::Duration::hours(2))),
+            ..Default::default()
+        };
+        breaker_store::save(dir.path(), &BreakerMap::from([("pool".into(), entry)])).unwrap();
+        let query = StoreBreakerQuery {
+            config_dir: dir.path(),
+            clock: ClockBridge {
+                wall_now: now,
+                instant_now: Instant::now(),
+            },
+            gauge_for_pool: |_: &str| Some(gauge(80.0, now - time::Duration::minutes(5))),
+            is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
+        }
+        .persisting();
+        assert!(query.persist);
+        let before = fs::read(breaker_store::store_path(dir.path())).unwrap();
+        assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+        assert_eq!(
+            fs::read(breaker_store::store_path(dir.path())).unwrap(),
+            before
+        );
+    }
+
+    // Revert: use now_utc in the race fallback's stored-gauge parser. The
+    // historical query clock sees recovery; the real clock sees stale data.
+    #[test]
+    fn query_race_fallback_uses_its_bridge_clock_for_stored_gauge_freshness() {
+        use selector::BreakerQuery;
+        let dir = tempfile::tempdir().unwrap();
+        let now = datetime!(2020-01-01 12:00:00 UTC);
+        let automatic = BreakerEntry {
+            open: Some(true),
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
+            reset_at: Some(format_seconds_utc(now + time::Duration::hours(2))),
+            ..Default::default()
+        };
+        let concurrent = BreakerEntry {
+            rule: Some("concurrent trip".into()),
+            ..automatic.clone()
+        };
+        breaker_store::save(dir.path(), &BreakerMap::from([("pool".into(), automatic)])).unwrap();
+        save_gauge(
+            dir.path(),
+            "pool",
+            "codex",
+            80.0,
+            now - time::Duration::minutes(5),
+        );
+        let query = StoreBreakerQuery {
+            config_dir: dir.path(),
+            clock: ClockBridge {
+                wall_now: now,
+                instant_now: Instant::now(),
+            },
+            gauge_for_pool: |_: &str| {
+                // status has already read the expected automatic entry.
+                breaker_store::save(
+                    dir.path(),
+                    &BreakerMap::from([("pool".into(), concurrent.clone())]),
+                )
+                .unwrap();
+                Some(gauge(80.0, now - time::Duration::minutes(5)))
+            },
+            is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
+        }
+        .persisting();
+        assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+        assert_eq!(breaker_store::load(dir.path())["pool"], concurrent);
+        // The step-4 compare-failure path must use the same decision clock.
+        let exhausted = gauge(0.0, now);
+        assert!(
+            !trip_from_gauge_persisting(dir.path(), "pool", None, Some(&exhausted), None, now).open
+        );
+    }
+
+    // Revert: drop window_minutes from fresh_gauge. A short-window reading
+    // then stays usable for six hours when injected directly into a query.
+    #[test]
+    fn query_freshness_uses_bridge_clock_and_the_gauges_short_window() {
+        use selector::BreakerQuery;
+        let dir = tempfile::tempdir().unwrap();
+        let now = datetime!(2020-01-01 12:00:00 UTC);
+        let entry = BreakerEntry {
+            open: Some(true),
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
+            reset_at: Some(format_seconds_utc(now + time::Duration::hours(2))),
+            ..Default::default()
+        };
+        breaker_store::save(dir.path(), &BreakerMap::from([("pool".into(), entry)])).unwrap();
+        for (minutes, open) in [(5, false), (45, true)] {
+            let reading = GaugeReading {
+                window_minutes: Some(30),
+                ..gauge(80.0, now - time::Duration::minutes(minutes))
+            };
+            let query = StoreBreakerQuery {
+                config_dir: dir.path(),
+                clock: ClockBridge {
+                    wall_now: now,
+                    instant_now: Instant::now(),
+                },
+                gauge_for_pool: |_: &str| Some(reading),
+                is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
+            };
+            assert_eq!(query.status("pool").open, open);
+        }
+    }
+
     fn gauge(percent_left: f64, observed_at: OffsetDateTime) -> GaugeReading {
         GaugeReading {
             percent_left,
             observed_at,
             resets_at: None,
+            window_minutes: None,
         }
     }
 

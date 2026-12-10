@@ -23,7 +23,7 @@
     }
   },
   "home": {
-    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n"
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[queue]\nenabled = false\n"
   },
   "steps": [
     {

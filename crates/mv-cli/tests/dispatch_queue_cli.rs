@@ -1,0 +1,336 @@
+//! Card `20261208-b-b9ced6` slice 4: `multiverse queue`, `queue list`,
+//! `queue cancel <task>`, and `--json`. Every run uses the repository's
+//! fake Herdr (`HERDR_BIN_PATH`) and the isolated sandbox: temporary HOME,
+//! config, state, and project checkouts. Never the real fleet.
+
+#[allow(dead_code)]
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use serde_json::Value;
+use support::{assert_code, stderr, stdout, Sandbox};
+
+use mv_state::queue_store::{
+    telemetry_path, tickets_dir, QueueStore, TelemetryEvent, TelemetryKind, Ticket, SCHEMA_VERSION,
+};
+
+/// Unique marker planted in a frozen brief so `--json` can prove it never
+/// emits brief text.
+const BRIEF_MARKER: &str = "UNIQUE-BRIEF-MARKER-ca13a1-DO-NOT-EMIT";
+
+const TASK_A: &str = "20261209-builder-aaaaaa";
+const TASK_B: &str = "20261209-scout-bbbbbb";
+
+fn store(sandbox: &Sandbox) -> QueueStore {
+    QueueStore::new(&sandbox.root.join("runtime"))
+}
+
+fn ticket(task_id: &str, project: &str, role: &str, pool: &str) -> Ticket {
+    Ticket {
+        schema_version: SCHEMA_VERSION,
+        task_id: task_id.to_string(),
+        project: project.to_string(),
+        card: String::new(),
+        role: role.to_string(),
+        priority: 0,
+        enqueued_at: "2026-12-09T00:00:00+00:00".to_string(),
+        seat_chain: vec!["test-seat".to_string()],
+        prefer: Vec::new(),
+        pin: "unpinned".to_string(),
+        pool: pool.to_string(),
+        reviewing: Vec::new(),
+        into: None,
+        exclude_vendor: Vec::new(),
+        commits: Vec::new(),
+        scope: Vec::new(),
+        input: Vec::new(),
+        title: Some("Queued work".to_string()),
+        column: None,
+        full: false,
+        from_revise: None,
+    }
+}
+
+fn enqueue(sandbox: &Sandbox, task_id: &str, project: &str, role: &str, pool: &str) {
+    store(sandbox)
+        .enqueue(
+            &ticket(task_id, project, role, pool),
+            &format!("# Task {task_id}\n{BRIEF_MARKER}\n"),
+            &serde_json::json!({ "task": task_id }),
+        )
+        .unwrap();
+}
+
+fn append_start(sandbox: &Sandbox, project: &str, wait_seconds: u64) {
+    store(sandbox)
+        .append_telemetry(&TelemetryEvent {
+            at: "2026-12-09T01:00:00+00:00".into(),
+            task_id: "20261209-builder-zzzzzz".into(),
+            project: project.into(),
+            event: TelemetryKind::Start,
+            wait_seconds,
+            reason: None,
+        })
+        .unwrap();
+}
+
+fn tree(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn cli(sandbox: &Sandbox, args: &[&str]) -> Output {
+    sandbox.cli(args)
+}
+
+fn parse_json(output: &Output) -> Value {
+    serde_json::from_str(stdout(output).trim()).unwrap_or_else(|error| {
+        panic!("stdout is not JSON ({error}): {}", stdout(output));
+    })
+}
+
+/// Revert: create the queue directory (or lock, or telemetry) on an empty
+/// list and the runtime tree grows.
+#[test]
+fn empty_list_exits_0_and_creates_no_files() {
+    let sandbox = Sandbox::new();
+    let before = tree(&sandbox.root.join("runtime"));
+    let output = cli(&sandbox, &["queue"]);
+    assert_code(&output, 0);
+    assert_eq!(stdout(&output), "queue empty\n");
+    assert_eq!(stderr(&output), "");
+    assert_eq!(tree(&sandbox.root.join("runtime")), before);
+
+    let listed = cli(&sandbox, &["queue", "list"]);
+    assert_code(&listed, 0);
+    assert_eq!(stdout(&listed), "queue empty\n");
+    assert_eq!(tree(&sandbox.root.join("runtime")), before);
+
+    let json = cli(&sandbox, &["queue", "--json"]);
+    assert_code(&json, 0);
+    let value = parse_json(&json);
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["waiting"], serde_json::json!([]));
+    assert_eq!(value["wait_seconds_by_project"], serde_json::json!({}));
+    assert_eq!(tree(&sandbox.root.join("runtime")), before);
+}
+
+/// Revert: sort by task id or reverse enqueue order and the first row is
+/// not TASK_A / sandbox / builder.
+#[test]
+fn two_queued_tickets_list_in_fifo_order_with_role_and_project() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    enqueue(&sandbox, TASK_B, "recipient", "scout", "own:recipient");
+    let output = cli(&sandbox, &["queue"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains("POSITION"), "{text}");
+    assert!(lines[1].contains(TASK_A), "{text}");
+    assert!(lines[1].contains("sandbox"), "{text}");
+    assert!(lines[1].contains("builder"), "{text}");
+    assert!(lines[2].contains(TASK_B), "{text}");
+    assert!(lines[2].contains("recipient"), "{text}");
+    assert!(lines[2].contains("scout"), "{text}");
+    let pos_a = text.find(TASK_A).unwrap();
+    let pos_b = text.find(TASK_B).unwrap();
+    assert!(pos_a < pos_b, "{text}");
+}
+
+/// Revert: include the frozen brief in the JSON object, drop
+/// `schema_version`, or omit `waiting`.
+#[test]
+fn json_shape_omits_brief_text() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    enqueue(&sandbox, TASK_B, "recipient", "scout", "own:recipient");
+    store(&sandbox)
+        .append_telemetry(&TelemetryEvent {
+            at: "2026-12-09T01:00:00+00:00".into(),
+            task_id: TASK_A.into(),
+            project: "sandbox".into(),
+            event: TelemetryKind::Skip,
+            wait_seconds: 30,
+            reason: Some("fairness".into()),
+        })
+        .unwrap();
+
+    let output = cli(&sandbox, &["queue", "list", "--json"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(!text.contains(BRIEF_MARKER), "{text}");
+    assert!(!text.contains("# Task"), "{text}");
+    let value = parse_json(&output);
+    assert_eq!(value["schema_version"], 1);
+    let waiting = value["waiting"].as_array().expect("waiting array");
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(waiting[0]["position"], 1);
+    assert_eq!(waiting[0]["task_id"], TASK_A);
+    assert_eq!(waiting[0]["project"], "sandbox");
+    assert_eq!(waiting[0]["role"], "builder");
+    assert_eq!(waiting[0]["enqueued_at"], "2026-12-09T00:00:00+00:00");
+    assert!(waiting[0]["wait_seconds"].as_u64().is_some());
+    assert!(waiting[0]["eta_seconds"].is_null());
+    assert_eq!(waiting[0]["skip_reason"], "fairness");
+    assert!(waiting[0]["own_queue"].is_null());
+    assert_eq!(waiting[1]["task_id"], TASK_B);
+    assert_eq!(waiting[1]["own_queue"], "recipient");
+    assert!(waiting[1]["skip_reason"].is_null());
+    assert!(value["wait_seconds_by_project"]["sandbox"]["count"]
+        .as_u64()
+        .is_some());
+}
+
+/// Revert: print a number before three start events, or keep "?" after
+/// three starts with a reachable Herdr.
+#[test]
+fn eta_is_question_with_fewer_than_three_starts_and_a_number_with_three() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let few = cli(&sandbox, &["queue", "--json"]);
+    assert_code(&few, 0);
+    let few_json = parse_json(&few);
+    assert!(few_json["waiting"][0]["eta_seconds"].is_null());
+    assert!(stdout(&cli(&sandbox, &["queue"])).contains('?'));
+
+    append_start(&sandbox, "sandbox", 60);
+    append_start(&sandbox, "sandbox", 120);
+    append_start(&sandbox, "sandbox", 180);
+    let enough = cli(&sandbox, &["queue", "--json"]);
+    assert_code(&enough, 0);
+    let value = parse_json(&enough);
+    assert_eq!(value["waiting"][0]["eta_seconds"], 120);
+    let text = stdout(&cli(&sandbox, &["queue"]));
+    assert!(text.contains("2 min"), "{text}");
+    assert!(!text.contains(BRIEF_MARKER), "{text}");
+}
+
+/// Revert: leave the ticket on disk, or skip the cancel telemetry line.
+#[test]
+fn cancel_ok_removes_the_ticket_and_logs_telemetry() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let output = cli(&sandbox, &["queue", "cancel", TASK_A]);
+    assert_code(&output, 0);
+    assert_eq!(stdout(&output), format!("cancelled {TASK_A}\n"));
+    assert!(store(&sandbox).snapshot().unwrap().waiting.is_empty());
+    assert!(!tickets_dir(&sandbox.root.join("runtime"))
+        .join(format!("000000000001-{TASK_A}.json"))
+        .exists());
+    let telemetry = fs::read_to_string(telemetry_path(&sandbox.root.join("runtime"))).unwrap();
+    assert!(telemetry.contains("\"event\":\"cancel\""), "{telemetry}");
+    assert!(telemetry.contains(TASK_A), "{telemetry}");
+    assert!(!telemetry.contains(BRIEF_MARKER), "{telemetry}");
+}
+
+/// Revert: treat an unknown id as success, or map it to exit 1.
+#[test]
+fn cancel_unknown_exits_3() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let output = cli(&sandbox, &["queue", "cancel", "20261209-builder-ffffff"]);
+    assert_code(&output, 3);
+    assert!(
+        stderr(&output).contains("unknown task id"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(store(&sandbox).snapshot().unwrap().waiting.len(), 1);
+}
+
+/// Revert: unlink a ticket whose routing log already names it, or exit 3.
+#[test]
+fn cancel_already_started_exits_1() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let log = sandbox.project.join(".multiverse/routing.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(
+        log,
+        format!(
+            "2026-12-09T00:00:00Z\tevent=dispatch\ttask={TASK_A}\tproject=sandbox\trole=builder\n"
+        ),
+    )
+    .unwrap();
+    let output = cli(&sandbox, &["queue", "cancel", TASK_A]);
+    assert_code(&output, 1);
+    assert!(
+        stderr(&output).contains("already started"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        store(&sandbox).snapshot().unwrap().waiting[0]
+            .ticket
+            .task_id,
+        TASK_A
+    );
+}
+
+/// Revert: cancel under `MULTIVERSE_READ_ONLY=1` and the ticket disappears.
+#[test]
+fn cancel_under_read_only_exits_1_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let before = tree(&sandbox.root.join("runtime"));
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .args(["queue", "cancel", TASK_A])
+        .env("MULTIVERSE_READ_ONLY", "1")
+        .output()
+        .unwrap();
+    assert_code(&output, 1);
+    assert!(
+        stderr(&output).contains("MULTIVERSE_READ_ONLY"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(tree(&sandbox.root.join("runtime")), before);
+    assert_eq!(
+        store(&sandbox).snapshot().unwrap().waiting[0]
+            .ticket
+            .task_id,
+        TASK_A
+    );
+}
+
+/// Revert: accept a prefix of a queued id as that ticket.
+#[test]
+fn cancel_prefix_of_a_real_id_exits_3() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let output = cli(&sandbox, &["queue", "cancel", "20261209-builder-aaaa"]);
+    assert_code(&output, 3);
+    assert!(
+        stderr(&output).contains("unknown task id"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(store(&sandbox).snapshot().unwrap().waiting.len(), 1);
+}
+
+/// Revert: accept a missing task id (or map clap's usage to 1/3).
+#[test]
+fn cancel_missing_task_id_exits_2() {
+    let sandbox = Sandbox::new();
+    let output = cli(&sandbox, &["queue", "cancel"]);
+    assert_code(&output, 2);
+}

@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 37 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `projects rename`, `timer install`, `timer status`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -89,6 +89,9 @@ Python top-level subcommands: 27. Rust top-level subcommands: 37 (`config`, `dow
 | `presence` | yes | yes |
 | `projects` | yes | yes |
 | `projects rename` | — | yes (Rust-only) |
+| `queue` | — | yes (Rust-only) |
+| `queue cancel` | — | yes (Rust-only) |
+| `queue list` | — | yes (Rust-only) |
 | `result` | yes | yes |
 | `review-policy` | yes | yes |
 | `scratch` | yes | yes |
@@ -897,6 +900,36 @@ Rust about: Rename a registered project (and optionally move its repo directory)
 | `--wait` | DUR | Wait up to DUR (e.g. 30s, 5m) for running lanes to finish before renaming |
 
 Behavior, locks, and the rewritten-state inventory: [Renaming a project](configuration.md#renaming-a-project-multiverse-projects-rename).
+
+### `queue`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: List or cancel tickets in the fleet dispatch queue
+
+Default verb is `list`. `--json` is accepted on `queue` and on `queue list`.
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--json` | flag | One JSON object (`schema_version`, `waiting[]`, `wait_seconds_by_project`) instead of the text table; never includes brief text |
+
+Text columns: position, task, project, role, wait, eta, skip (if any). Wait uses `format_elapsed` (the workers AGE formatter). ETA is `median(start wait_seconds) * ceil(position / free_slots)` when telemetry has at least three `start` events and Herdr occupancy is known; otherwise `?`. A zero free-slot count uses 1 for the ceil so ETA is never "now". Missing or empty queue: `queue empty` (text) or `waiting: []` (JSON), exit 0, creates nothing.
+
+### `queue list`
+
+Rust about: List waiting tickets (the default)
+
+Same `--json` as `queue`.
+
+### `queue cancel`
+
+Rust about: Remove a waiting ticket; the task id must be exact
+
+| Positional | Rust |
+|---|---|
+| `task` | required; exact task id, not a prefix |
+
+Exit 0 on remove. Exit 1 if the routing log already names the id as `event=dispatch` or `event=started`, or under `MULTIVERSE_READ_ONLY=1` (no write). Exit 3 for an unknown id. Exit 2 for missing argv (clap).
 
 ### `result`
 

@@ -2289,6 +2289,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "board",
     "review_policy",
     "secrets_scan",
+    "queue",
     "activity",
     "mail",
     "seats",
@@ -2511,6 +2512,64 @@ fn parse_docker(root: &Table, warnings: &mut Vec<String>) -> Result<Docker, Conf
     Ok(Docker { context })
 }
 
+/// `[queue]`: the fleet dispatch queue (card `20261208-b-b9ced6`,
+/// `docs/proposals/dispatch-queue.md` §2.4). The table is optional; a
+/// config without it gets [`QueueSettings::default`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueSettings {
+    /// When true (the default), a `dispatch --yes` at fleet, project, or
+    /// own-queue cap parks a frozen ticket instead of refusing, and `sweep`
+    /// and `tasks --reconcile` start it once there is room. `false` (or
+    /// `dispatch --no-queue`) restores the refusal.
+    pub enabled: bool,
+    /// Running fleet workers one project may hold before its later fleet
+    /// tickets yield to another project's. `0` disables that skip.
+    pub max_per_project: u32,
+    /// After starting one project's ticket, prefer another project's.
+    pub round_robin: bool,
+    /// Ticket order. Only `"fifo"` is accepted in v1.
+    pub tie_order: String,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_per_project: 1,
+            round_robin: true,
+            tie_order: "fifo".to_string(),
+        }
+    }
+}
+
+const QUEUE_KEYS: &[&str] = &["enabled", "max_per_project", "round_robin", "tie_order"];
+
+fn parse_queue(root: &Table, warnings: &mut Vec<String>) -> Result<QueueSettings, ConfigError> {
+    let Some(value) = root.get("queue") else {
+        return Ok(QueueSettings::default());
+    };
+    let scope = "queue";
+    let table = require_table(value, scope)?;
+    warn_unknown_keys(table, scope, QUEUE_KEYS, warnings);
+    let defaults = QueueSettings::default();
+    let enabled = bool_with_default(table, scope, "enabled", defaults.enabled)?;
+    let max_per_project =
+        u32_with_default(table, scope, "max_per_project", 0, defaults.max_per_project)?;
+    let round_robin = bool_with_default(table, scope, "round_robin", defaults.round_robin)?;
+    let tie_order = optional_str(table, scope, "tie_order")?.unwrap_or(defaults.tie_order);
+    if tie_order != "fifo" {
+        return Err(ConfigError::new(format!(
+            "{scope}: tie_order must be \"fifo\", got {tie_order:?}"
+        )));
+    }
+    Ok(QueueSettings {
+        enabled,
+        max_per_project,
+        round_robin,
+        tie_order,
+    })
+}
+
 /// The whole loaded, validated `config.toml` (spec-config.md §B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -2550,6 +2609,8 @@ pub struct Config {
     pub board: Board,
     pub review_policy: ReviewPolicy,
     pub secrets_scan: SecretsScan,
+    /// `[queue]`: the fleet dispatch queue.
+    pub queue: QueueSettings,
     pub activity_pairs: BTreeMap<String, Vec<String>>,
     pub mail_pairs: BTreeMap<String, Vec<String>>,
     /// Each project's single-seat placement keys (`seat`, `queue`,
@@ -2717,6 +2778,9 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         None => SecretsScan::default(),
     };
 
+    let queue =
+        parse_queue(&root, &mut warnings).map_err(|e| ConfigError::at(path, e.message()))?;
+
     let activity_pairs = match root.get("activity") {
         Some(v) => {
             let t = require_table(v, "activity").map_err(|e| ConfigError::at(path, e.message()))?;
@@ -2767,6 +2831,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         board,
         review_policy,
         secrets_scan,
+        queue,
         activity_pairs,
         mail_pairs,
         placements,
@@ -6130,5 +6195,60 @@ path = "{b}"
             Some("seat-two")
         );
         assert!(unseated.nexus_account("beta").is_none());
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    /// Revert: default `enabled` back to false and the absent-table
+    /// assertion fails; drop `"queue"` from `TOP_LEVEL_KEYS` and the
+    /// warning-free assertion fails.
+    #[test]
+    fn queue_defaults_and_operator_settings() {
+        let parse = |s: &str| load_config_str(s, Path::new("config.toml")).unwrap();
+        let absent = parse("");
+        assert_eq!(absent.queue, QueueSettings::default());
+        assert!(absent.queue.enabled);
+        assert_eq!(absent.queue.max_per_project, 1);
+        assert!(absent.queue.round_robin);
+        assert_eq!(absent.queue.tie_order, "fifo");
+
+        let config = parse(
+            "[queue]\nenabled = false\nmax_per_project = 0\nround_robin = false\ntie_order = \"fifo\"\n",
+        );
+        assert!(!config.queue.enabled);
+        assert_eq!(config.queue.max_per_project, 0);
+        assert!(!config.queue.round_robin);
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+
+        assert!(parse("[queue]\nenabeld = true\n")
+            .warnings
+            .iter()
+            .any(|w| w.contains("enabeld")));
+    }
+
+    /// Revert: accept any `tie_order` and the `"priority"` case loads.
+    #[test]
+    fn queue_rejects_an_unknown_tie_order_and_bad_types() {
+        let error = load_config_str(
+            "[queue]\ntie_order = \"priority\"\n",
+            Path::new("config.toml"),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("tie_order"), "{}", error.message());
+        for bad in [
+            "queue = true\n",
+            "[queue]\nenabled = \"yes\"\n",
+            "[queue]\nmax_per_project = -1\n",
+            "[queue]\nround_robin = 1\n",
+            "[queue]\ntie_order = 1\n",
+        ] {
+            assert!(
+                load_config_str(bad, Path::new("config.toml")).is_err(),
+                "expected config error for {bad:?}"
+            );
+        }
     }
 }

@@ -30,6 +30,7 @@ pub mod lane_diff;
 pub mod limits;
 pub mod nexus_seed;
 pub mod prompts;
+pub mod queue;
 pub mod risk_paths;
 pub mod runner;
 pub mod seatstate;

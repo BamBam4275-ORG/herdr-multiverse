@@ -2792,9 +2792,29 @@ pub struct StartedDispatch {
     pane: String,
     brief: PathBuf,
     started_at: SystemTime,
-    /// The pane the dispatch was placed beside, kept so a never-started
+    /// Where the dispatch's pane was placed, kept so a never-started
     /// retry ([`prompt_dispatch`]) can place its fresh pane the same way.
-    current_pane: String,
+    placement: PanePlacement,
+    /// The workspace [`PanePlacement::NewWorkspace`] opened for this
+    /// dispatch, if any: still owned by it, so a failed prompt closes it
+    /// with its pane.
+    workspace: Option<String>,
+}
+
+/// Where [`start_dispatch_at`] opens a dispatch's pane.
+///
+/// A live dispatch is always [`PanePlacement::Beside`] the caller's own
+/// pane (`HERDR_PANE_ID`), refused when that is empty. A drained queue
+/// ticket (card `20261208-b-b9ced6`, `mv_engine::queue::drain`) has no
+/// caller pane: it opens beside a live pane of its project, or, when the
+/// project has none, in a fresh workspace of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanePlacement {
+    /// Split beside this pane, or open an overflow tab in its workspace.
+    Beside(String),
+    /// Create a workspace with this label, rooted at the launch's working
+    /// directory, and run the dispatch in its root pane.
+    NewWorkspace { label: String },
 }
 
 /// Start one already-planned dispatch. The caller supplies the current pane
@@ -2826,17 +2846,43 @@ pub fn start_dispatch(
     timing: &Timing,
     lock: FleetLock,
 ) -> Result<StartedDispatch, RunnerError> {
+    start_dispatch_at(
+        store,
+        herdr,
+        &PanePlacement::Beside(current_pane.to_owned()),
+        timing,
+        lock,
+    )
+}
+
+/// [`start_dispatch`], with the pane opened at `placement`. A
+/// [`PanePlacement::Beside`] with an empty pane id is refused exactly as
+/// a live dispatch without `HERDR_PANE_ID` always was; only a drained
+/// queue ticket uses [`PanePlacement::NewWorkspace`].
+pub fn start_dispatch_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    timing: &Timing,
+    lock: FleetLock,
+) -> Result<StartedDispatch, RunnerError> {
     let mut owned_pane = None;
     let mut owned_agent = None;
+    // Set the instant a `NewWorkspace` placement creates its workspace, so
+    // a failure before its pane is recorded (no root pane returned) still
+    // closes it (card `20261208-b-b9ced6`).
+    let mut owned_workspace = None;
     // Set once `record_dispatch` succeeds — the agent now has a name and a
     // routing-log line naming it, so any later failure in this closure owes
     // it a matching `failed-to-start` record (finding 4).
     let mut dispatched: Option<PreparedLaunch> = None;
     let attempt = (|| {
-        if current_pane.trim().is_empty() {
-            return Err(RunnerError::Refused(
-                "dispatch requires HERDR_PANE_ID".into(),
-            ));
+        if let PanePlacement::Beside(current_pane) = placement {
+            if current_pane.trim().is_empty() {
+                return Err(RunnerError::Refused(
+                    "dispatch requires HERDR_PANE_ID".into(),
+                ));
+            }
         }
         let mut fleet = match lock {
             FleetLock::Acquire => Some(store.lock_fleet()?),
@@ -2887,9 +2933,10 @@ pub fn start_dispatch(
             store,
             herdr,
             &launch,
-            current_pane,
+            placement,
             &mut owned_pane,
             &mut owned_agent,
+            &mut owned_workspace,
         )?;
         ensure_codex_trust(&launch)?;
         ensure_grok_trust(&launch)?;
@@ -2903,10 +2950,11 @@ pub fn start_dispatch(
                     herdr,
                     &launch,
                     &pane,
-                    current_pane,
+                    placement,
                     timing,
                     first,
                     &mut owned_pane,
+                    &mut owned_workspace,
                     fleet,
                     lock,
                 )?;
@@ -2918,30 +2966,52 @@ pub fn start_dispatch(
             pane,
             brief,
             started_at,
-            current_pane: current_pane.to_owned(),
+            placement: placement.clone(),
+            workspace: owned_workspace.clone(),
         })
     })();
-    finalize_dispatch_attempt(store, herdr, owned_pane, owned_agent, dispatched, attempt)
+    finalize_dispatch_attempt(
+        store,
+        herdr,
+        owned_pane,
+        owned_agent,
+        owned_workspace,
+        dispatched,
+        attempt,
+    )
 }
 
-/// Open the dispatch's pane — a split beside `current_pane`, or an
-/// overflow tab — after a last fleet-halt check, record it the instant it
-/// exists, and label it. `owned_pane`/`owned_agent` are set as soon as the
-/// pane exists, so [`finalize_dispatch_attempt`] knows what to clean up
-/// even when a later step fails. The caller holds the fleet lock.
+/// Open the dispatch's pane — a split beside the anchor pane, an overflow
+/// tab, or a fresh workspace's root pane ([`PanePlacement`]) — after a
+/// last fleet-halt check, record it the instant it exists, and label it.
+/// `owned_pane`/`owned_agent` are set as soon as the pane exists, and
+/// `owned_workspace` as soon as a [`PanePlacement::NewWorkspace`] exists,
+/// so [`finalize_dispatch_attempt`] knows what to clean up even when a
+/// later step fails. The caller holds the fleet lock.
 fn create_pane<S: DispatchStore>(
     store: &mut S,
     herdr: &mut impl Herdr,
     launch: &PreparedLaunch,
-    current_pane: &str,
+    pane_placement: &PanePlacement,
     owned_pane: &mut Option<String>,
     owned_agent: &mut Option<String>,
+    owned_workspace: &mut Option<String>,
 ) -> Result<String, RunnerError> {
     let env: Vec<_> = launch
         .environment
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    let current_pane = match pane_placement {
+        PanePlacement::Beside(current_pane) => current_pane.as_str(),
+        PanePlacement::NewWorkspace { label } => {
+            // The fleet could have been halted since planning; this is the
+            // last check before a pane is actually created (finding 5).
+            store.check_halt_before_pane_creation()?;
+            let pane = open_dispatch_workspace(herdr, label, &launch.cwd, &env, owned_workspace)?;
+            return label_created_pane(store, herdr, launch, pane, owned_pane, owned_agent);
+        }
+    };
     let layout = checked(herdr, argv::pane_layout(current_pane), COMMAND_TIMEOUT)
         .ok()
         .and_then(|r| rectangles(&r));
@@ -2993,6 +3063,18 @@ fn create_pane<S: DispatchStore>(
             pane
         }
     };
+    label_created_pane(store, herdr, launch, pane, owned_pane, owned_agent)
+}
+
+/// [`create_pane`]'s shared tail, for whichever pane it just created.
+fn label_created_pane<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: String,
+    owned_pane: &mut Option<String>,
+    owned_agent: &mut Option<String>,
+) -> Result<String, RunnerError> {
     *owned_pane = Some(pane.clone());
     *owned_agent = Some(launch.agent_name.clone());
     // Durable the instant the pane exists — before rename, start, or
@@ -3010,6 +3092,41 @@ fn create_pane<S: DispatchStore>(
         COMMAND_TIMEOUT,
     )?;
     Ok(pane)
+}
+
+/// [`PanePlacement::NewWorkspace`]: create a workspace labelled `label`,
+/// rooted at `cwd` and carrying the launch's environment, and return its
+/// root pane. `root_pane` is a sibling of `workspace` in the envelope
+/// (`fleet_start::create_workspace` reads it the same way).
+///
+/// `owned_workspace` is set to the new workspace's id before its root pane
+/// is even read: a reply with no root pane still leaves a workspace behind,
+/// and nothing but this dispatch knows it exists, so the failure path has
+/// to close it (card `20261208-b-b9ced6`).
+fn open_dispatch_workspace(
+    herdr: &mut impl Herdr,
+    label: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    owned_workspace: &mut Option<String>,
+) -> Result<String, RunnerError> {
+    let created = checked(
+        herdr,
+        argv::workspace_create(label, cwd, env, false),
+        COMMAND_TIMEOUT,
+    )?;
+    let result = created.payload.as_ref().map(|payload| &payload["result"]);
+    *owned_workspace = result
+        .and_then(|result| result["workspace"]["workspace_id"].as_str())
+        .filter(|workspace| !workspace.trim().is_empty())
+        .map(str::to_owned);
+    result
+        .and_then(|result| result["root_pane"]["pane_id"].as_str())
+        .filter(|pane| !pane.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RunnerError::Refused("new workspace created, but its root pane was not returned".into())
+        })
 }
 
 /// Run the launch line in `pane` and start (or, on the command route,
@@ -3189,7 +3306,10 @@ fn wait_agy_interactive_ready(
 /// 2. Close that pane. This departs from `keep_pane_on_failure`: the
 ///    pane is blank or agentless, so it holds nothing a human needs, and
 ///    closing it frees the agent name for the restart. If the close
-///    fails, `first` is returned unchanged and nothing is retried.
+///    fails, `first` is returned unchanged and nothing is retried. A pane
+///    that is the root of a workspace this dispatch opened
+///    (`owned_workspace`) is closed with that workspace, which holds
+///    nothing else.
 /// 3. Open a fresh pane (which re-checks the fleet halt and appends a
 ///    second `event=pane` routing-log line), then start the agent there
 ///    and release the lock. When [`prompt_dispatch`] has already dropped
@@ -3209,10 +3329,11 @@ fn restart_never_started<S: DispatchStore>(
     herdr: &mut impl Herdr,
     launch: &PreparedLaunch,
     dead_pane: &str,
-    current_pane: &str,
+    placement: &PanePlacement,
     timing: &Timing,
     first: RunnerError,
     owned_pane: &mut Option<String>,
+    owned_workspace: &mut Option<String>,
     mut fleet: Option<S::Guard>,
     lock: FleetLock,
 ) -> Result<String, RunnerError> {
@@ -3224,13 +3345,18 @@ fn restart_never_started<S: DispatchStore>(
         "never-started",
         "never-started-first-pane",
     );
-    if let Err(cleanup) = checked(herdr, argv::pane_close(dead_pane), COMMAND_TIMEOUT) {
+    let close = match owned_workspace.as_deref() {
+        Some(workspace) => argv::workspace_close(workspace),
+        None => argv::pane_close(dead_pane),
+    };
+    if let Err(cleanup) = checked(herdr, close, COMMAND_TIMEOUT) {
         store.warn(&format!(
             "could not close never-started pane {dead_pane}; not retrying: {cleanup}"
         ));
         return Err(first);
     }
     *owned_pane = None;
+    *owned_workspace = None;
     store.warn(&format!(
         "task {:?}: {first}; closed it and retrying once in a fresh pane",
         launch.task_id
@@ -3243,9 +3369,10 @@ fn restart_never_started<S: DispatchStore>(
         store,
         herdr,
         launch,
-        current_pane,
+        placement,
         owned_pane,
         &mut owned_agent,
+        owned_workspace,
     )?;
     start_agent_in_pane(store, herdr, launch, &pane, timing, &mut fleet)?;
     Ok(pane)
@@ -3270,10 +3397,12 @@ pub fn prompt_dispatch(
         pane,
         brief,
         started_at,
-        current_pane,
+        placement,
+        workspace,
     } = started;
     let mut owned_pane = Some(pane.clone());
     let owned_agent = Some(launch.agent_name.clone());
+    let mut owned_workspace = workspace;
     let dispatched = Some(launch.clone());
     let attempt = (|| {
         store.setup_lane(&launch)?;
@@ -3291,10 +3420,11 @@ pub fn prompt_dispatch(
                     herdr,
                     &launch,
                     &pane,
-                    &current_pane,
+                    &placement,
                     timing,
                     first,
                     &mut owned_pane,
+                    &mut owned_workspace,
                     None,
                     FleetLock::Acquire,
                 )?;
@@ -3319,7 +3449,15 @@ pub fn prompt_dispatch(
         }
         Ok(task)
     })();
-    finalize_dispatch_attempt(store, herdr, owned_pane, owned_agent, dispatched, attempt)
+    finalize_dispatch_attempt(
+        store,
+        herdr,
+        owned_pane,
+        owned_agent,
+        owned_workspace,
+        dispatched,
+        attempt,
+    )
 }
 
 /// Short, sanitized tag for routing.log's own `reason=` field — cheap
@@ -3505,6 +3643,7 @@ fn finalize_dispatch_attempt<T>(
     herdr: &mut impl Herdr,
     owned_pane: Option<String>,
     owned_agent: Option<String>,
+    owned_workspace: Option<String>,
     dispatched: Option<PreparedLaunch>,
     attempt: Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
@@ -3659,15 +3798,31 @@ fn finalize_dispatch_attempt<T>(
                 ));
             }
         }
-        if !pane_closed_by_trip
+        let close_pane = !pane_closed_by_trip
             && !matches!(error, RunnerError::NeedsAttention { .. })
-            && !store.keep_pane_on_failure()
-        {
-            if let Some(pane) = owned_pane {
-                if let Err(cleanup) = checked(herdr, argv::pane_close(&pane), COMMAND_TIMEOUT) {
-                    store.warn(&format!("could not close pane {pane}: {cleanup}"));
+            && !store.keep_pane_on_failure();
+        // A workspace this attempt opened holds nothing but this dispatch's
+        // pane. It closes with that pane, or on its own when no pane was
+        // ever recorded in it (a reply with no root pane): nothing else
+        // knows it exists (card `20261208-b-b9ced6`). A pane kept for a
+        // human keeps its workspace.
+        let pane_kept = owned_pane.is_some() && !pane_closed_by_trip && !close_pane;
+        match owned_workspace.filter(|_| !pane_kept) {
+            Some(workspace) => {
+                if let Err(cleanup) =
+                    checked(herdr, argv::workspace_close(&workspace), COMMAND_TIMEOUT)
+                {
+                    store.warn(&format!("could not close workspace {workspace}: {cleanup}"));
                 }
             }
+            None if close_pane => {
+                if let Some(pane) = owned_pane {
+                    if let Err(cleanup) = checked(herdr, argv::pane_close(&pane), COMMAND_TIMEOUT) {
+                        store.warn(&format!("could not close pane {pane}: {cleanup}"));
+                    }
+                }
+            }
+            None => {}
         }
         if let Err(cleanup) = store.release_trial() {
             store.warn(&format!("could not release trial: {cleanup}"));

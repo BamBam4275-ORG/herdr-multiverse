@@ -123,6 +123,7 @@ pub fn command() -> Command {
                 .arg(flag("wait", "Wait for the task to finish"))
                 .arg(flag("wait-for-seat", "Wait for an eligible seat (does not take a value)"))
                 .arg(value("wait-for-seat-seconds", "SECONDS", "Finite, non-negative seat wait limit").allow_hyphen_values(true))
+                .arg(flag("no-queue", "Refuse at fleet, project, or own-queue cap instead of queuing ([queue] enabled)"))
                 .arg(role())
                 .arg(value("column", "COLUMN", "Task board column").value_parser(["Explore", "Execute", "Review"]))
                 .arg(flag("full", "Include full context in the brief"))
@@ -393,6 +394,7 @@ pub fn command() -> Command {
                 .subcommand(Command::new("show").about("Show project directives").arg(projects())),
         )
         .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only").arg(json()).arg(read_only()))
+        .subcommand(queue())
         .subcommand(heavy())
         .subcommand(grant())
         .subcommand(
@@ -406,6 +408,23 @@ pub fn command() -> Command {
                             "Write a timestamped backup, then migrate in place",
                         )),
                 ),
+        )
+}
+
+/// `queue` defaults to list when no verb is given, matching `accounts`.
+fn queue() -> Command {
+    Command::new("queue")
+        .about("List or cancel tickets in the fleet dispatch queue")
+        .arg(json())
+        .subcommand(
+            Command::new("list")
+                .about("List waiting tickets (the default)")
+                .arg(json()),
+        )
+        .subcommand(
+            Command::new("cancel")
+                .about("Remove a waiting ticket; the task id must be exact")
+                .arg(positional("task", true, "Exact task id")),
         )
 }
 
@@ -1372,6 +1391,10 @@ mod tests {
         ],
         &["directives", "show", "one", "two"],
         &["workers", "--json", "--read-only"],
+        &["queue"],
+        &["queue", "--json"],
+        &["queue", "list", "--json"],
+        &["queue", "cancel", "20261209-builder-aaaaaa"],
         &[
             "grant",
             "project",
@@ -1420,6 +1443,9 @@ mod tests {
         // state, so the missing scratch config refuses every mode.
         ("grant", 3),
         ("heavy", 3),
+        // Loads config before snapshot or cancel, so the missing scratch
+        // config refuses every mode.
+        ("queue", 3),
     ];
 
     /// Commands whose outcome (and so exit code) genuinely depends on
@@ -1621,7 +1647,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 37);
+        assert_eq!(expected.len(), 38);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

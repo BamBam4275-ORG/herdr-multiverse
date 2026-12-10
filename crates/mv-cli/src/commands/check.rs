@@ -283,6 +283,48 @@ fn with_onboarding_link(line: String, kind: NoteKind) -> String {
     format!("{line} \u{2014} see docs/ONBOARDING.md#{}", kind.anchor())
 }
 
+/// Operator decision 4 of the dispatch queue (card `20261208-b-b9ced6`):
+/// with `[queue] enabled`, queued work starts only when something runs
+/// `sweep` or `tasks --reconcile`, so a missing host sweep timer is worth a
+/// warning. Never installs anything, never changes the exit code.
+fn queue_timer_warning(config: &Config) -> Option<String> {
+    if !config.queue.enabled || sweep_timer_installed() {
+        return None;
+    }
+    Some(
+        "warning: the dispatch queue is enabled but the host sweep timer is not installed.\n  \
+         Queued dispatches start only while a Nexus or something else runs `multiverse sweep`.\n  \
+         Install the timer with `multiverse timer install`."
+            .to_string(),
+    )
+}
+
+/// Whether every file `multiverse timer install` writes for the sweep tick
+/// is present — the same test `timer status` reports as `installed`. A
+/// crontab entry (Linux without `systemd --user`) cannot be seen here and
+/// reads as not installed.
+fn sweep_timer_installed() -> bool {
+    let Some(home) = mv_config::load::resolve_home_dir() else {
+        return false;
+    };
+    if cfg!(target_os = "macos") {
+        return home
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", super::timer::LAUNCHD_LABEL))
+            .is_file();
+    }
+    let units = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("systemd/user");
+    ["service", "timer"].iter().all(|extension| {
+        units
+            .join(format!("{}.{extension}", super::timer::SYSTEMD_UNIT))
+            .is_file()
+    })
+}
+
 /// Cheap, read-only filesystem advisories (`cli.py:10689-10695,10766-10772`).
 fn project_advisories(name: &str, root: &Path) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1748,6 +1790,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         ));
     }
 
+    // A warning, never a failure: `unresolved` is untouched.
+    blocks.extend(queue_timer_warning(&config));
     if let Some(warning) = idle_sleep_warning() {
         blocks.push(with_onboarding_link(warning, NoteKind::IdleSleep));
     }

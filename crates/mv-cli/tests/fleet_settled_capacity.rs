@@ -116,7 +116,9 @@ fn workers_status_and_dispatch_agree_on_foreign_done_unrecorded_lanes() {
         // Restore the unrecorded history so dispatch must independently
         // establish room, rather than benefit from workers' write above.
         fs::write(&log_path, &log).unwrap();
-        let output = sandbox.dispatch("Inspect the project", &["--yes"]);
+        // `--no-queue`: the queue is on by default (card
+        // `20261208-b-b9ced6`); this test pins today's refusal at cap.
+        let output = sandbox.dispatch("Inspect the project", &["--yes", "--no-queue"]);
         if cap == 1 {
             // Plan-time `DispatchError::FleetCapExceeded` maps through
             // `to_engine_error` -> `EngineError::NeedsConfig` -> exit 3.
