@@ -1121,7 +1121,7 @@ impl LiveSource {
                         entry
                             .label
                             .clone()
-                            .filter(|label| label.starts_with("pool "))
+                            .filter(|label| super::accounts::claude_label_is_gateway_summary(label))
                     })
                     .flatten(),
                 ..Default::default()
@@ -6078,7 +6078,7 @@ vendor = "claude"
         let snapshot = fresh.account_snapshot(&account, None, "12:00", now);
         assert_eq!(
             snapshot.quota_windows,
-            vec!["pool 100% left · 2/2 with room · worst 72% used (43%/60% weekly)"]
+            vec!["pacing: 2/2 seats with room before reset · ~57% weekly left · worst 72% used (43%/60% weekly)"]
         );
         assert_eq!(snapshot.state, AccountState::Available);
         assert!(snapshot.quota_windows.iter().all(|line| !line
@@ -6097,7 +6097,7 @@ vendor = "claude"
         let snapshot = exhausted.account_snapshot(&account, None, "12:00", now);
         assert_eq!(
             snapshot.quota_windows,
-            vec!["pool 0% left · 0/2 with room · worst 100% used (62%/60% weekly)"]
+            vec!["pacing: 0/2 seats with room before reset · ~38% weekly left · worst 100% used (62%/60% weekly)"]
         );
         assert_eq!(snapshot.state, AccountState::Draining);
 
@@ -6191,7 +6191,7 @@ config_dir = {:?}
             source.account_snapshot(&source.config.accounts["gateway"], None, "12:00", now);
         assert_eq!(
             gateway.quota_windows,
-            vec!["pool 60% left · 3/5 with room · worst 95% used (57%/60% weekly)"]
+            vec!["pacing: 3/5 seats with room before reset · ~43% weekly left · worst 95% used (57%/60% weekly)"]
         );
         assert_eq!(gateway.state, AccountState::Available);
         let independent =

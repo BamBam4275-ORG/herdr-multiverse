@@ -206,7 +206,10 @@ pub fn seat_open_counts_from_payload(
 /// Role-aware sibling of [`live_open_count`]: one Herdr probe per call,
 /// split by [`seat_open_counts_from_payload`]. Herdr errors fail open to an
 /// unknown count, same as [`live_open_count`]. `seat show` reports
-/// [`SeatOpenCounts::workers`] (card `20261115-b-4ded07`).
+/// [`SeatOpenCounts::workers`] (card `20261115-b-4ded07`). This path stays
+/// one-shot (Python-parity `seat-show.json` scripts one `agent list`); a
+/// missing `agents` array stays unknown, never an empty roster. Dispatch
+/// and `accounts` retry through `mv_herdr::run::list_agents`.
 pub fn live_seat_open_counts(
     short: &str,
     nexus_agents: &HashSet<String>,
@@ -461,6 +464,87 @@ mod tests {
         let recorded = std::fs::read_to_string(&observed_socket).unwrap();
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines, vec![custom_socket_str.as_str(); 2]);
+    }
+
+    fn counting_fake_herdr(
+        dir: &std::path::Path,
+        first_body: &str,
+        later_body: &str,
+    ) -> std::path::PathBuf {
+        let counter = dir.join("count");
+        let script = dir.join("herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > '{counter}'\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                 {first_body}\n\
+                 else\n\
+                 {later_body}\n\
+                 fi\n",
+                counter = counter.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    /// `seat show` is Python-parity (`seat-show.json` scripts one
+    /// `agent list`). A failed listing stays unknown after that single
+    /// call; dispatch/`accounts` retry through `list_agents` instead.
+    #[test]
+    fn live_seat_open_counts_one_failed_agent_list_stays_unknown() {
+        let _lock = HERDR_BIN_PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(
+            dir.path(),
+            "exit 1",
+            r#"printf '%s' '{"result":{"agents":[{"name":"mv-builder-1-se"}]}}'"#,
+        );
+        let script_str = script.to_string_lossy().into_owned();
+        let _env_guard = EnvVarGuard::set(&[("HERDR_BIN_PATH", Some(&script_str))]);
+
+        let counts = live_seat_open_counts("se", &HashSet::new());
+        assert_eq!(counts, None);
+        let calls: u32 = std::fs::read_to_string(dir.path().join("count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn live_seat_open_counts_missing_agents_array_is_unknown_not_empty() {
+        let _lock = HERDR_BIN_PATH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(
+            dir.path(),
+            r#"printf '%s' '{"result":{}}'"#,
+            r#"printf '%s' '{"result":{"agents":[]}}'"#,
+        );
+        let script_str = script.to_string_lossy().into_owned();
+        let _env_guard = EnvVarGuard::set(&[("HERDR_BIN_PATH", Some(&script_str))]);
+
+        let counts = live_seat_open_counts("se", &HashSet::new());
+        assert_eq!(counts, None);
+        let calls: u32 = std::fs::read_to_string(dir.path().join("count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 1);
     }
 
     #[test]

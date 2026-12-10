@@ -793,23 +793,24 @@ fn project_roots(config: &Config) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Fail-open single-shot `herdr agent list` for [`LiveConfig::list`], using
-/// the same listing timeout and envelope check as
-/// [`seatstate::live_seat_open_counts`]. Returns `None` when Herdr is
-/// unreachable or reports an error so every capped seat resolves to unknown
-/// (never 0) without retrying per row.
-fn fetch_live_agent_list_payload() -> Option<serde_json::Value> {
-    let result = mv_engine::mv_herdr::run::run(
-        &mv_engine::mv_herdr::argv::agent_list(),
-        Some(std::time::Duration::from_secs_f64(
-            mv_engine::mv_herdr::argv::LISTING_TIMEOUT_SECONDS,
-        )),
-    )
-    .ok()?;
-    if !result.ok() {
-        return None;
+/// Fail-open `herdr agent list` for [`LiveConfig::list`], using the shared
+/// retried listing helper. Returns the payload when the last attempt
+/// produced a usable `agents` array, or the failure kind of that last
+/// attempt so every capped seat resolves to unknown (never 0) with the
+/// cause named. Card `20261209-b-648fa2`.
+fn fetch_live_agent_list_payload(
+) -> Result<serde_json::Value, mv_engine::mv_herdr::run::AgentListError> {
+    let result = mv_engine::mv_herdr::run::list_agents()?;
+    result
+        .payload
+        .ok_or(mv_engine::mv_herdr::run::AgentListError::Protocol)
+}
+
+fn herdr_unreachable_label(kind: Option<&mv_engine::mv_herdr::run::AgentListError>) -> String {
+    match kind {
+        Some(kind) => format!("Herdr unreachable: {kind}"),
+        None => "Herdr unreachable".to_owned(),
     }
-    result.payload
 }
 
 impl AccountsSource for LiveConfig {
@@ -877,11 +878,15 @@ impl AccountsSource for LiveConfig {
                 )
             })
             .collect();
-        let live_agent_payload = caps
+        let live_agent_listing = caps
             .values()
             .any(Option::is_some)
-            .then(fetch_live_agent_list_payload)
-            .flatten();
+            .then(fetch_live_agent_list_payload);
+        let listing_error = live_agent_listing
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .copied();
+        let live_agent_payload = live_agent_listing.and_then(Result::ok);
         let live_counts: BTreeMap<&str, Option<seatstate::SeatOpenCounts>> = accounts
             .iter()
             .filter_map(|account| {
@@ -900,7 +905,7 @@ impl AccountsSource for LiveConfig {
             let cap = caps.get(account.name.as_str()).copied().flatten();
             let counts = live_counts.get(account.name.as_str()).copied().flatten();
             let live_open_count = counts.map(|c| c.workers);
-            let state = account_state_with_gauge(
+            let mut state = account_state_with_gauge(
                 &self.config,
                 &self.state_dir,
                 seat_gauges.get(&account.name),
@@ -908,6 +913,13 @@ impl AccountsSource for LiveConfig {
                 live_open_count,
                 &selector::HttpLocalLivenessProbe,
             );
+            if live_open_count.is_none() {
+                if let Some(kind) = listing_error {
+                    if state == "open: unknown (Herdr unreachable)" {
+                        state = format!("open: unknown (Herdr unreachable: {kind})");
+                    }
+                }
+            }
             let marker = if account.config_dir.is_placeholder() {
                 "  ← placeholder"
             } else {
@@ -961,8 +973,9 @@ impl AccountsSource for LiveConfig {
                         lines.push(format!("{:<18} ⛁ open: {workers}/{cap}", ""))
                     }
                     None => lines.push(format!(
-                        "{:<18} ⛁ open: unknown (cap: {cap}; Herdr unreachable)",
-                        ""
+                        "{:<18} ⛁ open: unknown (cap: {cap}; {})",
+                        "",
+                        herdr_unreachable_label(listing_error.as_ref())
                     )),
                 }
             }
@@ -1004,7 +1017,7 @@ impl AccountsSource for LiveConfig {
                     .copied()
                     .flatten()
                     .map(|c| c.workers);
-                let sibling_state = account_state_with_gauge(
+                let mut sibling_state = account_state_with_gauge(
                     &self.config,
                     &self.state_dir,
                     seat_gauges.get(&sibling.name),
@@ -1012,6 +1025,13 @@ impl AccountsSource for LiveConfig {
                     sibling_live_open_count,
                     &selector::HttpLocalLivenessProbe,
                 );
+                if sibling_live_open_count.is_none() {
+                    if let Some(kind) = listing_error {
+                        if sibling_state == "open: unknown (Herdr unreachable)" {
+                            sibling_state = format!("open: unknown (Herdr unreachable: {kind})");
+                        }
+                    }
+                }
                 lines.push(format!(
                     "{:<18} ↳ same vendor ({}): {sibling_name} on {} — {sibling_state}",
                     "", account.vendor, sibling.pool
@@ -1581,6 +1601,7 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
 
     let mut worst: Option<(f64, f64, f64)> = None;
     let mut weekly_resets = Vec::new();
+    let mut weekly_used_values = Vec::with_capacity(per_account.len());
     let mut account_room_flags = Vec::with_capacity(per_account.len());
     for entry in per_account {
         let _ = entry.as_object()?;
@@ -1589,6 +1610,7 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
         if !(0.0..=1.0).contains(&weekly_used) || !(threshold > 0.0 && threshold <= 1.0) {
             return None;
         }
+        weekly_used_values.push(weekly_used);
         if let Some(five_hour) = entry.get("five_hour_used") {
             if !five_hour.is_null() {
                 let value = five_hour.as_f64()?;
@@ -1614,6 +1636,7 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
 
     let v1_meta = parse_claude_v1_metadata(&root, per_account, &account_room_flags);
 
+    let weekly_left_piece = gateway_weekly_left_piece(&weekly_used_values);
     let (percent_left, label) = match worst {
         Some((ratio, weekly_used, threshold)) => {
             let worst_used = (ratio * 100.0).clamp(0.0, 100.0).round();
@@ -1629,19 +1652,18 @@ fn parse_claude_seat_usage(text: &str) -> Option<GaugeEntry> {
             (
                 Some(left),
                 format!(
-                    "pool {}% left · {with_room}/{accounts} with room · worst {}% used ({used_pct}%/{threshold_pct}% weekly)",
-                    display_percent(left.round()),
+                    "pacing: {with_room}/{accounts} seats with room before reset{weekly_left_piece} · worst {}% used ({used_pct}%/{threshold_pct}% weekly)",
                     display_percent(worst_used),
                 ),
             )
         }
         None if exhausted && with_room == 0 => (
             Some(0.0),
-            format!("pool 0% left · {with_room}/{accounts} with room · weekly limit"),
+            format!("pacing: {with_room}/{accounts} seats with room · weekly limit"),
         ),
         None if state_rate_limited && v1_meta.rate_limited_until.is_some() => (
             None,
-            format!("{with_room}/{accounts} with room · rate limited"),
+            format!("pacing: {with_room}/{accounts} seats with room · rate limited"),
         ),
         None => return None,
     };
@@ -1674,6 +1696,34 @@ fn read_claude_seat_usage_raw(state_dir: &Path, configured: Option<&Path>) -> Op
     parse_claude_seat_usage(&text)
 }
 
+/// Mean of `(1 - weekly_used)` across counted seats, as ` · ~R% weekly left`.
+fn gateway_weekly_left_piece(weekly_used: &[f64]) -> String {
+    match mean_weekly_left_percent(weekly_used) {
+        Some(left) => format!(" · ~{left}% weekly left"),
+        None => String::new(),
+    }
+}
+
+fn mean_weekly_left_percent(weekly_used: &[f64]) -> Option<u64> {
+    if weekly_used.is_empty() {
+        return None;
+    }
+    let n = weekly_used.len() as f64;
+    let mean_left = weekly_used.iter().map(|used| 1.0 - *used).sum::<f64>() / n;
+    Some((mean_left * 100.0).clamp(0.0, 100.0).round() as u64)
+}
+
+/// Current (`pacing:`) and pre-wording (`pool …`) gateway summaries.
+pub(crate) fn claude_label_is_gateway_summary(label: &str) -> bool {
+    label.starts_with("pacing:") || label.starts_with("pool ")
+}
+
+fn claude_label_is_gateway_pool(label: &str) -> bool {
+    claude_label_is_gateway_summary(label)
+        || label.contains(" with room · ")
+        || label.contains(" seats with room")
+}
+
 /// Discard gateway gauges left on an independent subscription by older
 /// releases. The summary shape identifies both legacy and current pool
 /// readings; a newer gateway observation must not mask its own sidecar.
@@ -1682,7 +1732,7 @@ pub(crate) fn claude_gauge_matches_account(account: &Account, entry: &GaugeEntry
         || !entry
             .label
             .as_deref()
-            .is_some_and(|label| label.contains(" with room · "))
+            .is_some_and(claude_label_is_gateway_pool)
 }
 
 fn merge_claude_seat_gauge(
@@ -2071,7 +2121,7 @@ fn format_claude_usage_piece(gauge: &GaugeEntry) -> Option<String> {
     if let Some(summary) = gauge
         .label
         .as_deref()
-        .filter(|label| label.starts_with("pool "))
+        .filter(|label| claude_label_is_gateway_summary(label))
     {
         let mut piece = summary.to_owned();
         if let Some(resets) = gauge.resets_at.as_deref().and_then(format_resets_utc) {
@@ -2237,11 +2287,33 @@ fn draining_detail(
     .filter(|p| *p <= floor_percent);
     match (primary, secondary) {
         (None, None) => None,
-        (Some(primary), None) => Some(format!("{primary}% left (floor {floor_percent}%)")),
+        (Some(primary), None) => Some(gateway_or_percent_left_detail(
+            entry,
+            primary,
+            floor_percent,
+        )),
         (None, Some(secondary)) => Some(format!("{secondary}% left (floor {floor_percent}%)")),
         (Some(primary), Some(secondary)) => Some(format!(
             "{primary}% left · {secondary}% left (floor {floor_percent}%)"
         )),
+    }
+}
+
+/// Gateway pool gauges are a pacing verdict (`with_room / accounts`), not
+/// remaining quota. Other providers keep `{percent}% left (floor N%)`.
+fn gateway_or_percent_left_detail(entry: &GaugeEntry, percent: f64, floor_percent: f64) -> String {
+    if let Some(label) = entry
+        .label
+        .as_deref()
+        .filter(|label| label.starts_with("pacing:"))
+    {
+        let pacing = match label.split_once(" · ") {
+            Some((head, _)) => head,
+            None => label,
+        };
+        format!("{pacing} (floor {floor_percent}%)")
+    } else {
+        format!("{percent}% left (floor {floor_percent}%)")
     }
 }
 
@@ -2276,11 +2348,20 @@ fn quota_lines(entry: &GaugeEntry) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(percent) = entry.percent_left {
         let label = window_label(entry.window_minutes, entry.label.as_deref(), false);
-        let mut detail = format!("{}% left", display_percent(percent));
+        let gateway_summary = entry
+            .label
+            .as_deref()
+            .filter(|text| claude_label_is_gateway_summary(text));
+        let mut detail = match gateway_summary {
+            Some(summary) => summary.to_owned(),
+            None => format!("{}% left", display_percent(percent)),
+        };
         if let Some(resets) = entry.resets_at.as_deref().and_then(format_resets_utc) {
             detail.push_str(&format!(" · resets {resets}"));
         }
-        detail.push_str(&trailing_label(&label, entry.label.as_deref()));
+        if gateway_summary.is_none() {
+            detail.push_str(&trailing_label(&label, entry.label.as_deref()));
+        }
         lines.push(format!("{label}: {detail}"));
     }
     if let Some(percent) = entry.percent_left_secondary {
@@ -3998,6 +4079,20 @@ vendor = "claude"
         )
     }
 
+    fn gateway_pacing_label(
+        with_room: u64,
+        accounts: u64,
+        weekly_used: &[f64],
+        worst_used: &str,
+        used_pct: u64,
+        threshold_pct: u64,
+    ) -> String {
+        let weekly_left = mean_weekly_left_percent(weekly_used).unwrap();
+        format!(
+            "pacing: {with_room}/{accounts} seats with room before reset · ~{weekly_left}% weekly left · worst {worst_used}% used ({used_pct}%/{threshold_pct}% weekly)"
+        )
+    }
+
     /// Card `20261204-b-f8e69e`: Home's `seat-usage/claude.json` feeds
     /// `accounts`, `accounts usage` (text and `--json`), persists into
     /// `gauge-state.json` for selector pacing, and never leaks `source`.
@@ -4021,10 +4116,9 @@ vendor = "claude"
         );
         let live = claude_seat_usage_live_config(state.path(), Some(&payload));
 
-        let expected_label = "pool 100% left · 2/2 with room · worst 72% used (43%/60% weekly)";
+        let expected_label = gateway_pacing_label(2, 2, &[0.43, 0.20], "72", 43, 60);
         let expected_usage = format!("{expected_label} · resets {reset_early_short}");
-        let listing_piece =
-            format!("weekly: 100% left · resets {reset_early_short} · {expected_label}");
+        let listing_piece = format!("weekly: {expected_label} · resets {reset_early_short}");
 
         let listing = live.list().unwrap();
         let quota = listing
@@ -4112,7 +4206,7 @@ vendor = "claude"
         assert_eq!(row["gauge"]["percent_left"], 100);
         assert_eq!(
             row["gauge"]["label"],
-            "pool 100% left · 2/2 with room · worst 80% used (48%/60% weekly)"
+            gateway_pacing_label(2, 2, &[0.48, 0.50], "80", 48, 60)
         );
 
         // Exhausted seat with `with_room: 0` uses `next_capacity_at` fallback
@@ -4125,10 +4219,14 @@ vendor = "claude"
         let live = claude_seat_usage_live_config(exhausted_state.path(), Some(&exhausted));
         let listing = live.list().unwrap();
         assert!(
-            listing
-                .iter()
-                .any(|line| line.starts_with("claude-seat") && line.contains("DRAINING")),
-            "exhausted seat should read DRAINING without writing gauge-state.json: {listing:?}"
+            listing.iter().any(|line| line.starts_with("claude-seat")
+                && line
+                    .contains("DRAINING — pacing: 0/2 seats with room before reset (floor 10%)")),
+            "exhausted seat should read DRAINING as pacing, not remaining: {listing:?}"
+        );
+        assert!(
+            listing.iter().all(|line| !line.contains("0% left")),
+            "gateway listing must not print availability as remaining: {listing:?}"
         );
         assert!(
             !mv_state::gauge::store_path(exhausted_state.path()).exists(),
@@ -4141,7 +4239,7 @@ vendor = "claude"
         assert_eq!(row["gauge"]["resets_at"], next_cap);
         assert_eq!(
             row["gauge"]["label"],
-            "pool 0% left · 0/2 with room · worst 100% used (62%/60% weekly)"
+            gateway_pacing_label(0, 2, &[0.62], "100", 62, 60)
         );
 
         // Low pool availability (5/100 = 5% left <= 10% floor) drains the
@@ -4173,8 +4271,103 @@ vendor = "claude"
             );
             let gauge = parse_claude_seat_usage(&payload).unwrap();
             assert_eq!(gauge.percent_left, Some(expected));
-            assert!(gauge.label.unwrap().contains("worst 95% used"));
+            let label = gauge.label.unwrap();
+            assert!(label.contains("worst 95% used"), "{label}");
+            assert!(label.starts_with("pacing:"), "{label}");
+            assert!(!label.contains("0% left"), "{label}");
         }
+    }
+
+    /// Card `20261209-b-ea0246`: `percent_left` is the share of seats the
+    /// gateway says have room. Human text must name that as pacing, and
+    /// show mean weekly remaining separately.
+    #[test]
+    fn claude_gateway_pool_label_reads_as_pacing_not_remaining() {
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let checked = utc_minute_stamp(now - time::Duration::minutes(2));
+        let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(48));
+        let used = [0.40, 0.42, 0.44, 0.44];
+        let payload = format!(
+            r#"{{"seat":"claude","source":"https://internal.example.invalid/pacing","state":"available","accounts":4,"with_room":0,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.40,"threshold":0.6,"weekly_resets":"{reset}"}},{{"account":"account 2","weekly_used":0.42,"threshold":0.6,"weekly_resets":"{reset}"}},{{"account":"account 3","weekly_used":0.44,"threshold":0.6,"weekly_resets":"{reset}"}},{{"account":"account 4","weekly_used":0.44,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{checked}"}}"#
+        );
+        let live = claude_seat_usage_live_config(state.path(), Some(&payload));
+        let expected_label = gateway_pacing_label(0, 4, &used, "73", 44, 60);
+
+        let parsed = parse_claude_seat_usage(&payload).unwrap();
+        assert_eq!(parsed.percent_left, Some(0.0));
+        assert_eq!(mean_weekly_left_percent(&used), Some(58));
+        assert_eq!(parsed.label.as_deref(), Some(expected_label.as_str()));
+        assert!(
+            expected_label.contains("~58% weekly left"),
+            "{expected_label}"
+        );
+        assert!(!expected_label.contains("0% left"), "{expected_label}");
+
+        let listing = live.list().unwrap();
+        assert!(
+            listing.iter().any(|line| line.starts_with("claude-seat")
+                && line
+                    .contains("DRAINING — pacing: 0/4 seats with room before reset (floor 10%)")),
+            "gateway DRAINING must read as pacing: {listing:?}"
+        );
+        assert!(
+            listing.iter().all(|line| !line.contains("0% left")),
+            "gateway listing must not print availability as remaining: {listing:?}"
+        );
+        let quota = listing
+            .iter()
+            .find(|line| line.contains("⛁ quota:"))
+            .cloned()
+            .expect("quota line");
+        assert!(quota.contains(&expected_label), "{listing:?}");
+        assert!(quota.contains("weekly: pacing:"), "{quota}");
+        assert!(!quota.contains("0% left"), "{quota}");
+
+        let json_lines = live.usage(None, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_lines[0]).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["gauge"]["percent_left"], 0);
+        assert_eq!(row["gauge"]["label"], expected_label);
+
+        let exhausted = parse_claude_seat_usage(
+            r#"{"seat":"claude","state":"exhausted","accounts":4,"with_room":0,"observed_at":"2026-12-05T12:00:00Z","per_account":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(exhausted.percent_left, Some(0.0));
+        assert_eq!(
+            exhausted.label.as_deref(),
+            Some("pacing: 0/4 seats with room · weekly limit")
+        );
+
+        let rate_limited = parse_claude_seat_usage(
+            r#"{"seat":"claude","state":"rate_limited","accounts":4,"with_room":0,"observed_at":"2026-12-05T12:00:00Z","rate_limited_until":"2026-12-05T13:00:00Z","per_account":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(rate_limited.percent_left, None);
+        assert_eq!(
+            rate_limited.label.as_deref(),
+            Some("pacing: 0/4 seats with room · rate limited")
+        );
+    }
+
+    #[test]
+    fn gateway_pool_label_parsers_keep_legacy_and_pacing_forms() {
+        assert!(claude_label_is_gateway_summary(
+            "pool 0% left · 0/5 with room · worst 73% used (44%/60% weekly)"
+        ));
+        assert!(claude_label_is_gateway_summary(
+            "pacing: 0/4 seats with room before reset · ~58% weekly left · worst 73% used (44%/60% weekly)"
+        ));
+        assert!(claude_label_is_gateway_pool(
+            "3/5 with room · 57%/60% weekly"
+        ));
+        assert!(claude_label_is_gateway_pool(
+            "pacing: 0/4 seats with room · rate limited"
+        ));
+        assert!(!claude_label_is_gateway_summary("session"));
+        assert!(!claude_label_is_gateway_pool("session"));
+        assert!(!claude_label_is_gateway_pool("weekly limit"));
     }
 
     #[test]
@@ -4260,7 +4453,7 @@ vendor = "claude"
         assert_eq!(row["gauge"]["percent_left"], 100);
         assert_eq!(
             row["gauge"]["label"],
-            "pool 100% left · 1/1 with room · worst 98% used (59%/60% weekly)"
+            gateway_pacing_label(1, 1, &[0.59], "98", 59, 60)
         );
         assert_eq!(row["gauge"]["stale"], true);
 
@@ -5172,6 +5365,51 @@ short = "cb"
             }),
             vec!["5h: 42% left · session limit".to_owned()]
         );
+        let gateway_label = "pacing: 0/4 seats with room before reset · ~58% weekly left · worst 73% used (44%/60% weekly)";
+        assert_eq!(
+            quota_lines(&GaugeEntry {
+                percent_left: Some(0.0),
+                window_minutes: Some(10_080),
+                label: Some(gateway_label.into()),
+                resets_at: Some("2026-12-12T14:00:00Z".into()),
+                ..Default::default()
+            }),
+            vec![format!(
+                "weekly: {gateway_label} · resets 2026-12-12T14:00Z"
+            )]
+        );
+    }
+
+    #[test]
+    fn gateway_draining_detail_reads_as_pacing_not_remaining() {
+        let now = time::macros::datetime!(2026-12-09 22:00:00 UTC);
+        let entry = GaugeEntry {
+            percent_left: Some(0.0),
+            label: Some(
+                "pacing: 0/4 seats with room before reset · ~58% weekly left · worst 73% used (44%/60% weekly)"
+                    .into(),
+            ),
+            observed_at: Some("2026-12-09T21:50:00Z".into()),
+            resets_at: Some("2026-12-12T14:00:00Z".into()),
+            window_minutes: Some(10_080),
+            ..Default::default()
+        };
+        assert_eq!(
+            draining_detail(Some(&entry), 5.0, now, None),
+            Some("pacing: 0/4 seats with room before reset (floor 5%)".to_owned())
+        );
+        let grok = GaugeEntry {
+            percent_left: Some(1.0),
+            label: Some("weekly limit".into()),
+            observed_at: Some("2026-12-09T21:50:00Z".into()),
+            resets_at: Some("2026-12-13T22:03:00Z".into()),
+            window_minutes: Some(10_080),
+            ..Default::default()
+        };
+        assert_eq!(
+            draining_detail(Some(&grok), 10.0, now, None),
+            Some("1% left (floor 10%)".to_owned())
+        );
     }
 
     #[test]
@@ -5313,7 +5551,7 @@ short = "cb"
         let lines = live.list().unwrap();
         assert!(lines
             .iter()
-            .any(|l| l.trim_start() == "⛁ open: unknown (cap: 2; Herdr unreachable)"));
+            .any(|l| l.trim_start() == "⛁ open: unknown (cap: 2; Herdr unreachable: spawn error)"));
     }
 
     /// Card `20261105-fixer-9d070c`: before this task, `account_state` had
@@ -5695,12 +5933,12 @@ short = "c4"
             assert!(
                 lines.iter().any(|l| l.starts_with(seat)
                     && l.contains(pool)
-                    && l.contains("open: unknown (Herdr unreachable)")),
+                    && l.contains("open: unknown (Herdr unreachable: non-zero exit)")),
                 "main row for {seat} must report unknown: {lines:#?}"
             );
             assert!(
                 lines.iter().any(|l| l.trim_start()
-                    == format!("⛁ open: unknown (cap: {cap}; Herdr unreachable)")),
+                    == format!("⛁ open: unknown (cap: {cap}; Herdr unreachable: non-zero exit)")),
                 "open line for {seat} must report unknown with cap {cap}: {lines:#?}"
             );
         }
@@ -5709,7 +5947,7 @@ short = "c4"
                 .iter()
                 .filter(|l| {
                     l.contains("↳ same vendor (codex):")
-                        && l.ends_with("— open: unknown (Herdr unreachable)")
+                        && l.ends_with("— open: unknown (Herdr unreachable: non-zero exit)")
                 })
                 .count(),
             12,
@@ -5725,8 +5963,89 @@ short = "c4"
         let log = std::fs::read_to_string(marker.path()).unwrap();
         assert_eq!(
             log.lines().filter(|l| *l == "agent list").count(),
-            1,
-            "unreachable Herdr must be probed only once across 4 capped same-vendor seats: {log:?}"
+            2,
+            "unreachable Herdr is retried once (two attempts) across 4 capped same-vendor seats: {log:?}"
+        );
+    }
+
+    fn counting_fake_herdr(dir: &Path, first_body: &str, later_body: &str) -> PathBuf {
+        let counter = dir.join("agent-list-count");
+        let script = dir.join("fake-herdr.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > '{counter}'\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                 {first_body}\n\
+                 else\n\
+                 {later_body}\n\
+                 fi\n",
+                counter = counter.display(),
+            ),
+        )
+        .unwrap();
+        chmod_script(&script);
+        script
+    }
+
+    /// Card `20261209-b-648fa2`: one transient non-zero `agent list` is
+    /// retried; the listing then shows the live count, not unknown.
+    #[test]
+    fn listing_recovers_counts_after_one_failed_agent_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(
+            dir.path(),
+            "exit 1",
+            r#"printf '%s' '{"result":{"agents":[{"pane_id":"w1:p1","agent_status":"working","name":"mv-builder-1-ca"}]}}'"#,
+        );
+        let _guard = HerdrEnvGuard::set(&script);
+        let live = two_codex_pools_live_config(dir.path());
+        seatstate::set_cap(dir.path(), "codex-a", Some(2)).unwrap();
+
+        let lines = live.list().unwrap();
+        assert!(
+            lines.iter().any(|l| l.trim_start() == "⛁ open: 1/2"),
+            "retry success must show the live count: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("Herdr unreachable")),
+            "retry success must not name a listing failure: {lines:#?}"
+        );
+        let calls: u32 = std::fs::read_to_string(dir.path().join("agent-list-count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    /// Card `20261209-b-648fa2`: both attempts failing names the last
+    /// kind on the unknown line.
+    #[test]
+    fn listing_names_nonzero_exit_when_both_agent_list_attempts_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(dir.path(), "exit 1", "exit 1");
+        let _guard = HerdrEnvGuard::set(&script);
+        let live = two_codex_pools_live_config(dir.path());
+        seatstate::set_cap(dir.path(), "codex-a", Some(2)).unwrap();
+
+        let lines = live.list().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.trim_start()
+                    == "⛁ open: unknown (cap: 2; Herdr unreachable: non-zero exit)"),
+            "both failures must name the kind: {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("open: unknown (Herdr unreachable: non-zero exit)")),
+            "STATE column must name the kind: {lines:#?}"
         );
     }
 

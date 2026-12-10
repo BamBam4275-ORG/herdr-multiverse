@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::argv::{HerdrCommand, DEFAULT_TIMEOUT_SECONDS, MAX_OUTPUT_BYTES, MAX_PANE_READ_BYTES};
+use crate::argv::{
+    agent_list, HerdrCommand, DEFAULT_TIMEOUT_SECONDS, LISTING_TIMEOUT_SECONDS, MAX_OUTPUT_BYTES,
+    MAX_PANE_READ_BYTES,
+};
 use crate::envelope::{try_json_object, CommandResult, EXIT_OK};
 use crate::error::HerdrError;
 
@@ -425,6 +428,123 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
         payload,
         protocol_error,
     })
+}
+
+/// Why a live `herdr agent list` could not be used, after at most one retry.
+///
+/// `Display` is the `<kind>` inserted after `Herdr unreachable` on accounts
+/// and dispatch. Card `20261209-b-648fa2`: the caller sees the kind of the
+/// last attempt, never the first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AgentListError {
+    /// The subprocess did not return within [`LISTING_TIMEOUT_SECONDS`]
+    /// (or the override passed to [`list_agents_with`]).
+    Timeout { timeout_secs: f64 },
+    /// Herdr ran and exited non-zero (socket down, CLI error, …).
+    NonZeroExit,
+    /// Zero-exit reply that was not a JSON object with a `result` object,
+    /// or a typed envelope/output error from [`run`].
+    Protocol,
+    /// The binary could not be spawned: missing, not executable, a
+    /// transient host-resource shortage, or the real-herdr fallback
+    /// forbidden in tests.
+    Spawn,
+    /// A valid envelope whose `result.agents` was missing or not an array.
+    /// An empty array is a real roster, not this error.
+    MissingAgents,
+}
+
+impl std::fmt::Display for AgentListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { timeout_secs } => {
+                write!(f, "timeout after {timeout_secs}s")
+            }
+            Self::NonZeroExit => f.write_str("non-zero exit"),
+            Self::Protocol => f.write_str("protocol error"),
+            Self::Spawn => f.write_str("spawn error"),
+            Self::MissingAgents => f.write_str("missing agents array"),
+        }
+    }
+}
+
+/// Backoff between the first failed `agent list` and the single retry.
+const LISTING_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+/// One `herdr agent list` with [`LISTING_TIMEOUT_SECONDS`], retried once
+/// after `LISTING_RETRY_BACKOFF` (250 ms) if the first attempt is unusable.
+///
+/// `accounts` and per-seat open counts use this so a single transient
+/// failure does not paint every seat unreachable. Admission under the
+/// fleet lock must not: use [`list_agents_fresh`].
+pub fn list_agents() -> Result<CommandResult, AgentListError> {
+    list_agents_with(
+        Duration::from_secs_f64(LISTING_TIMEOUT_SECONDS),
+        LISTING_RETRY_BACKOFF,
+    )
+}
+
+/// One `herdr agent list` with [`LISTING_TIMEOUT_SECONDS`] and no retry.
+///
+/// [`list_agents`] retries a transient failure after a short backoff so
+/// `accounts` and per-seat counts can recover. Admission under the fleet
+/// lock must not: a failed first attempt fails closed (every recorded
+/// task stays occupied), and a retry that then succeeds can return a
+/// roster that omits a pane another drain just created.
+pub fn list_agents_fresh() -> Result<CommandResult, AgentListError> {
+    list_agents_once(Duration::from_secs_f64(LISTING_TIMEOUT_SECONDS))
+}
+
+/// [`list_agents`] with an explicit timeout and retry backoff so tests can
+/// cover a timeout without waiting out the production 10s bound.
+pub fn list_agents_with(
+    timeout: Duration,
+    backoff: Duration,
+) -> Result<CommandResult, AgentListError> {
+    match list_agents_once(timeout) {
+        Ok(result) => Ok(result),
+        Err(_) => {
+            thread::sleep(backoff);
+            list_agents_once(timeout)
+        }
+    }
+}
+
+fn list_agents_once(timeout: Duration) -> Result<CommandResult, AgentListError> {
+    match run(&agent_list(), Some(timeout)) {
+        Err(HerdrError::Timeout { timeout_secs, .. }) => {
+            Err(AgentListError::Timeout { timeout_secs })
+        }
+        Err(
+            HerdrError::MissingBinary { .. }
+            | HerdrError::SpawnFailed { .. }
+            | HerdrError::RealHerdrForbidden { .. },
+        ) => Err(AgentListError::Spawn),
+        Err(HerdrError::MalformedEnvelope { .. } | HerdrError::OutputTooLarge { .. }) => {
+            Err(AgentListError::Protocol)
+        }
+        Ok(result) => classify_agent_list_result(result),
+    }
+}
+
+fn classify_agent_list_result(result: CommandResult) -> Result<CommandResult, AgentListError> {
+    if result.protocol_error.is_some() {
+        return Err(AgentListError::Protocol);
+    }
+    if result.returncode != EXIT_OK {
+        return Err(AgentListError::NonZeroExit);
+    }
+    let has_agents = result
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("result"))
+        .and_then(|value| value.get("agents"))
+        .and_then(Value::as_array)
+        .is_some();
+    if !has_agents {
+        return Err(AgentListError::MissingAgents);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1325,5 +1445,220 @@ mod tests {
             unset_result.payload.as_ref().unwrap()["result"]["socket"],
             ""
         );
+    }
+
+    fn list_agents_backoff() -> Duration {
+        Duration::from_millis(5)
+    }
+
+    fn fake_herdr_counting(
+        dir: &std::path::Path,
+        first_body: &str,
+        later_body: &str,
+    ) -> std::path::PathBuf {
+        let counter = dir.join("count");
+        let script = dir.join("herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > '{counter}'\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                 {first_body}\n\
+                 else\n\
+                 {later_body}\n\
+                 fi\n",
+                counter = counter.display(),
+            ),
+        )
+        .unwrap();
+        make_executable(&script);
+        script
+    }
+
+    fn counted_calls(dir: &std::path::Path) -> u32 {
+        std::fs::read_to_string(dir.join("count"))
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    /// Card `20261209-b-648fa2`: a single transient non-zero exit is retried
+    /// once; the second attempt's roster is what the caller sees.
+    #[test]
+    fn list_agents_retries_once_after_a_nonzero_exit_and_returns_the_roster() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-herdr-list-retry-ok-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = fake_herdr_counting(
+            &dir,
+            "exit 1",
+            r#"printf '%s' '{"result":{"agents":[{"name":"lane-1-se"}]}}'"#,
+        );
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
+        let calls = counted_calls(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(result.ok());
+        assert_eq!(
+            result.payload.as_ref().unwrap()["result"]["agents"][0]["name"],
+            "lane-1-se"
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn list_agents_two_nonzero_exits_name_the_last_kind() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-herdr-list-retry-fail-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = fake_herdr_counting(&dir, "exit 1", "exit 1");
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
+        let calls = counted_calls(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(error, AgentListError::NonZeroExit);
+        assert_eq!(error.to_string(), "non-zero exit");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn list_agents_missing_agents_array_on_both_attempts_is_missing_agents() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-herdr-list-missing-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = fake_herdr_counting(
+            &dir,
+            r#"printf '%s' '{"result":{}}'"#,
+            r#"printf '%s' '{"result":{}}'"#,
+        );
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
+        let calls = counted_calls(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(error, AgentListError::MissingAgents);
+        assert_eq!(error.to_string(), "missing agents array");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn list_agents_empty_agents_array_is_a_real_roster_not_a_failure() {
+        let script = fake_herdr_script(r#"printf '%s' '{"result":{"agents":[]}}'"#);
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
+        std::fs::remove_file(&script).ok();
+
+        assert!(result.ok());
+        assert_eq!(
+            result.payload.as_ref().unwrap()["result"]["agents"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn list_agents_protocol_error_kind_is_named() {
+        let script = fake_herdr_script("printf 'not json'");
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
+        std::fs::remove_file(&script).ok();
+
+        assert_eq!(error, AgentListError::Protocol);
+        assert_eq!(error.to_string(), "protocol error");
+    }
+
+    #[test]
+    fn list_agents_spawn_error_kind_is_named() {
+        let _guard = HerdrBinPathGuard::set("/nonexistent/mv-herdr-list-agents-missing");
+
+        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
+        assert_eq!(error, AgentListError::Spawn);
+        assert_eq!(error.to_string(), "spawn error");
+    }
+
+    /// Short timeout override: a hung listing is classified as timeout
+    /// without waiting out the production 10s bound.
+    #[test]
+    fn list_agents_timeout_kind_uses_the_override() {
+        let script = fake_herdr_script("sleep 2");
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        let timeout = Duration::from_millis(50);
+
+        let error = list_agents_with(timeout, list_agents_backoff()).unwrap_err();
+        std::fs::remove_file(&script).ok();
+
+        match error {
+            AgentListError::Timeout { timeout_secs } => {
+                assert!((timeout_secs - timeout.as_secs_f64()).abs() < 1e-9);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert!(error.to_string().starts_with("timeout after "), "{}", error);
+        assert!(error.to_string().ends_with('s'), "{}", error);
+    }
+
+    #[test]
+    fn list_agents_success_on_the_first_attempt_does_not_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-herdr-list-once-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script =
+            fake_herdr_counting(&dir, r#"printf '%s' '{"result":{"agents":[]}}'"#, "exit 1");
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
+        let calls = counted_calls(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(result.ok());
+        assert_eq!(calls, 1);
+    }
+
+    /// Admission's fresh listing must not retry: a failed first attempt
+    /// is the answer, even when a second attempt would return a roster.
+    #[test]
+    fn list_agents_fresh_does_not_retry_a_nonzero_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-herdr-list-fresh-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script =
+            fake_herdr_counting(&dir, "exit 1", r#"printf '%s' '{"result":{"agents":[]}}'"#);
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let error = list_agents_fresh().unwrap_err();
+        let calls = counted_calls(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(error, AgentListError::NonZeroExit);
+        assert_eq!(calls, 1);
     }
 }

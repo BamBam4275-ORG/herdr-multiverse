@@ -1232,11 +1232,11 @@ fn wait_for_seat_on_a_seat_that_stays_full_refuses_saying_how_long_it_waited() {
 }
 
 /// A `HERDR_BIN_PATH` wrapper around the sandbox's fake-herdr whose first
-/// `agent list` made while `dispatch.lock` is held — admission's own
-/// seat-cap recheck, under `--no-reconcile` — fails, so admission reads
-/// the selected capped seat's count as unknown while every unlocked
-/// read, selection's included, still sees it free. Every other call runs
-/// the real fake-herdr unchanged.
+/// two `agent list` calls made while `dispatch.lock` is held — admission's
+/// own seat-cap recheck plus its one retry, under `--no-reconcile` — fail,
+/// so admission reads the selected capped seat's count as unknown while
+/// every unlocked read, selection's included, still sees it free. Every
+/// other call runs the real fake-herdr unchanged.
 fn herdr_unreadable_at_first_admission(sandbox: &Sandbox) -> PathBuf {
     let real = sandbox
         .command("true")
@@ -1250,11 +1250,16 @@ fn herdr_unreadable_at_first_admission(sandbox: &Sandbox) -> PathBuf {
         &script,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = agent ] && [ \"$2\" = list ] && [ ! -f '{failed}' ] && [ -f '{lock}' ] \\\n\
+             if [ \"$1\" = agent ] && [ \"$2\" = list ] && [ -f '{lock}' ] \\\n\
                 && ! python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], \"a\"), fcntl.LOCK_EX | fcntl.LOCK_NB)' '{lock}' 2>/dev/null; then\n\
-               : > '{failed}'\n\
-               echo 'herdr: socket unavailable' >&2\n\
-               exit 1\n\
+               n=0\n\
+               [ -f '{failed}' ] && n=$(cat '{failed}')\n\
+               n=$((n + 1))\n\
+               printf '%s\\n' \"$n\" > '{failed}'\n\
+               if [ \"$n\" -le 2 ]; then\n\
+                 echo 'herdr: socket unavailable' >&2\n\
+                 exit 1\n\
+               fi\n\
              fi\n\
              exec '{real}' \"$@\"\n",
             lock = sandbox.root.join("runtime/dispatch.lock").display(),
@@ -1306,7 +1311,8 @@ fn an_unreadable_seat_count_at_admission_warns_and_keeps_the_selected_seat() {
     assert!(text.contains("Dispatched scout on test-seat"), "{text}");
     let diagnostic = stderr(&output);
     assert!(
-        diagnostic.contains("warning: open-agent count unreadable"),
+        diagnostic
+            .contains("warning: open-agent count unreadable (Herdr unreachable: non-zero exit)"),
         "{diagnostic}"
     );
     let log = fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap();

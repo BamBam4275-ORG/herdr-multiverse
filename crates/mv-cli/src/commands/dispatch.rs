@@ -99,6 +99,7 @@ use mv_engine::limits;
 use mv_engine::mv_herdr::{
     argv,
     envelope::{AgentState, CommandResult},
+    run::AgentListError,
 };
 use mv_engine::runner::{self, DispatchStore, Herdr as _, PreparedLaunch, RunnerError};
 use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
@@ -1791,20 +1792,28 @@ fn is_task_pane_still_open(
 /// `capacity_source` does, rather than keeping a second copy of this call
 /// (card `20261117-b-f2b742`).
 pub(super) fn live_agent_statuses() -> Option<HashMap<String, String>> {
-    checked_agent_statuses(&live_agent_listing()?)
+    let result = live_agent_listing().ok()?;
+    checked_agent_statuses(&result)
 }
 
-/// One live `agent list` reply, or `None` when Herdr could not be asked
-/// (spawn failure or a non-`ok` reply) — the single round trip
-/// [`live_agent_statuses`] and [`live_open_counts`] each fold, and that
-/// `RealDispatchStore::recheck_admission` folds both ways from one call so
-/// its fleet count and its seat-cap probe read the same moment.
-fn live_agent_listing() -> Option<CommandResult> {
-    let mut herdr = runner::ProcessHerdr;
-    let result = herdr
-        .call(&argv::agent_list(), Duration::from_secs(10))
-        .ok()?;
-    result.ok().then_some(result)
+/// One live `agent list` reply, or the last-attempt failure kind when
+/// Herdr could not be asked or its reply had no usable `agents` array —
+/// the single round trip [`live_agent_statuses`] and [`live_open_counts`]
+/// each fold. Card `20261209-b-648fa2`: one retry, then the kind of the
+/// last attempt. [`RealDispatchStore::recheck_admission`] uses
+/// [`live_agent_listing_fresh`] instead, so a failure under the fleet lock
+/// fails closed rather than retrying into a later roster.
+fn live_agent_listing() -> Result<CommandResult, AgentListError> {
+    mv_engine::mv_herdr::run::list_agents()
+}
+
+/// One `agent list` with no retry. [`RealDispatchStore::recheck_admission`]
+/// asks this under the fleet lock so a transient failure fails closed
+/// (every recorded task stays occupied) instead of sleeping on the lock
+/// and retrying into a roster that may omit a pane another drain just
+/// created.
+fn live_agent_listing_fresh() -> Result<CommandResult, AgentListError> {
+    mv_engine::mv_herdr::run::list_agents_fresh()
 }
 
 /// `result`'s agent-status map, or `None` when `result.agents` is missing
@@ -2057,21 +2066,30 @@ fn grace_open_counts(
 /// is folded in here so every caller sees the post-start grace window
 /// without having to ask for it separately.
 fn live_open_counts(config: &Config) -> Option<HashMap<String, u32>> {
-    let counts = live_agent_listing().and_then(|result| {
-        checked_agent_statuses(&result)?;
-        Some(open_counts_from_listing(config, &result))
-    });
-    if counts.is_none() {
-        warn_unknown_seat_count();
+    match live_agent_listing() {
+        Ok(result) => {
+            checked_agent_statuses(&result).map(|_| open_counts_from_listing(config, &result))
+        }
+        Err(kind) => {
+            warn_unknown_seat_count(Some(kind));
+            None
+        }
     }
-    counts
 }
 
-fn warn_unknown_seat_count() {
-    eprintln!(
-        "warning: open-agent count unreadable (Herdr unreachable); \
+fn unknown_seat_count_warning(kind: Option<AgentListError>) -> String {
+    let unreachable = match kind {
+        Some(kind) => format!("Herdr unreachable: {kind}"),
+        None => "Herdr unreachable".to_owned(),
+    };
+    format!(
+        "warning: open-agent count unreadable ({unreachable}); \
          per-seat caps unchecked, fleet-wide max_concurrent still enforced"
-    );
+    )
+}
+
+fn warn_unknown_seat_count(kind: Option<AgentListError>) {
+    eprintln!("{}", unknown_seat_count_warning(kind));
 }
 
 /// [`live_open_counts`]'s fold of an already-fetched `agent list` reply.
@@ -2320,6 +2338,27 @@ fn model_for_account(
     )))
 }
 
+/// Busy/quota skip kinds that clear without a chain or account-config
+/// change: an open-agent cap, a quota hard ceiling or fleet floor
+/// (`Draining`, which also covers a pacing rate-limit skip), or a
+/// reviewer low-quota skip.
+///
+/// `Cause::Unavailable` is not in this set even though an open breaker
+/// uses that kind: the same kind also covers `available = false`,
+/// lent-off, and a failed liveness probe. Treating the whole kind as
+/// transient would rewrite Python-parity chain-exhausted refusals whose
+/// seats were marked unavailable in config
+/// (`dispatch-chain-exhausted`, `dispatch-degrade-once-budget`).
+fn chain_exhausted_skips_are_transient(skipped: &[selector::Skip]) -> bool {
+    !skipped.is_empty()
+        && skipped.iter().all(|s| {
+            matches!(
+                s.cause,
+                selector::Cause::AtCapacity | selector::Cause::Draining | selector::Cause::LowQuota
+            )
+        })
+}
+
 fn render_chain_exhausted(
     err: &selector::ChainExhaustedError,
     role_display: &str,
@@ -2334,6 +2373,21 @@ fn render_chain_exhausted(
     let mut message = format!(
         "\nevery account in the {role_display} chain for '{project}' is unavailable:\n{bullets}"
     );
+    // When every skip is a typed busy/quota cause, the chain is fine and
+    // the seats will free; say so after the bullets and before the
+    // existing "route by path" sentence. Any configuration skip keeps
+    // today's text, byte for byte.
+    //
+    // The fleet dispatch queue does not park chain-exhausted refusals
+    // (`queue::is_capacity_refusal`), so this path still reaches the
+    // operator with `[queue] enabled`; the hint therefore does not name
+    // the queue as an option.
+    if chain_exhausted_skips_are_transient(&err.skipped) {
+        message.push('\n');
+        message.push_str(
+            "Every seat in the chain is busy or out of quota, not misconfigured: retry later, or add --wait-for-seat.",
+        );
+    }
     if err.policy == Some(selector::FallbackPolicy::DegradeOnce) {
         message.push_str(&format!(
             "\n\n{role_display}'s fallback policy is degrade_once, which accepts only one \
@@ -4893,7 +4947,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             return Some("fleet halted".to_string());
         }
         live_agent_listing()
-            .is_none()
+            .is_err()
             .then(|| "herdr unreachable".to_string())
     }
 
@@ -6690,9 +6744,11 @@ impl DispatchStore for RealDispatchStore {
         // `capacity_source` and `workers N/CAP` use, asked fresh under the
         // fleet lock — never a conservative pass that skips the listing
         // when it happens not to refuse. One `agent list` serves both this
-        // count and the seat-cap probe below.
-        let listing = live_agent_listing();
-        let live_statuses = listing.as_ref().and_then(checked_agent_statuses);
+        // count and the seat-cap probe below. A single attempt: retrying
+        // here sleeps on `dispatch.lock` and can succeed with a roster that
+        // omits a pane another drain just created.
+        let listing = live_agent_listing_fresh();
+        let live_statuses = listing.as_ref().ok().and_then(checked_agent_statuses);
         let grant_state = match mv_state::grant_store::load(&self.config_dir) {
             Ok(state) => state,
             Err(err) => {
@@ -6798,6 +6854,7 @@ impl DispatchStore for RealDispatchStore {
         let quota = dispatch_quota_snapshot(&self.config, &self.config_dir);
         let live_counts = listing
             .as_ref()
+            .ok()
             .filter(|_| live_statuses.is_some())
             .map(|result| open_counts_from_listing(&self.config, result));
         let mut seat = seat_from_account(
@@ -6901,7 +6958,7 @@ impl DispatchStore for RealDispatchStore {
             )));
         }
         if cap.is_some() && open_now.is_none() {
-            warn_unknown_seat_count();
+            warn_unknown_seat_count(listing.as_ref().err().copied());
         }
         self.admitted_grant_id = match grant_decision {
             engine_dispatch::GrantCapacityDecision::Granted { grant_id, .. } => Some(grant_id),
@@ -9985,6 +10042,202 @@ review_scope = "repo"
         assert_eq!(
             fleet_open, 1,
             "a failed live listing must count an unrecorded task conservatively, not free its slot"
+        );
+    }
+
+    fn counting_fake_herdr(dir: &Path, first_body: &str, later_body: &str) -> PathBuf {
+        let counter = dir.join("count");
+        let script = dir.join("fake-herdr.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > '{counter}'\n\
+                 if [ \"$n\" -eq 1 ]; then\n\
+                 {first_body}\n\
+                 else\n\
+                 {later_body}\n\
+                 fi\n",
+                counter = counter.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    fn listing_config(dir: &Path) -> Config {
+        let root = dir.join("here");
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-dddddd\tproject=here\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\tagent=here-buil-st\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n[projects.here]\npath = \"{}\"\n",
+            root.display()
+        );
+        load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+    }
+
+    /// Card `20261209-b-648fa2`: one transient non-zero `agent list` is
+    /// retried; per-seat counts come back and the unreachable warning is
+    /// not the success path.
+    #[test]
+    fn live_open_counts_recovers_after_one_failed_agent_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(
+            dir.path(),
+            "exit 1",
+            r#"printf '%s' '{"result":{"agents":[{"name":"here-buil-st","agent_status":"working"}]}}'"#,
+        );
+        let _guard = HerdrEnvGuard::set(&script);
+        let config = listing_config(dir.path());
+
+        let counts = live_open_counts(&config);
+        assert!(
+            counts.is_some(),
+            "retry success must yield counts, not unknown"
+        );
+        let calls: u32 = std::fs::read_to_string(dir.path().join("count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn live_open_counts_names_nonzero_exit_when_both_attempts_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(dir.path(), "exit 1", "exit 1");
+        let _guard = HerdrEnvGuard::set(&script);
+        let config = listing_config(dir.path());
+
+        assert!(live_open_counts(&config).is_none());
+        assert_eq!(
+            unknown_seat_count_warning(Some(AgentListError::NonZeroExit)),
+            "warning: open-agent count unreadable (Herdr unreachable: non-zero exit); \
+             per-seat caps unchecked, fleet-wide max_concurrent still enforced"
+        );
+        let calls: u32 = std::fs::read_to_string(dir.path().join("count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    /// A missing `agents` array on both attempts is a listing failure, not
+    /// an empty roster: the fleet count stays conservative.
+    #[test]
+    fn missing_agents_array_on_both_attempts_fails_closed_for_the_fleet_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(
+            dir.path(),
+            r#"printf '%s' '{"result":{}}'"#,
+            r#"printf '%s' '{"result":{}}'"#,
+        );
+        let _guard = HerdrEnvGuard::set(&script);
+        let config = listing_config(dir.path());
+
+        let listing = live_agent_listing();
+        assert_eq!(
+            listing.as_ref().err().copied(),
+            Some(AgentListError::MissingAgents)
+        );
+        let live_statuses = listing.ok().as_ref().and_then(checked_agent_statuses);
+        assert!(live_statuses.is_none());
+        let (fleet_open, _) = fleet_open_counts(&config, "here", live_statuses.as_ref());
+        assert_eq!(
+            fleet_open, 1,
+            "a missing agents array must not free the unrecorded task's slot"
+        );
+    }
+
+    /// Admission under the fleet lock must not retry `agent list`. A failed
+    /// first attempt fails closed (the 2020 unrecorded task still occupies
+    /// the only slot). A retry that then saw an empty roster would free
+    /// that slot and admit — the concurrent-drain race on card
+    /// `20261209-b-648fa2`.
+    #[test]
+    fn recheck_admission_does_not_retry_agent_list_under_the_fleet_lock() {
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            "exit 1",
+            r#"printf '%s' '{"result":{"agents":[]}}'"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path();
+
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        write_routing_log(
+            &project,
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-dddddd\t\
+             project=demo\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+             reason=\tagent=demo-scou-sa\tbranch=main\n",
+        );
+
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            "demo".into(),
+            project,
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261210-scout-eeeeee".into(),
+            "work".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        let _lock = store.lock_fleet().unwrap();
+        let err = store.recheck_admission().unwrap_err();
+        assert!(
+            store.admission_fleet_full.is_some(),
+            "a failed listing must fail closed on the occupied slot, got {err}"
+        );
+        let calls: u32 = std::fs::read_to_string(herdr_dir.path().join("count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 1, "admission must not retry agent list");
+    }
+
+    #[test]
+    fn unknown_seat_count_warning_inserts_the_kind_after_unreachable() {
+        assert_eq!(
+            unknown_seat_count_warning(None),
+            "warning: open-agent count unreadable (Herdr unreachable); \
+             per-seat caps unchecked, fleet-wide max_concurrent still enforced"
+        );
+        assert_eq!(
+            unknown_seat_count_warning(Some(AgentListError::Timeout { timeout_secs: 10.0 })),
+            "warning: open-agent count unreadable (Herdr unreachable: timeout after 10s); \
+             per-seat caps unchecked, fleet-wide max_concurrent still enforced"
         );
     }
 
@@ -15382,6 +15635,154 @@ review_scope = "repo"
             policy,
             &breakers,
             "fresher observation wins ties",
+        );
+    }
+
+    fn skip(seat: &str, cause: selector::Cause, reason: &str) -> selector::Skip {
+        selector::Skip {
+            seat: seat.to_string(),
+            cause,
+            reason: reason.to_string(),
+            returns_soon: false,
+        }
+    }
+
+    fn chain_exhausted(
+        skipped: Vec<selector::Skip>,
+        policy: Option<selector::FallbackPolicy>,
+    ) -> selector::ChainExhaustedError {
+        selector::ChainExhaustedError {
+            role: "builder".into(),
+            skipped,
+            exclude_vendors: Vec::new(),
+            policy,
+            message: String::new(),
+        }
+    }
+
+    const ROUTE_BY_PATH: &str = "Multiverse will not route to an account outside the chain (route by path, never by quota).";
+    const BUSY_HINT: &str = "Every seat in the chain is busy or out of quota, not misconfigured: retry later, or add --wait-for-seat.";
+
+    #[test]
+    fn chain_exhausted_all_at_cap_adds_busy_hint_before_route_by_path() {
+        let err = chain_exhausted(
+            vec![
+                skip(
+                    "seat-a",
+                    selector::Cause::AtCapacity,
+                    "at cap: 1/1 open agents",
+                ),
+                skip(
+                    "seat-b",
+                    selector::Cause::AtCapacity,
+                    "at cap: 1/1 open agents",
+                ),
+            ],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert!(text.contains(BUSY_HINT), "busy hint missing from {text:?}");
+        let hint_at = text.find(BUSY_HINT).expect("hint");
+        let route_at = text.find(ROUTE_BY_PATH).expect("route-by-path sentence");
+        assert!(
+            hint_at < route_at,
+            "hint must precede the existing sentence: {text:?}"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
+                 - seat-a: at cap: 1/1 open agents\n  - seat-b: at cap: 1/1 open agents\n\
+                 {BUSY_HINT}\n{ROUTE_BY_PATH}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn chain_exhausted_excluded_vendor_plus_at_cap_matches_today() {
+        let err = chain_exhausted(
+            vec![
+                skip(
+                    "seat-a",
+                    selector::Cause::VendorExcluded,
+                    "vendor 'codex' excluded",
+                ),
+                skip(
+                    "seat-b",
+                    selector::Cause::AtCapacity,
+                    "at cap: 1/1 open agents",
+                ),
+            ],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert_eq!(
+            text,
+            "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
+             - seat-a: vendor 'codex' excluded\n  - seat-b: at cap: 1/1 open agents\n\
+             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+        );
+    }
+
+    #[test]
+    fn chain_exhausted_degrade_once_text_unaffected() {
+        let err = chain_exhausted(
+            vec![
+                skip("seat-a", selector::Cause::Unavailable, "outage a"),
+                skip("seat-b", selector::Cause::Unavailable, "outage b"),
+            ],
+            Some(selector::FallbackPolicy::DegradeOnce),
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert_eq!(
+            text,
+            "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
+             - seat-a: outage a\n  - seat-b: outage b\n\n\
+             Builder's fallback policy is degrade_once, which accepts only one \
+             step down the chain before refusing. That step is already spent on the seats \
+             above, so any seat further down the chain was never tried.\n\
+             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+        );
+        assert!(
+            !text.contains(BUSY_HINT),
+            "degrade_once config skips must keep today's text: {text:?}"
+        );
+    }
+
+    #[test]
+    fn chain_exhausted_all_draining_adds_busy_hint() {
+        let err = chain_exhausted(
+            vec![skip(
+                "seat-a",
+                selector::Cause::Draining,
+                "quota hard ceiling 93% used: skipped until window resets",
+            )],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert!(text.contains(BUSY_HINT), "{text:?}");
+        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+    }
+
+    #[test]
+    fn chain_exhausted_all_unavailable_keeps_today_text() {
+        let err = chain_exhausted(
+            vec![
+                skip(
+                    "seat-a",
+                    selector::Cause::Unavailable,
+                    "codex quota exhausted",
+                ),
+                skip("seat-b", selector::Cause::Unavailable, "login expired"),
+            ],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert_eq!(
+            text,
+            "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
+             - seat-a: codex quota exhausted\n  - seat-b: login expired\n\
+             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
         );
     }
 }

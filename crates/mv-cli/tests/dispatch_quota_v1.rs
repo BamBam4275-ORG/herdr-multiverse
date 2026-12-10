@@ -360,8 +360,16 @@ pool = "claude:independent"
         .lines()
         .find(|line| line.starts_with("claude-seat"))
         .unwrap();
-    assert!(pool.contains("pool 60% left"), "{text}");
-    assert!(pool.contains("3/5 with room · worst 95% used"), "{text}");
+    assert!(
+        pool.contains("pacing: 3/5 seats with room before reset"),
+        "{text}"
+    );
+    assert!(pool.contains("~43% weekly left"), "{text}");
+    assert!(pool.contains("worst 95% used"), "{text}");
+    assert!(
+        !pool.contains("0% left") && !pool.contains("pool 60% left"),
+        "{text}"
+    );
     assert!(!text.contains("private-source-sentinel"));
 
     let json = sandbox.cli(&["accounts", "usage", "--json"]);

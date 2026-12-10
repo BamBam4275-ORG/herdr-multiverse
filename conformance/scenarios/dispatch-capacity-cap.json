@@ -1,6 +1,6 @@
 {
   "id": "dispatch-capacity-cap",
-  "description": "`accounts limit <seat> <cap>` writes seat-state.json persistently. Only a CAPPED seat ever triggers the one live `agent list` call `_open_counts` makes (accounts.py: an uncapped seat never reaches it). The one scripted call below fails (exit 1), so the open-agent count is unreadable. INTENTIONAL DIVERGENCE from the frozen Python oracle (commit 772d42c, task 20261205-builder-3bd922; see conformance/README.md \"Intentional divergences from the frozen oracle\"): Python (and card 20261102-b-15ee38's earlier port) read None as AT-CAPACITY for a capped seat and fell back to seat-b with 'skipped seat-a: at cap: open-agent count unreadable'. Rust now fails open for the per-seat cap: dispatch --dry-run still selects seat-a (outcome chain-primary) and prints a stderr warning that per-seat caps are unchecked while fleet-wide max_concurrent is still enforced. The failing `agent list` transcript is kept: it was re-recorded from the Python oracle, which makes this exact call too, and Rust must still make exactly that one call. Replaying this scenario with `--impl python` now fails step 1 by design.",
+  "description": "`accounts limit <seat> <cap>` writes seat-state.json persistently. Only a CAPPED seat ever triggers the live `agent list` call `_open_counts` / `live_open_counts` makes (accounts.py: an uncapped seat never reaches it). Both scripted calls below fail (exit 1): Rust retries `agent list` once (card 20261209-b-648fa2 / task 20261210-builder-e51c6d), so the open-agent count stays unreadable after the last attempt. INTENTIONAL DIVERGENCE from the frozen Python oracle (commit 772d42c, task 20261205-builder-3bd922; see conformance/README.md \"Intentional divergences from the frozen oracle\"): Python (and card 20261102-b-15ee38's earlier port) read None as AT-CAPACITY for a capped seat and fell back to seat-b with 'skipped seat-a: at cap: open-agent count unreadable'. Rust now fails open for the per-seat cap: dispatch --dry-run still selects seat-a (outcome chain-primary) and prints a stderr warning that per-seat caps are unchecked while fleet-wide max_concurrent is still enforced, naming the last-attempt kind after 'Herdr unreachable' (`non-zero exit` here). Python makes one `agent list` call; the second transcript entry is Rust-only. Replaying this scenario with `--impl python` now fails step 1 by design.",
   "dirs": {
     "codex-home-a": {},
     "codex-home-b": {}
@@ -30,6 +30,10 @@
         {
           "match_argv": ["agent", "list"],
           "reply": { "exit": 1, "stderr": "connection refused" }
+        },
+        {
+          "match_argv": ["agent", "list"],
+          "reply": { "exit": 1, "stderr": "connection refused" }
         }
       ],
       "expect": {
@@ -45,7 +49,7 @@
           "skipped     seat-a"
         ],
         "stderr_contains": [
-          "warning: open-agent count unreadable (Herdr unreachable); per-seat caps unchecked, fleet-wide max_concurrent still enforced"
+          "warning: open-agent count unreadable (Herdr unreachable: non-zero exit); per-seat caps unchecked, fleet-wide max_concurrent still enforced"
         ]
       }
     }

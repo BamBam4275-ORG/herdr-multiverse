@@ -9,6 +9,37 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-10
+
+### Fixed
+
+- CLI: the Claude gateway pool no longer prints its availability fraction
+  as "pool N% left". Human labels, `DRAINING`, and the weekly quota line
+  now name it as pacing (`pacing: W/A seats with room before reset`) and
+  add mean weekly remaining (`~R% weekly left`). `percent_left` and
+  selector routing are unchanged.
+- Tests: dispatch's unreadable open-agent-count warning now includes the
+  last-attempt kind (`non-zero exit` / `missing agents array`).
+  Conformance `dispatch-capacity-cap` scripts two failing `agent list`
+  replies for the retry. `seat show` stays a single listing call so the
+  Python-parity scenario is unchanged.
+- CLI: dispatch admission under the fleet lock asks `herdr agent list`
+  once. A failed attempt fails closed so a concurrent drain cannot start
+  into a roster that omitted the other drain's new pane. `accounts` and
+  per-seat counts still retry once after a short backoff.
+- CLI: a chain-exhausted refusal whose every skip is an open-agent cap, a
+  quota hard ceiling or floor, or a pacing / low-quota skip now adds one
+  line that the seats are busy or out of quota, not misconfigured, and to
+  retry later or add `--wait-for-seat`. The existing "route by path, never
+  by quota" sentence still follows. Any configuration skip (excluded
+  vendor, no model, marked unavailable) keeps today's text.
+- CLI: a transient `herdr agent list` failure is retried once after a
+  short backoff. If both attempts fail, `accounts` and dispatch name the
+  last-attempt cause (`timeout after 10s`, `non-zero exit`, `protocol error`,
+  `spawn error`, or `missing agents array`) after `Herdr unreachable`.
+  Per-seat caps still fail open with a warning; a missing `agents` array
+  still fails closed for the fleet count.
+
 ## [0.1.36] - 2026-12-10
 
 ### Added

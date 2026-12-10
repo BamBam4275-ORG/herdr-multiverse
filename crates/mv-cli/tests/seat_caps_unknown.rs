@@ -38,7 +38,7 @@ fn accounts_reports_unknown_instead_of_at_cap_when_agent_list_fails() {
     assert_code(&output, 0);
     let text = stdout(&output);
     assert!(text.contains("open: unknown"), "{text}");
-    assert!(text.contains("Herdr unreachable"), "{text}");
+    assert!(text.contains("Herdr unreachable: non-zero exit"), "{text}");
     assert!(!text.contains("at cap"), "{text}");
 }
 
@@ -59,7 +59,8 @@ fn dispatch_selects_a_capped_seat_with_a_warning_when_agent_list_fails() {
         .unwrap();
     assert_code(&output, 0);
     assert!(stdout(&output).contains("selected    test-seat"));
-    assert!(stderr(&output).contains("warning: open-agent count unreadable"));
+    assert!(stderr(&output)
+        .contains("warning: open-agent count unreadable (Herdr unreachable: non-zero exit)"));
     assert!(stderr(&output).contains("max_concurrent"));
 }
 
@@ -81,7 +82,9 @@ fn a_malformed_agent_listing_warns_instead_of_becoming_a_zero_count() {
         .unwrap();
     assert_code(&output, 0);
     assert!(stdout(&output).contains("selected    test-seat"));
-    assert!(stderr(&output).contains("warning: open-agent count unreadable"));
+    assert!(stderr(&output).contains(
+        "warning: open-agent count unreadable (Herdr unreachable: missing agents array)"
+    ));
 }
 
 #[test]
