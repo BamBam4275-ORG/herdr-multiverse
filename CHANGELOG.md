@@ -9,6 +9,47 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.36] - 2026-12-10
+
+### Added
+
+- Conformance: five `dispatch-queue-*` scenarios pin the dispatch-queue CLI
+  contract (enqueue at fleet cap, `--no-queue` refusal, empty `queue`,
+  `queue --json` shape with no brief text, cancel of an unknown id).
+- Board: queued dispatch tickets for the shown project(s) appear in IN
+  PROGRESS as `queued, position N` with elapsed time from `enqueued_at`.
+  An empty or missing queue leaves today's board output unchanged.
+- CLI: `status --json` gained additive `fleet.dispatch_queue` (`waiting`,
+  `by_project[]` with per-project wait p50/max from live tickets plus
+  telemetry starts). `null` only when the store is unreadable;
+  `schema_version` stays 1. Plain `status` prints `queue: N waiting
+  (oldest 12m)` only when something is waiting.
+
+### Changed
+
+- Lifecycle: `upgrade-prep` snapshots waiting dispatch-queue tickets
+  (metadata only, never the brief body) into
+  `lifecycle/upgrade-resume.json`. Resume warns if a snapshotted ticket is
+  gone and does not recreate it. `projects rename` rewrites `project` on
+  waiting tickets and on those manifest entries, leaves
+  `dispatch-queue/telemetry.jsonl` untouched, and prints the ticket
+  rewrite count in the dry-run plan.
+- README: clap parsing now counts 38 top-level subcommands (`queue` was
+  added; nested `timer refresh` is not a top-level command).
+
+### Fixed
+
+- CLI: `timer refresh` re-bootstraps every installed host timer after an
+  upgrade (launchd bootout plus bootstrap, then `kickstart` without `-k`;
+  on Linux, `systemctl --user daemon-reload` and `start` of each timer)
+  so a stale launch constraint (LWCR) cannot skip the sweep tick.
+  `timer status` on macOS adds `timer: needs refresh after an upgrade
+  (launchd LWCR stale); run multiverse timer refresh` when `launchctl
+  print` shows `needs LWCR update` or `OS_REASON_CODESIGNING`; existing
+  status lines stay byte-identical when that condition is absent. Docs:
+  relink with `ln -s` plus `mv -f` in the same directory, never `cp` over
+  a running binary, then `timer refresh`.
+
 ## [0.1.35] - 2026-12-10
 
 ### Added

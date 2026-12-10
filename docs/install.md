@@ -324,22 +324,40 @@ ls -l "$(command -v multiverse)"
 ```
 
 If that entry is a symlink into an older install's `bin/multiverse`,
-re-point it at the new install's `bin/multiverse`. Set `NEW_ROOT` to the
-new install's checkout directory, as reported for the plugin by
-`herdr plugin list --plugin multiverse --json`:
+re-point it at the new install's `bin/multiverse` with an atomic rename
+in the same directory (`ln -s` to a temp name, then `mv -f` over the
+link). `ln -sf` unlinks then creates, and `cp` over a running signed
+Mach-O can get the process killed with `OS_REASON_CODESIGNING`. Set
+`NEW_ROOT` to the new install's checkout directory, as reported for the
+plugin by `herdr plugin list --plugin multiverse --json`:
 
 ```sh
 NEW_ROOT=/path/to/new/install
-ln -sf "$NEW_ROOT/bin/multiverse" "$(command -v multiverse)"
+LINK="$(command -v multiverse)"
+ln -s "$NEW_ROOT/bin/multiverse" "$(dirname "$LINK")/.multiverse.new"
+mv -f "$(dirname "$LINK")/.multiverse.new" "$LINK"
 multiverse --version
+multiverse timer refresh
 ```
 
-If the entry is a copy you made, replace it the same way. If it is an
-older install's own `bin/multiverse`, reached through a `PATH` entry,
-change that `PATH` entry in your shell profile to `$NEW_ROOT/bin` rather
-than overwriting a file inside the old install. Then stop active work and
-reseed project Nexus sessions as described above, so they pick up the new
-invocation.
+`timer refresh` re-bootstraps every installed host timer (launchd bootout
+plus bootstrap, then `kickstart` without `-k`; on Linux,
+`systemctl --user daemon-reload` and `start` of each timer). After a
+relink, launchd can keep a launch-constraint (LWCR) pinned to the old
+binary's signature; a kickstart alone does not refresh it. If a
+`multiverse sweep --tick` is running, refresh refuses (exit 1) and tells
+you to retry — bootout would kill that tick. `timer status` on macOS
+prints a `needs refresh` line when `launchctl print` shows
+`needs LWCR update` or `OS_REASON_CODESIGNING`.
+
+If the entry is a copy you made, write the new file to a temp name in the
+same directory and `mv -f` over the old one; never `cp` onto a running
+binary. Then run `multiverse timer refresh`. If it is an older install's
+own `bin/multiverse`, reached through a `PATH` entry, change that `PATH`
+entry in your shell profile to `$NEW_ROOT/bin` rather than overwriting a
+file inside the old install, then run `multiverse timer refresh`. Then
+stop active work and reseed project Nexus sessions as described above, so
+they pick up the new invocation.
 
 ### Fleet down / up
 
@@ -564,7 +582,7 @@ prints the overridden reason. A fleet `wrapped`, `pending`, or `up`
 sidecar does not refuse.
 
 A fully parked fleet has no Nexus left to run the tick. `multiverse
-timer install|status|uninstall` is the opt-in host clock that runs
+timer install|status|refresh|uninstall` is the opt-in host clock that runs
 `sweep --tick` outside any Nexus; nothing installs it automatically.
 `timer status` ends with a `backup tick: needed|not needed` verdict —
 the home Nexus seed runs its backup `sweep --tick` only on `needed`, so
@@ -593,6 +611,8 @@ multiverse timer install --config "$CONFIG"              # sweep --tick every 60
 multiverse timer install --config "$CONFIG" --interval-minutes 30
 multiverse timer install --config "$CONFIG" --status-interval-seconds 60
 multiverse timer status --config "$CONFIG"
+multiverse timer refresh --config "$CONFIG" --dry-run    # print, run nothing
+multiverse timer refresh --config "$CONFIG"              # after an upgrade or relink
 multiverse timer uninstall --config "$CONFIG"
 ```
 
@@ -651,8 +671,10 @@ any directory it created. `status` reports whether each unit is installed
 and loaded, the sweep tick's last run (the log's modification time, or
 `never`), the status snapshot's last write (`<state dir>/status/status.json`
 mtime, or `never written`), and ends with the `backup tick: needed|not needed`
-verdict. After a plugin reinstall moves `bin/multiverse` (without a stable
-symlink or `MULTIVERSE_INVOCATION`), run `install` again from the new install.
+verdict. On macOS it also flags a stale launchd LWCR (see the upgrade
+relink steps above). After a plugin reinstall moves `bin/multiverse`
+(without a stable symlink or `MULTIVERSE_INVOCATION`), run `install` again
+from the new install. After relinking a `PATH` symlink, run `timer refresh`.
 
 Disable new plugin invocations before removal:
 

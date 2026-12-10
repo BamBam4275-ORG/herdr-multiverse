@@ -576,6 +576,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse heavy run -- <command>...` / `multiverse heavy status` | Runs a heavy command once it holds the FIFO slot set by [`[heavy]`](configuration.md#heavy-heavy-job-slots); `status` shows holders and waiters | Before a build or test suite that should not overlap another on the same host |
 | `multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R] [--reason TEXT] [--card CARD_ID] [--brief PATH]` | Reserves fleet lanes for a project and notifies its Nexus (`--list`, `--revoke`, `--notify`) | Giving one project temporary capacity past `max_concurrent` / `max_slots` |
 | `multiverse timer install [--interval-minutes N] [--status-interval-seconds N]` | Installs opt-in host timer for `sweep --tick` and (with `--status-interval-seconds`, 10–3600) `status --write --trigger timer --interval-seconds N` | Waking a quota-parked fleet or refreshing `status.json` periodically |
+| `multiverse timer refresh [--dry-run]` | Re-bootstraps installed host timers after an upgrade or PATH relink | After the atomic symlink rename in [Upgrade to the latest release](install.md#upgrade-to-the-latest-release) |
 
 `multiverse onboard` prints a shorter version of this list when it
 finishes; [`docs/cheat-sheet.md`](cheat-sheet.md) keeps the two in step.

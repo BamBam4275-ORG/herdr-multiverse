@@ -1,0 +1,57 @@
+{
+  "id": "dispatch-queue-no-queue-at-cap",
+  "description": "Rust-only (`--no-queue` has no Python oracle leaf). Same fleet-at-cap fixture as dispatch-queue-enqueue-at-cap (`max_concurrent = 1`, one unrecorded live Scout on project `other`). `dispatch --yes --no-queue` restores today's plan-time refusal byte for byte: exit 3 (NeedsConfig / AccountSelection), `workers 1/1:` plus the `counted:` occupancy line on stderr, empty stdout, no ticket, no pane. Current role names.",
+  "dirs": {
+    "codex-home": {}
+  },
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n"
+      }
+    },
+    "other": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n",
+        ".multiverse/routing.log": "2026-12-08T00:00:00+00:00\tevent=dispatch\ttask=20261208-scout-ffffff\tproject=other\trole=scout\taccount=seat-a\tpool=codex:a\tagent=other-scou-sa\n2026-12-08T00:00:01+00:00\tevent=started\ttask=20261208-scout-ffffff\tpane=w1:p1\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "max_concurrent = 1\n\n[accounts.seat-a]\nkind = \"codex\"\nshort = \"sa\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home}}\"\npool = \"codex:a\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nscout = [\"seat-a\"]\n\n[projects.other]\npath = \"{{PROJECT:other}}\"\n\n[projects.other.chains]\nscout = [\"seat-a\"]\n\n[roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\ncodex = \"gpt-test\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "dispatch",
+        "{{PROJECT:sandbox}}",
+        "inspect the local project",
+        "--role",
+        "scout",
+        "--yes",
+        "--no-queue"
+      ],
+      "transcript": [
+        {
+          "match_argv": ["agent", "list"],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": [{\"name\": \"other-scou-sa\", \"agent_status\": \"working\", \"pane_id\": \"w1:p1\"}]}}\n"
+          }
+        }
+      ],
+      "expect": {
+        "exit": 3,
+        "stdout": "",
+        "stderr": "workers 1/1: 1 agent(s) already running and max_concurrent is 1; nothing was started\ncounted: <ID>"
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true },
+    { "root": "other", "unchanged": true }
+  ]
+}

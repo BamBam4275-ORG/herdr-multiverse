@@ -533,7 +533,8 @@ const SHAPE: &str = r#"{
       }]
     }]},
     "grants": "object|null",
-    "own_queues": [{"project": "string", "used": "number", "max_lanes": "number", "seat": "string|null"}]
+    "own_queues": [{"project": "string", "used": "number", "max_lanes": "number", "seat": "string|null"}],
+    "dispatch_queue": {"waiting": "number", "by_project": [{"project": "string", "waiting": "number", "wait_seconds_p50": "number", "wait_seconds_max": "number"}]}
   },
   "seats": [{
     "name": "string",
@@ -681,6 +682,11 @@ fn status_json_matches_the_v1_golden_shape_and_values() {
         f["grants"],
         serde_json::json!({"reserved": 0, "entries": []}),
         "no grant-state.json reads as an empty, known reservation set"
+    );
+    assert_eq!(
+        f["dispatch_queue"],
+        serde_json::json!({"waiting": 0, "by_project": []}),
+        "no dispatch tickets reads as waiting 0 and []"
     );
     assert_eq!(f["halt"]["halted"], true);
     assert_eq!(f["halt"]["kind"], "fleet_down");

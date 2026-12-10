@@ -19,11 +19,14 @@
 //!    (upgrade prep/resume hold it across their own sidecar writes);
 //! 2. config lock (`<config.toml>.lock`);
 //! 3. fleet lock (`<state>/dispatch.lock`) — `grant-state.json`, dispatch;
-//! 4. breaker lock (`<state>/breaker-state.json.lock`);
-//! 5. hub episode lock (`<hub>/.multiverse/notify-state.json.lock`);
-//! 6. fleet notify rate lock (`<state>/notify-state.json.lock`) —
+//! 4. dispatch-queue lock (`<state>/dispatch-queue/queue.lock`) — waiting
+//!    tickets, only when `dispatch-queue/` already exists (a missing
+//!    directory is skipped and nothing is created);
+//! 5. breaker lock (`<state>/breaker-state.json.lock`);
+//! 6. hub episode lock (`<hub>/.multiverse/notify-state.json.lock`);
+//! 7. fleet notify rate lock (`<state>/notify-state.json.lock`) —
 //!    `notify-state.json` and `notify-outbox.jsonl`;
-//! 7. with `--path` only, the project's routing-log lock
+//! 8. with `--path` only, the project's routing-log lock
 //!    (`<old root>/.multiverse/routing.log.lock`), so no mail append can
 //!    interleave with the repo move.
 //!
@@ -57,7 +60,7 @@ use mv_core::lock;
 use mv_herdr::argv;
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::{
-    breaker_store, grant_store, heavy_store, lifecycle, notify, notify_episodes, tasks,
+    breaker_store, grant_store, heavy_store, lifecycle, notify, notify_episodes, queue_store, tasks,
 };
 use serde_json::Value;
 use toml_edit::DocumentMut;
@@ -195,6 +198,7 @@ struct RenameLocks {
     _notify: lock::LockGuard,
     _episodes: Option<lock::LockGuard>,
     _breaker: lock::LockGuard,
+    _queue: Option<lock::LockGuard>,
     _fleet: lock::LockGuard,
     _config: lock::LockGuard,
     _lifecycle: lifecycle::LifecycleLock,
@@ -269,6 +273,17 @@ fn execute_rename_inner(
         .map_err(|e| lock_err("config", &e))?;
     let fleet_lock = lock::acquire_default(&grant_store::lock_path(&request.state_dir), "fleet")
         .map_err(|e| lock_err("fleet", &e))?;
+    let queue_lock = if queue_store::queue_dir(&request.state_dir).is_dir() {
+        Some(
+            lock::acquire_default(
+                &queue_store::lock_path(&request.state_dir),
+                "dispatch-queue",
+            )
+            .map_err(|e| lock_err("dispatch-queue", &e))?,
+        )
+    } else {
+        None
+    };
 
     let config =
         load::load_config(&canonical_config).map_err(|e| RenameError::Config(e.to_string()))?;
@@ -305,6 +320,7 @@ fn execute_rename_inner(
         _notify: notify_lock,
         _episodes: episodes_lock,
         _breaker: breaker_lock,
+        _queue: queue_lock,
         _fleet: fleet_lock,
         _config: config_lock,
         _lifecycle: lifecycle_lock,
@@ -1092,7 +1108,33 @@ fn build_plan(
         }
     }
 
-    // 2g. <project>/.multiverse/upgrade-recovery.json — the seed's private
+    // 2g. dispatch-queue tickets. Missing directory: skip (create nothing).
+    // telemetry.jsonl is append-only history and is left byte-identical.
+    let queue = queue_store::QueueStore::new(&request.state_dir);
+    let ticket_rewrites = queue
+        .planned_project_rewrites(old, new)
+        .map_err(|e| RenameError::Refused(format!("cannot rewrite dispatch-queue tickets: {e}")))?;
+    if !ticket_rewrites.is_empty() {
+        plan_lines.push(format!(
+            "rewrite {}: update {} waiting ticket(s) ({old} -> {new})",
+            queue_store::tickets_dir(&request.state_dir).display(),
+            ticket_rewrites.len()
+        ));
+        for (path, new_bytes) in ticket_rewrites {
+            let label = path
+                .file_name()
+                .map(|name| format!("dispatch-queue-{}", name.to_string_lossy()))
+                .unwrap_or_else(|| "dispatch-queue-ticket.json".to_string());
+            state_updates.push(FileUpdate {
+                label,
+                original_mode: read_file_mode(&path),
+                path,
+                new_bytes,
+            });
+        }
+    }
+
+    // 2h. <project>/.multiverse/upgrade-recovery.json — the seed's private
     // copy of this project's manifest entry. Written at its pre-move
     // location; a `--path` move then carries it along with the repo.
     if let Some(root) = &old_canonical_root {
@@ -2570,5 +2612,221 @@ mod tests {
             pointers_before,
             "worktree pointers must be restored byte- and mode-identically"
         );
+    }
+
+    fn dispatch_ticket(task_id: &str, project: &str) -> queue_store::Ticket {
+        queue_store::Ticket {
+            schema_version: queue_store::SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            project: project.to_string(),
+            card: String::new(),
+            role: "builder".to_string(),
+            priority: 0,
+            enqueued_at: "2026-12-09T10:00:00+00:00".to_string(),
+            seat_chain: vec!["seat-a".to_string()],
+            prefer: Vec::new(),
+            pin: "unpinned".to_string(),
+            pool: "fleet".to_string(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: None,
+            column: None,
+            full: false,
+            from_revise: None,
+        }
+    }
+
+    fn enqueue_dispatch_ticket(state_dir: &Path, task_id: &str, project: &str, brief: &str) {
+        queue_store::QueueStore::new(state_dir)
+            .enqueue(
+                &dispatch_ticket(task_id, project),
+                brief,
+                &serde_json::json!({ "task": task_id }),
+            )
+            .unwrap();
+    }
+
+    fn snapshot_entry(name: &str, path: &Path, close_order: u32) -> lifecycle::ProjectSnapshot {
+        lifecycle::ProjectSnapshot {
+            name: name.to_string(),
+            previous_names: Vec::new(),
+            path: path.to_string_lossy().into_owned(),
+            hub: false,
+            was_open: false,
+            close_order,
+            next_steps: Vec::new(),
+            passdown: lifecycle::PassdownRef {
+                state: lifecycle::PassdownState::None,
+                path: ".multiverse/PASSDOWN.md".to_string(),
+            },
+            restart_notes: Vec::new(),
+            pending_asks: Vec::new(),
+            pending_mail: None,
+            prod_stop: lifecycle::ProdStopState::default(),
+            failure: None,
+            rescue_reports: Vec::new(),
+            rescue_conflicts: Vec::new(),
+        }
+    }
+
+    fn dispatch_queue_rename_fixture(
+        tmp: &tempfile::TempDir,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let local = tmp.path().join("local");
+        let shared = tmp.path().join("shared");
+        for dir in [&config_dir, &state_dir, &local, &shared] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[projects.local]\npath = {:?}\n\n[projects.shared]\npath = {:?}\n",
+                local.to_string_lossy(),
+                shared.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        (config_path, state_dir, local, shared)
+    }
+
+    #[test]
+    fn rename_rewrites_matching_dispatch_tickets_leaves_telemetry_and_shows_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config_path, state_dir, local, shared) = dispatch_queue_rename_fixture(&tmp);
+        enqueue_dispatch_ticket(
+            &state_dir,
+            "20261209-builder-local01",
+            "local",
+            "UNIQUE-BRIEF-MARKER-local\n",
+        );
+        enqueue_dispatch_ticket(
+            &state_dir,
+            "20261209-builder-shared01",
+            "shared",
+            "UNIQUE-BRIEF-MARKER-shared\n",
+        );
+        let telemetry = concat!(
+            r#"{"at":"2026-12-09T10:05:00+00:00","task_id":"20261209-builder-local01","project":"local","event":"enqueue","wait_seconds":0,"reason":null}"#,
+            "\n",
+        );
+        fs::write(queue_store::telemetry_path(&state_dir), telemetry).unwrap();
+        let telemetry_before = fs::read(queue_store::telemetry_path(&state_dir)).unwrap();
+
+        let mut manifest = lifecycle::LifecycleManifest::new_preparing(
+            state_dir.to_string_lossy(),
+            config_path.to_string_lossy(),
+            "2026-12-09T10:00:00+00:00",
+            lifecycle::FleetSnapshot {
+                max_concurrent: 1,
+                seat_caps: BTreeMap::new(),
+                halt_reason: None,
+                halt_owned_by_prep: false,
+                halt_owner_token: None,
+            },
+        );
+        manifest.state = lifecycle::ManifestState::Ready;
+        manifest.projects = vec![
+            snapshot_entry("local", &local, 10),
+            snapshot_entry("shared", &shared, 20),
+        ];
+        manifest.dispatch_queue_supported = true;
+        manifest.dispatch_queue = vec![
+            lifecycle::DispatchQueueEntry {
+                task_id: "20261209-builder-local01".into(),
+                project: "local".into(),
+                role: "builder".into(),
+                seq: 1,
+                enqueued_at: "2026-12-09T10:00:00+00:00".into(),
+                seat_chain: vec!["seat-a".into()],
+            },
+            lifecycle::DispatchQueueEntry {
+                task_id: "20261209-builder-shared01".into(),
+                project: "shared".into(),
+                role: "builder".into(),
+                seq: 2,
+                enqueued_at: "2026-12-09T10:00:00+00:00".into(),
+                seat_chain: vec!["seat-a".into()],
+            },
+        ];
+        lifecycle::save(&state_dir, &manifest).unwrap();
+
+        let req = RenameRequest {
+            config_path: config_path.clone(),
+            state_dir: state_dir.clone(),
+            old_name: "local".into(),
+            new_name: "renamed".into(),
+            new_path: None,
+            dry_run: true,
+            wait: None,
+        };
+        let preview = execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+        assert!(
+            preview
+                .plan_lines
+                .iter()
+                .any(|line| line.contains("1 waiting ticket") && line.contains("local -> renamed")),
+            "{:?}",
+            preview.plan_lines
+        );
+
+        let req = RenameRequest {
+            dry_run: false,
+            ..req
+        };
+        execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+
+        let snap = queue_store::QueueStore::new(&state_dir).snapshot().unwrap();
+        let by_id: BTreeMap<_, _> = snap
+            .waiting
+            .iter()
+            .map(|entry| (entry.ticket.task_id.as_str(), entry.ticket.project.as_str()))
+            .collect();
+        assert_eq!(by_id["20261209-builder-local01"], "renamed");
+        assert_eq!(by_id["20261209-builder-shared01"], "shared");
+        assert_eq!(
+            fs::read(queue_store::telemetry_path(&state_dir)).unwrap(),
+            telemetry_before
+        );
+        let loaded = lifecycle::load(&state_dir).unwrap().unwrap();
+        let by_task: BTreeMap<_, _> = loaded
+            .dispatch_queue
+            .iter()
+            .map(|entry| (entry.task_id.as_str(), entry.project.as_str()))
+            .collect();
+        assert_eq!(by_task["20261209-builder-local01"], "renamed");
+        assert_eq!(by_task["20261209-builder-shared01"], "shared");
+        assert_eq!(
+            fs::read_to_string(queue_store::brief_path(
+                &state_dir,
+                "20261209-builder-local01"
+            ))
+            .unwrap(),
+            "UNIQUE-BRIEF-MARKER-local\n"
+        );
+    }
+
+    #[test]
+    fn rename_with_no_dispatch_queue_dir_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config_path, state_dir, _, _) = dispatch_queue_rename_fixture(&tmp);
+        assert!(!queue_store::queue_dir(&state_dir).exists());
+        let req = RenameRequest {
+            config_path,
+            state_dir: state_dir.clone(),
+            old_name: "local".into(),
+            new_name: "renamed".into(),
+            new_path: None,
+            dry_run: false,
+            wait: None,
+        };
+        execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+        assert!(!queue_store::queue_dir(&state_dir).exists());
     }
 }

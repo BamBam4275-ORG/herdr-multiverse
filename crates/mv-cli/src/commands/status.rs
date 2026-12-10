@@ -8,8 +8,10 @@
 //!
 //! Plain `status` (neither `--json` nor `--write`) prints a short text view
 //! instead: each project's queue, seat pin, single-vendor-review flag, and
-//! borrowed Critics, read from config and routing logs only. It never asks
-//! Herdr and never writes.
+//! borrowed Critics, read from config and routing logs only. When the
+//! dispatch queue has waiting tickets it adds one line,
+//! `queue: N waiting (oldest 12m)`; an empty queue prints nothing extra.
+//! It never asks Herdr and never writes.
 //!
 //! `--json` reads only; `--write` refreshes configured `[accounts.<name>.usage]`
 //! providers (throttled by `min_interval_s`) and atomically replaces
@@ -53,6 +55,12 @@
 //! an I/O error is `null`, never zero reservations. Grant `reason`,
 //! `operator` and notice state are never emitted.
 //!
+//! `fleet.dispatch_queue` is likewise a state-file fact, read from the
+//! lock-free dispatch-queue snapshot plus `telemetry.jsonl`. `null` only
+//! when the store is unreadable; a missing or empty queue is
+//! `{ waiting: 0, by_project: [] }`. `schema_version` stays 1. Herdr
+//! being down never nulls it.
+//!
 //! No-secrets rule (§5): the document carries names, counts, percentages,
 //! enums and UTC timestamps only. No path, URL, host, credential, account
 //! identity, pane/dialog/brief/mail text, `BlockingPrompt.quote`, free-text
@@ -74,6 +82,7 @@ use mv_board::card::{DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome};
 use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_engine::breaker;
+use mv_engine::queue::{status_view, wait_seconds_since, QueueStatusView};
 use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::grant_store;
 use mv_state::heavy_store;
@@ -81,6 +90,7 @@ use mv_state::index::{records as index_records, Selector};
 use mv_state::log::LogRecord;
 use mv_state::pane_watch_store::PaneMap;
 use mv_state::paths::is_valid_task_id;
+use mv_state::queue_store;
 use mv_state::tasks::{StatusRead, SweepTask, TaskRef, TaskStatus};
 
 use super::board_data::{
@@ -162,6 +172,9 @@ struct Fleet {
     /// Own-queue projects' lanes against their own `max_lanes` (§4c); these
     /// lanes never count toward `max_concurrent`.
     own_queues: Vec<OwnQueue>,
+    /// Live dispatch-queue tickets; `null` only when the store is
+    /// unreadable. An empty queue is `{ waiting: 0, by_project: [] }`.
+    dispatch_queue: Option<QueueStatusView>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -376,7 +389,14 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let config =
         mv_config::load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
     if text {
-        print!("{}", render_text(&projects(&config, None)));
+        let state_dir = state_dir_from_config(&path);
+        print!(
+            "{}",
+            render_text(
+                &projects(&config, None),
+                queue_text_line(&state_dir, mv_core::time::now_utc()).as_deref(),
+            )
+        );
         return Ok(());
     }
     let state_dir = state_dir_from_config(&path);
@@ -412,32 +432,69 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
 /// Plain `status`: each configured project's placement, its Critic-review
 /// policy, and any borrowed Critics, in declaration order. Config and
 /// routing logs only — Herdr is never asked, and nothing is written; the
-/// full feed stays `--json`.
-fn render_text(projects: &[ProjectStatus]) -> String {
-    if projects.is_empty() {
-        return "projects: (none)\n".to_owned();
-    }
-    let mut out = String::from("projects:\n");
-    for project in projects {
-        let mut parts = Vec::new();
-        if let Some(seat) = &project.seat {
-            parts.push(format!("seat {seat}"));
+/// full feed stays `--json`. `queue_line` is appended only when the
+/// dispatch queue has waiting tickets.
+fn render_text(projects: &[ProjectStatus], queue_line: Option<&str>) -> String {
+    let mut out = if projects.is_empty() {
+        String::from("projects: (none)\n")
+    } else {
+        let mut out = String::from("projects:\n");
+        for project in projects {
+            let mut parts = Vec::new();
+            if let Some(seat) = &project.seat {
+                parts.push(format!("seat {seat}"));
+            }
+            parts.push(match project.max_lanes {
+                Some(max) => format!("{} queue (max {max} lanes)", project.queue),
+                None => format!("{} queue", project.queue),
+            });
+            if project.single_vendor_review {
+                parts.push("single-vendor review".to_owned());
+            } else if project.seat.is_some() {
+                parts.push("critic may borrow".to_owned());
+            }
+            out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
+            for borrowed in &project.borrowed_critics {
+                out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
+            }
         }
-        parts.push(match project.max_lanes {
-            Some(max) => format!("{} queue (max {max} lanes)", project.queue),
-            None => format!("{} queue", project.queue),
-        });
-        if project.single_vendor_review {
-            parts.push("single-vendor review".to_owned());
-        } else if project.seat.is_some() {
-            parts.push("critic may borrow".to_owned());
-        }
-        out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
-        for borrowed in &project.borrowed_critics {
-            out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
-        }
+        out
+    };
+    if let Some(line) = queue_line {
+        out.push_str(line);
+        out.push('\n');
     }
     out
+}
+
+/// One text line when the dispatch queue has live tickets; `None` when it
+/// is empty, missing, or unreadable, so today's output is unchanged.
+fn queue_text_line(state_dir: &Path, now: OffsetDateTime) -> Option<String> {
+    let snapshot = queue_store::QueueStore::new(state_dir).snapshot().ok()?;
+    let waiting = snapshot.waiting.len();
+    if waiting == 0 {
+        return None;
+    }
+    let oldest = snapshot
+        .waiting
+        .iter()
+        .map(|entry| wait_seconds_since(&entry.ticket.enqueued_at, now))
+        .max()
+        .unwrap_or(0);
+    Some(format!(
+        "queue: {waiting} waiting (oldest {})",
+        compact_wait(oldest)
+    ))
+}
+
+fn compact_wait(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}h", seconds / 3_600)
+    }
 }
 
 fn collect(config: &Config, state_dir: &Path, now: OffsetDateTime) -> StatusDoc {
@@ -608,6 +665,7 @@ fn build(
             heavy_slots: heavy_slots(config, state_dir, now),
             grants: grants(state_dir, now),
             own_queues: own_queues(config),
+            dispatch_queue: dispatch_queue(state_dir, now),
         },
         seats: seats(config, state_dir, agents, now),
         projects: projects(config, agents),
@@ -1035,6 +1093,14 @@ fn task_lane(
 fn lane_counts(tasks: &[DispatchedTaskSnapshot]) -> Lanes {
     let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
     for task in tasks {
+        if task
+            .state_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("queued, position "))
+        {
+            running += 1;
+            continue;
+        }
         let pane_confirmed_gone = task
             .state_note
             .as_deref()
@@ -1199,6 +1265,15 @@ pub(super) fn borrowed_critic_tasks(project: &Project) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `fleet.dispatch_queue`: live tickets plus slice 4 wait roll-up.
+/// `None` only when the store is unreadable.
+fn dispatch_queue(state_dir: &Path, now: OffsetDateTime) -> Option<QueueStatusView> {
+    let store = queue_store::QueueStore::new(state_dir);
+    let snapshot = store.snapshot().ok()?;
+    let telemetry = store.read_telemetry().unwrap_or_default();
+    Some(status_view(&snapshot, &telemetry, now))
 }
 
 /// §4c `fleet.own_queues`, in declaration order.
@@ -1720,6 +1795,9 @@ mod tests {
         let mut gone = task(None, Some(LiveAgentStatus::Running));
         gone.state_note = Some("pane gone, status done".into());
         tasks.push(gone);
+        let mut queued = task(None, None);
+        queued.state_note = Some("queued, position 1".into());
+        tasks.push(queued);
 
         let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
         let lanes = lane_counts(&tasks);
@@ -2769,5 +2847,160 @@ mod tests {
 
         assert!(next_generation(dir.path()).is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+    }
+
+    fn queue_ticket(task_id: &str, project: &str) -> queue_store::Ticket {
+        queue_store::Ticket {
+            schema_version: queue_store::SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            project: project.to_string(),
+            card: String::new(),
+            role: "builder".to_string(),
+            priority: 0,
+            enqueued_at: "2026-12-08T00:00:00Z".to_string(),
+            seat_chain: vec!["seat-a".to_string()],
+            prefer: Vec::new(),
+            pin: "unpinned".to_string(),
+            pool: "fleet".to_string(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: Some("Queued work".to_string()),
+            column: None,
+            full: false,
+            from_revise: None,
+        }
+    }
+
+    fn enqueue_status_ticket(state_dir: &Path, task_id: &str, project: &str) {
+        queue_store::QueueStore::new(state_dir)
+            .enqueue(
+                &queue_ticket(task_id, project),
+                &format!("# Task {task_id}\n"),
+                &serde_json::json!({ "task": task_id }),
+            )
+            .unwrap();
+    }
+
+    fn empty_config(dir: &Path) -> Config {
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "max_concurrent = 4\n").unwrap();
+        mv_config::load::load_config(&config_path).unwrap()
+    }
+
+    /// Slice 5: empty queue is waiting 0 and []; tickets reuse slice 4
+    /// p50/max; an unreadable store is null; schema_version stays 1.
+    #[test]
+    fn fleet_dispatch_queue_empty_tickets_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(dir.path());
+        let now = time::macros::datetime!(2026-12-08 00:02:00 UTC);
+
+        let empty = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(empty.schema_version, 1);
+        let empty_queue = empty.fleet.dispatch_queue.as_ref().expect("readable");
+        assert_eq!(empty_queue.waiting, 0);
+        assert!(empty_queue.by_project.is_empty());
+        let empty_json = encode(&empty).unwrap();
+        assert!(empty_json.contains("\"schema_version\":1"), "{empty_json}");
+        let own = empty_json.find("\"own_queues\"").expect("own_queues");
+        let dispatch = empty_json
+            .find("\"dispatch_queue\"")
+            .expect("dispatch_queue");
+        assert!(own < dispatch, "{empty_json}");
+        let parsed: serde_json::Value = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(parsed["fleet"]["dispatch_queue"]["waiting"], 0);
+        assert_eq!(
+            parsed["fleet"]["dispatch_queue"]["by_project"],
+            serde_json::json!([])
+        );
+
+        enqueue_status_ticket(dir.path(), "20261209-builder-aaaaaa", "local");
+        enqueue_status_ticket(dir.path(), "20261209-scout-bbbbbb", "shared");
+        queue_store::QueueStore::new(dir.path())
+            .append_telemetry(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: "20261209-builder-zzzzzz".into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds: 10,
+                reason: None,
+            })
+            .unwrap();
+        queue_store::QueueStore::new(dir.path())
+            .append_telemetry(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: "20261209-builder-yyyyyy".into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds: 50,
+                reason: None,
+            })
+            .unwrap();
+        queue_store::QueueStore::new(dir.path())
+            .append_telemetry(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: "20261209-builder-xxxxxx".into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds: 30,
+                reason: None,
+            })
+            .unwrap();
+        let with_tickets = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(with_tickets.schema_version, 1);
+        let queue = with_tickets.fleet.dispatch_queue.as_ref().unwrap();
+        assert_eq!(queue.waiting, 2);
+        assert_eq!(queue.by_project.len(), 2);
+        assert_eq!(queue.by_project[0].project, "local");
+        assert_eq!(queue.by_project[0].waiting, 1);
+        assert_eq!(queue.by_project[0].wait_seconds_p50, 30);
+        assert_eq!(queue.by_project[0].wait_seconds_max, 120);
+        assert_eq!(queue.by_project[1].project, "shared");
+        assert_eq!(queue.by_project[1].waiting, 1);
+        assert_eq!(queue.by_project[1].wait_seconds_p50, 120);
+        assert_eq!(queue.by_project[1].wait_seconds_max, 120);
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let tickets = queue_store::tickets_dir(unreadable.path());
+        std::fs::create_dir_all(&tickets).unwrap();
+        std::fs::write(
+            tickets.join("000000000001-20261209-builder-aaaaaa.json"),
+            "not-json\n",
+        )
+        .unwrap();
+        let config = empty_config(unreadable.path());
+        let broken = build(&config, unreadable.path(), None, now, |_| {
+            panic!("Herdr is down")
+        });
+        assert_eq!(broken.schema_version, 1);
+        assert!(broken.fleet.dispatch_queue.is_none());
+        let broken_json = encode(&broken).unwrap();
+        assert!(
+            broken_json.contains("\"dispatch_queue\":null"),
+            "{broken_json}"
+        );
+    }
+
+    #[test]
+    fn plain_status_queue_line_only_when_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(dir.path());
+        let now = time::macros::datetime!(2026-12-08 00:12:00 UTC);
+        let projects = projects(&config, None);
+        let without = render_text(&projects, queue_text_line(dir.path(), now).as_deref());
+        assert_eq!(without, "projects: (none)\n");
+        assert!(!without.contains("queue:"), "{without}");
+
+        enqueue_status_ticket(dir.path(), "20261209-builder-aaaaaa", "local");
+        enqueue_status_ticket(dir.path(), "20261209-scout-bbbbbb", "shared");
+        let line = queue_text_line(dir.path(), now);
+        assert_eq!(line.as_deref(), Some("queue: 2 waiting (oldest 12m)"));
+        let with = render_text(&projects, line.as_deref());
+        assert!(with.ends_with("queue: 2 waiting (oldest 12m)\n"), "{with}");
+        assert!(with.starts_with("projects: (none)\n"), "{with}");
     }
 }

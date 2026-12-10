@@ -14,6 +14,7 @@ use std::process::Output;
 
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::lifecycle::{self as manifest_store, ManifestState, PassdownState};
+use mv_state::queue_store::{self, QueueStore, Ticket};
 use mv_state::worktrees::Worktrees;
 use serde_json::Value;
 use support::{assert_code, stderr, stdout, Sandbox};
@@ -2119,6 +2120,106 @@ fn upgrade_prod_opt_in_records_backup_before_down_and_survives_prep_retry() {
     assert_eq!(
         recovery["pending_mail"],
         serde_json::to_value(manifest.projects[0].pending_mail).unwrap()
+    );
+}
+
+const UNIQUE_BRIEF_MARKER: &str = "UNIQUE-BRIEF-MARKER-dq-slice6";
+
+fn enqueue_waiting_ticket(sandbox: &Sandbox, task_id: &str, project: &str) {
+    let ticket = Ticket {
+        schema_version: queue_store::SCHEMA_VERSION,
+        task_id: task_id.to_string(),
+        project: project.to_string(),
+        card: String::new(),
+        role: "builder".to_string(),
+        priority: 0,
+        enqueued_at: "2026-12-09T10:00:00+00:00".to_string(),
+        seat_chain: vec!["seat-a".to_string()],
+        prefer: Vec::new(),
+        pin: "unpinned".to_string(),
+        pool: "fleet".to_string(),
+        reviewing: Vec::new(),
+        into: None,
+        exclude_vendor: Vec::new(),
+        commits: Vec::new(),
+        scope: Vec::new(),
+        input: Vec::new(),
+        title: None,
+        column: None,
+        full: false,
+        from_revise: None,
+    };
+    QueueStore::new(&state_dir(sandbox))
+        .enqueue(
+            &ticket,
+            &format!("# Task {task_id}\n{UNIQUE_BRIEF_MARKER}\n"),
+            &serde_json::json!({ "task": task_id }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn upgrade_prep_snapshots_waiting_tickets_without_brief_text_and_resume_warns_if_one_is_gone() {
+    let sandbox = Sandbox::new();
+    let extra = configure_fleet(&sandbox, &["local"]);
+    let local = &extra[0].1;
+    assert_code(&sandbox.cli(&["start", "local"]), 0);
+    enqueue_waiting_ticket(&sandbox, "20261209-builder-local01", "local");
+    enqueue_waiting_ticket(&sandbox, "20261209-builder-local02", "local");
+    let wrapper = write_observing_herdr_wrapper(
+        &sandbox,
+        "observe-dispatch-queue.sh",
+        &sandbox.root.join("prep-events.log"),
+        &[local.as_path()],
+    );
+    let output = cli_with_herdr(
+        &sandbox,
+        &wrapper,
+        &["upgrade-prep", "--project", "local", "--timeout", "5"],
+    );
+    assert_code(&output, 0);
+    let manifest = manifest_store::load(&state_dir(&sandbox))
+        .expect("manifest must validate")
+        .expect("manifest must exist");
+    assert_eq!(manifest.state, ManifestState::Ready);
+    assert!(manifest.dispatch_queue_supported);
+    assert_eq!(manifest.dispatch_queue.len(), 2);
+    let ids: Vec<&str> = manifest
+        .dispatch_queue
+        .iter()
+        .map(|entry| entry.task_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["20261209-builder-local01", "20261209-builder-local02"]
+    );
+    assert!(manifest
+        .dispatch_queue
+        .iter()
+        .all(|entry| entry.project == "local" && entry.role == "builder"));
+    let manifest_bytes = fs::read(manifest_store::manifest_path(&state_dir(&sandbox))).unwrap();
+    let manifest_text = String::from_utf8(manifest_bytes).unwrap();
+    assert!(
+        !manifest_text.contains(UNIQUE_BRIEF_MARKER),
+        "manifest must not carry brief text: {manifest_text}"
+    );
+    assert!(queue_store::brief_path(&state_dir(&sandbox), "20261209-builder-local01").is_file());
+    assert!(queue_store::brief_path(&state_dir(&sandbox), "20261209-builder-local02").is_file());
+
+    QueueStore::new(&state_dir(&sandbox))
+        .cancel("20261209-builder-local02")
+        .unwrap();
+    let (resume_wrapper, _, _) = write_resume_wrapper(&sandbox, &[local.as_path()]);
+    let preview = cli_with_herdr(&sandbox, &resume_wrapper, &["up", "--dry-run"]);
+    assert_code(&preview, 0);
+    let warn = stderr(&preview);
+    assert!(
+        warn.contains("20261209-builder-local02") && warn.contains("not recreated"),
+        "resume must warn about the missing ticket:\n{warn}"
+    );
+    assert!(
+        !warn.contains("20261209-builder-local01"),
+        "resume must not warn about the ticket that is still queued:\n{warn}"
     );
 }
 

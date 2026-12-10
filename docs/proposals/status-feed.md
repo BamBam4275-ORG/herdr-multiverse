@@ -397,7 +397,8 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 
 ```json
 "fleet": { "...": "...",
-  "own_queues": [ { "project": "project-a", "used": 1, "max_lanes": 2, "seat": "seat-a" } ] },
+  "own_queues": [ { "project": "project-a", "used": 1, "max_lanes": 2, "seat": "seat-a" } ],
+  "dispatch_queue": { "waiting": 2, "by_project": [ { "project": "project-a", "waiting": 2, "wait_seconds_p50": 30, "wait_seconds_max": 120 } ] } },
 "seats": [ { "name": "seat-a", "...": "...", "cap": null, "max_lanes": 4, "effective_cap": 4 } ],
 "projects": [ { "name": "project-a", "...": "...",
   "seat": "seat-a", "queue": "own", "max_lanes": 2, "seat_caps": { "seat-a": 1 },
@@ -408,6 +409,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | Field | Meaning |
 |---|---|
 | `fleet.own_queues[]` | One entry per `queue = "own"` project, in declaration order: its open worker lanes (`used`) against its `max_lanes`, and its pinned `seat` or `null`. These lanes never count toward `fleet.max_concurrent`. `[]` when no project has its own queue |
+| `fleet.dispatch_queue` | Live fleet dispatch-queue tickets: `waiting` is the live ticket count; `by_project` is one entry per project that currently has tickets (name order), with that project's live `waiting` and `wait_seconds_p50` / `wait_seconds_max` from live waits plus telemetry start events (nearest-rank median, same roll-up as `multiverse queue --json`). `null` only when the store is unreadable; an empty queue is `{ "waiting": 0, "by_project": [] }`. Additive; `schema_version` stays 1. A state-file fact, so `producer.herdr_ok: false` does not null it |
 | `seats[].max_lanes` | `[seats.<seat>] max_lanes`, the operator ceiling; `null` when unset |
 | `seats[].effective_cap` | The cap dispatch enforces across every project: the lower of `cap` (the `accounts limit` state cap) and `max_lanes`; `null` when neither is set. Compare it with `seats[].open` for used/cap |
 | `projects[].seat` | The project's seat pin, or `null` |

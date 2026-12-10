@@ -350,6 +350,10 @@ pub fn command() -> Command {
                         .arg(dry_run()),
                 )
                 .subcommand(Command::new("uninstall").about("Unload the host timer and remove exactly the files install wrote").arg(dry_run()))
+                .subcommand(
+                    Command::new("refresh").about("Re-bootstrap installed host timers after an upgrade (macOS launchd LWCR) then kickstart; --dry-run prints the commands and runs nothing")
+                        .arg(dry_run()),
+                )
                 .subcommand(Command::new("status").about("Report whether the host timer is installed and loaded, and its last run")),
         )
         .subcommand(
@@ -1276,6 +1280,7 @@ mod tests {
             "--dry-run",
         ],
         &["timer", "uninstall", "--dry-run"],
+        &["timer", "refresh", "--dry-run"],
         &["timer", "status"],
         &[
             "notify",

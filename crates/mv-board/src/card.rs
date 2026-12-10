@@ -231,8 +231,12 @@ pub fn backlog_card(item: &BacklogItemSnapshot) -> Card {
 /// Split dispatched tasks into (BLOCKED, IN PROGRESS). A resolved
 /// `done`/`failed` outcome renders in neither column.
 ///
+/// A `state_note` starting `"queued, position "` is IN PROGRESS
+/// (dispatch-queue.md §11) ahead of every other check: queued tickets
+/// have no pane and no recorded outcome.
+///
 /// `dirty_done_detail` and a `"pane gone, status "`-prefixed `state_note`
-/// each force a card to BLOCKED ahead of every other check, matching
+/// each force a card to BLOCKED ahead of every other remaining check, matching
 /// `board.py`'s `_split_dispatched`: `if t.dirty_done or t.reason.
 /// startswith("pane gone, status "): blocked.append(t)` comes first in
 /// that function too, before it even asks `_effective_status`. Both cases
@@ -244,6 +248,17 @@ pub fn split_dispatched(tasks: &[DispatchedTaskSnapshot]) -> (Vec<Card>, Vec<Car
     let mut blocked = Vec::new();
     let mut in_progress = Vec::new();
     for task in tasks {
+        // Queued tickets have no pane and no recorded outcome; the CLI
+        // fills `state_note = "queued, position N"` and they sit in IN
+        // PROGRESS until drain starts them (dispatch-queue.md §11).
+        if task
+            .state_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("queued, position "))
+        {
+            in_progress.push(task_card(task));
+            continue;
+        }
         let pane_confirmed_gone = task
             .state_note
             .as_deref()
@@ -397,6 +412,21 @@ mod tests {
         let (blocked, in_progress) = split_dispatched(&[t]);
         assert!(blocked.is_empty());
         assert_eq!(in_progress.len(), 1);
+    }
+
+    #[test]
+    fn a_queued_snapshot_lands_in_progress_not_blocked_or_done() {
+        let mut t = dispatched(None, None);
+        t.state_note = Some("queued, position 1".into());
+        t.elapsed_seconds = Some(720);
+        let (blocked, in_progress) = split_dispatched(&[t]);
+        assert!(blocked.is_empty());
+        assert_eq!(in_progress.len(), 1);
+        assert!(in_progress[0]
+            .status_text
+            .as_ref()
+            .unwrap()
+            .contains("queued, position 1"));
     }
 
     #[test]

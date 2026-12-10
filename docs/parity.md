@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -108,6 +108,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `dow
 | `timer` | — | yes (Rust-only) |
 | `timer install` | — | yes (Rust-only) |
 | `timer status` | — | yes (Rust-only) |
+| `timer refresh` | — | yes (Rust-only) |
 | `timer uninstall` | — | yes (Rust-only) |
 | `up` | — | yes (Rust-only) |
 | `upgrade-prep` | — | yes (Rust-only) |
@@ -1113,6 +1114,16 @@ Rust-only. Python has no matching subcommand.
 Rust about: Report whether the host timer is installed and loaded, and its last run
 
 No flags besides global `--config` / `--help`.
+
+### `timer refresh`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Re-bootstrap installed host timers after an upgrade (macOS launchd LWCR) then kickstart; --dry-run prints the commands and runs nothing
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--dry-run` | flag | Show the plan without performing the operation |
 
 ### `timer uninstall`
 

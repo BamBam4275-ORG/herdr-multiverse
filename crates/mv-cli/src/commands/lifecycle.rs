@@ -54,9 +54,10 @@ use mv_state::halt::{
     clear_halt_state, format_halt_line, read_halt_state, write_halt_state, HaltState,
 };
 use mv_state::lifecycle::{
-    self as manifest_store, FleetSnapshot, LaneRescueReport, LifecycleManifest, ManifestState,
-    PassdownRef, PassdownState, ProdStopState, ProjectSnapshot,
+    self as manifest_store, DispatchQueueEntry, FleetSnapshot, LaneRescueReport, LifecycleManifest,
+    ManifestState, PassdownRef, PassdownState, ProdStopState, ProjectSnapshot,
 };
+use mv_state::queue_store::QueueStore;
 use time::OffsetDateTime;
 
 use super::doctor::{project_path, resolve_config_path, state_dir_from_config, utc_timestamp};
@@ -826,6 +827,56 @@ fn snapshot_passdown_state(repository: &Path) -> PassdownState {
     }
 }
 
+/// Waiting dispatch-queue tickets as manifest metadata, under `queue.lock`.
+/// A missing directory is empty and creates nothing. Never copies brief text.
+fn snapshot_dispatch_queue(state_dir: &Path) -> Result<Vec<DispatchQueueEntry>, Failure> {
+    let store = QueueStore::new(state_dir);
+    let snap = store.snapshot_locked().map_err(|error| {
+        Failure::Operation(format!("could not snapshot the dispatch queue: {error}"))
+    })?;
+    Ok(snap
+        .waiting
+        .into_iter()
+        .map(|queued| DispatchQueueEntry {
+            task_id: queued.ticket.task_id,
+            project: queued.ticket.project,
+            role: queued.ticket.role,
+            seq: queued.seq,
+            enqueued_at: queued.ticket.enqueued_at,
+            seat_chain: queued.ticket.seat_chain,
+        })
+        .collect())
+}
+
+/// Warn when a snapshotted ticket is gone. Tickets stay on disk through an
+/// upgrade; resume does not recreate them (the brief body is not in the
+/// manifest).
+fn warn_missing_dispatch_tickets(
+    state_dir: &Path,
+    manifest: &LifecycleManifest,
+) -> Result<(), Failure> {
+    if manifest.dispatch_queue.is_empty() {
+        return Ok(());
+    }
+    let snap = QueueStore::new(state_dir).snapshot().map_err(|error| {
+        Failure::Operation(format!("could not read the dispatch queue: {error}"))
+    })?;
+    let live: HashSet<&str> = snap
+        .waiting
+        .iter()
+        .map(|queued| queued.ticket.task_id.as_str())
+        .collect();
+    for entry in &manifest.dispatch_queue {
+        if !live.contains(entry.task_id.as_str()) {
+            eprintln!(
+                "warning: dispatch-queue ticket {} is missing after upgrade; it was not recreated",
+                entry.task_id
+            );
+        }
+    }
+    Ok(())
+}
+
 fn snapshot_seat_caps(config: &Config, state_dir: &Path) -> BTreeMap<String, u32> {
     let mut caps = BTreeMap::new();
     for seat in config.accounts.keys() {
@@ -1223,6 +1274,11 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
         fleet_snapshot,
     );
     manifest.deadline_at = compute_deadline_at(now, timeout);
+    let dispatch_queue = snapshot_dispatch_queue(&state_dir)?;
+    if !dispatch_queue.is_empty() {
+        manifest.dispatch_queue_supported = true;
+        manifest.dispatch_queue = dispatch_queue;
+    }
 
     let mut statuses: Vec<PrepStatus> = Vec::with_capacity(targets.len());
     let mut non_hub_open: Vec<usize> = Vec::new();
@@ -1810,6 +1866,7 @@ fn run_upgrade_resume(
     timeout: Duration,
     dry_run: bool,
 ) -> Result<(), Failure> {
+    warn_missing_dispatch_tickets(state_dir, &manifest)?;
     let mut targets = Vec::new();
     for (idx, project) in manifest.projects.iter().enumerate() {
         if !project.was_open {

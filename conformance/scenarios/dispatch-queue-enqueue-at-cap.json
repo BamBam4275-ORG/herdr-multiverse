@@ -1,0 +1,56 @@
+{
+  "id": "dispatch-queue-enqueue-at-cap",
+  "description": "Rust-only (`queue` / default-on enqueue have no Python oracle leaf). `dispatch --yes` at fleet cap with `[queue] enabled` default true prints `queued <task> position 1` on stdout, exits 0, and creates no pane: the occupying worker is an unrecorded Scout on project `other` (`max_concurrent = 1`), and the one scripted `agent list` keeps that lane live so plan-time occupancy stays 1/1. Enqueue returns at plan time, so the transcript has no pane split / agent start. Current role names. Neutral names only.",
+  "dirs": {
+    "codex-home": {}
+  },
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n"
+      }
+    },
+    "other": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n",
+        ".multiverse/routing.log": "2026-12-08T00:00:00+00:00\tevent=dispatch\ttask=20261208-scout-ffffff\tproject=other\trole=scout\taccount=seat-a\tpool=codex:a\tagent=other-scou-sa\n2026-12-08T00:00:01+00:00\tevent=started\ttask=20261208-scout-ffffff\tpane=w1:p1\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "max_concurrent = 1\n\n[accounts.seat-a]\nkind = \"codex\"\nshort = \"sa\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home}}\"\npool = \"codex:a\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nscout = [\"seat-a\"]\n\n[projects.other]\npath = \"{{PROJECT:other}}\"\n\n[projects.other.chains]\nscout = [\"seat-a\"]\n\n[roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\ncodex = \"gpt-test\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "dispatch",
+        "{{PROJECT:sandbox}}",
+        "inspect the local project",
+        "--role",
+        "scout",
+        "--yes"
+      ],
+      "transcript": [
+        {
+          "match_argv": ["agent", "list"],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": [{\"name\": \"other-scou-sa\", \"agent_status\": \"working\", \"pane_id\": \"w1:p1\"}]}}\n"
+          }
+        }
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout": "queued <ID> position 1",
+        "stderr": ""
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true },
+    { "root": "other", "unchanged": true }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "id": "dispatch-queue-cancel-unknown",
+  "description": "Rust-only (`queue cancel` has no Python oracle leaf). `multiverse queue cancel <unknown>` on an empty queue exits 3 (ItemLookup) with `unknown task id <ID>` on stderr and writes nothing in the project tree. The id is a well-formed task id that is not queued, matching crates/mv-cli/tests/dispatch_queue_cli.rs cancel_unknown_exits_3.",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["queue", "cancel", "20261209-builder-ffffff"],
+      "transcript": [],
+      "expect": {
+        "exit": 3,
+        "stdout": "",
+        "stderr": "unknown task id <ID>"
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true }
+  ]
+}

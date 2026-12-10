@@ -1515,6 +1515,9 @@ impl LiveSource {
             }
             task.state_note = (!notes.is_empty()).then(|| notes.join(", "));
         }
+        // Lock-free; an empty or unreadable store adds nothing, so today's
+        // board is unchanged when the queue is missing.
+        tasks.extend(queued_task_snapshots(&self.state_dir, &project.name, now));
         ProjectSnapshot {
             name: project.name.clone(),
             short,
@@ -2156,6 +2159,60 @@ fn elapsed_secs(when: &str, now: OffsetDateTime) -> Option<u64> {
 
 fn elapsed_compact(when: &str, now: OffsetDateTime) -> Option<String> {
     elapsed_secs(when, now).map(compact_elapsed_u64)
+}
+
+/// Queued tickets for `project` as in-progress board cards. Snapshot is
+/// lock-free and creates nothing; a missing or unreadable store is empty.
+fn queued_task_snapshots(
+    state_dir: &Path,
+    project: &str,
+    now: OffsetDateTime,
+) -> Vec<DispatchedTaskSnapshot> {
+    let Ok(snapshot) = mv_state::queue_store::QueueStore::new(state_dir).snapshot() else {
+        return Vec::new();
+    };
+    snapshot
+        .waiting
+        .iter()
+        .filter(|entry| entry.ticket.project == project)
+        .map(|entry| queued_task_snapshot(entry, now))
+        .collect()
+}
+
+fn queued_task_snapshot(
+    entry: &mv_state::queue_store::QueuedTicket,
+    now: OffsetDateTime,
+) -> DispatchedTaskSnapshot {
+    let ticket = &entry.ticket;
+    let elapsed_seconds = mv_engine::queue::wait_seconds_since(&ticket.enqueued_at, now);
+    let (corner_clock, corner_age) = card_corner_from_stamp(&ticket.enqueued_at, now);
+    let account = ticket
+        .seat_chain
+        .first()
+        .filter(|seat| !seat.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "-".to_string());
+    DispatchedTaskSnapshot {
+        task_id: ticket.task_id.clone(),
+        title: ticket
+            .title
+            .as_deref()
+            .map(mv_board::layout::sanitize_title),
+        role: display_role(&ticket.role),
+        account,
+        elapsed_text: compact_elapsed(elapsed_seconds as i64),
+        elapsed_seconds: Some(elapsed_seconds),
+        limited_count: 0,
+        outcome: None,
+        live_status: None,
+        state_note: Some(format!("queued, position {}", entry.position)),
+        stale_pane_note: None,
+        dirty_done_detail: None,
+        acknowledged: false,
+        corner_clock,
+        corner_age,
+        agent: None,
+    }
 }
 
 fn display_role(raw: &str) -> String {
@@ -5505,6 +5562,107 @@ short = "cl"
             agent_fingerprint: std::cell::Cell::new(0),
             tokens_24h_cache: std::cell::RefCell::new(HashMap::new()),
         }
+    }
+
+    fn queued_ticket(task_id: &str, project: &str, role: &str) -> mv_state::queue_store::Ticket {
+        mv_state::queue_store::Ticket {
+            schema_version: mv_state::queue_store::SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            project: project.to_string(),
+            card: String::new(),
+            role: role.to_string(),
+            priority: 0,
+            enqueued_at: "2026-12-09T00:00:00Z".to_string(),
+            seat_chain: vec!["seat-a".to_string()],
+            prefer: Vec::new(),
+            pin: "unpinned".to_string(),
+            pool: "fleet".to_string(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: Some("Queued work".to_string()),
+            column: None,
+            full: false,
+            from_revise: None,
+        }
+    }
+
+    fn enqueue_queued(state_dir: &Path, task_id: &str, project: &str, role: &str) {
+        mv_state::queue_store::QueueStore::new(state_dir)
+            .enqueue(
+                &queued_ticket(task_id, project, role),
+                &format!("# Task {task_id}\n"),
+                &serde_json::json!({ "task": task_id }),
+            )
+            .unwrap();
+    }
+
+    /// Slice 5: two queued tickets for the shown project land in IN
+    /// PROGRESS with fleet positions; a ticket for another project does
+    /// not; missing and empty queues leave the same empty task list.
+    #[test]
+    fn queued_tickets_appear_in_progress_and_empty_queue_is_unchanged() {
+        let root = temp_project("queued-board");
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let config = mv_config::load::load_config_str(
+            &format!("[projects.local]\npath = {:?}\n", root.to_str().unwrap()),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let source = live_source(config, &state_dir);
+        let project = source.config.projects.get("local").unwrap();
+        let now = OffsetDateTime::parse(
+            "2026-12-09T00:12:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+
+        let missing = source.project_snapshot(project, None, now, "-");
+        assert!(missing.tasks.is_empty(), "{:?}", missing.tasks);
+        std::fs::create_dir_all(mv_state::queue_store::tickets_dir(&state_dir)).unwrap();
+        let empty = source.project_snapshot(project, None, now, "-");
+        assert!(empty.tasks.is_empty(), "{:?}", empty.tasks);
+        let (blocked_empty, progress_empty) = mv_board::card::split_dispatched(&empty.tasks);
+        assert!(blocked_empty.is_empty());
+        assert!(progress_empty.is_empty());
+
+        enqueue_queued(&state_dir, "20261209-builder-aaaaaa", "local", "builder");
+        enqueue_queued(&state_dir, "20261209-scout-bbbbbb", "local", "scout");
+        enqueue_queued(&state_dir, "20261209-builder-cccccc", "shared", "builder");
+        let snapshot = source.project_snapshot(project, None, now, "-");
+        assert_eq!(
+            snapshot
+                .tasks
+                .iter()
+                .map(|task| (task.task_id.as_str(), task.state_note.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("20261209-builder-aaaaaa", Some("queued, position 1")),
+                ("20261209-scout-bbbbbb", Some("queued, position 2")),
+            ]
+        );
+        assert_eq!(snapshot.tasks[0].elapsed_seconds, Some(720));
+        assert_eq!(snapshot.tasks[0].elapsed_text, "12m");
+        assert_eq!(snapshot.tasks[0].account, "seat-a");
+        assert_eq!(snapshot.tasks[0].role, "builder");
+        let (blocked, progress) = mv_board::card::split_dispatched(&snapshot.tasks);
+        assert!(blocked.is_empty());
+        assert_eq!(progress.len(), 2);
+        assert!(progress[0]
+            .status_text
+            .as_ref()
+            .unwrap()
+            .contains("queued, position 1"));
+        assert!(progress[1]
+            .status_text
+            .as_ref()
+            .unwrap()
+            .contains("queued, position 2"));
     }
 
     /// Slice 6 falsifier: the board must show grants from the store only,

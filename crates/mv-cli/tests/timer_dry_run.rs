@@ -96,6 +96,34 @@ fn dry_run_bakes_the_absolute_fleet_env_and_this_binary_and_writes_nothing() {
     assert!(!out.contains("MULTIVERSE_READ_ONLY"), "{out}");
 }
 
+/// No LaunchAgent/systemd unit in the sandbox HOME: refresh is a no-op.
+/// Does not install a timer first — that path reaches `id`/`pgrep` through
+/// the real runner, and a live `sweep --tick` on the host would refuse it.
+#[test]
+fn refresh_with_no_timer_exits_0_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let before = sandbox.snapshot();
+    for args in [
+        &["timer", "refresh"][..],
+        &["timer", "refresh", "--dry-run"],
+    ] {
+        let output = sandbox.cli(args);
+        assert_code(&output, 0);
+        let out = stdout(&output);
+        assert_eq!(
+            sandbox.snapshot(),
+            before,
+            "{} wrote something:\n{out}",
+            args.join(" ")
+        );
+        assert!(out.contains("not installed"), "{out}");
+        assert!(out.contains("nothing to refresh"), "{out}");
+        assert!(!out.contains("would run:"), "{out}");
+        assert!(!out.contains("launchctl"), "{out}");
+        assert!(!out.contains("systemctl"), "{out}");
+    }
+}
+
 #[test]
 fn a_missing_config_is_needs_config_before_anything_else() {
     let sandbox = Sandbox::new();

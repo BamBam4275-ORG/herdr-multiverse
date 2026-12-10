@@ -376,6 +376,27 @@ pub struct ProjectSnapshot {
     pub rescue_conflicts: Vec<String>,
 }
 
+/// Waiting dispatch-queue ticket metadata captured at upgrade-prep.
+/// Never carries the frozen brief body; tickets stay on disk through an
+/// upgrade and resume only verifies they are still present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchQueueEntry {
+    /// Task identifier for the queued dispatch.
+    pub task_id: String,
+    /// Target project name.
+    pub project: String,
+    /// Current role config key (e.g. `builder`, `seer`, `scout`).
+    pub role: String,
+    /// On-disk ticket sequence number (1-based, from the ticket file name).
+    pub seq: u64,
+    /// RFC 3339 timestamp when the ticket was enqueued.
+    pub enqueued_at: String,
+    /// Frozen seat names, in chain order, when the ticket recorded any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seat_chain: Vec<String>,
+}
+
 /// Durable heavy-slot admission queue entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -427,6 +448,18 @@ pub struct LifecycleManifest {
     pub queue_supported: bool,
     /// Queued heavy-slot requests to restore on resume.
     pub heavy_slot_queue: Vec<HeavySlotQueueEntry>,
+    /// Whether dispatch-queue ticket metadata was snapshotted. When `false`,
+    /// `dispatch_queue` must be empty. Older manifests omit this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dispatch_queue_supported: bool,
+    /// Waiting dispatch-queue tickets (metadata only, never the brief body)
+    /// recorded at upgrade-prep. Tickets stay on disk through an upgrade.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_queue: Vec<DispatchQueueEntry>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl LifecycleManifest {
@@ -450,6 +483,8 @@ impl LifecycleManifest {
             projects: Vec::new(),
             queue_supported: false,
             heavy_slot_queue: Vec::new(),
+            dispatch_queue_supported: false,
+            dispatch_queue: Vec::new(),
         }
     }
 
@@ -489,6 +524,7 @@ impl LifecycleManifest {
         self.validate_fleet()?;
         let project_names = self.validate_projects()?;
         self.validate_queue(&project_names)?;
+        self.validate_dispatch_queue()?;
 
         if self.state == ManifestState::Ready {
             for project in &self.projects {
@@ -878,6 +914,67 @@ impl LifecycleManifest {
 
         Ok(())
     }
+
+    fn validate_dispatch_queue(&self) -> Result<(), LifecycleManifestError> {
+        if !self.dispatch_queue_supported && !self.dispatch_queue.is_empty() {
+            return Err(
+                LifecycleManifestError::DispatchQueueUnsupportedWithEntries {
+                    count: self.dispatch_queue.len(),
+                },
+            );
+        }
+
+        let mut seen_tasks: HashSet<&str> = HashSet::with_capacity(self.dispatch_queue.len());
+        for entry in &self.dispatch_queue {
+            if !is_valid_identifier(&entry.task_id) {
+                return Err(LifecycleManifestError::InvalidDispatchQueueReference {
+                    task_id: entry.task_id.clone(),
+                    reason: "task_id is not a valid identifier".to_string(),
+                });
+            }
+            if !seen_tasks.insert(entry.task_id.as_str()) {
+                return Err(LifecycleManifestError::DuplicateDispatchQueueTask {
+                    task_id: entry.task_id.clone(),
+                });
+            }
+            if !is_valid_identifier(&entry.project) {
+                return Err(LifecycleManifestError::InvalidDispatchQueueReference {
+                    task_id: entry.task_id.clone(),
+                    reason: format!("project {:?} is not a valid identifier", entry.project),
+                });
+            }
+            if Role::from_config_key(&entry.role).is_err() {
+                return Err(LifecycleManifestError::InvalidDispatchQueueReference {
+                    task_id: entry.task_id.clone(),
+                    reason: format!("role {:?} is not a known current role key", entry.role),
+                });
+            }
+            if entry.seq < 1 {
+                return Err(LifecycleManifestError::InvalidDispatchQueueReference {
+                    task_id: entry.task_id.clone(),
+                    reason: "seq must be >= 1".to_string(),
+                });
+            }
+            if parse_flexible(&entry.enqueued_at).is_err() {
+                return Err(LifecycleManifestError::InvalidDispatchQueueReference {
+                    task_id: entry.task_id.clone(),
+                    reason: "invalid enqueued_at timestamp".to_string(),
+                });
+            }
+            if entry
+                .seat_chain
+                .iter()
+                .any(|seat| !is_valid_identifier(seat))
+            {
+                return Err(LifecycleManifestError::InvalidDispatchQueueReference {
+                    task_id: entry.task_id.clone(),
+                    reason: "seat_chain contains an invalid identifier".to_string(),
+                });
+            }
+        }
+
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1086,20 @@ pub enum LifecycleManifestError {
     /// Two heavy-slot queue entries share the same `request_id`.
     #[error("duplicate heavy_slot_queue request_id {request_id:?}")]
     DuplicateQueueRequest { request_id: String },
+
+    /// `dispatch_queue_supported` is `false` while `dispatch_queue` is non-empty.
+    #[error(
+        "lifecycle manifest has {count} dispatch_queue entry(ies) while dispatch_queue_supported is false"
+    )]
+    DispatchQueueUnsupportedWithEntries { count: usize },
+
+    /// A dispatch-queue entry failed validation.
+    #[error("invalid dispatch_queue entry {task_id:?}: {reason}")]
+    InvalidDispatchQueueReference { task_id: String, reason: String },
+
+    /// Two dispatch-queue entries share the same `task_id`.
+    #[error("duplicate dispatch_queue task_id {task_id:?}")]
+    DuplicateDispatchQueueTask { task_id: String },
 
     /// Another thread or process held the lifecycle lock past the timeout.
     #[error(
@@ -1244,7 +1355,8 @@ pub fn remove_with_timeout(
 /// Rename project `old` to `new` (and optionally update its stored `path`)
 /// inside an upgrade-resume manifest: `projects[].name` (recording `old`
 /// in that snapshot's `previous_names`), `projects[].path`,
-/// `projects[].pending_asks[].holder`, and `heavy_slot_queue[].project`.
+/// `projects[].pending_asks[].holder`, `heavy_slot_queue[].project`, and
+/// `dispatch_queue[].project`.
 /// Returns `true` if any field changed.
 ///
 /// `pending_asks[].asker` is deliberately left alone: it is the raw
@@ -1262,6 +1374,12 @@ pub fn rename_project_in_manifest(
         changed |= rename_project_in_snapshot(project, old, new, new_path);
     }
     for entry in &mut manifest.heavy_slot_queue {
+        if entry.project == old {
+            entry.project = new.to_string();
+            changed = true;
+        }
+    }
+    for entry in &mut manifest.dispatch_queue {
         if entry.project == old {
             entry.project = new.to_string();
             changed = true;
@@ -1604,6 +1722,15 @@ mod tests {
                 role: "builder".to_string(),
                 queued_at: "2026-12-04T18:01:00+00:00".to_string(),
                 deadline: Some("2026-12-04T18:20:00+00:00".to_string()),
+            }],
+            dispatch_queue_supported: true,
+            dispatch_queue: vec![DispatchQueueEntry {
+                task_id: "20261209-builder-aaaaaa".to_string(),
+                project: "alpha".to_string(),
+                role: "builder".to_string(),
+                seq: 1,
+                enqueued_at: "2026-12-04T18:02:00+00:00".to_string(),
+                seat_chain: vec!["seat-a".to_string()],
             }],
         }
     }
@@ -2154,6 +2281,31 @@ mod tests {
             Err(LifecycleManifestError::DuplicateQueueRequest { .. })
         ));
 
+        // Non-empty dispatch_queue with dispatch_queue_supported == false refused.
+        let mut m = base.clone();
+        m.dispatch_queue_supported = false;
+        assert!(matches!(
+            m.validate(),
+            Err(LifecycleManifestError::DispatchQueueUnsupportedWithEntries { count: 1 })
+        ));
+
+        // Empty dispatch_queue is valid whether or not the flag is set.
+        let mut m = base.clone();
+        m.dispatch_queue.clear();
+        m.dispatch_queue_supported = false;
+        assert!(m.validate().is_ok());
+        m.dispatch_queue_supported = true;
+        assert!(m.validate().is_ok());
+
+        // Duplicate dispatch_queue task_id refused.
+        let mut m = base.clone();
+        let dup_ticket = m.dispatch_queue[0].clone();
+        m.dispatch_queue.push(dup_ticket);
+        assert!(matches!(
+            m.validate(),
+            Err(LifecycleManifestError::DuplicateDispatchQueueTask { .. })
+        ));
+
         // Ready manifest cannot carry a project failure or rescue conflict.
         let mut m = base.clone();
         m.state = ManifestState::Ready;
@@ -2213,6 +2365,8 @@ mod tests {
         assert_eq!(manifest.state, ManifestState::Preparing);
         assert!(!manifest.queue_supported);
         assert!(manifest.heavy_slot_queue.is_empty());
+        assert!(!manifest.dispatch_queue_supported);
+        assert!(manifest.dispatch_queue.is_empty());
         save(dir.path(), &manifest).unwrap();
         assert_eq!(load(dir.path()).unwrap().unwrap(), manifest);
 
@@ -2227,6 +2381,23 @@ mod tests {
             assert_eq!(state.is_terminal(), state == ManifestState::Consumed);
         }
         assert!("unknown".parse::<ManifestState>().is_err());
+    }
+
+    #[test]
+    fn a_manifest_without_dispatch_queue_fields_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path();
+        let config_path = state_dir.join("config.toml");
+        let payload = format!(
+            r#"{{"schema_version":1,"kind":"upgrade-resume","state":"preparing","state_dir":{state},"created_at":"2026-12-04T18:00:00+00:00","config_path":{config},"fleet":{{"max_concurrent":1,"halt_owned_by_prep":false}},"projects":[],"queue_supported":false,"heavy_slot_queue":[]}}"#,
+            state = serde_json::to_string(&state_dir.to_string_lossy().into_owned()).unwrap(),
+            config = serde_json::to_string(&config_path.to_string_lossy().into_owned()).unwrap(),
+        );
+        fs::create_dir_all(lifecycle_dir(state_dir)).unwrap();
+        fs::write(manifest_path(state_dir), payload.as_bytes()).unwrap();
+        let loaded = load(state_dir).unwrap().expect("older manifest must load");
+        assert!(!loaded.dispatch_queue_supported);
+        assert!(loaded.dispatch_queue.is_empty());
     }
 
     #[test]
@@ -2360,6 +2531,7 @@ mod tests {
         // The asker is the raw `from_project` in hub's append-only log.
         assert_eq!(manifest.projects[1].pending_asks[0].asker, "alpha");
         assert_eq!(manifest.heavy_slot_queue[0].project, "beta");
+        assert_eq!(manifest.dispatch_queue[0].project, "beta");
         let bytes = to_bytes(&manifest).unwrap();
         assert_eq!(parse_bytes(&bytes, dir.path()).unwrap(), manifest);
 

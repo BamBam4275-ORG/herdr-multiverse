@@ -290,8 +290,11 @@ fact.
    reinstall from the new tag (e.g. `herdr plugin install <owner>/<repo>
    --ref v<version> --yes`), then re-link whatever symlink or `PATH` entry
    points at the installed binary — each install can resolve to a
-   different install root — and confirm with the tool's own
-   `--version` output.
+   different install root — atomically (`ln -s NEW <dir>/.multiverse.new &&
+   mv -f <dir>/.multiverse.new <link>`; never `cp` over a running binary),
+   run `multiverse timer refresh` so launchd refreshes the agent's launch
+   constraint (LWCR) after the new signature, and confirm with the tool's
+   own `--version` output. See [Upgrade to the latest release](../install.md#upgrade-to-the-latest-release).
 8. Pushing the tag triggers `.github/workflows/release.yml` automatically,
    which builds, attests, and publishes the GitHub Release with assets
    and `SHA256SUMS`.
@@ -384,6 +387,11 @@ GitHub repository settings, set by hand, outside of version control.
   a new release tag resolves to a new install directory each time, so
   anything that hardcoded the previous install's path (a symlink, a
   shell alias) silently keeps pointing at the old binary until re-linked.
+  Relink with an atomic rename in the same directory, then
+  `multiverse timer refresh`: `ln -sf` or `cp` onto a running signed
+  Mach-O, or a launchd agent whose LWCR is still pinned to the old
+  binary, can fail with `OS_REASON_CODESIGNING` until the agent is
+  re-bootstrapped.
 - **The version bump is five hand-edited files, checked only after the
   tag is pushed.** `Cargo.toml` (workspace version plus every crate's own
   pin), `Cargo.lock`, `herdr-plugin.toml`, `README.md`, and

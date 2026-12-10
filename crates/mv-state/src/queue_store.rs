@@ -371,6 +371,60 @@ impl QueueStore {
         Ok(())
     }
 
+    /// [`QueueStore::snapshot`] while holding `queue.lock`. A missing
+    /// directory is empty and creates nothing.
+    pub fn snapshot_locked(&self) -> Result<QueueSnapshot, StoreError> {
+        if !exists(&queue_dir(&self.state_dir))? {
+            return Ok(QueueSnapshot::default());
+        }
+        let _lock = mv_core::lock::acquire_default(&lock_path(&self.state_dir), LOCK_NAME)?;
+        self.snapshot()
+    }
+
+    /// Waiting tickets whose `project` is `old`, rewritten to `new` as
+    /// pretty JSON plus a trailing newline. A missing directory is empty
+    /// and creates nothing. Does not take `queue.lock`; the caller holds it
+    /// (or is a lock-free dry-run).
+    pub fn planned_project_rewrites(
+        &self,
+        old: &str,
+        new: &str,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>, StoreError> {
+        let mut out = Vec::new();
+        for name in list_ticket_names(&tickets_dir(&self.state_dir))? {
+            let bytes = match fs::read(&name.path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let mut ticket = parse_ticket(&bytes).map_err(|error| corrupt(&name.path, error))?;
+            if ticket.project != old {
+                continue;
+            }
+            ticket.project = new.to_string();
+            let mut ticket_bytes = serde_json::to_vec_pretty(&ticket)?;
+            ticket_bytes.push(b'\n');
+            out.push((name.path, ticket_bytes));
+        }
+        Ok(out)
+    }
+
+    /// Rewrite `project` from `old` to `new` on every waiting ticket under
+    /// `queue.lock`. A missing directory returns 0 and creates nothing.
+    pub fn rename_project(&self, old: &str, new: &str) -> Result<usize, StoreError> {
+        self.refuse_if_read_only()?;
+        if !exists(&queue_dir(&self.state_dir))? {
+            return Ok(0);
+        }
+        let _lock = mv_core::lock::acquire_default(&lock_path(&self.state_dir), LOCK_NAME)?;
+        let planned = self.planned_project_rewrites(old, new)?;
+        let count = planned.len();
+        for (path, bytes) in planned {
+            mv_core::atomic::write_atomic(&path, &bytes)?;
+        }
+        Ok(count)
+    }
+
     /// Run `f` holding `queue.lock`, for a drain's pick. Reentrant on this
     /// thread, so `f` may call [`QueueStore::cancel`] or
     /// [`QueueStore::snapshot`]. The caller already holds `dispatch.lock`.
@@ -1103,6 +1157,87 @@ mod tests {
             );
         }
         assert!(tree(dir.path()).is_empty());
+    }
+
+    // Revert that fails it: drop deny_unknown_fields, or require a field
+    // added after v1 without serde(default).
+    #[test]
+    fn a_v1_ticket_parses_and_an_unknown_field_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        queue(&store, "task-a");
+        let path = tickets_dir(dir.path()).join("000000000001-task-a.json");
+        let v1 = r#"{
+  "schema_version": 1,
+  "task_id": "task-a",
+  "project": "alpha",
+  "card": "",
+  "role": "builder",
+  "priority": 0,
+  "enqueued_at": "2026-12-09T10:00:00+00:00",
+  "seat_chain": ["claude-a"],
+  "prefer": [],
+  "pin": "unpinned",
+  "pool": "fleet",
+  "reviewing": [],
+  "exclude_vendor": [],
+  "commits": [],
+  "scope": [],
+  "input": [],
+  "full": false
+}
+"#;
+        fs::write(&path, v1).unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.waiting.len(), 1);
+        assert_eq!(snap.waiting[0].ticket.task_id, "task-a");
+        assert!(snap.waiting[0].ticket.into.is_none());
+        assert!(snap.waiting[0].ticket.title.is_none());
+        assert!(snap.waiting[0].ticket.column.is_none());
+        assert!(snap.waiting[0].ticket.from_revise.is_none());
+
+        let mut extra: serde_json::Value = serde_json::from_str(v1).unwrap();
+        extra["argv"] = serde_json::json!(["dispatch"]);
+        fs::write(&path, extra.to_string()).unwrap();
+        let error = store.snapshot().unwrap_err();
+        assert!(
+            matches!(&error, StoreError::CorruptTicket { path: named, .. } if named == &path),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("000000000001-task-a.json"),
+            "{error}"
+        );
+    }
+
+    // Revert that fails it: skip tickets whose project is old, or create
+    // dispatch-queue/ when the directory is missing.
+    #[test]
+    fn rename_project_rewrites_matching_tickets_and_missing_dir_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        assert_eq!(store.rename_project("local", "renamed").unwrap(), 0);
+        assert!(tree(dir.path()).is_empty());
+
+        let mut local = ticket("task-local");
+        local.project = "local".into();
+        store
+            .enqueue(&local, "# brief local\n", &serde_json::json!({}))
+            .unwrap();
+        let mut shared = ticket("task-shared");
+        shared.project = "shared".into();
+        store
+            .enqueue(&shared, "# brief shared\n", &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(store.rename_project("local", "renamed").unwrap(), 1);
+        let snap = store.snapshot().unwrap();
+        let by_id: std::collections::BTreeMap<_, _> = snap
+            .waiting
+            .iter()
+            .map(|entry| (entry.ticket.task_id.as_str(), entry.ticket.project.as_str()))
+            .collect();
+        assert_eq!(by_id["task-local"], "renamed");
+        assert_eq!(by_id["task-shared"], "shared");
     }
 
     // Revert that fails it: have with_lock skip the lock, or make its

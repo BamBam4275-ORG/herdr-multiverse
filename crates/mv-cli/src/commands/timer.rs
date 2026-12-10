@@ -1,4 +1,4 @@
-//! `multiverse timer install|uninstall|status`: the opt-in host clock for
+//! `multiverse timer install|uninstall|refresh|status`: the opt-in host clock for
 //! the Nexus quota park (card `20261130-b-f39dae`, slice 5 — backlog
 //! `20261203-b-57df22`).
 //!
@@ -40,6 +40,21 @@
 //! `status` ends with a `backup tick: needed|not needed` verdict
 //! ([`backup_verdict`]); the home Nexus seed runs its backup
 //! `sweep --tick` only on `needed`, so a healthy timer is never doubled.
+//! On macOS, `status` also reads `launchctl print` and, when properties
+//! contain `needs LWCR update` or the last exit reason is
+//! `OS_REASON_CODESIGNING`, adds a line telling the operator to run
+//! `multiverse timer refresh` (existing lines stay byte-identical when
+//! that condition is absent).
+//!
+//! `refresh` re-bootstraps every installed job after an upgrade or relink
+//! — the same bootout plus bootstrap as `install`, without rewriting a
+//! plist whose bytes already match — then `launchctl kickstart` without
+//! `-k`. launchd pins a launch-constraint (LWCR) code requirement to the
+//! old binary's signature; a kickstart alone does not refresh it. It
+//! refuses while a `multiverse sweep --tick` process is running (exit 1),
+//! because bootout of a running tick would kill it. On Linux it runs
+//! `systemctl --user daemon-reload` plus `systemctl --user start <unit>.timer`;
+//! a crontab fallback is a no-op. No timer installed: print that, exit 0.
 //!
 //! `install --status-interval-seconds N` (status feed slice 4,
 //! `docs/proposals/status-feed.md` §6) adds a second unit beside it that
@@ -57,7 +72,7 @@
 //! Opt-in only: nothing installs this automatically, `--dry-run` prints the
 //! files and commands and writes nothing, and `uninstall` removes exactly
 //! the files `install` wrote (each carries [`MARKER`]; a same-named file
-//! without it is refused, never deleted). Every `launchctl`/`systemctl`/`id`
+//! without it is refused, never deleted). Every `launchctl`/`systemctl`/`id`/`pgrep`
 //! call goes through [`Runner`], so tests never load a real agent.
 
 use std::{
@@ -140,7 +155,7 @@ pub(crate) enum Job {
 }
 
 impl Job {
-    /// Both jobs, in the order `install`, `uninstall` and `status` visit them.
+    /// Both jobs, in the order `install`, `uninstall`, `refresh` and `status` visit them.
     const ALL: [Self; 2] = [Self::SweepTick, Self::StatusWrite];
 
     fn launchd_label(self) -> &'static str {
@@ -469,6 +484,45 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
+/// `launchctl bootout gui/<uid>/<label>` — `install` (when replacing),
+/// `uninstall`, `refresh`, and install rollback all use this.
+fn launchd_bootout_argv(domain: &str, job: Job) -> Vec<String> {
+    argv(&[
+        "launchctl",
+        "bootout",
+        &format!("{domain}/{}", job.launchd_label()),
+    ])
+}
+
+/// `launchctl bootstrap gui/<uid> <plist>` — `install` and `refresh`.
+fn launchd_bootstrap_argv(domain: &str, plist: &Path) -> Vec<String> {
+    vec![
+        "launchctl".to_owned(),
+        "bootstrap".to_owned(),
+        domain.to_owned(),
+        plist.display().to_string(),
+    ]
+}
+
+/// `launchctl kickstart gui/<uid>/<label>` without `-k` — `refresh` only.
+/// `-k` would kill a running tick; we refuse instead of racing it.
+fn launchd_kickstart_argv(domain: &str, job: Job) -> Vec<String> {
+    argv(&[
+        "launchctl",
+        "kickstart",
+        &format!("{domain}/{}", job.launchd_label()),
+    ])
+}
+
+/// `launchctl print gui/<uid>/<label>` — `status` (loaded? and LWCR).
+fn launchd_print_argv(domain: &str, job: Job) -> Vec<String> {
+    argv(&[
+        "launchctl",
+        "print",
+        &format!("{domain}/{}", job.launchd_label()),
+    ])
+}
+
 fn shown(argv: &[String]) -> String {
     argv.iter()
         .map(|word| shell_quote(word))
@@ -664,6 +718,35 @@ fn job_crontab_line(host: &Host, job: Job, interval_minutes: u32) -> Result<Stri
         cron(&host.job_log_path(job).display().to_string())
     ));
     Ok(line)
+}
+
+/// Whether a `multiverse sweep --tick` process is alive. Booting out a
+/// LaunchAgent would kill it, so `refresh` refuses until it exits.
+fn sweep_tick_running(runner: &mut impl Runner) -> Result<bool, Failure> {
+    match runner.run(&argv(&["pgrep", "-f", "multiverse sweep --tick"])) {
+        Ok(out) => Ok(out.success),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Failure::Operation(format!(
+            "timer: cannot run `pgrep -f`: {e}"
+        ))),
+    }
+}
+
+/// `launchctl print` stdout after an upgrade that left the agent's launch
+/// constraint pinned to the previous binary.
+fn launchd_needs_refresh(print_stdout: &str) -> bool {
+    print_stdout.contains("needs LWCR update") || print_stdout.contains("OS_REASON_CODESIGNING")
+}
+
+fn emit_lwcr_hint(out: &mut String, print: &io::Result<RunOutput>) {
+    if print
+        .as_ref()
+        .is_ok_and(|o| o.success && launchd_needs_refresh(&o.stdout))
+    {
+        out.push_str(
+            "timer: needs refresh after an upgrade (launchd LWCR stale); run multiverse timer refresh\n",
+        );
+    }
 }
 
 /// `gui/<uid>`, the launchd domain of the invoking user.
@@ -866,6 +949,10 @@ pub(crate) fn run_with(
                 Platform::Linux => uninstall_systemd(host, runner, out, dry_run),
             }
         }
+        "refresh" => match host.platform {
+            Platform::MacOs => refresh_launchd(host, runner, out, dry_run),
+            Platform::Linux => refresh_systemd(host, runner, out, dry_run),
+        },
         "status" => {
             let state = match host.platform {
                 Platform::MacOs => status_launchd(host, runner, out)?,
@@ -943,17 +1030,8 @@ fn install_launchd(
     let mut steps = Vec::new();
     for ((job, interval), path) in jobs.iter().zip(&paths) {
         let replacing = path.exists();
-        let bootout = argv(&[
-            "launchctl",
-            "bootout",
-            &format!("{domain}/{}", job.launchd_label()),
-        ]);
-        let bootstrap = vec![
-            "launchctl".to_owned(),
-            "bootstrap".to_owned(),
-            domain.clone(),
-            path.display().to_string(),
-        ];
+        let bootout = launchd_bootout_argv(&domain, *job);
+        let bootstrap = launchd_bootstrap_argv(&domain, path);
         files.push((
             path.clone(),
             render_job_plist(host, *job, plist_seconds(*job, *interval)),
@@ -1020,11 +1098,7 @@ fn rollback_launchd(
 ) -> Result<(), Failure> {
     let mut left = Vec::new();
     for (job, path) in installed {
-        let bootout = argv(&[
-            "launchctl",
-            "bootout",
-            &format!("{domain}/{}", job.launchd_label()),
-        ]);
+        let bootout = launchd_bootout_argv(domain, *job);
         if let Err(error) = must_run(runner, &bootout) {
             left.push(format!(
                 "{} is still loaded; kept {} ({error})",
@@ -1164,13 +1238,7 @@ fn uninstall_launchd(
     let domain = launchd_domain(runner)?;
     let bootouts: Vec<Vec<String>> = present
         .iter()
-        .map(|(job, _)| {
-            argv(&[
-                "launchctl",
-                "bootout",
-                &format!("{domain}/{}", job.launchd_label()),
-            ])
-        })
+        .map(|(job, _)| launchd_bootout_argv(&domain, *job))
         .collect();
     if dry_run {
         print_plan(out, &[], &bootouts);
@@ -1261,6 +1329,137 @@ fn uninstall_systemd(
     Ok(())
 }
 
+/// Installed launchd jobs: every present plist, refused if any is foreign.
+fn installed_launchd_jobs(host: &Host) -> Result<Vec<(Job, PathBuf)>, Failure> {
+    let present: Vec<(Job, PathBuf)> = Job::ALL
+        .into_iter()
+        .map(|job| (job, host.job_plist_path(job)))
+        .filter(|(_, path)| path.exists())
+        .collect();
+    let paths: Vec<PathBuf> = present.iter().map(|(_, path)| path.clone()).collect();
+    refuse_foreign(&paths)?;
+    Ok(present)
+}
+
+/// Installed systemd jobs: both unit files present, refused if any present
+/// file is foreign. A half-written job (only the service or only the timer)
+/// is not refreshed.
+fn installed_systemd_jobs(host: &Host) -> Result<Vec<Job>, Failure> {
+    let mut jobs = Vec::new();
+    let mut paths = Vec::new();
+    for job in Job::ALL {
+        let service = host.job_service_path(job);
+        let timer = host.job_timer_path(job);
+        let service_exists = service.exists();
+        let timer_exists = timer.exists();
+        if service_exists {
+            paths.push(service);
+        }
+        if timer_exists {
+            paths.push(timer);
+        }
+        if service_exists && timer_exists {
+            jobs.push(job);
+        }
+    }
+    refuse_foreign(&paths)?;
+    Ok(jobs)
+}
+
+fn refresh_refuse_if_tick_running(runner: &mut impl Runner) -> Result<(), Failure> {
+    if sweep_tick_running(runner)? {
+        return Err(Failure::Operation(
+            "timer: a `multiverse sweep --tick` process is running; retry \
+             `multiverse timer refresh` when it exits"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn refresh_launchd(
+    host: &Host,
+    runner: &mut impl Runner,
+    out: &mut String,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let present = installed_launchd_jobs(host)?;
+    if present.is_empty() {
+        out.push_str(&format!(
+            "timer: not installed ({} absent); nothing to refresh\n",
+            host.plist_path().display()
+        ));
+        return Ok(());
+    }
+    refresh_refuse_if_tick_running(runner)?;
+    if !dry_run {
+        refuse_read_only(host, "refresh")?;
+    }
+    let domain = launchd_domain(runner)?;
+    if dry_run {
+        let mut commands = Vec::new();
+        for (job, path) in &present {
+            commands.push(launchd_bootout_argv(&domain, *job));
+            commands.push(launchd_bootstrap_argv(&domain, path));
+            commands.push(launchd_kickstart_argv(&domain, *job));
+        }
+        print_plan(out, &[], &commands);
+        return Ok(());
+    }
+    for (job, path) in &present {
+        // Same as install: a not-loaded agent just fails bootout, harmlessly.
+        let _ = runner.run(&launchd_bootout_argv(&domain, *job));
+        must_run(runner, &launchd_bootstrap_argv(&domain, path))?;
+        must_run(runner, &launchd_kickstart_argv(&domain, *job))?;
+        out.push_str(&format!("timer: refreshed {}\n", job.launchd_label()));
+    }
+    Ok(())
+}
+
+fn refresh_systemd(
+    host: &Host,
+    runner: &mut impl Runner,
+    out: &mut String,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let jobs = installed_systemd_jobs(host)?;
+    if jobs.is_empty() {
+        out.push_str(&format!(
+            "timer: not installed (no {SYSTEMD_UNIT} units in {}); nothing to refresh\n",
+            host.unit_dir().display()
+        ));
+        return Ok(());
+    }
+    refresh_refuse_if_tick_running(runner)?;
+    if !dry_run {
+        refuse_read_only(host, "refresh")?;
+    }
+    if !systemd_user_available(runner) {
+        out.push_str("timer: systemd --user is not available; a crontab entry needs no refresh\n");
+        return Ok(());
+    }
+    let mut commands = vec![argv(&["systemctl", "--user", "daemon-reload"])];
+    for job in &jobs {
+        commands.push(argv(&[
+            "systemctl",
+            "--user",
+            "start",
+            &format!("{}.timer", job.systemd_unit()),
+        ]));
+    }
+    if dry_run {
+        print_plan(out, &[], &commands);
+        return Ok(());
+    }
+    for command in &commands {
+        must_run(runner, command)?;
+    }
+    for job in &jobs {
+        out.push_str(&format!("timer: refreshed {}.timer\n", job.systemd_unit()));
+    }
+    Ok(())
+}
+
 /// `StartInterval` back out of an installed plist, in minutes.
 fn plist_interval_minutes(text: &str) -> Option<u64> {
     plist_interval_seconds(text).map(|seconds| seconds / 60)
@@ -1309,14 +1508,15 @@ fn status_launchd(
             path.display()
         )),
     }
-    let target = format!("{}/{LAUNCHD_LABEL}", launchd_domain(runner)?);
-    let loaded = runner
-        .run(&argv(&["launchctl", "print", &target]))
-        .is_ok_and(|o| o.success);
+    let domain = launchd_domain(runner)?;
+    let target = format!("{domain}/{LAUNCHD_LABEL}");
+    let print = runner.run(&launchd_print_argv(&domain, Job::SweepTick));
+    let loaded = print.as_ref().is_ok_and(|o| o.success);
     out.push_str(&format!(
         "loaded: {} ({target})\n",
         if loaded { "yes" } else { "no" }
     ));
+    emit_lwcr_hint(out, &print);
     state.loaded = Some(loaded);
     Ok(state)
 }
@@ -1407,14 +1607,15 @@ fn status_job_launchd(
             path.display()
         )),
     }
-    let target = format!("{}/{STATUS_LAUNCHD_LABEL}", launchd_domain(runner)?);
-    let loaded = runner
-        .run(&argv(&["launchctl", "print", &target]))
-        .is_ok_and(|o| o.success);
+    let domain = launchd_domain(runner)?;
+    let target = format!("{domain}/{STATUS_LAUNCHD_LABEL}");
+    let print = runner.run(&launchd_print_argv(&domain, Job::StatusWrite));
+    let loaded = print.as_ref().is_ok_and(|o| o.success);
     out.push_str(&format!(
         "status job loaded: {} ({target})\n",
         if loaded { "yes" } else { "no" }
     ));
+    emit_lwcr_hint(out, &print);
     Ok(())
 }
 
@@ -1499,6 +1700,7 @@ mod tests {
                 .iter()
                 .filter(|call| {
                     !(call[0] == "id"
+                        || call[0] == "pgrep"
                         || call.get(1).is_some_and(|w| w == "print")
                         || call
                             .get(2)
@@ -1522,6 +1724,15 @@ mod tests {
                 return Ok(RunOutput {
                     success: true,
                     stdout: "501\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            if argv[0] == "pgrep" {
+                // No matching process: pgrep exits 1. Tests that need a live
+                // tick override this with `answer`.
+                return Ok(RunOutput {
+                    success: false,
+                    stdout: String::new(),
                     stderr: String::new(),
                 });
             }
@@ -1924,6 +2135,7 @@ mod tests {
             out.ends_with("backup tick: not needed (timer ran 0m ago, every 45m)\n"),
             "{out}"
         );
+        assert!(!out.contains("needs refresh"), "{out}");
         assert!(runner.mutating_calls().is_empty());
     }
 
@@ -2733,6 +2945,235 @@ mod tests {
         );
         assert!(result.unwrap_err().to_string().contains("multiple of 60"));
         assert!(out.is_empty(), "{out}");
+    }
+
+    fn launchctl_print_stdout(text: &str) -> io::Result<RunOutput> {
+        Ok(RunOutput {
+            success: true,
+            stdout: text.into(),
+            stderr: String::new(),
+        })
+    }
+
+    #[test]
+    fn macos_refresh_dry_run_prints_bootout_bootstrap_and_kickstart_without_k() {
+        let f = fixture(Platform::MacOs);
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--status-interval-seconds", "45"],
+        )
+        .0
+        .unwrap();
+        let before = fs::read(f.host.plist_path()).unwrap();
+        let status_plist = f.host.job_plist_path(Job::StatusWrite);
+        let status_before = fs::read(&status_plist).unwrap();
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut runner, &["refresh", "--dry-run"]);
+        result.unwrap();
+        assert_eq!(fs::read(f.host.plist_path()).unwrap(), before);
+        assert_eq!(fs::read(&status_plist).unwrap(), status_before);
+        assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+        assert!(out.contains("nothing written"), "{out}");
+        for (job, path) in [
+            (Job::SweepTick, f.host.plist_path()),
+            (Job::StatusWrite, status_plist),
+        ] {
+            let label = job.launchd_label();
+            assert!(
+                out.contains(&format!("would run: launchctl bootout gui/501/{label}")),
+                "{label}: {out}"
+            );
+            assert!(
+                out.contains(&format!(
+                    "would run: launchctl bootstrap gui/501 {}",
+                    shell_quote(&path.display().to_string())
+                )),
+                "{label}: {out}"
+            );
+            assert!(
+                out.contains(&format!("would run: launchctl kickstart gui/501/{label}")),
+                "{label}: {out}"
+            );
+        }
+        assert!(!out.contains("kickstart -k"), "{out}");
+        assert!(!out.contains("would write"), "{out}");
+    }
+
+    #[test]
+    fn macos_refresh_rebootstrap_then_kickstart_without_rewriting_the_plist() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let before = fs::read(f.host.plist_path()).unwrap();
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        result.unwrap();
+        assert_eq!(fs::read(f.host.plist_path()).unwrap(), before);
+        let verbs: Vec<&str> = runner
+            .mutating_calls()
+            .iter()
+            .map(|c| c[1].as_str())
+            .collect();
+        assert_eq!(verbs, ["bootout", "bootstrap", "kickstart"]);
+        assert!(runner.ran(&["launchctl", "kickstart", "gui/501/multiverse.sweep-tick"]));
+        assert!(!runner.calls.iter().any(|c| c.iter().any(|w| w == "-k")));
+        assert!(
+            out.contains("timer: refreshed multiverse.sweep-tick"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn refresh_refuses_while_a_tick_is_running() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let mut runner = FakeRunner::default().answer(
+            &["pgrep", "-f", "multiverse sweep --tick"],
+            Ok(RunOutput {
+                success: true,
+                stdout: "4242\n".into(),
+                stderr: String::new(),
+            }),
+        );
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), 1);
+        assert!(err.to_string().contains("retry"), "{err}");
+        assert!(err.to_string().contains("multiverse sweep --tick"), "{err}");
+        assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+        assert!(!runner
+            .calls
+            .iter()
+            .any(|c| c.get(1).is_some_and(|w| w == "bootout")));
+        assert!(out.is_empty(), "{out}");
+        assert!(f.host.plist_path().exists());
+    }
+
+    #[test]
+    fn refresh_with_no_timer_installed_exits_0_and_issues_nothing() {
+        for platform in [Platform::MacOs, Platform::Linux] {
+            let f = fixture(platform);
+            let mut runner = FakeRunner::default();
+            let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+            result.unwrap();
+            assert!(out.contains("not installed"), "{out}");
+            assert!(out.contains("nothing to refresh"), "{out}");
+            assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+            assert!(
+                !runner.calls.iter().any(|c| c[0] == "pgrep"),
+                "{platform:?}: {:?}",
+                runner.calls
+            );
+            assert!(files_under(&f.host.home).is_empty(), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn linux_refresh_issues_daemon_reload_plus_start() {
+        let f = fixture(Platform::Linux);
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--status-interval-seconds", "60"],
+        )
+        .0
+        .unwrap();
+        let mut dry = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut dry, &["refresh", "--dry-run"]);
+        result.unwrap();
+        assert!(dry.mutating_calls().is_empty(), "{:?}", dry.calls);
+        assert!(
+            out.contains("would run: systemctl --user daemon-reload"),
+            "{out}"
+        );
+        for unit in [
+            "multiverse-sweep-tick.timer",
+            "multiverse-status-write.timer",
+        ] {
+            assert!(
+                out.contains(&format!("would run: systemctl --user start {unit}")),
+                "{unit}: {out}"
+            );
+        }
+        assert!(!out.contains("would write"), "{out}");
+
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        result.unwrap();
+        assert!(runner.ran(&["systemctl", "--user", "daemon-reload"]));
+        assert!(runner.ran(&[
+            "systemctl",
+            "--user",
+            "start",
+            "multiverse-sweep-tick.timer"
+        ]));
+        assert!(runner.ran(&[
+            "systemctl",
+            "--user",
+            "start",
+            "multiverse-status-write.timer"
+        ]));
+        assert!(
+            out.contains("timer: refreshed multiverse-sweep-tick.timer"),
+            "{out}"
+        );
+        assert!(
+            out.contains("timer: refreshed multiverse-status-write.timer"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn linux_refresh_without_systemd_is_a_noop_when_units_exist() {
+        let f = fixture(Platform::Linux);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let mut runner = FakeRunner::default().without_systemd();
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        result.unwrap();
+        assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+        assert!(out.contains("needs no refresh"), "{out}");
+        assert!(f.host.timer_path().exists());
+    }
+
+    #[test]
+    fn macos_status_flags_a_stale_lwcr_and_is_byte_identical_without_it() {
+        let f = fixture(Platform::MacOs);
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--interval-minutes", "45"],
+        )
+        .0
+        .unwrap();
+        fs::write(f.host.log_path(), "tick\n").unwrap();
+
+        let mut clean = FakeRunner::default();
+        let (result, without) = exec(&f.host, &mut clean, &["status"]);
+        result.unwrap();
+        assert!(!without.contains("needs refresh"), "{without}");
+
+        let hint = "timer: needs refresh after an upgrade (launchd LWCR stale); run multiverse timer refresh\n";
+        let loaded = "loaded: yes (gui/501/multiverse.sweep-tick)\n";
+        for stdout in [
+            "properties = inferred program | needs LWCR update | managed LWCR | has LWCR\n",
+            "last exit reason = OS_REASON_CODESIGNING\n",
+        ] {
+            let mut stale = FakeRunner::default().answer(
+                &["launchctl", "print", "gui/501/multiverse.sweep-tick"],
+                launchctl_print_stdout(stdout),
+            );
+            let (result, with) = exec(&f.host, &mut stale, &["status"]);
+            result.unwrap();
+            assert!(with.contains(hint), "{stdout}: {with}");
+            let expected = without.replacen(loaded, &format!("{loaded}{hint}"), 1);
+            assert_eq!(with, expected, "{stdout}");
+        }
     }
 
     #[test]

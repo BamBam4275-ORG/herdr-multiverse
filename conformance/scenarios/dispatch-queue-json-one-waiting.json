@@ -1,0 +1,51 @@
+{
+  "id": "dispatch-queue-json-one-waiting",
+  "description": "Rust-only (`queue --json` has no Python oracle leaf). `multiverse queue --json` with one waiting ticket emits schema 1 (`schema_version`, `waiting[]`, `wait_seconds_by_project`) and never the frozen brief. Wait seconds are wall-clock (normalize.py does not fold a bare integer duration in run_scenario.py), so this pins the stable keys and nulls (`eta_seconds` is null with fewer than three start events) via stdout_contains, plus the unique brief marker via stdout_not_contains. Snapshot creates nothing and does not call Herdr. Current role names on the ticket.",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n"
+  },
+  "runtime_files": {
+    "dispatch-queue/tickets/000000000001-20261209-builder-aaaaaa.json": "{\n  \"schema_version\": 1,\n  \"task_id\": \"20261209-builder-aaaaaa\",\n  \"project\": \"sandbox\",\n  \"card\": \"\",\n  \"role\": \"builder\",\n  \"priority\": 0,\n  \"enqueued_at\": \"2026-12-09T00:00:00+00:00\",\n  \"seat_chain\": [\n    \"seat-a\"\n  ],\n  \"prefer\": [],\n  \"pin\": \"unpinned\",\n  \"pool\": \"fleet\",\n  \"reviewing\": [],\n  \"exclude_vendor\": [],\n  \"commits\": [],\n  \"scope\": [],\n  \"input\": [],\n  \"full\": false\n}\n",
+    "dispatch-queue/briefs/20261209-builder-aaaaaa.md": "# Task 20261209-builder-aaaaaa\nUNIQUE-BRIEF-MARKER-ca13a1-DO-NOT-EMIT\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["queue", "--json"],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "\"schema_version\":1",
+          "\"waiting\":[{",
+          "\"position\":1",
+          "\"task_id\":\"<ID>\"",
+          "\"project\":\"sandbox\"",
+          "\"role\":\"builder\"",
+          "\"enqueued_at\":\"<TIMESTAMP>\"",
+          "\"eta_seconds\":null",
+          "\"skip_reason\":null",
+          "\"own_queue\":null",
+          "\"wait_seconds_by_project\":{\"sandbox\":",
+          "\"count\":1"
+        ],
+        "stdout_not_contains": [
+          "UNIQUE-BRIEF-MARKER-ca13a1-DO-NOT-EMIT",
+          "# Task"
+        ],
+        "stderr": ""
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true }
+  ]
+}

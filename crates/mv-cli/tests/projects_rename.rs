@@ -9,6 +9,7 @@ use std::process::Output;
 use std::thread;
 use std::time::Duration;
 
+use mv_state::queue_store::{self, QueueStore, Ticket};
 use support::{assert_code, stderr, stdout, Sandbox};
 
 /// Run `multiverse` inside `sandbox` with `HERDR_PANE_ID` and
@@ -752,4 +753,104 @@ fn rename_with_path_moves_repo_and_repairs_worktrees() {
     let inbox = mv_in(&fx.sandbox, &new_dir, &["activity", "inbox", "--peek"]);
     assert_code(&inbox, 0);
     assert!(stdout(&inbox).contains("pre-rename hub notice"));
+}
+
+fn enqueue_waiting_ticket(state_dir: &Path, task_id: &str, project: &str) {
+    let ticket = Ticket {
+        schema_version: queue_store::SCHEMA_VERSION,
+        task_id: task_id.to_string(),
+        project: project.to_string(),
+        card: String::new(),
+        role: "builder".to_string(),
+        priority: 0,
+        enqueued_at: "2026-12-09T10:00:00+00:00".to_string(),
+        seat_chain: vec!["seat-a".to_string()],
+        prefer: Vec::new(),
+        pin: "unpinned".to_string(),
+        pool: "fleet".to_string(),
+        reviewing: Vec::new(),
+        into: None,
+        exclude_vendor: Vec::new(),
+        commits: Vec::new(),
+        scope: Vec::new(),
+        input: Vec::new(),
+        title: None,
+        column: None,
+        full: false,
+        from_revise: None,
+    };
+    QueueStore::new(state_dir)
+        .enqueue(
+            &ticket,
+            &format!("# Task {task_id}\n"),
+            &serde_json::json!({ "task": task_id }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn rename_preview_includes_dispatch_queue_ticket_rewrite_count() {
+    let sandbox = Sandbox::new();
+    let local = sandbox.root.join("local");
+    let shared = sandbox.root.join("shared");
+    for dir in [&local, &shared] {
+        fs::create_dir_all(dir).unwrap();
+        init_git(&sandbox, dir);
+    }
+    let config_path = sandbox.root.join("config/config.toml");
+    let mut config = fs::read_to_string(&config_path).unwrap();
+    config.push_str(&format!(
+        "\n[projects.local]\npath = '{local}'\nshort = \"lo\"\n\n[projects.local.chains]\nbuilder = [\"test-seat\"]\n\n[projects.shared]\npath = '{shared}'\nshort = \"sh\"\n\n[projects.shared.chains]\nbuilder = [\"test-seat\"]\n",
+        local = local.display(),
+        shared = shared.display(),
+    ));
+    fs::write(&config_path, &config).unwrap();
+    fs::copy(
+        &config_path,
+        sandbox.root.join("home/.config/multiverse/config.toml"),
+    )
+    .unwrap();
+
+    let state_dir = sandbox.root.join("runtime");
+    enqueue_waiting_ticket(&state_dir, "20261209-builder-local01", "local");
+    enqueue_waiting_ticket(&state_dir, "20261209-builder-shared01", "shared");
+    let telemetry = queue_store::telemetry_path(&state_dir);
+    fs::write(
+        &telemetry,
+        concat!(
+            r#"{"at":"2026-12-09T10:05:00+00:00","task_id":"20261209-builder-local01","project":"local","event":"enqueue","wait_seconds":0,"reason":null}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let telemetry_before = fs::read(&telemetry).unwrap();
+
+    let preview = mv_in(
+        &sandbox,
+        &local,
+        &["projects", "rename", "local", "renamed", "--dry-run"],
+    );
+    assert_code(&preview, 0);
+    let text = stdout(&preview);
+    assert!(
+        text.contains("1 waiting ticket") && text.contains("local -> renamed"),
+        "{text}"
+    );
+    assert_eq!(fs::read(&telemetry).unwrap(), telemetry_before);
+
+    let applied = mv_in(
+        &sandbox,
+        &local,
+        &["projects", "rename", "local", "renamed"],
+    );
+    assert_code(&applied, 0);
+    let snap = QueueStore::new(&state_dir).snapshot().unwrap();
+    let by_id: BTreeMap<_, _> = snap
+        .waiting
+        .iter()
+        .map(|entry| (entry.ticket.task_id.as_str(), entry.ticket.project.as_str()))
+        .collect();
+    assert_eq!(by_id["20261209-builder-local01"], "renamed");
+    assert_eq!(by_id["20261209-builder-shared01"], "shared");
+    assert_eq!(fs::read(&telemetry).unwrap(), telemetry_before);
 }

@@ -29,6 +29,8 @@
 //! [`list_view`] (slice 4, §2.10-§2.11) is the lock-free roll-up
 //! `multiverse queue` prints: wait, skip reason, ETA, and
 //! `wait_seconds_by_project`. The clap command only formats that view.
+//! [`status_view`] (slice 5) is that same wait roll-up shaped for
+//! `status --json` `fleet.dispatch_queue`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -730,6 +732,66 @@ pub fn wait_seconds_by_project(
         .collect()
 }
 
+/// One project row in [`QueueStatusView`]: live ticket count plus the
+/// slice 4 wait roll-up (live waits plus telemetry start events).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueStatusProject {
+    pub project: String,
+    pub waiting: u64,
+    pub wait_seconds_p50: u64,
+    pub wait_seconds_max: u64,
+}
+
+/// Slice 5 `status --json` `fleet.dispatch_queue` roll-up. Empty live
+/// queue is `waiting: 0` and `by_project: []`, even when telemetry has
+/// start events. Projects are sorted by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueStatusView {
+    pub waiting: u64,
+    pub by_project: Vec<QueueStatusProject>,
+}
+
+/// Lock-free status-feed roll-up from a queue snapshot and telemetry.
+/// Reuses [`list_view`]'s wait p50/max; does not compute ETA.
+pub fn status_view(
+    snapshot: &QueueSnapshot,
+    telemetry: &[TelemetryEvent],
+    now: time::OffsetDateTime,
+) -> QueueStatusView {
+    if snapshot.waiting.is_empty() {
+        return QueueStatusView {
+            waiting: 0,
+            by_project: Vec::new(),
+        };
+    }
+    let list = list_view(ListInputs {
+        snapshot,
+        telemetry,
+        now,
+        free_slots: None,
+    });
+    let mut live: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in &list.waiting {
+        *live.entry(entry.project.clone()).or_default() += 1;
+    }
+    let by_project = live
+        .into_iter()
+        .map(|(project, waiting)| {
+            let stats = list.wait_seconds_by_project.get(&project);
+            QueueStatusProject {
+                project,
+                waiting,
+                wait_seconds_p50: stats.map(|row| row.p50).unwrap_or(0),
+                wait_seconds_max: stats.map(|row| row.max).unwrap_or(0),
+            }
+        })
+        .collect();
+    QueueStatusView {
+        waiting: list.waiting.len() as u64,
+        by_project,
+    }
+}
+
 /// Whether a routing-log body names `task_id` as `event=dispatch` or
 /// `event=started`, with an exact `task=` field (not a prefix).
 pub fn routing_log_names_start(log: &str, task_id: &str) -> bool {
@@ -1352,6 +1414,44 @@ mod tests {
             json.contains("\"eta_seconds\":null") || json.contains("\"skip_reason\":\"fairness\"")
         );
         assert!(!json.contains("Build it"), "{json}");
+    }
+
+    /// Revert: emit by_project from start events when nothing is waiting,
+    /// or drop live waits from p50/max, and the status feed disagrees
+    /// with `queue --json`.
+    #[test]
+    fn status_view_is_empty_without_live_tickets_and_reuses_slice4_p50() {
+        let now = time::OffsetDateTime::parse(
+            "2026-12-08T00:02:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let telemetry = [
+            start_event("alpha", 10),
+            start_event("alpha", 50),
+            start_event("alpha", 30),
+        ];
+        let empty = status_view(&QueueSnapshot::default(), &telemetry, now);
+        assert_eq!(empty.waiting, 0);
+        assert!(empty.by_project.is_empty());
+
+        let snapshot = QueueSnapshot {
+            waiting: vec![
+                queued_entry(1, "20261209-builder-aaaaaa", "alpha", "fleet"),
+                queued_entry(2, "20261209-builder-bbbbbb", "beta", "own:beta"),
+            ],
+        };
+        let view = status_view(&snapshot, &telemetry, now);
+        assert_eq!(view.waiting, 2);
+        assert_eq!(view.by_project.len(), 2);
+        assert_eq!(view.by_project[0].project, "alpha");
+        assert_eq!(view.by_project[0].waiting, 1);
+        assert_eq!(view.by_project[0].wait_seconds_p50, 30);
+        assert_eq!(view.by_project[0].wait_seconds_max, 120);
+        assert_eq!(view.by_project[1].project, "beta");
+        assert_eq!(view.by_project[1].waiting, 1);
+        assert_eq!(view.by_project[1].wait_seconds_p50, 120);
+        assert_eq!(view.by_project[1].wait_seconds_max, 120);
     }
 
     /// Revert: treat a prefix of the task id as a match.
