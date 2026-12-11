@@ -1676,12 +1676,15 @@ impl LiveSource {
         binary: &str,
     ) -> ProjectSnapshot {
         let short = project_short(project);
+        let github = mv_state::github_freshness::load(&self.state_dir, &project.name)
+            .map(|entry| mv_state::github_freshness::board_label(&entry));
         let Some(raw_path) = project.path.value() else {
             return ProjectSnapshot {
                 name: project.name.clone(),
                 short,
                 tasks: Vec::new(),
                 backlog: Vec::new(),
+                github,
             };
         };
         let root = PathBuf::from(raw_path);
@@ -1745,6 +1748,7 @@ impl LiveSource {
             short,
             tasks,
             backlog,
+            github,
         }
     }
 }

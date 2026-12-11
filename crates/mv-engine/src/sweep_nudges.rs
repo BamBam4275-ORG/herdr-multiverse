@@ -641,6 +641,61 @@ fn account_for<'a>(task: &SweepTask, config: &'a Config) -> Option<&'a Account> 
     config.accounts.get(task.account.as_deref()?)
 }
 
+/// Fleet state directory the heavy store lives in — the same
+/// `config_state_dir_from_env(&config.source_path)` resolution every CLI
+/// command already uses. Unit tests never resolve process env: cargo's
+/// sentinel panics, and an inherited live `MULTIVERSE_STATE_DIR` would be
+/// the real fleet. They inject a temp dir through a thread-local instead.
+fn fleet_state_dir(config: &Config) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = config;
+        TEST_FLEET_STATE_DIR.with(|slot| slot.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        let raw = std::env::var_os("MULTIVERSE_STATE_DIR");
+        if raw.as_deref()
+            == Some(std::ffi::OsStr::new(
+                mv_config::load::FORBIDDEN_LIVE_STATE_DIR_SENTINEL,
+            ))
+        {
+            return None;
+        }
+        Some(mv_config::load::config_state_dir_from_env(
+            &config.source_path,
+        ))
+    }
+}
+
+/// Live holder and waiter `task_id`s across every pool. `None` when the
+/// snapshot cannot be read — callers then keep today's behaviour rather
+/// than skipping. One read per sweep call, never per lane.
+fn live_heavy_task_ids(config: &Config) -> Option<HashSet<String>> {
+    let state_dir = fleet_state_dir(config)?;
+    let snapshot = mv_state::heavy_store::snapshot(&state_dir).ok()?;
+    let mut ids = HashSet::new();
+    for pool in &snapshot.pools {
+        for holder in &pool.holders {
+            if let Some(task_id) = &holder.ticket.task_id {
+                ids.insert(task_id.clone());
+            }
+        }
+        for waiter in &pool.waiting {
+            if let Some(task_id) = &waiter.ticket.task_id {
+                ids.insert(task_id.clone());
+            }
+        }
+    }
+    Some(ids)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FLEET_STATE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Read `pane`'s visible text and classify it the same way every send in
 /// this module does: `Some(text)` only when the pane is safe to act on
 /// (readable, non-empty, no trust/approval/menu per [`crate::runner::
@@ -720,6 +775,7 @@ pub fn nudge_idle_lanes_to_finish(
     herdr: &mut impl Herdr,
 ) -> Vec<FinishNudge> {
     let recorded = recorded_task_ids(tasks);
+    let heavy_busy = live_heavy_task_ids(config);
     let mut results = Vec::new();
     for task in tasks {
         if !finish_nudge_base_eligible(task, config, project_root, now, sleep_intervals) {
@@ -751,6 +807,15 @@ pub fn nudge_idle_lanes_to_finish(
         // before the dry-run push and the one-shot claim so a later sweep
         // can still finish-nudge once the job ends.
         if crate::dispatch::pane_busy_with_background_work(&account.kind, &text) {
+            continue;
+        }
+        // A live heavy holder or waiter for this task is still using a
+        // slot (card `20261211-b-776889`). Skip the same way as a busy
+        // pane: before the dry-run list and the one-shot claim.
+        if heavy_busy
+            .as_ref()
+            .is_some_and(|ids| ids.contains(task.task_id.as_str()))
+        {
             continue;
         }
         if !apply {
@@ -1063,6 +1128,7 @@ pub fn cap_long_running_lanes(
     herdr: &mut impl Herdr,
 ) -> Vec<RuntimeCap> {
     let recorded = recorded_task_ids(tasks);
+    let heavy_busy = live_heavy_task_ids(config);
     let mut results = Vec::new();
     for task in tasks {
         if !base_running_candidate(task) {
@@ -1166,6 +1232,15 @@ pub fn cap_long_running_lanes(
         // is busy with background work and let the next sweep retry once
         // the shell finishes.
         if crate::dispatch::pane_busy_with_background_work(&account.kind, &text) {
+            continue;
+        }
+        // A live heavy holder or waiter for this task is still using a
+        // slot (card `20261211-b-776889`). Skip the same way as a busy
+        // pane: before the dry-run list and the one-shot claim.
+        if heavy_busy
+            .as_ref()
+            .is_some_and(|ids| ids.contains(task.task_id.as_str()))
+        {
             continue;
         }
         if !apply {
@@ -5186,6 +5261,278 @@ mod tests {
             herdr.prompts,
             vec![nudge_prompt(&root, &t, RUNTIME_CAP_PROMPT)]
         );
+    }
+
+    // --- heavy-slot skip (card 20261211-b-776889) ---------------------------
+
+    struct FleetStateDirGuard(Option<PathBuf>);
+    impl FleetStateDirGuard {
+        fn set(dir: PathBuf) -> Self {
+            let previous = TEST_FLEET_STATE_DIR.with(|slot| slot.replace(Some(dir)));
+            Self(previous)
+        }
+    }
+    impl Drop for FleetStateDirGuard {
+        fn drop(&mut self) {
+            TEST_FLEET_STATE_DIR.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+
+    /// Live heavy ticket plus the thread-local that points the skip at it.
+    /// Dropping unlinks the ticket and restores the previous override.
+    struct LiveHeavy {
+        _dir: tempfile::TempDir,
+        _ticket: mv_state::heavy_store::Ticket,
+        _slot: Option<mv_state::heavy_store::SlotGuard>,
+        _guard: FleetStateDirGuard,
+    }
+
+    fn live_heavy(task_id: Option<&str>, holder: bool) -> LiveHeavy {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ticket = mv_state::heavy_store::enqueue(
+            dir.path(),
+            "local",
+            mv_state::heavy_store::TicketMeta {
+                task_id: task_id.map(str::to_owned),
+                label: "cargo test".into(),
+                ..mv_state::heavy_store::TicketMeta::default()
+            },
+        )
+        .unwrap();
+        let slot = if holder {
+            Some(ticket.try_admit().unwrap().expect("admitted"))
+        } else {
+            None
+        };
+        let guard = FleetStateDirGuard::set(dir.path().to_path_buf());
+        LiveHeavy {
+            _dir: dir,
+            _ticket: ticket,
+            _slot: slot,
+            _guard: guard,
+        }
+    }
+
+    fn empty_heavy_store() -> (tempfile::TempDir, FleetStateDirGuard) {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = FleetStateDirGuard::set(dir.path().to_path_buf());
+        (dir, guard)
+    }
+
+    #[test]
+    fn a_lane_waiting_on_a_heavy_slot_is_never_finish_nudged() {
+        let _heavy = live_heavy(Some("t1"), false);
+        let root = temp_project();
+        let config = config_with_codex_account("");
+        let t = task("t1", "codex-main", "w1:p1", 1);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: "ready for next instruction",
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        for apply in [false, true] {
+            let results = nudge_idle_lanes_to_finish(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                apply,
+                now,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            );
+            assert!(results.is_empty(), "apply={apply}");
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!mv_state::nudge_memory::finish_nudge_already_sent(
+            &root,
+            "t1",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn a_lane_holding_a_heavy_slot_is_never_finish_nudged() {
+        let _heavy = live_heavy(Some("t1"), true);
+        let root = temp_project();
+        let config = config_with_codex_account("");
+        let t = task("t1", "codex-main", "w1:p1", 1);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: "ready for next instruction",
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        for apply in [false, true] {
+            let results = nudge_idle_lanes_to_finish(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                apply,
+                now,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            );
+            assert!(results.is_empty(), "apply={apply}");
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!mv_state::nudge_memory::finish_nudge_already_sent(
+            &root,
+            "t1",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn a_heavy_ticket_for_another_task_does_not_block_the_finish_nudge() {
+        let _heavy = live_heavy(Some("t2"), true);
+        let root = temp_project();
+        let config = config_with_codex_account("");
+        let t = task("t1", "codex-main", "w1:p1", 1);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: "ready for next instruction",
+            prompts: Vec::new(),
+        };
+        let results = nudge_idle_lanes_to_finish(
+            &root,
+            std::slice::from_ref(&t),
+            &live,
+            &config,
+            true,
+            mv_core::time::now_utc(),
+            &[],
+            &mut FakeAgents { live: live.clone() },
+            &mut herdr,
+        );
+        assert_eq!(results.len(), 1);
+        assert!(results[0].sent);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
+    }
+
+    #[test]
+    fn an_empty_heavy_store_does_not_change_finish_nudge_behaviour() {
+        let (_dir, _guard) = empty_heavy_store();
+        let root = temp_project();
+        let config = config_with_codex_account("");
+        let t = task("t1", "codex-main", "w1:p1", 1);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: "ready for next instruction",
+            prompts: Vec::new(),
+        };
+        let results = nudge_idle_lanes_to_finish(
+            &root,
+            std::slice::from_ref(&t),
+            &live,
+            &config,
+            true,
+            mv_core::time::now_utc(),
+            &[],
+            &mut FakeAgents { live: live.clone() },
+            &mut herdr,
+        );
+        assert_eq!(results.len(), 1);
+        assert!(results[0].sent);
+    }
+
+    #[test]
+    fn a_lane_waiting_on_a_heavy_slot_is_never_runtime_capped() {
+        let _heavy = live_heavy(Some("t1"), false);
+        let root = temp_project();
+        let config = config_with_claude_account("max_runtime_minutes = 60");
+        let t = task("t1", "claude-main", "w1:p1", 90);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: BACKGROUND_COMPLETED_IDLE,
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        for apply in [false, true] {
+            let results = cap_long_running_lanes(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                apply,
+                now,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            );
+            assert!(results.is_empty(), "apply={apply}");
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!mv_state::nudge_memory::runtime_cap_already_sent(
+            &root,
+            "t1",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn a_lane_holding_a_heavy_slot_is_never_runtime_capped() {
+        let _heavy = live_heavy(Some("t1"), true);
+        let root = temp_project();
+        let config = config_with_claude_account("max_runtime_minutes = 60");
+        let t = task("t1", "claude-main", "w1:p1", 90);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: BACKGROUND_COMPLETED_IDLE,
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        for apply in [false, true] {
+            let results = cap_long_running_lanes(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                apply,
+                now,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            );
+            assert!(results.is_empty(), "apply={apply}");
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!mv_state::nudge_memory::runtime_cap_already_sent(
+            &root,
+            "t1",
+            &BTreeSet::new()
+        ));
     }
 
     // --- waiting-on-task (card 20261204-b-967102) ---------------------------

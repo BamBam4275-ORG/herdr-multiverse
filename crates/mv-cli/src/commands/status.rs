@@ -16,9 +16,10 @@
 //! looking like an empty queue. It never asks Herdr and never writes.
 //!
 //! `--json` reads only; `--write` refreshes configured `[accounts.<name>.usage]`
-//! providers (throttled by `min_interval_s`) and atomically replaces
+//! providers (throttled by `min_interval_s`), re-probes stale GitHub
+//! freshness entries, and atomically replaces
 //! `<state>/status/status.json` at mode 0600, using the same serialized
-//! document. Concurrent writers take a monotonic collection-start generation
+//! document. `--json` alone never probes GitHub. Concurrent writers take a monotonic collection-start generation
 //! from `<state>/status/status.generation` and sample `generated_at` while
 //! holding `<state>/status/status.lock` before collecting. They reacquire
 //! that lock for compare-and-replace, advancing the published generation
@@ -88,6 +89,7 @@ use mv_config::roles::Role;
 use mv_engine::breaker;
 use mv_engine::queue::{status_view, wait_seconds_since, QueueStatusView};
 use mv_state::gauge::{GaugeEntry, GaugeMap};
+use mv_state::github_freshness::{self, GithubFreshness};
 use mv_state::grant_store;
 use mv_state::heavy_store;
 use mv_state::index::{records as index_records, Selector};
@@ -350,6 +352,8 @@ struct ProjectStatus {
     /// This project's lanes per capped or pinned seat; `null` when the
     /// project's history cannot be read (placeholder path).
     seat_lanes: Option<Vec<ProjectSeatLanes>>,
+    /// Cached GitHub freshness, or `null` when no cache file exists.
+    github: Option<GithubFreshness>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -395,12 +399,12 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
         mv_config::load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
     if text {
         let state_dir = state_dir_from_config(&path);
+        let now = mv_core::time::now_utc();
+        let mut projects = projects(&config, None);
+        attach_github(&mut projects, &state_dir);
         print!(
             "{}",
-            render_text(
-                &projects(&config, None),
-                queue_text_line(&state_dir, mv_core::time::now_utc()).as_deref(),
-            )
+            render_text(&projects, queue_text_line(&state_dir, now).as_deref(), now,)
         );
         return Ok(());
     }
@@ -412,6 +416,7 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
             mv_core::time::now_utc(),
         );
         let (generation, now) = next_generation(&state_dir)?;
+        github_freshness::refresh_if_stale(&config, &state_dir, now, github_freshness::DEFAULT_TTL);
         (Some(generation), now)
     } else {
         (None, mv_core::time::now_utc())
@@ -439,7 +444,11 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
 /// routing logs only — Herdr is never asked, and nothing is written; the
 /// full feed stays `--json`. `queue_line` is appended when the dispatch
 /// queue has waiting tickets or is unreadable.
-fn render_text(projects: &[ProjectStatus], queue_line: Option<&str>) -> String {
+fn render_text(
+    projects: &[ProjectStatus],
+    queue_line: Option<&str>,
+    now: OffsetDateTime,
+) -> String {
     let mut out = if projects.is_empty() {
         String::from("projects: (none)\n")
     } else {
@@ -461,6 +470,12 @@ fn render_text(projects: &[ProjectStatus], queue_line: Option<&str>) -> String {
             out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
             for borrowed in &project.borrowed_critics {
                 out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
+            }
+            if let Some(entry) = &project.github {
+                out.push_str(&format!(
+                    "    github: {}\n",
+                    github_freshness::status_label(entry, now)
+                ));
             }
         }
         out
@@ -531,6 +546,7 @@ struct GenerationSidecar {
 /// usage-provider refreshes), including during a halt.
 pub(super) fn write_tick(config: &Config, state_dir: &Path) -> Result<(), Failure> {
     let (generation, now) = next_generation(state_dir)?;
+    github_freshness::refresh_if_stale(config, state_dir, now, github_freshness::DEFAULT_TTL);
     let mut doc = collect(config, state_dir, now);
     doc.producer.trigger = "tick";
     write_snapshot(state_dir, generation, &encode(&doc)?)
@@ -678,7 +694,11 @@ fn build(
             dispatch_queue: dispatch_queue(state_dir, now),
         },
         seats: seats(config, state_dir, agents, now),
-        projects: projects(config, agents),
+        projects: {
+            let mut list = projects(config, agents);
+            attach_github(&mut list, state_dir);
+            list
+        },
         blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane)),
     }
 }
@@ -1176,6 +1196,12 @@ fn last_cycle_at(root: &Path) -> Option<String> {
         .map(rfc3339_z)
 }
 
+fn attach_github(projects: &mut [ProjectStatus], state_dir: &Path) {
+    for project in projects {
+        project.github = github_freshness::load(state_dir, &project.name);
+    }
+}
+
 fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus> {
     let view = projects_in_declaration_order(config);
     let (cycling, parked) = cycling_and_parked(config, &view, agents);
@@ -1341,6 +1367,7 @@ fn project_status(
         single_vendor_review: false,
         borrowed_critics: Vec::new(),
         seat_lanes: None,
+        github: None,
     };
     let Some(raw_path) = project.path.value() else {
         return status;
@@ -3027,7 +3054,7 @@ mod tests {
         let config = empty_config(dir.path());
         let now = time::macros::datetime!(2026-12-08 00:12:00 UTC);
         let projects = projects(&config, None);
-        let without = render_text(&projects, queue_text_line(dir.path(), now).as_deref());
+        let without = render_text(&projects, queue_text_line(dir.path(), now).as_deref(), now);
         assert_eq!(without, "projects: (none)\n");
         assert!(!without.contains("queue:"), "{without}");
 
@@ -3035,7 +3062,7 @@ mod tests {
         enqueue_status_ticket(dir.path(), "20261209-scout-bbbbbb", "shared");
         let line = queue_text_line(dir.path(), now);
         assert_eq!(line.as_deref(), Some("queue: 2 waiting (oldest 12m)"));
-        let with = render_text(&projects, line.as_deref());
+        let with = render_text(&projects, line.as_deref(), now);
         assert!(with.ends_with("queue: 2 waiting (oldest 12m)\n"), "{with}");
         assert!(with.starts_with("projects: (none)\n"), "{with}");
     }
@@ -3061,7 +3088,7 @@ mod tests {
                  multiverse queue cancel 20261209-builder-aaaaaa"
             )
         );
-        let text = render_text(&projects, line.as_deref());
+        let text = render_text(&projects, line.as_deref(), now);
         assert!(
             text.ends_with(
                 "queue: unreadable (corrupt ticket 000000000003-20261209-builder-aaaaaa.json); \
@@ -3070,5 +3097,129 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("waiting"), "{text}");
+    }
+
+    fn github_entry(
+        kind: github_freshness::GithubKind,
+        target: &str,
+        behind: Option<u64>,
+        error: Option<&str>,
+    ) -> GithubFreshness {
+        GithubFreshness {
+            kind,
+            target: target.into(),
+            local_sha: None,
+            remote_sha: None,
+            behind,
+            ahead: None,
+            last_push_at: Some("2026-01-01T00:00:00+00:00".into()),
+            last_export_at: Some("2026-01-01T00:00:00+00:00".into()),
+            checked_at: "2026-01-01T00:00:00+00:00".into(),
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn one_project_config(dir: &Path) -> Config {
+        let project = dir.join("project-a");
+        std::fs::create_dir_all(&project).unwrap();
+        let toml = format!(
+            r#"
+[accounts.seat-one]
+kind = "codex"
+short = "s1"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[projects.alpha]
+path = "{project}"
+"#,
+            project = project.display(),
+        );
+        mv_config::load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+    }
+
+    #[test]
+    fn plain_status_renders_each_github_kind_from_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let now = time::macros::datetime!(2026-01-02 00:00:00 UTC);
+        let mut projects = projects(&config, None);
+        let cases = [
+            (
+                github_entry(
+                    github_freshness::GithubKind::Mirror,
+                    "origin/main",
+                    Some(3),
+                    None,
+                ),
+                "    github: 3 behind origin/main (pushed 1d ago)\n",
+            ),
+            (
+                github_entry(
+                    github_freshness::GithubKind::Export,
+                    "origin/main",
+                    Some(5),
+                    None,
+                ),
+                "    github: export 5 source commits behind (exported 1d ago)\n",
+            ),
+            (
+                github_entry(
+                    github_freshness::GithubKind::Mirror,
+                    "origin/main",
+                    Some(0),
+                    None,
+                ),
+                "    github: up to date\n",
+            ),
+            (
+                github_entry(github_freshness::GithubKind::None, "", None, None),
+                "    github: no GitHub target\n",
+            ),
+            (
+                github_entry(
+                    github_freshness::GithubKind::Mirror,
+                    "origin/main",
+                    Some(3),
+                    Some("timed out"),
+                ),
+                "    github: unknown (timed out)\n",
+            ),
+        ];
+        for (entry, want) in cases {
+            projects[0].github = Some(entry);
+            let text = render_text(&projects, None, now);
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
+        projects[0].github = None;
+        let text = render_text(&projects, None, now);
+        assert!(!text.contains("github:"), "{text}");
+    }
+
+    #[test]
+    fn status_json_github_is_object_or_null_and_does_not_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let now = time::macros::datetime!(2026-01-02 00:00:00 UTC);
+        github_freshness::reset_probe_count();
+        let empty = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(github_freshness::probe_count(), 0);
+        assert!(empty.projects[0].github.is_none());
+        let encoded = encode(&empty).unwrap();
+        assert!(encoded.contains("\"github\":null"), "{encoded}");
+
+        let entry = github_entry(
+            github_freshness::GithubKind::Mirror,
+            "origin/main",
+            Some(3),
+            None,
+        );
+        github_freshness::write_cache_for_test(dir.path(), "alpha", &entry).unwrap();
+        github_freshness::reset_probe_count();
+        let filled = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(github_freshness::probe_count(), 0);
+        let github = filled.projects[0].github.as_ref().expect("cache");
+        assert_eq!(github.kind, github_freshness::GithubKind::Mirror);
+        assert_eq!(github.behind, Some(3));
     }
 }

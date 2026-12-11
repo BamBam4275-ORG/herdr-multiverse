@@ -55,6 +55,9 @@ pub struct ProjectSnapshot {
     pub short: String,
     pub tasks: Vec<DispatchedTaskSnapshot>,
     pub backlog: Vec<BacklogItemSnapshot>,
+    /// Compact GitHub freshness label (`gh 3↓`, `gh ok`, …), or `None`
+    /// when the project has no cache file so goldens stay byte-stable.
+    pub github: Option<String>,
 }
 
 /// Shared fleet-health data behind the ACCOUNTS/STATUS rows — the same for
@@ -145,7 +148,7 @@ fn render_status(health: &FleetHealth, width: usize) -> Vec<String> {
 pub fn render(snapshot: &BoardSnapshot, options: &RenderOptions) -> Vec<String> {
     let mut out = render_accounts(&snapshot.fleet_health, options.width);
     out.push(String::new());
-    out.push(truncate(&snapshot.project.name, options.width));
+    out.push(project_heading(&snapshot.project, options.width));
 
     let status = render_status(&snapshot.fleet_health, options.width);
     // Convert a whole-terminal row budget into what's left for the
@@ -220,11 +223,18 @@ pub fn render_by_project(fleet: &FleetSnapshot, options: &RenderOptions) -> Vec<
         .map(|rows| rows.saturating_sub(out.len() + status.len() + 2 * count + 2) / count.max(1));
     for project in &fleet.projects {
         out.push(String::new());
-        out.push(truncate(&project.name, options.width));
+        out.push(project_heading(project, options.width));
         out.extend(project_columns(project, options, height));
     }
     out.extend(status);
     out
+}
+
+fn project_heading(project: &ProjectSnapshot, width: usize) -> String {
+    match project.github.as_deref() {
+        Some(label) if !label.is_empty() => truncate(&format!("{}  {label}", project.name), width),
+        _ => truncate(&project.name, width),
+    }
 }
 
 fn place_cards(cards: Vec<Card>, project: &ProjectSnapshot) -> Vec<PlacedCard> {
@@ -419,6 +429,7 @@ mod tests {
             short: name.chars().take(4).collect(),
             tasks,
             backlog: Vec::new(),
+            github: None,
         }
     }
 
@@ -449,6 +460,40 @@ mod tests {
             assert!(cell_width(line) <= 120, "{line:?}");
         }
         assert_eq!(project_color("alpha"), project_color("alpha"));
+    }
+
+    #[test]
+    fn project_heading_renders_each_github_kind_and_omits_when_absent() {
+        let options = RenderOptions {
+            width: 80,
+            height: None,
+            limit: 10,
+            color: false,
+            cards_per_row: CardsPerRow::Auto,
+            statuses: StatusFilter::all(),
+        };
+        let labels = ["gh 3\u{2193}", "gh ok", "gh \u{2013}", "gh ?"];
+        for label in labels {
+            let mut project = project("alpha", Vec::new());
+            project.github = Some(label.into());
+            let snapshot = BoardSnapshot {
+                project,
+                fleet_health: FleetHealth::default(),
+            };
+            let lines = render(&snapshot, &options);
+            assert!(
+                lines.iter().any(|line| line.contains(label)),
+                "missing {label:?} in {lines:?}"
+            );
+        }
+        let project = project("alpha", Vec::new());
+        let snapshot = BoardSnapshot {
+            project,
+            fleet_health: FleetHealth::default(),
+        };
+        let lines = render(&snapshot, &options);
+        assert!(lines.iter().any(|line| line == "alpha"), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("gh ")), "{lines:?}");
     }
 
     /// The project-name header line was once the one rendered element

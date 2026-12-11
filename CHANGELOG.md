@@ -9,6 +9,22 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.42] - 2026-12-11
+
+### Added
+
+- Board, `workers`, and `status` show how far each project's GitHub remote
+  lags local main. Optional `[projects.<name>.github]` selects mirror or
+  export mode; the read-only probe is cached under
+  `<state>/github-freshness/` and never pushes.
+
+### Fixed
+
+- Sweep: never send the finish nudge or the runtime-cap wrap-up to a lane
+  queued in, or holding, a heavy slot. `heavy run` records the lane's task
+  id from its worktree cwd when `--task` is omitted, so those tickets match
+  the lane the sweep would otherwise finish.
+
 ## [0.1.41] - 2026-12-11
 
 ### Fixed

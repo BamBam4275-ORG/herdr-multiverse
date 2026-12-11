@@ -498,6 +498,7 @@ mod tests {
             short: "demo".into(),
             tasks: Vec::<DispatchedTaskSnapshot>::new(),
             backlog: Vec::new(),
+            github: None,
         }
     }
 

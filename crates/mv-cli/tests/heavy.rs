@@ -835,3 +835,66 @@ fn malformed_state_is_an_error_and_bad_arguments_create_no_state() {
     code(&output, 1);
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn task_id_comes_from_the_worktree_cwd_unless_task_is_passed() {
+    let sandbox = Sandbox::new("");
+    let lane = sandbox.path("project/.multiverse/worktrees/20260101-builder-aaaaaa/sub");
+    fs::create_dir_all(&lane).unwrap();
+    let holder = sandbox.hold("holder");
+
+    let mut from_cwd = Running(Some(
+        sandbox
+            .command(&[
+                "heavy", "run", "--wait", "10s", "--label", "from-cwd", "--", "true",
+            ])
+            .current_dir(&lane)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    sandbox.wait_for_waiters(1);
+    let status = sandbox.status();
+    let waiting = &local(&status)["waiting"][0];
+    assert_eq!(waiting["task"], "20260101-builder-aaaaaa");
+    assert_eq!(waiting["role"], "builder");
+    from_cwd.kill();
+    sandbox.wait_for_waiters(0);
+
+    let mut outside = sandbox.spawn(&[
+        "heavy", "run", "--wait", "10s", "--label", "outside", "--", "true",
+    ]);
+    sandbox.wait_for_waiters(1);
+    assert!(local(&sandbox.status())["waiting"][0]["task"].is_null());
+    outside.kill();
+    sandbox.wait_for_waiters(0);
+
+    let mut over = Running(Some(
+        sandbox
+            .command(&[
+                "heavy",
+                "run",
+                "--wait",
+                "10s",
+                "--task",
+                "20260101-critic-bbbbbb",
+                "--label",
+                "override",
+                "--",
+                "true",
+            ])
+            .current_dir(&lane)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    sandbox.wait_for_waiters(1);
+    let status = sandbox.status();
+    let waiting = &local(&status)["waiting"][0];
+    assert_eq!(waiting["task"], "20260101-critic-bbbbbb");
+    assert_eq!(waiting["role"], "critic");
+    over.kill();
+    holder.release();
+}

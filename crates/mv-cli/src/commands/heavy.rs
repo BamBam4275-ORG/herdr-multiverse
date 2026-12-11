@@ -303,23 +303,22 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         .expect("required command")
         .cloned()
         .collect();
-    let task = args.get_one::<String>("task").cloned();
-    if task
+    let explicit_task = args.get_one::<String>("task").cloned();
+    if explicit_task
         .as_deref()
         .is_some_and(|task| !mv_core::id::is_valid_identifier(task))
     {
         eprintln!("heavy: --task must be a valid task identifier");
         return Err(Failure::Reported(2));
     }
-    let role = task
-        .as_deref()
-        .and_then(|task| task.split('-').nth(1))
-        .and_then(|key| mv_config::roles::Role::from_any_config_key(key).ok())
-        .map(|role| role.config_key().to_owned());
-    let project = std::env::current_dir()
+    let cwd = std::env::current_dir()
         .ok()
-        .and_then(|cwd| cwd.canonicalize().ok())
-        .and_then(|cwd| super::project_for_path(config, &cwd).map(|(name, _)| name.to_owned()));
+        .and_then(|cwd| cwd.canonicalize().ok());
+    let task = explicit_task.or_else(|| cwd.as_deref().and_then(task_id_from_cwd));
+    let role = task.as_deref().and_then(role_from_task_id);
+    let project = cwd
+        .as_deref()
+        .and_then(|cwd| super::project_for_path(config, cwd).map(|(name, _)| name.to_owned()));
     let deadline = mv_core::time::format_seconds_utc(
         time::OffsetDateTime::now_utc() + time::Duration::seconds(limit.as_secs() as i64),
     );
@@ -456,6 +455,32 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     }
 }
 
+/// When `--task` is absent, the ticket's task id is the worktree directory
+/// name: `<project>/.multiverse/worktrees/<id>` or anything below it, if
+/// `<id>` is a valid identifier. The first such segment wins, so a nested
+/// `.multiverse` inside the lane does not replace the lane id.
+fn task_id_from_cwd(cwd: &Path) -> Option<String> {
+    let parts: Vec<_> = cwd.components().collect();
+    for window in parts.windows(3) {
+        if window[0].as_os_str() != ".multiverse" || window[1].as_os_str() != "worktrees" {
+            continue;
+        }
+        let id = window[2].as_os_str().to_str()?;
+        if mv_core::id::is_valid_identifier(id) {
+            return Some(id.to_owned());
+        }
+        return None;
+    }
+    None
+}
+
+fn role_from_task_id(task: &str) -> Option<String> {
+    task.split('-')
+        .nth(1)
+        .and_then(|key| mv_config::roles::Role::from_any_config_key(key).ok())
+        .map(|role| role.config_key().to_owned())
+}
+
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let (name, args) = args.subcommand().expect("required heavy verb");
     let config = super::load_config(args)?;
@@ -464,5 +489,34 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         "run" => run_command(args, &config, &state),
         "status" => status(args, &config, &state),
         _ => unreachable!("clap validates heavy verbs"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{role_from_task_id, task_id_from_cwd};
+    use std::path::Path;
+
+    #[test]
+    fn a_cwd_inside_a_worktree_records_the_lane_id_and_role() {
+        for cwd in [
+            "/project/.multiverse/worktrees/20260101-builder-aaaaaa/sub",
+            "/project/.multiverse/worktrees/20260101-builder-aaaaaa",
+        ] {
+            let task = task_id_from_cwd(Path::new(cwd)).expect(cwd);
+            assert_eq!(task, "20260101-builder-aaaaaa");
+            assert_eq!(role_from_task_id(&task).as_deref(), Some("builder"));
+        }
+    }
+
+    #[test]
+    fn a_cwd_outside_any_worktree_records_no_task_id() {
+        assert_eq!(task_id_from_cwd(Path::new("/project/src")), None);
+        assert_eq!(
+            task_id_from_cwd(Path::new(
+                "/project/.multiverse/tasks/20260101-builder-aaaaaa"
+            )),
+            None
+        );
     }
 }

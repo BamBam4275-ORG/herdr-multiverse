@@ -68,7 +68,7 @@ file there is its job (see [Migrating from Python](migrating-from-python.md)).
 | Location | Multiverse use |
 |---|---|
 | `$HERDR_PLUGIN_CONFIG_DIR/config.toml` | Fleet configuration — accounts, roles, and projects |
-| `$HERDR_PLUGIN_STATE_DIR` | Fleet runtime locks, caches, breakers, seat state, gauges, grants (`grant-state.json`), status snapshot (`status/status.json`, mode `0600`), notifications, directives, lifecycle manifest, and halt state |
+| `$HERDR_PLUGIN_STATE_DIR` | Fleet runtime locks, caches, breakers, seat state, gauges, grants (`grant-state.json`), status snapshot (`status/status.json`, mode `0600`), GitHub freshness (`github-freshness/<project>.json`, mode `0600`), notifications, directives, lifecycle manifest, and halt state |
 | Each project's `.multiverse/` | Task briefs/results/status, routing history, backlog, worktrees, Nexus seeds, and an optional `roster.toml` chain override |
 | Plugin checkout `bin/` and `target/` | Installed executable and optional build artifacts; no user config or fleet state |
 
@@ -82,6 +82,23 @@ to learn the real path: export it as `MULTIVERSE_STATE_DIR` for a CLI-only
 command with no managed action of its own (`config migrate`, `halt`,
 `sweep`) run bare, alongside the same `--config` those commands already
 need.
+
+Optional `[projects.<name>.github]` tells the fleet how to measure how far
+GitHub lags that project's local `main`. The probe is read-only (never a
+push), cached under `$HERDR_PLUGIN_STATE_DIR/github-freshness/<project>.json`
+(mode `0600`, default TTL 15 minutes), and shown on `status`, `workers`,
+and the board. `status --json` reads the cache only; `status --write`
+refreshes stale entries.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `remote` | `origin` | Remote name in the project repo, or a URL/path |
+| `branch` | `main` | Remote branch |
+| `source_tag` | unset | Glob such as `v*-source`; when set, export mode counts source commits after the highest matching local tag |
+| `enabled` | `true` | `false` reports no GitHub target without probing |
+
+Without a table, a project with an `origin` remote is mirrored against
+`origin/main`; without `origin`, there is no GitHub target.
 
 Every managed action and dashboard invocation sets `MULTIVERSE_CONFIG` and
 `MULTIVERSE_STATE_DIR` from the two Herdr directories, replacing inherited

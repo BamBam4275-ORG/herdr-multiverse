@@ -1054,6 +1054,8 @@ struct WorkersReport {
     /// the config uses `[seats.<seat>]`, a project `seat`, `queue = "own"`,
     /// or `seat_caps`, so a config without them reads exactly as before.
     placement: Option<PlacementReport>,
+    /// Short GitHub freshness label per project, from the cache only.
+    github: BTreeMap<String, String>,
 }
 
 /// `workers`' seat-cap and own-queue sections (card `20261207-b-540d0a`).
@@ -1484,6 +1486,7 @@ fn build_report_with_histories(
         orchestrator_count,
         grants: GrantReservations::default(),
         placement: None,
+        github: BTreeMap::new(),
     }
 }
 
@@ -1532,10 +1535,17 @@ fn render_text(report: &WorkersReport) -> String {
                 } else {
                     ""
                 };
+                let github_text = report
+                    .github
+                    .get(name)
+                    .map(|label| format!(", github: {label}"))
+                    .unwrap_or_default();
                 if name == mv_state::activity::HUB_PROJECT_NAME {
-                    format!("{name} {open_text} open, ceiling {ceiling}{dormant_text} (home hub)")
+                    format!(
+                        "{name} {open_text} open, ceiling {ceiling}{dormant_text}{github_text} (home hub)"
+                    )
                 } else {
-                    format!("{name} {open_text} open, ceiling {ceiling}{dormant_text}")
+                    format!("{name} {open_text} open, ceiling {ceiling}{dormant_text}{github_text}")
                 }
             })
             .collect::<Vec<_>>()
@@ -1679,8 +1689,13 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
         .projects
         .iter()
         .map(|(name, open, ceiling, _dormant)| {
+            let github = report
+                .github
+                .get(name)
+                .map(|label| format!(", \"github\": {}", json_escape(label)))
+                .unwrap_or_default();
             format!(
-                "{{\"ceiling\": {ceiling}, \"name\": {}, \"open\": {}}}",
+                "{{\"ceiling\": {ceiling}{github}, \"name\": {}, \"open\": {}}}",
                 json_escape(name),
                 json_opt_u32(*open)
             )
@@ -1826,6 +1841,23 @@ fn unrecorded_note(count: usize) -> Option<String> {
     (count > 0).then(|| format!("{count} unrecorded outcome(s), needs --reconcile"))
 }
 
+fn github_labels(
+    state_dir: &Path,
+    projects: &[(String, Option<u32>, u32, bool)],
+    now: time::OffsetDateTime,
+) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for (name, _, _, _) in projects {
+        if let Some(entry) = mv_state::github_freshness::load(state_dir, name) {
+            labels.insert(
+                name.clone(),
+                mv_state::github_freshness::status_label(&entry, now),
+            );
+        }
+    }
+    labels
+}
+
 struct WorkersOutputRequest<'a> {
     config: &'a Config,
     agents: Option<&'a [LiveAgent]>,
@@ -1862,6 +1894,10 @@ fn render_output_with_loader(
     );
     report.grants = req.grants;
     report.placement = placement_report(req.config, req.state_dir, &report.seats, &histories);
+    if let Some(state_dir) = req.state_dir {
+        let now = mv_core::time::now_utc();
+        report.github = github_labels(state_dir, &report.projects, now);
+    }
     if req.json {
         fill_last_activity(&mut report);
         render_json(&report, req.halt_state)
@@ -3753,6 +3789,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             orchestrator_count: Some(0),
             grants: GrantReservations::default(),
             placement: None,
+            github: BTreeMap::new(),
         };
         fill_last_activity(&mut report);
         let halt = mv_state::halt::HaltState {
@@ -3769,6 +3806,101 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             value["workers"][1]["last_activity"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn workers_render_each_github_kind() {
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        let now = time::macros::datetime!(2026-01-02 00:00:00 UTC);
+        let kinds = [
+            (
+                mv_state::github_freshness::GithubKind::Mirror,
+                Some(3),
+                None,
+                "3 behind origin/main (pushed 1d ago)",
+            ),
+            (
+                mv_state::github_freshness::GithubKind::Export,
+                Some(5),
+                None,
+                "export 5 source commits behind (exported 1d ago)",
+            ),
+            (
+                mv_state::github_freshness::GithubKind::Mirror,
+                Some(0),
+                None,
+                "up to date",
+            ),
+            (
+                mv_state::github_freshness::GithubKind::None,
+                None,
+                None,
+                "no GitHub target",
+            ),
+            (
+                mv_state::github_freshness::GithubKind::Mirror,
+                Some(3),
+                Some("timed out"),
+                "unknown (timed out)",
+            ),
+        ];
+        for (kind, behind, error, want) in kinds {
+            let entry = mv_state::github_freshness::GithubFreshness {
+                kind,
+                target: "origin/main".into(),
+                local_sha: None,
+                remote_sha: None,
+                behind,
+                ahead: None,
+                last_push_at: Some("2026-01-01T00:00:00+00:00".into()),
+                last_export_at: Some("2026-01-01T00:00:00+00:00".into()),
+                checked_at: "2026-01-01T00:00:00+00:00".into(),
+                error: error.map(str::to_string),
+            };
+            let label = mv_state::github_freshness::status_label(&entry, now);
+            assert_eq!(label, want);
+            let mut github = BTreeMap::new();
+            github.insert("sandbox".into(), label.clone());
+            let report = WorkersReport {
+                rows: Some(Vec::new()),
+                worker_count: Some(0),
+                max_concurrent: 3,
+                seats: vec![("seat-b".into(), Some(0))],
+                projects: vec![("sandbox".into(), Some(0), 3, false)],
+                orchestrator_count: Some(0),
+                grants: GrantReservations::default(),
+                placement: None,
+                github,
+            };
+            let text = render_text(&report);
+            assert!(
+                text.contains(&format!("sandbox 0 open, ceiling 3, github: {want}")),
+                "{text}"
+            );
+            let value: serde_json::Value =
+                serde_json::from_str(&render_json(&report, &halt)).unwrap();
+            assert_eq!(value["projects"][0]["github"], want);
+        }
+        let report = WorkersReport {
+            rows: Some(Vec::new()),
+            worker_count: Some(0),
+            max_concurrent: 3,
+            seats: vec![("seat-b".into(), Some(0))],
+            projects: vec![("sandbox".into(), Some(0), 3, false)],
+            orchestrator_count: Some(0),
+            grants: GrantReservations::default(),
+            placement: None,
+            github: BTreeMap::new(),
+        };
+        let text = render_text(&report);
+        assert!(text.contains("sandbox 0 open, ceiling 3"), "{text}");
+        assert!(!text.contains("github:"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&render_json(&report, &halt)).unwrap();
+        assert!(value["projects"][0].get("github").is_none());
     }
 
     // --- single-fold history reuse (card 20261206-b-8586fa) ---------------

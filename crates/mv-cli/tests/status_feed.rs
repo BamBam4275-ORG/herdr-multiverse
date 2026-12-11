@@ -565,7 +565,8 @@ const SHAPE: &str = r#"{
     "seat_caps": "object",
     "single_vendor_review": "bool",
     "borrowed_critics": "array",
-    "seat_lanes": "array|null"
+    "seat_lanes": "array|null",
+    "github": "object|null"
   }],
   "blocked": "array|null"
 }"#;

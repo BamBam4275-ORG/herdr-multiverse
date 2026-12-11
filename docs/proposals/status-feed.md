@@ -422,6 +422,41 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 
 Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file. They are not Herdr facts, so `producer.herdr_ok: false` does not null them.
 
+## 4d. GitHub freshness
+
+**Emitted.** `projects[].github` is the cached freshness object (`crates/mv-state/src/github_freshness.rs`) or `null` when that project has no cache file. Additive; `schema_version` stays `1`. `status --json` never probes git; `status --write` (and `write_tick`) re-probe entries older than 15 minutes before collecting. The probe is read-only: `git ls-remote`, and `git fetch --no-write-fetch-head` only when the remote sha is not yet local. It never pushes and never writes the working tree or index.
+
+```json
+"projects": [ { "name": "project-a", "...": "...",
+  "github": {
+    "kind": "mirror",
+    "target": "origin/main",
+    "local_sha": "abc123",
+    "remote_sha": "def456",
+    "behind": 3,
+    "ahead": 0,
+    "last_push_at": "2026-01-01T00:00:00+00:00",
+    "last_export_at": null,
+    "checked_at": "2026-01-02T00:00:00+00:00",
+    "error": null
+  } } ]
+```
+
+| Field | Meaning |
+|---|---|
+| `projects[].github` | Cached freshness, or `null` when `<state>/github-freshness/<project>.json` is missing |
+| `kind` | `"mirror"` (compare local main to the remote branch), `"export"` (count source commits after the highest `source_tag` match), or `"none"` (no GitHub target) |
+| `target` | Remote plus branch, with URL userinfo stripped |
+| `local_sha` / `remote_sha` | Tip shas when known; `null` otherwise. Export records the remote head for display only |
+| `behind` / `ahead` | How far GitHub lags local main, and the reverse. Export sets `behind` only |
+| `last_push_at` / `last_export_at` | Committer time of the remote sha (mirror) or the export marker (export); the unused field is `null` |
+| `checked_at` | When this cache file was last written |
+| `error` | Last probe error; a failed probe keeps previous counts, sets this, and updates `checked_at` |
+
+Plain `status` prints one short line per project when a cache file exists: `github: 3 behind origin/main (pushed 2h ago)`, `github: export 5 source commits behind (exported 1d ago)`, `github: up to date`, `github: no GitHub target`, or `github: unknown (<error>)`. `workers` uses the same short label (JSON key `github`). The board header shows `gh 3↓`, `gh ok`, `gh –`, or `gh ?`, and omits the label when there is no cache file.
+
+No-secrets: URL userinfo is stripped from `target` and from error strings. A halt reason is still redacted as in §5.
+
 ## 5. The no-secrets rule
 
 The feed carries **names, counts, percentages, enums and UTC timestamps only.** The following must never be emitted, to the file, the command output, or any log written by the producer:

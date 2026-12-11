@@ -1379,6 +1379,8 @@ const PROJECT_KEYS: &[&str] = &[
     "max_lanes",
     "seat_caps",
     "borrow_critic",
+    // Optional GitHub freshness target, parsed by `parse_project_github`.
+    "github",
 ];
 
 /// `^[a-z][a-z0-9_-]{1,3}$` — 2 to 4 characters (`PROJECT_SHORT_RE`).
@@ -1732,6 +1734,69 @@ fn parse_seat_settings(
     Ok(seats)
 }
 
+/// `[projects.<name>.github]`: the optional GitHub freshness target for
+/// one project. Absence of the table is not stored here — the probe then
+/// mirrors `origin`/`main` when that remote exists, otherwise reports
+/// "none". Parsed apart from [`Project`] the same way placement keys are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectGithub {
+    /// Remote name in the project repo, or a URL/path. Default `"origin"`.
+    pub remote: String,
+    /// Remote branch. Default `"main"`.
+    pub branch: String,
+    /// Optional glob, e.g. `"v*-source"`. When set, the project is in
+    /// export mode.
+    pub source_tag: Option<String>,
+    /// `false` reports "no GitHub target" without probing.
+    pub enabled: bool,
+}
+
+const GITHUB_KEYS: &[&str] = &["remote", "branch", "source_tag", "enabled"];
+
+fn parse_project_github(
+    name: &str,
+    table: &Table,
+    warnings: &mut Vec<String>,
+) -> Result<Option<ProjectGithub>, ConfigError> {
+    let Some(value) = table.get("github") else {
+        return Ok(None);
+    };
+    let scope = format!("projects.{name}.github");
+    let github = require_table(value, &scope)?;
+    warn_unknown_keys(github, &scope, GITHUB_KEYS, warnings);
+    let remote = optional_str(github, &scope, "remote")?.unwrap_or_else(|| "origin".to_string());
+    let branch = optional_str(github, &scope, "branch")?.unwrap_or_else(|| "main".to_string());
+    let source_tag = optional_str(github, &scope, "source_tag")?;
+    let enabled = bool_with_default(github, &scope, "enabled", true)?;
+    Ok(Some(ProjectGithub {
+        remote,
+        branch,
+        source_tag,
+        enabled,
+    }))
+}
+
+/// Every configured project's optional [`ProjectGithub`], keyed by project
+/// name. A project with no `[projects.<name>.github]` table is omitted.
+fn parse_project_github_tables(
+    root: &Table,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, ProjectGithub>, ConfigError> {
+    let mut github = BTreeMap::new();
+    let Some(projects) = root.get("projects").and_then(Value::as_table) else {
+        return Ok(github);
+    };
+    for (name, value) in projects {
+        let Some(table) = value.as_table() else {
+            continue;
+        };
+        if let Some(entry) = parse_project_github(name, table, warnings)? {
+            github.insert(name.clone(), entry);
+        }
+    }
+    Ok(github)
+}
+
 impl Config {
     /// `project`'s placement; a `previous_names` alias resolves to the
     /// renamed project's placement, and a name with no `[projects.<name>]`
@@ -1739,6 +1804,14 @@ impl Config {
     pub fn placement(&self, project: &str) -> ProjectPlacement {
         let name = self.canonical_project_name(project).unwrap_or(project);
         self.placements.get(name).cloned().unwrap_or_default()
+    }
+
+    /// `project`'s `[projects.<name>.github]` table, if declared. A
+    /// `previous_names` alias resolves to the renamed project's table.
+    /// Absence means the probe uses origin/main when that remote exists.
+    pub fn github(&self, project: &str) -> Option<&ProjectGithub> {
+        let name = self.canonical_project_name(project).unwrap_or(project);
+        self.github.get(name)
     }
 
     /// The account `project`'s Nexus runs on: its `seat` pin when set —
@@ -2617,6 +2690,11 @@ pub struct Config {
     /// `max_lanes`, `seat_caps`, `borrow_critic`), keyed by project name —
     /// read through [`Config::placement`].
     pub placements: BTreeMap<String, ProjectPlacement>,
+    /// Each project's optional `[projects.<name>.github]` table, keyed by
+    /// project name — read through [`Config::github`]. A missing table is
+    /// omitted; the probe then mirrors `origin`/`main` when that remote
+    /// exists.
+    pub github: BTreeMap<String, ProjectGithub>,
     /// `[seats.<seat>]` operator ceilings, keyed by account name.
     pub seats: BTreeMap<String, SeatSettings>,
     /// Unknown-key and non-default-risk-area warnings collected while
@@ -2809,6 +2887,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
 
     let placements = parse_project_placements(&root, &accounts)
         .map_err(|e| ConfigError::at(path, e.message()))?;
+    let github = parse_project_github_tables(&root, &mut warnings)
+        .map_err(|e| ConfigError::at(path, e.message()))?;
     let seats = parse_seat_settings(&root, &accounts, &mut warnings)
         .map_err(|e| ConfigError::at(path, e.message()))?;
 
@@ -2835,6 +2915,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         activity_pairs,
         mail_pairs,
         placements,
+        github,
         seats,
         warnings,
         source_path: path.to_path_buf(),
@@ -6250,5 +6331,131 @@ mod queue_tests {
                 "expected config error for {bad:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod github_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn github_config(dir: &Path, project_keys: &str) -> String {
+        let project = dir.join("project-a");
+        fs::create_dir_all(&project).unwrap();
+        format!(
+            r#"
+[accounts.seat-one]
+kind = "codex"
+short = "s1"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[projects.alpha]
+path = "{project}"
+{project_keys}
+"#,
+            project = project.display(),
+        )
+    }
+
+    #[test]
+    fn missing_github_table_is_omitted() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &github_config(dir.path(), ""),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert!(config.github("alpha").is_none());
+        assert!(config.github.is_empty());
+    }
+
+    #[test]
+    fn github_table_defaults_to_origin_main_enabled() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &github_config(dir.path(), "[projects.alpha.github]\n"),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let github = config.github("alpha").expect("table present");
+        assert_eq!(github.remote, "origin");
+        assert_eq!(github.branch, "main");
+        assert_eq!(github.source_tag, None);
+        assert!(github.enabled);
+    }
+
+    #[test]
+    fn github_table_reads_remote_branch_source_tag_and_enabled() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &github_config(
+                dir.path(),
+                r#"
+[projects.alpha.github]
+remote = "https://example.invalid/repo.git"
+branch = "release"
+source_tag = "v*-source"
+enabled = true
+"#,
+            ),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let github = config.github("alpha").expect("table present");
+        assert_eq!(github.remote, "https://example.invalid/repo.git");
+        assert_eq!(github.branch, "release");
+        assert_eq!(github.source_tag.as_deref(), Some("v*-source"));
+        assert!(github.enabled);
+    }
+
+    #[test]
+    fn github_enabled_false_is_stored() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &github_config(dir.path(), "[projects.alpha.github]\nenabled = false\n"),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let github = config.github("alpha").expect("table present");
+        assert!(!github.enabled);
+        assert_eq!(github.remote, "origin");
+        assert_eq!(github.branch, "main");
+    }
+
+    #[test]
+    fn github_unknown_keys_warn_like_other_project_keys() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &github_config(
+                dir.path(),
+                "[projects.alpha.github]\nreemote = \"origin\"\n",
+            ),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert!(
+            config.warnings.iter().any(|w| w
+                .contains("projects.alpha.github: unknown key \"reemote\"")
+                && w.contains("remote")),
+            "{:?}",
+            config.warnings
+        );
+        assert!(config.github("alpha").is_some());
+    }
+
+    #[test]
+    fn github_must_be_a_table() {
+        let dir = tempdir().unwrap();
+        let err = load_config_str(
+            &github_config(dir.path(), "github = \"origin\"\n"),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("projects.alpha.github"),
+            "{}",
+            err.message()
+        );
     }
 }
