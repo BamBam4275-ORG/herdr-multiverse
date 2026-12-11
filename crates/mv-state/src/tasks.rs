@@ -3979,7 +3979,13 @@ pub fn lanes_holding_unrescued_output(
             continue;
         }
         let mut artifacts = Vec::new();
-        collect_lane_artifacts(&lane.path, Path::new(".multiverse"), &mut artifacts)?;
+        // A leftover symlink (or other non-regular) is unverifiable: hold
+        // this lane and keep scanning the rest, rather than failing the
+        // project on one lane's unknown entry.
+        if !collect_lane_artifacts(&lane.path, Path::new(".multiverse"), &mut artifacts)? {
+            held.push(lane.task.clone());
+            continue;
+        }
         // The roster is intentionally committed. If present, read the
         // lane's tracked/modified sets once, never once per artifact.
         let mut clean = HashSet::new();
@@ -4033,11 +4039,15 @@ pub fn lanes_holding_unrescued_output(
     Ok(held)
 }
 
+/// Walk `relative` under `root`, appending regular files. `Ok(false)`
+/// means a non-regular entry remains outside a skipped cache — the
+/// caller treats that lane as holding unrescued output instead of
+/// aborting the project-wide scan.
 fn collect_lane_artifacts(
     root: &Path,
     relative: &Path,
     artifacts: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let directory =
         crate::worktrees::guarded_path(root, relative, false).map_err(std::io::Error::other)?;
     for entry in std::fs::read_dir(directory)? {
@@ -4046,26 +4056,24 @@ fn collect_lane_artifacts(
         if matches!(name.to_str(), Some(".gitignore" | "worktrees" | "input")) {
             continue;
         }
-        let path = relative.join(name);
-        if path
-            .strip_prefix(".multiverse")
-            .is_ok_and(crate::worktrees::is_task_regenerable_cache)
-        {
+        // Skip regenerable caches at any depth under `.multiverse/`, not
+        // only under `tasks/<id>/` — a top-level `venv` is still cache.
+        if crate::worktrees::is_regenerable_cache_name(&name) {
             continue;
         }
+        let path = relative.join(name);
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            collect_lane_artifacts(root, &path, artifacts)?;
+            if !collect_lane_artifacts(root, &path, artifacts)? {
+                return Ok(false);
+            }
         } else if kind.is_file() {
             artifacts.push(path);
         } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "cannot verify a non-regular lane artifact",
-            ));
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn lane_artifact_bytes(root: &Path, relative: &Path) -> std::io::Result<Vec<u8>> {
@@ -6898,13 +6906,7 @@ mod tests {
         );
     }
 
-    fn artifact_lane_fixture(root: &Path) -> PathBuf {
-        init_main_repo(root);
-        write(
-            &root.join(".git/info/exclude"),
-            ".multiverse/*\n!.multiverse/roster.toml\n",
-        );
-        let owner = "20260101-builder-aaaaaa";
+    fn add_artifact_lane(root: &Path, owner: &str) -> PathBuf {
         create_lane_branch(root, owner);
         let lane = root.join(".multiverse/worktrees").join(owner);
         git(
@@ -6918,6 +6920,15 @@ mod tests {
             ],
         );
         lane
+    }
+
+    fn artifact_lane_fixture(root: &Path) -> PathBuf {
+        init_main_repo(root);
+        write(
+            &root.join(".git/info/exclude"),
+            ".multiverse/*\n!.multiverse/roster.toml\n",
+        );
+        add_artifact_lane(root, "20260101-builder-aaaaaa")
     }
 
     #[test]
@@ -6969,7 +6980,12 @@ mod tests {
         std::fs::remove_file(root.join(relative)).unwrap();
         std::fs::remove_file(lane.join(relative)).unwrap();
         std::os::unix::fs::symlink(root.join("README"), lane.join(relative)).unwrap();
-        assert!(lanes_holding_unrescued_output(&root).is_err());
+        // A non-regular source is unverifiable for this lane, not a
+        // project-wide refusal — hold it and return Ok.
+        assert_eq!(
+            lanes_holding_unrescued_output(&root).unwrap(),
+            ["20260101-builder-aaaaaa"]
+        );
     }
 
     #[test]
@@ -6994,6 +7010,72 @@ mod tests {
         assert!(
             lanes_holding_unrescued_output(&root).unwrap().is_empty(),
             "regenerable caches inside .multiverse/tasks/<task>/ must not block close"
+        );
+    }
+
+    #[test]
+    fn stop_artifact_gate_skips_top_level_venv_in_one_lane() {
+        let root = temp_dir("stop-artifact-top-venv");
+        let lane_a = artifact_lane_fixture(&root);
+        let lane_b = add_artifact_lane(&root, "20260101-builder-cccccc");
+        let result_rel = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/result.md");
+        write(&lane_a.join(result_rel), "rescued output\n");
+        write(&root.join(result_rel), "rescued output\n");
+        write(&lane_b.join(".multiverse/.gitignore"), "*\n");
+
+        let without_venv = lanes_holding_unrescued_output(&root).unwrap();
+        assert!(
+            without_venv.is_empty(),
+            "rescued A and clean B hold nothing before the venv exists"
+        );
+
+        let venv_bin = lane_a.join(".multiverse/venv/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::os::unix::fs::symlink("python3", venv_bin.join("python")).unwrap();
+
+        let with_venv = lanes_holding_unrescued_output(&root).unwrap();
+        assert_eq!(
+            with_venv, without_venv,
+            "a top-level venv must not change A's held status"
+        );
+        assert!(
+            !with_venv.iter().any(|id| id == "20260101-builder-cccccc"),
+            "clean B must not be held"
+        );
+
+        write(&lane_a.join(result_rel), "unrescued output\n");
+        let held = lanes_holding_unrescued_output(&root).unwrap();
+        assert_eq!(held, ["20260101-builder-aaaaaa"]);
+    }
+
+    #[test]
+    fn stop_artifact_gate_holds_a_non_regular_task_entry_per_lane() {
+        let root = temp_dir("stop-artifact-output-link");
+        let lane_a = artifact_lane_fixture(&root);
+        let lane_b = add_artifact_lane(&root, "20260101-builder-cccccc");
+        let task_dir = lane_a.join(".multiverse/tasks/20260101-builder-bbbbbb");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::os::unix::fs::symlink("somewhere", task_dir.join("output-link")).unwrap();
+        write(&lane_b.join(".multiverse/.gitignore"), "*\n");
+
+        let held = lanes_holding_unrescued_output(&root)
+            .expect("a non-regular task entry must not fail the project-wide scan");
+        assert_eq!(held, ["20260101-builder-aaaaaa"]);
+    }
+
+    #[test]
+    fn stop_artifact_gate_skips_top_level_pycache_and_node_modules() {
+        let root = temp_dir("stop-artifact-top-caches");
+        let lane = artifact_lane_fixture(&root);
+        write(&lane.join(".multiverse/__pycache__/x.pyc"), "pyc");
+        write(
+            &lane.join(".multiverse/node_modules/pkg/index.js"),
+            "module\n",
+        );
+
+        assert!(
+            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            "top-level __pycache__ and node_modules must not count as unrescued output"
         );
     }
 

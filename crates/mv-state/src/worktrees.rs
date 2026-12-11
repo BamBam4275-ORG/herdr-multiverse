@@ -5896,10 +5896,11 @@ pub(crate) fn is_task_regenerable_cache(relative: &Path) -> bool {
     }
 }
 
-/// Basename of one regenerable cache directory rescue skips inside a
-/// task dir: the same set the builder brief names (`venv`/`.venv`,
-/// `__pycache__`, `node_modules`, `*.egg-info`, `.pytest_cache`, `target`).
-fn is_regenerable_cache_name(name: &std::ffi::OsStr) -> bool {
+/// Basename of one regenerable cache directory: the same set the builder
+/// brief names (`venv`/`.venv`, `__pycache__`, `node_modules`,
+/// `*.egg-info`, `.pytest_cache`, `target`). Rescue applies it under
+/// `tasks/<id>/`; the unrescued-output walker applies it at any depth.
+pub(crate) fn is_regenerable_cache_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| {
         matches!(
             n,

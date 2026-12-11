@@ -9,6 +9,15 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-11
+
+### Fixed
+
+- State: `lanes_holding_unrescued_output` skips regenerable caches (`venv`,
+  `__pycache__`, `node_modules`, …) anywhere under a lane's `.multiverse/`,
+  and a leftover symlink or other non-regular entry holds only that lane
+  instead of refusing redispatch for the whole project.
+
 ## [0.1.40] - 2026-12-11
 
 ### Changed
