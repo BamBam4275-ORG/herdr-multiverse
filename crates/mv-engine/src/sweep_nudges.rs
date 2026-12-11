@@ -5300,7 +5300,7 @@ mod tests {
         )
         .unwrap();
         let slot = if holder {
-            Some(ticket.try_admit().unwrap().expect("admitted"))
+            Some(ticket.try_admit(1).unwrap().expect("admitted"))
         } else {
             None
         };

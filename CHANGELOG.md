@@ -9,6 +9,21 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.43] - 2026-12-11
+
+### Added
+
+- Scripts: shared GitHub-direct pre-push hook and installer under
+  `scripts/github-direct/`, refusing pushes that are not descended from
+  `multiverse.cutoverRoot` and scanning the pushed range with gitleaks.
+  `scripts/hooks/pre-push` applies the same root-descendant check when
+  that config key is set.
+- Heavy slots: `[heavy] local_slots` and `remote_slots` accept `0..=4`, with
+  FIFO admission across N slots. Slot 0 keeps `<pool>.slot.lock` and
+  `<pool>.holder.json`; further slots use `<pool>.slot-<k>.lock` and
+  `<pool>.holder-<k>.json`. `heavy status` prints `held H/N` with one holder
+  line per held slot.
+
 ## [0.1.42] - 2026-12-11
 
 ### Added

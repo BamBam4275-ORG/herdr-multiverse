@@ -7,7 +7,9 @@
 # refuses the push with the checker's own output; this hook never prints
 # the list. When MV_REQUIRE_GATE=1, each non-deletion local ref must have
 # a minisign-signed gate receipt that scripts/ci/verify-gate.sh accepts
-# before the gitleaks scan. Installed via scripts/hooks/install.sh
+# before the gitleaks scan. When multiverse.cutoverRoot is set, each
+# non-deletion local sha must be a descendant of that commit (no-op
+# when the key is unset). Installed via scripts/hooks/install.sh
 # (opt-in; see CONTRIBUTING.md's dev setup).
 #
 # Git's pre-push protocol (githooks(5)) feeds one line per updated ref on
@@ -76,8 +78,19 @@ else
     echo "pre-push: private-names check skipped" >&2
 fi
 
+cutover_root=$(git config --get multiverse.cutoverRoot </dev/null) || true
+
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ "$local_sha" = "$ZERO" ] && continue # deleting a ref: nothing to scan
+
+    if [ -n "$cutover_root" ]; then
+        if ! git merge-base --is-ancestor "$cutover_root" "$local_sha" </dev/null; then
+            echo "pre-push: $local_ref is not built on the cutover root ($cutover_root) -- refusing to push." >&2
+            echo "pre-push: this would upload history from before the squash cutover." >&2
+            fail=1
+            continue
+        fi
+    fi
 
     if [ "${MV_REQUIRE_GATE:-}" = 1 ]; then
         if [ ! -f "$REPO_ROOT/scripts/ci/verify-gate.sh" ]; then

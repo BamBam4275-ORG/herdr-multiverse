@@ -242,6 +242,46 @@ class PrePushPrivateNamesTests(unittest.TestCase):
         self.assertIn("is missing", result.stderr)
         self.assertNotIn(SKIP_LINE, result.stderr)
 
+    def test_cutover_root_descendant_allowed(self):
+        """When multiverse.cutoverRoot is set, a descendant of that commit
+        is still allowed through and gitleaks still ran."""
+        repo = self.make_repo()
+        root = self.git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+        self.git(repo, ["config", "multiverse.cutoverRoot", root])
+        (repo / "note.txt").write_text("descendant of the cutover root\n")
+        self.git(repo, ["add", "note.txt"])
+        self.git(repo, ["commit", "-q", "-m", "descendant"])
+        result = self.push(repo)
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        self.assertIn(SKIP_LINE, result.stderr)
+        self.assertTrue(self.gitleaks_log.exists())
+        self.assertIn("gitleaks", self.gitleaks_log.read_text())
+
+    def test_cutover_root_old_history_refused(self):
+        """When multiverse.cutoverRoot is set, a sha that is not a
+        descendant of that commit is refused and named."""
+        repo = self.make_repo()
+        root = self.git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+        self.git(repo, ["config", "multiverse.cutoverRoot", root])
+        self.git(repo, ["checkout", "--orphan", "old-history"])
+        self.git(repo, ["commit", "-q", "-m", "unrelated root"])
+        if self.gitleaks_log.exists():
+            self.gitleaks_log.unlink()
+        result = subprocess.run(
+            ["git", "-C", str(repo), "push", "origin", "old-history:old-history"],
+            env=self.git_env(),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cutover root", result.stderr)
+        self.assertIn(root, result.stderr)
+        self.assertIn("refs/heads/old-history", result.stderr)
+        self.assertIn("squash cutover", result.stderr)
+
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True

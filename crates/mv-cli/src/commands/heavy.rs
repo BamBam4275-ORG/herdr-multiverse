@@ -287,6 +287,11 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         }
         _ => unreachable!("clap validates pool values"),
     };
+    let capacity = match pool {
+        "local" => config.heavy.local_slots,
+        "remote" => config.heavy.remote_slots,
+        _ => unreachable!("clap validates pool values"),
+    };
     let no_wait = args.get_flag("no-wait");
     let wait = args
         .get_one::<String>("wait")
@@ -341,7 +346,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
             return Err(Failure::Reported(signal_exit_code(signal)));
         }
         if slot.is_none() {
-            slot = ticket.try_admit().map_err(operation)?;
+            slot = ticket.try_admit(capacity).map_err(operation)?;
         }
         if slot.is_some() {
             if pool == "local" {

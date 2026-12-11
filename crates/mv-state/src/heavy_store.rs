@@ -12,29 +12,37 @@
 //!
 //! ```text
 //! heavy/heavy.lock                  short mutex: ticket creation, reaping, admission
-//! heavy/<pool>.slot.lock            the slot; exclusive flock held for the job's lifetime
-//! heavy/<pool>.holder.json          the last admission (request_id, admitted_at)
+//! heavy/<pool>.slot.lock            slot 0; exclusive flock held for the job's lifetime
+//! heavy/<pool>.holder.json          slot 0's last admission (request_id, admitted_at)
+//! heavy/<pool>.slot-<k>.lock        slots 1..N-1
+//! heavy/<pool>.holder-<k>.json      slots 1..N-1 last admission
 //! heavy/tickets/<pool>/<seq:012>-<request_id>.json   one per live waiter or holder
 //! ```
 //!
-//! Each waiter holds an exclusive `flock` on its own ticket through a
+//! Slot 0 keeps today's file names so capacity 1 is the same layout. Each
+//! waiter holds an exclusive `flock` on its own ticket through a
 //! close-on-exec descriptor, so the ticket belongs to the waiter alone. A
 //! ticket is created as a locked staging file and renamed into place, so it
 //! is never visible unlocked. Under `heavy.lock`, a nonblocking exclusive
 //! `flock` that *succeeds* on a ticket proves its owner is dead, and the
 //! ticket is reaped. Admission is FIFO by `seq` within a pool, with no
-//! priorities: only the lowest live `seq` may take the slot.
+//! priorities: the first `free` waiters may take any free slot (`free` is
+//! caller-supplied `capacity` minus currently held slots). A waiter never
+//! overtakes an earlier live ticket.
 //!
 //! [`snapshot`] takes no lock and creates nothing. It probes each ticket and
 //! slot with a nonblocking *shared* `flock` on a read-only descriptor and
-//! unlocks at once (`F_GETLK` cannot see `flock` locks on Linux). A probe can
-//! make a concurrent waiter's nonblocking attempt fail for one poll interval;
-//! that only delays it and never reorders the queue. `heavy.lock` is never
-//! held while taking `dispatch.lock` or a project lock, nor the reverse.
+//! unlocks at once (`F_GETLK` cannot see `flock` locks on Linux). Every
+//! existing holder record is parsed whether or not its slot is locked. A
+//! probe can make a concurrent waiter's nonblocking attempt fail for one
+//! poll interval; that only delays it and never reorders the queue.
+//! `heavy.lock` is never held while taking `dispatch.lock` or a project
+//! lock, nor the reverse.
 //!
 //! The state directory must be on a local filesystem: `flock` over a network
 //! filesystem does not give these guarantees.
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -126,14 +134,64 @@ pub fn lock_path(state_dir: &Path) -> PathBuf {
     heavy_dir(state_dir).join("heavy.lock")
 }
 
-/// The pool's slot file.
+/// Slot 0's lock file (`<pool>.slot.lock`). Capacity 1 uses only this name.
 pub fn slot_path(state_dir: &Path, pool: &str) -> PathBuf {
-    heavy_dir(state_dir).join(format!("{pool}.slot.lock"))
+    slot_path_at(state_dir, pool, 0)
 }
 
-/// The pool's last admission record.
+/// Slot 0's last admission record (`<pool>.holder.json`).
 pub fn holder_path(state_dir: &Path, pool: &str) -> PathBuf {
-    heavy_dir(state_dir).join(format!("{pool}.holder.json"))
+    holder_path_at(state_dir, pool, 0)
+}
+
+fn slot_path_at(state_dir: &Path, pool: &str, index: u32) -> PathBuf {
+    let name = if index == 0 {
+        format!("{pool}.slot.lock")
+    } else {
+        format!("{pool}.slot-{index}.lock")
+    };
+    heavy_dir(state_dir).join(name)
+}
+
+fn holder_path_at(state_dir: &Path, pool: &str, index: u32) -> PathBuf {
+    let name = if index == 0 {
+        format!("{pool}.holder.json")
+    } else {
+        format!("{pool}.holder-{index}.json")
+    };
+    heavy_dir(state_dir).join(name)
+}
+
+/// `<pool>.slot.lock` is slot 0; `<pool>.slot-<k>.lock` is slot `k` (`k >= 1`).
+/// `local.slot-1.lock` is pool `local`, never a pool named `local.slot-1`.
+fn parse_slot_lock_name(name: &str) -> Option<(&str, u32)> {
+    parse_indexed_name(name, ".slot.lock", ".slot-", ".lock")
+}
+
+/// `<pool>.holder.json` is slot 0; `<pool>.holder-<k>.json` is slot `k`.
+fn parse_holder_name(name: &str) -> Option<(&str, u32)> {
+    parse_indexed_name(name, ".holder.json", ".holder-", ".json")
+}
+
+fn parse_indexed_name<'a>(
+    name: &'a str,
+    zero_suffix: &str,
+    indexed_infix: &str,
+    indexed_suffix: &str,
+) -> Option<(&'a str, u32)> {
+    if let Some(pool) = name.strip_suffix(zero_suffix) {
+        return is_valid_pool(pool).then_some((pool, 0));
+    }
+    let rest = name.strip_suffix(indexed_suffix)?;
+    let (pool, number) = rest.rsplit_once(indexed_infix)?;
+    if number.is_empty()
+        || number.as_bytes()[0] == b'0'
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index: u32 = number.parse().ok()?;
+    is_valid_pool(pool).then_some((pool, index))
 }
 
 /// The pool's ticket directory.
@@ -243,11 +301,13 @@ impl Ticket {
     }
 
     /// One admission attempt; callers poll (about once a second). Under
-    /// `heavy.lock`: reap dead tickets, return `None` unless this is the
-    /// lowest live `seq` in the pool, then try the slot without blocking.
-    /// On success, records the admission in `<pool>.holder.json` and returns
-    /// the slot. The ticket stays queued (and at the head) until dropped.
-    pub fn try_admit(&mut self) -> Result<Option<SlotGuard>, StoreError> {
+    /// `heavy.lock`: reap dead tickets, return `None` unless this ticket is
+    /// among the first `free` waiters in seq order, then try any free slot
+    /// in `0..capacity` without blocking. `free` is `capacity` minus every
+    /// currently held slot, including slots above `capacity` still held after
+    /// a reduction. On success, records the admission in that slot's holder
+    /// file and returns the slot. The ticket stays queued until dropped.
+    pub fn try_admit(&mut self, capacity: u32) -> Result<Option<SlotGuard>, StoreError> {
         let _lock = mv_core::lock::acquire_default(&lock_path(&self.state_dir), "heavy")?;
         let live = reap_pool(&tickets_dir(&self.state_dir, self.pool()))?;
         if !live
@@ -256,31 +316,54 @@ impl Ticket {
         {
             return Err(invalid("ticket is no longer queued"));
         }
-        if live.first().map(|ticket| ticket.seq) != Some(self.seq) {
+        let locked = locked_slots(&self.state_dir, self.pool())?;
+        let free = capacity.saturating_sub(locked.len() as u32);
+        let holding: BTreeSet<&str> = locked
+            .iter()
+            .filter_map(|slot| slot.request_id.as_deref())
+            .collect();
+        let waiter_rank = live
+            .iter()
+            .filter(|ticket| !holding.contains(ticket.request_id.as_str()))
+            .position(|ticket| ticket.seq == self.seq);
+        let Some(rank) = waiter_rank else {
+            return Ok(None);
+        };
+        if (rank as u32) >= free {
             return Ok(None);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(slot_path(&self.state_dir, self.pool()))?;
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(Errno::AGAIN) | Err(Errno::ACCESS) => return Ok(None),
-            Err(errno) => return Err(io::Error::from(errno).into()),
+        let locked_indices: BTreeSet<u32> = locked.iter().map(|slot| slot.index).collect();
+        for index in 0..capacity {
+            if locked_indices.contains(&index) {
+                continue;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .mode(0o600)
+                .open(slot_path_at(&self.state_dir, self.pool(), index))?;
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(Errno::AGAIN) | Err(Errno::ACCESS) => continue,
+                Err(errno) => return Err(io::Error::from(errno).into()),
+            }
+            let holder = HolderRecord {
+                schema_version: SCHEMA_VERSION,
+                request_id: self.record.request_id.clone(),
+                admitted_at: mv_core::time::now_stamp(),
+            };
+            let mut bytes = serde_json::to_vec_pretty(&holder)?;
+            bytes.push(b'\n');
+            // On failure `file` is dropped, its only descriptor, so the slot is
+            // released before the error returns.
+            mv_core::atomic::write_atomic(
+                &holder_path_at(&self.state_dir, self.pool(), index),
+                &bytes,
+            )?;
+            return Ok(Some(SlotGuard { file }));
         }
-        let holder = HolderRecord {
-            schema_version: SCHEMA_VERSION,
-            request_id: self.record.request_id.clone(),
-            admitted_at: mv_core::time::now_stamp(),
-        };
-        let mut bytes = serde_json::to_vec_pretty(&holder)?;
-        bytes.push(b'\n');
-        // On failure `file` is dropped, its only descriptor, so the slot is
-        // released before the error returns.
-        mv_core::atomic::write_atomic(&holder_path(&self.state_dir, self.pool()), &bytes)?;
-        Ok(Some(SlotGuard { file }))
+        Ok(None)
     }
 
     /// Simulate a waiter that died: close the descriptor without unlinking.
@@ -331,13 +414,14 @@ pub struct HeavySnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSnapshot {
     pub pool: String,
-    /// The slot file is locked by some process.
-    pub held: bool,
-    /// Held, but with no live admitted ticket: a descendant that outlived its
-    /// wrapper, or a holder caught between taking the slot and recording it.
+    /// Count of slot files currently locked by some process.
+    pub held: u32,
+    /// At least one slot is held with no live admitted ticket: a descendant
+    /// that outlived its wrapper, or a holder caught between taking the slot
+    /// and recording it.
     pub orphaned: bool,
     pub holders: Vec<HolderSnapshot>,
-    /// Live tickets not holding the slot, in queue order.
+    /// Live tickets not holding a slot, in queue order.
     pub waiting: Vec<WaiterSnapshot>,
 }
 
@@ -360,8 +444,8 @@ pub struct WaiterSnapshot {
 pub struct PoolProjection {
     pub pool: &'static str,
     pub capacity: u32,
-    /// `1` when the pool's slot is held or, for `local`, an outside holder
-    /// holds `[heavy] host_lock`; `0` otherwise.
+    /// Count of held slots, or `1` when `external` (an outside `host_lock`
+    /// holder while no slot is held).
     pub held: u32,
     /// Slot held with no live admitted ticket: a descendant that outlived its
     /// wrapper. Never set for an outside `host_lock` holder.
@@ -377,10 +461,10 @@ pub struct PoolProjection {
 /// when `heavy.build_host` is set), combining [`snapshot`] with a read-only
 /// probe of `heavy.host_lock`. Creates nothing on disk.
 ///
-/// An outside holder of `host_lock` while the `local` slot is free reports
-/// `held = 1`, `external = true`, `orphaned = false`. A real orphan (slot
-/// held with no live admitted ticket) reports `held = 1`, `orphaned = true`,
-/// `external = false`.
+/// An outside holder of `host_lock` while every `local` slot is free reports
+/// `held = 1`, `external = true`, `orphaned = false`. A real orphan (a slot
+/// held with no live admitted ticket) reports `held` as that slot count,
+/// `orphaned = true`, `external = false`.
 pub fn project_pools(
     state_dir: &Path,
     heavy: &mv_config::load::Heavy,
@@ -402,10 +486,10 @@ pub fn project_pools(
             .iter()
             .position(|pool| pool.pool == name)
             .map(|index| snap_pools.remove(index));
-        let slot_held = snap.as_ref().is_some_and(|pool| pool.held);
+        let slot_held = snap.as_ref().map_or(0, |pool| pool.held);
         // `heavy run` takes the host lock for the local pool only, after the
-        // slot; with the slot free, whoever holds it is outside the queue.
-        let external = name == "local" && host_held && !slot_held;
+        // slot; with every slot free, whoever holds it is outside the queue.
+        let external = name == "local" && host_held && slot_held == 0;
         let (orphaned, holders, waiting) = match snap {
             Some(pool) => (pool.orphaned, pool.holders, pool.waiting),
             None => (false, Vec::new(), Vec::new()),
@@ -413,7 +497,7 @@ pub fn project_pools(
         pools.push(PoolProjection {
             pool: name,
             capacity,
-            held: u32::from(slot_held || external),
+            held: if external { 1 } else { slot_held },
             orphaned,
             external,
             holders,
@@ -427,10 +511,13 @@ pub fn project_pools(
 /// `heavy/`, a lock, or a slot file — and never waits on `heavy.lock` or a
 /// held slot. A missing `heavy/` reads as no pools. Every ticket file is
 /// parsed, live or dead, so a malformed one is an error, never an empty
-/// pool. The result may be stale at once; never admit on it.
+/// pool. Every existing holder record (`<pool>.holder.json` and
+/// `<pool>.holder-<k>.json`) is parsed whether or not its slot is locked,
+/// so a malformed one is an error. The result may be stale at once; never
+/// admit on it.
 pub fn snapshot(state_dir: &Path) -> Result<HeavySnapshot, StoreError> {
     let heavy = heavy_dir(state_dir);
-    let mut pools = std::collections::BTreeSet::new();
+    let mut pools = BTreeSet::new();
     let entries = match fs::read_dir(&heavy) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -441,13 +528,8 @@ pub fn snapshot(state_dir: &Path) -> Result<HeavySnapshot, StoreError> {
     for entry in entries {
         let name = entry?.file_name();
         let name = name.to_string_lossy();
-        if let Some(pool) = name
-            .strip_suffix(".slot.lock")
-            .or_else(|| name.strip_suffix(".holder.json"))
-        {
-            if is_valid_pool(pool) {
-                pools.insert(pool.to_string());
-            }
+        if let Some((pool, _)) = parse_slot_lock_name(&name).or_else(|| parse_holder_name(&name)) {
+            pools.insert(pool.to_string());
         }
     }
     match fs::read_dir(heavy.join("tickets")) {
@@ -487,18 +569,33 @@ fn snapshot_pool(state_dir: &Path, pool: &str) -> Result<PoolSnapshot, StoreErro
             live.push(record);
         }
     }
-    let held = probe_locked(&slot_path(state_dir, pool))? == Some(true);
-    let holder = read_holder(&holder_path(state_dir, pool))?;
+    // Parse every existing holder record, locked or not, so a malformed
+    // file is an error even when its slot is free.
+    for index in list_holder_indices(state_dir, pool)? {
+        read_holder(&holder_path_at(state_dir, pool, index))?;
+    }
     let mut holders = Vec::new();
-    if let Some(holder) = holder.filter(|_| held) {
-        if let Some(index) = live
+    let mut held = 0u32;
+    let mut orphaned = false;
+    for index in list_slot_indices(state_dir, pool)? {
+        if probe_locked(&slot_path_at(state_dir, pool, index))? != Some(true) {
+            continue;
+        }
+        held += 1;
+        let Some(holder) = read_holder(&holder_path_at(state_dir, pool, index))? else {
+            orphaned = true;
+            continue;
+        };
+        if let Some(position) = live
             .iter()
             .position(|ticket| ticket.request_id == holder.request_id)
         {
             holders.push(HolderSnapshot {
-                ticket: live.remove(index),
+                ticket: live.remove(position),
                 admitted_at: holder.admitted_at,
             });
+        } else {
+            orphaned = true;
         }
     }
     let waiting = live
@@ -512,10 +609,64 @@ fn snapshot_pool(state_dir: &Path, pool: &str) -> Result<PoolSnapshot, StoreErro
     Ok(PoolSnapshot {
         pool: pool.to_string(),
         held,
-        orphaned: held && holders.is_empty(),
+        orphaned,
         holders,
         waiting,
     })
+}
+
+/// One currently locked slot, with the holder record's request id when present.
+struct SlotProbe {
+    index: u32,
+    request_id: Option<String>,
+}
+
+fn list_slot_indices(state_dir: &Path, pool: &str) -> Result<Vec<u32>, StoreError> {
+    list_indices_for(state_dir, pool, parse_slot_lock_name)
+}
+
+fn list_holder_indices(state_dir: &Path, pool: &str) -> Result<Vec<u32>, StoreError> {
+    list_indices_for(state_dir, pool, parse_holder_name)
+}
+
+fn list_indices_for(
+    state_dir: &Path,
+    pool: &str,
+    parse: fn(&str) -> Option<(&str, u32)>,
+) -> Result<Vec<u32>, StoreError> {
+    let entries = match fs::read_dir(heavy_dir(state_dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut indices = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if let Some((found, index)) = parse(&name) {
+            if found == pool {
+                indices.push(index);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
+fn locked_slots(state_dir: &Path, pool: &str) -> Result<Vec<SlotProbe>, StoreError> {
+    let mut locked = Vec::new();
+    for index in list_slot_indices(state_dir, pool)? {
+        if probe_locked(&slot_path_at(state_dir, pool, index))? != Some(true) {
+            continue;
+        }
+        locked.push(SlotProbe {
+            index,
+            request_id: read_holder(&holder_path_at(state_dir, pool, index))?
+                .map(|holder| holder.request_id),
+        });
+    }
+    Ok(locked)
 }
 
 /// A well-named ticket path, sorted by `seq`.
@@ -748,16 +899,16 @@ mod tests {
         let mut b = queue(dir.path(), "b");
         assert!(a.seq() < b.seq());
         // The slot is free and A has not polled yet: B still waits.
-        assert!(b.try_admit().unwrap().is_none());
-        assert!(b.try_admit().unwrap().is_none());
+        assert!(b.try_admit(1).unwrap().is_none());
+        assert!(b.try_admit(1).unwrap().is_none());
         let guard = a
-            .try_admit()
+            .try_admit(1)
             .unwrap()
             .expect("head of the queue is admitted");
-        assert!(b.try_admit().unwrap().is_none());
+        assert!(b.try_admit(1).unwrap().is_none());
         drop(guard);
         drop(a);
-        assert!(b.try_admit().unwrap().is_some());
+        assert!(b.try_admit(1).unwrap().is_some());
     }
 
     #[test]
@@ -766,19 +917,19 @@ mod tests {
         let mut a = queue(dir.path(), "a");
         let mut b = queue(dir.path(), "b");
         let mut c = queue(dir.path(), "c");
-        assert!(c.try_admit().unwrap().is_none());
-        assert!(b.try_admit().unwrap().is_none());
-        let guard_a = a.try_admit().unwrap().expect("a admitted first");
-        assert!(c.try_admit().unwrap().is_none());
-        assert!(b.try_admit().unwrap().is_none());
+        assert!(c.try_admit(1).unwrap().is_none());
+        assert!(b.try_admit(1).unwrap().is_none());
+        let guard_a = a.try_admit(1).unwrap().expect("a admitted first");
+        assert!(c.try_admit(1).unwrap().is_none());
+        assert!(b.try_admit(1).unwrap().is_none());
         drop(guard_a);
         drop(a);
-        assert!(c.try_admit().unwrap().is_none(), "c overtook b");
-        let guard_b = b.try_admit().unwrap().expect("b admitted second");
-        assert!(c.try_admit().unwrap().is_none());
+        assert!(c.try_admit(1).unwrap().is_none(), "c overtook b");
+        let guard_b = b.try_admit(1).unwrap().expect("b admitted second");
+        assert!(c.try_admit(1).unwrap().is_none());
         drop(guard_b);
         drop(b);
-        assert!(c.try_admit().unwrap().is_some(), "c admitted third");
+        assert!(c.try_admit(1).unwrap().is_some(), "c admitted third");
     }
 
     #[test]
@@ -809,7 +960,7 @@ mod tests {
         let a_path = a.path.clone();
         a.die_without_unlinking();
         assert!(a_path.exists(), "the dead ticket is left behind");
-        assert!(b.try_admit().unwrap().is_some());
+        assert!(b.try_admit(1).unwrap().is_some());
         assert!(!a_path.exists(), "the dead ticket was reaped");
     }
 
@@ -818,28 +969,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
         let mut b = queue(dir.path(), "b");
-        let guard = a.try_admit().unwrap().unwrap();
+        let guard = a.try_admit(1).unwrap().unwrap();
         // The same open file description, as a wrapped child would inherit.
         let inherited = guard.file.try_clone().unwrap();
         drop(guard);
         drop(a);
         assert!(
-            b.try_admit().unwrap().is_none(),
+            b.try_admit(1).unwrap().is_none(),
             "admitted past a live child"
         );
         let pool = &snapshot(dir.path()).unwrap().pools[0];
-        assert!(pool.held && pool.orphaned);
+        assert_eq!(pool.held, 1);
+        assert!(pool.orphaned);
         assert!(pool.holders.is_empty());
         assert_eq!(pool.waiting[0].ticket.label, "b");
         drop(inherited);
-        assert!(b.try_admit().unwrap().is_some());
+        assert!(b.try_admit(1).unwrap().is_some());
     }
 
     #[test]
     fn inheritable_fd_clears_close_on_exec() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
-        let guard = a.try_admit().unwrap().unwrap();
+        let guard = a.try_admit(1).unwrap().unwrap();
         assert!(fcntl_getfd(&guard.file).unwrap().contains(FdFlags::CLOEXEC));
         let fd = guard.inheritable_fd().unwrap();
         assert!(!fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
@@ -875,7 +1027,7 @@ mod tests {
         .unwrap();
         let b = queue(dir.path(), "b");
         let c = enqueue(dir.path(), "remote", meta("c")).unwrap();
-        let _guard = a.try_admit().unwrap().unwrap();
+        let _guard = a.try_admit(1).unwrap().unwrap();
         let before = tree(dir.path());
 
         let snap = snapshot(dir.path()).unwrap();
@@ -883,7 +1035,8 @@ mod tests {
         let pools: Vec<_> = snap.pools.iter().map(|p| p.pool.as_str()).collect();
         assert_eq!(pools, ["local", "remote"]);
         let local = &snap.pools[0];
-        assert!(local.held && !local.orphaned);
+        assert_eq!(local.held, 1);
+        assert!(!local.orphaned);
         assert_eq!(local.holders.len(), 1);
         assert_eq!(local.holders[0].ticket, *a.record());
         assert_eq!(local.holders[0].ticket.pid, std::process::id());
@@ -891,7 +1044,8 @@ mod tests {
         assert_eq!(local.waiting[0].ticket, *b.record());
         assert_eq!(local.waiting[0].position, 1);
         let remote = &snap.pools[1];
-        assert!(!remote.held && !remote.orphaned);
+        assert_eq!(remote.held, 0);
+        assert!(!remote.orphaned);
         assert_eq!(remote.waiting[0].ticket, *c.record());
     }
 
@@ -899,12 +1053,13 @@ mod tests {
     fn snapshot_skips_dead_tickets_and_a_stale_holder_record() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
-        let guard = a.try_admit().unwrap().unwrap();
+        let guard = a.try_admit(1).unwrap().unwrap();
         drop(guard);
         let b = queue(dir.path(), "b");
         b.die_without_unlinking();
         let pool = &snapshot(dir.path()).unwrap().pools[0];
-        assert!(!pool.held && !pool.orphaned);
+        assert_eq!(pool.held, 0);
+        assert!(!pool.orphaned);
         assert!(
             pool.holders.is_empty(),
             "holder.json is stale once the slot is free"
@@ -917,7 +1072,7 @@ mod tests {
     fn snapshot_does_not_wait_for_heavy_lock_or_a_held_slot() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
-        let _guard = a.try_admit().unwrap().unwrap();
+        let _guard = a.try_admit(1).unwrap().unwrap();
         let (held_tx, held_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let lock = lock_path(dir.path());
@@ -932,7 +1087,7 @@ mod tests {
         let waited = started.elapsed();
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        assert!(snap.unwrap().pools[0].held);
+        assert_eq!(snap.unwrap().pools[0].held, 1);
         assert!(waited < Duration::from_secs(1), "waited {waited:?}");
     }
 
@@ -975,6 +1130,18 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_indexed_holder_record_is_a_snapshot_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(heavy_dir(dir.path())).unwrap();
+        fs::write(
+            holder_path_at(dir.path(), "local", 1),
+            "{\"schema_version\":1}",
+        )
+        .unwrap();
+        assert!(snapshot(dir.path()).is_err());
+    }
+
+    #[test]
     fn invalid_pool_and_meta_are_refused_before_anything_is_written() {
         let dir = tempfile::tempdir().unwrap();
         for pool in ["", "Local", "../x", "-a", "a/b"] {
@@ -993,7 +1160,7 @@ mod tests {
     fn store_files_are_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
-        let _guard = a.try_admit().unwrap().unwrap();
+        let _guard = a.try_admit(1).unwrap().unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&heavy_dir(dir.path())), 0o700);
         assert_eq!(mode(&tickets_dir(dir.path(), "local")), 0o700);
@@ -1051,7 +1218,7 @@ mod tests {
             ..mv_config::load::Heavy::default()
         };
         let mut a = queue(dir.path(), "a");
-        let guard = a.try_admit().unwrap().unwrap();
+        let guard = a.try_admit(1).unwrap().unwrap();
         let inherited = guard.file.try_clone().unwrap();
         drop(guard);
         drop(a);
@@ -1074,6 +1241,7 @@ mod tests {
     const HELPER_MODE: &str = "MV_STATE_HEAVY_TEST_MODE";
     const HELPER_STATE: &str = "MV_STATE_HEAVY_TEST_STATE";
     const HELPER_READY: &str = "MV_STATE_HEAVY_TEST_READY";
+    const HELPER_CAPACITY: &str = "MV_STATE_HEAVY_TEST_CAPACITY";
 
     /// Re-exec'd helper entry point; a no-op in a normal test run.
     #[test]
@@ -1083,12 +1251,19 @@ mod tests {
         };
         let state = PathBuf::from(std::env::var(HELPER_STATE).unwrap());
         let ready = PathBuf::from(std::env::var(HELPER_READY).unwrap());
+        let capacity: u32 = std::env::var(HELPER_CAPACITY)
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(1);
         let mut ticket = enqueue(&state, "local", meta(&format!("helper-{mode}"))).unwrap();
         let mut sleeper = None;
         let _guard = match mode.as_str() {
             "wait" => None,
             "hold" | "hold-inherit" => {
-                let guard = ticket.try_admit().unwrap().expect("helper is the head");
+                let guard = ticket
+                    .try_admit(capacity)
+                    .unwrap()
+                    .expect("helper is the head");
                 if mode == "hold-inherit" {
                     guard.inheritable_fd().unwrap();
                     // The parent kills this helper first, so this child
@@ -1119,12 +1294,17 @@ mod tests {
 
     impl Helper {
         fn spawn(state: &Path, mode: &str) -> Helper {
+            Self::spawn_with_capacity(state, mode, 1)
+        }
+
+        fn spawn_with_capacity(state: &Path, mode: &str, capacity: u32) -> Helper {
             let ready = state.join(format!("ready-{mode}"));
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "heavy_store::tests::heavy_helper_process"])
                 .env(HELPER_MODE, mode)
                 .env(HELPER_STATE, state)
                 .env(HELPER_READY, &ready)
+                .env(HELPER_CAPACITY, capacity.to_string())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1167,9 +1347,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let helper = Helper::spawn(dir.path(), "hold");
         let mut b = queue(dir.path(), "b");
-        assert!(b.try_admit().unwrap().is_none());
+        assert!(b.try_admit(1).unwrap().is_none());
         let pool = &snapshot(dir.path()).unwrap().pools[0];
-        assert!(pool.held && !pool.orphaned);
+        assert_eq!(pool.held, 1);
+        assert!(!pool.orphaned);
         assert_eq!(pool.holders[0].ticket.pid, helper.pid());
         helper.kill();
         assert_eq!(
@@ -1178,7 +1359,7 @@ mod tests {
             "dead ticket still on disk"
         );
         assert!(
-            b.try_admit().unwrap().is_some(),
+            b.try_admit(1).unwrap().is_some(),
             "a killed holder's slot stayed held"
         );
         assert_eq!(
@@ -1194,14 +1375,14 @@ mod tests {
         let mut a = queue(dir.path(), "a");
         let helper = Helper::spawn(dir.path(), "wait");
         let mut c = queue(dir.path(), "c");
-        let guard = a.try_admit().unwrap().unwrap();
+        let guard = a.try_admit(1).unwrap().unwrap();
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 2);
         helper.kill();
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 1);
         drop(guard);
         drop(a);
         assert!(
-            c.try_admit().unwrap().is_some(),
+            c.try_admit(1).unwrap().is_some(),
             "queued behind a dead waiter"
         );
         assert_eq!(live_ticket_files(dir.path()), 1);
@@ -1215,13 +1396,13 @@ mod tests {
         helper.kill();
         // The wrapper is gone, but its `sleep 3` child still holds the slot.
         assert!(
-            b.try_admit().unwrap().is_none(),
+            b.try_admit(1).unwrap().is_none(),
             "admitted past a live child"
         );
         assert!(snapshot(dir.path()).unwrap().pools[0].orphaned);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if b.try_admit().unwrap().is_some() {
+            if b.try_admit(1).unwrap().is_some() {
                 break;
             }
             assert!(
@@ -1230,5 +1411,182 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn capacity_two_admits_two_waiters_and_the_third_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = queue(dir.path(), "a");
+        let mut b = queue(dir.path(), "b");
+        let mut c = queue(dir.path(), "c");
+        let guard_a = a.try_admit(2).unwrap().expect("a takes a free slot");
+        let guard_b = b.try_admit(2).unwrap().expect("b takes the second slot");
+        let snap = snapshot(dir.path()).unwrap();
+        assert_eq!(snap.pools[0].held, 2, "a and b must hold concurrently");
+        assert_eq!(snap.pools[0].holders.len(), 2);
+        assert!(
+            c.try_admit(2).unwrap().is_none(),
+            "c admitted past capacity"
+        );
+        drop(guard_a);
+        drop(a);
+        assert!(
+            c.try_admit(2).unwrap().is_some(),
+            "c waited after a release"
+        );
+        drop(guard_b);
+    }
+
+    #[test]
+    fn fifo_with_capacity_two_admits_only_the_earliest_waiter_when_one_slot_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h1 = queue(dir.path(), "h1");
+        let mut h2 = queue(dir.path(), "h2");
+        let mut waiter_a = queue(dir.path(), "a");
+        let mut waiter_b = queue(dir.path(), "b");
+        let guard_h1 = h1.try_admit(2).unwrap().expect("h1 holds a slot");
+        let guard_h2 = h2.try_admit(2).unwrap().expect("h2 holds a slot");
+        assert!(waiter_a.try_admit(2).unwrap().is_none());
+        assert!(waiter_b.try_admit(2).unwrap().is_none());
+        drop(guard_h1);
+        drop(h1);
+        assert!(
+            waiter_b.try_admit(2).unwrap().is_none(),
+            "b jumped a after one slot freed"
+        );
+        assert!(waiter_a.try_admit(2).unwrap().is_some());
+        assert!(waiter_b.try_admit(2).unwrap().is_none());
+        drop(guard_h2);
+        drop(h2);
+        assert!(waiter_b.try_admit(2).unwrap().is_some());
+    }
+
+    #[test]
+    fn capacity_one_keeps_slot_zero_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = queue(dir.path(), "a");
+        let _guard = a.try_admit(1).unwrap().unwrap();
+        let heavy = heavy_dir(dir.path());
+        assert!(heavy.join("local.slot.lock").exists());
+        assert!(heavy.join("local.holder.json").exists());
+        assert!(!heavy.join("local.slot-1.lock").exists());
+        assert!(!heavy.join("local.holder-1.json").exists());
+        assert_eq!(
+            slot_path(dir.path(), "local"),
+            heavy.join("local.slot.lock")
+        );
+        assert_eq!(
+            holder_path(dir.path(), "local"),
+            heavy.join("local.holder.json")
+        );
+    }
+
+    #[test]
+    fn snapshot_lists_two_holders_and_parses_slot_k_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = queue(dir.path(), "a");
+        let mut b = queue(dir.path(), "b");
+        let _guard_a = a.try_admit(2).unwrap().unwrap();
+        let _guard_b = b.try_admit(2).unwrap().unwrap();
+        let heavy = heavy_dir(dir.path());
+        assert!(heavy.join("local.slot.lock").exists());
+        assert!(heavy.join("local.slot-1.lock").exists());
+        assert!(heavy.join("local.holder-1.json").exists());
+        let snap = snapshot(dir.path()).unwrap();
+        assert_eq!(snap.pools.len(), 1);
+        assert_eq!(snap.pools[0].pool, "local");
+        assert_eq!(snap.pools[0].held, 2);
+        assert!(!snap.pools[0].orphaned);
+        assert_eq!(snap.pools[0].holders.len(), 2);
+        let labels: Vec<&str> = snap.pools[0]
+            .holders
+            .iter()
+            .map(|holder| holder.ticket.label.as_str())
+            .collect();
+        assert!(labels.contains(&"a") && labels.contains(&"b"), "{labels:?}");
+        assert!(snap.pools.iter().all(|pool| pool.pool == "local"));
+    }
+
+    #[test]
+    fn snapshot_discovers_a_pool_from_slot_k_files_without_naming_it_slot_k() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(heavy_dir(dir.path())).unwrap();
+        let slot = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .open(slot_path_at(dir.path(), "local", 1))
+            .unwrap();
+        flock(&slot, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let snap = snapshot(dir.path()).unwrap();
+        assert_eq!(snap.pools.len(), 1);
+        assert_eq!(snap.pools[0].pool, "local");
+        assert_eq!(snap.pools[0].held, 1);
+        assert!(snap.pools[0].orphaned);
+        assert!(snap.pools[0].holders.is_empty());
+        drop(slot);
+    }
+
+    #[test]
+    fn parse_slot_and_holder_names_accept_both_forms() {
+        assert_eq!(parse_slot_lock_name("local.slot.lock"), Some(("local", 0)));
+        assert_eq!(
+            parse_slot_lock_name("local.slot-1.lock"),
+            Some(("local", 1))
+        );
+        assert_eq!(
+            parse_slot_lock_name("local.slot-3.lock"),
+            Some(("local", 3))
+        );
+        assert_eq!(parse_slot_lock_name("local.slot-1"), None);
+        assert_eq!(parse_slot_lock_name("local.slot-01.lock"), None);
+        assert_eq!(parse_slot_lock_name("local.slot-0.lock"), None);
+        assert_eq!(parse_holder_name("local.holder.json"), Some(("local", 0)));
+        assert_eq!(parse_holder_name("local.holder-1.json"), Some(("local", 1)));
+        assert_eq!(parse_holder_name("local.slot-1.lock"), None);
+        assert!(is_valid_pool("local"));
+        assert!(!is_valid_pool("local.slot-1"));
+    }
+
+    #[test]
+    fn lowered_capacity_does_not_panic_while_higher_slots_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = queue(dir.path(), "a");
+        let mut b = queue(dir.path(), "b");
+        let mut c = queue(dir.path(), "c");
+        let guard_a = a.try_admit(2).unwrap().unwrap();
+        let guard_b = b.try_admit(2).unwrap().unwrap();
+        assert!(c.try_admit(1).unwrap().is_none());
+        drop(guard_b);
+        drop(b);
+        assert!(
+            c.try_admit(1).unwrap().is_none(),
+            "admitted while a higher slot leftover kept held at capacity"
+        );
+        drop(guard_a);
+        drop(a);
+        let guard_c = c
+            .try_admit(1)
+            .unwrap()
+            .expect("slot 0 is free at capacity 1");
+        assert!(heavy_dir(dir.path()).join("local.slot.lock").exists());
+        drop(guard_c);
+    }
+
+    #[test]
+    fn a_killed_holder_frees_a_slot_under_capacity_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = Helper::spawn_with_capacity(dir.path(), "hold", 2);
+        let mut a = queue(dir.path(), "a");
+        let _guard = a.try_admit(2).unwrap().expect("second slot");
+        let mut b = queue(dir.path(), "b");
+        assert!(b.try_admit(2).unwrap().is_none());
+        assert_eq!(snapshot(dir.path()).unwrap().pools[0].held, 2);
+        helper.kill();
+        assert!(
+            b.try_admit(2).unwrap().is_some(),
+            "killed holder's slot stayed held under capacity 2"
+        );
     }
 }

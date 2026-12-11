@@ -974,25 +974,26 @@ without it gets the defaults below.
 
 ```toml
 [heavy]
-local_slots = 1                 # 0 or 1; 0 disables local heavy runs
+local_slots = 1                 # 0..=4; 0 disables local heavy runs
 default_wait = "30m"            # queue wait when --wait is not given
 # build_host = "build-alias"    # SSH alias; enables the remote pool
-# remote_slots = 1              # 0 or 1; only used with build_host
+# remote_slots = 1              # 0..=4; only used with build_host
 # host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
 ```
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `local_slots` | `0` or `1` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
-| `remote_slots` | `0` or `1` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
+| `local_slots` | `0`..=`4` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
+| `remote_slots` | `0`..=`4` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
 | `default_wait` | duration of whole `s`/`m`/`h`/`d` parts, such as `30m` or `1h30m`; positive, at most `30d` | `30m` | How long `heavy run` queues before giving up when `--wait` is not passed. |
 
-A capacity above 1, a relative `host_lock`, a malformed `build_host` or
+A capacity above 4, a relative `host_lock`, a malformed `build_host` or
 `default_wait`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
-keys.
+keys. With capacity N, the first N waiters in FIFO order hold slots
+concurrently; a later waiter never overtakes an earlier one.
 
 **Pools.** `heavy run --pool local` (the default) admits against the
 `local` pool. `--pool remote` admits against the `remote` pool and needs
@@ -1011,10 +1012,11 @@ admitted, the wrapper passes the child's exit code through, mapping a
 signal death to `128 + n`, and forwards `SIGINT` and `SIGTERM` to the
 child. `heavy run` is refused under `MULTIVERSE_READ_ONLY=1`.
 
-**Slot lifetime.** A slot is an exclusive `flock` on
-`<state dir>/heavy/<pool>.slot.lock` that the wrapped command inherits, so
-the kernel frees it when the job's last process exits. A descendant that
-daemonizes keeps the slot until it exits. That shows as `orphaned` in
+**Slot lifetime.** A slot is an exclusive `flock` that the wrapped command
+inherits, so the kernel frees it when the job's last process exits. Slot 0
+uses `<state dir>/heavy/<pool>.slot.lock` and `<pool>.holder.json`; slots
+1..N-1 use `<pool>.slot-<k>.lock` and `<pool>.holder-<k>.json`. A descendant
+that daemonizes keeps the slot until it exits. That shows as `orphaned` in
 `heavy status` and in `status --json`'s `fleet.heavy_slots`. There is no
 lease or timeout. The state directory must be on a local filesystem,
 because `flock` over a network filesystem does not give these guarantees.

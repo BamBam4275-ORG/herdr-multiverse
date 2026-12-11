@@ -375,11 +375,11 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | Field | Meaning |
 |---|---|
 | `pool` | `local` always; `remote` only when `[heavy] build_host` is set. The build-host alias itself is never emitted |
-| `capacity` | `[heavy] local_slots` / `remote_slots` (`0` or `1`; `0` means that pool admits nothing) |
-| `held` | `1` when the pool's slot is locked, or (local only) when the configured `host_lock` is held while the slot is free; otherwise `0` |
-| `orphaned` | The slot is held with no live admitted ticket: a descendant that outlived its `heavy run` wrapper. The operator stops it by hand; the plugin never signals it |
-| `external` | Local only: the configured `[heavy] host_lock` is held by something outside this fleet's queue (a manual `flock` user or another state dir) while the slot is free. Such a holder is reported here, never as `orphaned` |
-| `holders[]` | The admitted ticket: `request_id`, `project`, `task`, `role` (current config name), `label` (redacted, cut to 120 characters), `since` (admission, RFC 3339 `Z`), and `age_s` at `generated_at` |
+| `capacity` | `[heavy] local_slots` / `remote_slots` (`0`..=`4`; `0` means that pool admits nothing) |
+| `held` | Count of locked slots, or `1` when (local only) the configured `host_lock` is held while every slot is free; otherwise `0` |
+| `orphaned` | At least one slot is held with no live admitted ticket: a descendant that outlived its `heavy run` wrapper. The operator stops it by hand; the plugin never signals it |
+| `external` | Local only: the configured `[heavy] host_lock` is held by something outside this fleet's queue (a manual `flock` user or another state dir) while every slot is free. Such a holder is reported here, never as `orphaned` |
+| `holders[]` | One admitted ticket per held slot: `request_id`, `project`, `task`, `role` (current config name), `label` (redacted, cut to 120 characters), `since` (admission, RFC 3339 `Z`), and `age_s` at `generated_at` |
 | `waiting[]` | Live queued tickets in FIFO order: the same identity fields, `queued_at`, and 1-based `position` |
 
 **Unknown vs idle:**

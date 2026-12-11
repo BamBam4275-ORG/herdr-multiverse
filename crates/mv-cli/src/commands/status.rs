@@ -231,11 +231,11 @@ struct HeavyPool {
     pool: &'static str,
     capacity: u32,
     held: u32,
-    /// Slot held with no live admitted ticket: a descendant that outlived its
-    /// wrapper.
+    /// At least one slot is held with no live admitted ticket: a descendant
+    /// that outlived its wrapper.
     orphaned: bool,
     /// The configured `[heavy] host_lock` is held by something outside this
-    /// fleet's queue while the slot itself is free.
+    /// fleet's queue while every slot is free.
     external: bool,
     holders: Vec<HeavyHolder>,
     waiting: Vec<HeavyWaiter>,

@@ -898,3 +898,23 @@ fn task_id_comes_from_the_worktree_cwd_unless_task_is_passed() {
     over.kill();
     holder.release();
 }
+
+#[test]
+fn status_text_shows_two_of_two_held_on_a_capacity_two_pool() {
+    let sandbox = Sandbox::new("[heavy]\nlocal_slots = 2\n");
+    let mut holder_a = sandbox.hold("job-a");
+    let mut holder_b = sandbox.hold("job-b");
+    let status = sandbox.status();
+    let pool = local(&status);
+    assert_eq!(pool["capacity"], 2);
+    assert_eq!(pool["held"], 2);
+    assert_eq!(pool["holders"].as_array().unwrap().len(), 2);
+    let text = sandbox.status_text();
+    assert!(text.contains("heavy: local held 2/2"), "{text}");
+    assert!(text.contains("  holder job-a"), "{text}");
+    assert!(text.contains("  holder job-b"), "{text}");
+    holder_a.release();
+    holder_b.release();
+    assert!(holder_a.running.wait().success());
+    assert!(holder_b.running.wait().success());
+}

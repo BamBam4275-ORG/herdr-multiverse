@@ -1089,7 +1089,7 @@ fn heavy_slots_report_the_live_holder_and_waiters_in_queue_order() {
         heavy_meta("20261206-builder-aaaaaa", "cargo test"),
     )
     .unwrap();
-    let _slot = first.try_admit().unwrap().expect("head of an idle queue");
+    let _slot = first.try_admit(1).unwrap().expect("head of an idle queue");
     let second = mv_state::heavy_store::enqueue(
         &fleet.state,
         "local",
