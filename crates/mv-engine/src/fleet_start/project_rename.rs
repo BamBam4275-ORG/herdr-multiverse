@@ -1110,11 +1110,32 @@ fn build_plan(
 
     // 2g. dispatch-queue tickets. Missing directory: skip (create nothing).
     // telemetry.jsonl is append-only history and is left byte-identical.
+    // `--path` cannot rewrite frozen `requests/<id>.json` `project_path` or
+    // the brief, so a waiting ticket for `<old>` would drain against the
+    // vanished root; refuse the same way running lanes refuse.
     let queue = queue_store::QueueStore::new(&request.state_dir);
     let ticket_rewrites = queue
         .planned_project_rewrites(old, new)
         .map_err(|e| RenameError::Refused(format!("cannot rewrite dispatch-queue tickets: {e}")))?;
     if !ticket_rewrites.is_empty() {
+        if request.new_path.is_some() {
+            let mut ids = Vec::with_capacity(ticket_rewrites.len());
+            for (path, bytes) in &ticket_rewrites {
+                let ticket: queue_store::Ticket = serde_json::from_slice(bytes).map_err(|e| {
+                    RenameError::Refused(format!(
+                        "cannot parse dispatch-queue ticket {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                ids.push(ticket.task_id);
+            }
+            ids.sort();
+            return Err(RenameError::Refused(format!(
+                "cannot rename project {old:?} with --path: {} queued ticket(s) still have frozen dispatch requests pointing at the old path ({}); run `multiverse queue cancel <id>` for each and re-dispatch after the rename",
+                ids.len(),
+                ids.join(", "),
+            )));
+        }
         plan_lines.push(format!(
             "rewrite {}: update {} waiting ticket(s) ({old} -> {new})",
             queue_store::tickets_dir(&request.state_dir).display(),
@@ -2696,6 +2717,31 @@ mod tests {
         (config_path, state_dir, local, shared)
     }
 
+    fn queue_payload_bytes(state_dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![queue_store::queue_dir(state_dir)];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let skip_lock = path.extension().is_some_and(|ext| ext == "lock")
+                    || path.file_name().is_some_and(|name| name == "queue.lock");
+                if path.is_file() && !skip_lock {
+                    out.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// Name-only rename rewrites matching waiting tickets and leaves
+    /// telemetry byte-identical. `--path` is refused when tickets exist.
     #[test]
     fn rename_rewrites_matching_dispatch_tickets_leaves_telemetry_and_shows_count() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2828,5 +2874,134 @@ mod tests {
         };
         execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
         assert!(!queue_store::queue_dir(&state_dir).exists());
+    }
+
+    #[test]
+    fn rename_with_path_refuses_when_project_has_queued_tickets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config_path, state_dir, local, _) = dispatch_queue_rename_fixture(&tmp);
+        init_git_repo(&local);
+        let routing = local.join(".multiverse/routing.log");
+        fs::create_dir_all(routing.parent().unwrap()).unwrap();
+        fs::write(&routing, b"UNIQUE-ROUTING-BYTES\n").unwrap();
+        enqueue_dispatch_ticket(
+            &state_dir,
+            "20261209-builder-local01",
+            "local",
+            "UNIQUE-BRIEF-MARKER-local\n",
+        );
+        let telemetry = concat!(
+            r#"{"at":"2026-12-09T10:05:00+00:00","task_id":"20261209-builder-local01","project":"local","event":"enqueue","wait_seconds":0,"reason":null}"#,
+            "\n",
+        );
+        fs::write(queue_store::telemetry_path(&state_dir), telemetry).unwrap();
+
+        let config_before = fs::read(&config_path).unwrap();
+        let routing_before = fs::read(&routing).unwrap();
+        let queue_before = queue_payload_bytes(&state_dir);
+        let target = tmp.path().join("renamed-root");
+        let req = RenameRequest {
+            config_path: config_path.clone(),
+            state_dir: state_dir.clone(),
+            old_name: "local".into(),
+            new_name: "renamed".into(),
+            new_path: Some(target.clone()),
+            dry_run: true,
+            wait: None,
+        };
+
+        let preview = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+        assert!(
+            matches!(preview, RenameError::Refused(_)),
+            "dry-run must refuse: {preview}"
+        );
+        let preview_msg = preview.to_string();
+        assert!(
+            preview_msg.contains("with --path")
+                && preview_msg.contains("frozen dispatch requests")
+                && preview_msg.contains("20261209-builder-local01")
+                && preview_msg.contains("`multiverse queue cancel <id>`")
+                && preview_msg.contains("re-dispatch"),
+            "{preview_msg}"
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(fs::read(&routing).unwrap(), routing_before);
+        assert_eq!(queue_payload_bytes(&state_dir), queue_before);
+        assert!(!state_dir.join("backups").exists(), "refused before backup");
+        assert!(local.is_dir());
+        assert!(!target.exists());
+
+        let req = RenameRequest {
+            dry_run: false,
+            ..req
+        };
+        let err = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+        assert!(matches!(err, RenameError::Refused(_)), "{err}");
+        assert_eq!(err.to_string(), preview_msg);
+        assert_eq!(fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(fs::read(&routing).unwrap(), routing_before);
+        assert_eq!(queue_payload_bytes(&state_dir), queue_before);
+        assert!(!state_dir.join("backups").exists(), "refused before backup");
+        assert!(local.is_dir());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn rename_with_path_succeeds_when_project_has_no_queued_tickets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config_path, state_dir, local, _) = dispatch_queue_rename_fixture(&tmp);
+        init_git_repo(&local);
+        enqueue_dispatch_ticket(
+            &state_dir,
+            "20261209-builder-shared01",
+            "shared",
+            "UNIQUE-BRIEF-MARKER-shared\n",
+        );
+        let target = tmp.path().join("renamed-root");
+        let req = RenameRequest {
+            config_path: config_path.clone(),
+            state_dir: state_dir.clone(),
+            old_name: "local".into(),
+            new_name: "renamed".into(),
+            new_path: Some(target.clone()),
+            dry_run: true,
+            wait: None,
+        };
+        let preview = execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+        assert!(
+            preview
+                .plan_lines
+                .iter()
+                .any(|line| line.contains("move repo:")),
+            "{:?}",
+            preview.plan_lines
+        );
+        assert!(
+            preview
+                .plan_lines
+                .iter()
+                .all(|line| !line.contains("waiting ticket")),
+            "{:?}",
+            preview.plan_lines
+        );
+
+        let req = RenameRequest {
+            dry_run: false,
+            ..req
+        };
+        execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+        assert!(target.is_dir());
+        assert!(!local.exists());
+        let snap = queue_store::QueueStore::new(&state_dir).snapshot().unwrap();
+        let by_id: BTreeMap<_, _> = snap
+            .waiting
+            .iter()
+            .map(|entry| (entry.ticket.task_id.as_str(), entry.ticket.project.as_str()))
+            .collect();
+        assert_eq!(by_id["20261209-builder-shared01"], "shared");
+        assert_eq!(by_id.len(), 1);
+        let cfg = fs::read_to_string(&config_path).unwrap();
+        assert!(cfg.contains("[projects.renamed]"), "{cfg}");
+        assert!(!cfg.contains("[projects.local]"), "{cfg}");
     }
 }

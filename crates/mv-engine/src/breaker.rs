@@ -413,6 +413,34 @@ pub enum ClaimRefused {
     AlreadyClaimed,
 }
 
+/// Whether [`claim_trial`] would succeed for this entry, without writing.
+/// Shared by the persisting write path and the persist=false preview so
+/// expiry and token rules cannot drift.
+fn trial_claim_would_succeed(
+    entry: &BreakerEntry,
+    now: OffsetDateTime,
+    task_id: &str,
+    token: &str,
+    gauge: Option<&GaugeReading>,
+) -> Result<(), ClaimRefused> {
+    let status = read_status(Some(entry), gauge, now);
+    if !status.half_open {
+        return Err(ClaimRefused::NotHalfOpen);
+    }
+    if owns_trial(entry, task_id, token) {
+        return Ok(());
+    }
+    let trial_active = entry
+        .trial_claimed_at
+        .as_deref()
+        .and_then(parse_stored_timestamp)
+        .is_some_and(|claimed| now - claimed <= TRIAL_TIMEOUT);
+    if trial_active && entry.trial_task_id.is_some() {
+        return Err(ClaimRefused::AlreadyClaimed);
+    }
+    Ok(())
+}
+
 /// Step: `claim_trial` only succeeds when the pool is currently half-open;
 /// an existing unexpired trial refuses any claimant except the exact same
 /// `(task_id, token)`.
@@ -426,20 +454,9 @@ pub fn claim_trial(
 ) -> Result<Result<(), ClaimRefused>, breaker_store::StoreError> {
     breaker_store::with_locked(config_dir, |map| {
         let entry = map.entry(pool.to_string()).or_default();
-        let status = read_status(Some(entry), gauge, now);
-        if !status.half_open {
-            return Err(ClaimRefused::NotHalfOpen);
-        }
+        trial_claim_would_succeed(entry, now, task_id, token, gauge)?;
         if owns_trial(entry, task_id, token) {
             return Ok(());
-        }
-        let trial_active = entry
-            .trial_claimed_at
-            .as_deref()
-            .and_then(parse_stored_timestamp)
-            .is_some_and(|claimed| now - claimed <= TRIAL_TIMEOUT);
-        if trial_active && entry.trial_task_id.is_some() {
-            return Err(ClaimRefused::AlreadyClaimed);
         }
         entry.trial_task_id = Some(task_id.to_string());
         entry.trial_token = Some(token.to_string());
@@ -1305,6 +1322,27 @@ where
         }
     }
 
+    /// Same decision as [`claim_trial`], using [`breaker_store::load`]
+    /// rather than [`breaker_store::with_locked`] — the latter always
+    /// rewrites the store even when the callback does not mutate it.
+    fn preview_claim_trial(
+        &self,
+        pool: &str,
+        task_id: &str,
+        token: Option<&str>,
+    ) -> Option<String> {
+        let map = breaker_store::load(self.config_dir);
+        let default = BreakerEntry::default();
+        let entry = map.get(pool).unwrap_or(&default);
+        let gauge = (self.gauge_for_pool)(pool);
+        let token = token
+            .map(str::to_string)
+            .unwrap_or_else(generate_trial_token);
+        trial_claim_would_succeed(entry, self.clock.wall_now, task_id, &token, gauge.as_ref())
+            .ok()
+            .map(|()| token)
+    }
+
     fn status_with_persistence(&self, pool: &str, persist: bool) -> selector::BreakerStatus {
         let map = breaker_store::load(self.config_dir);
         let gauge = (self.gauge_for_pool)(pool);
@@ -1380,7 +1418,8 @@ pub struct PersistingStoreBreakerQuery<'a, G, L> {
 }
 
 impl<G, L> PersistingStoreBreakerQuery<'_, G, L> {
-    /// Disable status writes for a dispatch preview while keeping the same query.
+    /// Disable status and trial-claim writes for a dispatch preview while
+    /// keeping the same query.
     pub fn with_persistence(mut self, persist: bool) -> Self {
         self.persist = persist;
         self
@@ -1400,6 +1439,9 @@ where
     fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String> {
         if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
             return None;
+        }
+        if !self.persist {
+            return self.query.preview_claim_trial(pool, task_id, token);
         }
         selector::BreakerQuery::claim_trial(&self.query, pool, task_id, token)
     }
@@ -2995,5 +3037,244 @@ mod tests {
             recent_evidence(&[project.path()], "chatgpt:codex", now).is_none(),
             "a symlinked file dirent must never be counted"
         );
+    }
+
+    fn file_hashes(root: &Path) -> std::collections::BTreeMap<PathBuf, u64> {
+        fn walk(dir: &Path, root: &Path, out: &mut std::collections::BTreeMap<PathBuf, u64>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<_> = entries.map(|e| e.unwrap()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if meta.is_dir() {
+                    walk(&path, root, out);
+                } else if meta.is_file() {
+                    let bytes = fs::read(&path).unwrap();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hasher::write(&mut hasher, &bytes);
+                    out.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        std::hash::Hasher::finish(&hasher),
+                    );
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn open_manual_pool_past_reset(dir: &Path, pool: &str, trip_time: OffsetDateTime) {
+        trip(
+            dir,
+            pool,
+            trip_time,
+            TripRequest {
+                vendor: "codex",
+                kind: BreakerKind::Rolling,
+                rule: "manual fence",
+                caller: "test",
+                evidence_path: None,
+                pane_text: None,
+                project_root: None,
+                manual: true,
+            },
+        )
+        .unwrap();
+        breaker_store::with_locked(dir, |map| {
+            map.get_mut(pool).unwrap().reset_at =
+                Some(format_seconds_utc(trip_time + time::Duration::minutes(1)));
+        })
+        .unwrap();
+    }
+
+    fn persisting_query(
+        config_dir: &Path,
+        wall_now: OffsetDateTime,
+    ) -> PersistingStoreBreakerQuery<'_, impl Fn(&str) -> Option<GaugeReading>, impl Fn(&str) -> bool>
+    {
+        StoreBreakerQuery {
+            config_dir,
+            clock: ClockBridge {
+                wall_now,
+                instant_now: Instant::now(),
+            },
+            gauge_for_pool: |_: &str| None,
+            is_pane_live: |_: &str| false,
+        }
+        .persisting()
+    }
+
+    fn usable_seat(name: &str, pool: &str) -> selector::Seat {
+        selector::Seat {
+            name: name.to_string(),
+            vendor: "codex".to_string(),
+            pool: pool.to_string(),
+            kind: "codex".to_string(),
+            available: true,
+            unavailable_reason: None,
+            unavailable_until: None,
+            lent: true,
+            has_model: true,
+            roles_allowed: None,
+            max_brief_chars: None,
+            has_command: true,
+            cap: None,
+            open_count: None,
+            quota_primary_percent: None,
+            quota_secondary_percent: None,
+            local_alive: None,
+        }
+    }
+
+    fn select_params<'a>(task_id: &'a str, token: Option<&'a str>) -> selector::SelectParams<'a> {
+        selector::SelectParams {
+            role: "builder",
+            reviewer_role: "critic",
+            nexus_role: "nexus",
+            exclude_vendors: &[],
+            task_len_chars: 100,
+            floors: selector::QuotaFloors::default(),
+            policy: selector::FallbackPolicy::Degrade,
+            task_id,
+            trial_token: token,
+            project: "sandbox",
+        }
+    }
+
+    // Revert: drop the persist=false branch in PersistingStoreBreakerQuery::claim_trial
+    // and this writes a trial claim (config hashes change) for a free half-open pool.
+    #[test]
+    fn persisting_query_without_persistence_previews_a_free_half_open_trial_without_writing() {
+        use super::selector::BreakerQuery;
+        let config_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        fs::write(state_dir.path().join("marker"), b"state").unwrap();
+        let trip_time = datetime!(2026-11-02 06:00:00 UTC);
+        open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
+        let wall_now = trip_time + time::Duration::hours(1);
+        let before_config = file_hashes(config_dir.path());
+        let before_state = file_hashes(state_dir.path());
+
+        let query = persisting_query(config_dir.path(), wall_now).with_persistence(false);
+        let token = query
+            .claim_trial("chatgpt", "20261102-builder-aaaaaa", None)
+            .expect("a free half-open trial must preview as claimable");
+        assert!(!token.is_empty());
+
+        let chain = [usable_seat("author", "chatgpt")];
+        let params = select_params("20261102-builder-aaaaaa", None);
+        let selected = selector::select(&chain, &params, &query, Instant::now())
+            .expect("a free half-open seat must be selected");
+        assert_eq!(selected.seat.name, "author");
+        assert!(
+            selected.trial_token.is_some(),
+            "the preview must still carry a trial token so selection matches a real dispatch"
+        );
+
+        assert_eq!(file_hashes(config_dir.path()), before_config);
+        assert_eq!(file_hashes(state_dir.path()), before_state);
+        let stored = breaker_store::load(config_dir.path());
+        assert!(stored["chatgpt"].trial_task_id.is_none());
+        assert!(stored["chatgpt"].trial_token.is_none());
+        assert!(stored["chatgpt"].trial_claimed_at.is_none());
+    }
+
+    // Revert: persist=false claim_trial that always returns Some (or always None)
+    // either writes a second claim or selects a seat another dispatch already holds.
+    #[test]
+    fn persisting_query_without_persistence_skips_a_trial_held_by_another_dispatch_without_writing()
+    {
+        use super::selector::BreakerQuery;
+        let config_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        fs::write(state_dir.path().join("marker"), b"state").unwrap();
+        let trip_time = datetime!(2026-11-02 06:00:00 UTC);
+        open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
+        let wall_now = trip_time + time::Duration::hours(1);
+        let wrote = claim_trial(
+            config_dir.path(),
+            "chatgpt",
+            wall_now,
+            "20261102-builder-bbbbbb",
+            "held-token",
+            None,
+        )
+        .unwrap();
+        assert_eq!(wrote, Ok(()));
+
+        let before_config = file_hashes(config_dir.path());
+        let before_state = file_hashes(state_dir.path());
+        let query = persisting_query(config_dir.path(), wall_now).with_persistence(false);
+        assert!(
+            query
+                .claim_trial("chatgpt", "20261102-builder-aaaaaa", None)
+                .is_none(),
+            "another dispatch's unexpired trial must preview as unclaimable"
+        );
+
+        let chain = [
+            usable_seat("author", "chatgpt"),
+            usable_seat("other", "claude"),
+        ];
+        let params = select_params("20261102-builder-aaaaaa", None);
+        let preview = selector::select(&chain, &params, &query, Instant::now())
+            .expect("the second seat is closed and usable");
+        assert_eq!(preview.seat.name, "other");
+        assert_eq!(preview.skipped.len(), 1);
+        assert_eq!(preview.skipped[0].seat, "author");
+        let preview_reason = preview.skipped[0].reason.clone();
+
+        let real_query = persisting_query(config_dir.path(), wall_now).with_persistence(true);
+        let real = selector::select(&chain, &params, &real_query, Instant::now())
+            .expect("a real dispatch skips the held trial the same way");
+        assert_eq!(real.seat.name, "other");
+        assert_eq!(real.skipped[0].reason, preview_reason);
+        assert_eq!(preview_reason, "HALF-OPEN (trial: 20261102-builder-bbbbbb)");
+
+        assert_eq!(file_hashes(config_dir.path()), before_config);
+        assert_eq!(file_hashes(state_dir.path()), before_state);
+        let stored = breaker_store::load(config_dir.path());
+        assert_eq!(
+            stored["chatgpt"].trial_task_id.as_deref(),
+            Some("20261102-builder-bbbbbb")
+        );
+        assert_eq!(stored["chatgpt"].trial_token.as_deref(), Some("held-token"));
+    }
+
+    #[test]
+    fn persisting_query_without_persistence_reconfirms_an_owned_trial_without_writing() {
+        use super::selector::BreakerQuery;
+        let config_dir = tempfile::tempdir().unwrap();
+        let trip_time = datetime!(2026-11-02 06:00:00 UTC);
+        open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
+        let wall_now = trip_time + time::Duration::hours(1);
+        assert_eq!(
+            claim_trial(
+                config_dir.path(),
+                "chatgpt",
+                wall_now,
+                "20261102-builder-aaaaaa",
+                "owned-token",
+                None,
+            )
+            .unwrap(),
+            Ok(())
+        );
+        let before = file_hashes(config_dir.path());
+        let query = persisting_query(config_dir.path(), wall_now).with_persistence(false);
+        assert_eq!(
+            query
+                .claim_trial("chatgpt", "20261102-builder-aaaaaa", Some("owned-token"))
+                .as_deref(),
+            Some("owned-token")
+        );
+        assert_eq!(file_hashes(config_dir.path()), before);
     }
 }

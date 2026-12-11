@@ -40,6 +40,9 @@ pub const ROUTING_LOG_FILENAME: &str = "routing.log";
 /// Filename of the sibling project lock beside `routing.log`.
 pub const ROUTING_LOG_LOCK_FILENAME: &str = "routing.log.lock";
 
+type HubRootMemo = BTreeMap<PathBuf, Option<PathBuf>>;
+static HUB_ROOTS: OnceLock<Mutex<HubRootMemo>> = OnceLock::new();
+
 /// An invalid envelope is evidence to report, never a valid activity record.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("damaged routing record: {reason}")]
@@ -228,23 +231,25 @@ fn normalize_path_best_effort(path: &Path) -> PathBuf {
 /// Resolve the configured `HUB_PROJECT_NAME` root via `mv-config`, including
 /// its pathless default, without hard-coding the state path. An unconfigured
 /// hub (including a missing config file) is `Ok(None)`, not a resolution
-/// failure. Results are memoized per resolved config path for this process;
-/// restart long-running callers after configuration changes. Callers own diagnostics.
+/// failure. Successful results are memoized per resolved config path for this
+/// process; lookup errors are not cached. A poisoned memo recovers via
+/// `into_inner`. Restart long-running callers after configuration changes.
+/// Callers own diagnostics.
 pub fn resolve_configured_hub_root(
     config_override: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     let path = mv_config::load::resolve_config_path_from_env(config_override)
         .map_err(|error| error.to_string())?;
-    type HubRoots = BTreeMap<PathBuf, Result<Option<PathBuf>, String>>;
-    static HUB_ROOTS: OnceLock<Mutex<HubRoots>> = OnceLock::new();
     let mut roots = HUB_ROOTS
         .get_or_init(Mutex::default)
         .lock()
-        .expect("hub root cache poisoned");
-    roots
-        .entry(path.clone())
-        .or_insert_with(|| load_configured_hub_root(&path))
-        .clone()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = roots.get(&path) {
+        return Ok(cached.clone());
+    }
+    let value = load_configured_hub_root(&path)?;
+    roots.insert(path, value.clone());
+    Ok(value)
 }
 
 fn load_configured_hub_root(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -262,6 +267,39 @@ fn load_configured_hub_root(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(PathBuf::from(root)))
 }
 
+/// Hub `mail/routing.log` coexists with a non-empty leftover at the legacy
+/// `routing.log` path. Display text is stable for existing callers; match
+/// with [`is_forked_hub_log_error`] rather than that text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "forked hub routing logs: legacy {} is not a migration tombstone while {}/routing.log exists; stop old binaries and reconcile both logs before continuing",
+    legacy_log.display(),
+    mail.display()
+)]
+pub struct ForkedHubRoutingLogs {
+    /// Path of the leftover `<hub>/.multiverse/routing.log`.
+    pub legacy_log: PathBuf,
+    /// Path of the migrated `<hub>/.multiverse/mail` directory.
+    pub mail: PathBuf,
+}
+
+/// Whether `error` carries a [`ForkedHubRoutingLogs`] inner error.
+pub fn is_forked_hub_log_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<ForkedHubRoutingLogs>().is_some())
+}
+
+fn forked_hub_routing_logs_error(legacy_log: &Path, mail: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        ForkedHubRoutingLogs {
+            legacy_log: legacy_log.to_path_buf(),
+            mail: mail.to_path_buf(),
+        },
+    )
+}
+
 /// Whether `path` is the hub migration tombstone: an empty regular file at
 /// mode `0400` left at `<hub>/.multiverse/routing.log` after migrating into
 /// `.multiverse/mail/`.
@@ -272,6 +310,15 @@ fn is_tombstone(path: &Path) -> bool {
                 && meta.len() == 0
                 && (meta.permissions().mode() & 0o777) == 0o400
         }
+        Err(_) => false,
+    }
+}
+
+/// Empty regular file at `path`, regardless of mode. A widened tombstone
+/// (`chmod -R u+w` turning `0400` into `0600`) still looks like this.
+fn is_empty_regular_file(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file() && meta.len() == 0,
         Err(_) => false,
     }
 }
@@ -288,14 +335,8 @@ fn tombstone_without_mail_dir_error(legacy_log: &Path, mail_dir: &Path) -> io::E
 }
 
 fn reject_forked_hub_log(legacy_log: &Path, mail: &Path) -> io::Result<()> {
-    if legacy_log.exists() && !is_tombstone(legacy_log) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "forked hub routing logs: legacy {} is not a migration tombstone while {}/routing.log exists; stop old binaries and reconcile both logs before continuing",
-                legacy_log.display(), mail.display()
-            ),
-        ));
+    if legacy_log.exists() && !is_empty_regular_file(legacy_log) {
+        return Err(forked_hub_routing_logs_error(legacy_log, mail));
     }
     Ok(())
 }
@@ -331,7 +372,9 @@ pub fn is_hub_root(project_root: &Path) -> bool {
 /// - Ordinary projects (`is_hub == false`): `<project_root>/.multiverse`.
 /// - Hub project (`is_hub == true`):
 ///   1. If `<hub>/.multiverse/mail/routing.log` exists, returns `mail/`,
-///      rejecting any non-tombstone legacy log as a fork.
+///      rejecting any non-empty leftover legacy log as a fork. An empty
+///      leftover is treated as the tombstone (writers restore mode `0400`
+///      under the legacy lock).
 ///   2. Otherwise, if `<hub>/.multiverse/routing.log` exists:
 ///      - If it is the migration tombstone (empty file at mode `0400`):
 ///        returns `mail/` when that directory exists, or a clear error when
@@ -408,6 +451,19 @@ fn open_migration_lock_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn restore_tombstone_mode(legacy_log: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(legacy_log)?;
+    file.set_permissions(fs::Permissions::from_mode(0o400))?;
+    file.sync_all()?;
+    if let Some(parent) = legacy_log.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
 fn write_tombstone(legacy_log: &Path) -> io::Result<()> {
     match OpenOptions::new()
         .write(true)
@@ -424,8 +480,14 @@ fn write_tombstone(legacy_log: &Path) -> io::Result<()> {
             }
             Ok(())
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_tombstone(legacy_log) => {
-            Ok(())
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if is_tombstone(legacy_log) {
+                Ok(())
+            } else if is_empty_regular_file(legacy_log) {
+                restore_tombstone_mode(legacy_log)
+            } else {
+                Err(error)
+            }
         }
         Err(error) => Err(error),
     }
@@ -465,7 +527,9 @@ fn finish_post_rename_migration(
 ///
 /// - If `<hub>/.multiverse/mail/routing.log` already exists, returns `mail/`
 ///   (and finishes a missing tombstone if a prior run crashed
-///   right after the atomic rename). A non-tombstone legacy log is an error.
+///   right after the atomic rename). An empty leftover legacy log is
+///   restored to the `0400` tombstone under the legacy lock; a non-empty
+///   leftover is a fork error.
 /// - If a legacy tombstone exists without a `mail/` directory, returns a
 ///   clear error rather than treating the log as empty.
 /// - If neither `mail/routing.log` nor legacy `routing.log` exists (a fresh
@@ -490,7 +554,7 @@ pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
 
     if mail_log.exists() {
         reject_forked_hub_log(&legacy_log, &mail)?;
-        if !legacy_log.exists() {
+        if !is_tombstone(&legacy_log) {
             finish_post_rename_migration(&legacy_lock, &legacy_log, &mail, &mail_lock)?;
         }
         return Ok(mail);
@@ -527,7 +591,7 @@ pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
             open_migration_lock_file(&mail_lock)?;
             fsync_dir(&mail)?;
         }
-        if !legacy_log.exists() {
+        if !is_tombstone(&legacy_log) {
             write_tombstone(&legacy_log)?;
         }
         return Ok(mail);
@@ -1451,6 +1515,61 @@ pub(crate) mod tests {
         assert_eq!(resolve_configured_hub_root(Some(&second)).unwrap(), None);
     }
 
+    // Revert note: caching the Err in the hub-root memo makes the second call
+    // keep failing after the config is repaired.
+    #[test]
+    fn hub_root_lookup_error_is_not_cached() {
+        let temp = TempProject::new();
+        let config = temp.0.join("hub.toml");
+        fs::write(&config, "invalid config [").unwrap();
+        assert!(resolve_configured_hub_root(Some(&config)).is_err());
+        fs::write(
+            &config,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                temp.0.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_configured_hub_root(Some(&config)).unwrap(),
+            Some(temp.0.clone())
+        );
+    }
+
+    // Revert note: expect("hub root cache poisoned") panics here instead of
+    // returning the memoized Ok after into_inner recovery.
+    #[test]
+    fn poisoned_hub_root_memo_recovers() {
+        let temp = TempProject::new();
+        let config = temp.0.join("hub.toml");
+        fs::write(
+            &config,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                temp.0.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let root = resolve_configured_hub_root(Some(&config)).unwrap();
+        assert_eq!(root, Some(temp.0.clone()));
+
+        let mutex = HUB_ROOTS.get_or_init(Mutex::default);
+        let join = thread::spawn(move || {
+            let _guard = mutex.lock().unwrap();
+            panic!("poison hub root memo");
+        })
+        .join();
+        assert!(join.is_err());
+
+        fs::write(&config, "invalid config [").unwrap();
+        assert_eq!(
+            resolve_configured_hub_root(Some(&config)).unwrap(),
+            root,
+            "recovery must keep the memo via into_inner, not recompute"
+        );
+    }
+
     // Revert note: recognizing only mail/routing.log misses a prepared fresh hub; treating a mail file as a marker misidentifies ordinary projects.
     #[test]
     fn empty_mail_directory_marks_a_fresh_hub_without_config() {
@@ -1566,6 +1685,7 @@ pub(crate) mod tests {
 
         let err = mail_dir(&hub.0, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!is_forked_hub_log_error(&err), "{err}");
         let msg = err.to_string();
         assert!(msg.contains("tombstone") && msg.contains("mail"), "{msg}");
 
@@ -1627,6 +1747,31 @@ pub(crate) mod tests {
         assert!(mail.join("routing.log.lock").is_file());
     }
 
+    // Revert note: treating an empty mode-0600 leftover as a fork (or leaving
+    // it at 0600) fails the restored-tombstone assertions.
+    #[test]
+    fn empty_legacy_log_beside_mail_is_restored_to_tombstone_mode() {
+        let hub = TempProject::new();
+        let state = hub.0.join(".multiverse");
+        let mail = state.join("mail");
+        fs::create_dir_all(&mail).unwrap();
+        fs::write(mail.join("routing.log"), b"migrated\n").unwrap();
+        fs::write(state.join("routing.log.lock"), b"").unwrap();
+        let legacy = state.join("routing.log");
+        fs::write(&legacy, b"").unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&legacy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!is_tombstone(&legacy));
+
+        assert_eq!(mail_dir(&hub.0, true).unwrap(), mail);
+        assert_eq!(migrate_hub_mail(&hub.0).unwrap(), mail);
+        assert!(is_tombstone(&legacy));
+        assert_eq!(fs::read(mail.join("routing.log")).unwrap(), b"migrated\n");
+    }
+
     // Revert note: choosing mail/ despite a recreated legacy log hides the fork and makes these error assertions fail.
     #[test]
     fn crash_after_rename_with_recreated_legacy_log_reports_fork() {
@@ -1643,6 +1788,7 @@ pub(crate) mod tests {
         for result in [mail_dir(&hub.0, true), migrate_hub_mail(&hub.0)] {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(is_forked_hub_log_error(&error), "{error}");
             let message = error.to_string();
             assert!(message.contains("forked hub routing logs"), "{message}");
             assert!(message.contains("reconcile both logs"), "{message}");

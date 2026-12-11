@@ -277,15 +277,21 @@ pub enum StartOutcome<S> {
 }
 
 /// The fleet the drain starts work on: the dispatch command's own start
-/// path, its live counts, and its config. [`drain`] calls every method
-/// except [`DrainHost::finish`] while holding `dispatch.lock` then
-/// `queue.lock`.
+/// path, its live counts, and its config. [`drain`] calls
+/// [`DrainHost::blocked`] before any lock, then every other method except
+/// [`DrainHost::finish`] while holding `dispatch.lock` then `queue.lock`.
 pub trait DrainHost {
     /// A started ticket waiting for its prompt.
     type Started;
     /// Why nothing may start at all right now (a fleet halt, Herdr
     /// unreachable), checked once before any lock is taken.
     fn blocked(&mut self) -> Option<String>;
+    /// Start of one `start_next` round, under both locks. `Some` ends
+    /// that round as blocked without probing (a live listing that failed
+    /// after [`Self::blocked`]). The default does nothing.
+    fn begin_round(&mut self) -> Option<String> {
+        None
+    }
     /// Whether the routing log already names `ticket`'s id as dispatched
     /// or started. [`drain`] drops such a ticket ([`ALREADY_STARTED`])
     /// before probing it, never starting it a second time.
@@ -319,8 +325,9 @@ pub struct DrainedStart {
 /// What one [`drain`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainReport {
-    /// Set when the drain did nothing: read-only mode, a fleet halt, or
-    /// Herdr unreachable.
+    /// Set when a round starts nothing: read-only mode, a fleet halt, or
+    /// Herdr unreachable (including a listing that failed after the
+    /// pre-lock [`DrainHost::blocked`] check).
     pub blocked: Option<String>,
     pub started: Vec<DrainedStart>,
     /// `(task_id, reason)`, removed without starting.
@@ -356,9 +363,10 @@ pub struct DrainReport {
 /// A started ticket is removed under `queue.lock` before the locks are
 /// released, then prompted; a failed removal is retried once, and a ticket
 /// still left behind is dropped as [`ALREADY_STARTED`] by the next drain
-/// rather than started twice. Rounds repeat until nothing is ready or the
-/// fleet is at cap. A ticket skipped or dropped once is not retried in the
-/// same drain, so the walk is bounded by the queue's length.
+/// rather than started twice. Rounds repeat until nothing is ready, the
+/// fleet is at cap, or [`DrainHost::begin_round`] blocks. A ticket skipped
+/// or dropped once is not retried in the same drain, so the walk is
+/// bounded by the queue's length.
 pub fn drain<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
@@ -409,8 +417,9 @@ pub fn drain<H: DrainHost>(
     }
 }
 
-/// One drain round, under both locks: probe every unsettled ticket, pick
-/// one by [`choose`], and start it. `None` when nothing is ready.
+/// One drain round, under both locks: [`DrainHost::begin_round`], probe
+/// every unsettled ticket, pick one by [`choose`], and start it. `None`
+/// when nothing is ready or the round is blocked.
 fn start_next<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
@@ -419,6 +428,13 @@ fn start_next<H: DrainHost>(
     last_started: Option<&str>,
     report: &mut DrainReport,
 ) -> Result<Option<(Ticket, H::Started)>, StoreError> {
+    // Once per `start_next` call (one round / one lock hold), not each
+    // inner Skip/Drop retry: occupancy did not change, and a second
+    // listing would hold `dispatch.lock` for another Herdr round trip.
+    if let Some(reason) = host.begin_round() {
+        report.blocked = Some(reason);
+        return Ok(None);
+    }
     loop {
         let mut ready: Vec<Ticket> = Vec::new();
         for entry in store.snapshot()?.waiting {
@@ -1040,6 +1056,8 @@ mod tests {
         /// `Some(n)`: the fleet is full once [`workers`] sums to `n`.
         cap: Option<u32>,
         blocked: Option<String>,
+        /// [`DrainHost::begin_round`]: `Some` ends the round as blocked.
+        begin_round: Option<String>,
         started: Vec<String>,
         /// Ids the routing log already names as dispatched or started.
         recorded: HashSet<String>,
@@ -1049,6 +1067,9 @@ mod tests {
         type Started = String;
         fn blocked(&mut self) -> Option<String> {
             self.blocked.clone()
+        }
+        fn begin_round(&mut self) -> Option<String> {
+            self.begin_round.clone()
         }
         fn already_started(&mut self, ticket: &Ticket) -> bool {
             self.recorded.contains(&ticket.task_id)
@@ -1145,6 +1166,38 @@ mod tests {
                 task == "20261209-builder-bbbbbb" && reason == WORKERS_FULL
             }),
             "{report:?}"
+        );
+    }
+
+    /// Revert: ignore [`DrainHost::begin_round`] (or treat it as a per-ticket
+    /// skip) and the tickets start or are recorded skipped.
+    #[test]
+    fn begin_round_blocked_starts_nothing_and_keeps_tickets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
+        queued(&store, "20261209-builder-cccccc", "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 3,
+            begin_round: Some("herdr unreachable: non-zero exit".to_string()),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(
+            report.blocked.as_deref(),
+            Some("herdr unreachable: non-zero exit")
+        );
+        assert!(host.started.is_empty(), "{:?}", host.started);
+        assert!(report.started.is_empty(), "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(
+            waiting(&store),
+            vec![
+                "20261209-builder-aaaaaa",
+                "20261209-builder-bbbbbb",
+                "20261209-builder-cccccc",
+            ]
         );
     }
 

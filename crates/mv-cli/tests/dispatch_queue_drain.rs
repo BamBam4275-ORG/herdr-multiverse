@@ -478,9 +478,23 @@ fn own_queue_tickets_wait_for_their_own_queue_not_fleet_room() {
     assert!(waiting(&sandbox).is_empty());
 }
 
-/// Revert: take `queue.lock` without `dispatch.lock` around the start (or
-/// re-plan from a snapshot read before the lock) and both drains start a
-/// ticket into the one slot.
+/// Revert: skip `queue.lock` around the start (or re-plan from a snapshot
+/// read before the lock) and both drains start a ticket into the one slot.
+///
+/// Two drains both take `queue.lock` (a cross-process flock in
+/// `mv-engine/src/queue.rs` around `start_next`), so they serialize even
+/// without `dispatch.lock`. A revert that drops the drain's fleet lock
+/// still passes here. That revert is named by
+/// [`drain_and_live_dispatch_with_one_free_slot_start_exactly_one`].
+///
+/// The started worker must stay unfinished for the whole test. The fake
+/// Herdr completes a prompt naming an existing brief at once: it writes
+/// that task's `status` and `result.md`. A drain delivers its prompt after
+/// both locks drop, so a drain counting after that point would correctly
+/// see a finished worker and a free slot. The wrapper replaces the brief
+/// text in every `agent prompt` call, so the started lane stays listed
+/// with no status file and holds the one slot however the drains
+/// interleave.
 #[test]
 fn two_concurrent_drains_with_one_free_slot_start_exactly_one() {
     let sandbox = Sandbox::new();
@@ -489,11 +503,25 @@ fn two_concurrent_drains_with_one_free_slot_start_exactly_one() {
     let first = queued_task(&scout(&sandbox, "Inspect the local project"));
     let second = queued_task(&scout(&sandbox, "Inspect the local project"));
     free_fleet(&sandbox);
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "unfinished-prompt-herdr.sh",
+        r#"if [ "$1" = agent ] && [ "$2" = prompt ]; then
+  for arg do
+    shift
+    case $arg in
+      *brief.md*) set -- "$@" "Begin." ;;
+      *) set -- "$@" "$arg" ;;
+    esac
+  done
+fi"#,
+    );
 
     let spawn = || {
         KillOnDrop::new(
             sandbox
                 .command(env!("CARGO_BIN_EXE_multiverse"))
+                .env("HERDR_BIN_PATH", &herdr)
                 .current_dir(&sandbox.project)
                 .args(["tasks", "--reconcile"])
                 .stdout(std::process::Stdio::piped())
@@ -526,6 +554,249 @@ fn two_concurrent_drains_with_one_free_slot_start_exactly_one() {
         1
     );
     assert_eq!(waiting(&sandbox).len(), 1);
+
+    // The premise held: the started lane never finished. A change to the
+    // fake that completes it anyway would bring back a genuinely free slot.
+    let lane = [&first, &second]
+        .into_iter()
+        .find(|task| started_pane(&sandbox.project, task).is_some())
+        .expect("one lane started");
+    let task_dir = sandbox.project.join(".multiverse/tasks").join(lane);
+    assert!(
+        task_dir.join("brief.md").is_file(),
+        "{}",
+        task_dir.display()
+    );
+    assert!(!task_dir.join("status").exists(), "{}", task_dir.display());
+}
+
+/// Revert: take `queue.lock` without `dispatch.lock` around the drain
+/// start and a live `multiverse dispatch` into another project takes the
+/// one free slot the drain has already counted, so two lanes start.
+///
+/// `max_concurrent` is fleet-wide, and `dispatch.lock` is the only lock a
+/// drain and a live dispatch for different projects both hold around
+/// their count and `record_dispatch`. The drain starts `local`'s ticket;
+/// the live dispatch goes to `shared`, so each side has its own routing
+/// log and project lock, task directory, checkout, and agent name. A live
+/// dispatch takes `queue.lock` only when it is capped and enqueues.
+///
+/// Ordering, not a race. `runner::start_dispatch_at` writes the brief
+/// (`prepare`), lists agents for name collisions, then calls
+/// `record_dispatch`, which makes the slot visible to anyone else's
+/// count. The drain's count (`RealDrainHost::start`, which runs
+/// `recheck_admission` itself) comes before that listing. The drain runs
+/// alone first; the wrapper recognizes its pre-record listing by the
+/// ticket's brief in `local` (`MV_RACE_SIDE=drain`), marks it, and parks
+/// it there until the test writes the release file. Only then does the
+/// test start the live dispatch, and it releases the drain once the live
+/// dispatch exits, or after a third of `LOCK_ACQUIRE_TIMEOUT` (30s), so a
+/// live dispatch still waiting on `dispatch.lock` gets it well before its
+/// own acquire times out.
+///
+/// The drain must go first. A live dispatch holds `dispatch.lock` from
+/// `lock_fleet` through `record_dispatch`, and the drain's
+/// `recheck_admission` reads grant state through `grant_store::load`,
+/// which takes `dispatch.lock` too. A drain that comes second therefore
+/// waits behind the live record and counts a full fleet whether or not
+/// its own round holds the fleet lock.
+///
+/// With the drain's fleet lock, the parked drain holds `dispatch.lock`,
+/// so the live dispatch cannot count until the drain records; it is still
+/// waiting when the drain is released, then counts `workers 1/1` and
+/// queues its request. Without it, the live dispatch counts the free slot
+/// while the drain is parked, records, starts in `shared`, and exits; the
+/// released drain then records and starts `local`'s ticket too.
+///
+/// The started worker must stay unfinished for the same reason as
+/// [`two_concurrent_drains_with_one_free_slot_start_exactly_one`]: the
+/// wrapper rewrites every `agent prompt` brief to "Begin."
+#[test]
+fn drain_and_live_dispatch_with_one_free_slot_start_exactly_one() {
+    use std::time::{Duration, Instant};
+
+    /// Releases the parked drain on every path, a panic included, so its
+    /// wrapper never waits out its own bound.
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, b"");
+        }
+    }
+
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let queued = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+    let drain_brief = sandbox
+        .project
+        .join(".multiverse/tasks")
+        .join(&queued)
+        .join("brief.md");
+    let live_tasks = sandbox.recipient.join(".multiverse/tasks");
+    let arrived = sandbox.root.join("arrived-before-record");
+    let release = sandbox.root.join("release-drain");
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "drain-vs-live-dispatch-herdr.sh",
+        &format!(
+            r#"if [ "$1" = agent ] && [ "$2" = prompt ]; then
+  for arg do
+    shift
+    case $arg in
+      *brief.md*) set -- "$@" "Begin." ;;
+      *) set -- "$@" "$arg" ;;
+    esac
+  done
+fi
+if [ "$1" = agent ] && [ "$2" = list ] && [ ! -f '{arrived}-'"$MV_RACE_SIDE" ]; then
+  case $MV_RACE_SIDE in
+    drain)
+      if [ -f '{drain_brief}' ]; then
+        : > '{arrived}-drain'
+        tries=0
+        while [ ! -f '{release}' ] && [ "$tries" -lt 1200 ]; do
+          [ -d '{root}' ] || exit 1
+          sleep 0.05
+          tries=$((tries + 1))
+        done
+      fi ;;
+    live)
+      for brief in '{live_tasks}'/*/brief.md; do
+        if [ -f "$brief" ]; then : > '{arrived}-live'; fi
+      done ;;
+  esac
+fi"#,
+            arrived = arrived.display(),
+            drain_brief = drain_brief.display(),
+            live_tasks = live_tasks.display(),
+            release = release.display(),
+            root = sandbox.root.display(),
+        ),
+    );
+    let marker = |side: &str| PathBuf::from(format!("{}-{side}", arrived.display()));
+    let spawn = |side: &str, args: &[&str]| {
+        KillOnDrop::new(
+            sandbox
+                .command(env!("CARGO_BIN_EXE_multiverse"))
+                .env("HERDR_BIN_PATH", &herdr)
+                .env("MV_RACE_SIDE", side)
+                .current_dir(&sandbox.project)
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+
+    // The drain alone: it counts the one free slot and parks before its
+    // record.
+    let mut drain = spawn("drain", &["tasks", "--reconcile"]);
+    let _release = ReleaseOnDrop(&release);
+    let guard = Instant::now() + support::HANG_GUARD;
+    while !marker("drain").exists() {
+        if drain.has_exited() {
+            let output = drain.wait_with_output().unwrap();
+            panic!(
+                "the drain exited before its pre-record listing\nstdout:\n{}\nstderr:\n{}",
+                stdout(&output),
+                stderr(&output)
+            );
+        }
+        assert!(
+            Instant::now() < guard,
+            "hang guard: the drain neither reached its pre-record listing nor exited \
+             within {:?}",
+            support::HANG_GUARD
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Then the live dispatch, while the drain is parked. Release the drain
+    // when it exits, or before its fleet-lock acquire could time out.
+    let recipient = sandbox.recipient.to_str().unwrap();
+    let mut live = spawn(
+        "live",
+        &[
+            "dispatch",
+            recipient,
+            "Inspect the shared project",
+            "--role",
+            "scout",
+            "--timeout",
+            "5",
+            "--yes",
+        ],
+    );
+    let deadline = Instant::now() + mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 3;
+    let mut live_exited_while_parked = false;
+    while Instant::now() < deadline {
+        if live.has_exited() {
+            live_exited_while_parked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::write(&release, b"").unwrap();
+    let (drain, live) = (
+        drain.wait_with_output().unwrap(),
+        live.wait_with_output().unwrap(),
+    );
+    assert_code(&drain, 0);
+    assert_code(&live, 0);
+
+    let started_in = |root: &Path| -> Vec<String> {
+        routing_log(root)
+            .lines()
+            .filter(|line| line.contains("\tevent=started\t"))
+            .filter_map(|line| {
+                line.split('\t')
+                    .find_map(|field| field.strip_prefix("task="))
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    let (in_local, in_shared) = (
+        started_in(sandbox.project.as_path()),
+        started_in(sandbox.recipient.as_path()),
+    );
+    let context = format!(
+        "queued {queued}; live exited while the drain was parked: \
+         {live_exited_while_parked}\ndrain:\n{}{}\nlive:\n{}{}\n{}\n{}",
+        stdout(&drain),
+        stderr(&drain),
+        stdout(&live),
+        stderr(&live),
+        routing_log(&sandbox.project),
+        routing_log(&sandbox.recipient)
+    );
+    assert_eq!(in_local.len() + in_shared.len(), 1, "{context}");
+    assert_eq!(in_local, vec![queued.clone()], "{context}");
+    assert!(
+        stdout(&drain).contains(&format!("queue: started {queued} for local")),
+        "{context}"
+    );
+
+    // The premise held: the drain parked between its count and its record,
+    // and the live dispatch could not finish, or even reach its own
+    // pre-record listing, until the drain was released.
+    assert!(marker("drain").is_file(), "{context}");
+    assert!(!live_exited_while_parked, "{context}");
+    assert!(!marker("live").exists(), "{context}");
+
+    // The live dispatch was refused by the fleet cap, not by an error: it
+    // queued its request.
+    assert_eq!(waiting(&sandbox), vec![queued_task(&live)], "{context}");
+
+    let task_dir = sandbox.project.join(".multiverse/tasks").join(&queued);
+    assert!(
+        task_dir.join("brief.md").is_file(),
+        "{}",
+        task_dir.display()
+    );
+    assert!(!task_dir.join("status").exists(), "{}", task_dir.display());
 }
 
 /// Revert: drop `drop_reason`'s closed-card check and the ticket for a
@@ -1282,4 +1553,25 @@ fn a_has_commits_error_skips_the_ticket_and_keeps_the_leftover_branch() {
         "the leftover branch must survive a has_commits error"
     );
     assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
+}
+
+/// Revert: drain's corrupt-ticket warning names only the store error, so
+/// the operator is not told `multiverse queue cancel <id>`.
+#[test]
+fn drain_warns_to_cancel_a_corrupt_ticket() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    let task = "20261209-builder-aaaaaa";
+    let tickets = queue_dir(&sandbox).join("tickets");
+    fs::create_dir_all(&tickets).unwrap();
+    let path = tickets.join(format!("000000000003-{task}.json"));
+    fs::write(&path, "{").unwrap();
+    let output = sandbox.cli(&["tasks", "--reconcile"]);
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!("recover with `multiverse queue cancel {task}`")),
+        "{err}"
+    );
+    assert!(path.exists(), "drain must not remove the corrupt ticket");
+    assert!(started_pane(&sandbox.project, task).is_none());
 }

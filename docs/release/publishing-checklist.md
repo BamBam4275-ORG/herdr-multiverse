@@ -42,10 +42,8 @@ fact.
   checklist specific to this project (plugin manifest, role read/write/exec
   scope, release build hooks).
 - **`.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}`**.
-- **`.github/dependabot.yml`**: two `package-ecosystem` blocks (`cargo` and
-  `github-actions`), both weekly, both grouping all `patterns: ["*"]`
-  updates together; the cargo block additionally restricts the group to
-  `minor`/`patch` update types and caps `open-pull-requests-limit` at 10.
+- **Dependabot**: `.github/dependabot.yml` is not present. Version bumps
+  are a maintainer task.
 - **`rust-toolchain.toml`**: pins the exact channel and components
   (`rustfmt`, `clippy`) every CI job and every contributor build against.
 - **`deny.toml`**: `cargo-deny` configuration — `[advisories]`,
@@ -111,45 +109,77 @@ fact.
 
 ## 3. CI and release workflows
 
-- **`.github/workflows/ci.yml`** (push to `main`, and every PR): `fmt`
-  and `clippy` run on both `ubuntu-latest` and `macos-latest`; `clippy` and
-  `rustdoc` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`)
-  run with warnings denied; `test` runs `cargo test --workspace --all-features --locked --no-fail-fast`
-  on both OSes; `release-build` runs `scripts/build.sh`, then (with
+CI runs on standard GitHub-hosted runners (`ubuntu-latest` for Linux jobs,
+`macos-latest` for darwin jobs) on push to `main`, on pull requests, and
+on `v*` tags (plus `workflow_dispatch`). There is no `pull_request_target`
+trigger. Every job has
+`if: github.repository == 'BamBam4275-ORG/herdr-multiverse'` so scheduled and
+release jobs do not run on forks. Linux jobs use `runs-on: ubuntu-latest`;
+darwin jobs use `runs-on: macos-latest`. Jobs set `CARGO_BUILD_JOBS: 4`,
+check out with `persist-credentials: false` when they do not push, and
+finish with an `if: always()` clean of workspace `multiverse-*.tar.gz`
+archives. `ci.yml` and `conformance.yml` use `Swatinem/rust-cache` (free
+Actions cache on a public repository). Release jobs use the runner's
+default `CARGO_HOME`. GitHub Actions are pinned to full commit SHAs with a
+version comment (e.g. `actions/checkout@<sha> # v7.0.1`), not floating
+tags.
+
+- **`.github/workflows/ci.yml`** (push to `main`, pull requests,
+  `workflow_dispatch`): `fmt`, `clippy`, `rustdoc` (`RUSTDOCFLAGS="-D
+  warnings" cargo doc --workspace --all-features --no-deps --locked`),
+  `test` (`cargo test --workspace --all-features --locked --no-fail-fast`),
+  `release-build` (`scripts/build.sh`, then with
   `MV_TEST_PLUGIN_REQUIRE_CLI=1` and `MULTIVERSE_TEST_BIN` pointing at the
-  built binary) `python3 -B scripts/test_plugin.py` and
-  `python3 -B scripts/release/test_export.py` as release-boundary
-  regressions on every PR, not just at release time;
-  `msrv` builds with `RUSTUP_TOOLCHAIN` pinned to the `rust-version` in
-  `Cargo.toml` to catch MSRV drift; `deny` runs `cargo-deny-action`; and
-  `private-names` runs `scripts/check-private-names.sh` (a no-op gate in
-  CI, per section 2); and `secrets` downloads the gitleaks release pinned
-  in `scripts/release/gitleaks-version.sh`, verifies it against both the
-  pinned SHA-256 and the release's own checksums file, and runs
-  `gitleaks git --redact --config .gitleaks.toml`. GitHub Actions are pinned to full commit SHAs with a
-  version comment (e.g. `actions/checkout@<sha> # v7.0.1`), not floating
-  tags.
-- **`.github/workflows/conformance.yml`**: `python3 -B -m unittest discover -s conformance -p 'test_*.py'`
+  built binary `python3 -B scripts/test_plugin.py` and `python3 -B
+  scripts/release/test_export.py`), `msrv` (`RUSTUP_TOOLCHAIN` pinned to
+  the `rust-version` in `Cargo.toml`), `deny` (use PATH `cargo-deny` only
+  when `cargo deny --version` prints exactly `cargo-deny 0.20.2`; otherwise
+  `cargo install --locked --force --root "$RUNNER_TEMP/deny"
+  cargo-deny@0.20.2` and put that root's `bin` on PATH, then
+  `cargo deny check` — not the Docker `cargo-deny-action`),
+  `private-names` (`scripts/check-private-names.sh`, a no-op gate in CI
+  per section 2), and `secrets` (gitleaks release pinned in
+  `scripts/release/gitleaks-version.sh`, verified against both the pinned
+  SHA-256 and the release's own checksums file, then
+  `gitleaks git --redact --config .gitleaks.toml`) all run on
+  `ubuntu-latest`. One darwin job on `macos-latest` runs `cargo test
+  --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p
+  mv-state` for crates that contain `cfg(target_os = "macos")` code.
+- **`.github/workflows/conformance.yml`**: `ubuntu-latest`.
+  `python3 -B -m unittest discover -s conformance -p 'test_*.py'`
   verifies the conformance harness can itself detect a failure, then
   `python3 -B conformance/run_all.py --impl rust` builds the CLI and
   replays every recorded scenario against it.
-- **`.github/workflows/release.yml`** (triggered on `v*` tag push):
-  `verify-version` cross-checks `${GITHUB_REF_NAME#v}` against both
+- **`.github/workflows/release.yml`** (push of `v*` tags,
+  `workflow_dispatch`): `verify-version` runs only when the ref is a `v*`
+  tag (`startsWith(github.ref, 'refs/tags/v')` combined with the
+  repository guard), so a `workflow_dispatch` from a branch cannot
+  publish. It cross-checks `${GITHUB_REF_NAME#v}` against both
   `Cargo.toml`'s workspace version and `herdr-plugin.toml`'s version
-  field and fails the run if any of the three disagree. `build` cross-
-  compiles the release matrix (`aarch64-apple-darwin`,
-  `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu`) via `scripts/build.sh <target>`, packages a
-  `.tar.gz` plus a `.sha256`. `provenance` runs
-  `actions/attest-build-provenance` over the built archives. `release`
-  assembles an aggregate `SHA256SUMS`, extracts the matching
-  `## [version]` section out of `CHANGELOG.md` with an inline `awk`
-  script (falling back to a one-line "Release vX.Y.Z." note if nothing
-  matches), and runs `gh release create` with all assets. A
-  `concurrency` group keyed on the tag ref, with `cancel-in-progress:
-  false`, prevents a re-pushed tag from racing a release already in
-  flight.
-- **`.github/dependabot.yml`** — see section 1.
+  field and fails the run if any of the three disagree (`ubuntu-latest`).
+  `build-linux` cross-compiles `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu` via `scripts/build.sh <target>` on
+  `ubuntu-latest`. The aarch64 Linux leg installs
+  `gcc-aarch64-linux-gnu` with `sudo apt-get`. `build-darwin`
+  cross-compiles `aarch64-apple-darwin` and `x86_64-apple-darwin` on
+  `macos-latest` (`rustup target add` via dtolnay/rust-toolchain). Each
+  leg packages a `.tar.gz` plus a `.sha256`. `provenance` and `release`
+  (`gh release create`) run on `ubuntu-latest`. `actions/upload-artifact`,
+  `actions/download-artifact`, `actions/attest-build-provenance`, and
+  `gh release create` remain for now (GitHub services pending OWN-INFRA
+  3-5). A `concurrency` group keyed on the tag ref, with
+  `cancel-in-progress: false`, prevents a re-pushed tag from racing a
+  release already in flight.
+- **Dependabot** — see section 1. `scripts/ci/test_workflows.py` (wired
+  into `scripts/test_plugin.py`) fails if a workflow names a self-hosted
+  runner, if a `runs-on:` label is outside `{ubuntu-latest, macos-latest,
+  ubuntu-<version>, macos-<version>}`, if any `on:` event is outside
+  `{push, pull_request, workflow_dispatch}`, if a line names
+  `issue_comment`, `workflow_run`, `pull_request_target`,
+  `repository_dispatch`, `discussion*`, or `issues` as a key or list item,
+  if any job is missing
+  `if: github.repository == 'BamBam4275-ORG/herdr-multiverse'`, if a
+  `runs-on:` line contains `${{`, or if Dependabot config is present.
 
 ## 4. First publish
 
@@ -207,10 +237,11 @@ fact.
    directory. `scripts/ci/verify-gate.sh <commit> [public-key]` checks the
    signature, schema, check order, any artifact hashes, the receipt's age
    (`MV_GATE_MAX_AGE_HOURS`, default 72), and how long the run took
-   (`MV_GATE_MAX_RUN_HOURS`, default 24). Its default public key path is
-   `docs/release/keys/gate.pub`, and no key is committed there yet, so
-   pass the public key path as the second argument when you run it by
-   hand.
+   (`MV_GATE_MAX_RUN_HOURS`, default 24). Key resolution order is the
+   optional `PUBLIC_KEY` argument, then `MV_GATE_PUBLIC_KEY` (an absolute
+   path), then `docs/release/keys/gate.pub`. Committing that default key
+   is an operator step; until it is tracked, pass the argument or set
+   `MV_GATE_PUBLIC_KEY` when you run verify-gate by hand.
 3. From the dev repo, with all four `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
    variables exported (and `MV_GATE_RECEIPT_DIR` still set), run:
 
@@ -221,11 +252,11 @@ fact.
    With `MV_REQUIRE_GATE=1`, `sync-public.sh` refuses to create the
    release tag unless `verify-gate.sh` accepts a receipt for the source
    `HEAD`. Without it, the receipt is not checked. `sync-public.sh` (like
-   the pre-push hook) calls `verify-gate.sh` without a key argument, so
-   until a public key is committed at `docs/release/keys/gate.pub`,
-   `MV_REQUIRE_GATE=1` refuses every release with `public key file is
-   missing`. Verify the receipt by hand with the explicit key and run
-   `sync-public.sh` without `MV_REQUIRE_GATE` until then.
+   the pre-push hook) calls `verify-gate.sh` without a key argument and
+   inherits `MV_GATE_PUBLIC_KEY` from the environment. Until the operator
+   commits `docs/release/keys/gate.pub`, set `MV_GATE_PUBLIC_KEY` to the
+   absolute path of the gate public key when running with
+   `MV_REQUIRE_GATE=1`.
 
    (version without a `v` prefix). This refuses if the public clone is
    dirty, not on `main`, behind or diverged from its own `origin/main`, or
@@ -352,10 +383,11 @@ GitHub repository settings, set by hand, outside of version control.
   Docker **as a non-root user**; a root-run container did not reproduce
   the same permission-shaped bugs as the real CI runner user.
 - **A macOS runner label can stop existing mid-project.** The
-  `macos-14` label used for `aarch64-apple-darwin` in
+  GitHub-hosted `macos-14` label used for `aarch64-apple-darwin` in
   `.github/workflows/release.yml` stopped being backed by a live runner;
-  the job just hung cancelled with nothing assigned. Fixed by moving to
-  `macos-15` (same commit, `7939faf`).
+  the job just hung cancelled with nothing assigned. Fixed at the time by
+  moving to the then-current hosted `macos-15` label (commit `7939faf`).
+  Release darwin builds now run on `macos-latest`.
 - **`cargo-deny`'s dependency graph defaults to every target it knows
   about.** Scoping `deny.toml`'s `[graph].targets` to exactly the four
   shipped release targets (commit `0b55cfe`) avoids false positives on
@@ -408,7 +440,7 @@ GitHub repository settings, set by hand, outside of version control.
 - Don't let the only secrets scan silently no-op when Docker is absent.
   This is done now: `export-fresh.sh` fails when no usable scanner is
   available, and CI's `secrets` job scans the full history on every push
-  to `main` and every PR.
+  to `main` (pull requests get no automatic CI).
 - Enable branch protection on `main` (and decide whether it should
   require review from `CODEOWNERS`) before or at first publish, rather
   than leaving it as an open gap discovered later — it was still unset as
@@ -438,13 +470,15 @@ GitHub repository settings, set by hand, outside of version control.
   history. A single private repo with no public mirror does not need any
   of those three files — commit and tag directly on the one repo instead.
 - **Parts that still apply regardless of visibility**: the CI workflow
-  shape (`fmt`/`clippy`/`test`/`rustdoc`/`deny` across the matrix you
-  ship), the conformance-style regression workflow if the project has an
-  equivalent oracle, `CHANGELOG.md` discipline, the PR template's
-  required-checks and security/permission-review checklist, `CODEOWNERS`,
-  `dependabot.yml`, and the tag-triggered build-then-`gh release create`
-  shape in `release.yml` (confirm each pinned third-party Action's own
-  terms cover use on a private repo).
+  shape (`fmt`/`clippy`/`test`/`rustdoc`/`deny` on GitHub-hosted runners,
+  push to `main`, pull requests, and tags), the conformance-style regression
+  workflow if the project has an equivalent oracle, `CHANGELOG.md`
+  discipline, the PR template's required-checks and
+  security/permission-review checklist, `CODEOWNERS`, and the
+  tag-triggered build-then-`gh release create` shape in `release.yml`
+  (confirm each pinned third-party Action's own terms cover use on a
+  private repo). Do not add Dependabot config that would open unattended
+  update PRs.
 - **`check-private-names.sh` can still be worth keeping** on a private
   repo if it has its own names that must never reach a further-downstream
   artifact or a different, less-trusted audience (a client name, an
@@ -482,9 +516,8 @@ value below (or the value for this repo) carries over:
   queried repo fields did not cover this.
 - **Repository topics** — the read-only query returned `null`.
 - Whether **Dependabot alerts / security updates** are turned on at the
-  repository level, as opposed to `dependabot.yml` merely configuring
-  update PRs; this is a separate repo-level toggle not covered by the
-  file alone.
+  repository level. This repo has no `dependabot.yml`; those toggles are
+  a separate GitHub setting not covered by any file in the tree.
 - The **collaborator/team access model** beyond `CODEOWNERS` (org teams,
   outside collaborators, who can push directly to `main` given branch
   protection is currently unset) — not visible in any file or in the

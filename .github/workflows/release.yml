@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,14 +22,18 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
 
 jobs:
   verify-version:
     name: verify tag matches package versions
     timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Tag, workspace, and plugin manifest versions must match exactly
         run: |
@@ -42,25 +47,26 @@ jobs:
           fi
           echo "tag v$TAG_VERSION matches workspace and plugin manifest versions"
 
-  build:
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  build-linux:
     name: build (${{ matrix.target }})
     needs: verify-version
     timeout-minutes: 20
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-    runs-on: ${{ matrix.os }}
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
@@ -81,13 +87,14 @@ jobs:
           set -eu
           ARCHIVE="multiverse-${{ matrix.target }}.tar.gz"
           BIN="target/${{ matrix.target }}/release/multiverse"
-          STAGE="$(mktemp -d)"
+          STAGE="$(mktemp -d "$RUNNER_TEMP/stage.XXXXXX")"
           cp "$BIN" "$STAGE/multiverse"
           chmod +x "$STAGE/multiverse"
           COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "$ARCHIVE" multiverse
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
           rm -rf "$STAGE"
 
+      # GitHub service pending OWN-INFRA 3-5.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -96,36 +103,107 @@ jobs:
             multiverse-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
 
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  build-darwin:
+    name: build (${{ matrix.target }})
+    needs: verify-version
+    timeout-minutes: 20
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: scripts/build.sh "${{ matrix.target }}"
+
+      - name: Package archive and checksum
+        run: |
+          set -eu
+          ARCHIVE="multiverse-${{ matrix.target }}.tar.gz"
+          BIN="target/${{ matrix.target }}/release/multiverse"
+          STAGE="$(mktemp -d "$RUNNER_TEMP/stage.XXXXXX")"
+          cp "$BIN" "$STAGE/multiverse"
+          chmod +x "$STAGE/multiverse"
+          COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "$ARCHIVE" multiverse
+          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          rm -rf "$STAGE"
+
+      # GitHub service pending OWN-INFRA 3-5.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            multiverse-${{ matrix.target }}.tar.gz
+            multiverse-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
   provenance:
     name: attest build provenance
-    needs: build
+    needs: [build-linux, build-darwin]
     timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
       attestations: write
     steps:
+      - name: Remove leftover dist
+        run: rm -rf -- dist
+
+      # GitHub service pending OWN-INFRA 3-5.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
+      # GitHub service pending OWN-INFRA 3-5.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*.tar.gz"
 
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: |
+          set -eu
+          rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+          rm -rf -- dist
+
   release:
     name: publish release
-    needs: [build, provenance]
+    needs: [build-linux, build-darwin, provenance]
     timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # GitHub service pending OWN-INFRA 3-5.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -144,7 +222,7 @@ jobs:
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
-          NOTES_FILE="$(mktemp)"
+          NOTES_FILE="$(mktemp "$RUNNER_TEMP/notes.XXXXXX")"
           if [ -f CHANGELOG.md ]; then
             awk -v ver="$VERSION" '
               /^## \[/ {
@@ -160,6 +238,7 @@ jobs:
           fi
           echo "path=$NOTES_FILE" >> "$GITHUB_OUTPUT"
 
+      # GitHub service pending OWN-INFRA 3-5.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -170,3 +249,10 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --notes-file "${{ steps.notes.outputs.path }}" \
             dist/*
+
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: |
+          set -eu
+          rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+          rm -rf -- dist

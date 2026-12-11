@@ -50,11 +50,24 @@
 //! — the same bootout plus bootstrap as `install`, without rewriting a
 //! plist whose bytes already match — then `launchctl kickstart` without
 //! `-k`. launchd pins a launch-constraint (LWCR) code requirement to the
-//! old binary's signature; a kickstart alone does not refresh it. It
-//! refuses while a `multiverse sweep --tick` process is running (exit 1),
-//! because bootout of a running tick would kill it. On Linux it runs
+//! old binary's signature; a kickstart alone does not refresh it. After
+//! bootout it polls `launchctl print` until the label is gone (or a short
+//! bound), then retries bootstrap a few times: `bootout` can return before
+//! launchd has finished removing the service. A bootstrap that still fails
+//! names the label as UNLOADED and how to recover, and remaining jobs
+//! still run (exit 1 at the end). Success stdout stays
+//! `timer: refreshed <label>`. It refuses while a `multiverse sweep --tick`
+//! process is running (exit 1), because bootout of a running tick would
+//! kill it; a non-blocking `sweep.lock` hold covers the window between
+//! that check and bootout. On Linux it runs
 //! `systemctl --user daemon-reload` plus `systemctl --user start <unit>.timer`;
 //! a crontab fallback is a no-op. No timer installed: print that, exit 0.
+//!
+//! `install` reuses those same wait-and-retry helpers after `bootout`. A
+//! bootstrap that still fails rolls the new plist back (and any job this
+//! run already loaded), names the label, says whether the plist was
+//! rolled back, and tells the operator to run `multiverse timer install`
+//! again. Success stdout is unchanged.
 //!
 //! `install --status-interval-seconds N` (status feed slice 4,
 //! `docs/proposals/status-feed.md` §6) adds a second unit beside it that
@@ -80,7 +93,8 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::SystemTime,
+    thread,
+    time::{Duration, SystemTime},
 };
 
 use clap::ArgMatches;
@@ -138,6 +152,26 @@ const LINUX_SYSTEM_PATH: [&str; 6] = [
 /// logged a run counts as stalled, so a tick that is merely a few minutes
 /// late (launchd coalescing, a slow previous tick) does not double up.
 pub(crate) const BACKUP_MARGIN_MINUTES: u64 = 15;
+
+/// After `bootout`, poll `launchctl print` this many times (100 ms apart,
+/// 5 s in production) before bootstrapping anyway. Tests use a zero sleep
+/// so a lingering label is still observed across several polls without a
+/// wall-clock wait.
+const LABEL_GONE_POLLS: u32 = if cfg!(test) { 8 } else { 50 };
+const LABEL_GONE_SLEEP: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(100)
+};
+
+/// Bounded retries after the label-gone wait: the first bootstrap can
+/// still lose the launchctl race (`Bootstrap failed: 5: Input/output error`).
+const BOOTSTRAP_ATTEMPTS: u32 = 3;
+const BOOTSTRAP_RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(200)
+};
 
 /// Which host scheduler to drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,7 +548,8 @@ fn launchd_kickstart_argv(domain: &str, job: Job) -> Vec<String> {
     ])
 }
 
-/// `launchctl print gui/<uid>/<label>` — `status` (loaded? and LWCR).
+/// `launchctl print gui/<uid>/<label>` — `status` (loaded? and LWCR) and
+/// `refresh` (wait until bootout has actually dropped the label).
 fn launchd_print_argv(domain: &str, job: Job) -> Vec<String> {
     argv(&[
         "launchctl",
@@ -721,7 +756,10 @@ fn job_crontab_line(host: &Host, job: Job, interval_minutes: u32) -> Result<Stri
 }
 
 /// Whether a `multiverse sweep --tick` process is alive. Booting out a
-/// LaunchAgent would kill it, so `refresh` refuses until it exits.
+/// LaunchAgent would kill it, so `refresh` refuses until it exits. The
+/// command-line match is a heuristic; [`refresh_guard_sweep`] also takes
+/// `sweep.lock` so a tick whose argv does not contain this literal cannot
+/// start between the check and bootout.
 fn sweep_tick_running(runner: &mut impl Runner) -> Result<bool, Failure> {
     match runner.run(&argv(&["pgrep", "-f", "multiverse sweep --tick"])) {
         Ok(out) => Ok(out.success),
@@ -1050,21 +1088,38 @@ fn install_launchd(
     // the rollback rather than an install it undid.
     let mut installed = Vec::new();
     let mut lines = String::new();
-    for (((job, interval), (path, contents)), (bootout, bootstrap)) in
-        jobs.iter().zip(&files).zip(&steps)
-    {
+    for (((job, interval), (path, contents)), (bootout, _)) in jobs.iter().zip(&files).zip(&steps) {
         if let Some(bootout) = bootout {
             // An already-loaded agent must be booted out before it can be
             // bootstrapped again; a not-loaded one just fails here, harmlessly.
+            // Then wait and retry the same way refresh does: bootout can
+            // return before launchd has finished removing the service.
             let _ = runner.run(bootout);
+            wait_until_launchd_label_gone(runner, &domain, *job);
         }
-        let loaded = write_file(path, contents).and_then(|()| must_run(runner, bootstrap));
-        if let Err(error) = loaded {
+        if let Err(error) = write_file(path, contents) {
             // A plist left in LaunchAgents would load at the next login, so
             // this job's file goes, and so does every job this run loaded.
             if carries_marker(path) {
                 remove_file(path)?;
             }
+            rollback_launchd(runner, out, &domain, &installed)
+                .map_err(|cleanup| Failure::Operation(format!("{error}\n{cleanup}")))?;
+            return Err(error);
+        }
+        if let Err(error) = bootstrap_launchd(runner, &domain, path) {
+            let rolled_back = if carries_marker(path) {
+                remove_file(path)?;
+                true
+            } else {
+                false
+            };
+            let error = Failure::Operation(failed_install_bootstrap_message(
+                job.launchd_label(),
+                path,
+                rolled_back,
+                &error,
+            ));
             rollback_launchd(runner, out, &domain, &installed)
                 .map_err(|cleanup| Failure::Operation(format!("{error}\n{cleanup}")))?;
             return Err(error);
@@ -1366,15 +1421,108 @@ fn installed_systemd_jobs(host: &Host) -> Result<Vec<Job>, Failure> {
     Ok(jobs)
 }
 
+fn tick_running_error() -> Failure {
+    Failure::Operation(
+        "timer: a `multiverse sweep --tick` process is running; retry \
+         `multiverse timer refresh` when it exits"
+            .into(),
+    )
+}
+
 fn refresh_refuse_if_tick_running(runner: &mut impl Runner) -> Result<(), Failure> {
     if sweep_tick_running(runner)? {
-        return Err(Failure::Operation(
-            "timer: a `multiverse sweep --tick` process is running; retry \
-             `multiverse timer refresh` when it exits"
-                .into(),
-        ));
+        return Err(tick_running_error());
     }
     Ok(())
+}
+
+/// Non-blocking try-lock on `<state>/sweep.lock`, then the pgrep check.
+/// `hold` keeps the guard so a tick cannot start until the caller drops it
+/// (launchd bootout/bootstrap). Dry-run never takes the lock. An I/O
+/// failure opening the lock falls back to pgrep, the same fail-open
+/// posture `sweep` takes.
+fn refresh_guard_sweep(
+    host: &Host,
+    runner: &mut impl Runner,
+    dry_run: bool,
+    hold: bool,
+) -> Result<Option<mv_state::tasks::SweepLockGuard>, Failure> {
+    if dry_run {
+        refresh_refuse_if_tick_running(runner)?;
+        return Ok(None);
+    }
+    match mv_state::tasks::try_acquire_sweep_lock(&host.state_dir) {
+        Ok(mv_state::tasks::SweepLock::Held { .. }) => Err(tick_running_error()),
+        Ok(mv_state::tasks::SweepLock::Acquired(guard)) => {
+            refresh_refuse_if_tick_running(runner)?;
+            if hold {
+                Ok(Some(guard))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => {
+            refresh_refuse_if_tick_running(runner)?;
+            Ok(None)
+        }
+    }
+}
+
+fn launchd_label_loaded(runner: &mut impl Runner, domain: &str, job: Job) -> bool {
+    runner
+        .run(&launchd_print_argv(domain, job))
+        .is_ok_and(|out| out.success)
+}
+
+fn wait_until_launchd_label_gone(runner: &mut impl Runner, domain: &str, job: Job) {
+    for attempt in 0..LABEL_GONE_POLLS {
+        if !launchd_label_loaded(runner, domain, job) {
+            return;
+        }
+        if attempt + 1 < LABEL_GONE_POLLS {
+            thread::sleep(LABEL_GONE_SLEEP);
+        }
+    }
+}
+
+fn bootstrap_launchd(runner: &mut impl Runner, domain: &str, path: &Path) -> Result<(), Failure> {
+    let command = launchd_bootstrap_argv(domain, path);
+    let mut attempt = 0;
+    loop {
+        match must_run(runner, &command) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= BOOTSTRAP_ATTEMPTS {
+                    return Err(error);
+                }
+                thread::sleep(BOOTSTRAP_RETRY_DELAY);
+            }
+        }
+    }
+}
+
+fn unloaded_refresh_message(label: &str, cause: &Failure) -> String {
+    format!(
+        "timer: {label} is now UNLOADED; run `multiverse timer refresh` \
+         (or `multiverse timer install`) again ({cause})"
+    )
+}
+
+fn failed_install_bootstrap_message(
+    label: &str,
+    path: &Path,
+    rolled_back: bool,
+    cause: &Failure,
+) -> String {
+    let plist = if rolled_back {
+        format!("rolled back {}", path.display())
+    } else {
+        format!("kept {}", path.display())
+    };
+    format!(
+        "timer: failed to load {label}; {plist}; run `multiverse timer install` again ({cause})"
+    )
 }
 
 fn refresh_launchd(
@@ -1391,7 +1539,7 @@ fn refresh_launchd(
         ));
         return Ok(());
     }
-    refresh_refuse_if_tick_running(runner)?;
+    let mut sweep_lock = refresh_guard_sweep(host, runner, dry_run, true)?;
     if !dry_run {
         refuse_read_only(host, "refresh")?;
     }
@@ -1406,14 +1554,30 @@ fn refresh_launchd(
         print_plan(out, &[], &commands);
         return Ok(());
     }
+    let mut errors = Vec::new();
     for (job, path) in &present {
         // Same as install: a not-loaded agent just fails bootout, harmlessly.
         let _ = runner.run(&launchd_bootout_argv(&domain, *job));
-        must_run(runner, &launchd_bootstrap_argv(&domain, path))?;
-        must_run(runner, &launchd_kickstart_argv(&domain, *job))?;
+        wait_until_launchd_label_gone(runner, &domain, *job);
+        if let Err(error) = bootstrap_launchd(runner, &domain, path) {
+            errors.push(unloaded_refresh_message(job.launchd_label(), &error));
+            continue;
+        }
+        // Drop before kickstart so the sweep tick can take `sweep.lock`.
+        if *job == Job::SweepTick {
+            drop(sweep_lock.take());
+        }
+        if let Err(error) = must_run(runner, &launchd_kickstart_argv(&domain, *job)) {
+            errors.push(error.to_string());
+            continue;
+        }
         out.push_str(&format!("timer: refreshed {}\n", job.launchd_label()));
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Operation(errors.join("\n")))
+    }
 }
 
 fn refresh_systemd(
@@ -1430,7 +1594,9 @@ fn refresh_systemd(
         ));
         return Ok(());
     }
-    refresh_refuse_if_tick_running(runner)?;
+    // Do not hold the lock across `systemctl start`: the timer may fire
+    // the tick, which needs `sweep.lock`. Held still refuses, like pgrep.
+    refresh_guard_sweep(host, runner, dry_run, false)?;
     if !dry_run {
         refuse_read_only(host, "refresh")?;
     }
@@ -1680,14 +1846,18 @@ mod tests {
         }
 
         fn failing(self, prefix: &[&str]) -> Self {
-            self.answer(
-                prefix,
-                Ok(RunOutput {
-                    success: false,
-                    stdout: String::new(),
-                    stderr: "boom".into(),
-                }),
-            )
+            self.failing_n(prefix, 1)
+        }
+
+        fn failing_n(mut self, prefix: &[&str], n: usize) -> Self {
+            let fail = RunOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "boom".into(),
+            };
+            self.answers
+                .push((argv(prefix), (0..n).map(|_| Ok(fail.clone())).collect()));
+            self
         }
 
         fn ran(&self, words: &[&str]) -> bool {
@@ -1976,7 +2146,8 @@ mod tests {
     #[test]
     fn a_failed_bootstrap_leaves_no_plist_behind() {
         let f = fixture(Platform::MacOs);
-        let mut runner = FakeRunner::default().failing(&["launchctl", "bootstrap"]);
+        // One failure is no longer enough: install retries bootstrap.
+        let mut runner = FakeRunner::default().failing_n(&["launchctl", "bootstrap"], 3);
         let err = exec(&f.host, &mut runner, &["install"]).0.unwrap_err();
         assert_eq!(err.code(), 1);
         assert!(err.to_string().contains("boom"), "{err}");
@@ -1988,12 +2159,15 @@ mod tests {
         let f = fixture(Platform::MacOs);
         let status = f.host.job_plist_path(Job::StatusWrite);
         let mut runner = FakeRunner::default()
-            .failing(&[
-                "launchctl",
-                "bootstrap",
-                "gui/501",
-                &status.display().to_string(),
-            ])
+            .failing_n(
+                &[
+                    "launchctl",
+                    "bootstrap",
+                    "gui/501",
+                    &status.display().to_string(),
+                ],
+                3,
+            )
             .failing(&["launchctl", "bootout", "gui/501/multiverse.sweep-tick"]);
         let (result, out) = exec(
             &f.host,
@@ -2019,12 +2193,15 @@ mod tests {
     fn a_failed_status_job_bootstrap_rolls_back_the_sweep_tick_too() {
         let f = fixture(Platform::MacOs);
         let status = f.host.job_plist_path(Job::StatusWrite);
-        let mut runner = FakeRunner::default().failing(&[
-            "launchctl",
-            "bootstrap",
-            "gui/501",
-            &status.display().to_string(),
-        ]);
+        let mut runner = FakeRunner::default().failing_n(
+            &[
+                "launchctl",
+                "bootstrap",
+                "gui/501",
+                &status.display().to_string(),
+            ],
+            3,
+        );
         let (result, out) = exec(
             &f.host,
             &mut runner,
@@ -2040,11 +2217,14 @@ mod tests {
             .iter()
             .map(|c| c[1..].join(" "))
             .collect();
+        let status_bootstrap = format!("bootstrap gui/501 {}", status.display());
         assert_eq!(
             verbs,
             [
                 format!("bootstrap gui/501 {}", f.host.plist_path().display()),
-                format!("bootstrap gui/501 {}", status.display()),
+                status_bootstrap.clone(),
+                status_bootstrap.clone(),
+                status_bootstrap,
                 "bootout gui/501/multiverse.sweep-tick".to_owned(),
             ]
         );
@@ -2056,6 +2236,87 @@ mod tests {
             )),
             "{out}"
         );
+    }
+
+    #[test]
+    fn macos_install_retries_a_failed_bootstrap_and_keeps_success_stdout() {
+        let f = fixture(Platform::MacOs);
+        let mut clean = FakeRunner::default();
+        let (result, expected) = exec(&f.host, &mut clean, &["install"]);
+        result.unwrap();
+        fs::remove_file(f.host.plist_path()).unwrap();
+        let mut runner = FakeRunner::default().failing(&["launchctl", "bootstrap"]);
+        let (result, out) = exec(&f.host, &mut runner, &["install"]);
+        result.unwrap();
+        assert_eq!(out, expected);
+        assert!(carries_marker(&f.host.plist_path()));
+        let bootstraps = runner
+            .calls
+            .iter()
+            .filter(|c| c.get(1).is_some_and(|w| w == "bootstrap"))
+            .count();
+        assert_eq!(bootstraps, 2, "{:?}", runner.calls);
+        assert!(!runner
+            .calls
+            .iter()
+            .any(|c| c.get(1).is_some_and(|w| w == "bootout")));
+    }
+
+    #[test]
+    fn macos_install_waits_for_print_to_drop_the_label_before_bootstrap() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let target = ["launchctl", "print", "gui/501/multiverse.sweep-tick"];
+        let mut runner = FakeRunner::default()
+            .answer(&target, launchctl_print_loaded())
+            .answer(&target, launchctl_print_loaded())
+            .answer(&target, launchctl_print_loaded())
+            .answer(&target, launchctl_print_gone());
+        let (result, out) = exec(&f.host, &mut runner, &["install"]);
+        result.unwrap();
+        assert!(
+            out.contains("timer: installed multiverse.sweep-tick"),
+            "{out}"
+        );
+        assert!(carries_marker(&f.host.plist_path()));
+        let bootstrap_at = runner
+            .calls
+            .iter()
+            .position(|c| c.get(1).is_some_and(|w| w == "bootstrap"))
+            .expect("bootstrap ran");
+        let prints_before = runner.calls[..bootstrap_at]
+            .iter()
+            .filter(|c| c.get(1).is_some_and(|w| w == "print"))
+            .count();
+        assert_eq!(prints_before, 4, "{:?}", runner.calls);
+        assert!(runner.ran(&["launchctl", "bootout", "gui/501/multiverse.sweep-tick"]));
+    }
+
+    #[test]
+    fn macos_install_names_the_label_and_recovery_when_bootstrap_keeps_failing() {
+        let f = fixture(Platform::MacOs);
+        let mut runner = FakeRunner::default().failing_n(&["launchctl", "bootstrap"], 3);
+        let (result, out) = exec(&f.host, &mut runner, &["install"]);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), 1);
+        let message = err.to_string();
+        assert!(message.contains("multiverse.sweep-tick"), "{message}");
+        assert!(
+            message.contains(&format!("rolled back {}", f.host.plist_path().display())),
+            "{message}"
+        );
+        assert!(message.contains("multiverse timer install"), "{message}");
+        assert!(message.contains("boom"), "{message}");
+        assert!(!f.host.plist_path().exists());
+        assert!(out.is_empty(), "{out}");
+        let bootstraps = runner
+            .calls
+            .iter()
+            .filter(|c| c.get(1).is_some_and(|w| w == "bootstrap"))
+            .count();
+        assert_eq!(bootstraps, 3, "{:?}", runner.calls);
     }
 
     #[test]
@@ -3023,6 +3284,134 @@ mod tests {
             out.contains("timer: refreshed multiverse.sweep-tick"),
             "{out}"
         );
+    }
+
+    fn launchctl_print_loaded() -> io::Result<RunOutput> {
+        Ok(RunOutput {
+            success: true,
+            stdout: "state = running\n".into(),
+            stderr: String::new(),
+        })
+    }
+
+    fn launchctl_print_gone() -> io::Result<RunOutput> {
+        Ok(RunOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "Could not find service".into(),
+        })
+    }
+
+    #[test]
+    fn macos_refresh_retries_a_failed_bootstrap_and_keeps_success_stdout() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let mut clean = FakeRunner::default();
+        let (result, expected) = exec(&f.host, &mut clean, &["refresh"]);
+        result.unwrap();
+        let mut runner = FakeRunner::default().failing(&["launchctl", "bootstrap"]);
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        result.unwrap();
+        assert_eq!(out, expected);
+        let bootstraps = runner
+            .calls
+            .iter()
+            .filter(|c| c.get(1).is_some_and(|w| w == "bootstrap"))
+            .count();
+        assert_eq!(bootstraps, 2, "{:?}", runner.calls);
+        assert_eq!(out, "timer: refreshed multiverse.sweep-tick\n");
+    }
+
+    #[test]
+    fn macos_refresh_names_an_unloaded_label_and_continues_with_the_next_job() {
+        let f = fixture(Platform::MacOs);
+        exec(
+            &f.host,
+            &mut FakeRunner::default(),
+            &["install", "--status-interval-seconds", "45"],
+        )
+        .0
+        .unwrap();
+        let mut runner = FakeRunner::default().failing_n(&["launchctl", "bootstrap"], 3);
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), 1);
+        let message = err.to_string();
+        assert!(message.contains("multiverse.sweep-tick"), "{message}");
+        assert!(message.contains("UNLOADED"), "{message}");
+        assert!(message.contains("multiverse timer refresh"), "{message}");
+        assert!(message.contains("multiverse timer install"), "{message}");
+        assert!(
+            !message.contains("multiverse.status-write is now UNLOADED"),
+            "{message}"
+        );
+        assert!(runner.ran(&["launchctl", "bootout", "gui/501/multiverse.sweep-tick"]));
+        assert!(runner.ran(&["launchctl", "bootout", "gui/501/multiverse.status-write"]));
+        let bootstraps = runner
+            .calls
+            .iter()
+            .filter(|c| c.get(1).is_some_and(|w| w == "bootstrap"))
+            .count();
+        assert_eq!(bootstraps, 4, "{:?}", runner.calls);
+        assert!(runner.ran(&["launchctl", "kickstart", "gui/501/multiverse.status-write"]));
+        assert!(!runner.ran(&["launchctl", "kickstart", "gui/501/multiverse.sweep-tick"]));
+        assert_eq!(out, "timer: refreshed multiverse.status-write\n");
+    }
+
+    #[test]
+    fn macos_refresh_waits_for_print_to_drop_the_label_before_bootstrap() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let target = ["launchctl", "print", "gui/501/multiverse.sweep-tick"];
+        let mut runner = FakeRunner::default()
+            .answer(&target, launchctl_print_loaded())
+            .answer(&target, launchctl_print_loaded())
+            .answer(&target, launchctl_print_loaded())
+            .answer(&target, launchctl_print_gone());
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        result.unwrap();
+        assert_eq!(out, "timer: refreshed multiverse.sweep-tick\n");
+        let bootstrap_at = runner
+            .calls
+            .iter()
+            .position(|c| c.get(1).is_some_and(|w| w == "bootstrap"))
+            .expect("bootstrap ran");
+        let prints_before = runner.calls[..bootstrap_at]
+            .iter()
+            .filter(|c| c.get(1).is_some_and(|w| w == "print"))
+            .count();
+        assert_eq!(prints_before, 4, "{:?}", runner.calls);
+    }
+
+    #[test]
+    fn refresh_refuses_while_sweep_lock_is_held() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let _held = match mv_state::tasks::try_acquire_sweep_lock(&f.host.state_dir).unwrap() {
+            mv_state::tasks::SweepLock::Acquired(guard) => guard,
+            mv_state::tasks::SweepLock::Held { pid, since } => {
+                panic!("fixture lock already held (pid {pid}, since {since})")
+            }
+        };
+        let mut runner = FakeRunner::default();
+        let (result, out) = exec(&f.host, &mut runner, &["refresh"]);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), 1);
+        assert!(err.to_string().contains("retry"), "{err}");
+        assert!(err.to_string().contains("multiverse sweep --tick"), "{err}");
+        assert!(runner.mutating_calls().is_empty(), "{:?}", runner.calls);
+        assert!(!runner
+            .calls
+            .iter()
+            .any(|c| c.get(1).is_some_and(|w| w == "bootout")));
+        assert!(out.is_empty(), "{out}");
+        assert!(f.host.plist_path().exists());
     }
 
     #[test]

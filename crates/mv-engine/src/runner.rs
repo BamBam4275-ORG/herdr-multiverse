@@ -950,13 +950,30 @@ fn prepare_dispatch_hub_mail(
 ) -> Option<PathBuf> {
     let hub = hub_root?;
     let mail = hub.join(".multiverse").join(mv_state::log::HUB_MAIL_SUBDIR);
-    let reason = match mv_state::log::prepare_hub_mail_dir(&hub) {
+    let (reason, tail) = match mv_state::log::prepare_hub_mail_dir(&hub) {
         Ok(dir) if dir == mail => return Some(hub),
-        Ok(dir) => format!("the live log remains in {}", dir.display()),
-        Err(error) => error.to_string(),
+        Ok(dir) => (
+            format!("the live log remains in {}", dir.display()),
+            format!(
+                "fix permissions on {} or {}",
+                hub.join(".multiverse")
+                    .join(mv_state::log::ROUTING_LOG_LOCK_FILENAME)
+                    .display(),
+                mail.display()
+            ),
+        ),
+        Err(error) if mv_state::log::is_forked_hub_log_error(&error) => (
+            error.to_string(),
+            "stop old binaries and reconcile both logs".to_string(),
+        ),
+        Err(error) => (
+            error.to_string(),
+            "the lane will not be able to mail home until a non-sandboxed caller migrates the hub"
+                .to_string(),
+        ),
     };
     store.warn(&format!(
-        "could not prepare hub mail directory {}: {reason}; granting no extra hub access; the lane will not be able to mail home until a non-sandboxed caller migrates the hub",
+        "could not prepare hub mail directory {}: {reason}; granting no extra hub access; {tail}",
         mail.display()
     ));
     None
@@ -5821,7 +5838,10 @@ mod tests {
         fs::write(state.join("routing.log"), b"legacy\n").unwrap();
         let lock = state.join("routing.log.lock");
         fs::write(&lock, b"").unwrap();
-        store.hub_root = Ok(Some(hub.canonicalize().unwrap()));
+        let hub_root = hub.canonicalize().unwrap();
+        store.hub_root = Ok(Some(hub_root.clone()));
+        let expected_mail = hub_root.join(".multiverse").join("mail");
+        let expected_lock = hub_root.join(".multiverse").join("routing.log.lock");
         let root = store.launch.project_root.canonicalize().unwrap();
         let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
         for kind in ["codex", "antigravity", "agy"] {
@@ -5834,10 +5854,31 @@ mod tests {
             fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
             result.unwrap();
             assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
-            assert!(store.warnings[0].contains("the live log remains in"));
-            assert!(store.warnings[0].contains("granting no extra hub access"));
-            assert!(store.warnings[0]
-                .contains("will not be able to mail home until a non-sandboxed caller migrates"));
+            let warning = &store.warnings[0];
+            assert!(
+                warning.starts_with(&format!(
+                    "could not prepare hub mail directory {}",
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("the live log remains in"), "{warning}");
+            assert!(
+                warning.contains("; granting no extra hub access; "),
+                "{warning}"
+            );
+            assert!(
+                warning.contains(&format!(
+                    "fix permissions on {} or {}",
+                    expected_lock.display(),
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(
+                !warning.contains("until a non-sandboxed caller migrates"),
+                "{warning}"
+            );
             assert!(!state.join("mail").exists());
             assert!(!launch
                 .native_args
@@ -5857,7 +5898,9 @@ mod tests {
         fs::create_dir_all(&mail).unwrap();
         fs::write(mail.join("routing.log"), b"migrated\n").unwrap();
         fs::write(hub.join(".multiverse/routing.log"), b"fork\n").unwrap();
-        store.hub_root = Ok(Some(hub.canonicalize().unwrap()));
+        let hub_root = hub.canonicalize().unwrap();
+        store.hub_root = Ok(Some(hub_root.clone()));
+        let expected_mail = hub_root.join(".multiverse").join("mail");
         let root = store.launch.project_root.canonicalize().unwrap();
         let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
         for kind in ["codex", "antigravity", "agy"] {
@@ -5867,11 +5910,84 @@ mod tests {
             ensure_agy_trust(&mut store, &launch);
             apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
             assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
-            assert!(store.warnings[0].contains("forked hub routing logs"));
+            let warning = &store.warnings[0];
+            assert!(
+                warning.starts_with(&format!(
+                    "could not prepare hub mail directory {}",
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("forked hub routing logs"), "{warning}");
+            assert!(
+                warning.contains("; granting no extra hub access; "),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("stop old binaries and reconcile both logs"),
+                "{warning}"
+            );
+            assert!(
+                !warning.contains("until a non-sandboxed caller migrates"),
+                "{warning}"
+            );
             assert!(!launch
                 .native_args
                 .iter()
-                .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", mail.display()))));
+                .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", expected_mail.display()))));
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
+        }
+    }
+
+    // Revert note: using the forked or fallback tail here hides a generic
+    // prepare error behind the wrong remedy.
+    #[test]
+    fn hub_mail_prepare_error_warns_with_host_migration_tail() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        let state = hub.join(".multiverse");
+        fs::create_dir_all(&state).unwrap();
+        let tomb = state.join("routing.log");
+        fs::write(&tomb, b"").unwrap();
+        fs::set_permissions(&tomb, fs::Permissions::from_mode(0o400)).unwrap();
+        let hub_root = hub.canonicalize().unwrap();
+        store.hub_root = Ok(Some(hub_root.clone()));
+        let expected_mail = hub_root.join(".multiverse").join("mail");
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        for kind in ["codex", "antigravity", "agy"] {
+            store.warnings.clear();
+            let mut launch = store.launch.clone();
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+            assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+            let warning = &store.warnings[0];
+            assert!(
+                warning.starts_with(&format!(
+                    "could not prepare hub mail directory {}",
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("tombstone"), "{warning}");
+            assert!(
+                warning.contains("; granting no extra hub access; "),
+                "{warning}"
+            );
+            assert!(
+                warning.contains(
+                    "the lane will not be able to mail home until a non-sandboxed caller migrates the hub"
+                ),
+                "{warning}"
+            );
+            assert!(!warning.contains("fix permissions on"), "{warning}");
+            assert!(!launch
+                .native_args
+                .iter()
+                .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", expected_mail.display()))));
             let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
             assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
         }

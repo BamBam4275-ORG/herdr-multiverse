@@ -152,7 +152,7 @@ that wrapper.
 When cargo or a test suite will run on a shared build host, follow the
 granted `remote-builds` skill: caps as defaults (`CARGO_BUILD_JOBS` ≤ 4,
 `RUST_TEST_THREADS` ≤ 4, `systemd-run --user --scope -p MemoryMax=4G`), one
-heavy job behind a lock, no detach, no broad kill.
+heavy job via `multiverse heavy run`, no detach, no broad kill.
 
 On 2026-10-11 two hub lanes spent 20-30 minutes re-running the full test
 suite, single-threaded, while waiting on monitors, and needed a prompt from
@@ -168,8 +168,8 @@ the nexus to finish.
 - **Run the full suite only when your brief says so.** The project's Nexus
   owns the one full-suite run per merge or release, using that project's
   required checks and the same resource caps.
-- **One heavy job at a time, behind a lock.** The CPU is shared with every
-  other project's lane on this host; never overlap cargo builds or suites.
+- **One heavy job at a time, via `multiverse heavy run`.** The CPU is shared
+  with every other project's lane on this host; never overlap cargo builds or suites.
 - **A green run is final.** Do not re-run it to "confirm".
 - **Re-run only after a code change or a failure.**
 - **While it runs, wait on its own completion**, not by

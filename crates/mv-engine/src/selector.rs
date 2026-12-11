@@ -746,6 +746,18 @@ pub struct Skip {
     /// again within the fixed 1800s horizon. Always `false` for causes
     /// other than `Unavailable`; irrelevant to every policy but `Queue`.
     pub returns_soon: bool,
+    /// Whether this skip clears without a chain or account-config change.
+    /// Set at the construction site from the availability check that
+    /// produced it, never from [`Self::reason`] text.
+    ///
+    /// `true` for an open breaker, a future [`Seat::unavailable_until`],
+    /// a failed local liveness probe, a half-open trial claimed by
+    /// another dispatch, [`Cause::AtCapacity`], [`Cause::Draining`], and
+    /// [`Cause::LowQuota`]. `false` for operator-disabled
+    /// (`available = false`), lent-off, and the by-design eligibility
+    /// skips. Not serialized: [`Skip`] has no serde impl, and printed
+    /// skip lines stay `{seat}: {reason}`.
+    pub transient: bool,
 }
 
 /// The fence state of one quota pool, as far as the selector needs to
@@ -853,17 +865,23 @@ fn returns_soon(seat: &Seat, breaker: &dyn BreakerQuery, now: Instant) -> bool {
     return_at.is_some_and(|t| now < t && t <= horizon)
 }
 
+/// Build a [`Cause::Unavailable`] skip. `transient` is the caller's
+/// typed marker: an open breaker, a future `unavailable_until`, and a
+/// failed local liveness probe are transient; operator-disabled and
+/// lent-off are not.
 fn unavailable(
     seat: &Seat,
     reason: impl Into<String>,
     breaker: &dyn BreakerQuery,
     now: Instant,
+    transient: bool,
 ) -> Skip {
     Skip {
         seat: seat.name.clone(),
         cause: Cause::Unavailable,
         reason: reason.into(),
         returns_soon: returns_soon(seat, breaker, now),
+        transient,
     }
 }
 
@@ -873,6 +891,7 @@ fn at_capacity(seat: &Seat, reason: impl Into<String>) -> Skip {
         cause: Cause::AtCapacity,
         reason: reason.into(),
         returns_soon: false,
+        transient: true,
     }
 }
 
@@ -900,6 +919,7 @@ fn availability(
                 .unwrap_or_else(|| "marked unavailable in config".to_string()),
             breaker,
             now,
+            false,
         ));
     }
 
@@ -911,6 +931,7 @@ fn availability(
                 "unavailable until a future time",
                 breaker,
                 now,
+                true,
             ));
         }
     }
@@ -922,6 +943,7 @@ fn availability(
             "lent off — not in chains right now (`accounts lend` to change it)",
             breaker,
             now,
+            false,
         ));
     }
 
@@ -949,7 +971,7 @@ fn availability(
         } else {
             format!("breaker open for pool '{}'", seat.pool)
         };
-        return Err(unavailable(seat, reason, breaker, now));
+        return Err(unavailable(seat, reason, breaker, now, true));
     }
 
     // 5. Seat cap vs. live open-agent count.
@@ -972,7 +994,7 @@ fn availability(
     // 6. Local liveness, only for a local vendor.
     if seat.vendor == "local" {
         if let Some(Err(reason)) = &seat.local_alive {
-            return Err(unavailable(seat, reason.clone(), breaker, now));
+            return Err(unavailable(seat, reason.clone(), breaker, now, true));
         }
     }
 
@@ -1004,6 +1026,7 @@ fn evaluate_candidate(
             cause: Cause::GrantSeatMismatch,
             reason: "not targeted by active operator grant".to_string(),
             returns_soon: false,
+            transient: false,
         });
     }
     if exclude_vendors.iter().any(|v| v == &seat.vendor) {
@@ -1018,6 +1041,7 @@ fn evaluate_candidate(
             // divergence, surfaced through council's own skip reasons).
             reason: format!("vendor '{}' excluded", seat.vendor),
             returns_soon: false,
+            transient: false,
         });
     }
     if !seat.has_model {
@@ -1028,6 +1052,7 @@ fn evaluate_candidate(
             // just above.
             reason: format!("{role} has no model for kind '{}'", seat.kind),
             returns_soon: false,
+            transient: false,
         });
     }
     if let Some(allowed) = &seat.roles_allowed {
@@ -1038,6 +1063,7 @@ fn evaluate_candidate(
                 cause: Cause::RoleNotAllowed,
                 reason: format!("{role} is not in {}'s roles_allowed", seat.name),
                 returns_soon: false,
+                transient: false,
             });
         }
     }
@@ -1051,6 +1077,7 @@ fn evaluate_candidate(
                     seat.name
                 ),
                 returns_soon: false,
+                transient: false,
             });
         }
     }
@@ -1063,6 +1090,7 @@ fn evaluate_candidate(
                 seat.name
             ),
             returns_soon: false,
+            transient: false,
         });
     }
 
@@ -1076,6 +1104,7 @@ fn evaluate_candidate(
                     cause: Cause::LowQuota,
                     reason: format!("below reviewer's quota floor of {floor}%"),
                     returns_soon: false,
+                    transient: true,
                 });
             }
             return Ok(());
@@ -1088,6 +1117,7 @@ fn evaluate_candidate(
                 cause: Cause::Draining,
                 reason: format!("draining: at or below the fleet quota floor of {floor}%"),
                 returns_soon: false,
+                transient: true,
             });
         }
     }
@@ -1723,6 +1753,7 @@ pub fn check_seat_with_quota_and_grants(
             cause: Cause::GrantSeatMismatch,
             reason: "not targeted by active operator grant".to_string(),
             returns_soon: false,
+            transient: false,
         });
     }
     let quota = quota.filter(|q| q.policy.enabled);
@@ -1736,6 +1767,7 @@ pub fn check_seat_with_quota_and_grants(
                     mv_core::time::format_seconds_utc(until)
                 ),
                 returns_soon: false,
+                transient: true,
             });
         }
         if q.headroom(&seat.pool)
@@ -1749,6 +1781,7 @@ pub fn check_seat_with_quota_and_grants(
                     q.policy.hard_ceiling_percent
                 ),
                 returns_soon: false,
+                transient: true,
             });
         }
     }
@@ -1880,6 +1913,7 @@ pub fn select_with_quota_preference_and_grants(
                 cause: Cause::GrantSeatMismatch,
                 reason: "not targeted by active operator grant".to_string(),
                 returns_soon: false,
+                transient: false,
             });
             continue;
         }
@@ -1893,6 +1927,7 @@ pub fn select_with_quota_preference_and_grants(
                         mv_core::time::format_seconds_utc(until)
                     ),
                     returns_soon: false,
+                    transient: true,
                 });
                 continue;
             }
@@ -1907,6 +1942,7 @@ pub fn select_with_quota_preference_and_grants(
                         q.policy.hard_ceiling_percent
                     ),
                     returns_soon: false,
+                    transient: true,
                 });
                 continue;
             }
@@ -1959,6 +1995,7 @@ pub fn select_with_quota_preference_and_grants(
                         cause: Cause::Unavailable,
                         reason: "half-open trial claimed by another dispatch".to_string(),
                         returns_soon: false,
+                        transient: true,
                     },
                 }
             }
@@ -2891,6 +2928,7 @@ mod tests {
         let err = availability(&s, ROLE, NEXUS, &breaker, "t1", None, Instant::now()).unwrap_err();
         assert_eq!(err.cause, Cause::Unavailable);
         assert_eq!(err.reason, "disabled by operator");
+        assert!(!err.transient);
     }
 
     #[test]
@@ -2928,6 +2966,7 @@ mod tests {
         );
         let err = availability(&s, NEXUS, NEXUS, &breaker, "t1", None, Instant::now()).unwrap_err();
         assert_eq!(err.reason, "HALF-OPEN (trial: other-task)");
+        assert!(err.transient);
     }
 
     #[test]
@@ -2979,6 +3018,7 @@ mod tests {
             err.reason,
             "breaker open for pool 'pool', resets 2030-01-01T00:00:00+00:00"
         );
+        assert!(err.transient);
     }
 
     // --- capacity ---
@@ -3000,6 +3040,7 @@ mod tests {
         let breaker = FakeBreaker::new();
         let err = availability(&s, ROLE, NEXUS, &breaker, "t1", None, Instant::now()).unwrap_err();
         assert_eq!(err.cause, Cause::AtCapacity);
+        assert!(err.transient);
     }
 
     /// Card `20261118-b-2ff1de`: unlike `accounts`'s plain STATE column
@@ -3032,6 +3073,7 @@ mod tests {
         let err = availability(&s, ROLE, NEXUS, &breaker, "t1", None, Instant::now()).unwrap_err();
         assert_eq!(err.cause, Cause::Unavailable);
         assert_eq!(err.reason, "local seat unreachable");
+        assert!(err.transient);
     }
 
     #[test]
@@ -3064,6 +3106,7 @@ mod tests {
             err.reason,
             "local seat health check failed at http://127.0.0.1:1234/v1/models (timed out)"
         );
+        assert!(err.transient);
     }
 
     #[test]
@@ -3573,6 +3616,7 @@ mod tests {
         assert_eq!(err.skipped[0].seat, "a");
         assert_eq!(err.skipped[0].cause, Cause::Unavailable);
         assert!(err.skipped[0].returns_soon);
+        assert!(err.skipped[0].transient);
     }
 
     // --- select_or_wait ---
@@ -3867,6 +3911,7 @@ mod tests {
             assert_eq!(selection.skipped.len(), 1);
             assert_eq!(selection.skipped[0].seat, "agy");
             assert!(selection.skipped[0].reason.contains("lent off"));
+            assert!(!selection.skipped[0].transient);
             let reason = selection.describe_reason("Builder", "sandbox");
             assert!(reason.contains("after --prefer agy"), "{reason}");
             assert!(reason.contains("agy (lent off"), "{reason}");

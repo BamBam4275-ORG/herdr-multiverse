@@ -24,10 +24,15 @@ A project's own script that would go wider still runs under these caps.
 
 ### One heavy job, behind a lock
 
-Hold an exclusive lock for the whole run. `flock` on
-`${XDG_RUNTIME_DIR:-/tmp}/multiverse-heavy.lock` is enough. If the lock is
-held, wait or report `blocked` — do not start a second cargo or test suite
-beside it.
+Serialize with `multiverse heavy run [--pool …] -- <command>`, still under
+the caps above (`CARGO_BUILD_JOBS` ≤ 4, `RUST_TEST_THREADS` ≤ 4,
+MemoryMax). `--pool auto` picks remote when `[heavy] build_host` is set,
+otherwise local. `multiverse heavy status` shows who holds a slot. If the
+slot is held, wait or report `blocked` — do not start a second cargo or
+test suite beside it.
+
+Fallback, only on a host where `multiverse` is not installed: `flock` on
+`${XDG_RUNTIME_DIR:-/tmp}/multiverse-heavy.lock` for the whole run.
 
 ### Check free memory first
 

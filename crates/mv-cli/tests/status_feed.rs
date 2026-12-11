@@ -1010,6 +1010,40 @@ fn corrupt_grant_state_gives_null_grants_without_failing_status() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "{not json");
 }
 
+/// Unreadable dispatch-queue tickets are `fleet.dispatch_queue: null`,
+/// never `{ waiting: 0, by_project: [] }`. Readable empty stays that
+/// object. No extra field is added, so the readable JSON shape is
+/// unchanged (`schema_version` 1).
+#[test]
+fn corrupt_dispatch_queue_is_null_not_empty() {
+    let fleet = fleet(0);
+    let (_, empty) = fleet.status(false);
+    assert_eq!(
+        empty["fleet"]["dispatch_queue"],
+        serde_json::json!({"waiting": 0, "by_project": []}),
+        "missing tickets are an empty queue, not null"
+    );
+    let tickets = fleet.state.join("dispatch-queue/tickets");
+    fs::create_dir_all(&tickets).unwrap();
+    let ticket = tickets.join("000000000003-20261209-builder-aaaaaa.json");
+    fs::write(&ticket, "{").unwrap();
+    let (output, doc) = fleet.status(false);
+    assert_code(&output, 0);
+    assert_eq!(doc["fleet"]["dispatch_queue"], Value::Null);
+    assert_eq!(doc["schema_version"], 1);
+    let fleet_keys: Vec<&str> = doc["fleet"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        !fleet_keys.contains(&"dispatch_queue_error"),
+        "readable-case JSON keys must stay: {fleet_keys:?}"
+    );
+    assert_eq!(fs::read_to_string(&ticket).unwrap(), "{");
+}
+
 /// The `fleet.heavy_slots` value for a fleet with no `heavy/` directory and
 /// default `[heavy]` config: one idle local pool, never `null`.
 fn idle_heavy_slots() -> Value {

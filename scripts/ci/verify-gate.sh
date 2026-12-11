@@ -3,8 +3,9 @@
 #
 # Usage: scripts/ci/verify-gate.sh COMMIT [PUBLIC_KEY]
 #
-# PUBLIC_KEY defaults to docs/release/keys/gate.pub relative to the
-# repository root. Receipts are read from
+# PUBLIC_KEY resolution order: the explicit argument, then
+# MV_GATE_PUBLIC_KEY (an absolute path), then docs/release/keys/gate.pub
+# relative to the repository root. Receipts are read from
 # $MV_GATE_RECEIPT_DIR/<commit>/receipt.json and receipt.json.minisig.
 #
 # Optional environment:
@@ -12,6 +13,8 @@
 #   MV_GATE_MAX_RUN_HOURS  maximum finished_at - started_at in hours (default: 24)
 #   MV_GATE_ARTIFACTS_DIR  root directory for verifying any receipt artifacts
 #                          entries (default: repository root)
+#   MV_GATE_PUBLIC_KEY     absolute path to the gate public key, used when
+#                          PUBLIC_KEY is omitted
 #
 # POSIX sh only.
 set -eu
@@ -33,12 +36,14 @@ fi
 
 if [ -n "${2:-}" ]; then
     PUBKEY=$2
+elif [ -n "${MV_GATE_PUBLIC_KEY:-}" ]; then
+    PUBKEY=$MV_GATE_PUBLIC_KEY
 else
     PUBKEY="$REPO_ROOT/docs/release/keys/gate.pub"
 fi
 
 if [ ! -f "$PUBKEY" ]; then
-    echo "verify-gate: public key file is missing" >&2
+    echo "verify-gate: no gate public key: pass PUBLIC_KEY, set MV_GATE_PUBLIC_KEY, or commit docs/release/keys/gate.pub (operator step)" >&2
     exit 1
 fi
 

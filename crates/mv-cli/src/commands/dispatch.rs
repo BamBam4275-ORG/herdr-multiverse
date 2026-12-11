@@ -1326,10 +1326,11 @@ pub(crate) fn reorder_chain_by_preference(
 /// has reconciled/recorded it yet, and must not go on holding a
 /// `max_concurrent` slot until a Nexus gets to it (card
 /// `20261110-b-fa4365`: a fleet sat at 15/15 while 7 finished lanes held
-/// slots for 25+ minutes). This count now feeds only the project's own
-/// ceiling and floor gaps: the fleet-wide `max_concurrent` count in
-/// [`fleet_open_counts`] also checks live working state and dirty `done`
-/// work before treating an unrecorded outcome as settled.
+/// slots for 25+ minutes). `live_statuses` of `None` is that conservative
+/// history reading for a project's own ceiling and floor gaps: the
+/// fleet-wide `max_concurrent` count in [`fleet_open_counts`] also checks
+/// live working state and dirty `done` work before treating an unrecorded
+/// outcome as settled.
 ///
 /// This reading stays here rather than moving into `mv_state::tasks`:
 /// "finished but unrecorded does not hold a capacity slot" is a
@@ -1340,17 +1341,27 @@ pub(crate) fn reorder_chain_by_preference(
 /// dirtiness before it will touch a task), so folding this one caller's
 /// rule into the shared type would hand `mv_state` an opinion about
 /// capacity it does not otherwise hold. `commands::council` used to keep
-/// its own copy of this exact function; it now calls this one instead
+/// its own copy of this history count; it now calls this function instead
 /// (same card).
 ///
-/// No live Herdr call — unlike Python's `concurrency_or_raise` (which
-/// folds this in as a lag correction over a live `agent list`), this is
-/// the sole source here; see this task's `result.md` for why a live
-/// reconciliation was judged out of this file's scope.
-pub(super) fn open_task_count(project_root: &Path) -> u32 {
+/// With a listing, applies the same live-listing lag correction
+/// [`fleet_open_counts`] applies to the fleet total (card
+/// `20261210-b-c2904d`): a stranded unrecorded task whose pane the listing
+/// proves gone, and that is past its account's startup grace, does not
+/// hold a project-ceiling slot. `live_statuses` of `None` (listing failed
+/// or never asked) is the conservative history count — an unknown never
+/// frees a slot, no live Herdr call. Role-inclusive: a busy Nexus pane
+/// still occupies a project slot even though it does not occupy a fleet
+/// slot.
+pub(super) fn live_project_open(
+    project_root: &Path,
+    config: &Config,
+    live_statuses: Option<&HashMap<String, String>>,
+) -> u32 {
     mv_state::tasks::sweep_tasks(project_root)
         .iter()
         .filter(|task| !task.recorded && task.file_status.is_none())
+        .filter(|task| is_task_pane_still_open(config, task, live_statuses))
         .count() as u32
 }
 
@@ -1373,7 +1384,7 @@ pub(super) fn is_nexus_role(role: &str) -> bool {
 /// `check_fleet_capacity`'s `max_concurrent` comparison is narrowed; a
 /// project's own floor gap is unchanged (not part of this card's decision).
 ///
-/// `pub(super)`, like [`is_nexus_role`]/[`open_task_count`] above. The
+/// `pub(super)`, like [`is_nexus_role`]/[`live_project_open`] above. The
 /// `fleet_open` half is [`fleet_worker_count_from_tagged`] — the very number
 /// `commands::workers` prints as `workers N/CAP` (card
 /// `20261123-b-a80bc1`; it used to be a second join `workers` was only
@@ -1557,8 +1568,9 @@ fn holds_worker_lane(task: &mv_state::tasks::SweepTask) -> bool {
 }
 
 /// This project's own worker lanes, for an own queue's `max_lanes` (card
-/// `20261207-b-540d0a`). Like [`open_task_count`], read from history with
-/// no Herdr call, but a Nexus never takes one of the project's lanes.
+/// `20261207-b-540d0a`). Like [`live_project_open`] with `None`, read from
+/// history with no Herdr call, but a Nexus never takes one of the
+/// project's lanes.
 /// Foreign councillors also hold fleet slots; the project's lane ceiling
 /// still covers its whole council, as it does at convene admission.
 pub(super) fn project_worker_lanes(project_root: &Path) -> u32 {
@@ -1811,7 +1823,9 @@ fn live_agent_listing() -> Result<CommandResult, AgentListError> {
 /// asks this under the fleet lock so a transient failure fails closed
 /// (every recorded task stays occupied) instead of sleeping on the lock
 /// and retrying into a roster that may omit a pane another drain just
-/// created.
+/// created. [`mv_engine::queue::DrainHost::begin_round`] takes the same
+/// single attempt once per drain round and memos it for occupancy;
+/// admission still calls this itself at the moment it admits.
 fn live_agent_listing_fresh() -> Result<CommandResult, AgentListError> {
     mv_engine::mv_herdr::run::list_agents_fresh()
 }
@@ -2338,25 +2352,15 @@ fn model_for_account(
     )))
 }
 
-/// Busy/quota skip kinds that clear without a chain or account-config
-/// change: an open-agent cap, a quota hard ceiling or fleet floor
-/// (`Draining`, which also covers a pacing rate-limit skip), or a
-/// reviewer low-quota skip.
-///
-/// `Cause::Unavailable` is not in this set even though an open breaker
-/// uses that kind: the same kind also covers `available = false`,
-/// lent-off, and a failed liveness probe. Treating the whole kind as
-/// transient would rewrite Python-parity chain-exhausted refusals whose
-/// seats were marked unavailable in config
-/// (`dispatch-chain-exhausted`, `dispatch-degrade-once-budget`).
+/// True when every skip was marked transient at its construction site.
+/// The marker is a typed field on [`selector::Skip`], never inferred
+/// from [`selector::Skip::reason`] text and never from matching the
+/// whole [`selector::Cause::Unavailable`] kind (that kind also covers
+/// operator-disabled and lent-off seats, which must keep today's
+/// chain-exhausted text for `dispatch-chain-exhausted` and
+/// `dispatch-degrade-once-budget`).
 fn chain_exhausted_skips_are_transient(skipped: &[selector::Skip]) -> bool {
-    !skipped.is_empty()
-        && skipped.iter().all(|s| {
-            matches!(
-                s.cause,
-                selector::Cause::AtCapacity | selector::Cause::Draining | selector::Cause::LowQuota
-            )
-        })
+    !skipped.is_empty() && skipped.iter().all(|s| s.transient)
 }
 
 fn render_chain_exhausted(
@@ -2373,10 +2377,10 @@ fn render_chain_exhausted(
     let mut message = format!(
         "\nevery account in the {role_display} chain for '{project}' is unavailable:\n{bullets}"
     );
-    // When every skip is a typed busy/quota cause, the chain is fine and
-    // the seats will free; say so after the bullets and before the
-    // existing "route by path" sentence. Any configuration skip keeps
-    // today's text, byte for byte.
+    // When every skip is marked transient, the chain is fine and the
+    // seats will free; say so after the bullets and before the existing
+    // "route by path" sentence. Any configuration skip keeps today's
+    // text, byte for byte.
     //
     // The fleet dispatch queue does not park chain-exhausted refusals
     // (`queue::is_capacity_refusal`), so this path still reaches the
@@ -3126,6 +3130,14 @@ fn no_seat_admitted(
     EngineError::Refused(message)
 }
 
+/// Plan-time extras [`RealEngine::resolve_with`] does not take: enqueue
+/// ignores capacity so the parked ticket still names a seat; a drain
+/// round reuses [`mv_engine::queue::DrainHost::begin_round`]'s listing.
+struct ResolvePlanOpts<'a> {
+    ignore_capacity: bool,
+    round_listing: Option<&'a Result<CommandResult, AgentListError>>,
+}
+
 /// The real [`Engine`]: reads `config.toml`, resolves the project and
 /// role, walks the chain through `mv_engine::dispatch::plan_dispatch`, and
 /// renders a `--dry-run` card. See this file's module doc for the
@@ -3182,15 +3194,22 @@ impl RealEngine {
             already_waited,
             grant_state_warned,
             refresh_providers,
-            false,
+            ResolvePlanOpts {
+                ignore_capacity: false,
+                round_listing: None,
+            },
         )
     }
 
-    /// [`RealEngine::resolve_with`]'s body. `ignore_capacity` re-plans a
-    /// dispatch already refused at cap as if the fleet, project, and own
-    /// queue had room ([`mv_engine::queue::unbounded_capacity_inputs`]), so
-    /// [`RealEngine::enqueue`] learns the seat its frozen brief names;
+    /// [`RealEngine::resolve_with`]'s body. [`ResolvePlanOpts::ignore_capacity`]
+    /// re-plans a dispatch already refused at cap as if the fleet, project,
+    /// and own queue had room ([`mv_engine::queue::unbounded_capacity_inputs`]),
+    /// so [`RealEngine::enqueue`] learns the seat its frozen brief names;
     /// every seat-level check still applies (card `20261208-b-b9ced6`).
+    /// [`ResolvePlanOpts::round_listing`] is the drain round's memo from
+    /// [`mv_engine::queue::DrainHost::begin_round`]: occupancy and per-seat
+    /// open counts use it instead of a fresh retrying `agent list` (card
+    /// `20261210-b-44e471`). A live dispatch passes `None`.
     fn resolve_planned(
         &self,
         request: &Request,
@@ -3198,8 +3217,12 @@ impl RealEngine {
         already_waited: f64,
         grant_state_warned: &std::cell::Cell<bool>,
         refresh_providers: bool,
-        ignore_capacity: bool,
+        opts: ResolvePlanOpts<'_>,
     ) -> Result<Resolved, EngineError> {
+        let ResolvePlanOpts {
+            ignore_capacity,
+            round_listing,
+        } = opts;
         if request.from_revise.is_some() && !request.task.trim().is_empty() {
             return Err(EngineError::Refused(
                 "--from-revise cannot be combined with a positional task description".into(),
@@ -3375,21 +3398,27 @@ impl RealEngine {
         // `live_open_counts`/`seat_from_account`'s own doc comments.
         let read_chain = |pin: bool| -> Vec<Seat> {
             let quota = dispatch_quota_snapshot(&config, &config_dir);
-            let live_counts = chain_names
-                .iter()
-                .any(|name| {
-                    quota
-                        .effective_cap(
-                            &config.accounts[name].pool,
-                            engine_dispatch::seat_limit(
-                                mv_engine::seatstate::get_cap(&config_dir, name),
-                                config.seat_max_lanes(name),
-                            ),
-                        )
-                        .is_some()
+            let needs_open_counts = chain_names.iter().any(|name| {
+                quota
+                    .effective_cap(
+                        &config.accounts[name].pool,
+                        engine_dispatch::seat_limit(
+                            mv_engine::seatstate::get_cap(&config_dir, name),
+                            config.seat_max_lanes(name),
+                        ),
+                    )
+                    .is_some()
+            });
+            let live_counts = if !needs_open_counts {
+                None
+            } else if let Some(listing) = round_listing {
+                listing.as_ref().ok().and_then(|result| {
+                    checked_agent_statuses(result)
+                        .map(|_| open_counts_from_listing(&config, result))
                 })
-                .then(|| live_open_counts(&config))
-                .flatten();
+            } else {
+                live_open_counts(&config)
+            };
             let seat_lanes = project_seat_lanes_now();
             chain_names
                 .iter()
@@ -3463,13 +3492,20 @@ impl RealEngine {
         // every attempt, so a slot a Nexus reconciles mid-wait is seen the
         // next time around rather than only at the moment this dispatch
         // started waiting.
+        // Drain-round occupancy uses the memo `begin_round` already took
+        // (card `20261210-b-44e471`); a live dispatch still starts
+        // conservative (`None`) and pays for a listing only when that
+        // count would refuse.
+        let round_live = round_listing
+            .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         let fleet_capacity = || {
-            let occupied = fleet_worker_occupancy(&config, None);
-            let (_, other_floor_gaps) = fleet_open_counts(&config, &project_name, None);
+            let occupied = fleet_worker_occupancy(&config, round_live.as_ref());
+            let (_, other_floor_gaps) =
+                fleet_open_counts(&config, &project_name, round_live.as_ref());
             engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
                 fleet_open: occupied.total(),
-                project_open: open_task_count(&project_root),
+                project_open: live_project_open(&project_root, &config, round_live.as_ref()),
                 project_min_slots: project.min_slots,
                 project_max_slots: project.max_slots,
                 other_floor_gaps,
@@ -3496,11 +3532,15 @@ impl RealEngine {
             // for a live `agent list` only when that conservative count
             // would actually refuse this dispatch, so a stranded task (no
             // recorded result, no status file, no live pane) does not go
-            // on costing a fleet slot once that refusal is the only thing
-            // standing in the way. A fleet nowhere near its cap never
-            // makes this call at all, so a dry run stays Herdr-free.
-            // Admission (`RealDispatchStore::recheck_admission`) is the
-            // authoritative check and always takes the live listing (card
+            // on costing a fleet or project-ceiling slot once that refusal
+            // is the only thing standing in the way. A fleet nowhere near
+            // its cap never makes this call at all, so a dry run stays
+            // Herdr-free.
+            // A drain round already has that live answer in `round_listing`
+            // (card `20261210-b-44e471`); never fetch a retrying listing
+            // per Ready ticket under `dispatch.lock`. Admission
+            // (`RealDispatchStore::recheck_admission`) is the authoritative
+            // check and always takes a fresh listing (card
             // `20261123-b-a80bc1`): this plan-time pass cannot see a live
             // worker pane no task history accounts for.
             let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
@@ -3512,11 +3552,13 @@ impl RealEngine {
             );
             let needs_live_recount =
                 engine_dispatch::check_fleet_capacity_with_grants(&inputs, &view).is_err();
-            if needs_live_recount {
+            if needs_live_recount && round_listing.is_none() {
                 let live_statuses = live_agent_statuses();
                 let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref());
                 inputs.fleet_open = occupied.total();
                 inputs.occupied = occupied;
+                inputs.project_open =
+                    live_project_open(&project_root, &config, live_statuses.as_ref());
             }
             inputs
         };
@@ -3703,16 +3745,17 @@ impl RealEngine {
         // also fit under `max_concurrent`, as foreign councillors must
         // (`council::check_council_capacity`). On-pin dispatches stay
         // fleet-exempt. Like `capacity_source`, a live listing is paid for
-        // only when the conservative count would refuse. A
-        // `--wait-for-seat` dispatch leaves this to final admission, whose
-        // fleet-full refusal it waits out and re-plans from.
+        // only when the conservative count would refuse, and a drain round
+        // reuses `round_listing` instead of fetching. A `--wait-for-seat`
+        // dispatch leaves this to final admission, whose fleet-full
+        // refusal it waits out and re-plans from.
         if placement.is_own_queue()
             && !wait_for_capacity
             && !ignore_capacity
             && seat_is_off_pin(&config, &project_name, &selection.seat.name)
         {
             let mut fleet = fleet_capacity();
-            if check_off_pin_fleet_capacity(&fleet, 1).is_err() {
+            if check_off_pin_fleet_capacity(&fleet, 1).is_err() && round_listing.is_none() {
                 let live_statuses = live_agent_statuses();
                 let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref());
                 fleet.fleet_open = occupied.total();
@@ -4264,14 +4307,23 @@ impl Engine for RealEngine {
         }
         // `plan` already warned about an unreadable grant state.
         let grant_state_warned = std::cell::Cell::new(true);
-        let resolved =
-            match self.resolve_planned(request, &[], 0.0, &grant_state_warned, false, true) {
-                Ok(resolved) => resolved,
-                Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
-                    return Err(halt)
-                }
-                Err(_) => return Ok(None),
-            };
+        let resolved = match self.resolve_planned(
+            request,
+            &[],
+            0.0,
+            &grant_state_warned,
+            false,
+            ResolvePlanOpts {
+                ignore_capacity: true,
+                round_listing: None,
+            },
+        ) {
+            Ok(resolved) => resolved,
+            Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
+                return Err(halt)
+            }
+            Err(_) => return Ok(None),
+        };
         let role_display = resolved.role_display.clone();
         let project_name = resolved.project_name.clone();
         let project_root = resolved.project_root.clone();
@@ -4493,7 +4545,7 @@ pub(super) fn drain_queue(config_path: &Path) -> Vec<String> {
         Ok(snapshot) if snapshot.waiting.is_empty() => return Vec::new(),
         Ok(_) => {}
         Err(error) => {
-            eprintln!("warning: dispatch queue: {error}");
+            eprintln!("{}", super::queue::drain_snapshot_warning(&error));
             return Vec::new();
         }
     }
@@ -4514,6 +4566,7 @@ pub(super) fn drain_queue(config_path: &Path) -> Vec<String> {
         config_path: config_path.to_path_buf(),
         state_dir,
         started_this_drain: Vec::new(),
+        round_listing: None,
     };
     let report = match mv_engine::queue::drain(&store, settings, &mut host) {
         Ok(report) => report,
@@ -4532,7 +4585,13 @@ pub(super) fn drain_queue(config_path: &Path) -> Vec<String> {
 fn drain_lines(report: &mv_engine::queue::DrainReport) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(reason) = &report.blocked {
-        lines.push(format!("queue: nothing started ({reason})"));
+        // A later round's block (a listing that failed after earlier
+        // rounds started tickets) must not read as "nothing started".
+        if report.started.is_empty() {
+            lines.push(format!("queue: nothing started ({reason})"));
+        } else {
+            lines.push(format!("queue: stopped ({reason})"));
+        }
     }
     for start in &report.started {
         lines.push(match &start.outcome {
@@ -4824,6 +4883,11 @@ struct RealDrainHost {
     /// caught up yet — the live path's post-start grace window, held in
     /// the drain itself.
     started_this_drain: Vec<(String, String)>,
+    /// This round's [`live_agent_listing_fresh`] (no retry). Cleared at
+    /// [`mv_engine::queue::DrainHost::begin_round`]. `None` before the
+    /// first listing; `Some(Err)` is a failed listing that already ended
+    /// the round as blocked, kept so a later count still fails closed.
+    round_listing: Option<Result<CommandResult, AgentListError>>,
 }
 
 /// A drained ticket started and countable, waiting for its prompt.
@@ -4842,9 +4906,18 @@ fn release_drain_trial(store: &mut RealDispatchStore) {
 }
 
 impl RealDrainHost {
+    /// This round's live statuses, from one [`live_agent_listing_fresh`].
+    /// A failed listing is `None`, so occupancy stays conservative.
+    fn round_live_statuses(&mut self) -> Option<HashMap<String, String>> {
+        let listing = self
+            .round_listing
+            .get_or_insert_with(live_agent_listing_fresh);
+        listing.as_ref().ok().and_then(checked_agent_statuses)
+    }
+
     /// Fleet occupancy plus workers this drain already started.
     fn occupancy_including_drain_starts(&mut self) -> engine_dispatch::OccupiedList {
-        let live = live_agent_statuses();
+        let live = self.round_live_statuses();
         let occupied = fleet_worker_occupancy(&self.config, live.as_ref());
         let extra: Vec<String> = self
             .started_this_drain
@@ -4900,7 +4973,8 @@ impl RealDrainHost {
 
     /// The ticket's frozen brief and request, re-planned: seat selection
     /// within its frozen chain and pin, every capacity and seat check as a
-    /// live dispatch makes them, nothing else.
+    /// live dispatch makes them, nothing else. Occupancy and per-seat open
+    /// counts use this round's memoized listing, never a fresh `agent list`.
     fn plan(
         &self,
         ticket: &mv_state::queue_store::Ticket,
@@ -4911,7 +4985,17 @@ impl RealDrainHost {
         // Planning warnings were printed when the ticket was queued.
         let grant_state_warned = std::cell::Cell::new(true);
         let resolved = RealEngine
-            .resolve_planned(&request, &[], 0.0, &grant_state_warned, false, false)
+            .resolve_planned(
+                &request,
+                &[],
+                0.0,
+                &grant_state_warned,
+                false,
+                ResolvePlanOpts {
+                    ignore_capacity: false,
+                    round_listing: self.round_listing.as_ref(),
+                },
+            )
             .map_err(|error| {
                 let text = engine_error_text(error);
                 let critic =
@@ -4951,6 +5035,20 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             .then(|| "herdr unreachable".to_string())
     }
 
+    fn begin_round(&mut self) -> Option<String> {
+        self.round_listing = None;
+        match live_agent_listing_fresh() {
+            Ok(result) => {
+                self.round_listing = Some(Ok(result));
+                None
+            }
+            Err(kind) => {
+                self.round_listing = Some(Err(kind));
+                Some(format!("herdr unreachable: {kind}"))
+            }
+        }
+    }
+
     fn already_started(&mut self, ticket: &mv_state::queue_store::Ticket) -> bool {
         self.config
             .projects
@@ -4987,7 +5085,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             return 0;
         };
         let tasks = mv_state::tasks::sweep_tasks(&root);
-        let live = live_agent_statuses();
+        let live = self.round_live_statuses();
         let occupied = fleet_worker_occupancy_from_tagged(
             &self.config,
             tasks.iter().map(|task| (root.as_path(), task, true)),
@@ -6774,7 +6872,11 @@ impl DispatchStore for RealDispatchStore {
         let mut capacity = engine_dispatch::FleetCapacityInputs {
             max_concurrent: self.config.max_concurrent,
             fleet_open: occupied.total(),
-            project_open: open_task_count(&self.project_root),
+            project_open: live_project_open(
+                &self.project_root,
+                &self.config,
+                live_statuses.as_ref(),
+            ),
             project_min_slots: project.min_slots,
             project_max_slots: project.max_slots,
             other_floor_gaps,
@@ -7550,6 +7652,7 @@ mod tests {
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use engine_dispatch::HaltQuery;
+    use mv_engine::queue::DrainHost as _;
 
     struct Fake {
         plan: Result<Plan, EngineError>,
@@ -9847,7 +9950,9 @@ review_scope = "repo"
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-aaaaaa\tproject=sandbox\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n",
         )
         .unwrap();
-        assert_eq!(open_task_count(root), 1);
+        let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        assert_eq!(live_project_open(root, &config, None), 1);
 
         std::fs::write(
             root.join(".multiverse/routing.log"),
@@ -9855,7 +9960,7 @@ review_scope = "repo"
              2020-01-01T01:00:00+00:00\tevent=result\ttask=20250101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
         )
         .unwrap();
-        assert_eq!(open_task_count(root), 0);
+        assert_eq!(live_project_open(root, &config, None), 0);
     }
 
     #[test]
@@ -9877,17 +9982,59 @@ review_scope = "repo"
             "done",
         )
         .unwrap();
-        assert_eq!(open_task_count(root), 0);
+        let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        assert_eq!(live_project_open(root, &config, None), 0);
 
         // Without a live listing, the fleet count remains conservative
         // even with a terminal status file. A live reading can exclude a
         // settled lane without recording its outcome.
-        let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(
             fleet_open_counts(&config, "", None).0,
             1,
             "without a live listing a terminal status must not free a slot"
+        );
+    }
+
+    /// Card `20261210-b-c2904d`: the project ceiling uses the same live
+    /// listing lag correction as the fleet count. A 2020 unrecorded
+    /// dispatch stays occupied when the listing was never asked (`None`);
+    /// an empty listing frees it; a listed pane still holds the slot.
+    #[test]
+    fn live_project_open_frees_a_stranded_task_only_when_the_listing_is_real() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".multiverse/tasks/20250101-builder-dddddd")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-dddddd\t\
+             project=sandbox\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\t\
+             reason=\tbranch=main\tagent=sandbox-buil-st\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = '{}'\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\n\
+             config_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        assert_eq!(
+            live_project_open(root, &config, None),
+            1,
+            "a missing listing must count a stranded task"
+        );
+        assert_eq!(
+            live_project_open(root, &config, Some(&HashMap::new())),
+            0,
+            "an empty listing must free a stranded task past grace"
+        );
+        let live = HashMap::from([("sandbox-buil-st".into(), "done".into())]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&live)),
+            1,
+            "a listed pane still holds the project slot, whatever its status"
         );
     }
 
@@ -10225,6 +10372,285 @@ review_scope = "repo"
             .parse()
             .unwrap();
         assert_eq!(calls, 1, "admission must not retry agent list");
+    }
+
+    const EMPTY_AGENT_LIST: &str = r#"printf '%s' '{"result":{"agents":[]}}'"#;
+
+    fn agent_list_calls(herdr_dir: &Path) -> u32 {
+        std::fs::read_to_string(herdr_dir.join("count"))
+            .unwrap_or_else(|_| "0".into())
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    fn enqueue_fleet_scout(
+        store: &mv_state::queue_store::QueueStore,
+        task_id: &str,
+        project_path: &Path,
+        config_path: &Path,
+    ) {
+        let ticket = mv_state::queue_store::Ticket {
+            schema_version: mv_state::queue_store::SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            project: "demo".to_string(),
+            card: String::new(),
+            role: "scout".to_string(),
+            priority: 0,
+            enqueued_at: "2026-12-10T00:00:00Z".to_string(),
+            seat_chain: vec!["seat-a".to_string()],
+            prefer: Vec::new(),
+            pin: "unpinned".to_string(),
+            pool: "fleet".to_string(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: Some("Inspect".to_string()),
+            column: None,
+            full: false,
+            from_revise: None,
+        };
+        let frozen = mv_engine::queue::FrozenRequest {
+            schema_version: mv_engine::queue::REQUEST_SCHEMA_VERSION,
+            project_path: project_path.display().to_string(),
+            config_path: config_path.display().to_string(),
+            task: "Inspect the local project".to_string(),
+            role: "scout".to_string(),
+            into: None,
+            from_revise: None,
+            inputs: Vec::new(),
+            scope: Vec::new(),
+            exclude_vendor: Vec::new(),
+            prefer: Vec::new(),
+            reviewing: Vec::new(),
+            commits: Vec::new(),
+            full: false,
+            column: None,
+            timeout_seconds: 60.0,
+            force: false,
+            title: None,
+            wait: false,
+            no_reconcile: true,
+        };
+        mv_engine::queue::enqueue(store, &ticket, "# brief\n", &frozen).unwrap();
+    }
+
+    /// Card `20261210-b-c2904d` / `20261210-b-44e471`: three fleet tickets,
+    /// one stranded recorded task (conservative occupancy full, live listing
+    /// empty so a fleet *and* project-ceiling slot is free), and one free
+    /// slot take one `list_agents_fresh` for the round's occupancy —
+    /// including probe `plan()`'s capacity recount — plus admission's own
+    /// fresh read. Revert: list per Ready ticket from `capacity_source`,
+    /// ignore the memo, or count the stranded task against the project
+    /// ceiling, and either the counter exceeds 2 or probe returns Skip.
+    #[test]
+    fn drain_round_lists_agents_once_plus_admission_recheck() {
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(herdr_dir.path(), EMPTY_AGENT_LIST, EMPTY_AGENT_LIST);
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path().to_path_buf();
+
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        write_routing_log(
+            &project,
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-dddddd\t\
+             project=demo\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+             reason=\tagent=demo-scou-sa\tbranch=main\n",
+        );
+
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let store = mv_state::queue_store::QueueStore::new(&state_dir);
+        let ids = [
+            "20261210-scout-aaaaaa",
+            "20261210-scout-bbbbbb",
+            "20261210-scout-cccccc",
+        ];
+        for id in ids {
+            enqueue_fleet_scout(&store, id, &project, &config_path);
+        }
+
+        let mut host = RealDrainHost {
+            config: config.clone(),
+            config_path: config_path.clone(),
+            state_dir: state_dir.clone(),
+            started_this_drain: Vec::new(),
+            round_listing: None,
+        };
+        assert!(
+            host.blocked().is_none(),
+            "pre-lock reachability must succeed"
+        );
+        std::fs::write(herdr_dir.path().join("count"), "0\n").unwrap();
+
+        assert!(host.begin_round().is_none(), "round listing must succeed");
+        let tickets: Vec<_> = store
+            .snapshot()
+            .unwrap()
+            .waiting
+            .into_iter()
+            .map(|entry| entry.ticket)
+            .collect();
+        assert_eq!(tickets.len(), 3);
+        for ticket in &tickets {
+            assert_eq!(
+                host.probe(ticket),
+                mv_engine::queue::Probe::Ready,
+                "{}",
+                ticket.task_id
+            );
+        }
+        assert!(!host.at_fleet_capacity());
+        assert_eq!(
+            agent_list_calls(herdr_dir.path()),
+            1,
+            "probe/capacity must reuse the round listing"
+        );
+
+        let account = config.accounts["seat-a"].clone();
+        let mut admitted = RealDispatchStore::for_seat(
+            config,
+            state_dir,
+            "demo".into(),
+            project,
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            tickets[0].task_id.clone(),
+            "Inspect the local project".into(),
+            "test".into(),
+            false,
+        );
+        // Production `RealDrainHost::start` sets this before admission so
+        // collision rebind keeps the ticket id and does not
+        // `supersede_collision_predecessor` (another `agent list`).
+        admitted.queued_task = Some(tickets[0].task_id.clone());
+        admitted.no_reconcile = true;
+        let _lock = admitted.lock_fleet().unwrap();
+        admitted.recheck_admission().unwrap();
+        assert_eq!(
+            agent_list_calls(herdr_dir.path()),
+            2,
+            "admission adds one fresh listing, not one per ticket"
+        );
+    }
+
+    /// Card `20261210-b-c2904d`: a listing that fails after the pre-lock
+    /// reachability check ends the round as blocked, names the kind,
+    /// starts nothing, and keeps the tickets. Revert: retry per ticket
+    /// (or skip them as fleet-full) and something starts or the reason
+    /// loses its kind.
+    #[test]
+    fn drain_round_listing_failure_blocks_without_starting() {
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = counting_fake_herdr(herdr_dir.path(), EMPTY_AGENT_LIST, "exit 1");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path().to_path_buf();
+
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let store = mv_state::queue_store::QueueStore::new(&state_dir);
+        let ids = [
+            "20261210-scout-aaaaaa",
+            "20261210-scout-bbbbbb",
+            "20261210-scout-cccccc",
+        ];
+        for id in ids {
+            enqueue_fleet_scout(&store, id, &project, &config_path);
+        }
+
+        let mut host = RealDrainHost {
+            config,
+            config_path,
+            state_dir,
+            started_this_drain: Vec::new(),
+            round_listing: None,
+        };
+        let settings = mv_engine::queue::DrainSettings {
+            max_per_project: 1,
+            round_robin: true,
+        };
+        let report = mv_engine::queue::drain(&store, settings, &mut host).unwrap();
+        assert_eq!(
+            report.blocked.as_deref(),
+            Some("herdr unreachable: non-zero exit"),
+            "{report:?}"
+        );
+        assert!(report.started.is_empty(), "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        let waiting: Vec<String> = store
+            .snapshot()
+            .unwrap()
+            .waiting
+            .into_iter()
+            .map(|entry| entry.ticket.task_id)
+            .collect();
+        assert_eq!(
+            waiting,
+            ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            agent_list_calls(herdr_dir.path()),
+            2,
+            "blocked() plus one failed fresh listing, no per-ticket retry"
+        );
+    }
+
+    /// A round blocked after this drain already started a ticket says the
+    /// drain stopped, not that it started nothing. Revert: print
+    /// "nothing started" whenever `blocked` is set and the first line lies.
+    #[test]
+    fn drain_lines_say_stopped_when_a_later_round_blocks() {
+        let mut report = mv_engine::queue::DrainReport {
+            blocked: Some("herdr unreachable: non-zero exit".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            drain_lines(&report),
+            vec!["queue: nothing started (herdr unreachable: non-zero exit)".to_string()]
+        );
+        report.started.push(mv_engine::queue::DrainedStart {
+            task_id: "20261210-scout-aaaaaa".to_string(),
+            project: "demo".to_string(),
+            outcome: Ok("Scout on seat-a in pane w1:p1".to_string()),
+        });
+        assert_eq!(
+            drain_lines(&report),
+            vec![
+                "queue: stopped (herdr unreachable: non-zero exit)".to_string(),
+                "queue: started 20261210-scout-aaaaaa for demo: Scout on seat-a in pane w1:p1"
+                    .to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -15639,11 +16065,25 @@ review_scope = "repo"
     }
 
     fn skip(seat: &str, cause: selector::Cause, reason: &str) -> selector::Skip {
+        let transient = matches!(
+            cause,
+            selector::Cause::AtCapacity | selector::Cause::Draining | selector::Cause::LowQuota
+        );
+        skip_with_transient(seat, cause, reason, transient)
+    }
+
+    fn skip_with_transient(
+        seat: &str,
+        cause: selector::Cause,
+        reason: &str,
+        transient: bool,
+    ) -> selector::Skip {
         selector::Skip {
             seat: seat.to_string(),
             cause,
             reason: reason.to_string(),
             returns_soon: false,
+            transient,
         }
     }
 
@@ -15784,5 +16224,138 @@ review_scope = "repo"
              - seat-a: codex quota exhausted\n  - seat-b: login expired\n\
              Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
         );
+    }
+
+    #[test]
+    fn chain_exhausted_all_open_breakers_adds_busy_hint() {
+        let err = chain_exhausted(
+            vec![
+                skip_with_transient(
+                    "seat-a",
+                    selector::Cause::Unavailable,
+                    "breaker open for pool 'codex:a'",
+                    true,
+                ),
+                skip_with_transient(
+                    "seat-b",
+                    selector::Cause::Unavailable,
+                    "breaker open for pool 'codex:b'",
+                    true,
+                ),
+            ],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert!(text.contains(BUSY_HINT), "busy hint missing from {text:?}");
+        let hint_at = text.find(BUSY_HINT).expect("hint");
+        let route_at = text.find(ROUTE_BY_PATH).expect("route-by-path sentence");
+        assert!(
+            hint_at < route_at,
+            "hint must precede the existing sentence: {text:?}"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
+                 - seat-a: breaker open for pool 'codex:a'\n  - seat-b: breaker open for pool 'codex:b'\n\
+                 {BUSY_HINT}\n{ROUTE_BY_PATH}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn chain_exhausted_open_breaker_plus_config_unavailable_keeps_today_text() {
+        let err = chain_exhausted(
+            vec![
+                skip_with_transient(
+                    "seat-a",
+                    selector::Cause::Unavailable,
+                    "breaker open for pool 'codex:a'",
+                    true,
+                ),
+                skip(
+                    "seat-b",
+                    selector::Cause::Unavailable,
+                    "marked unavailable in config",
+                ),
+            ],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert_eq!(
+            text,
+            "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
+             - seat-a: breaker open for pool 'codex:a'\n  - seat-b: marked unavailable in config\n\
+             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+        );
+    }
+
+    #[test]
+    fn chain_exhausted_all_liveness_probe_skips_add_busy_hint() {
+        // A failed local liveness probe is a runtime outage of the local
+        // service, not a chain or account-config problem; retry later is
+        // the right operator action, so the skip is transient.
+        let err = chain_exhausted(
+            vec![skip_with_transient(
+                "local-seat",
+                selector::Cause::Unavailable,
+                "local seat health check failed at http://127.0.0.1:1234/v1/models (timed out)",
+                true,
+            )],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert!(text.contains(BUSY_HINT), "{text:?}");
+        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+    }
+
+    #[test]
+    fn chain_exhausted_all_unavailable_until_skips_add_busy_hint() {
+        // A future unavailable_until is a timed fence. The chain is fine;
+        // retry later or --wait-for-seat is the right advice, so the skip
+        // is transient.
+        let err = chain_exhausted(
+            vec![skip_with_transient(
+                "seat-a",
+                selector::Cause::Unavailable,
+                "unavailable until a future time",
+                true,
+            )],
+            None,
+        );
+        let text = render_chain_exhausted(&err, "Builder", "sandbox");
+        assert!(text.contains(BUSY_HINT), "{text:?}");
+        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+    }
+
+    #[test]
+    fn chain_exhausted_printed_skip_lines_stay_seat_and_reason() {
+        // Skip is not serde-serialized anywhere. The operator-visible
+        // surface is the chain-exhausted bullet line `{seat}: {reason}`;
+        // the new field must not appear there, and two skips that differ
+        // only in `transient` must print identical bullets.
+        let reason = "breaker open for pool 'codex:solo': no automatic reset — a human has to resolve this and run `accounts reset`";
+        let with_flag = skip_with_transient("seat-a", selector::Cause::Unavailable, reason, true);
+        let without_flag =
+            skip_with_transient("seat-a", selector::Cause::Unavailable, reason, false);
+        let hinted = render_chain_exhausted(
+            &chain_exhausted(vec![with_flag], None),
+            "Builder",
+            "sandbox",
+        );
+        let plain = render_chain_exhausted(
+            &chain_exhausted(vec![without_flag], None),
+            "Builder",
+            "sandbox",
+        );
+        let bullet = format!("  - seat-a: {reason}\n");
+        assert!(hinted.contains(&bullet), "{hinted:?}");
+        assert!(plain.contains(&bullet), "{plain:?}");
+        assert!(
+            !hinted.to_ascii_lowercase().contains("transient"),
+            "new field must not appear in printed output: {hinted:?}"
+        );
+        let hinted_without_hint = hinted.replace(&format!("{BUSY_HINT}\n"), "");
+        assert_eq!(hinted_without_hint, plain);
     }
 }

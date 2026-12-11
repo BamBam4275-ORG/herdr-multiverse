@@ -1515,8 +1515,8 @@ impl LiveSource {
             }
             task.state_note = (!notes.is_empty()).then(|| notes.join(", "));
         }
-        // Lock-free; an empty or unreadable store adds nothing, so today's
-        // board is unchanged when the queue is missing.
+        // Lock-free; a missing or empty store adds nothing. A corrupt
+        // ticket is a synthetic card, never an empty column.
         tasks.extend(queued_task_snapshots(&self.state_dir, &project.name, now));
         ProjectSnapshot {
             name: project.name.clone(),
@@ -2162,21 +2162,52 @@ fn elapsed_compact(when: &str, now: OffsetDateTime) -> Option<String> {
 }
 
 /// Queued tickets for `project` as in-progress board cards. Snapshot is
-/// lock-free and creates nothing; a missing or unreadable store is empty.
+/// lock-free and creates nothing. A missing store is empty; a corrupt
+/// ticket is one synthetic card naming `multiverse queue cancel`, on
+/// every project, because the body cannot name which project it belongs to.
 fn queued_task_snapshots(
     state_dir: &Path,
     project: &str,
     now: OffsetDateTime,
 ) -> Vec<DispatchedTaskSnapshot> {
-    let Ok(snapshot) = mv_state::queue_store::QueueStore::new(state_dir).snapshot() else {
-        return Vec::new();
+    match mv_state::queue_store::QueueStore::new(state_dir).snapshot() {
+        Ok(snapshot) => snapshot
+            .waiting
+            .iter()
+            .filter(|entry| entry.ticket.project == project)
+            .map(|entry| queued_task_snapshot(entry, now))
+            .collect(),
+        Err(error) => vec![unreadable_queued_snapshot(&error)],
+    }
+}
+
+fn unreadable_queued_snapshot(error: &mv_state::queue_store::StoreError) -> DispatchedTaskSnapshot {
+    let task_id = match error {
+        mv_state::queue_store::StoreError::CorruptTicket { path, .. } => {
+            super::queue::task_id_from_ticket_path(path)
+                .unwrap_or("unreadable")
+                .to_string()
+        }
+        _ => "unreadable".to_string(),
     };
-    snapshot
-        .waiting
-        .iter()
-        .filter(|entry| entry.ticket.project == project)
-        .map(|entry| queued_task_snapshot(entry, now))
-        .collect()
+    DispatchedTaskSnapshot {
+        task_id,
+        title: Some("unreadable queue".into()),
+        role: String::new(),
+        account: "-".into(),
+        elapsed_text: "0s".into(),
+        elapsed_seconds: Some(0),
+        limited_count: 0,
+        outcome: None,
+        live_status: None,
+        state_note: Some(super::queue::unreadable_queue_line(error)),
+        stale_pane_note: None,
+        dirty_done_detail: None,
+        acknowledged: false,
+        corner_clock: None,
+        corner_age: None,
+        agent: None,
+    }
 }
 
 fn queued_task_snapshot(
@@ -5663,6 +5694,57 @@ short = "cl"
             .as_ref()
             .unwrap()
             .contains("queued, position 2"));
+    }
+
+    /// Revert: `queued_task_snapshots` treating snapshot `Err` as empty,
+    /// and the board looks like a missing queue.
+    #[test]
+    fn a_corrupt_ticket_is_an_unreadable_card_not_an_empty_queue() {
+        let root = temp_project("unreadable-queue-board");
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        let state_dir = root.join("state");
+        let tickets = mv_state::queue_store::tickets_dir(&state_dir);
+        std::fs::create_dir_all(&tickets).unwrap();
+        let task_id = "20261209-builder-aaaaaa";
+        let file = format!("000000000003-{task_id}.json");
+        std::fs::write(tickets.join(&file), "{").unwrap();
+        let config = mv_config::load::load_config_str(
+            &format!("[projects.local]\npath = {:?}\n", root.to_str().unwrap()),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let source = live_source(config, &state_dir);
+        let project = source.config.projects.get("local").unwrap();
+        let now = OffsetDateTime::parse(
+            "2026-12-09T00:12:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let snapshot = source.project_snapshot(project, None, now, "-");
+        assert_eq!(snapshot.tasks.len(), 1, "{:?}", snapshot.tasks);
+        assert_eq!(snapshot.tasks[0].task_id, task_id);
+        let note = snapshot.tasks[0].state_note.as_deref().unwrap();
+        assert!(note.contains(&format!("corrupt ticket {file}")), "{note}");
+        assert!(
+            note.contains(&format!("multiverse queue cancel {task_id}")),
+            "{note}"
+        );
+        assert!(
+            !note.contains(state_dir.to_str().unwrap()),
+            "board copy must not leak the state dir: {note}"
+        );
+        let (blocked, progress) = mv_board::card::split_dispatched(&snapshot.tasks);
+        assert!(blocked.is_empty());
+        assert_eq!(progress.len(), 1);
+        assert!(
+            progress[0]
+                .status_text
+                .as_ref()
+                .unwrap()
+                .contains("queue: unreadable"),
+            "{:?}",
+            progress[0].status_text
+        );
     }
 
     /// Slice 6 falsifier: the board must show grants from the store only,

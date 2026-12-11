@@ -10,8 +10,10 @@
 //! instead: each project's queue, seat pin, single-vendor-review flag, and
 //! borrowed Critics, read from config and routing logs only. When the
 //! dispatch queue has waiting tickets it adds one line,
-//! `queue: N waiting (oldest 12m)`; an empty queue prints nothing extra.
-//! It never asks Herdr and never writes.
+//! `queue: N waiting (oldest 12m)`; an empty or missing queue prints
+//! nothing extra. An unreadable store prints `queue: unreadable
+//! (corrupt ticket <file>); multiverse queue cancel <id>` instead of
+//! looking like an empty queue. It never asks Herdr and never writes.
 //!
 //! `--json` reads only; `--write` refreshes configured `[accounts.<name>.usage]`
 //! providers (throttled by `min_interval_s`) and atomically replaces
@@ -57,9 +59,11 @@
 //!
 //! `fleet.dispatch_queue` is likewise a state-file fact, read from the
 //! lock-free dispatch-queue snapshot plus `telemetry.jsonl`. `null` only
-//! when the store is unreadable; a missing or empty queue is
-//! `{ waiting: 0, by_project: [] }`. `schema_version` stays 1. Herdr
-//! being down never nulls it.
+//! when the store is unreadable (the existing unknown-store convention,
+//! same as `fleet.grants` / `fleet.heavy_slots`); a missing or empty
+//! queue is `{ waiting: 0, by_project: [] }`. `schema_version` stays 1.
+//! Herdr being down never nulls it. When `null`, plain `status` still
+//! prints the unreadable line so the wedge is visible.
 //!
 //! No-secrets rule (§5): the document carries names, counts, percentages,
 //! enums and UTC timestamps only. No path, URL, host, credential, account
@@ -173,7 +177,8 @@ struct Fleet {
     /// lanes never count toward `max_concurrent`.
     own_queues: Vec<OwnQueue>,
     /// Live dispatch-queue tickets; `null` only when the store is
-    /// unreadable. An empty queue is `{ waiting: 0, by_project: [] }`.
+    /// unreadable, never an empty object. An empty queue is
+    /// `{ waiting: 0, by_project: [] }`.
     dispatch_queue: Option<QueueStatusView>,
 }
 
@@ -432,8 +437,8 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
 /// Plain `status`: each configured project's placement, its Critic-review
 /// policy, and any borrowed Critics, in declaration order. Config and
 /// routing logs only — Herdr is never asked, and nothing is written; the
-/// full feed stays `--json`. `queue_line` is appended only when the
-/// dispatch queue has waiting tickets.
+/// full feed stays `--json`. `queue_line` is appended when the dispatch
+/// queue has waiting tickets or is unreadable.
 fn render_text(projects: &[ProjectStatus], queue_line: Option<&str>) -> String {
     let mut out = if projects.is_empty() {
         String::from("projects: (none)\n")
@@ -467,24 +472,29 @@ fn render_text(projects: &[ProjectStatus], queue_line: Option<&str>) -> String {
     out
 }
 
-/// One text line when the dispatch queue has live tickets; `None` when it
-/// is empty, missing, or unreadable, so today's output is unchanged.
+/// One text line when the dispatch queue has live tickets or is
+/// unreadable; `None` when it is empty or missing, so today's empty
+/// output is unchanged.
 fn queue_text_line(state_dir: &Path, now: OffsetDateTime) -> Option<String> {
-    let snapshot = queue_store::QueueStore::new(state_dir).snapshot().ok()?;
-    let waiting = snapshot.waiting.len();
-    if waiting == 0 {
-        return None;
+    match queue_store::QueueStore::new(state_dir).snapshot() {
+        Ok(snapshot) => {
+            let waiting = snapshot.waiting.len();
+            if waiting == 0 {
+                return None;
+            }
+            let oldest = snapshot
+                .waiting
+                .iter()
+                .map(|entry| wait_seconds_since(&entry.ticket.enqueued_at, now))
+                .max()
+                .unwrap_or(0);
+            Some(format!(
+                "queue: {waiting} waiting (oldest {})",
+                compact_wait(oldest)
+            ))
+        }
+        Err(error) => Some(super::queue::unreadable_queue_line(&error)),
     }
-    let oldest = snapshot
-        .waiting
-        .iter()
-        .map(|entry| wait_seconds_since(&entry.ticket.enqueued_at, now))
-        .max()
-        .unwrap_or(0);
-    Some(format!(
-        "queue: {waiting} waiting (oldest {})",
-        compact_wait(oldest)
-    ))
 }
 
 fn compact_wait(seconds: u64) -> String {
@@ -1268,7 +1278,8 @@ pub(super) fn borrowed_critic_tasks(project: &Project) -> Vec<String> {
 }
 
 /// `fleet.dispatch_queue`: live tickets plus slice 4 wait roll-up.
-/// `None` only when the store is unreadable.
+/// `None` only when the store is unreadable (`null`, never an empty
+/// `{ waiting: 0 }` object).
 fn dispatch_queue(state_dir: &Path, now: OffsetDateTime) -> Option<QueueStatusView> {
     let store = queue_store::QueueStore::new(state_dir);
     let snapshot = store.snapshot().ok()?;
@@ -2678,6 +2689,9 @@ mod tests {
 
     /// A dispatch holding the fleet lock must not hide committed grants
     /// or stall either the JSON feed or its written snapshot.
+    ///
+    /// Revert: switch [`grants`] from [`grant_store::load_snapshot`] to
+    /// [`grant_store::load`] (takes `dispatch.lock`) and this test fails.
     #[test]
     fn fleet_grants_busy_fleet_lock_stays_readable_without_waiting() {
         let dir = tempfile::tempdir().unwrap();
@@ -2695,17 +2709,27 @@ mod tests {
         });
         held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let started = std::time::Instant::now();
-        let (generation, _) = next_generation(dir.path()).unwrap();
-        let snapshot = build(&config, dir.path(), None, at(1_000), |_| {
-            panic!("Herdr is down")
+        let state_dir = dir.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let (generation, _) = next_generation(&state_dir).unwrap();
+            let snapshot = build(&config, &state_dir, None, at(1_000), |_| {
+                panic!("Herdr is down")
+            });
+            let line = encode(&snapshot).unwrap();
+            write_snapshot(&state_dir, generation, &line).unwrap();
+            done_tx.send((snapshot, line)).unwrap();
         });
-        let line = encode(&snapshot).unwrap();
-        write_snapshot(dir.path(), generation, &line).unwrap();
-        let waited = started.elapsed();
+        // T is half of acquire_default's wait (`LOCK_ACQUIRE_TIMEOUT` = 30s).
+        // A read that took the held fleet lock would poll until that deadline,
+        // so 15s fails the wait clearly. A slow but lock-free snapshot (707ms
+        // under load vs the old 500ms wall-clock bound) still finishes in time.
+        let (snapshot, line) = done_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2)
+            .expect("status snapshot waited on the held fleet lock");
         release_tx.send(()).unwrap();
         holder.join().unwrap();
-        assert!(waited < Duration::from_millis(500), "waited {waited:?}");
+        reader.join().unwrap();
         assert_eq!(snapshot.fleet.grants.unwrap().reserved, 3);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&line).unwrap()["fleet"]["grants"]["entries"]
@@ -2983,6 +3007,18 @@ mod tests {
             broken_json.contains("\"dispatch_queue\":null"),
             "{broken_json}"
         );
+        assert!(
+            !broken_json.contains("dispatch_queue_error"),
+            "readable-case JSON shape is unchanged; unreadable stays null: {broken_json}"
+        );
+        let line = queue_text_line(unreadable.path(), now);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "queue: unreadable (corrupt ticket 000000000001-20261209-builder-aaaaaa.json); \
+                 multiverse queue cancel 20261209-builder-aaaaaa"
+            )
+        );
     }
 
     #[test]
@@ -3002,5 +3038,37 @@ mod tests {
         let with = render_text(&projects, line.as_deref());
         assert!(with.ends_with("queue: 2 waiting (oldest 12m)\n"), "{with}");
         assert!(with.starts_with("projects: (none)\n"), "{with}");
+    }
+
+    #[test]
+    fn plain_status_unreadable_queue_is_not_an_empty_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(dir.path());
+        let now = time::macros::datetime!(2026-12-08 00:12:00 UTC);
+        let projects = projects(&config, None);
+        let tickets = queue_store::tickets_dir(dir.path());
+        std::fs::create_dir_all(&tickets).unwrap();
+        std::fs::write(
+            tickets.join("000000000003-20261209-builder-aaaaaa.json"),
+            "{",
+        )
+        .unwrap();
+        let line = queue_text_line(dir.path(), now);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "queue: unreadable (corrupt ticket 000000000003-20261209-builder-aaaaaa.json); \
+                 multiverse queue cancel 20261209-builder-aaaaaa"
+            )
+        );
+        let text = render_text(&projects, line.as_deref());
+        assert!(
+            text.ends_with(
+                "queue: unreadable (corrupt ticket 000000000003-20261209-builder-aaaaaa.json); \
+                 multiverse queue cancel 20261209-builder-aaaaaa\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("waiting"), "{text}");
     }
 }

@@ -9,6 +9,97 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-11
+
+### Changed
+
+- CI: GitHub Actions jobs run only on standard GitHub-hosted runners
+  (`ubuntu-latest`, `macos-latest`) and only in the
+  `BamBam4275-ORG/herdr-multiverse` repository (every job carries a
+  repository guard). `cargo-deny` is pinned to 0.20.2 and installed
+  directly instead of through the Docker action, and
+  `.github/dependabot.yml` is removed. Workflow tests reject self-hosted
+  runners, `pull_request_target`, and unguarded jobs.
+- Prompts: Builder, Nexus, and the `remote-builds` skill teach
+  `multiverse heavy run [--pool …] -- <command>` as the primary way to
+  serialize a heavy job. The hand-rolled `flock` recipe remains as a
+  labelled fallback when `multiverse` is not installed on the host.
+
+### Fixed
+
+- Hub mail: dispatch warnings after a failed `prepare_hub_mail_dir` name
+  the remedy per branch (legacy-lock or mail-directory permissions, stop
+  old binaries and reconcile a fork, or a remaining host-side migration).
+  An empty leftover `<hub>/.multiverse/routing.log` beside
+  `mail/routing.log` is treated as the tombstone and restored to mode
+  `0400`. Hub-root lookup errors are no longer cached for the process
+  lifetime, and a poisoned hub-root memo recovers.
+- CLI: a queue drain that stops on a later round (Herdr unreachable after
+  it already started tickets) now prints `queue: stopped (<reason>)`
+  instead of `queue: nothing started (<reason>)` above its `started` lines.
+- CLI: `dispatch --dry-run` no longer writes a breaker trial claim when
+  the selected seat's pool is half-open. The preview still picks that seat
+  when the trial is free, and skips it with the same reason a real dispatch
+  would when another dispatch holds the claim.
+- CLI: a project's ceiling (`max_slots`, or `max_concurrent` when unset)
+  no longer counts a stranded unrecorded task whose pane a live `agent
+  list` proves gone; the same fail-closed listing the fleet count already
+  used (card `20261210-b-c2904d`).
+- Dispatch queue: `queue cancel <id>` removes a ticket whose JSON does
+  not parse. A snapshot error is a warning (no cancel telemetry) and no
+  longer blocks the file-name removal, so one corrupt ticket cannot wedge
+  `queue cancel` for itself or for a healthy sibling. Drain's corrupt-
+  ticket warning names `multiverse queue cancel <id>` when the id is in
+  the file name. The board and plain `status` show `queue: unreadable
+  (corrupt ticket <file>); multiverse queue cancel <id>` instead of an
+  empty queue; `status --json` still emits `fleet.dispatch_queue: null`
+  for that case, which is distinct from `{ "waiting": 0, "by_project": [] }`.
+- CLI: `projects rename --path` refuses while the project still has waiting
+  dispatch-queue tickets, naming each id and asking the operator to
+  `queue cancel` and re-dispatch after the move. A rename without `--path`
+  still rewrites `ticket.project`. `--dry-run` prints the same refusal.
+- CLI: queue drain takes one `list_agents_fresh` per round under
+  `dispatch.lock` (shared by probe, fleet-capacity, and start occupancy)
+  and ends the round as blocked (`herdr unreachable: <kind>`) when that
+  listing fails, instead of retrying `agent list` per ticket. Admission
+  still reads fresh at the moment it admits.
+- CLI: `timer refresh` waits for launchd to drop each label after `bootout`
+  (polling `launchctl print`), retries a racing `bootstrap`, and if it still
+  fails names the label as UNLOADED, tells the operator to run `timer refresh`
+  or `timer install` again, and continues with the remaining jobs (exit 1).
+  A non-blocking `sweep.lock` hold covers the window the `pgrep` check left
+  between that probe and bootout.
+- CLI: a chain exhausted only by open breakers (or other runtime
+  fences: a future `unavailable_until`, a failed local liveness probe,
+  a claimed half-open trial) now gets the same "busy or out of quota,
+  not misconfigured" hint as a cap/quota exhaustion. Operator-disabled
+  and lent-off seats still print today's text. Skip reason strings and
+  selector routing are unchanged.
+- CLI: a drain round's `plan()` (probe and start) uses the round's
+  memoized `list_agents_fresh` for occupancy and per-seat open counts
+  instead of a fresh retrying `agent list` per Ready ticket when the
+  conservative count would refuse (card `20261210-b-44e471`). Admission
+  still reads fresh once, fail-closed.
+- CLI: council admission uses the same live `agent list` for a project's
+  ceiling (`max_slots`) that it already used for fleet occupancy, so a
+  stranded unrecorded task whose pane is gone no longer blocks a convene
+  (card `20261210-b-7777ca`). A failed listing still counts the task.
+- CI: `verify-gate.sh` resolves the gate public key from the optional
+  `PUBLIC_KEY` argument, then `MV_GATE_PUBLIC_KEY` (an absolute path), then
+  `docs/release/keys/gate.pub`. A missing key exits 1 naming those three
+  sources and the operator step of committing the default; pre-push and
+  `sync-public.sh` inherit the env var. Committing the key remains an
+  operator step.
+- CLI: drop unused `open_task_count` (clippy `dead_code`). The
+  conservative project-ceiling history count is `live_project_open` with
+  `None` (card `20261210-b-7777ca`).
+- CLI: `timer install` waits for launchd to drop each label after `bootout`
+  (polling `launchctl print`) and retries a racing `bootstrap`, reusing the
+  helpers `timer refresh` already used. A bootstrap that still fails rolls
+  the plist back, names the label, says whether the plist was rolled back,
+  and tells the operator to run `timer install` again. Success stdout is
+  unchanged.
+
 ## [0.1.37] - 2026-12-10
 
 ### Fixed

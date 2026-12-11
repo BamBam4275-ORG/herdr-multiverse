@@ -99,8 +99,10 @@ header documents every variable. `scripts/ci/verify-gate.sh <commit>
 [public-key]` checks a receipt's signature, schema, check order, artifacts,
 and age. Receipts are optional unless you set `MV_REQUIRE_GATE=1`, which
 the pre-push hook and `scripts/release/sync-public.sh` both honor. Both call
-`verify-gate.sh` with its default key, `docs/release/keys/gate.pub`, which
-is not committed yet, so `MV_REQUIRE_GATE=1` currently refuses every ref.
+`verify-gate.sh` without a key argument and inherit `MV_GATE_PUBLIC_KEY`
+(an absolute path to the gate public key). When that is unset, the default
+is `docs/release/keys/gate.pub`; committing that file is an operator step.
+Until it is tracked, set `MV_GATE_PUBLIC_KEY` when using `MV_REQUIRE_GATE=1`.
 
 ## Commit and PR conventions
 

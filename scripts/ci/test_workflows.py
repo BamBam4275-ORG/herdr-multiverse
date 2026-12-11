@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""GitHub Actions hygiene regressions for public hosted CI.
+
+Parses workflow YAML as text (stdlib only; no YAML library) and fails if a
+workflow names a self-hosted runner, uses a runner label outside the
+standard free set, uses pull_request_target, names a classic escape
+event, has a job without the repository guard, uses a runs-on
+expression, or if Dependabot config is present.
+
+Run with: python3 -B scripts/ci/test_workflows.py
+
+This cannot catch labels or events constructed only at runtime (${{ }}
+expressions, composite actions, reusable workflows outside
+.github/workflows), YAML merge-key aliases that hide a key on another
+line, or a pull_request_target trigger encoded in a JSON workflow_call
+input.
+"""
+
+from pathlib import Path
+import re
+import sys
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO / ".github/workflows"
+DEPENDABOT_CANDIDATES = (
+    REPO / ".github/dependabot.yml",
+    REPO / ".github/dependabot.yaml",
+)
+
+ALLOWED_EVENTS = frozenset({"push", "workflow_dispatch", "pull_request"})
+REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
+
+# Standard free GitHub-hosted labels. ubuntu-latest / macos-latest, plus
+# explicit versioned images such as ubuntu-24.04 and macos-14. Suffixes
+# (-large, -xlarge, -intel, -arm, windows-*) are outside this set.
+STANDARD_LABEL_RE = re.compile(
+    r"^(ubuntu-latest|macos-latest|ubuntu-\d+(?:\.\d+)?|macos-\d+)$",
+    re.I,
+)
+SELF_HOSTED_RE = re.compile(r"self-hosted", re.I)
+RUNS_ON_RE = re.compile(r"^\s*runs-on\s*:", re.I)
+ON_KEY_RE = re.compile(r"""^(["']?)on\1\s*:(.*)$""", re.I)
+JOBS_KEY_RE = re.compile(r"""^(["']?)jobs\1\s*:(.*)$""", re.I)
+YAML_KEY_RE = re.compile(r"""^(\s*)(["']?)([A-Za-z_][\w-]*)\2\s*:(.*)$""")
+FORBIDDEN_EVENT_LINE_RE = re.compile(
+    r"^\s*-?\s*(issue_comment|workflow_run|pull_request_target|repository_dispatch|discussion\w*|issues)\s*:?",
+    re.I,
+)
+
+
+def strip_yaml_comments(text):
+    """Drop unquoted `#` comments so trigger detection ignores notes."""
+    out = []
+    for line in text.splitlines():
+        in_single = False
+        in_double = False
+        buf = []
+        for char in line:
+            if char == "'" and not in_double:
+                in_single = not in_single
+            elif char == '"' and not in_single:
+                in_double = not in_double
+            elif char == "#" and not in_single and not in_double:
+                break
+            buf.append(char)
+        out.append("".join(buf).rstrip())
+    return "\n".join(out)
+
+
+def _unquote(token):
+    token = token.strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
+        return token[1:-1]
+    return token
+
+
+def _indent(line):
+    if not line.strip():
+        return None
+    return len(line) - len(line.lstrip(" "))
+
+
+def _split_flow_sequence(rest):
+    inner = rest.strip()
+    if inner.startswith("["):
+        inner = inner[1:]
+    if inner.endswith("]"):
+        inner = inner[:-1]
+    items = []
+    for part in inner.split(","):
+        item = _unquote(part)
+        if item:
+            items.append(item)
+    return items
+
+
+def _flow_mapping_keys(rest):
+    """Keys of a single-line `{key: value, key2: value2}` mapping."""
+    keys = []
+    depth = 0
+    buf = []
+    in_single = False
+    in_double = False
+    for char in rest:
+        if char == "'" and not in_double:
+            in_single = not in_single
+            buf.append(char)
+            continue
+        if char == '"' and not in_single:
+            in_double = not in_double
+            buf.append(char)
+            continue
+        if in_single or in_double:
+            buf.append(char)
+            continue
+        if char in "{[":
+            depth += 1
+            if depth == 1:
+                buf = []
+            else:
+                buf.append(char)
+            continue
+        if char in "}]":
+            if depth == 1 and char == "}":
+                break
+            depth -= 1
+            buf.append(char)
+            continue
+        if char == ":" and depth == 1:
+            key = _unquote("".join(buf))
+            if key:
+                keys.append(key)
+            buf = []
+            continue
+        if char == "," and depth == 1:
+            buf = []
+            continue
+        if depth == 1:
+            buf.append(char)
+    return keys
+
+
+def _block_keys(lines, start_idx, parent_indent):
+    """First-indent mapping keys under a block, with body slice indexes."""
+    i = start_idx
+    child_indent = None
+    found = []
+    while i < len(lines):
+        ind = _indent(lines[i])
+        if ind is None:
+            i += 1
+            continue
+        if ind <= parent_indent:
+            break
+        if child_indent is None:
+            child_indent = ind
+        if ind == child_indent:
+            match = YAML_KEY_RE.match(lines[i])
+            if match:
+                found.append((match.group(3), ind, i))
+        i += 1
+    stop = i
+    result = []
+    for n, (key, key_ind, key_idx) in enumerate(found):
+        body_start = key_idx + 1
+        body_end = found[n + 1][2] if n + 1 < len(found) else stop
+        result.append((key, key_ind, body_start, body_end))
+    return result
+
+
+def collect_on_events(text):
+    """Event names under the top-level on: / \"on\": key."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        match = ON_KEY_RE.match(line)
+        if not match:
+            continue
+        rest = match.group(2).strip()
+        if rest.startswith("["):
+            return _split_flow_sequence(rest)
+        if rest.startswith("{"):
+            return _flow_mapping_keys(rest)
+        if rest:
+            return [_unquote(rest)]
+        return [key for key, _, _, _ in _block_keys(lines, i + 1, 0)]
+    return []
+
+
+def collect_jobs(text):
+    """Yield (job_id, job_indent, body_text) for each jobs: mapping key."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        match = JOBS_KEY_RE.match(line)
+        if not match:
+            continue
+        rest = match.group(2).strip()
+        if rest.startswith("{"):
+            return [(key, 0, "") for key in _flow_mapping_keys(rest)]
+        jobs = []
+        for job_id, job_ind, body_start, body_end in _block_keys(lines, i + 1, 0):
+            body = "\n".join(lines[body_start:body_end])
+            jobs.append((job_id, job_ind, body))
+        return jobs
+    return []
+
+
+def job_has_repo_guard(job_indent, body):
+    """True when a job-level if: contains the repository equality guard."""
+    prop_indent = None
+    for line in body.splitlines():
+        ind = _indent(line)
+        if ind is None:
+            continue
+        if ind <= job_indent:
+            continue
+        if prop_indent is None:
+            prop_indent = ind
+        if ind != prop_indent:
+            continue
+        if re.match(r"^\s*if\s*:", line, re.I) and REPO_GUARD in line:
+            return True
+    return False
+
+
+def collect_runs_on_labels(line):
+    """Labels on a single runs-on: line (scalar or flow sequence)."""
+    _, _, rest = line.partition(":")
+    rest = rest.strip()
+    if rest.startswith("["):
+        return _split_flow_sequence(rest)
+    if rest:
+        return [_unquote(rest)]
+    return []
+
+
+def scan_workflow_text(text, rel="snippet.yml"):
+    """Return hygiene failure strings for one workflow document."""
+    failures = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if SELF_HOSTED_RE.search(line):
+            failures.append(f"{rel}:{lineno}: self-hosted runner: {line.strip()}")
+    uncommented = strip_yaml_comments(text)
+    for lineno, line in enumerate(uncommented.splitlines(), 1):
+        if RUNS_ON_RE.search(line) and "${{" in line:
+            failures.append(f"{rel}:{lineno}: runs-on uses an expression: {line.strip()}")
+        elif RUNS_ON_RE.search(line):
+            labels = collect_runs_on_labels(line)
+            if not labels:
+                failures.append(
+                    f"{rel}:{lineno}: runs-on has no standard label: {line.strip()}"
+                )
+            for label in labels:
+                if not STANDARD_LABEL_RE.match(label):
+                    failures.append(
+                        f"{rel}:{lineno}: nonstandard runner label {label!r}: {line.strip()}"
+                    )
+        if FORBIDDEN_EVENT_LINE_RE.search(line):
+            failures.append(f"{rel}:{lineno}: forbidden event name: {line.strip()}")
+    events = collect_on_events(uncommented)
+    if not events:
+        failures.append(f"{rel}: no top-level on: events found")
+    for event in events:
+        if event not in ALLOWED_EVENTS:
+            failures.append(
+                f"{rel}: disallowed on: event {event!r} "
+                "(allowed: push, pull_request, workflow_dispatch)"
+            )
+    jobs = collect_jobs(uncommented)
+    if not jobs:
+        failures.append(f"{rel}: no jobs: keys found")
+    for job_id, job_ind, body in jobs:
+        if not job_has_repo_guard(job_ind, body):
+            failures.append(
+                f"{rel}: job {job_id!r} missing if: {REPO_GUARD}"
+            )
+    return failures
+
+
+def workflow_files():
+    files = sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))
+    return files
+
+
+_GUARDED_JOB = f"""jobs:
+  x:
+    if: {REPO_GUARD}
+    runs-on: ubuntu-latest
+"""
+
+
+class WorkflowHygieneTests(unittest.TestCase):
+    def test_standard_label_regex_examples(self):
+        self.assertIsNotNone(STANDARD_LABEL_RE.search("ubuntu-latest"))
+        self.assertIsNotNone(STANDARD_LABEL_RE.search("macos-latest"))
+        self.assertIsNotNone(STANDARD_LABEL_RE.search("ubuntu-24.04"))
+        self.assertIsNotNone(STANDARD_LABEL_RE.search("macos-14"))
+        self.assertIsNone(STANDARD_LABEL_RE.search("ubuntu-latest-large"))
+        self.assertIsNone(STANDARD_LABEL_RE.search("macos-15-intel"))
+        self.assertIsNone(STANDARD_LABEL_RE.search("windows-latest"))
+        self.assertIsNone(STANDARD_LABEL_RE.search("self-hosted"))
+        self.assertIsNone(STANDARD_LABEL_RE.search("Linux"))
+
+    def test_on_event_allowlist_positive(self):
+        self.assertEqual(collect_on_events("on: push\n"), ["push"])
+        self.assertEqual(
+            collect_on_events("on: [push, workflow_dispatch]\n"),
+            ["push", "workflow_dispatch"],
+        )
+        self.assertEqual(
+            collect_on_events(
+                "on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n"
+            ),
+            ["push", "pull_request", "workflow_dispatch"],
+        )
+        self.assertEqual(
+            collect_on_events('"on": [push, workflow_dispatch]\n'),
+            ["push", "workflow_dispatch"],
+        )
+        self.assertEqual(
+            scan_workflow_text("on: push\n" + _GUARDED_JOB),
+            [],
+        )
+        self.assertEqual(
+            scan_workflow_text('"on": [push, pull_request, workflow_dispatch]\n' + _GUARDED_JOB),
+            [],
+        )
+        self.assertEqual(
+            scan_workflow_text("on: [push, pull_request]\n" + _GUARDED_JOB),
+            [],
+        )
+
+    def test_on_event_allowlist_negative(self):
+        self.assertEqual(collect_on_events("on: pull_request_target\n"), ["pull_request_target"])
+        failures = scan_workflow_text("on: pull_request_target\n" + _GUARDED_JOB)
+        self.assertTrue(
+            any("pull_request_target" in item for item in failures),
+            failures,
+        )
+        failures = scan_workflow_text("on: [push, pull_request_target]\n" + _GUARDED_JOB)
+        self.assertTrue(any("pull_request_target" in item for item in failures), failures)
+        failures = scan_workflow_text('"on": [push, pull_request_target]\n' + _GUARDED_JOB)
+        self.assertTrue(any("pull_request_target" in item for item in failures), failures)
+
+    def test_forbidden_event_line_positive(self):
+        self.assertIsNone(FORBIDDEN_EVENT_LINE_RE.search("on: push"))
+        self.assertIsNone(FORBIDDEN_EVENT_LINE_RE.search("    name: cargo-deny"))
+        self.assertIsNone(FORBIDDEN_EVENT_LINE_RE.search("  pull_request:"))
+        self.assertEqual(
+            [item for item in scan_workflow_text("on: push\n" + _GUARDED_JOB) if "forbidden event" in item],
+            [],
+        )
+
+    def test_forbidden_event_line_negative(self):
+        for snippet in (
+            "  issue_comment:",
+            "  workflow_run:",
+            "  - pull_request_target",
+            "  repository_dispatch:",
+            "  discussion:",
+            "  issues:",
+        ):
+            self.assertIsNotNone(
+                FORBIDDEN_EVENT_LINE_RE.search(snippet),
+                snippet,
+            )
+        failures = scan_workflow_text(
+            "on:\n  issue_comment:\n" + _GUARDED_JOB
+        )
+        self.assertTrue(any("forbidden event" in item for item in failures), failures)
+
+    def test_job_repo_guard_positive(self):
+        text = "on: push\n" + _GUARDED_JOB
+        self.assertEqual(scan_workflow_text(text), [])
+        jobs = collect_jobs(_GUARDED_JOB)
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(job_has_repo_guard(jobs[0][1], jobs[0][2]))
+
+    def test_job_repo_guard_negative(self):
+        text = """on: push
+jobs:
+  x:
+    runs-on: ubuntu-latest
+"""
+        failures = scan_workflow_text(text)
+        self.assertTrue(
+            any("job 'x' missing if:" in item for item in failures),
+            failures,
+        )
+        wrong_owner = """on: push
+jobs:
+  x:
+    if: github.repository == 'BamBam4275/herdr-multiverse'
+    runs-on: ubuntu-latest
+"""
+        failures = scan_workflow_text(wrong_owner)
+        self.assertTrue(
+            any("job 'x' missing if:" in item for item in failures),
+            failures,
+        )
+
+    def test_runs_on_expression_positive(self):
+        line = "    runs-on: ubuntu-latest"
+        self.assertTrue(RUNS_ON_RE.search(line))
+        self.assertNotIn("${{", line)
+        self.assertEqual(
+            scan_workflow_text("on: push\n" + _GUARDED_JOB),
+            [],
+        )
+
+    def test_runs_on_expression_negative(self):
+        for line in (
+            "    runs-on: ${{ matrix.os }}",
+            "    runs-on: ${{ x || 'ubuntu-latest' }}",
+        ):
+            failures = scan_workflow_text(
+                "on: push\njobs:\n  x:\n"
+                f"    if: {REPO_GUARD}\n"
+                f"{line}\n"
+            )
+            self.assertTrue(
+                any("runs-on uses an expression" in item for item in failures),
+                (line, failures),
+            )
+
+    def test_self_hosted_and_paid_labels_are_rejected(self):
+        for line in (
+            "    runs-on: [self-hosted, Linux, X64]",
+            "    runs-on: [self-hosted, macOS, ARM64, mac]",
+            "    runs-on: ubuntu-latest-large",
+            "    runs-on: macos-15-intel",
+            "    runs-on: windows-latest",
+        ):
+            failures = scan_workflow_text(
+                "on: push\njobs:\n  x:\n"
+                f"    if: {REPO_GUARD}\n"
+                f"{line}\n"
+            )
+            self.assertTrue(failures, (line, failures))
+
+    def test_versioned_free_labels_are_accepted(self):
+        for label in ("ubuntu-24.04", "macos-14"):
+            text = (
+                "on: push\njobs:\n  x:\n"
+                f"    if: {REPO_GUARD}\n"
+                f"    runs-on: {label}\n"
+            )
+            self.assertEqual(scan_workflow_text(text), [], label)
+
+    def test_dependabot_config_is_absent(self):
+        present = [str(path.relative_to(REPO)) for path in DEPENDABOT_CANDIDATES if path.exists()]
+        self.assertEqual(present, [], f"Dependabot config must not exist: {present}")
+
+    def test_workflows_directory_has_yaml(self):
+        self.assertTrue(WORKFLOWS.is_dir(), f"missing {WORKFLOWS}")
+        self.assertGreater(len(workflow_files()), 0, "no workflow files found")
+
+    def test_no_self_hosted_disallowed_triggers_or_nonstandard_runners(self):
+        failures = []
+        for path in workflow_files():
+            rel = path.relative_to(REPO)
+            failures.extend(scan_workflow_text(path.read_text(), rel=str(rel)))
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_every_runs_on_is_standard_hosted_label(self):
+        failures = []
+        for path in workflow_files():
+            rel = path.relative_to(REPO)
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                if not RUNS_ON_RE.search(line):
+                    continue
+                if "${{" in line:
+                    failures.append(
+                        f"{rel}:{lineno}: runs-on uses an expression: {line.strip()}"
+                    )
+                    continue
+                labels = collect_runs_on_labels(line)
+                if not labels or any(not STANDARD_LABEL_RE.match(label) for label in labels):
+                    failures.append(
+                        f"{rel}:{lineno}: runs-on is not a standard hosted label: {line.strip()}"
+                    )
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_no_self_hosted_anywhere_in_workflows(self):
+        failures = []
+        for path in workflow_files():
+            rel = path.relative_to(REPO)
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                if SELF_HOSTED_RE.search(line):
+                    failures.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(failures, [], "\n".join(failures))
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    unittest.main()

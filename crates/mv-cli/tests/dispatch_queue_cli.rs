@@ -334,3 +334,51 @@ fn cancel_missing_task_id_exits_2() {
     let output = cli(&sandbox, &["queue", "cancel"]);
     assert_code(&output, 2);
 }
+
+/// Revert: `queue cancel` still snapshots before `store.cancel`, so a
+/// truncated `{` body blocks removal and the file stays.
+#[test]
+fn cancel_removes_a_corrupt_ticket_named_with_a_valid_id() {
+    let sandbox = Sandbox::new();
+    let task = "20261209-builder-aaaaaa";
+    let tickets = tickets_dir(&sandbox.root.join("runtime"));
+    fs::create_dir_all(&tickets).unwrap();
+    let path = tickets.join(format!("000000000003-{task}.json"));
+    fs::write(&path, "{").unwrap();
+    let output = cli(&sandbox, &["queue", "cancel", task]);
+    assert_code(&output, 0);
+    assert_eq!(stdout(&output), format!("cancelled {task}\n"));
+    assert!(
+        stderr(&output).contains("no ticket details for telemetry"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!path.exists(), "corrupt ticket file must be gone");
+}
+
+/// Revert: one corrupt sibling makes every cancel fail, including a
+/// healthy ticket whose file name still matches.
+#[test]
+fn cancel_of_a_healthy_ticket_succeeds_while_a_corrupt_sibling_exists() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let tickets = tickets_dir(&sandbox.root.join("runtime"));
+    let corrupt = tickets.join("000000000003-20261209-builder-ffffff.json");
+    fs::write(&corrupt, "{").unwrap();
+    let output = cli(&sandbox, &["queue", "cancel", TASK_A]);
+    assert_code(&output, 0);
+    assert_eq!(stdout(&output), format!("cancelled {TASK_A}\n"));
+    assert!(
+        stderr(&output).contains("no ticket details for telemetry"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!tickets.join(format!("000000000001-{TASK_A}.json")).exists());
+    assert!(
+        corrupt.exists(),
+        "the corrupt sibling stays until cancelled"
+    );
+    let second = cli(&sandbox, &["queue", "cancel", "20261209-builder-ffffff"]);
+    assert_code(&second, 0);
+    assert!(!corrupt.exists());
+}

@@ -354,6 +354,7 @@ class _GateFixtureBase(unittest.TestCase):
             "MV_GATE_MAX_RUN_HOURS",
             "MV_GATE_ARTIFACTS",
             "MV_GATE_ARTIFACTS_DIR",
+            "MV_GATE_PUBLIC_KEY",
             "MV_GATE_TARGET",
             "MV_PRIVATE_NAMES",
             "MV_GATE_TEST_FAIL_SIGN",
@@ -1150,6 +1151,68 @@ class RealMinisignTests(_GateFixtureBase):
         self.assertIn("signature verification failed", verified.stderr)
 
 
+MISSING_PUBKEY_ERROR = (
+    "verify-gate: no gate public key: pass PUBLIC_KEY, set MV_GATE_PUBLIC_KEY, "
+    "or commit docs/release/keys/gate.pub (operator step)"
+)
+
+
+class PublicKeyResolutionTests(_GateFixtureBase):
+    """verify-gate.sh key resolution: argument, MV_GATE_PUBLIC_KEY, then
+    the tracked docs/release/keys/gate.pub default."""
+
+    def test_env_var_key_used_when_no_argument(self):
+        """MV_GATE_PUBLIC_KEY is used when PUBLIC_KEY is omitted."""
+        pub, _sec = self.generate_keypair()
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        verified = self.run_verify(
+            self.head_commit(), extra={"MV_GATE_PUBLIC_KEY": str(pub)}
+        )
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.assert_no_key_leak(verified)
+
+    def test_argument_wins_over_env_var(self):
+        """An explicit PUBLIC_KEY argument is used even when
+        MV_GATE_PUBLIC_KEY points at a different key."""
+        pub_a, _sec_a = self.generate_keypair()
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        other = self.work / "other-keys"
+        other.mkdir()
+        pub_b, _sec_b = self.generate_keypair(dest=other)
+        extra = {"MV_GATE_PUBLIC_KEY": str(pub_b)}
+        verified = self.run_verify(self.head_commit(), pub_a, extra=extra)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        env_only = self.run_verify(self.head_commit(), extra=extra)
+        self.assertEqual(env_only.returncode, 1, env_only.stdout + env_only.stderr)
+        self.assertIn("signature verification failed", env_only.stderr)
+        self.assert_no_key_leak(verified)
+        self.assert_no_key_leak(env_only)
+
+    def test_neither_present_and_no_tracked_default_errors(self):
+        """No argument, no MV_GATE_PUBLIC_KEY, and no tracked default
+        exits 1 with the actionable missing-key message."""
+        verified = self.run_verify("0" * 40)
+        self.assertEqual(verified.returncode, 1, verified.stdout + verified.stderr)
+        self.assertIn(MISSING_PUBKEY_ERROR, verified.stderr)
+        self.assertNotIn("public key file is missing", verified.stderr)
+        self.assert_no_key_leak(verified)
+
+    def test_env_var_missing_file_gives_same_error(self):
+        """MV_GATE_PUBLIC_KEY pointing at a missing file exits 1 with the
+        same message and does not print the path."""
+        missing = self.work / "no-such-gate.pub"
+        verified = self.run_verify(
+            "0" * 40, extra={"MV_GATE_PUBLIC_KEY": str(missing)}
+        )
+        self.assertEqual(verified.returncode, 1, verified.stdout + verified.stderr)
+        self.assertIn(MISSING_PUBKEY_ERROR, verified.stderr)
+        self.assertNotIn(str(missing), verified.stderr)
+        self.assertNotIn("public key file is missing", verified.stderr)
+        self.assert_no_key_leak(verified)
+
+
 class PrePushGateTests(unittest.TestCase):
     """pre-push honors MV_REQUIRE_GATE=1 before the gitleaks scan."""
 
@@ -1208,6 +1271,7 @@ class PrePushGateTests(unittest.TestCase):
             "HERDR_SOCKET_PATH",
             "MV_PRIVATE_NAMES",
             "MV_REQUIRE_GATE",
+            "MV_GATE_PUBLIC_KEY",
             "MULTIVERSE_STATE_DIR",
             "MULTIVERSE_CONFIG",
             "MULTIVERSE_INVOCATION",

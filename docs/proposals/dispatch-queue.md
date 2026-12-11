@@ -176,8 +176,8 @@ Exit codes, preserved 0/1/2/3:
 
 ### 11. Visibility and telemetry
 
-- Board: CLI assembles queued tickets into `DispatchedTaskSnapshot` with `state_note = "queued, position N"` and `elapsed_seconds` from `enqueued_at`. `split_dispatched` (`card.rs:243`) treats them as in-progress (not blocked, not done). Board itself still writes nothing.
-- `status --json`: additive `fleet.dispatch_queue` `{ waiting, by_project: [{project, waiting, wait_seconds_p50, wait_seconds_max}] }`, `null` only when the store is unreadable. `schema_version` stays 1 (additive, same as `own_queues` in `docs/proposals/status-feed.md`).
+- Board: CLI assembles queued tickets into `DispatchedTaskSnapshot` with `state_note = "queued, position N"` and `elapsed_seconds` from `enqueued_at`. `split_dispatched` (`card.rs:243`) treats them as in-progress (not blocked, not done). A corrupt ticket is one synthetic in-progress card whose `state_note` is `queue: unreadable (corrupt ticket <file>); multiverse queue cancel <id>`, never an empty column. Board itself still writes nothing.
+- `status --json`: additive `fleet.dispatch_queue` `{ waiting, by_project: [{project, waiting, wait_seconds_p50, wait_seconds_max}] }`, `null` only when the store is unreadable (distinct from an empty `{ waiting: 0, by_project: [] }`). `schema_version` stays 1 (additive, same as `own_queues` in `docs/proposals/status-feed.md`). Plain `status` prints `queue: unreadable (corrupt ticket <file>); multiverse queue cancel <id>` for that unreadable case.
 - `telemetry.jsonl`: one line per enqueue / skip / start / cancel / drop, fields `at`, `task_id`, `project`, `event`, `wait_seconds`, `reason`. Append under `queue.lock`. Never contains brief text. `queue --json` rolls wait-time by project from this file plus live tickets.
 
 ETA: if telemetry has ≥3 start events, `median(wait_seconds of starts) * ceil(position / free_slots)`, else `"?"`.

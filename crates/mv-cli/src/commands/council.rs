@@ -1049,7 +1049,8 @@ impl RealEngine {
 /// the same live count `commands::dispatch`'s own admission recheck
 /// (`RealDispatchStore::recheck_admission`) enforces and `workers N/CAP`
 /// prints: one [`super::dispatch::live_agent_statuses`] reading, asked
-/// unconditionally, fed to [`super::dispatch::fleet_open_counts`]. This
+/// unconditionally, fed to [`super::dispatch::fleet_open_counts`] and
+/// [`super::dispatch::live_project_open`] (card `20261210-b-7777ca`). This
 /// runs only from `convene`'s admission closure, under the fleet lock, so
 /// a dry run never reaches it. Card `20261123-b-6a9e97`: it used to take
 /// a conservative, no-Herdr-call count first and ask for the listing only
@@ -1058,10 +1059,11 @@ impl RealEngine {
 /// was invisible and convene seated councillors past `max_concurrent` —
 /// the same bug card `20261123-b-a80bc1` fixed for dispatch admission. A
 /// stranded worker (no recorded result, no status file, no live pane,
-/// outside its account's startup grace) still frees its slot on that
-/// listing (card `20261117-b-f2b742`), and a failed listing (Herdr
-/// unreachable) keeps the conservative count: an unknown never frees a
-/// slot.
+/// outside its account's startup grace) still frees its fleet slot on that
+/// listing (card `20261117-b-f2b742`); the project ceiling uses the same
+/// listing rather than the conservative history count. A failed listing
+/// (Herdr unreachable) keeps the conservative count: an unknown never
+/// frees a slot.
 fn fleet_capacity_inputs(
     council: &council::Council,
     config: &Config,
@@ -1076,7 +1078,11 @@ fn fleet_capacity_inputs(
     engine_dispatch::FleetCapacityInputs {
         max_concurrent: config.max_concurrent,
         fleet_open: occupied.total(),
-        project_open: super::dispatch::open_task_count(project_root),
+        project_open: super::dispatch::live_project_open(
+            project_root,
+            config,
+            live_statuses.as_ref(),
+        ),
         project_min_slots: project.min_slots,
         project_max_slots: project.max_slots,
         other_floor_gaps,
@@ -2777,15 +2783,16 @@ mod tests {
         }
     }
 
-    /// Card `20261117-b-f2b742`, proof: with `max_concurrent = 1`, the
-    /// stranded task above conservatively holds the fleet's only slot, so
-    /// a one-seat council batch refuses on it alone. Once a live `agent
-    /// list` listing is actually available and says nothing about that
-    /// task's account, [`fleet_capacity_inputs`] must free the slot the
-    /// same way `commands::dispatch`'s own `capacity_source` already
-    /// does. Revert check: council's former private `fleet_open_counts`
-    /// copy never made this live retry at all, so this fails under that
-    /// copy — `fleet_open` would still read `1`.
+    /// Card `20261117-b-f2b742` / `20261210-b-7777ca`, proof: with
+    /// `max_concurrent = 1`, the stranded task above conservatively holds
+    /// the fleet's only slot *and* a project-ceiling slot, so a one-seat
+    /// council batch refuses on it alone. Once a live `agent list` listing
+    /// is actually available and says nothing about that task's account,
+    /// [`fleet_capacity_inputs`] must free both slots the same way
+    /// `commands::dispatch`'s own `capacity_source` already does. Revert
+    /// check: pass `None` instead of the listing for `project_open`, or
+    /// council's former private `fleet_open_counts` copy that never made
+    /// this live retry, and `project_open` / `fleet_open` still read `1`.
     #[test]
     fn fleet_capacity_inputs_frees_a_stranded_worker_once_a_live_listing_says_it_is_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -2815,11 +2822,16 @@ mod tests {
             inputs.fleet_open, 0,
             "a live listing that says nothing about the stranded task's account must free its slot"
         );
+        assert_eq!(
+            inputs.project_open, 0,
+            "the same listing must free the stranded task's project-ceiling slot"
+        );
     }
 
     /// Companion to the proof above: when the live listing cannot be read
     /// at all (Herdr unreachable), the same stranded task must keep
-    /// costing its slot — an unknown must never free one.
+    /// costing its fleet slot and its project-ceiling slot — an unknown
+    /// must never free either.
     #[test]
     fn fleet_capacity_inputs_keeps_a_stranded_worker_when_the_live_listing_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -2832,6 +2844,10 @@ mod tests {
         assert_eq!(
             inputs.fleet_open, 1,
             "a failed live listing must keep counting the stranded task conservatively"
+        );
+        assert_eq!(
+            inputs.project_open, 1,
+            "a failed live listing must keep counting the stranded task against the project ceiling"
         );
     }
 

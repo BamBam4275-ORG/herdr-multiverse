@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,79 +15,93 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
 
 jobs:
   fmt:
-    name: fmt (${{ matrix.os }})
+    name: fmt
     timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   clippy:
-    name: clippy (${{ matrix.os }})
+    name: clippy
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   rustdoc:
     name: rustdoc
     timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   test:
-    name: test (${{ matrix.os }})
+    name: test
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    env:
+      RUST_TEST_THREADS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --all-features --locked --no-fail-fast
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   release-build:
-    name: release build (${{ matrix.os }})
+    name: release build
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
@@ -99,13 +114,19 @@ jobs:
         run: |
           python3 -B scripts/test_plugin.py
           python3 -B scripts/release/test_export.py
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   msrv:
     name: MSRV
     timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.0"
@@ -115,33 +136,60 @@ jobs:
           # rust-toolchain.toml pins 1.99.1; force the Cargo.toml rust-version.
           RUSTUP_TOOLCHAIN: "1.99.0"
         run: cargo build --workspace --locked
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   deny:
     name: cargo-deny
     timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
-          version: "0.20.2"
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - name: Install cargo-deny
+        run: |
+          set -eu
+          if cargo deny --version 2>/dev/null | grep -qx 'cargo-deny 0.20.2'; then
+            echo "cargo-deny 0.20.2 already present"
+          else
+            cargo install --locked --force --root "$RUNNER_TEMP/deny" cargo-deny@0.20.2
+            echo "$RUNNER_TEMP/deny/bin" >> "$GITHUB_PATH"
+          fi
+      - run: cargo deny check
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   private-names:
     name: private names
     timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: scripts/check-private-names.sh
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   secrets:
     name: secrets scan
     timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Load pinned gitleaks version
         run: |
           set -eu
@@ -164,3 +212,27 @@ jobs:
           tar -xzf "$asset" gitleaks
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: gitleaks git --redact --config .gitleaks.toml
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  darwin:
+    name: darwin macos crates
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: macos-latest
+    env:
+      RUST_TEST_THREADS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test crates with macOS-only cfg
+        run: cargo test --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p mv-state
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256

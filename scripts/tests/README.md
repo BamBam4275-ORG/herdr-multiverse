@@ -31,11 +31,13 @@ PATH="$HOME/.cargo/bin:$PATH" python3 scripts/tests/test_release.py
 shellcheck scripts/*.sh
 ```
 
-This is also the command for a macOS CI runner with Python 3.11+, Xcode command
+This is also the command on a macOS host with Python 3.11+, Xcode command
 line tools, curl, and the pinned Rust toolchain. It installs missing Rust
 targets with rustup, builds both Apple architectures using `scripts/build.sh`,
-and reproduces `.github/workflows/release.yml`: an archive containing just
-`multiverse`, one SHA-256 sidecar per archive, and an aggregate `SHA256SUMS`.
+and reproduces the darwin packaging of `.github/workflows/release.yml`: an
+archive containing just `multiverse`, one SHA-256 sidecar per archive, and
+an aggregate `SHA256SUMS`. GitHub Actions CI itself runs that packaging on
+the self-hosted ARM Mac runner; this script is the local equivalent.
 Packaging sets `COPYFILE_DISABLE=1` to omit macOS AppleDouble metadata files.
 Linux targets are included only when their GNU cross compiler already exists
 on PATH. Builds use two cargo jobs by default (`CARGO_BUILD_JOBS` can override).

@@ -130,8 +130,8 @@ Stack-specific examples of targeted checks:
   `-n auto`, which previously spawned excessive workers and starved the fleet.
 - Go: `GOMAXPROCS=4 go test -p=2 <touched-packages>`.
 
-Apply the same resource caps to the full run. Keep one heavy job behind a
-lock; never overlap cargo builds or suites on a shared host. Run at most one
+Apply the same resource caps to the full run. Use `multiverse heavy run`
+(see the `remote-builds` skill); never overlap cargo builds or suites. Run at most one
 full suite per project at a time and check host load before starting another.
 
 ## Every cycle

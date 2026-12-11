@@ -613,6 +613,10 @@ moves its repository directory while keeping history and open cards intact:
   heavy-slot state cannot be read, the rename refuses rather than assuming
   idle. Refuses if `<new>` is invalid, reserved (`multiverse`), or already
   configured, or if `--path` targets an existing path or another filesystem.
+  `--path` also refuses (exit 1, including `--dry-run`) while any waiting
+  dispatch-queue ticket still names `<old>` (frozen requests keep the old
+  repo path); cancel them (`multiverse queue cancel <id>`) and re-dispatch
+  after the rename.
 - **Dry run**: `--dry-run` prints every planned change and writes nothing —
   no lock files, and a malformed state file is reported as `leave untouched`
   rather than moved aside.
@@ -657,7 +661,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
 | `<project>/.multiverse/upgrade-recovery.json` | Seed copy of the project's manifest snapshot | **Rewrite** like the manifest entry (moves with repo on `--path`) |
-| `<state_dir>/dispatch-queue/tickets/*` | Ticket `project` | **Rewrite** `<old>` -> `<new>` on every waiting ticket (atomic temp-file rename under `queue.lock`). A missing `dispatch-queue/` directory is skipped and creates nothing |
+| `<state_dir>/dispatch-queue/tickets/*` | Ticket `project` | **Rewrite** `<old>` -> `<new>` on every waiting ticket when the directory stays put (atomic temp-file rename under `queue.lock`). `--path` **refuses** while any waiting ticket names `<old>` (frozen request and brief still name the old root); `queue cancel` those ids and re-dispatch after the move. A missing `dispatch-queue/` directory is skipped and creates nothing |
 | `<state_dir>/dispatch-queue/telemetry.jsonl` | Append-only enqueue/skip/start/cancel/drop history | **Leave** untouched (readers see pre-rename names, matching `routing.log`) |
 | `<state_dir>/{gauge,seat}-state.json`, `halt`, `pane-watch.json`, `heavy/`, `status/status.json` | Keyed by pool/seat/pane or ephemeral snapshot | **Leave** untouched |
 | `<project>/.multiverse/routing.log` (+ `.index`/`.index.fp`) | Append-only CRC32 log (`from`/`to`, backlog cards, task rows) | **Leave** untouched; readers resolve `<old>` via `[projects.<new>].previous_names` |
@@ -1563,13 +1567,38 @@ After installing this version:
    different lock paths after migration.
 2. Let a non-sandboxed caller migrate the hub before relying on worker mail.
    Dispatch prepares the hub's live mail directory before granting access,
-   including dispatches into the hub project itself. If migration fails or
-   falls back to the legacy layout, dispatch warns once and grants no extra
-   mail access; the lane cannot mail home until a non-sandboxed caller migrates.
+   including dispatches into the hub project itself. If preparation falls
+   back to the legacy layout, dispatch warns once, names the permissions to
+   fix on `<hub>/.multiverse/routing.log.lock` or the mail directory, and
+   grants no extra mail access. A forked pair of logs asks you to stop old
+   binaries and reconcile both files. Other preparation failures keep a
+   generic tail: the lane cannot mail home until a non-sandboxed caller
+   migrates the hub.
 3. Restart long-running processes again after changing the configured hub
-   root: config-derived hub detection is cached per config path for each
-   process. An existing `mail/` directory also marks a hub, including a fresh
-   hub whose routing log has not been created yet.
+   root: successful config-derived hub detection is cached per config path
+   for each process (lookup errors are not cached). An existing `mail/`
+   directory also marks a hub, including a fresh hub whose routing log has
+   not been created yet.
+
+Hub identity on disk outlives the configured path. An existing
+`<project>/.multiverse/mail/` directory (even empty) or the empty
+mode-`0400` tombstone at `<project>/.multiverse/routing.log` still marks
+that project as the hub after `projects.multiverse.path` points somewhere
+else.
+
+To move the hub to a different project:
+
+1. Stop old binaries and long-running processes as above.
+2. Remove the old hub's `<old-hub>/.multiverse/mail/` directory and the
+   tombstone at `<old-hub>/.multiverse/routing.log`. Until both are gone,
+   the old project still identifies as the hub.
+3. Point config at the new hub project and restart long-running processes
+   so the per-process hub-root cache reloads.
+
+To keep the original project as hub and undo a migration instead, move
+`mail/routing.log` and its lock and index sidecars back to
+`<hub>/.multiverse/`, remove `mail/` and the tombstone, then let a
+non-sandboxed caller migrate again if you still want the `mail/` layout.
 
 The resolver (`mv_state::log::mail_dir`) and automatic migration
 (`mv_state::log::migrate_hub_mail`) prevent split brain across upgrades:
@@ -1597,11 +1626,14 @@ The resolver (`mv_state::log::mail_dir`) and automatic migration
    writing the tombstone idempotently). If a reader or writer finds the
    `0400` empty tombstone at `<hub>/.multiverse/routing.log` without a
    `<hub>/.multiverse/mail` directory, it returns a clear error instead of
-   treating the log as empty. If `mail/routing.log` coexists with a legacy
-   log that is not the tombstone (for example, recreated by an old binary
-   after a crash), resolution and migration report a fork error. Stop old
-   binaries and reconcile both logs before continuing; neither log is
-   overwritten automatically. Errors finishing the tombstone are propagated.
+   treating the log as empty. If `mail/routing.log` coexists with a
+   non-empty leftover at the legacy `routing.log` path (for example,
+   recreated by an old binary after a crash), resolution and migration
+   report a fork error. Stop old binaries and reconcile both logs before
+   continuing; neither log is overwritten automatically. An empty leftover
+   (for example after `chmod -R u+w` widened the tombstone's mode) is
+   treated as the tombstone; a non-sandboxed caller restores mode `0400`
+   under the legacy lock. Errors finishing the tombstone are propagated.
 
 ## See also
 

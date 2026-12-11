@@ -1456,6 +1456,15 @@ def load_tests(loader, tests, _pattern):
             top_level_dir=str(REPO / "scripts/ci"),
         )
     )
+    # Keep GitHub Actions self-hosted hygiene in the required plugin boundary
+    # check (python3 stdlib only; line-based workflow text, no cargo).
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/ci"),
+            pattern="test_workflows.py",
+            top_level_dir=str(REPO / "scripts/ci"),
+        )
+    )
     # test_release.py imports BootstrapTests into its own module namespace, so
     # a plain loader.discover(pattern="test_release.py") would also re-collect
     # and re-run every test_bootstrap.py test added above, under the same

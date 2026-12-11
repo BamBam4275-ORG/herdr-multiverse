@@ -142,6 +142,51 @@ fn seed_lanes(root: &Path, project: &str, seat: &str, pool: &str, count: usize, 
     fs::write(log, text).unwrap();
 }
 
+/// One unrecorded worker dispatch dated 2020, with a task directory and
+/// no status file. Past every account's default 600s startup grace, so
+/// only a successful live listing that omits `agent` frees its
+/// project-ceiling slot.
+fn seed_stale_unrecorded(root: &Path, project: &str, seat: &str, pool: &str, agent: &str) {
+    let task = "20200101-builder-aaaaaa";
+    fs::create_dir_all(root.join(".multiverse/tasks").join(task)).unwrap();
+    let log = root.join(".multiverse/routing.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let mut text = fs::read_to_string(&log).unwrap_or_default();
+    text.push_str(&format!(
+        "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject={project}\t\
+         role=builder\taccount={seat}\tpool={pool}\toutcome=chain-primary\treason=\t\
+         agent={agent}\tbranch=\n"
+    ));
+    fs::write(log, text).unwrap();
+}
+
+/// A `HERDR_BIN_PATH` wrapper whose `agent list` always exits non-zero;
+/// every other call still goes to the sandbox's fake Herdr.
+fn herdr_list_fails(sandbox: &Sandbox) -> PathBuf {
+    let real = sandbox
+        .command("true")
+        .get_envs()
+        .find(|(key, _)| *key == "HERDR_BIN_PATH")
+        .and_then(|(_, value)| value.map(PathBuf::from))
+        .expect("sandbox pins HERDR_BIN_PATH to fake-herdr");
+    let script = sandbox.root.join("failing-list-herdr.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = agent ] && [ \"$2\" = list ]; then\n\
+               echo 'herdr: socket unavailable' >&2\n\
+               exit 1\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            real = real.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
 fn agent_list_payload(working: &[&str]) -> String {
     let agents = working
         .iter()
@@ -682,4 +727,61 @@ fn a_two_vendor_council_refuses_below_quorum_at_convene_time_when_one_seat_fills
     );
     assert_eq!(herdr.other_calls(), "", "no councillor pane may be started");
     assert!(!sandbox.project.join(".multiverse/tasks").exists());
+}
+
+/// Card `20261210-b-7777ca`. A two-vendor council is `batch_count = 2`, so
+/// `max_slots = 2` is the project ceiling a 2020 unrecorded dispatch fills
+/// when counted and exactly admits when freed. `max_concurrent = 10` keeps
+/// the fleet cap from firing first. Revert check: pass `None` instead of
+/// the listing at `fleet_capacity_inputs` and this convene is
+/// refused `project already has 1 agent(s) running and its ceiling is 2`.
+#[test]
+fn a_stale_unrecorded_dispatch_does_not_fill_the_project_ceiling_when_the_listing_is_empty() {
+    let sandbox = Sandbox::new();
+    write_config(&sandbox, "max_concurrent = 10", "max_slots = 2", TWO, "");
+    seed_stale_unrecorded(
+        &sandbox.project,
+        "council-home",
+        "seat-a",
+        "vendor-a:1",
+        "council-home-buil-st",
+    );
+
+    let idle = herdr_listing(&sandbox, &[]);
+    let admitted = council(&sandbox, Some(&idle), &["--yes"]);
+    assert_code(&admitted, 1);
+    assert_admitted(&admitted);
+}
+
+/// Companion: the same stale task with `agent list` exiting non-zero must
+/// still refuse (fail closed). Revert check: treat a failed listing as an
+/// empty one and this convene is admitted.
+#[test]
+fn a_stale_unrecorded_dispatch_still_fills_the_project_ceiling_when_the_listing_fails() {
+    let sandbox = Sandbox::new();
+    write_config(&sandbox, "max_concurrent = 10", "max_slots = 2", TWO, "");
+    seed_stale_unrecorded(
+        &sandbox.project,
+        "council-home",
+        "seat-a",
+        "vendor-a:1",
+        "council-home-buil-st",
+    );
+
+    let down = herdr_list_fails(&sandbox);
+    let refused = council(&sandbox, Some(&down), &["--yes"]);
+    assert_code(&refused, 1);
+    let diagnostic = stderr(&refused);
+    assert!(
+        diagnostic.contains(
+            "project already has 1 agent(s) running and its ceiling is 2; nothing was started"
+        ),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("max_concurrent"), "{diagnostic}");
+    assert!(
+        !stdout(&refused).contains("dispatch requires HERDR_PANE_ID"),
+        "{}",
+        stdout(&refused)
+    );
 }
