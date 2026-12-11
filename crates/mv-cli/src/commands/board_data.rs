@@ -72,6 +72,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
 use time::OffsetDateTime;
@@ -88,8 +89,12 @@ use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_core::time::now_utc;
 use mv_engine::{breaker, limits, usage};
+use mv_state::activity::{CloseRecord, MessageRecord};
 use mv_state::backlog;
-use mv_state::index::{records as index_records, Selector};
+use mv_state::backlog::BacklogItem;
+#[cfg(test)]
+use mv_state::index::records as index_records;
+use mv_state::index::{FileKey, IndexedRecord, LogSnapshot, Selector};
 use mv_state::log::LogRecord;
 use mv_state::paths::is_valid_task_id;
 use mv_state::tasks::{AgentPanes, ReconcileRequest, TaskStatus};
@@ -97,9 +102,9 @@ use mv_state::tasks::{AgentPanes, ReconcileRequest, TaskStatus};
 use super::board::{BoardDataSource, BoardScope, BoardView};
 use super::doctor::state_dir_from_config;
 use super::fleet_facts::{
-    configured_projects, cycle_stamps, cycling_and_parked, last_mail_look, mail_state, owed_asks,
-    project_short, projects_in_declaration_order, seat_open_count, worker_counts, LiveAgent,
-    MailState, WorkerCounts,
+    configured_projects, cycle_stamps, cycling_and_parked, last_mail_look, mail_state_from,
+    owed_asks_from, project_short, projects_in_declaration_order, seat_open_count, worker_counts,
+    DamagedFold, LiveAgent, MailState, ProjectMailFold, WorkerCounts,
 };
 use super::run_herdr;
 use super::workers::GrantReservations;
@@ -717,6 +722,166 @@ fn load_gauges(state_dir: &Path) -> mv_state::gauge::GaugeMap {
     mv_state::gauge::load(state_dir)
 }
 
+/// Log-derived folds for one project. Bytes of `routing.log` are dropped
+/// after folding; status files, pane reads, git probes, and `now`-derived
+/// values are not stored here.
+struct ProjectEntry {
+    key: Option<FileKey>,
+    folded_at: Instant,
+    loaded_poll: u64,
+    task_records: Vec<LogRecord>,
+    task_indexed: Vec<IndexedRecord>,
+    backlog: Vec<BacklogItem>,
+    inbox: Result<Vec<MessageRecord>, DamagedFold>,
+    closes: Result<Vec<CloseRecord>, DamagedFold>,
+    high_water: u64,
+}
+
+/// Per-`LiveSource` cache of [`ProjectEntry`] values. One instance serves
+/// every watch frame; a one-shot board only sees the within-frame reuse.
+struct FrameCache {
+    poll: u64,
+    clock: std::cell::Cell<Option<Instant>>,
+    entries: HashMap<PathBuf, ProjectEntry>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOG_LOADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_log_load_count() {
+    LOG_LOADS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn log_load_count() -> u32 {
+    LOG_LOADS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_log_load() {
+    LOG_LOADS.with(|count| count.set(count.get() + 1));
+}
+
+fn file_key_from_metadata(meta: &std::fs::Metadata) -> FileKey {
+    FileKey {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+    }
+}
+
+impl FrameCache {
+    fn new() -> Self {
+        Self {
+            poll: 0,
+            clock: std::cell::Cell::new(None),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.get().unwrap_or_else(Instant::now)
+    }
+
+    fn begin_poll(&mut self) {
+        self.poll = self.poll.wrapping_add(1);
+    }
+
+    fn is_fresh(&self, root: &Path, tick: Option<Duration>) -> bool {
+        let Some(entry) = self.entries.get(root) else {
+            return false;
+        };
+        if entry.loaded_poll == self.poll {
+            return true;
+        }
+        if let Some(tick) = tick {
+            if self.now().saturating_duration_since(entry.folded_at) >= tick {
+                return false;
+            }
+        }
+        let Some(key) = entry.key else {
+            return false;
+        };
+        let Ok(path) = mv_state::log::routing_log_path_for_root(root) else {
+            return false;
+        };
+        match std::fs::metadata(&path) {
+            Ok(meta) => file_key_from_metadata(&meta) == key,
+            Err(_) => false,
+        }
+    }
+
+    fn ensure(&mut self, project: &Project, root: &Path, tick: Option<Duration>) {
+        if self.is_fresh(root, tick) {
+            return;
+        }
+        let entry = load_project_entry(project, root, self.now(), self.poll);
+        self.entries.insert(root.to_path_buf(), entry);
+    }
+
+    fn get(&self, root: &Path) -> Option<&ProjectEntry> {
+        self.entries.get(root)
+    }
+}
+
+fn load_project_entry(project: &Project, root: &Path, now: Instant, poll: u64) -> ProjectEntry {
+    let snapshot = match mv_state::log::routing_log_path_for_root(root) {
+        Ok(path) => {
+            #[cfg(test)]
+            note_log_load();
+            LogSnapshot::read(&path).unwrap_or_else(|_| LogSnapshot {
+                key: None,
+                bytes: Vec::new(),
+            })
+        }
+        Err(_) => LogSnapshot {
+            key: None,
+            bytes: Vec::new(),
+        },
+    };
+    let task_indexed = snapshot.records(Selector::Tasks);
+    let task_records: Vec<LogRecord> = task_indexed.iter().filter_map(|r| r.parse().ok()).collect();
+    let all_records: Vec<LogRecord> = snapshot
+        .records(Selector::All)
+        .iter()
+        .filter_map(|r| r.parse().ok())
+        .collect();
+    let backlog = backlog::read_items_from(&all_records, false);
+    let log = mv_state::activity::ProjectLog::open_with_aliases(
+        project.name.clone(),
+        &project.previous_names,
+        root,
+    );
+    let (inbox, closes, high_water) = match std::str::from_utf8(&snapshot.bytes) {
+        Ok(text) => (
+            log.inbox_and_closes_from_text(text)
+                .map(|(messages, _)| messages)
+                .map_err(|_| DamagedFold),
+            mv_state::activity::ProjectLog::own_updates_and_closes_from_text(text)
+                .map(|(_, closes)| closes)
+                .map_err(|_| DamagedFold),
+            mv_state::activity::ProjectLog::high_water_seq_from_text(text),
+        ),
+        Err(_) => (Err(DamagedFold), Err(DamagedFold), 0),
+    };
+    ProjectEntry {
+        key: snapshot.key,
+        folded_at: now,
+        loaded_poll: poll,
+        task_records,
+        task_indexed,
+        backlog,
+        inbox,
+        closes,
+        high_water,
+    }
+}
+
 /// The real [`super::board::BoardDataSource`] — see the module doc above
 /// for what it wires together and narrows relative to the Python oracle.
 pub(crate) struct LiveSource {
@@ -728,6 +893,7 @@ pub(crate) struct LiveSource {
     watch_tick: Option<std::time::Duration>,
     agent_fingerprint: std::cell::Cell<u64>,
     tokens_24h_cache: std::cell::RefCell<HashMap<Tokens24hKey, CachedTokens24h>>,
+    frame_cache: std::cell::RefCell<FrameCache>,
 }
 
 impl LiveSource {
@@ -762,6 +928,7 @@ impl LiveSource {
             watch_tick,
             agent_fingerprint: std::cell::Cell::new(0),
             tokens_24h_cache: std::cell::RefCell::new(HashMap::new()),
+            frame_cache: std::cell::RefCell::new(FrameCache::new()),
         })
     }
 
@@ -773,6 +940,18 @@ impl LiveSource {
     #[cfg(test)]
     fn resolve_scope(&self, scope: &BoardScope) -> Result<Resolved, Failure> {
         self.resolve_scope_with(scope, &herdr_binary())
+    }
+
+    #[cfg(test)]
+    fn set_frame_clock(&self, now: Instant) {
+        self.frame_cache.borrow().clock.set(Some(now));
+    }
+
+    #[cfg(test)]
+    fn advance_frame_clock(&self, tick: Duration) {
+        let cache = self.frame_cache.borrow();
+        let now = cache.now();
+        cache.clock.set(Some(now + tick));
     }
 
     fn resolve_scope_with(&self, scope: &BoardScope, binary: &str) -> Result<Resolved, Failure> {
@@ -1310,6 +1489,35 @@ impl LiveSource {
             .collect()
     }
 
+    fn project_fold(&self, project: &Project, root: &Path) -> std::cell::Ref<'_, ProjectEntry> {
+        {
+            let mut cache = self.frame_cache.borrow_mut();
+            cache.ensure(project, root, self.watch_tick);
+        }
+        std::cell::Ref::map(self.frame_cache.borrow(), |cache| {
+            cache.get(root).expect("ensure just inserted this project")
+        })
+    }
+
+    fn mail_folds(&self) -> HashMap<String, ProjectMailFold> {
+        let projects = configured_projects(&self.config);
+        let mut cache = self.frame_cache.borrow_mut();
+        let mut folds = HashMap::new();
+        for (project, root) in &projects {
+            cache.ensure(project, root, self.watch_tick);
+            if let Some(entry) = cache.get(root) {
+                folds.insert(
+                    project.name.clone(),
+                    ProjectMailFold {
+                        inbox: entry.inbox.clone(),
+                        closes: entry.closes.clone(),
+                    },
+                );
+            }
+        }
+        folds
+    }
+
     fn mail_entries(
         &self,
         view: &[Project],
@@ -1336,7 +1544,9 @@ impl LiveSource {
                 let label = project_short(project);
                 let offline = !cycling.contains(&project.name);
                 let dormant = herdr_ok && !project.autostart && offline;
-                match mail_state(project, &root) {
+                let fold = self.project_fold(project, &root);
+                let inbox = fold.inbox.as_deref().unwrap_or(&[]);
+                match mail_state_from(&root, inbox, fold.high_water) {
                     MailState::CursorAhead { cursor, high_water } => MailEntry {
                         project: format!("⚠ {label}"),
                         unread: 0,
@@ -1437,7 +1647,7 @@ impl LiveSource {
             .iter()
             .map(|(project, _)| (project.name.clone(), project_short(project)))
             .collect();
-        owed_asks(&self.config, view)
+        owed_asks_from(&self.config, view, &self.mail_folds())
             .into_iter()
             .map(|ask| {
                 let wait_secs = elapsed_secs(&ask.when, now);
@@ -1475,8 +1685,19 @@ impl LiveSource {
             };
         };
         let root = PathBuf::from(raw_path);
-        let mut tasks = resolve_tasks_with(&root, agents, now, Some((&self.config, binary)));
-        let sweep_tasks = mv_state::tasks::sweep_tasks(&root);
+        let (mut tasks, sweep_tasks, backlog) = {
+            let fold = self.project_fold(project, &root);
+            let tasks = resolve_tasks_from(
+                &fold.task_records,
+                &root,
+                agents,
+                now,
+                Some((&self.config, binary)),
+            );
+            let sweep_tasks = mv_state::tasks::sweep_tasks_from(&root, &fold.task_indexed);
+            let backlog = resolve_backlog_from(&fold.backlog, now);
+            (tasks, sweep_tasks, backlog)
+        };
         let stuck = if let Some(live) = agents {
             mv_engine::sweep_nudges::stuck_notes(
                 &root,
@@ -1499,6 +1720,7 @@ impl LiveSource {
             .filter(|task| task.recorded)
             .map(|task| task.task_id.as_str())
             .collect();
+        let nudged = finish_nudge_claims(&root, &recorded);
         for task in &mut tasks {
             let mut notes = Vec::new();
             if let Some(note) = task.state_note.take() {
@@ -1510,7 +1732,7 @@ impl LiveSource {
             }) {
                 notes.push(note.clone());
             }
-            if mv_state::nudge_memory::finish_nudge_already_sent(&root, &task.task_id, &recorded) {
+            if nudged.contains(task.task_id.as_str()) {
                 notes.push(format!("nudged: {}", task.task_id));
             }
             task.state_note = (!notes.is_empty()).then(|| notes.join(", "));
@@ -1522,7 +1744,7 @@ impl LiveSource {
             name: project.name.clone(),
             short,
             tasks,
-            backlog: resolve_backlog(&root, now),
+            backlog,
         }
     }
 }
@@ -1562,6 +1784,7 @@ impl LiveSource {
         match self.resolve_scope_with(scope, binary)? {
             Resolved::Message(lines) => Ok((None, BoardView::Message(lines))),
             Resolved::Projects(projects, header) => {
+                self.frame_cache.borrow_mut().begin_poll();
                 // `cmd_board` prints its own "herdr unavailable — showing
                 // recorded state unchanged (...)" banner the instant this
                 // call fails (`cli.py:8375`) and then renders the rest of
@@ -2475,6 +2698,7 @@ fn resolve_tasks(
     resolve_tasks_with(root, agents, now, None)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_tasks_with(
     root: &Path,
     agents: Option<&[LiveAgent]>,
@@ -2490,10 +2714,19 @@ pub(super) fn resolve_tasks_with(
         .and_then(|log_path| index_records(&log_path, Selector::Tasks).ok())
         .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
         .unwrap_or_default();
+    resolve_tasks_from(&records, root, agents, now, context)
+}
 
-    let events = index_task_events(&records);
+fn resolve_tasks_from(
+    records: &[LogRecord],
+    root: &Path,
+    agents: Option<&[LiveAgent]>,
+    now: OffsetDateTime,
+    context: Option<(&Config, &str)>,
+) -> Vec<DispatchedTaskSnapshot> {
+    let events = index_task_events(records);
     let mut newest_name = HashMap::new();
-    for record in &records {
+    for record in records {
         if record.event() == "dispatch" {
             if let (Some(name), Some(task)) =
                 (record.fields.get("agent"), record.fields.get("task"))
@@ -2626,7 +2859,7 @@ fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
 }
 
 /// One project's worth of [`lane_porcelain`] results, keyed by
-/// `lane_task_id`, scoped to a single [`resolve_tasks_with`] call — the
+/// `lane_task_id`, scoped to a single `resolve_tasks_with` call — the
 /// unit of batching git's per-worktree status actually allows, since a
 /// `git status` reads one worktree's own index and cannot answer for
 /// several at once. Several historical task ids can name the same lane
@@ -3145,13 +3378,46 @@ fn resolve_one_task(
     })
 }
 
+/// One project's finish-nudge claim map, loaded once per poll. Mirrors
+/// `mv_state::nudge_memory::finish_nudge_already_sent` (14-day retention,
+/// recorded tasks dropped) so the board does not re-read the JSON file
+/// once per task.
+fn finish_nudge_claims(
+    root: &Path,
+    recorded: &std::collections::BTreeSet<&str>,
+) -> std::collections::BTreeSet<String> {
+    let path = root.join(".multiverse/finish-nudge-memory.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return std::collections::BTreeSet::new();
+    };
+    let Ok(raw) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) else {
+        return std::collections::BTreeSet::new();
+    };
+    let cutoff = now_utc() - time::Duration::days(14);
+    raw.into_iter()
+        .filter(|(task_id, sent_at)| {
+            if recorded.contains(task_id.as_str()) {
+                return false;
+            }
+            mv_core::time::parse_flexible(sent_at).is_ok_and(|observed| observed >= cutoff)
+        })
+        .map(|(task_id, _)| task_id)
+        .collect()
+}
+
 /// Every backlog item in `root`'s own log, mapped onto the board's
 /// snapshot shape. `split_backlog` (already real in `mv-board::card`)
 /// does the `open`/`asked`/`done` column routing from here.
+#[cfg(test)]
 fn resolve_backlog(root: &Path, now: OffsetDateTime) -> Vec<BacklogItemSnapshot> {
+    resolve_backlog_from(&backlog::read_items(root, false), now)
+}
+
+fn resolve_backlog_from(items: &[BacklogItem], now: OffsetDateTime) -> Vec<BacklogItemSnapshot> {
     let today = today_str(now);
-    backlog::read_items(root, false)
-        .into_iter()
+    items
+        .iter()
+        .cloned()
         .enumerate()
         .map(|(order, item)| {
             let status = match item.state.as_str() {
@@ -5592,6 +5858,7 @@ short = "cl"
             watch_tick: None,
             agent_fingerprint: std::cell::Cell::new(0),
             tokens_24h_cache: std::cell::RefCell::new(HashMap::new()),
+            frame_cache: std::cell::RefCell::new(FrameCache::new()),
         }
     }
 
@@ -7583,5 +7850,222 @@ path = "{}"
         let _ = source.fleet_health(&[], None, after_tick + time::Duration::seconds(10));
         assert_eq!(gauge_load_count(), 1);
         assert_eq!(token_24h_read_count(), 0);
+    }
+
+    struct FrameCacheFixture {
+        _root: TempDir,
+        _herdr: HerdrEnvGuard,
+        source: LiveSource,
+        fake: PathBuf,
+        alpha: PathBuf,
+        beta: PathBuf,
+        gamma: PathBuf,
+        alpha_task: String,
+    }
+
+    fn frame_cache_fixture(tag: &str) -> FrameCacheFixture {
+        let root = temp_project(tag);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        let gamma = root.join("gamma");
+        for dir in [&alpha, &beta, &gamma] {
+            std::fs::create_dir_all(dir.join(".multiverse")).unwrap();
+            std::fs::write(dir.join(".multiverse/routing.log"), "").unwrap();
+        }
+        let alpha_task = "20261211-builder-aaaaaa";
+        std::fs::write(
+            alpha.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-11T00:00:00+00:00\tevent=dispatch\ttask={alpha_task}\trole=builder\taccount=seat-a\n"
+            ),
+        )
+        .unwrap();
+        task_dir(&alpha, alpha_task);
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.alpha]\npath = {:?}\n[projects.beta]\npath = {:?}\n[projects.gamma]\npath = {:?}\n",
+                alpha.to_str().unwrap(),
+                beta.to_str().unwrap(),
+                gamma.to_str().unwrap(),
+            ),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut source = live_source(config, &state_dir);
+        source.watch_tick = Some(Duration::from_secs(300));
+        let fake = fake_board_herdr(&root, r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+        let herdr = HerdrEnvGuard::set(&fake);
+        source.set_frame_clock(Instant::now());
+        FrameCacheFixture {
+            _root: root,
+            _herdr: herdr,
+            source,
+            fake,
+            alpha,
+            beta,
+            gamma,
+            alpha_task: alpha_task.to_string(),
+        }
+    }
+
+    fn poll_board(fixture: &FrameCacheFixture) -> BoardView {
+        fixture
+            .source
+            .snapshot_with(&BoardScope::All, fixture.fake.to_str().unwrap())
+            .unwrap()
+            .1
+    }
+
+    fn fleet_projects(view: &BoardView) -> &[ProjectSnapshot] {
+        match view {
+            BoardView::Fleet(snapshot) => snapshot.projects.as_slice(),
+            BoardView::Project(snapshot) => std::slice::from_ref(&snapshot.project),
+            BoardView::Message(_) => &[],
+        }
+    }
+
+    fn fleet_health_of(view: &BoardView) -> &FleetHealth {
+        match view {
+            BoardView::Fleet(snapshot) => &snapshot.fleet_health,
+            BoardView::Project(snapshot) => &snapshot.fleet_health,
+            BoardView::Message(_) => panic!("message view has no fleet health"),
+        }
+    }
+
+    /// (i) First poll: 1 load per project.
+    #[test]
+    fn frame_cache_first_poll_loads_each_project_log_once() {
+        let fixture = frame_cache_fixture("frame-cache-i");
+        reset_log_load_count();
+        let view = poll_board(&fixture);
+        assert_eq!(log_load_count(), 3, "one LogSnapshot::read per project");
+        assert_eq!(fleet_projects(&view).len(), 3);
+    }
+
+    /// (ii) An unchanged second poll: 0 loads.
+    #[test]
+    fn frame_cache_unchanged_poll_loads_nothing() {
+        let fixture = frame_cache_fixture("frame-cache-ii");
+        let _ = poll_board(&fixture);
+        reset_log_load_count();
+        let _ = poll_board(&fixture);
+        assert_eq!(log_load_count(), 0);
+    }
+
+    /// (iii) After a `ProjectLog::append` adds a dispatch to one project:
+    /// that project loads 1, the others 0, and the new task shows.
+    #[test]
+    fn frame_cache_append_reloads_only_the_changed_project_and_shows_the_task() {
+        let fixture = frame_cache_fixture("frame-cache-iii");
+        let _ = poll_board(&fixture);
+        reset_log_load_count();
+        let new_id = "20261211-builder-cccccc";
+        mv_state::log::ProjectLog::new(&fixture.gamma)
+            .append(&format!(
+                "2026-12-11T00:00:00+00:00\tevent=dispatch\ttask={new_id}\trole=builder\taccount=seat-a"
+            ))
+            .unwrap();
+        let view = poll_board(&fixture);
+        assert_eq!(log_load_count(), 1, "only the appended project reloads");
+        let seen: Vec<&str> = fleet_projects(&view)
+            .iter()
+            .flat_map(|project| project.tasks.iter().map(|task| task.task_id.as_str()))
+            .collect();
+        assert!(
+            seen.contains(&new_id),
+            "new dispatch must appear in the view, got {seen:?}"
+        );
+    }
+
+    /// (iv) Writing a status file with no log change: the task card changes
+    /// on the next poll.
+    #[test]
+    fn frame_cache_status_file_change_without_log_write_updates_the_card() {
+        let fixture = frame_cache_fixture("frame-cache-iv");
+        let view1 = poll_board(&fixture);
+        let before = fleet_projects(&view1)
+            .iter()
+            .find(|project| project.name == "alpha")
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|task| task.task_id == fixture.alpha_task)
+            .cloned()
+            .unwrap();
+        assert_eq!(before.live_status, Some(LiveAgentStatus::Awaiting));
+        std::fs::write(
+            fixture
+                .alpha
+                .join(".multiverse/tasks")
+                .join(&fixture.alpha_task)
+                .join("status"),
+            "done",
+        )
+        .unwrap();
+        reset_log_load_count();
+        let view2 = poll_board(&fixture);
+        assert_eq!(log_load_count(), 0);
+        let after = fleet_projects(&view2)
+            .iter()
+            .find(|project| project.name == "alpha")
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|task| task.task_id == fixture.alpha_task)
+            .cloned()
+            .unwrap();
+        assert_eq!(after.live_status, Some(LiveAgentStatus::Unrecorded));
+        assert_ne!(before.state_note, after.state_note);
+    }
+
+    /// (v) Advancing the injected clock past the tick: every entry reloads.
+    #[test]
+    fn frame_cache_advancing_the_clock_past_the_tick_reloads_every_entry() {
+        let fixture = frame_cache_fixture("frame-cache-v");
+        let _ = poll_board(&fixture);
+        reset_log_load_count();
+        fixture.source.advance_frame_clock(Duration::from_secs(301));
+        let _ = poll_board(&fixture);
+        assert_eq!(log_load_count(), 3);
+    }
+
+    /// (vi) An open ask with a damaged close record still shows as owed.
+    #[test]
+    fn frame_cache_damaged_close_leaves_the_ask_owed() {
+        let fixture = frame_cache_fixture("frame-cache-vi");
+        let ask = mv_state::log::encode_versioned(
+            "2026-12-11T00:00:00+00:00",
+            1,
+            "message",
+            &[
+                ("id", "ask-1"),
+                ("from", "alpha"),
+                ("to", "beta"),
+                ("body", "\"please look\""),
+                ("ask", "1"),
+            ],
+        )
+        .unwrap();
+        let damaged = mv_state::log::encode_versioned(
+            "2026-12-11T00:00:01+00:00",
+            2,
+            "close",
+            &[("re", "notanumber"), ("reason", "\"x\"")],
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.beta.join(".multiverse/routing.log"),
+            format!("{ask}\n{damaged}\n"),
+        )
+        .unwrap();
+        let view = poll_board(&fixture);
+        let owed = &fleet_health_of(&view).owed_replies;
+        assert!(
+            owed.iter()
+                .any(|reply| reply.project == "beta" && reply.sender == "alpha" && reply.seq == 1),
+            "damaged close must keep the ask owed, got {owed:?}"
+        );
     }
 }

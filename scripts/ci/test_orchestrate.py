@@ -216,7 +216,10 @@ class _OrchFixtureBase(unittest.TestCase):
             "match = re.search(r\"MV_ORCH_ROLE='([^']+)'\", remote)\n"
             "role = match.group(1) if match else ''\n"
             "match = re.search(r\"MV_ORCH_COMMIT='([^']+)'\", remote)\n"
-            "commit = match.group(1) if match else os.environ.get('MV_ORCH_COMMIT', '')\n"
+            "if not match:\n"
+            "    sys.stderr.write('fake-ssh: MV_ORCH_COMMIT missing from remote command\\n')\n"
+            "    sys.exit(2)\n"
+            "commit = match.group(1)\n"
             "if os.environ.get('MV_ORCH_TEST_MISSING_ROLE') == role:\n"
             "    sys.stderr.write(f'fake-ssh: simulated failure for {role}\\n')\n"
             "    sys.exit(1)\n"
@@ -412,6 +415,7 @@ class CoordinatorTests(_OrchFixtureBase):
         hosts = {inv[inv.index("--") + 1] for inv in invocations}
         self.assertEqual(hosts, {"orch-mac", "orch-linux"})
         for inv in invocations:
+            self.assertIn("-n", inv)
             self.assertIn("BatchMode=yes", inv)
             self.assertIn("ClearAllForwardings=yes", inv)
             self.assertNotIn("-i", inv)
@@ -651,6 +655,40 @@ class CoordinatorTests(_OrchFixtureBase):
         hosts = {inv[inv.index("--") + 1] for inv in self.ssh_invocations()}
         self.assertEqual(hosts, {"orch-mac", "orch-linux"})
 
+    def test_coordinator_remote_command_carries_commit(self):
+        result = self.run_orch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocations = self.ssh_invocations()
+        self.assertEqual(len(invocations), 2)
+        for inv in invocations:
+            remote = inv[-1]
+            self.assertIn("MV_ORCH_COMMIT=", remote)
+            self.assertIn(f"MV_ORCH_COMMIT='{COMMIT}'", remote)
+
+    def test_ssh_passes_n_to_protect_stdin(self):
+        result = self.run_orch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocations = self.ssh_invocations()
+        self.assertEqual(len(invocations), 2)
+        for inv in invocations:
+            self.assertIn("-n", inv)
+
+    def test_coordinator_normalizes_local_short_sha(self):
+        head = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "HEAD"],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        short = head[:12]
+        result = self.run_orch(extra={"MV_ORCH_COMMIT": short})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for inv in self.ssh_invocations():
+            remote = inv[-1]
+            self.assertIn(f"MV_ORCH_COMMIT='{head}'", remote)
+        aggregate = json.loads(self.aggregate_path().read_text())
+        self.assertEqual(aggregate["commit"], head)
+
 
 class RemoteRoleTests(unittest.TestCase):
     """--remote with cargo/python3/build.sh shims, no real toolchain."""
@@ -791,7 +829,7 @@ class RemoteRoleTests(unittest.TestCase):
         )
         python3.chmod(0o755)
 
-    def run_remote(self, role, extra=None):
+    def run_remote(self, role, extra=None, unset=()):
         if self.check_log_path.exists():
             self.check_log_path.unlink()
         if self.env_log_path.exists():
@@ -801,6 +839,8 @@ class RemoteRoleTests(unittest.TestCase):
         env["MV_ORCH_ROLE"] = role
         if extra:
             env.update(extra)
+        for var in unset:
+            env.pop(var, None)
         return subprocess.run(
             ["sh", str(self.repo / "scripts/ci/orchestrate.sh"), "--remote"],
             cwd=str(self.repo),
@@ -900,10 +940,52 @@ class RemoteRoleTests(unittest.TestCase):
                 self.assertIn("private-names stdout noise", result.stderr)
 
     def test_remote_commit_mismatch_refused(self):
-        wrong = "f" * 40 if not self.repo_commit.startswith("f") else "0" * 40
-        result = self.run_remote("mac-runner", extra={"MV_ORCH_COMMIT": wrong})
+        (self.repo / "other.txt").write_text("other\n")
+        self._git("add", "other.txt")
+        self._git("commit", "-q", "-m", "other")
+        result = self.run_remote("mac-runner", extra={"MV_ORCH_COMMIT": self.repo_commit})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("does not match", result.stderr)
+        self.assertEqual(self.check_log(), [])
+
+    def test_remote_reports_own_head_when_commit_unset(self):
+        result = self.run_remote("mac-runner", unset=("MV_ORCH_COMMIT",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        head = self._git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(payload["commit"], head)
+        self.assertEqual(payload["commit"], self.repo_commit)
+
+    def test_remote_short_sha_of_head_passes(self):
+        short = self.repo_commit[:12]
+        result = self.run_remote("mac-runner", extra={"MV_ORCH_COMMIT": short})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["commit"], self.repo_commit)
+
+    def test_remote_tag_pointing_at_head_passes(self):
+        self._git("tag", "orch-head")
+        result = self.run_remote("mac-runner", extra={"MV_ORCH_COMMIT": "orch-head"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["commit"], self.repo_commit)
+
+    def test_remote_short_sha_of_other_commit_refused(self):
+        (self.repo / "other.txt").write_text("other\n")
+        self._git("add", "other.txt")
+        self._git("commit", "-q", "-m", "other")
+        other = self._git("rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(other, self.repo_commit)
+        short = self.repo_commit[:12]
+        result = self.run_remote("mac-runner", extra={"MV_ORCH_COMMIT": short})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not match", result.stderr)
+        self.assertEqual(self.check_log(), [])
+
+    def test_remote_unresolvable_commit_refused(self):
+        result = self.run_remote("mac-runner", extra={"MV_ORCH_COMMIT": "not-a-commit"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not resolve", result.stderr)
         self.assertEqual(self.check_log(), [])
 
     def test_remote_dirty_tree_refused(self):

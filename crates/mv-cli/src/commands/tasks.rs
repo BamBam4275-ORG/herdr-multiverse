@@ -137,6 +137,8 @@ impl TaskEvents {
 /// few lines of fold logic here costs less than reshaping either shape
 /// to fit the other.
 fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>) {
+    #[cfg(test)]
+    GATHER_TASK_EVENTS_COUNT.with(|count| count.set(count.get() + 1));
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let Ok(log_path) = mv_state::log::routing_log_path_for_root(root) else {
@@ -208,6 +210,14 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
         }
     }
     (by_task, order)
+}
+
+#[cfg(test)]
+thread_local! {
+    static GATHER_TASK_EVENTS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AGY_BUSY_FOLD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_LIST_STATES: std::cell::RefCell<Vec<(String, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A raw `routing.log` `role=` value, translated to its current display
@@ -1044,7 +1054,8 @@ fn build_rows(
     root: &Path,
     args: &ArgMatches,
     live: Option<&[LiveAgentStatus]>,
-    outcome_lines: Option<&HashMap<String, Option<usize>>>,
+    task_events: &HashMap<String, TaskEvents>,
+    entries: &[String],
 ) -> (Vec<Row>, usize) {
     let only_task = args.get_one::<String>("task").map(String::as_str);
 
@@ -1062,19 +1073,12 @@ fn build_rows(
     // Listed in the order each task id was first seen in the log — its
     // own dispatch order — not alphabetically, matching `cmd_tasks`
     // (card `20261102-b-a5782d`: an alphabetical sort here used to
-    // reorder every listing relative to Python's).
-    let (mut task_events, entries) = gather_task_events(root);
-    if let Some(outcome_lines) = outcome_lines {
-        for (id, events) in &mut task_events {
-            if let Some(line) = outcome_lines.get(id) {
-                events.result_line = *line;
-            }
-        }
-    }
+    // reorder every listing relative to Python's). The caller gathers
+    // once after any pre-list write and passes that snapshot in.
 
     let mut rows = Vec::new();
     let mut needs_look = 0usize;
-    for task_id in &entries {
+    for task_id in entries {
         if let Some(only) = only_task {
             if task_id != only {
                 continue;
@@ -1088,7 +1092,7 @@ fn build_rows(
                     .strip_prefix("multiverse/")
                     .unwrap_or(task_id.as_str())
             })
-            .unwrap_or(task_id);
+            .unwrap_or(task_id.as_str());
         let since = events.and_then(|e| e.started_at.or(e.dispatched_at));
         let (file_status, unrecognized_status) = match read_writer_status_verbose(
             root,
@@ -1194,18 +1198,22 @@ fn build_rows(
 /// note `build_rows` already wrote.
 fn apply_agy_busy_overrides(
     rows: &mut [Row],
-    root: &Path,
     live: Option<&[LiveAgentStatus]>,
     config: Option<&mv_config::load::Config>,
     agents: &mut impl AgentPanes,
+    events: &HashMap<String, TaskEvents>,
 ) {
+    if !rows.iter().any(|row| row.state == "stalled") {
+        return;
+    }
+    #[cfg(test)]
+    AGY_BUSY_FOLD_COUNT.with(|count| count.set(count.get() + 1));
     let Some(config) = config else {
         return;
     };
     let Some(live) = live else {
         return;
     };
-    let (events, _) = gather_task_events(root);
     for row in rows.iter_mut() {
         if row.state != "stalled" {
             continue;
@@ -1336,15 +1344,36 @@ fn list(
         None
     };
 
-    let merged_backlog = if !read_only && !no_reconcile {
-        let tasks = mv_state::tasks::sweep_tasks(root);
-        mv_state::tasks::close_merged_backlog_links(root, &tasks, true)
+    let mut sweep_tasks = if !read_only && !no_reconcile {
+        Some(mv_state::tasks::sweep_tasks(root))
+    } else {
+        None
+    };
+    let merged_backlog = if let Some(tasks) = sweep_tasks.as_ref() {
+        mv_state::tasks::close_merged_backlog_links(root, tasks, true)
     } else {
         Vec::new()
     };
 
-    let (mut rows, needs_look) = build_rows(root, args, live.as_deref(), outcome_lines.as_ref());
-    apply_agy_busy_overrides(&mut rows, root, live.as_deref(), config, agents);
+    let (mut events, order) = gather_task_events(root);
+    if let Some(outcome_lines) = outcome_lines.as_ref() {
+        for (id, task_events) in &mut events {
+            if let Some(line) = outcome_lines.get(id) {
+                task_events.result_line = *line;
+            }
+        }
+    }
+    let (mut rows, needs_look) = build_rows(root, args, live.as_deref(), &events, &order);
+    if rows.iter().any(|row| row.state == "stalled") {
+        apply_agy_busy_overrides(&mut rows, live.as_deref(), config, agents, &events);
+    }
+    #[cfg(test)]
+    LAST_LIST_STATES.with(|slot| {
+        *slot.borrow_mut() = rows
+            .iter()
+            .map(|row| (row.task_id.clone(), row.state))
+            .collect();
+    });
     // Python `cmd_tasks` (`cli.py:7368-7381`) is silent when a project has
     // no dispatched tasks *and* no open backlog — it never prints
     // "no tasks found". Open backlog is a section of this listing, not a
@@ -1369,14 +1398,17 @@ fn list(
             if let Some(note) = note {
                 println!("{note}");
             }
-            probe_blocking_prompt(root, row, args, agents, config, live.as_deref());
+            probe_blocking_prompt(root, row, args, agents, config, live.as_deref(), &events);
         }
     }
     if explicit_reconcile {
         if !read_only {
             reconcile_and_report(
                 root,
-                project_name,
+                ReconcileSweep {
+                    project_name,
+                    tasks: sweep_tasks.as_deref_mut(),
+                },
                 &rows,
                 args,
                 agents,
@@ -1751,9 +1783,17 @@ fn redeliver_trust_dialogs_and_report(
     }
 }
 
+/// `--reconcile`'s extra inputs: the listing's project label (orphan
+/// report) and the merged-backlog `sweep_tasks` snapshot when `list`
+/// already loaded one.
+struct ReconcileSweep<'a> {
+    project_name: Option<&'a str>,
+    tasks: Option<&'a mut [mv_state::tasks::SweepTask]>,
+}
+
 fn reconcile_and_report(
     root: &Path,
-    project_name: Option<&str>,
+    sweep: ReconcileSweep<'_>,
     rows: &[Row],
     args: &ArgMatches,
     agents: &mut impl AgentPanes,
@@ -1777,26 +1817,34 @@ fn reconcile_and_report(
     }
     let (lease_minutes, overrides) = lease_settings(config);
     let mut observed = ObservedAgents::new(agents, live);
-    let outcome = mv_state::tasks::reconcile_project(
-        root,
-        ReconcileRequest {
-            only_task,
-            close_panes: true,
-            expire_stale: false,
-            lease_minutes,
-            lease_overrides: &overrides,
-            now: mv_core::time::now_utc(),
-            require_live: false,
-        },
-        &mut observed,
-    );
-    if !outcome.recorded.is_empty() {
-        println!(
-            "  recorded {} outcome(s) that were finished but unlogged",
-            outcome.recorded.len()
-        );
-    }
-    report_orphan_panes(root, project_name, config, live);
+    let req = ReconcileRequest {
+        only_task,
+        close_panes: true,
+        expire_stale: false,
+        lease_minutes,
+        lease_overrides: &overrides,
+        now: mv_core::time::now_utc(),
+        require_live: false,
+    };
+    let print_recorded = |outcome: &mv_state::tasks::ReconcileOutcome| {
+        if !outcome.recorded.is_empty() {
+            println!(
+                "  recorded {} outcome(s) that were finished but unlogged",
+                outcome.recorded.len()
+            );
+        }
+    };
+    let current_panes = if let Some(tasks) = sweep.tasks {
+        let outcome =
+            mv_state::tasks::reconcile_project_with_tasks(root, req, &mut observed, tasks);
+        print_recorded(&outcome);
+        mv_state::tasks::current_pane_agents_from(tasks)
+    } else {
+        let outcome = mv_state::tasks::reconcile_project(root, req, &mut observed);
+        print_recorded(&outcome);
+        mv_state::tasks::current_pane_agents(root)
+    };
+    report_orphan_panes(sweep.project_name, config, live, &current_panes);
 }
 
 /// Current role codes a live agent's dispatch-time name could carry —
@@ -1888,10 +1936,10 @@ fn project_lane_agent_names(
 /// kept reading that pane as "known" forever once any dispatch round had
 /// ever named it (card `20261118-b-c328a3` M1).
 fn report_orphan_panes(
-    root: &Path,
     project_name: Option<&str>,
     config: Option<&mv_config::load::Config>,
     live: Option<&[LiveAgentStatus]>,
+    current_panes: &HashMap<String, HashSet<String>>,
 ) {
     let (Some(project_name), Some(live)) = (project_name, live) else {
         return;
@@ -1900,7 +1948,6 @@ fn report_orphan_panes(
     if lane_names.is_empty() {
         return;
     }
-    let current_panes = mv_state::tasks::current_pane_agents(root);
     let mut orphans: Vec<&LiveAgentStatus> = live
         .iter()
         .filter(|agent| {
@@ -2012,6 +2059,7 @@ fn probe_blocking_prompt(
     agents: &mut impl AgentPanes,
     config: Option<&mv_config::load::Config>,
     live: Option<&[LiveAgentStatus]>,
+    events: &HashMap<String, TaskEvents>,
 ) {
     if !matches!(row.state, "running" | "stalled") {
         return;
@@ -2019,7 +2067,6 @@ fn probe_blocking_prompt(
     let Some(live) = live else {
         return;
     };
-    let (events, _) = gather_task_events(root);
     let Some(events) = events.get(&row.task_id) else {
         return;
     };
@@ -2402,6 +2449,33 @@ mod tests {
             .try_get_matches_from(std::iter::once("multiverse").chain(words.iter().copied()))
             .unwrap();
         m.subcommand_matches("tasks").unwrap().clone()
+    }
+
+    fn listing_rows(
+        root: &Path,
+        args: &ArgMatches,
+        live: Option<&[LiveAgentStatus]>,
+    ) -> (Vec<Row>, usize) {
+        let (events, order) = gather_task_events(root);
+        build_rows(root, args, live, &events, &order)
+    }
+
+    fn reset_listing_counters() {
+        GATHER_TASK_EVENTS_COUNT.with(|count| count.set(0));
+        AGY_BUSY_FOLD_COUNT.with(|count| count.set(0));
+        LAST_LIST_STATES.with(|slot| slot.borrow_mut().clear());
+    }
+
+    fn gather_count() -> usize {
+        GATHER_TASK_EVENTS_COUNT.with(std::cell::Cell::get)
+    }
+
+    fn agy_fold_count() -> usize {
+        AGY_BUSY_FOLD_COUNT.with(std::cell::Cell::get)
+    }
+
+    fn last_list_states() -> Vec<(String, &'static str)> {
+        LAST_LIST_STATES.with(|slot| slot.borrow().clone())
     }
 
     /// Scripted stand-in for [`HerdrAgents`] — same seam `sweep.rs`'s own
@@ -3298,7 +3372,7 @@ mod tests {
         );
 
         let args = matches(&["tasks"]);
-        let (rows, needs_look) = build_rows(&root, &args, Some(&[]), None);
+        let (rows, needs_look) = listing_rows(&root, &args, Some(&[]));
         let ids: Vec<&str> = rows.iter().map(|row| row.task_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -3338,7 +3412,7 @@ mod tests {
         assert_eq!(items[0].title, "fix the thing");
         assert_eq!(items[0].priority, "P2");
         let args = matches(&["tasks"]);
-        let (rows, _) = build_rows(&root, &args, Some(&[]), None);
+        let (rows, _) = listing_rows(&root, &args, Some(&[]));
         assert!(rows.is_empty(), "backlog cards are not dispatched tasks");
     }
 
@@ -3492,7 +3566,7 @@ mod tests {
         // Deliberately no result.md at all.
 
         let before = matches(&["tasks"]);
-        let (_, needs_look_before) = build_rows(&root, &before, Some(&[]), None);
+        let (_, needs_look_before) = listing_rows(&root, &before, Some(&[]));
         assert_eq!(
             needs_look_before, 1,
             "an unrecorded done task with no result.md starts out flagged"
@@ -3510,7 +3584,7 @@ mod tests {
         );
 
         let after = matches(&["tasks"]);
-        let (_, needs_look_after) = build_rows(&root, &after, Some(&[]), None);
+        let (_, needs_look_after) = listing_rows(&root, &after, Some(&[]));
         assert_eq!(
             needs_look_after, 0,
             "once --reconcile has recorded it, the task must no longer need a look"
@@ -4219,7 +4293,7 @@ mod tests {
             "{stamp}\tevent=dispatch\ttask=20250101-fixer-aaaaaa\trole=builder\n{stamp}\tevent=started\ttask=20250101-fixer-aaaaaa\tpane=w1:p1\n"));
         let args = matches(&["tasks"]);
         let live = live_ids(&["w1:p1"]);
-        let (rows, count) = build_rows(&root, &args, Some(&live), None);
+        let (rows, count) = listing_rows(&root, &args, Some(&live));
         assert_eq!(count, 1);
         assert!(rows[0].flagged);
         assert_eq!(rows[0].note.as_deref(), Some("dispatched 2 min ago, still running as '' — and still spending. Nothing here will stop it."));
@@ -4243,7 +4317,7 @@ mod tests {
             name: None,
             status: Some(AgentState::Working),
         }];
-        let (rows, count) = build_rows(&root, &args, Some(&live), None);
+        let (rows, count) = listing_rows(&root, &args, Some(&live));
         assert_eq!(rows[0].state, "running");
         assert_eq!(count, 1);
         assert_eq!(
@@ -4277,7 +4351,7 @@ mod tests {
             name: None,
             status: Some(AgentState::Idle),
         }];
-        let (rows, count) = build_rows(&root, &args, Some(&live), None);
+        let (rows, count) = listing_rows(&root, &args, Some(&live));
         assert_eq!(rows[0].state, "stalled");
         assert_eq!(count, 1);
         assert!(rows[0].flagged);
@@ -4314,7 +4388,7 @@ mod tests {
             name: None,
             status: Some(AgentState::Idle),
         }];
-        let (rows, count) = build_rows(&root, &args, Some(&live), None);
+        let (rows, count) = listing_rows(&root, &args, Some(&live));
         assert_eq!(rows[0].state, "stalled");
         assert_eq!(count, 1);
         assert!(rows[0].flagged);
@@ -4346,7 +4420,7 @@ mod tests {
             name: None,
             status: Some(AgentState::Idle),
         }];
-        let (rows, count) = build_rows(&root, &args, Some(&live), None);
+        let (rows, count) = listing_rows(&root, &args, Some(&live));
         assert_eq!(rows[0].state, "stalled");
         assert_eq!(count, 1);
         assert_eq!(
@@ -4405,7 +4479,8 @@ mod tests {
             name: None,
             status: Some(AgentState::Done),
         }];
-        let (mut rows, _) = build_rows(&root, &args, Some(&live), None);
+        let (events, order) = gather_task_events(&root);
+        let (mut rows, _) = build_rows(&root, &args, Some(&live), &events, &order);
         let toml = format!(
             "[accounts.seat]\nkind = \"antigravity\"\nshort = \"ag\"\nconfig_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = \"/tmp\"\npool = \"antigravity\"\n\
              [projects.x]\npath = \"{}\"\n",
@@ -4415,7 +4490,7 @@ mod tests {
         let mut agents = FakeAgents::new(&["w1:p1"])
             .with_status("w1:p1", AgentState::Done)
             .with_visible("w1:p1", pane_text);
-        apply_agy_busy_overrides(&mut rows, &root, Some(&live), Some(&config), &mut agents);
+        apply_agy_busy_overrides(&mut rows, Some(&live), Some(&config), &mut agents, &events);
         let row = &rows[0];
         (row.state.to_string(), row.note.clone())
     }
@@ -4458,7 +4533,7 @@ mod tests {
              2020-01-01T00:00:00Z\tevent=dispatch\ttask=unfinished\trole=builder\n",
         );
         let args = matches(&["tasks", "--status", "done"]);
-        let (rows, needs_look) = build_rows(&root, &args, Some(&[]), None);
+        let (rows, needs_look) = listing_rows(&root, &args, Some(&[]));
         assert_eq!(
             rows.iter()
                 .map(|row| row.task_id.as_str())
@@ -4476,7 +4551,7 @@ mod tests {
              2020-01-01T00:00:00Z\tevent=result\ttask=task\tstatus=blocked\n";
         write(&log, history);
         let args = matches(&["tasks"]);
-        let (rows, needs_look) = build_rows(&root, &args, Some(&[]), None);
+        let (rows, needs_look) = listing_rows(&root, &args, Some(&[]));
         assert!(rows[0].flagged);
         assert_eq!(needs_look, 1);
         write(
@@ -4485,9 +4560,9 @@ mod tests {
                 "{history}2020-01-01T00:00:00Z\tevent=acknowledged\ttask=task\tacknowledges=2\n"
             ),
         );
-        assert_eq!(build_rows(&root, &args, Some(&[]), None).1, 0);
+        assert_eq!(listing_rows(&root, &args, Some(&[])).1, 0);
         write(&log, &format!("{history}2020-01-01T00:00:00Z\tevent=supersede\ttask=task\tstatus=failed\tsupersedes=2\treason=reviewed\n"));
-        assert_eq!(build_rows(&root, &args, Some(&[]), None).1, 0);
+        assert_eq!(listing_rows(&root, &args, Some(&[])).1, 0);
     }
 
     #[test]
@@ -4502,7 +4577,7 @@ mod tests {
              2026-01-01T00:01:00+00:00\tevent=dispatch\ttask=20260101-fixer-aaaaaa\trole=fixer\n",
         );
         let args = matches(&["tasks"]);
-        let (rows, _needs_look) = build_rows(&root, &args, Some(&[]), None);
+        let (rows, _needs_look) = listing_rows(&root, &args, Some(&[]));
         let ids: Vec<&str> = rows.iter().map(|row| row.task_id.as_str()).collect();
         assert_eq!(ids, vec!["20260101-fixer-zzzzzz", "20260101-fixer-aaaaaa"]);
     }
@@ -4609,6 +4684,20 @@ mod tests {
         assert!(parse_seat_out("SEAT OUT: nosep").is_none());
     }
 
+    fn seed_started(root: &Path, task: &str, pane: &str) {
+        mv_state::log::ProjectLog::new(root)
+            .append(&format!(
+                "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tbranch=\trole=builder\t\
+                 agent=ag-{pane}\taccount=seat"
+            ))
+            .unwrap();
+        mv_state::log::ProjectLog::new(root)
+            .append(&format!(
+                "2026-11-01T00:01:00+00:00\tevent=started\ttask={task}\tpane={pane}"
+            ))
+            .unwrap();
+    }
+
     fn seed_unrecorded_done(root: &Path, task: &str) {
         mv_state::log::ProjectLog::new(root)
             .append(&format!(
@@ -4645,7 +4734,7 @@ mod tests {
         let args = matches(&["tasks", "--no-reconcile"]);
         let mut agents = FakeAgents::new(&[]).fail_next(1);
         assert!(list(&root, None, &args, &mut agents, None).is_ok());
-        let (rows, _) = build_rows(&root, &args, None, None);
+        let (rows, _) = listing_rows(&root, &args, None);
         assert_eq!(rows[0].state, "running");
     }
 
@@ -4669,7 +4758,7 @@ mod tests {
             "done",
         );
         let args = matches(&["tasks", "--no-reconcile"]);
-        let (rows, _) = build_rows(&root, &args, Some(&[]), None);
+        let (rows, _) = listing_rows(&root, &args, Some(&[]));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "unrecorded");
         assert_eq!(rows[0].suffix, "done");
@@ -4700,7 +4789,7 @@ mod tests {
             status: Some(AgentState::Working),
         }];
         let args = matches(&["tasks", "--no-reconcile"]);
-        let (rows, needs_look) = build_rows(&root, &args, Some(&live), None);
+        let (rows, needs_look) = listing_rows(&root, &args, Some(&live));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "garbled");
         assert!(rows[0].flagged);
@@ -5097,6 +5186,87 @@ mod tests {
         assert!(list(&root, None, &args, &mut agents, None).is_ok());
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(!log.contains("state=reconciled"));
+    }
+
+    #[test]
+    fn listing_with_reconcile_gathers_task_events_once() {
+        let root = temp_dir("gather-once-reconcile");
+        for (task, pane) in [
+            ("20261211-builder-run00a", "w1:p1"),
+            ("20261211-builder-run00b", "w1:p2"),
+            ("20261211-builder-run00c", "w1:p3"),
+            ("20261211-builder-run00d", "w1:p4"),
+            ("20261211-builder-run00e", "w1:p5"),
+        ] {
+            seed_started(&root, task, pane);
+        }
+        seed_unrecorded_done(&root, "20261211-builder-unrec1");
+        seed_unrecorded_done(&root, "20261211-builder-unrec2");
+        seed_unrecorded_done(&root, "20261211-builder-unrec3");
+        let mut agents = FakeAgents::new(&["w1:p1", "w1:p2", "w1:p3", "w1:p4", "w1:p5"])
+            .with_status("w1:p1", AgentState::Working)
+            .with_status("w1:p2", AgentState::Working)
+            .with_status("w1:p3", AgentState::Working)
+            .with_status("w1:p4", AgentState::Idle)
+            .with_status("w1:p5", AgentState::Idle);
+        reset_listing_counters();
+        let args = matches(&["tasks", "--reconcile"]);
+        assert!(list(&root, None, &args, &mut agents, None).is_ok());
+        assert_eq!(
+            gather_count(),
+            1,
+            "five running/stalled rows plus three unrecorded under --reconcile must fold once"
+        );
+        let states = last_list_states();
+        assert_eq!(
+            states
+                .iter()
+                .filter(|(_, state)| matches!(*state, "running" | "stalled"))
+                .count(),
+            5
+        );
+        assert_eq!(
+            states
+                .iter()
+                .filter(|(_, state)| *state == "unrecorded")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn listing_skips_the_agy_busy_fold_when_no_row_is_stalled() {
+        let root = temp_dir("agy-fold-skipped");
+        seed_started(&root, "20261211-builder-run00a", "w1:p1");
+        seed_started(&root, "20261211-builder-run00b", "w1:p2");
+        let mut agents = FakeAgents::new(&["w1:p1", "w1:p2"])
+            .with_status("w1:p1", AgentState::Working)
+            .with_status("w1:p2", AgentState::Working);
+        reset_listing_counters();
+        let args = matches(&["tasks", "--no-reconcile"]);
+        assert!(list(&root, None, &args, &mut agents, None).is_ok());
+        assert_eq!(agy_fold_count(), 0);
+        assert!(last_list_states()
+            .iter()
+            .all(|(_, state)| *state == "running"));
+    }
+
+    #[test]
+    fn auto_reconcile_listing_shows_the_task_as_recorded() {
+        let root = temp_dir("auto-reconcile-same-run-recorded");
+        seed_unrecorded_done(&root, "20261101-explorer-aaaaaa");
+        reset_listing_counters();
+        let args = matches(&["tasks"]);
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        assert_eq!(
+            last_list_states(),
+            vec![("20261101-explorer-aaaaaa".into(), "recorded")]
+        );
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains("event=result\ttask=20261101-explorer-aaaaaa"),
+            "auto-reconcile must record before the listing gathers: {log}"
+        );
     }
 
     #[test]

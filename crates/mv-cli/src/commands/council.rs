@@ -1062,7 +1062,7 @@ impl RealEngine {
 /// the same live count `commands::dispatch`'s own admission recheck
 /// (`RealDispatchStore::recheck_admission`) enforces and `workers N/CAP`
 /// prints: one [`super::dispatch::live_agent_statuses`] reading, asked
-/// unconditionally, fed to [`super::dispatch::fleet_open_counts`] and
+/// unconditionally, fed to [`super::dispatch::fleet_capacity_snapshot`] and
 /// [`super::dispatch::live_project_open`] (card `20261210-b-7777ca`). This
 /// runs only from `convene`'s admission closure, under the fleet lock, so
 /// a dry run never reaches it. Card `20261123-b-6a9e97`: it used to take
@@ -1084,13 +1084,12 @@ fn fleet_capacity_inputs(
     project_root: &Path,
 ) -> engine_dispatch::FleetCapacityInputs {
     let live_statuses = super::dispatch::live_agent_statuses();
-    let occupied = super::dispatch::fleet_worker_occupancy(config, live_statuses.as_ref());
-    let (_, other_floor_gaps) =
-        super::dispatch::fleet_open_counts(config, project_name, live_statuses.as_ref());
+    let snapshot =
+        super::dispatch::fleet_capacity_snapshot(config, project_name, live_statuses.as_ref());
     let project = &config.projects[project_name];
     engine_dispatch::FleetCapacityInputs {
         max_concurrent: config.max_concurrent,
-        fleet_open: occupied.total(),
+        fleet_open: snapshot.occupied.total(),
         project_open: super::dispatch::live_project_open(
             project_root,
             config,
@@ -1098,8 +1097,8 @@ fn fleet_capacity_inputs(
         ),
         project_min_slots: project.min_slots,
         project_max_slots: project.max_slots,
-        other_floor_gaps,
-        occupied,
+        other_floor_gaps: snapshot.other_floor_gaps,
+        occupied: snapshot.occupied,
         batch_count: council.councillors.iter().filter(|c| !c.skipped).count() as u32,
     }
 }
@@ -2861,6 +2860,27 @@ mod tests {
         assert_eq!(
             inputs.project_open, 1,
             "a failed live listing must keep counting the stranded task against the project ceiling"
+        );
+    }
+
+    /// Card `20261207-b-245feb` slice C: one [`fleet_capacity_inputs`]
+    /// computation must walk fleet histories once. The occupancy-then-
+    /// `fleet_open_counts` pair this replaced walked them twice.
+    /// `live_project_open` still sweeps this project on its own.
+    #[test]
+    fn fleet_capacity_inputs_reads_fleet_histories_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("here");
+        let config = stranded_worker_config(&root, dir.path());
+        let _guard = HerdrEnvGuard::unreachable();
+
+        crate::commands::dispatch::reset_fleet_histories_reads();
+        let council = one_seat_council();
+        let _inputs = fleet_capacity_inputs(&council, &config, "here", &root);
+        assert_eq!(
+            crate::commands::dispatch::fleet_histories_reads(),
+            1,
+            "one fleet_capacity_inputs call must walk fleet histories once"
         );
     }
 

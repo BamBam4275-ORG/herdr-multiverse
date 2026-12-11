@@ -52,7 +52,7 @@ Equivalent environment:
 - `MV_ORCH_REMOTE_DIR`
 - `MV_ORCH_REMOTE_DIR_MAC_RUNNER` / `_LINUX_BUILD` / `_WINDOWS_BUILD` (optional per-role overrides)
 - `MV_ORCH_RESULT_DIR` (local directory that receives per-role JSON and, on success, `aggregate.json`)
-- `MV_ORCH_COMMIT` (optional; default `git rev-parse HEAD`)
+- `MV_ORCH_COMMIT` (optional; default `git rev-parse HEAD`; short SHAs and tags are normalized to a full SHA when they resolve in the local checkout)
 
 SSH destinations may be `Host` aliases from the operator's ssh config so
 this file need not contain a DNS name. Every role with assigned work must
@@ -62,7 +62,8 @@ in the distinct-host check.
 
 ## Keys and ssh
 
-The coordinator invokes `ssh -o BatchMode=yes -o ClearAllForwardings=yes`.
+The coordinator invokes `ssh -n -o BatchMode=yes -o ClearAllForwardings=yes`.
+`-n` prevents a remote command from consuming the coordinator's stdin.
 It never passes `-i`, never reads a key file, and refuses to start if
 `SSH_PRIVATE_KEY` or `MV_ORCH_SSH_KEY` is set. Identity files belong in
 the operator's ssh config or agent, on the machine that runs the
@@ -90,10 +91,11 @@ sh scripts/ci/orchestrate.sh
 On a role host, `scripts/ci/orchestrate.sh --remote` with `MV_ORCH_ROLE`
 set to `mac-runner`, `linux-build`, or `windows-build` verifies that the
 remote checkout is clean (`git status --porcelain` is empty) and that
-`git rev-parse HEAD` matches `MV_ORCH_COMMIT` when set, runs that role's
-assigned checks and targets with all tool output routed to stderr, and
-prints one JSON object to stdout. The coordinator captures that object as
-`<result-dir>/<role>.json`.
+`git rev-parse HEAD` matches `MV_ORCH_COMMIT` when set (short SHAs and
+tags are resolved to a full commit SHA before compare; an unresolvable
+value is refused), runs that role's assigned checks and targets with all
+tool output routed to stderr, and prints one JSON object to stdout. The
+coordinator captures that object as `<result-dir>/<role>.json`.
 
 A missing host for a role with assigned work, an ssh failure, empty
 stdout, invalid JSON, a schema/role/commit mismatch, a dirty remote

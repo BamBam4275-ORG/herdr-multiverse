@@ -1148,6 +1148,85 @@ fn heavy_slots_report_an_orphaned_slot() {
     assert_eq!(local["holders"], serde_json::json!([]));
 }
 
+/// Compact `serde_json::to_string` of `HeavySlots` as `status --json` emits
+/// it (`status.rs` `encode`: one line, no spaces). Field order is the
+/// `HeavySlots` / `HeavyPool` declaration order; there is no
+/// `skip_serializing_if`. Default `[heavy]` is one local pool of capacity 1.
+///
+/// The live-holder case (`heavy_slots_report_the_live_holder_and_waiters_in_queue_order`)
+/// is skipped: its `since` / `age_s` values move with the clock.
+const HEAVY_SLOTS_IDLE_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":0,"orphaned":false,"external":false,"holders":[],"waiting":[]}]}"#;
+const HEAVY_SLOTS_ORPHANED_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":1,"orphaned":true,"external":false,"holders":[],"waiting":[]}]}"#;
+
+/// Slice `"heavy_slots":{...}` out of compact `status --json` stdout by
+/// counting braces outside strings. Never re-serialize parsed JSON.
+fn heavy_slots_member(stdout: &str) -> &str {
+    const KEY: &str = "\"heavy_slots\":";
+    let start = stdout
+        .find(KEY)
+        .unwrap_or_else(|| panic!("heavy_slots missing: {stdout}"));
+    let after_key = start + KEY.len();
+    let rest = &stdout[after_key..];
+    let ws = rest.bytes().take_while(u8::is_ascii_whitespace).count();
+    assert!(
+        rest.as_bytes().get(ws) == Some(&b'{'),
+        "heavy_slots value is not an object: {stdout}"
+    );
+    let object_at = after_key + ws;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, ch) in stdout[object_at..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &stdout[start..object_at + i + ch.len_utf8()];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced heavy_slots object: {stdout}");
+}
+
+/// Byte-exact pin of `fleet.heavy_slots` as `status --json` prints it:
+/// idle (no `heavy/` directory) with Herdr up or down, and an orphaned
+/// slot whose holders stay empty so the bytes do not move with time.
+#[test]
+fn heavy_slots_json_bytes_match_the_golden() {
+    let fleet = fleet(0);
+    for herdr_down in [false, true] {
+        let (output, _) = fleet.status(herdr_down);
+        assert_eq!(
+            heavy_slots_member(&stdout(&output)),
+            HEAVY_SLOTS_IDLE_JSON,
+            "herdr_down={herdr_down}"
+        );
+    }
+
+    let heavy = fleet.state.join("heavy");
+    fs::create_dir_all(&heavy).unwrap();
+    let _slot = hold_exclusive(&heavy.join("local.slot.lock"));
+    let (output, _) = fleet.status(false);
+    assert_eq!(
+        heavy_slots_member(&stdout(&output)),
+        HEAVY_SLOTS_ORPHANED_JSON
+    );
+}
+
 /// Critic note N2: an outside holder of `[heavy] host_lock` (a manual
 /// `flock` user or another state dir) is reported `external`, never
 /// `orphaned`. A configured `build_host` adds a `remote` pool whose alias

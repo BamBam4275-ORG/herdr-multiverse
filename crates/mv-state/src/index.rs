@@ -1,13 +1,15 @@
 //! Sidecar index over `routing.log`: JSON-lines entries, a
 //! fingerprint, and a rebuild path when the fingerprint mismatches.
-//! Lets selectors (tasks/backlog/updates/versioned) find matching log lines
-//! by scanning the small index instead of the whole log, while always
-//! falling back to a full scan whenever the cache can't be trusted.
+//! `records()` always scans the log bytes; the sidecar is still written
+//! for writers and for [`read_index`] / Python-format compatibility.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 
 use mv_core::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
@@ -138,6 +140,132 @@ impl IndexedRecord {
     }
 }
 
+/// Identity of an opened routing log, taken with `fstat` on the file
+/// descriptor before the bytes are read. A later poll can reuse a cached
+/// fold only when this key still matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileKey {
+    /// Device id of the file, from `fstat` on the opened descriptor.
+    pub dev: u64,
+    /// Inode number of the file, from `fstat` on the opened descriptor.
+    pub ino: u64,
+    /// Size in bytes reported by that `fstat`.
+    pub len: u64,
+    /// Modification time as nanoseconds from the Unix epoch.
+    pub mtime_ns: i128,
+    /// Status-change time as nanoseconds from the Unix epoch.
+    pub ctime_ns: i128,
+}
+
+impl FileKey {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        }
+    }
+}
+
+/// Bytes of a routing log plus the [`FileKey`] that identifies them, or
+/// `None` for the key when a concurrent write made the read length disagree
+/// with the pre-read `fstat` so the key must not be stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogSnapshot {
+    /// Pre-read identity of the file, or `None` when the bytes must not be
+    /// keyed (missing file, or `bytes.len()` disagreed with the `fstat`).
+    pub key: Option<FileKey>,
+    /// The bytes actually read from the opened descriptor.
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+type StatReadHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_STAT_AND_READ: RefCell<Option<StatReadHook>> =
+        const { RefCell::new(None) };
+    static SIDECAR_ACCESSES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_sidecar_access() {
+    SIDECAR_ACCESSES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn set_between_stat_and_read(hook: impl FnOnce(&Path) + 'static) {
+    BETWEEN_STAT_AND_READ.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn sidecar_accesses() -> usize {
+    SIDECAR_ACCESSES.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn reset_sidecar_accesses() {
+    SIDECAR_ACCESSES.with(|count| count.set(0));
+}
+
+impl LogSnapshot {
+    /// Open `path`, `fstat` the descriptor, then read. A missing file is an
+    /// empty snapshot with no key. After `read_to_end`, if `bytes.len()`
+    /// disagrees with the pre-read size, the bytes are kept and the key is
+    /// dropped so a cache cannot claim a newer log than it holds.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    key: None,
+                    bytes: Vec::new(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let key = FileKey::from_metadata(&file.metadata()?);
+        #[cfg(test)]
+        if let Some(hook) = BETWEEN_STAT_AND_READ.with(|slot| slot.borrow_mut().take()) {
+            hook(path);
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let key = if bytes.len() as u64 == key.len {
+            Some(key)
+        } else {
+            None
+        };
+        Ok(Self { key, bytes })
+    }
+
+    /// Select records from the already-read bytes. Always a full scan;
+    /// never consults the sidecar index.
+    pub fn records(&self, selector: Selector) -> Vec<IndexedRecord> {
+        records_from_bytes(&self.bytes, selector)
+    }
+}
+
+fn records_from_bytes(bytes: &[u8], selector: Selector) -> Vec<IndexedRecord> {
+    scan(bytes)
+        .into_iter()
+        .filter(|entry| selector.matches(entry))
+        .map(|entry| {
+            let start = entry.offset as usize;
+            let end = start + entry.length as usize;
+            IndexedRecord {
+                entry,
+                bytes: bytes[start..end].to_vec(),
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Fingerprint {
     dev: u64,
@@ -231,6 +359,8 @@ struct IndexStat {
 
 impl IndexStat {
     fn read(log_path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        note_sidecar_access();
         let meta = fs::metadata(index_path(log_path))?;
         Ok(Self {
             len: meta.len(),
@@ -338,6 +468,8 @@ fn trusted_entries(log_path: &Path, snapshot: &Snapshot) -> Option<Vec<IndexEntr
     {
         return None;
     }
+    #[cfg(test)]
+    note_sidecar_access();
     let entries = decode(&fs::read(index_path(log_path)).ok()?)?;
     (entries == scan(&snapshot.bytes)).then_some(entries)
 }
@@ -400,27 +532,11 @@ pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
     Ok((candidate == fingerprint).then_some(fingerprint.high_water_seq))
 }
 
-/// Read-only: absent/corrupt/stale caches are a full-scan fallback. Rendering
-/// can call this without creating any files in the project.
+/// Read-only: always a full scan of the log bytes. A missing log is an
+/// empty vec. Rendering can call this without creating any files in the
+/// project. The sidecar index is not consulted; see [`read_index`].
 pub fn records(log_path: &Path, selector: Selector) -> io::Result<Vec<IndexedRecord>> {
-    let snapshot = match Snapshot::read(log_path) {
-        Ok(snapshot) => snapshot,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let entries = trusted_entries(log_path, &snapshot).unwrap_or_else(|| scan(&snapshot.bytes));
-    Ok(entries
-        .into_iter()
-        .filter(|entry| selector.matches(entry))
-        .map(|entry| {
-            let start = entry.offset as usize;
-            let end = start + entry.length as usize;
-            IndexedRecord {
-                entry,
-                bytes: snapshot.bytes[start..end].to_vec(),
-            }
-        })
-        .collect())
+    Ok(LogSnapshot::read(log_path)?.records(selector))
 }
 
 /// Returns None for an untrusted sidecar; log I/O failures remain errors.
@@ -601,6 +717,7 @@ mod tests {
         tests::{TempProject, WHEN},
     };
     use std::fs::OpenOptions;
+    use std::io::Write;
 
     #[test]
     fn fingerprint_sha1_matches_python_hashlib_vectors() {
@@ -883,5 +1000,162 @@ mod tests {
         assert!(records(log.path(), Selector::Versioned).unwrap()[0]
             .parse()
             .is_err());
+    }
+
+    const SELECTORS: [Selector; 5] = [
+        Selector::All,
+        Selector::Tasks,
+        Selector::Backlog,
+        Selector::Updates,
+        Selector::Versioned,
+    ];
+
+    fn assert_records_match_snapshot(path: &Path) {
+        let snapshot = LogSnapshot::read(path).unwrap();
+        for selector in SELECTORS {
+            assert_eq!(
+                records(path, selector).unwrap(),
+                snapshot.records(selector),
+                "{selector:?} at {}",
+                path.display()
+            );
+        }
+    }
+
+    fn collect_routing_log_strings(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key.ends_with("routing.log") {
+                        if let Some(text) = child.as_str() {
+                            out.push(text.as_bytes().to_vec());
+                        }
+                    }
+                    collect_routing_log_strings(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    collect_routing_log_strings(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn records_matches_log_snapshot_on_scenario_damaged_and_invalid_utf8_logs() {
+        let project = TempProject::new();
+        let mut logs: Vec<Vec<u8>> = Vec::new();
+        let scenarios = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/scenarios");
+        for entry in fs::read_dir(&scenarios).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            collect_routing_log_strings(&parsed, &mut logs);
+        }
+        assert!(
+            !logs.is_empty(),
+            "expected routing.log fixtures under conformance/scenarios"
+        );
+
+        let damaged = encode_versioned(WHEN, 7, "message", &[("body", "\"hello\"")])
+            .unwrap()
+            .replace("hello", "jello");
+        logs.push(format!("{damaged}\n").into_bytes());
+        logs.push(b"legacy\tevent=dispatch\ttask=\xff\nunterminated".to_vec());
+
+        for (index, bytes) in logs.iter().enumerate() {
+            let path = project.0.join(format!("fixture-{index}.log"));
+            fs::write(&path, bytes).unwrap();
+            assert_records_match_snapshot(&path);
+        }
+    }
+
+    #[test]
+    fn file_key_changes_on_append() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        fs::write(log.path(), b"line1\n").unwrap();
+        let first = LogSnapshot::read(log.path()).unwrap();
+        let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
+        file.write_all(b"line2\n").unwrap();
+        drop(file);
+        let second = LogSnapshot::read(log.path()).unwrap();
+        assert!(first.key.is_some());
+        assert!(second.key.is_some());
+        assert_ne!(first.key, second.key);
+    }
+
+    #[test]
+    fn file_key_changes_on_rename_replace() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        fs::write(log.path(), b"same-bytes\n").unwrap();
+        let first = LogSnapshot::read(log.path()).unwrap();
+        let replacement = project.0.join("replacement");
+        fs::write(&replacement, b"same-bytes\n").unwrap();
+        fs::rename(&replacement, log.path()).unwrap();
+        let second = LogSnapshot::read(log.path()).unwrap();
+        assert!(first.key.is_some());
+        assert!(second.key.is_some());
+        assert_ne!(
+            first.key, second.key,
+            "replacement by rename must change inode identity"
+        );
+    }
+
+    #[test]
+    fn file_key_is_not_stored_when_the_log_grows_between_stat_and_read() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        fs::write(log.path(), b"line1\n").unwrap();
+        set_between_stat_and_read(|path| {
+            let mut file = OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(b"line2\n").unwrap();
+        });
+        let snapshot = LogSnapshot::read(log.path()).unwrap();
+        assert_eq!(snapshot.bytes, b"line1\nline2\n");
+        assert_eq!(
+            snapshot.key, None,
+            "a key that claims a newer log than the held bytes must not be stored"
+        );
+    }
+
+    #[test]
+    fn records_does_not_open_the_sidecar_index() {
+        let project = TempProject::new();
+        let log = project.log();
+        log.append_versioned(WHEN, "update", &[("task", "20261102-fixer-aaaaaa")])
+            .unwrap();
+        let expected = records(log.path(), Selector::All).unwrap();
+        assert!(!expected.is_empty());
+
+        reset_sidecar_accesses();
+        fs::remove_file(index_path(log.path())).unwrap();
+        assert_eq!(records(log.path(), Selector::All).unwrap(), expected);
+        assert_eq!(sidecar_accesses(), 0);
+
+        rebuild(log.path()).unwrap();
+        fs::write(index_path(log.path()), b"not json\n").unwrap();
+        reset_sidecar_accesses();
+        assert_eq!(records(log.path(), Selector::All).unwrap(), expected);
+        assert_eq!(sidecar_accesses(), 0);
+
+        reset_sidecar_accesses();
+        assert!(
+            read_index(log.path()).unwrap().is_none(),
+            "read_index must still consult a corrupt sidecar"
+        );
+        assert!(
+            sidecar_accesses() > 0,
+            "read_index must keep opening the sidecar"
+        );
     }
 }

@@ -745,6 +745,14 @@ pub fn nudge_idle_lanes_to_finish(
         if stuck_pane_re().is_match(&text) {
             continue;
         }
+        // A pane whose footer still shows a running background shell or
+        // task is waiting on its own job (card `20261211-b-1be5d0`). Herdr
+        // reports it ready-for-input the same as a finished lane; skip
+        // before the dry-run push and the one-shot claim so a later sweep
+        // can still finish-nudge once the job ends.
+        if crate::dispatch::pane_busy_with_background_work(&account.kind, &text) {
+            continue;
+        }
         if !apply {
             results.push(FinishNudge {
                 task_id: task.task_id.clone(),
@@ -1148,7 +1156,16 @@ pub fn cap_long_running_lanes(
             });
             continue;
         }
-        if safe_pane_text(herdr, task, pane, &account.kind).is_none() {
+        let Some(text) = safe_pane_text(herdr, task, pane, &account.kind) else {
+            continue;
+        };
+        // A runtime cap is a deliberate limit, so it MAY still fire on a
+        // busy pane. Telling a lane to wrap up mid-suite causes the same
+        // harm as a finish nudge, though, and this path has no existing
+        // "past the cap by a large margin" notion — skip while the pane
+        // is busy with background work and let the next sweep retry once
+        // the shell finishes.
+        if crate::dispatch::pane_busy_with_background_work(&account.kind, &text) {
             continue;
         }
         if !apply {
@@ -5031,6 +5048,144 @@ mod tests {
             "t1",
             &BTreeSet::new()
         ));
+    }
+
+    /// Card `20261211-b-1be5d0`: Herdr reports a lane waiting on its own
+    /// background shell ready-for-input, the same as a finished one. The
+    /// finish nudge must skip it before the dry-run push and the one-shot
+    /// claim, so a later sweep can still nudge once the shell ends.
+    #[test]
+    fn a_claude_lane_waiting_on_its_own_shell_is_never_finish_nudged() {
+        let root = temp_project();
+        let config = config_with_claude_account("");
+        let (t, live) = idle_claude_lane();
+        let mut herdr = FakeHerdr {
+            pane_text: SHELL_STILL_RUNNING_IDLE,
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        for apply in [false, true] {
+            let results = nudge_idle_lanes_to_finish(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                apply,
+                now,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            );
+            assert!(results.is_empty(), "apply={apply}");
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!mv_state::nudge_memory::finish_nudge_already_sent(
+            &root,
+            "t1",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn a_claude_lane_with_a_plain_idle_pane_still_gets_the_finish_nudge() {
+        let root = temp_project();
+        let config = config_with_claude_account("");
+        let (t, live) = idle_claude_lane();
+        let mut herdr = FakeHerdr {
+            pane_text: BACKGROUND_COMPLETED_IDLE,
+            prompts: Vec::new(),
+        };
+        let results = nudge_idle_lanes_to_finish(
+            &root,
+            std::slice::from_ref(&t),
+            &live,
+            &config,
+            true,
+            mv_core::time::now_utc(),
+            &[],
+            &mut FakeAgents { live: live.clone() },
+            &mut herdr,
+        );
+        assert_eq!(results.len(), 1);
+        assert!(results[0].sent);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
+        );
+    }
+
+    /// Card `20261211-b-1be5d0`: skip the runtime-cap wrap-up while the
+    /// pane is busy with background work; there is no existing "past the
+    /// cap by a large margin" notion, so the next sweep retries once the
+    /// shell finishes.
+    #[test]
+    fn a_claude_lane_waiting_on_its_own_shell_is_never_runtime_capped() {
+        let root = temp_project();
+        let config = config_with_claude_account("max_runtime_minutes = 60");
+        let t = task("t1", "claude-main", "w1:p1", 90);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: SHELL_STILL_RUNNING_IDLE,
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        for apply in [false, true] {
+            let results = cap_long_running_lanes(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                apply,
+                now,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            );
+            assert!(results.is_empty(), "apply={apply}");
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!mv_state::nudge_memory::runtime_cap_already_sent(
+            &root,
+            "t1",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn a_claude_lane_past_its_runtime_cap_with_a_plain_idle_pane_still_gets_capped() {
+        let root = temp_project();
+        let config = config_with_claude_account("max_runtime_minutes = 60");
+        let t = task("t1", "claude-main", "w1:p1", 90);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let mut herdr = FakeHerdr {
+            pane_text: BACKGROUND_COMPLETED_IDLE,
+            prompts: Vec::new(),
+        };
+        let results = cap_long_running_lanes(
+            &root,
+            std::slice::from_ref(&t),
+            &live,
+            &config,
+            true,
+            mv_core::time::now_utc(),
+            &[],
+            &mut FakeAgents { live: live.clone() },
+            &mut herdr,
+        );
+        assert_eq!(results.len(), 1);
+        assert!(results[0].sent);
+        assert_eq!(
+            herdr.prompts,
+            vec![nudge_prompt(&root, &t, RUNTIME_CAP_PROMPT)]
+        );
     }
 
     // --- waiting-on-task (card 20261204-b-967102) ---------------------------

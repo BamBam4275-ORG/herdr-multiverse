@@ -609,6 +609,12 @@ fn run_with(
         let lock = add::lock_config(&lock_target)?;
 
         let latest = read_existing(&config_path)?;
+        if !merge && latest.is_some() {
+            return Err(Failure::Config(format!(
+                "{} appeared while onboarding; nothing written. Re-run onboard",
+                config_path.display()
+            )));
+        }
         if !merge_approved
             && latest
                 .as_ref()
@@ -3346,6 +3352,31 @@ write_scope = \"none\"
 codex = \"m\"
 ";
 
+    /// The `[accounts.<name>]` header and its keys, through the next table
+    /// header, with trailing blank lines stripped so a following section
+    /// does not fail a byte-compare.
+    fn account_table_block(text: &str, name: &str) -> String {
+        let header = format!("[accounts.{name}]");
+        let mut block = Vec::new();
+        let mut taking = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                if taking {
+                    break;
+                }
+                taking = trimmed == header;
+            }
+            if taking {
+                block.push(trimmed);
+            }
+        }
+        while block.last().is_some_and(|line| line.is_empty()) {
+            block.pop();
+        }
+        block.join("\n")
+    }
+
     fn spawn_concurrent_add(config: &Path, repo: &Path, name: &str) -> Result<(), String> {
         let add_argv = vec![
             "multiverse".to_owned(),
@@ -3649,6 +3680,97 @@ codex = \"m\"
         );
     }
 
+    /// Card `20261207-b-245feb` (slice F, item 1): the locked re-merge's
+    /// accepting branch. A concurrent writer that inserts an account under
+    /// a selected key matching the confirmed [`SeatPlan`] identically —
+    /// every field, including `interactive` — must not refuse. The table
+    /// stays as that writer left it, `interactive = true` remains once,
+    /// and the rest of onboard's merge still lands.
+    #[test]
+    fn onboard_accepts_concurrent_matching_account_under_selected_key() {
+        let env = Env::new();
+        let config = env.config_path();
+        fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
+        let first_repo = env.dir.path().join("first-repo");
+        git_init(&first_repo);
+
+        let claude_dir = env.dir.path().join("home").join(".claude-personal");
+        let concurrent_config = format!(
+            "{CONCURRENT_SEED_CONFIG}\n\
+[accounts.claude-personal]\n\
+kind = \"claude\"\n\
+config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+config_dir = {:?}\n\
+pool = \"claude:personal\"\n\
+available = true\n\
+command = \"claude-personal\"\n\
+interactive = true\n",
+            claude_dir.display().to_string()
+        );
+        let expected_claude = account_table_block(&concurrent_config, "claude-personal");
+
+        let args = matches(&[
+            "onboard",
+            "--yes",
+            "--config",
+            config.to_str().unwrap(),
+            "--project",
+            first_repo.to_str().unwrap(),
+            "--name",
+            "first-repo",
+        ]);
+        let answers = format!("{}\nn\n", seat_answers(""));
+        let config_for_hook = config.clone();
+        let concurrent_for_hook = concurrent_config.clone();
+        let mut input = HookedInput {
+            inner: io::Cursor::new(answers.into_bytes()),
+            on_first_read: Some(move || {
+                fs::write(&config_for_hook, &concurrent_for_hook).unwrap();
+            }),
+        };
+        let mut out = Vec::new();
+        run_with(&args, &mut out, &mut input, true)
+            .unwrap_or_else(|error| panic!("{error}\n{}", String::from_utf8_lossy(&out)));
+
+        let text = fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            text.matches("[accounts.claude-personal]").count(),
+            1,
+            "matching concurrent account must appear once:\n{text}"
+        );
+        assert_eq!(
+            account_table_block(&text, "claude-personal"),
+            expected_claude,
+            "matching concurrent account table must stay unchanged:\n{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim() == "interactive = true")
+                .count(),
+            1,
+            "interactive must stay set exactly once:\n{text}"
+        );
+        let loaded = load::load_config(&config).unwrap();
+        assert!(loaded.accounts["claude-personal"].interactive, "{text}");
+        assert_eq!(
+            loaded
+                .accounts
+                .values()
+                .filter(|account| account.interactive)
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(loaded.accounts.contains_key("chatgpt-personal"), "{text}");
+        assert!(loaded.accounts.contains_key("grok"), "{text}");
+        assert!(loaded.accounts.contains_key("seat-a"), "{text}");
+        assert_eq!(
+            loaded.projects.get("first-repo").and_then(project_path),
+            Some(fs::canonicalize(&first_repo).unwrap().as_path()),
+            "onboard's own first project must still be registered:\n{text}"
+        );
+    }
+
     /// Card `20261207-b-b4bb97` (critic `20261207-critic-6d67cb`): if a
     /// concurrent writer marks another account `interactive = true` while
     /// onboard selected an interactive (Nexus) seat of its own, the locked
@@ -3689,6 +3811,61 @@ codex = \"m\"
         let message = err.to_string();
         assert!(
             message.contains("accounts.seat-b") && message.contains("accounts.claude-personal"),
+            "unexpected refusal: {message}"
+        );
+        assert!(
+            message.contains("gained a conflicting interactive (Nexus) seat")
+                && message.contains("while onboard was running (onboard selected"),
+            "onboard-only refusal, not the loader's interactive-seat check: {message}"
+        );
+        assert!(
+            backups(env.dir.path()).is_empty(),
+            "refusal must not write a backup"
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            concurrent_config,
+            "refusal must leave the concurrent config untouched"
+        );
+    }
+
+    /// Card `20261207-b-245feb` (slice F, item 3): a fresh onboard (no
+    /// `config.toml` at start) must refuse if another writer creates that
+    /// file before the locked re-read. Merging into the other writer's
+    /// file would skip the shipped example as the merge base, so role
+    /// tables and comments a fresh run writes would never appear.
+    #[test]
+    fn onboard_refuses_when_config_appears_during_fresh_onboard() {
+        let env = Env::new();
+        let config = env.config_path();
+        assert!(!config.exists(), "fresh onboard starts with no config.toml");
+
+        let concurrent_config = "\
+# concurrent writer's file
+max_concurrent = 5
+
+[roles.scout]
+write_scope = \"none\"
+[roles.scout.models]
+claude = \"concurrent-model\"
+";
+
+        let args = matches(&["onboard", "--config", config.to_str().unwrap()]);
+        let answers = format!("{}n\n", seat_answers(""));
+        let config_for_hook = config.clone();
+        let concurrent_for_hook = concurrent_config.to_string();
+        let mut input = HookedInput {
+            inner: io::Cursor::new(answers.into_bytes()),
+            on_first_read: Some(move || {
+                fs::write(&config_for_hook, &concurrent_for_hook).unwrap();
+            }),
+        };
+        let mut out = Vec::new();
+        let err = run_with(&args, &mut out, &mut input, true).unwrap_err();
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        let message = err.to_string();
+        assert!(
+            message.contains("appeared while onboarding") && message.contains("Re-run onboard"),
             "unexpected refusal: {message}"
         );
         assert!(

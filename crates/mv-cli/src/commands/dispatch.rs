@@ -1408,11 +1408,34 @@ pub(super) fn is_nexus_role(role: &str) -> bool {
 /// attempt) keeps the conservative count: an unknown never frees a slot.
 /// A project's own floor gap (`other_floor_gaps`) is unchanged, same as
 /// card `20261115-b-65fe80` left it.
+///
+/// Occupancy and gaps come from one [`fleet_capacity_snapshot`] walk.
 pub(super) fn fleet_open_counts(
     config: &Config,
     current_project: &str,
     live_statuses: Option<&HashMap<String, String>>,
 ) -> (u32, Vec<(String, u32)>) {
+    let snapshot = fleet_capacity_snapshot(config, current_project, live_statuses);
+    (snapshot.occupied.total(), snapshot.other_floor_gaps)
+}
+
+/// Occupancy plus other-project floor gaps from a single fleet-histories
+/// walk. Same totals, gaps, order, and placeholder/own-queue handling as
+/// calling [`fleet_worker_occupancy`] then [`fleet_open_counts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FleetCapacitySnapshot {
+    pub occupied: engine_dispatch::OccupiedList,
+    pub other_floor_gaps: Vec<(String, u32)>,
+}
+
+/// One history walk for a capacity count: occupancy from the same join
+/// [`fleet_worker_occupancy`] uses, and the same other-project floor-gap
+/// loop [`fleet_open_counts`] used to run after a second walk.
+pub(super) fn fleet_capacity_snapshot(
+    config: &Config,
+    current_project: &str,
+    live_statuses: Option<&HashMap<String, String>>,
+) -> FleetCapacitySnapshot {
     let histories = fleet_histories(config);
     let mut other_floor_gaps = Vec::new();
     for (name, project) in &config.projects {
@@ -1433,10 +1456,10 @@ pub(super) fn fleet_open_counts(
             other_floor_gaps.push((name.clone(), gap));
         }
     }
-    (
-        fleet_occupancy(config, &histories, live_statuses).total(),
+    FleetCapacitySnapshot {
+        occupied: fleet_occupancy(config, &histories, live_statuses),
         other_floor_gaps,
-    )
+    }
 }
 
 /// Occupancy behind [`fleet_open_counts`]: sorted brief task ids plus a
@@ -1456,9 +1479,26 @@ fn canonical_project_root(project: &mv_config::load::Project) -> Option<PathBuf>
     std::fs::canonicalize(project.path.value()?).ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FLEET_HISTORIES_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_fleet_histories_reads() {
+    FLEET_HISTORIES_READS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn fleet_histories_reads() -> u32 {
+    FLEET_HISTORIES_READS.with(std::cell::Cell::get)
+}
+
 /// Every resolvable project's task history, once per distinct root — two
 /// config entries naming the same checkout must not count its lanes twice.
 fn fleet_histories(config: &Config) -> Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)> {
+    #[cfg(test)]
+    FLEET_HISTORIES_READS.with(|count| count.set(count.get() + 1));
     let mut histories: Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)> = Vec::new();
     for project in config.projects.values() {
         let Some(root) = canonical_project_root(project) else {
@@ -3556,17 +3596,15 @@ impl RealEngine {
         let round_live = round_listing
             .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         let fleet_capacity = || {
-            let occupied = fleet_worker_occupancy(&config, round_live.as_ref());
-            let (_, other_floor_gaps) =
-                fleet_open_counts(&config, &project_name, round_live.as_ref());
+            let snapshot = fleet_capacity_snapshot(&config, &project_name, round_live.as_ref());
             engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
-                fleet_open: occupied.total(),
+                fleet_open: snapshot.occupied.total(),
                 project_open: live_project_open(&project_root, &config, round_live.as_ref()),
                 project_min_slots: project.min_slots,
                 project_max_slots: project.max_slots,
-                other_floor_gaps,
-                occupied,
+                other_floor_gaps: snapshot.other_floor_gaps,
+                occupied: snapshot.occupied,
                 batch_count: 1,
             }
         };
@@ -6922,13 +6960,12 @@ impl DispatchStore for RealDispatchStore {
             self.role.config_key(),
             now_unix,
         );
-        let occupied = fleet_worker_occupancy(&self.config, live_statuses.as_ref());
-        let (_, other_floor_gaps) =
-            fleet_open_counts(&self.config, &self.project_name, live_statuses.as_ref());
+        let snapshot =
+            fleet_capacity_snapshot(&self.config, &self.project_name, live_statuses.as_ref());
         let project = &self.config.projects[&self.project_name];
         let mut capacity = engine_dispatch::FleetCapacityInputs {
             max_concurrent: self.config.max_concurrent,
-            fleet_open: occupied.total(),
+            fleet_open: snapshot.occupied.total(),
             project_open: live_project_open(
                 &self.project_root,
                 &self.config,
@@ -6936,8 +6973,8 @@ impl DispatchStore for RealDispatchStore {
             ),
             project_min_slots: project.min_slots,
             project_max_slots: project.max_slots,
-            other_floor_gaps,
-            occupied,
+            other_floor_gaps: snapshot.other_floor_gaps,
+            occupied: snapshot.occupied,
             batch_count: 1,
         };
         // The same off-pin fleet gate plan time applied, against this live
@@ -10163,6 +10200,71 @@ review_scope = "repo"
             no_gaps.is_empty(),
             "the dispatched project's own floor is never listed as an 'other' gap"
         );
+    }
+
+    /// Card `20261207-b-245feb` slice C: one snapshot must walk
+    /// `fleet_histories` once. The occupancy-then-`fleet_open_counts`
+    /// pair this replaced walked it twice.
+    #[test]
+    fn fleet_capacity_snapshot_reads_histories_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::create_dir_all(there.join(".multiverse/tasks/20250101-builder-bbbbbb")).unwrap();
+        std::fs::write(
+            there.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-bbbbbb\tproject=there\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.here]\npath = \"{}\"\n[projects.there]\npath = \"{}\"\nmin_slots = 2\n",
+            here.display(),
+            there.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+
+        reset_fleet_histories_reads();
+        let _ = fleet_capacity_snapshot(&config, "here", None);
+        assert_eq!(
+            fleet_histories_reads(),
+            1,
+            "fleet_capacity_snapshot must walk fleet histories once"
+        );
+    }
+
+    /// Same two-project fixture as
+    /// [`fleet_open_counts_sums_every_resolvable_project_and_flags_other_floor_gaps`]:
+    /// the snapshot's occupancy and gaps equal the occupancy-then-open-counts
+    /// pair, including the floor gap on `there`.
+    #[test]
+    fn fleet_capacity_snapshot_matches_two_call_occupancy_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::create_dir_all(there.join(".multiverse/tasks/20250101-builder-bbbbbb")).unwrap();
+        std::fs::write(
+            there.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-bbbbbb\tproject=there\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.here]\npath = \"{}\"\n[projects.there]\npath = \"{}\"\nmin_slots = 2\n",
+            here.display(),
+            there.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+
+        let snapshot = fleet_capacity_snapshot(&config, "here", None);
+        let occupied = fleet_worker_occupancy(&config, None);
+        let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, "here", None);
+        assert_eq!(snapshot.occupied, occupied);
+        assert_eq!(snapshot.occupied.total(), fleet_open);
+        assert_eq!(snapshot.other_floor_gaps, other_floor_gaps);
+        assert_eq!(snapshot.other_floor_gaps, vec![("there".to_string(), 1)]);
     }
 
     /// Card `20261115-b-65fe80`, proof (a): with `max_concurrent = 2`, two

@@ -309,6 +309,16 @@ require_remote_dirs() {
 resolve_commit() {
     if [ -n "${MV_ORCH_COMMIT:-}" ]; then
         COMMIT=$(trim "$MV_ORCH_COMMIT")
+        if [ -z "$COMMIT" ]; then
+            die "orchestrate: commit identity is empty"
+        fi
+        # Normalize to a full SHA when this checkout has the object. If
+        # rev-parse fails, keep the trimmed value: the commit may exist
+        # only on a role host.
+        resolved=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$COMMIT^{commit}" 2>/dev/null) || resolved=
+        if [ -n "$resolved" ]; then
+            COMMIT=$resolved
+        fi
     else
         COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD) || die "orchestrate: could not resolve HEAD"
     fi
@@ -332,8 +342,13 @@ verify_remote_checkout() {
         if [ -z "$expected_commit" ]; then
             die "orchestrate: MV_ORCH_COMMIT is blank" 1
         fi
-        if [ "$actual_commit" != "$expected_commit" ]; then
-            die "orchestrate: remote HEAD ($actual_commit) does not match requested commit ($expected_commit)" 1
+        resolved_expected=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$expected_commit^{commit}" 2>/dev/null) || die "orchestrate: MV_ORCH_COMMIT ($expected_commit) does not resolve to a commit" 1
+        resolved_expected=$(trim "$resolved_expected")
+        if [ -z "$resolved_expected" ]; then
+            die "orchestrate: MV_ORCH_COMMIT ($expected_commit) does not resolve to a commit" 1
+        fi
+        if [ "$actual_commit" != "$resolved_expected" ]; then
+            die "orchestrate: remote HEAD ($actual_commit) does not match requested commit ($resolved_expected)" 1
         fi
     fi
     COMMIT=$actual_commit
@@ -535,7 +550,7 @@ ssh_role() {
     # `return` with errexit on would abort the coordinator before it
     # can refuse aggregation.
     set +e
-    ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$host" "$remote_cmd" >"$out" 2>"$err"
+    ssh -n -o BatchMode=yes -o ClearAllForwardings=yes -- "$host" "$remote_cmd" >"$out" 2>"$err"
     code=$?
     if [ -s "$err" ]; then
         while IFS= read -r line || [ -n "$line" ]; do

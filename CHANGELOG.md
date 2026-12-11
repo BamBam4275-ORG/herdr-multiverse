@@ -9,6 +9,37 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-11
+
+### Changed
+
+- CLI: dispatch plan, admission recheck, and council convene walk fleet
+  task histories once per capacity count instead of twice.
+- Tests: pin `status --json` `fleet.heavy_slots` bytes for the idle and orphaned-slot cases.
+- State: routing-log reads share `LogSnapshot`/`FileKey` entry points;
+  `records()` scans log bytes and no longer consults the sidecar index.
+- CLI: `tasks` listing folds `routing.log` once per project after any
+  pre-list write, and skips the Antigravity busy-pane fold when no row
+  is stalled.
+- Board: watch and one-shot frames reuse log-derived task, backlog, inbox,
+  and owed-ask folds until `routing.log`'s stat key changes or one watch
+  tick elapses, so an unchanged project is not re-read.
+
+### Fixed
+
+- Sweep: never send the finish nudge or the runtime-cap wrap-up to a lane
+  whose pane is still busy with background work it started. Herdr reports
+  those panes ready-for-input the same as a finished lane; skip before the
+  dry-run list and the one-shot claim so a later sweep can still nudge once
+  the job ends.
+- Orchestration: remote `--remote` commit check resolves short SHAs and tags
+  to full objects, coordinator ssh uses `-n`, and an unset `MV_ORCH_COMMIT`
+  reports the checkout HEAD.
+- CLI: `onboard` refuses with exit 3 when `config.toml` appears during a
+  fresh run, instead of merging into the other writer's file and dropping
+  the shipped example. Tests cover the matching-seat locked re-merge and
+  the interactive-conflict refusal's onboard-only wording.
+
 ## [0.1.39] - 2026-12-11
 
 ### Fixed

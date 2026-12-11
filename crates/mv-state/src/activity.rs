@@ -1056,12 +1056,7 @@ impl ProjectLog {
     /// needs to know about damage should scan with [`Self::lines`]
     /// directly.
     fn envelopes(&self) -> io::Result<Vec<RawEnvelope>> {
-        let text = self.read_raw()?;
-        Ok(text
-            .lines()
-            .filter(|l| !l.is_empty() && l.contains("\tcrc32="))
-            .filter_map(|l| decode_v1(l).ok())
-            .collect())
+        Ok(envelopes_from_text(&self.read_raw()?))
     }
 
     /// The highest `seq` found in *any* tab-separated `seq=` field in the
@@ -1073,13 +1068,17 @@ impl ProjectLog {
     /// validated only) would let a damaged record's `seq` silently come
     /// back into circulation.
     pub fn high_water_seq(&self) -> io::Result<u64> {
-        let text = self.read_raw()?;
-        Ok(text
-            .lines()
+        Ok(Self::high_water_seq_from_text(&self.read_raw()?))
+    }
+
+    /// Like [`Self::high_water_seq`], folding already-loaded log text
+    /// instead of re-reading the file.
+    pub fn high_water_seq_from_text(text: &str) -> u64 {
+        text.lines()
             .filter(|l| !l.is_empty())
             .filter_map(raw_seq_field)
             .max()
-            .unwrap_or(0))
+            .unwrap_or(0)
     }
 
     fn contains_id(&self, id: &str) -> io::Result<bool> {
@@ -1261,7 +1260,17 @@ impl ProjectLog {
     /// single damaged close record anywhere in the fleet silently disable
     /// unlinked-reply detection for every project, every pass.
     fn inbox_and_closes(&self) -> Result<(Vec<MessageRecord>, HashSet<u64>), ActivityError> {
-        let envelopes = self.envelopes()?;
+        self.inbox_and_closes_from_text(&self.read_raw()?)
+    }
+
+    /// One pass over `text`: inbox messages plus the `event=close` `re=`
+    /// set. Damaged `event=close` records are skipped (MailIndex's
+    /// posture); damaged `event=message` records still propagate as `Err`.
+    pub fn inbox_and_closes_from_text(
+        &self,
+        text: &str,
+    ) -> Result<(Vec<MessageRecord>, HashSet<u64>), ActivityError> {
+        let envelopes = envelopes_from_text(text);
         let mut inbox = Vec::new();
         let mut closed = HashSet::new();
         for env in &envelopes {
@@ -1284,9 +1293,19 @@ impl ProjectLog {
     fn own_updates_and_closes(
         &self,
     ) -> Result<(Vec<UpdateRecord>, Vec<CloseRecord>), ActivityError> {
+        Self::own_updates_and_closes_from_text(&self.read_raw()?)
+    }
+
+    /// Fold already-loaded log text into this project's `event=update`
+    /// and `event=close` records. Damaged update/close records propagate
+    /// as `Err` — the board's owed-ask logic depends on that, unlike
+    /// [`Self::inbox_and_closes_from_text`]'s skip-damaged-close posture.
+    pub fn own_updates_and_closes_from_text(
+        text: &str,
+    ) -> Result<(Vec<UpdateRecord>, Vec<CloseRecord>), ActivityError> {
         let mut updates = Vec::new();
         let mut closes = Vec::new();
-        for env in self.envelopes()? {
+        for env in envelopes_from_text(text) {
             if let Some(u) = classify_update(&env)? {
                 updates.push(u);
             }
@@ -1296,6 +1315,13 @@ impl ProjectLog {
         }
         Ok((updates, closes))
     }
+}
+
+fn envelopes_from_text(text: &str) -> Vec<RawEnvelope> {
+    text.lines()
+        .filter(|l| !l.is_empty() && l.contains("\tcrc32="))
+        .filter_map(|l| decode_v1(l).ok())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2703,6 +2729,76 @@ mod tests {
             SendOutcome::Sent { seq: 101 },
             "a new append must not reuse 100, or anything the damaged record already claimed"
         );
+    }
+
+    #[test]
+    fn from_text_readers_match_file_readers_and_damaged_update_close_is_err() {
+        let dir = tempdir().unwrap();
+        let log = log_in(dir.path(), "example");
+        send_message(
+            &log,
+            "a",
+            "multiverse",
+            "example",
+            "hello",
+            true,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+        let text = log.read_raw().unwrap();
+        assert_eq!(
+            log.high_water_seq().unwrap(),
+            ProjectLog::high_water_seq_from_text(&text)
+        );
+        assert_eq!(
+            log.inbox_and_closes().unwrap(),
+            log.inbox_and_closes_from_text(&text).unwrap()
+        );
+        assert_eq!(
+            log.own_updates_and_closes().unwrap(),
+            ProjectLog::own_updates_and_closes_from_text(&text).unwrap()
+        );
+
+        let damaged_close = encode_v1(
+            "2026-11-02T12:00:00+00:00",
+            99,
+            "close",
+            &[
+                ("re", "notanumber".to_string()),
+                ("reason", "\"x\"".to_string()),
+            ],
+        )
+        .unwrap();
+        let with_close = format!("{text}{damaged_close}\n");
+        assert!(
+            log.inbox_and_closes_from_text(&with_close).is_ok(),
+            "inbox/closes skips a damaged close"
+        );
+        assert!(
+            matches!(
+                ProjectLog::own_updates_and_closes_from_text(&with_close),
+                Err(ActivityError::DamagedRecord(_))
+            ),
+            "owed-ask path must propagate a damaged close as Err"
+        );
+
+        let damaged_update = encode_v1(
+            "2026-11-02T12:00:00+00:00",
+            98,
+            "update",
+            &[
+                ("phase", "working".to_string()),
+                ("note", "\"x\"".to_string()),
+            ],
+        )
+        .unwrap();
+        let with_update = format!("{text}{damaged_update}\n");
+        assert!(matches!(
+            ProjectLog::own_updates_and_closes_from_text(&with_update),
+            Err(ActivityError::DamagedRecord(_))
+        ));
     }
 
     /// `critic-engine-state.md` finding 4: a log whose highest `seq` is

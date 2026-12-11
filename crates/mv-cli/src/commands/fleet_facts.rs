@@ -21,7 +21,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mv_config::load::{Config, Project};
-use mv_state::activity::{self, ActivityError, ProjectLog};
+use mv_state::activity::{self, ActivityError, CloseRecord, MessageRecord, ProjectLog};
+
+/// Marker that a cached activity fold could not be trusted — a damaged
+/// `event=update`/`event=close` (owed-asks) or `event=message` (inbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DamagedFold;
+
+/// Log-derived mail folds for one project, shared by the board frame cache
+/// and [`owed_asks_from`]. `Err` on `closes` is today's `is_closed`
+/// damage path: treat the ask as still owed.
+#[derive(Debug, Clone)]
+pub(super) struct ProjectMailFold {
+    pub(super) inbox: Result<Vec<MessageRecord>, DamagedFold>,
+    pub(super) closes: Result<Vec<CloseRecord>, DamagedFold>,
+}
 
 /// One agent from `herdr agent list`, reduced to the three fields every
 /// reader in this crate uses.
@@ -224,6 +238,30 @@ pub(super) fn mail_state(project: &Project, root: &Path) -> MailState {
     }
 }
 
+/// [`mail_state`] against already-folded inbox bytes and high-water, so the
+/// board does not re-read `routing.log`. The cursor file is still read;
+/// it is not log-derived. A damaged inbox fold is unread 0, matching
+/// `inbox_messages().unwrap_or_default()`.
+pub(super) fn mail_state_from(root: &Path, inbox: &[MessageRecord], high_water: u64) -> MailState {
+    match read_cursor_number(&root.join(".multiverse")) {
+        Err(_) => MailState::Unreadable,
+        Ok(cursor) if cursor > high_water => MailState::CursorAhead { cursor, high_water },
+        Ok(cursor) => MailState::Unread(inbox.iter().filter(|m| m.seq > cursor).count() as u32),
+    }
+}
+
+fn read_cursor_number(state_dir: &Path) -> Result<u64, ActivityError> {
+    let path = state_dir.join("activity.cursor");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(ActivityError::from(error)),
+    };
+    text.trim()
+        .parse()
+        .map_err(|_| ActivityError::CursorCorrupt)
+}
+
 /// When the project's Nexus last looked at its mail (`activity.lastseen`),
 /// as stored.
 pub(super) fn last_mail_look(root: &Path) -> Option<String> {
@@ -335,6 +373,67 @@ pub(super) fn owed_asks(config: &Config, view: &[Project]) -> Vec<OwedAsk> {
             }
             owed.push(OwedAsk {
                 project: project.name.clone(),
+                from_project: from_canonical,
+                seq: message.seq,
+                when: message.when.clone(),
+            });
+        }
+    }
+    owed.sort_by(|a, b| a.when.cmp(&b.when));
+    owed
+}
+
+/// [`owed_asks`] from cached inbox/closes folds. A damaged `closes` fold
+/// is still-owed (`is_closed(..).unwrap_or(false)`). A damaged `inbox`
+/// fold skips that project, matching `if let Ok(messages) = log.inbox_messages()`.
+pub(super) fn owed_asks_from(
+    config: &Config,
+    view: &[Project],
+    folds: &HashMap<String, ProjectMailFold>,
+) -> Vec<OwedAsk> {
+    let view_names: HashSet<String> = view.iter().map(|p| p.name.clone()).collect();
+    let canonical = |name: &str| -> String {
+        config
+            .canonical_project_name(name)
+            .unwrap_or(name)
+            .to_string()
+    };
+    let mut replied: HashSet<(String, String, u64)> = HashSet::new();
+    for (name, fold) in folds {
+        let Ok(messages) = &fold.inbox else {
+            continue;
+        };
+        for message in messages {
+            if let Some(re_seq) = message.reply_to {
+                replied.insert((canonical(&message.from_project), name.clone(), re_seq));
+            }
+        }
+    }
+    let mut owed = Vec::new();
+    for (name, fold) in folds {
+        if !view_names.contains(name) {
+            continue;
+        }
+        let Ok(messages) = &fold.inbox else {
+            continue;
+        };
+        for message in messages {
+            if !message.ask {
+                continue;
+            }
+            let closed = match &fold.closes {
+                Err(_) => false,
+                Ok(closes) => closes.iter().any(|close| close.reply_to == message.seq),
+            };
+            if closed {
+                continue;
+            }
+            let from_canonical = canonical(&message.from_project);
+            if replied.contains(&(name.clone(), from_canonical.clone(), message.seq)) {
+                continue;
+            }
+            owed.push(OwedAsk {
+                project: name.clone(),
                 from_project: from_canonical,
                 seq: message.seq,
                 when: message.when.clone(),

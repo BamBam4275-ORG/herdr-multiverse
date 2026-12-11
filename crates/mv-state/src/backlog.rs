@@ -783,13 +783,22 @@ fn with_project_lock<T>(
 /// Advisory: a missing or unreadable log is simply an empty list, never an
 /// error. Takes no lock — a best-effort snapshot, not a delivery
 /// guarantee, the same posture `read_items` has in the Python original.
+/// Independent of wall-clock time: overdue is a badge computed later
+/// from a caller-supplied `today`, never inside this fold.
 pub fn read_items(project_root: &Path, open_only: bool) -> Vec<BacklogItem> {
     let path = ProjectLog::new(project_root).path().to_path_buf();
     let records = match load_records(&path) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
-    let (order, folded) = fold(&records);
+    read_items_from(&records, open_only)
+}
+
+/// Like [`read_items`], folding an already-loaded record snapshot instead
+/// of re-reading `routing.log`. Time-independent: the fold uses only
+/// fields on the records themselves.
+pub fn read_items_from(records: &[LogRecord], open_only: bool) -> Vec<BacklogItem> {
+    let (order, folded) = fold(records);
     let mut items: Vec<BacklogItem> = order
         .into_iter()
         .map(|id| {
@@ -1946,6 +1955,24 @@ mod tests {
         assert_eq!(items[0].title, "original title");
         assert_eq!(items[0].why, "because");
         assert_eq!(items[0].priority, "P1");
+    }
+
+    #[test]
+    fn read_items_matches_read_items_from_on_the_same_records() {
+        let project = TempProject::new();
+        let keep = add(
+            &project.0, "keep me", "example", "", None, None, None, "P2", None,
+        )
+        .unwrap();
+        done(&project.0, &keep.item, "shipped", None).unwrap();
+        let path = project.log().path().to_path_buf();
+        let records = super::load_records(&path).unwrap();
+        for open_only in [false, true] {
+            assert_eq!(
+                read_items(&project.0, open_only),
+                read_items_from(&records, open_only)
+            );
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use mv_herdr::{argv, run};
 use time::OffsetDateTime;
 
 use crate::backlog::{self, json_encode_str, BacklogError};
-use crate::index::{records as index_records, Selector};
+use crate::index::{records as index_records, IndexedRecord, Selector};
 use crate::log::{LogError, ProjectLog};
 
 /// The three values a specialist may write to its status file.
@@ -1165,15 +1165,9 @@ struct TaskEvents {
 /// replaces the recorded status the same way a later `result` would,
 /// without touching the pane (`read_log` never updates `task.pane` from a
 /// `supersede` line either).
-fn task_events(root: &Path) -> HashMap<String, TaskEvents> {
+fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
-    let Ok(log_path) = crate::log::routing_log_path_for_root(root) else {
-        return by_task;
-    };
-    let Ok(records) = read_task_index_records(&log_path) else {
-        return by_task;
-    };
-    for record in &records {
+    for record in records {
         let Ok(parsed) = record.parse() else {
             continue;
         };
@@ -1321,7 +1315,18 @@ mod current_pane_agents_tests {
 /// status file. A missing or unreadable log is "no history for any task",
 /// the same fail-open posture [`read_status`] already takes for one file.
 pub fn sweep_tasks(root: &Path) -> Vec<SweepTask> {
-    let mut by_task = task_events(root);
+    let records = crate::log::routing_log_path_for_root(root)
+        .and_then(|log_path| read_task_index_records(&log_path))
+        .unwrap_or_default();
+    sweep_tasks_from(root, &records)
+}
+
+/// Like [`sweep_tasks`], folding an already-loaded task-selector snapshot
+/// instead of re-reading `routing.log`. Takes [`IndexedRecord`] (not
+/// [`crate::log::LogRecord`]) so `dispatch_ordinal` / `outcome_ordinal`
+/// stay the 0-/1-based line positions in the full log.
+pub fn sweep_tasks_from(root: &Path, records: &[IndexedRecord]) -> Vec<SweepTask> {
+    let mut by_task = task_events_from(records);
     let mut entries: Vec<String> = by_task.keys().cloned().collect();
     entries.sort();
 
@@ -7419,6 +7424,39 @@ mod tests {
             "a root-side terminal value must win over a garbled lane-side one"
         );
         assert_eq!(tasks[0].unrecognized_status, None);
+    }
+
+    #[test]
+    fn sweep_tasks_matches_sweep_tasks_from_on_the_same_records() {
+        let root = temp_dir("sweep-from-records");
+        write(
+            &root.join(".multiverse/routing.log"),
+            "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask=20260101-fixer-aaaaaa\t\
+             project=p\trole=fixer\taccount=seat\tbranch=main\n\
+             2026-01-01T00:01:00+00:00\tevent=started\ttask=20260101-fixer-aaaaaa\tpane=w1:p1\n\
+             2026-01-01T00:02:00+00:00\tevent=result\ttask=20260101-fixer-aaaaaa\t\
+             status=done\tstate=done\trevisions=0\n\
+             2026-01-01T00:03:00+00:00\tevent=message\tid=skip\n",
+        );
+        let from_disk = sweep_tasks(&root);
+        let log_path = crate::log::routing_log_path_for_root(&root).unwrap();
+        let recs = crate::index::records(&log_path, crate::index::Selector::Tasks).unwrap();
+        let from_records = sweep_tasks_from(&root, &recs);
+        assert_eq!(from_disk.len(), 1);
+        assert_eq!(from_disk[0].task_id, from_records[0].task_id);
+        assert_eq!(from_disk[0].recorded, from_records[0].recorded);
+        assert_eq!(
+            from_disk[0].dispatch_ordinal,
+            from_records[0].dispatch_ordinal
+        );
+        assert_eq!(
+            from_disk[0].outcome_ordinal,
+            from_records[0].outcome_ordinal
+        );
+        assert_eq!(from_disk[0].status, from_records[0].status);
+        assert_eq!(from_disk[0].pane, from_records[0].pane);
+        assert_eq!(from_disk[0].dispatch_ordinal, 0);
+        assert_eq!(from_disk[0].outcome_ordinal, Some(3));
     }
 
     #[test]
