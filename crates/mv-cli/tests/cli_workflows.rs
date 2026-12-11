@@ -3308,7 +3308,23 @@ fn worktrees_prune_reports_an_orphaned_build_dir_it_failed_to_delete_as_kept() {
         ),
     )
     .unwrap();
-    let _read_only = ReadOnlyDir::new(orphan.join("debug/deps"));
+    let deps = orphan.join("debug/deps");
+    let _read_only = ReadOnlyDir::new(deps.clone());
+    let probe = deps.join(".mode-probe");
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok()
+    {
+        let _ = fs::remove_file(&probe);
+        eprintln!(
+            "skipping worktrees_prune_reports_an_orphaned_build_dir_it_failed_to_delete_as_kept: \
+             this process can still create a file in a 0o555 directory \
+             (permission bits not enforced, e.g. uid 0)"
+        );
+        return;
+    }
 
     let out = prune_with_cargo_home(&sandbox, &["--yes"]);
 

@@ -17,7 +17,7 @@
 //! or `None` when it failed — which every helper below keeps distinct from
 //! an empty fleet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mv_config::load::{Config, Project};
@@ -105,26 +105,67 @@ pub(super) struct WorkerCounts {
 }
 
 pub(super) fn worker_counts(config: &Config, agents: &[LiveAgent]) -> WorkerCounts {
-    let live_statuses = agents
-        .iter()
-        .map(|agent| (agent.name.clone(), agent.status.clone()))
-        .collect();
-    let working: std::collections::HashMap<String, String> = agents
-        .iter()
-        .filter(|agent| agent.status == "working")
-        .map(|agent| (agent.name.clone(), agent.status.clone()))
-        .collect();
+    let mut live_statuses = HashMap::new();
+    let mut working = HashMap::new();
+    for agent in agents {
+        if !agent.name.is_empty() {
+            live_statuses.insert(agent.name.clone(), agent.status.clone());
+            if agent.status == "working" {
+                working.insert(agent.name.clone(), agent.status.clone());
+            }
+        }
+        // Pane-only history rows look this map up by `task.pane` when
+        // `task.agent` is None (`dispatch::live_status_for_task`).
+        if !agent.pane_id.is_empty() {
+            live_statuses.insert(agent.pane_id.clone(), agent.status.clone());
+            if agent.status == "working" {
+                working.insert(agent.pane_id.clone(), agent.status.clone());
+            }
+        }
+    }
     WorkerCounts {
         live: super::dispatch::fleet_open_counts(config, "", Some(&live_statuses)).0,
         working: super::dispatch::fleet_working_count(config, &working),
     }
 }
 
+/// Whether `agent_name` is a live Nexus pane for `project`.
+///
+/// Shared by board ([`cycling_and_parked`]), workers, and check so the
+/// dormant/parked label cannot disagree (card `20261207-b-245feb` item
+/// (a)). Union of the signals those surfaces were already right to trust:
+///
+/// - the agent name equals the project name (a project's own session
+///   identity; workers' `is_nexus_session_name` uses the same first check)
+/// - the current (`nexu`) or Python-era (`orch`) Nexus agent name on the
+///   project's configured Nexus seat ([`Config::nexus_account`]: its
+///   `seat` pin, else the interactive account)
+///
+/// History readers accept the retired `orch` slot; new launches write
+/// `nexu`. A pane named for some other account is not this project's
+/// Nexus. Routing-log role is not a live-pane signal: `multiverse start`
+/// occupies a workspace without a dispatch row, and a Nexus-role history
+/// row can outlive its pane.
+pub(super) fn is_live_nexus_name(config: &Config, project: &Project, agent_name: &str) -> bool {
+    if agent_name == project.name {
+        return true;
+    }
+    let Some(seat) = config.nexus_account(&project.name) else {
+        return false;
+    };
+    let short = project.short.as_deref().unwrap_or("");
+    [
+        mv_engine::fleet_start::nexus_agent_name(&project.name, &seat.short, short),
+        mv_engine::fleet_start::nexus_legacy_agent_name(&project.name, &seat.short, short),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|nexus| nexus == agent_name)
+}
+
 /// `cli.cmd_board`'s cycling/parked sets: a project is cycling only when
-/// Herdr answered, the project has a Nexus seat ([`Config::nexus_account`]:
-/// its `seat` pin, else the interactive account), and exactly one
-/// orchestrator pane (`-orch-` / `-nexu-`) for that project is live on it.
-/// Parked when that pane's `agent_status` is `blocked`.
+/// Herdr answered and [`is_live_nexus_name`] matches a live pane. Parked
+/// when that pane's `agent_status` is `blocked`.
 pub(super) fn cycling_and_parked<'a>(
     config: &Config,
     view: &'a [Project],
@@ -136,23 +177,15 @@ pub(super) fn cycling_and_parked<'a>(
         return (cycling, parked);
     };
     for project in view {
-        let Some(seat) = config.nexus_account(&project.name) else {
+        let Some(agent) = agents
+            .iter()
+            .find(|agent| is_live_nexus_name(config, project, &agent.name))
+        else {
             continue;
         };
-        let short = project_short(project);
-        let found = agents.iter().find(|agent| {
-            let name = agent.name.as_str();
-            let is_orch = name.contains("-orch-") || name.contains("-nexu-");
-            is_orch
-                && (name.starts_with(&format!("{short}-"))
-                    || name.starts_with(&format!("{}-", project.name)))
-                && name.ends_with(&format!("-{}", seat.short))
-        });
-        if let Some(agent) = found {
-            cycling.push(project);
-            if agent.status == "blocked" {
-                parked.insert(project.name.clone());
-            }
+        cycling.push(project);
+        if agent.status == "blocked" {
+            parked.insert(project.name.clone());
         }
     }
     (cycling, parked)
@@ -310,4 +343,179 @@ pub(super) fn owed_asks(config: &Config, view: &[Project]) -> Vec<OwedAsk> {
     }
     owed.sort_by(|a, b| a.when.cmp(&b.when));
     owed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mv_config::load::load_config_str;
+    use std::path::Path;
+
+    /// Same fixture the workers and check surface tests use: `demo` with
+    /// `autostart = false`, interactive seat `cx`, live name `demo-nexu-cx`.
+    const SURFACE_TOML: &str = "\
+[accounts.seat]
+kind = \"codex\"
+short = \"cx\"
+config_dir_var = \"CODEX_HOME\"
+config_dir = \"/tmp\"
+pool = \"codex:t\"
+interactive = true
+
+[projects.demo]
+path = \"/tmp\"
+autostart = false
+";
+
+    fn surface_config() -> Config {
+        load_config_str(SURFACE_TOML, Path::new("config.toml")).unwrap()
+    }
+
+    fn live(name: &str, status: &str) -> LiveAgent {
+        LiveAgent {
+            pane_id: "w1:p1".into(),
+            name: name.into(),
+            status: status.into(),
+        }
+    }
+
+    fn signal_config() -> Config {
+        load_config_str(
+            "\
+[accounts.home]
+kind = \"codex\"
+short = \"cx\"
+config_dir_var = \"CODEX_HOME\"
+config_dir = \"/tmp\"
+pool = \"codex:home\"
+interactive = true
+
+[accounts.other]
+kind = \"codex\"
+short = \"ot\"
+config_dir_var = \"CODEX_HOME\"
+config_dir = \"/tmp\"
+pool = \"codex:other\"
+
+[projects.demo]
+path = \"/tmp/demo\"
+autostart = false
+
+[projects.shorted]
+path = \"/tmp/shorted\"
+short = \"dm\"
+autostart = false
+
+[projects.pinned]
+path = \"/tmp/pinned\"
+seat = \"other\"
+autostart = false
+",
+            Path::new("config.toml"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn is_live_nexus_name_table_covers_each_signal() {
+        let config = signal_config();
+        assert_eq!(
+            mv_engine::fleet_start::nexus_agent_name("demo", "cx", "").unwrap(),
+            "demo-nexu-cx"
+        );
+        assert_eq!(
+            mv_engine::fleet_start::nexus_legacy_agent_name("demo", "cx", "").unwrap(),
+            "demo-orch-cx"
+        );
+        assert_eq!(
+            mv_engine::fleet_start::nexus_agent_name("shorted", "cx", "dm").unwrap(),
+            "dm-nexu-cx"
+        );
+        assert_eq!(
+            mv_engine::fleet_start::nexus_agent_name("pinned", "ot", "").unwrap(),
+            "pinned-nexu-ot"
+        );
+
+        let cases = [
+            ("demo", "demo-nexu-cx", true, "current nexu on home seat"),
+            ("demo", "demo-orch-cx", true, "legacy orch on home seat"),
+            ("demo", "demo", true, "agent name equals project name"),
+            ("demo", "demo-scou-cx", false, "worker role on home seat"),
+            (
+                "demo",
+                "demo-nexu-ot",
+                false,
+                "nexu on a non-home seat is not this project's Nexus",
+            ),
+            (
+                "demo",
+                "shorted",
+                false,
+                "another project's name is not this project's Nexus",
+            ),
+            (
+                "shorted",
+                "dm-nexu-cx",
+                true,
+                "current name uses the configured project short",
+            ),
+            (
+                "shorted",
+                "shorted-nexu-cx",
+                false,
+                "full project-name prefix is not the constructed name when short is set",
+            ),
+            (
+                "shorted",
+                "shorted",
+                true,
+                "project name still matches when short is set",
+            ),
+            (
+                "pinned",
+                "pinned-nexu-ot",
+                true,
+                "constructed name on the pinned Nexus seat",
+            ),
+            (
+                "pinned",
+                "pinned-nexu-cx",
+                false,
+                "interactive seat is not the Nexus account when a seat is pinned",
+            ),
+        ];
+        for (project, agent, live, reason) in cases {
+            assert_eq!(
+                is_live_nexus_name(&config, &config.projects[project], agent),
+                live,
+                "{project} / {agent} ({reason})"
+            );
+        }
+    }
+
+    #[test]
+    fn cycling_and_parked_marks_demo_the_same_way_as_workers_and_check() {
+        let config = surface_config();
+        let demo = config.projects["demo"].clone();
+        let view = [demo];
+        let nexu = live("demo-nexu-cx", "idle");
+        let (cycling, parked) = cycling_and_parked(&config, &view, Some(&[nexu]));
+        assert_eq!(cycling.len(), 1, "live nexu pane must put demo in cycling");
+        assert_eq!(cycling[0].name, "demo");
+        assert!(parked.is_empty());
+        assert!(is_live_nexus_name(&config, &view[0], "demo-nexu-cx"));
+
+        let (cycling, parked) = cycling_and_parked(&config, &view, Some(&[]));
+        assert!(
+            cycling.is_empty(),
+            "no live pane must leave demo out of cycling"
+        );
+        assert!(parked.is_empty());
+        assert!(!is_live_nexus_name(&config, &view[0], "demo-scou-cx"));
+
+        let blocked = live("demo-nexu-cx", "blocked");
+        let (cycling, parked) = cycling_and_parked(&config, &view, Some(&[blocked]));
+        assert_eq!(cycling[0].name, "demo");
+        assert!(parked.contains("demo"));
+    }
 }

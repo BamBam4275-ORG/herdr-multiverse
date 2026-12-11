@@ -437,6 +437,8 @@ fn is_open_agent_status(status: &str) -> bool {
 
 /// Every agent `name` Herdr's listing reports, with its raw
 /// `agent_status` — Python's `status_by_name` (`accounts.py:748-752`).
+/// Pane-only history rows look this map up by `task.pane` when
+/// `task.agent` is None (`dispatch::live_status_for_task`).
 fn agent_status_by_name(
     result: &mv_engine::mv_herdr::envelope::CommandResult,
 ) -> HashMap<String, String> {
@@ -449,18 +451,26 @@ fn agent_status_by_name(
         return statuses;
     };
     for agent in agents {
-        if let (Some(name), Some(status)) = (agent["name"].as_str(), agent["agent_status"].as_str())
-        {
+        let Some(status) = agent["agent_status"].as_str() else {
+            continue;
+        };
+        if let Some(name) = agent["name"].as_str().filter(|name| !name.is_empty()) {
             statuses.insert(name.to_string(), status.to_string());
+        }
+        if let Some(pane) = agent["pane_id"].as_str().filter(|pane| !pane.is_empty()) {
+            statuses.insert(pane.to_string(), status.to_string());
         }
     }
     statuses
 }
 
-/// Latest routing-log task per Herdr agent name, across every configured
+/// Latest routing-log task per occupancy join key, across every configured
 /// project — Python's `latest` dict (`accounts.py:769-781`). A name is
 /// reissued once its previous occupant is no longer live, so several
 /// records sharing one reissued name collapse to the newest dispatch.
+/// A pane-only row (`task.agent` missing) is keyed by `task.pane`, the
+/// same join [`super::dispatch::live_status_for_task`] uses (card
+/// `20261211-b-9cfbb4`).
 fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
     let mut latest: HashMap<String, mv_state::tasks::SweepTask> = HashMap::new();
     for project in config.projects.values() {
@@ -473,8 +483,8 @@ fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::Sw
         let mut tasks = mv_state::tasks::sweep_tasks(&root);
         tasks.sort_by_key(|task| task.dispatch_ordinal);
         for task in tasks {
-            if let Some(agent) = task.agent.clone() {
-                latest.insert(agent, task);
+            if let Some(key) = super::dispatch::occupancy_join_key(&task) {
+                latest.insert(key.to_string(), task);
             }
         }
     }
@@ -500,19 +510,22 @@ fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::Sw
 /// Card `20261115-b-65fe80`: a busy Nexus pane never holds a seat's
 /// open-agent cap hostage here either — see `commands::dispatch`'s own
 /// `live_seat_counts` for the full rationale this mirrors.
+/// Card `20261211-b-9cfbb4`: a pane-only task is joined through
+/// [`super::dispatch::live_status_for_task`] (agent name, else pane) and
+/// attributed from the routing-log `account=`, not from a name suffix.
 fn live_seat_counts(
     statuses: &HashMap<String, String>,
     latest: &HashMap<String, mv_state::tasks::SweepTask>,
     config: &Config,
 ) -> HashMap<String, u32> {
     let mut counts = HashMap::new();
-    for (name, status) in statuses {
+    for task in latest.values() {
+        let Some(status) = super::dispatch::live_status_for_task(task, statuses) else {
+            continue;
+        };
         if !is_open_agent_status(status) {
             continue;
         }
-        let Some(task) = latest.get(name) else {
-            continue;
-        };
         if super::dispatch::is_nexus_role(&task.role) {
             continue;
         }
@@ -2879,6 +2892,107 @@ mod tests {
             counts.get("seat"),
             None,
             "a busy Nexus pane must not occupy the seat's worker cap"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: council's seat-cap fold joins a pane-only
+    /// task by `task.pane` when `task.agent` is missing, attributed to the
+    /// routing-log account name. Revert check: restore `latest_tasks_by_agent`
+    /// to insert only `task.agent`, or drop pane_id keys from
+    /// `agent_status_by_name`, and this count is missing.
+    #[test]
+    fn live_seat_counts_counts_a_pane_only_working_task_against_its_dispatch_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".multiverse/tasks/20261207-builder-pane01")).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-pane01\tproject=p\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-pane01\tpane=w1:p9\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            project.display(),
+            dir.path().display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let latest = latest_tasks_by_agent(&config);
+        assert!(
+            latest.contains_key("w1:p9"),
+            "a pane-only task must be keyed by its pane"
+        );
+
+        let mut statuses = HashMap::new();
+        statuses.insert("w1:p9".to_string(), "working".to_string());
+        let counts = live_seat_counts(&statuses, &latest, &config);
+        assert_eq!(
+            counts.get("seat"),
+            Some(&1),
+            "a live pane-only worker must occupy the routing-log account"
+        );
+        assert_eq!(
+            counts.get("se"),
+            None,
+            "council keys counts by account name"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: `live_open_counts` folds a pane-only
+    /// listing through the same join. Revert check: drop pane_id indexing
+    /// in `agent_status_by_name` and this count is missing even with the
+    /// pane listed working.
+    #[test]
+    fn live_open_counts_counts_a_pane_only_working_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".multiverse/tasks/20261207-builder-pane01")).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-pane01\tproject=p\trole=builder\taccount=claude-a\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-pane01\tpane=w1:p9\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.p]\npath = \"{}\"\n\
+             [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}/ca\"\npool = \"claude:a\"\n",
+            project.display(),
+            dir.path().display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+
+        struct FakeList;
+        impl runner::Herdr for FakeList {
+            fn call(
+                &mut self,
+                _command: &mv_engine::mv_herdr::argv::HerdrCommand,
+                _timeout: Duration,
+            ) -> Result<mv_engine::mv_herdr::envelope::CommandResult, mv_engine::runner::RunnerError>
+            {
+                Ok(mv_engine::mv_herdr::envelope::CommandResult {
+                    argv: vec!["herdr".into()],
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(serde_json::json!({
+                        "result": {
+                            "agents": [
+                                {"name": "here-buil-ca", "pane_id": "w1:p9", "agent_status": "working"},
+                            ]
+                        }
+                    })),
+                    protocol_error: None,
+                })
+            }
+        }
+
+        let counts =
+            live_open_counts(&config, &mut FakeList).expect("a successful reply must be Some");
+        assert_eq!(
+            counts.get("claude-a").copied(),
+            Some(1),
+            "pane-only working pane counts against the dispatch record's account name"
         );
     }
 

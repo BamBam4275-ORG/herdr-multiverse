@@ -1378,8 +1378,8 @@ pub struct OccupiedList {
 
 impl OccupiedList {
     /// Normalized, deterministically sorted occupancy for a refusal detail
-    /// line. Any empty or control-only task id is counted as `untagged`
-    /// rather than emitted as a blank label.
+    /// line. Any empty, control-only, or Unicode-format-only task id is
+    /// counted as `untagged` rather than emitted as a blank label.
     pub fn new(task_ids: Vec<String>, untagged: u32) -> Self {
         let mut clean = Vec::with_capacity(task_ids.len());
         let mut total_untagged = untagged;
@@ -1457,13 +1457,34 @@ impl OccupiedList {
 }
 
 fn sanitize_task_id(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_unicode_format(*c))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         None
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Unicode format (Cf) characters that can disguise a displayed task id:
+/// bidi embeddings/overrides (`U+202A`–`U+202E`) and isolates
+/// (`U+2066`–`U+2069`), zero-width (`U+200B`–`U+200D`, `U+2060`, `U+FEFF`),
+/// Arabic letter mark (`U+061C`), and Mongolian vowel separator (`U+180E`).
+/// Explicit ranges, so this crate does not take a general-category dependency.
+fn is_unicode_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -2957,6 +2978,64 @@ mod tests {
             "workers 1/1: 1 agent(s) already running and max_concurrent is 1; nothing was started \
              (gave up after waiting 5s with --wait-for-seat)\n\
              counted: 20261207-builder-aaaaaa"
+        );
+    }
+
+    #[test]
+    fn sanitize_task_id_drops_each_unicode_format_class() {
+        assert_eq!(
+            sanitize_task_id("ab\u{202A}cd\u{202E}ef").as_deref(),
+            Some("abcdef"),
+            "bidi embeddings/overrides U+202A-U+202E"
+        );
+        assert_eq!(
+            sanitize_task_id("ab\u{2066}cd\u{2069}ef").as_deref(),
+            Some("abcdef"),
+            "bidi isolates U+2066-U+2069"
+        );
+        assert_eq!(
+            sanitize_task_id("ab\u{200B}c\u{200C}d\u{200D}e\u{2060}f\u{FEFF}g").as_deref(),
+            Some("abcdefg"),
+            "zero-width U+200B-U+200D, U+2060, U+FEFF"
+        );
+        assert_eq!(
+            sanitize_task_id("ab\u{061C}cd").as_deref(),
+            Some("abcd"),
+            "Arabic letter mark U+061C"
+        );
+        assert_eq!(
+            sanitize_task_id("ab\u{180E}cd").as_deref(),
+            Some("abcd"),
+            "Mongolian vowel separator U+180E"
+        );
+        assert_eq!(
+            sanitize_task_id("\u{202E}\u{200B}\u{061C}"),
+            None,
+            "format-only input is untagged, not a blank label"
+        );
+        assert_eq!(
+            OccupiedList::new(vec!["\u{202A}\u{2060}".into()], 0).untagged,
+            1
+        );
+    }
+
+    #[test]
+    fn sanitize_task_id_keeps_ordinary_text_and_non_latin_letters() {
+        assert_eq!(
+            sanitize_task_id("20261207-builder-aaaaaa").as_deref(),
+            Some("20261207-builder-aaaaaa")
+        );
+        assert_eq!(
+            sanitize_task_id("  20261207-builder-aaaaaa  ").as_deref(),
+            Some("20261207-builder-aaaaaa")
+        );
+        assert_eq!(
+            sanitize_task_id("задача-αβ-タスク").as_deref(),
+            Some("задача-αβ-タスク")
+        );
+        assert_eq!(
+            sanitize_task_id("عميل-builder").as_deref(),
+            Some("عميل-builder")
         );
     }
 

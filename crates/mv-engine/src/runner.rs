@@ -5846,6 +5846,20 @@ mod tests {
         let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
         for kind in ["codex", "antigravity", "agy"] {
             fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+            // chmod 0o400 is the production "sandbox cannot open the legacy
+            // lock" path (`is_sandbox_or_readonly_error` → `migrate_hub_mail`
+            // returns Ok(legacy state_dir)). A directory or dangling symlink
+            // at the lock fails open with EISDIR/ELOOP, which is a different
+            // `prepare_dispatch_hub_mail` branch (host-migration tail).
+            if OpenOptions::new().write(true).open(&lock).is_ok() {
+                eprintln!(
+                    "skipping legacy_hub_migration_fallback_warns_once_and_grants_no_mail_access: \
+                     this process can still write routing.log.lock after chmod 0o400 \
+                     (permission bits not enforced, e.g. uid 0)"
+                );
+                let _ = fs::set_permissions(&lock, fs::Permissions::from_mode(0o600));
+                return;
+            }
             store.warnings.clear();
             let mut launch = store.launch.clone();
             launch.kind = kind.into();

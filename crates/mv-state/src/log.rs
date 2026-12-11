@@ -1639,10 +1639,23 @@ pub(crate) mod tests {
         let tomb_meta = fs::symlink_metadata(&old_log).unwrap();
         assert_eq!(tomb_meta.len(), 0);
         assert_eq!(tomb_meta.permissions().mode() & 0o777, 0o400);
-        assert!(
-            OpenOptions::new().append(true).open(&old_log).is_err(),
-            "stale old binary appending to tombstone must fail loudly"
-        );
+        let probe = hub.0.join(".mode-probe");
+        fs::write(&probe, b"").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o400)).unwrap();
+        let probe_append_ok = OpenOptions::new().append(true).open(&probe).is_ok();
+        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_file(&probe);
+        if probe_append_ok {
+            eprintln!(
+                "skipping tombstone append-denied check in hub_mail_migration_moves_files_leaves_tombstone_and_is_idempotent: \
+                 (permission bits not enforced, e.g. uid 0)"
+            );
+        } else {
+            assert!(
+                OpenOptions::new().append(true).open(&old_log).is_err(),
+                "stale old binary appending to tombstone must fail loudly"
+            );
+        }
 
         // Idempotent: a second migration call succeeds and changes nothing.
         assert_eq!(migrate_hub_mail(&hub.0).unwrap(), mail);
@@ -1663,6 +1676,15 @@ pub(crate) mod tests {
         fs::write(&old_log, format!("{line}\n")).unwrap();
         fs::write(&old_lock, b"").unwrap();
         fs::set_permissions(&old_lock, fs::Permissions::from_mode(0o400)).unwrap();
+        if OpenOptions::new().write(true).open(&old_lock).is_ok() {
+            eprintln!(
+                "skipping hub_mail_migration_skips_silently_when_legacy_lock_cannot_be_opened: \
+                 this process can still write routing.log.lock after chmod 0o400 \
+                 (permission bits not enforced, e.g. uid 0)"
+            );
+            let _ = fs::set_permissions(&old_lock, fs::Permissions::from_mode(0o600));
+            return;
+        }
 
         let dir = migrate_hub_mail(&hub.0).unwrap();
         // Restore lock mode before assertions so TempProject drop always cleans up.

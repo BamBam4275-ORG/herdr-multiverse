@@ -10291,6 +10291,21 @@ pub(crate) mod tests {
             lane_hash_dir.join("debug/deps"),
             orphan_hash_dir.join("debug/deps"),
         ]);
+        let probe = lane_hash_dir.join("debug/deps").join(".mode-probe");
+        if fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok()
+        {
+            let _ = fs::remove_file(&probe);
+            eprintln!(
+                "skipping prune_orphaned_build_dirs_reports_a_failed_delete_as_kept_in_both_loops: \
+                 this process can still create a file in a 0o555 directory \
+                 (permission bits not enforced, e.g. uid 0)"
+            );
+            return;
+        }
 
         let swept = store.prune_orphaned_build_dirs(false).unwrap();
 

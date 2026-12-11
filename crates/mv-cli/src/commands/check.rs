@@ -31,10 +31,12 @@ use super::doctor::{project_path, resolve_config_path, state_dir_from_config};
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
 use crate::exit::{Failure, NEEDS_CONFIG};
 
-/// One live Herdr agent, narrowed to the two fields [`project_open_agents`]
-/// needs: the renamed lease, and the cwd used when that lease is gone.
+/// One live Herdr agent, narrowed to the fields [`project_open_agents`]
+/// needs: the renamed lease, the pane id used when the history row is
+/// pane-only, and the cwd used when that lease is gone.
 struct LiveAgentRef<'a> {
     name: Option<&'a str>,
+    pane: Option<&'a str>,
     cwd: Option<&'a str>,
 }
 
@@ -52,9 +54,12 @@ fn needs_live_open_counts(config: &Config) -> bool {
 /// Per-project counts of currently open dispatched agents, matching
 /// `runner.project_open_agents` (`runner.py:1386-1452`): a named agent is
 /// attributed by exact match against that project's routing-log `agent=`
-/// field; an unnamed one (Herdr lease lost) falls back to cwd against
-/// each project's `.multiverse/worktrees` tree, then the project root.
-/// A name absent from every log is not attributed to any project.
+/// field; a pane-only history row is attributed by `pane_id` through the
+/// same join [`super::dispatch::occupancy_join_key`] uses (card
+/// `20261211-b-28f68b`). An unnamed one (Herdr lease lost) falls back to
+/// cwd against each project's `.multiverse/worktrees` tree, then the
+/// project root. A name absent from every log is not attributed to any
+/// project unless its pane matches a pane-only row.
 fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap<String, u32> {
     let mut counts: BTreeMap<String, u32> = config
         .projects
@@ -63,7 +68,7 @@ fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap
         .map(|name| (name, 0u32))
         .collect();
 
-    let mut logged_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut logged_keys: BTreeMap<String, String> = BTreeMap::new();
     let mut lane_roots: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut project_roots: Vec<(String, std::path::PathBuf)> = Vec::new();
     for (name, project) in &config.projects {
@@ -71,8 +76,10 @@ fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap
             continue;
         };
         for task in sweep_tasks(path) {
-            if let Some(agent) = task.agent {
-                logged_names.entry(agent).or_insert_with(|| name.clone());
+            if let Some(key) = super::dispatch::occupancy_join_key(&task) {
+                logged_keys
+                    .entry(key.to_string())
+                    .or_insert_with(|| name.clone());
             }
         }
         lane_roots.push((name.clone(), path.join(".multiverse").join("worktrees")));
@@ -80,10 +87,19 @@ fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap
     }
 
     for agent in agents {
-        if let Some(name) = agent.name.filter(|n| !n.is_empty()) {
-            if let Some(project) = logged_names.get(name) {
-                *counts.entry(project.clone()).or_insert(0) += 1;
-            }
+        let by_name = agent
+            .name
+            .filter(|n| !n.is_empty())
+            .and_then(|name| logged_keys.get(name));
+        let by_pane = agent
+            .pane
+            .filter(|p| !p.is_empty())
+            .and_then(|pane| logged_keys.get(pane));
+        if let Some(project) = by_name.or(by_pane) {
+            *counts.entry(project.clone()).or_insert(0) += 1;
+            continue;
+        }
+        if agent.name.filter(|n| !n.is_empty()).is_some() {
             continue;
         }
         let Some(cwd) = agent.cwd.map(Path::new) else {
@@ -107,33 +123,22 @@ struct OpenSnapshot {
     live_nexus: BTreeSet<String>,
 }
 
-/// Configured projects that currently have a live Nexus pane in `agents`.
+/// Configured projects that currently have a live Nexus pane in `agents` —
+/// the same predicate board and workers use
+/// ([`super::fleet_facts::is_live_nexus_name`]).
 fn live_nexus_projects(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeSet<String> {
-    let mut live = BTreeSet::new();
-    for (name, project) in &config.projects {
-        if agents.iter().any(|agent| agent.name == Some(name.as_str())) {
-            live.insert(name.clone());
-            continue;
-        }
-        let short = project.short.as_deref().unwrap_or("");
-        let found = config.accounts.values().any(|account| {
-            [
-                mv_engine::fleet_start::nexus_agent_name(name, &account.short, short),
-                mv_engine::fleet_start::nexus_legacy_agent_name(name, &account.short, short),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|nexus| {
-                agents
-                    .iter()
-                    .any(|agent| agent.name == Some(nexus.as_str()))
+    config
+        .projects
+        .iter()
+        .filter(|(_, project)| {
+            agents.iter().any(|agent| {
+                agent.name.is_some_and(|name| {
+                    super::fleet_facts::is_live_nexus_name(config, project, name)
+                })
             })
-        });
-        if found {
-            live.insert(name.clone());
-        }
-    }
-    live
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn any_capped_seat(config: &Config, state_dir: &Path) -> bool {
@@ -179,6 +184,7 @@ fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
         .iter()
         .map(|agent| LiveAgentRef {
             name: agent["name"].as_str().filter(|name| !name.is_empty()),
+            pane: agent["pane_id"].as_str().filter(|pane| !pane.is_empty()),
             cwd: agent["foreground_cwd"]
                 .as_str()
                 .or_else(|| agent["cwd"].as_str()),
@@ -2069,6 +2075,7 @@ mod tests {
         let config = two_project_config(&sandbox, &other);
         let agents = [LiveAgentRef {
             name: Some("sandbox-buil-st"),
+            pane: None,
             cwd: None,
         }];
         let counts = project_open_agents(&config, &agents);
@@ -2087,6 +2094,7 @@ mod tests {
         let config = two_project_config(&sandbox, &other);
         let agents = [LiveAgentRef {
             name: Some("hand-renamed"),
+            pane: None,
             cwd: Some(sandbox.to_str().unwrap()),
         }];
         let counts = project_open_agents(&config, &agents);
@@ -2104,7 +2112,41 @@ mod tests {
         let cwd = sandbox.to_str().unwrap().to_string();
         let agents = [LiveAgentRef {
             name: None,
+            pane: None,
             cwd: Some(&cwd),
+        }];
+        let counts = project_open_agents(&config, &agents);
+        assert_eq!(counts.get("sandbox").copied(), Some(1));
+        assert_eq!(counts.get("other").copied(), Some(0));
+    }
+
+    /// Card `20261211-b-28f68b`: a named live pane whose history row has
+    /// no `agent=` is attributed by `pane_id`, the same occupancy join
+    /// dispatch uses. Revert check: restore `project_open_agents` to index
+    /// only `task.agent` and this count is 0.
+    #[test]
+    fn project_open_agents_attributes_a_named_live_pane_from_a_pane_only_history_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = dir.path().join("sandbox");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let state = sandbox.join(".multiverse");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-aaaaaa\t\
+             project=sandbox\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\t\
+             reason=\tbranch=main\n\
+             2020-01-01T00:05:00+00:00\tevent=started\ttask=20250101-builder-aaaaaa\t\
+             pane=w1:p9\n",
+        )
+        .unwrap();
+        let config = two_project_config(&sandbox, &other);
+        let agents = [LiveAgentRef {
+            name: Some("sandbox-buil-st"),
+            pane: Some("w1:p9"),
+            cwd: None,
         }];
         let counts = project_open_agents(&config, &agents);
         assert_eq!(counts.get("sandbox").copied(), Some(1));
@@ -3129,5 +3171,47 @@ scale = "percent"
                 "builtin-only builder chain must stay resolved ({provider_name}/{builtin_name}): {rows:?}"
             );
         }
+    }
+
+    fn named(name: &str) -> LiveAgentRef<'_> {
+        LiveAgentRef {
+            name: Some(name),
+            pane: None,
+            cwd: None,
+        }
+    }
+
+    /// Same `demo` / `demo-nexu-cx` fixture as the board and workers
+    /// surface tests for card `20261207-b-245feb` item (a).
+    #[test]
+    fn live_nexus_projects_marks_demo_the_same_way_as_board_and_workers() {
+        let config = load_config_str(
+            "\
+[accounts.seat]
+kind = \"codex\"
+short = \"cx\"
+config_dir_var = \"CODEX_HOME\"
+config_dir = \"/tmp\"
+pool = \"codex:t\"
+interactive = true
+
+[projects.demo]
+path = \"/tmp\"
+autostart = false
+",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let live = live_nexus_projects(&config, &[named("demo-nexu-cx")]);
+        assert!(
+            live.contains("demo"),
+            "live nexu pane must list demo: {live:?}"
+        );
+
+        let idle = live_nexus_projects(&config, &[]);
+        assert!(
+            idle.is_empty(),
+            "no live pane must leave demo out: {idle:?}"
+        );
     }
 }

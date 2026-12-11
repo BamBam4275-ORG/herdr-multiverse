@@ -9,6 +9,44 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-12-11
+
+### Fixed
+
+- Dispatch: occupancy looks a pane-only task up by `task.pane` when
+  `task.agent` is missing, matching reconcile's working-state join, and a
+  `cached_lane_porcelain` `None` for an existing lane (unreadable git)
+  holds the fleet slot. A missing worktree is still not dirty by omission.
+  `sanitize_task_id` also drops Unicode format characters (bidi
+  overrides/isolates, zero-width, U+061C, U+180E) so they cannot disguise
+  a displayed task id.
+- CLI tests: pane-only seat-cap assertions use HashMap `contains_key`
+  instead of `.get(k).is_some()`, so clippy `-D warnings` stays clean
+  (`clippy::unnecessary_get_then_check`).
+- Tests: mv-state chmod-then-expect-denied fixtures skip when the process
+  can still write after a restrictive chmod (uid 0 ignores mode bits),
+  instead of asserting a silent lock skip or a failed delete that never
+  happens.
+- Tests: hub-mail fallback and chmod-then-expect-denied CLI tests skip when
+  the process can still write after a restrictive chmod (uid 0 ignores mode
+  bits), instead of asserting a permission warning that never fires.
+- CLI: `workers` and `check` join a pane-only task by `task.pane` when
+  `task.agent` is missing, matching dispatch/council seat occupancy, so a
+  pane-only working pane appears on the workers seats line and is
+  attributed to its project. `seatstate::nexus_agent_names` uses the same
+  agent-then-pane key so a pane-only Nexus is excluded from worker splits.
+- CLI: board, workers, and check share one live-Nexus predicate — the
+  project name, plus the current and legacy Nexus agent names on the
+  project's configured Nexus seat — so the dormant/parked
+  label cannot disagree across those surfaces.
+- Dispatch/council: seat-cap counts join a pane-only task by `task.pane`
+  when `task.agent` is missing, matching fleet occupancy, so a cap-1 seat
+  holding that pane refuses the next dispatch with the same text as a
+  named task.
+- Tests: hub-mail tombstone append-denied check skips when the process can
+  still append after chmod 0o400 (uid 0 ignores mode bits), while tombstone
+  length, mode, and the idempotent second migration still run.
+
 ## [0.1.38] - 2026-12-11
 
 ### Changed

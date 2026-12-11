@@ -567,22 +567,12 @@ pub(super) fn is_nexus_session_name(config: &Config, name: &str) -> bool {
     })
 }
 
-/// Whether `agents` contains a live Nexus pane for `project` — matching
-/// its project name or its current/legacy Nexus agent name on any seat.
+/// Whether `agents` contains a live Nexus pane for `project` — the same
+/// predicate board and check use ([`super::fleet_facts::is_live_nexus_name`]).
 fn project_has_live_nexus(config: &Config, project: &Project, agents: &[LiveAgent]) -> bool {
-    if agents.iter().any(|agent| agent.name == project.name) {
-        return true;
-    }
-    let short = project.short.as_deref().unwrap_or("");
-    config.accounts.values().any(|account| {
-        [
-            mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
-            mv_engine::fleet_start::nexus_legacy_agent_name(&project.name, &account.short, short),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|nexus| agents.iter().any(|agent| agent.name == nexus))
-    })
+    agents
+        .iter()
+        .any(|agent| super::fleet_facts::is_live_nexus_name(config, project, &agent.name))
 }
 
 const DASH: &str = "\u{2014}";
@@ -840,6 +830,22 @@ fn is_open_agent_status(status: &str) -> bool {
     matches!(status, "working" | "blocked")
 }
 
+/// Agent-status map keyed the way [`super::dispatch::live_status_for_task`]
+/// looks a task up: agent name, and also `pane_id` so a pane-only history
+/// row still joins (card `20261211-b-28f68b`).
+fn occupancy_statuses(agents: &[LiveAgent]) -> HashMap<String, String> {
+    let mut statuses = HashMap::new();
+    for agent in agents {
+        if !agent.name.is_empty() {
+            statuses.insert(agent.name.clone(), agent.status.clone());
+        }
+        if !agent.pane.is_empty() {
+            statuses.insert(agent.pane.clone(), agent.status.clone());
+        }
+    }
+    statuses
+}
+
 /// Python `accounts.open_agent_counts` (`accounts.py:686-861`), keyed by
 /// today's config account name so the seats line can look up
 /// `sorted(config.accounts)` the same way `board.workers_snapshot` does.
@@ -853,11 +859,7 @@ fn open_seat_counts<'a>(
     history: &[(&'a Project, &'a mv_state::tasks::SweepTask)],
     agents: &[LiveAgent],
 ) -> BTreeMap<&'a str, u32> {
-    let status_by_name: HashMap<&str, &str> = agents
-        .iter()
-        .filter(|agent| !agent.name.is_empty())
-        .map(|agent| (agent.name.as_str(), agent.status.as_str()))
-        .collect();
+    let statuses = occupancy_statuses(agents);
     let mut project_root_status: HashMap<&str, &str> = HashMap::new();
     for agent in agents {
         if !agent.name.is_empty() || agent.cwd.is_empty() {
@@ -868,15 +870,15 @@ fn open_seat_counts<'a>(
 
     let mut latest: HashMap<&str, usize> = HashMap::new();
     for (index, (_, task)) in history.iter().enumerate() {
-        let Some(agent) = task.agent.as_deref() else {
+        let Some(key) = super::dispatch::occupancy_join_key(task) else {
             continue;
         };
         let keep_existing = latest
-            .get(agent)
+            .get(key)
             .copied()
             .is_some_and(|existing| history[existing].1.dispatch_ordinal >= task.dispatch_ordinal);
         if !keep_existing {
-            latest.insert(agent, index);
+            latest.insert(key, index);
         }
     }
 
@@ -891,11 +893,7 @@ fn open_seat_counts<'a>(
         let Some(account) = super::dispatch::resolve_task_account(task, config) else {
             continue;
         };
-        let mut status = task
-            .agent
-            .as_deref()
-            .and_then(|name| status_by_name.get(name).copied())
-            .unwrap_or("");
+        let mut status = super::dispatch::live_status_for_task(task, &statuses).unwrap_or("");
         let mut root_fallback = false;
         let write_scope_none = Role::from_any_config_key(&task.role)
             .ok()
@@ -1324,15 +1322,15 @@ fn build_report_with_histories(
             let mut latest_by_agent: HashMap<&str, (&Project, &mv_state::tasks::SweepTask)> =
                 HashMap::new();
             for &(project, task) in &history {
-                let Some(agent_name) = task.agent.as_deref() else {
+                let Some(key) = super::dispatch::occupancy_join_key(task) else {
                     continue;
                 };
                 // `>=` preserves `Iterator::max_by_key`'s last-wins tie-break.
                 let replace = latest_by_agent
-                    .get(agent_name)
+                    .get(key)
                     .is_none_or(|(_, existing)| task.dispatch_ordinal >= existing.dispatch_ordinal);
                 if replace {
-                    latest_by_agent.insert(agent_name, (project, task));
+                    latest_by_agent.insert(key, (project, task));
                 }
             }
             let mut rows = Vec::new();
@@ -1350,7 +1348,10 @@ fn build_report_with_histories(
                 if !is_dispatched_name(config, &agent.name) {
                     continue;
                 }
-                let joined = latest_by_agent.get(agent.name.as_str()).copied();
+                let joined = latest_by_agent
+                    .get(agent.name.as_str())
+                    .or_else(|| latest_by_agent.get(agent.pane.as_str()))
+                    .copied();
                 if let Some((project, task)) = joined {
                     let seat = task.account.as_deref().unwrap_or(DASH);
                     *project_counts.entry(&project.name).or_default() += 1;
@@ -1422,11 +1423,7 @@ fn build_report_with_histories(
             // the same listing — never a second tally kept here.
             // Deduplicate by canonical root the same way `dispatch::fleet_histories`
             // does, reusing `histories` instead of folding every log again.
-            let statuses: HashMap<String, String> = agents
-                .iter()
-                .filter(|agent| !agent.name.is_empty())
-                .map(|agent| (agent.name.clone(), agent.status.clone()))
-                .collect();
+            let statuses = occupancy_statuses(agents);
             let mut seen_roots: HashSet<PathBuf> = HashSet::new();
             // Card 20261207-b-540d0a: an own-queue project's on-pin lanes
             // are shown in their own section, never in `workers N/CAP`.
@@ -2373,6 +2370,46 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         assert!(text.contains("sandbox 1 open"), "{text}");
     }
 
+    /// Card `20261211-b-28f68b`: a pane-only routing-log task (no `agent=`)
+    /// whose pane is listed `working` occupies the workers seats line, the
+    /// same count dispatch holds against that seat's cap. Revert check:
+    /// restore `open_seat_counts` / `latest_by_agent` to skip
+    /// `task.agent` None and this seats line is 0.
+    #[test]
+    fn pane_only_working_task_occupies_its_seat() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.projects.get_mut("sandbox").unwrap().path =
+            mv_config::placeholder::MaybePlaceholder::parse(root.path().to_str().unwrap());
+        std::fs::create_dir(root.path().join(".multiverse")).unwrap();
+        let task = "20261105-builder-abcdef";
+        let stamp = "2020-01-01T00:00:00Z";
+        std::fs::write(
+            root.path().join(".multiverse/routing.log"),
+            format!(
+                "{stamp}\tevent=dispatch\ttask={task}\tproject=sandbox\trole=builder\taccount=seat-b\tbranch=main\n\
+                 {stamp}\tevent=started\ttask={task}\tpane=w1:p9\n"
+            ),
+        )
+        .unwrap();
+        let agents = [LiveAgent {
+            name: "sandbox-scou-sb".into(),
+            status: "working".into(),
+            pane: "w1:p9".into(),
+            ..Default::default()
+        }];
+        let text = render(&config, Some(&agents));
+        assert!(
+            text.contains("seats: seat-b 1"),
+            "a pane-only working task must occupy its dispatch seat: {text}"
+        );
+        assert!(
+            text.contains(task),
+            "latest_by_agent must join the live pane to the pane-only row: {text}"
+        );
+        assert!(text.contains("sandbox 1 open"), "{text}");
+    }
+
     #[test]
     fn idle_unrecorded_task_past_grace_does_not_occupy_its_seat() {
         let root = tempfile::tempdir().unwrap();
@@ -2765,18 +2802,13 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         );
     }
 
-    /// `live_statuses_from`'s own helper: [`crate::commands::dispatch::
-    /// fleet_open_counts`] joins a task to Herdr's listing by agent name
-    /// to raw status, the same map [`status_by_name`] builds here — so
-    /// every `fleet_cap_count_*` test feeds it the identical listing
-    /// `render`/[`open_seat_counts`] already see, instead of re-deriving a
-    /// second shape of the same fixture.
+    /// [`occupancy_statuses`]: [`crate::commands::dispatch::fleet_open_counts`]
+    /// joins a task to Herdr's listing by agent name, else pane, the same
+    /// map `render`/[`open_seat_counts`] already see — so every
+    /// `fleet_cap_count_*` test feeds it the identical listing instead of
+    /// re-deriving a second shape of the same fixture.
     fn live_statuses_from(agents: &[LiveAgent]) -> HashMap<String, String> {
-        agents
-            .iter()
-            .filter(|agent| !agent.name.is_empty())
-            .map(|agent| (agent.name.clone(), agent.status.clone()))
-            .collect()
+        occupancy_statuses(agents)
     }
 
     /// Card `20261116-b-8b5b22`: a non-recorded, still-status-file-less
@@ -4170,6 +4202,55 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         assert!(
             output.contains("1 unrecorded outcome(s), needs --reconcile"),
             "{output}"
+        );
+    }
+
+    /// Same `demo` / `demo-nexu-cx` fixture as the board and check
+    /// surface tests for card `20261207-b-245feb` item (a).
+    #[test]
+    fn dormant_label_marks_demo_the_same_way_as_board_and_check() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".multiverse")).unwrap();
+        let config = load_config_str(
+            &format!(
+                "\
+[accounts.seat]
+kind = \"codex\"
+short = \"cx\"
+config_dir_var = \"CODEX_HOME\"
+config_dir = \"/tmp\"
+pool = \"codex:t\"
+interactive = true
+
+[projects.demo]
+path = {:?}
+autostart = false
+",
+                root.path()
+            ),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let live = [LiveAgent {
+            name: "demo-nexu-cx".into(),
+            status: "idle".into(),
+            ..Default::default()
+        }];
+        let live_text = render(&config, Some(&live));
+        assert!(
+            live_text
+                .lines()
+                .any(|line| { line == "projects: demo 0 open, ceiling 3" }),
+            "live nexu pane must clear dormant:\n{live_text}"
+        );
+        assert!(!live_text.contains("dormant (manual start)"), "{live_text}");
+
+        let idle_text = render(&config, Some(&[]));
+        assert!(
+            idle_text
+                .lines()
+                .any(|line| { line == "projects: demo 0 open, ceiling 3, dormant (manual start)" }),
+            "no live pane must mark demo dormant:\n{idle_text}"
         );
     }
 }

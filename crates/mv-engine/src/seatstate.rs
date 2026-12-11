@@ -138,12 +138,25 @@ pub fn is_nexus_role(role: &str) -> bool {
     Role::from_any_config_key(role).is_ok_and(|role| role == Role::Nexus)
 }
 
-/// Every live agent name whose *newest* routing-log dispatch, across the
-/// given project roots, is Nexus-role — the same per-name dedup
+/// Occupancy join key for a routing-log task: agent name when present and
+/// non-empty, otherwise pane id. Same order `commands::dispatch`'s
+/// `occupancy_join_key` uses; mv-engine cannot call that helper, so this
+/// crate keeps a local copy (card `20261211-b-28f68b`).
+fn occupancy_join_key(task: &mv_state::tasks::SweepTask) -> Option<&str> {
+    task.agent
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .or_else(|| task.pane.as_deref().filter(|pane| !pane.is_empty()))
+}
+
+/// Every occupancy join key whose *newest* routing-log dispatch, across the
+/// given project roots, is Nexus-role — the same per-key dedup
 /// `commands::dispatch`'s `latest_tasks_by_agent` applies (a name is
 /// reissued once its previous occupant is no longer live, so an older
-/// dispatch under the same name must never outvote a newer one). Feeds
-/// [`seat_open_counts_from_payload`]'s worker/Nexus split so `check`/
+/// dispatch under the same name must never outvote a newer one). A
+/// pane-only Nexus (`task.agent` missing) is keyed by `task.pane` so
+/// [`seat_open_counts_from_payload`] can still exclude it from worker
+/// splits (card `20261211-b-28f68b`). Feeds that split so `check`/
 /// `accounts`/`review_policy`/`seat show` agree with `dispatch`/`council`
 /// about what counts against a seat's own cap (cards `20261115-b-234610`,
 /// `20261115-b-4ded07`).
@@ -153,10 +166,13 @@ pub fn nexus_agent_names(project_roots: &[PathBuf]) -> HashSet<String> {
         let mut tasks = mv_state::tasks::sweep_tasks(root);
         tasks.sort_by_key(|task| task.dispatch_ordinal);
         for task in tasks {
-            let Some(agent) = task.agent else {
+            let Some(key) = occupancy_join_key(&task) else {
                 continue;
             };
-            latest.insert(agent, (task.dispatch_ordinal, is_nexus_role(&task.role)));
+            latest.insert(
+                key.to_string(),
+                (task.dispatch_ordinal, is_nexus_role(&task.role)),
+            );
         }
     }
     latest
@@ -174,11 +190,12 @@ pub struct SeatOpenCounts {
 }
 
 /// Role-aware sibling of [`open_count_from_payload`]: same trailing
-/// `-<short>` name match, but a matched name present in `nexus_agents`
-/// ([`nexus_agent_names`]) counts toward `nexus` rather than `workers` — so
-/// a busy Nexus pane never inflates a worker seat's cap count, and an
-/// account's own `nexus_slots` cap can be read against `nexus` directly
-/// (card `20261115-b-234610`).
+/// `-<short>` name match, but a matched name *or pane id* present in
+/// `nexus_agents` ([`nexus_agent_names`]) counts toward `nexus` rather
+/// than `workers` — so a busy Nexus pane never inflates a worker seat's
+/// cap count, including a pane-only Nexus keyed by `pane_id` (card
+/// `20261211-b-28f68b`), and an account's own `nexus_slots` cap can be
+/// read against `nexus` directly (card `20261115-b-234610`).
 pub fn seat_open_counts_from_payload(
     payload: &serde_json::Value,
     short: &str,
@@ -193,7 +210,11 @@ pub fn seat_open_counts_from_payload(
             .filter(|(_, suffix)| suffix.parse::<u32>().is_ok())
             .map_or(name, |(base, _)| base);
         if name.ends_with(&format!("-{short}")) || base.ends_with(&format!("-{short}")) {
-            if nexus_agents.contains(name) {
+            let pane = agent
+                .get("pane_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if nexus_agents.contains(name) || (!pane.is_empty() && nexus_agents.contains(pane)) {
                 counts.nexus += 1;
             } else {
                 counts.workers += 1;
@@ -746,6 +767,47 @@ mod tests {
         assert!(
             !names.contains("mv-shared-1-se"),
             "the later worker dispatch must win over the earlier Nexus one"
+        );
+    }
+
+    /// Card `20261211-b-28f68b`: a pane-only Nexus (`agent=` missing) is
+    /// keyed by `task.pane` so the worker/Nexus split can still exclude it.
+    /// Revert check: restore `nexus_agent_names` to skip `task.agent` None
+    /// and this set is empty.
+    #[test]
+    fn nexus_agent_names_identifies_a_pane_only_nexus_role_dispatch() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
+        std::fs::write(
+            project.path().join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-nexus-aaaaaa\t\
+             role=nexus\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20250101-nexus-aaaaaa\t\
+             pane=w1:p9\n",
+        )
+        .unwrap();
+        let names = nexus_agent_names(&[project.path().to_path_buf()]);
+        assert!(
+            names.contains("w1:p9"),
+            "a pane-only Nexus must be keyed by its pane"
+        );
+    }
+
+    #[test]
+    fn seat_open_counts_from_payload_classifies_a_pane_only_nexus_by_pane_id() {
+        let payload = serde_json::json!({"result": {"agents": [
+            {"name": "mv-nexus-1-se", "pane_id": "w1:p9", "agent_status": "working"},
+            {"name": "mv-builder-2-se", "pane_id": "w1:p2", "agent_status": "working"}
+        ]}});
+        let mut nexus_agents = HashSet::new();
+        nexus_agents.insert("w1:p9".to_string());
+        let counts = seat_open_counts_from_payload(&payload, "se", &nexus_agents).unwrap();
+        assert_eq!(
+            counts,
+            SeatOpenCounts {
+                workers: 1,
+                nexus: 1
+            }
         );
     }
 

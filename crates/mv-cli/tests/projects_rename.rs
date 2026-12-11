@@ -606,6 +606,22 @@ fn midway_failure_restores_every_file_byte_identically() {
     // are rewritten first, then moving directives/alpha.md -> beta.md fails with EACCES.
     let directives_dir = fx.state_dir.join("directives");
     fs::set_permissions(&directives_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = directives_dir.join(".mode-probe");
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok()
+    {
+        let _ = fs::remove_file(&probe);
+        fs::set_permissions(&directives_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!(
+            "skipping midway_failure_restores_every_file_byte_identically: \
+             this process can still create a file in directives/ after chmod 0o500 \
+             (permission bits not enforced, e.g. uid 0)"
+        );
+        return;
+    }
 
     let out = mv_in(
         &fx.sandbox,

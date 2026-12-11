@@ -1498,11 +1498,7 @@ pub(super) fn fleet_working_count(config: &Config, working: &HashMap<String, Str
         histories.iter().flat_map(|(root, tasks)| {
             tasks
                 .iter()
-                .filter(|task| {
-                    task.agent
-                        .as_ref()
-                        .is_some_and(|name| working.contains_key(name))
-                })
+                .filter(|task| live_status_for_task(task, working).is_some())
                 .map(move |task| (root.as_path(), task, true))
         }),
         Some(working),
@@ -1703,20 +1699,20 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
         .filter(|(root, task, _)| {
             !live_statuses.is_some_and(|statuses| {
                 task.file_status.is_some()
-                    && !task.agent.as_deref().is_some_and(|name| {
-                        statuses.get(name).is_some_and(|status| status == "working")
-                    })
-                    // Match reconcile's dirty-done gate, using the
-                    // reader's probe so counting never refreshes Git's
-                    // index or writes another project's history.
+                    && live_status_for_task(task, statuses) != Some("working")
+                    // Match reconcile's dirty-done gate for a *known-clean*
+                    // tree, using the reader's probe so counting never
+                    // refreshes Git's index. A missing worktree is never
+                    // dirty by omission (`lane_porcelain`). `None` for an
+                    // existing directory is unreadable git: unknown never
+                    // frees a slot.
                     && (task.file_status != Some(mv_state::tasks::TaskStatus::Done)
                         || !mv_state::tasks::is_writing_role(&task.role)
-                        || super::board_data::cached_lane_porcelain(
+                        || lane_porcelain_is_known_clean(
                             root,
-                            mv_state::tasks::lane_task_id(task),
+                            task,
                             lane_caches.entry(*root).or_default(),
-                        )
-                        .is_none_or(|porcelain| porcelain.is_empty()))
+                        ))
             })
         })
     {
@@ -1745,12 +1741,52 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
     engine_dispatch::OccupiedList::new(task_ids, untagged)
 }
 
+/// Live `agent_status` for `task`. The fleet map is keyed by agent name
+/// (`agent_status_by_name`); reconcile keys the same question by pane.
+/// When `task.agent` is missing, look the task up by `task.pane` so a
+/// pane-only row is still counted. `pub(super)` so `commands::council`'s
+/// seat-cap fold reuses this join rather than a third copy (card
+/// `20261211-b-9cfbb4`).
+pub(super) fn live_status_for_task<'a>(
+    task: &mv_state::tasks::SweepTask,
+    statuses: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(agent) = task.agent.as_deref().filter(|name| !name.is_empty()) {
+        return statuses.get(agent).map(String::as_str);
+    }
+    task.pane
+        .as_deref()
+        .filter(|pane| !pane.is_empty())
+        .and_then(|pane| statuses.get(pane))
+        .map(String::as_str)
+}
+
+/// Whether a writing-role `done` lane is known clean for capacity. A
+/// missing worktree is never dirty by omission; an existing directory
+/// whose `git status --porcelain` could not be read is unknown and must
+/// not free a slot.
+fn lane_porcelain_is_known_clean(
+    root: &Path,
+    task: &mv_state::tasks::SweepTask,
+    cache: &mut super::board_data::LaneProbeCache,
+) -> bool {
+    match super::board_data::cached_lane_porcelain(root, mv_state::tasks::lane_task_id(task), cache)
+    {
+        Some(porcelain) => porcelain.is_empty(),
+        None => !root
+            .join(".multiverse/worktrees")
+            .join(mv_state::tasks::lane_task_id(task))
+            .is_dir(),
+    }
+}
+
 /// Whether an unrecorded task still holds a live pane or agent —
 /// [`fleet_open_counts`]'s own join, matched to the `workers N/CAP` row
 /// count: live when Herdr's listing still lists the task's dispatched
 /// agent name at all, whatever its `agent_status` (card
 /// `20261122-b-4ad223`: an idle/done lane waiting on its own background
-/// shell still holds its pane), or when the task is still within its
+/// shell still holds its pane), or — when `task.agent` is missing — its
+/// pane id, or when the task is still within its
 /// account's post-dispatch
 /// [`grace_open_counts`]-style startup grace (so a pane Herdr has not
 /// caught up on yet is never mistaken for stranded). `live_statuses` of
@@ -1770,11 +1806,7 @@ fn is_task_pane_still_open(
     let Some(statuses) = live_statuses else {
         return true;
     };
-    if task
-        .agent
-        .as_deref()
-        .is_some_and(|agent| statuses.contains_key(agent))
-    {
+    if live_status_for_task(task, statuses).is_some() {
         return true;
     }
     let Some(account) = resolve_task_account(task, config) else {
@@ -1876,15 +1908,22 @@ fn agent_status_by_name(result: &CommandResult) -> HashMap<String, String> {
         return statuses;
     };
     for agent in agents {
-        if let (Some(name), Some(status)) = (agent["name"].as_str(), agent["agent_status"].as_str())
-        {
+        let Some(status) = agent["agent_status"].as_str() else {
+            continue;
+        };
+        if let Some(name) = agent["name"].as_str().filter(|name| !name.is_empty()) {
             statuses.insert(name.to_string(), status.to_string());
+        }
+        // Pane-only history rows look this map up by `task.pane` when
+        // `task.agent` is None (`live_status_for_task`).
+        if let Some(pane) = agent["pane_id"].as_str().filter(|pane| !pane.is_empty()) {
+            statuses.insert(pane.to_string(), status.to_string());
         }
     }
     statuses
 }
 
-/// Latest routing-log task per Herdr agent name, across every configured
+/// Latest routing-log task per occupancy join key, across every configured
 /// project — Python's `latest` dict (`accounts.py:769-781`). A name is
 /// reissued once its previous occupant is no longer live (`naming.py`), so
 /// several routing-log records sharing one reissued name must collapse to
@@ -1894,6 +1933,11 @@ fn agent_status_by_name(result: &CommandResult) -> HashMap<String, String> {
 /// own append order), never by `sweep_tasks`'s returned order, which is an
 /// alphabetical task-id sort with no chronology of its own. Critic finding
 /// 4 (card `20261105-b-5e4d10`).
+///
+/// The join key is the agent name when `task.agent` is present, otherwise
+/// `task.pane` — the same order [`live_status_for_task`] looks a task up
+/// (card `20261211-b-9cfbb4`), so a pane-only row still occupies its
+/// seat's cap.
 fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
     let mut latest: HashMap<String, mv_state::tasks::SweepTask> = HashMap::new();
     for project in config.projects.values() {
@@ -1906,12 +1950,23 @@ fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::Sw
         let mut tasks = mv_state::tasks::sweep_tasks(&root);
         tasks.sort_by_key(|task| task.dispatch_ordinal);
         for task in tasks {
-            if let Some(agent) = task.agent.clone() {
-                latest.insert(agent, task);
+            if let Some(key) = occupancy_join_key(&task) {
+                latest.insert(key.to_string(), task);
             }
         }
     }
     latest
+}
+
+/// Seat-cap / fleet occupancy join key for a routing-log task: agent name
+/// when present and non-empty, otherwise pane id. Matches the lookup
+/// order in [`live_status_for_task`]. `pub(super)` so council's `latest`
+/// map keys the same way.
+pub(super) fn occupancy_join_key(task: &mv_state::tasks::SweepTask) -> Option<&str> {
+    task.agent
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .or_else(|| task.pane.as_deref().filter(|pane| !pane.is_empty()))
 }
 
 /// Drop a trailing all-digit instance suffix (`-2`, `-3`, …) the way
@@ -1965,16 +2020,20 @@ pub(crate) fn resolve_task_account<'a>(
 /// account that actually dispatched each pane — not read off the agent's
 /// own name (Python's `open_agent_counts`, `accounts.py:769-800`: "An
 /// agent's account is not read off its own name ... but off the dispatch
-/// record that started it"). `latest` is `name` keyed, deduped to the
-/// newest dispatch of that name ([`latest_tasks_by_agent`]); an agent name
-/// not found there at all — a hand-started pane, the human's own
-/// interactive seat, an agent from a project no longer configured — still
-/// contributes to no seat's count, exactly Python's stated behavior,
-/// rather than guessing a seat from a trailing name segment that happens
-/// to match one. Critic finding 5 (card `20261105-b-5e4d10`). A dispatch
-/// whose `account=` is no longer a config key (the seat was renamed)
-/// still counts, recovered from the agent name's trailing short — Python's
-/// `account_by_short` (`accounts.py:784-804`).
+/// record that started it"). `latest` is keyed by [`occupancy_join_key`]
+/// (agent name, else pane) and deduped to the newest dispatch of that key
+/// ([`latest_tasks_by_agent`]); a listing name not found there at all — a
+/// hand-started pane, the human's own interactive seat, an agent from a
+/// project no longer configured — still contributes to no seat's count,
+/// exactly Python's stated behavior, rather than guessing a seat from a
+/// trailing name segment that happens to match one. Critic finding 5
+/// (card `20261105-b-5e4d10`). A dispatch whose `account=` is no longer a
+/// config key (the seat was renamed) still counts, recovered from the
+/// agent name's trailing short — Python's `account_by_short`
+/// (`accounts.py:784-804`). A pane-only task (`task.agent` missing) is
+/// joined through [`live_status_for_task`] and attributed via
+/// [`resolve_task_account`] off the routing-log `account=` (card
+/// `20261211-b-9cfbb4`).
 /// Card `20261115-b-65fe80`: a busy Nexus pane never holds a seat's
 /// open-agent cap hostage — that cap now counts worker panes only, with
 /// Nexus capacity sized separately by the account's own `nexus_slots`.
@@ -1987,13 +2046,13 @@ fn live_seat_counts(
     config: &Config,
 ) -> HashMap<String, u32> {
     let mut counts = HashMap::new();
-    for (name, status) in statuses {
+    for task in latest.values() {
+        let Some(status) = live_status_for_task(task, statuses) else {
+            continue;
+        };
         if !is_open_agent_status(status) {
             continue;
         }
-        let Some(task) = latest.get(name) else {
-            continue;
-        };
         if is_nexus_role(&task.role) {
             continue;
         }
@@ -2031,9 +2090,11 @@ fn live_seat_counts(
 /// sharing a reissued name could both credit the same seat.
 ///
 /// A task already counted open by `statuses` (so already present in
-/// [`live_seat_counts`]'s own tally) is skipped here — this only ever adds
-/// the grace credit [`live_seat_counts`] could not have already given it,
-/// never double-counts one open pane.
+/// [`live_seat_counts`]'s own tally) is skipped here, joined through
+/// [`live_status_for_task`] so a pane-only row already listed working is
+/// not credited a second time — this only ever adds the grace credit
+/// [`live_seat_counts`] could not have already given it, never
+/// double-counts one open pane.
 fn grace_open_counts(
     config: &Config,
     statuses: &HashMap<String, String>,
@@ -2051,11 +2112,7 @@ fn grace_open_counts(
         let Some(account) = resolve_task_account(task, config) else {
             continue;
         };
-        let already_open = task
-            .agent
-            .as_deref()
-            .and_then(|agent| statuses.get(agent))
-            .is_some_and(|status| is_open_agent_status(status));
+        let already_open = live_status_for_task(task, statuses).is_some_and(is_open_agent_status);
         if already_open {
             continue;
         }
@@ -11017,6 +11074,136 @@ review_scope = "repo"
         }
     }
 
+    fn occupancy_task(
+        task_id: &str,
+        agent: Option<&str>,
+        pane: Option<&str>,
+        file_status: Option<mv_state::tasks::TaskStatus>,
+    ) -> mv_state::tasks::SweepTask {
+        let old = time::macros::datetime!(2020-01-01 00:00:00 UTC);
+        mv_state::tasks::SweepTask {
+            task_id: task_id.into(),
+            branch: "main".into(),
+            role: "builder".into(),
+            pane: pane.map(str::to_string),
+            file_status,
+            unrecognized_status: None,
+            recorded: false,
+            agent: agent.map(str::to_string),
+            account: Some("seat-b".into()),
+            dispatched_at: Some(old),
+            started_at: Some(old),
+            dispatch_ordinal: 1,
+            status: None,
+            outcome_state: None,
+            outcome_ordinal: None,
+            revisions: 0,
+        }
+    }
+
+    /// Critic 97b294: occupancy keys working-state by agent name while
+    /// reconcile keys by pane. A pane-only task (`agent` missing) must
+    /// still hold a slot when its pane is live.
+    #[test]
+    fn fleet_occupancy_counts_a_pane_only_task_by_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join("fleet");
+        std::fs::create_dir_all(fleet.join(".multiverse")).unwrap();
+        let toml = format!(
+            "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\
+             [projects.fleet]\npath = \"{}\"\n\
+             [projects.fleet.chains]\nbuilder = [\"seat-b\"]\n\
+             [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
+             [roles.builder.models]\ncodex = \"gpt-test\"\n",
+            fleet.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let pane_only = occupancy_task("20261207-builder-pane01", None, Some("w1:p9"), None);
+        let live = HashMap::from([("w1:p9".into(), "working".into())]);
+        let tagged = [(fleet.as_path(), &pane_only, true)];
+        assert_eq!(
+            fleet_worker_occupancy_from_tagged(&config, tagged, Some(&live)).total(),
+            1,
+            "a live pane-only task must hold a fleet slot"
+        );
+        assert_eq!(
+            fleet_worker_count_from_tagged(&config, tagged, Some(&HashMap::new())),
+            0,
+            "a pane-only task whose pane is gone (past grace) must not hold a slot"
+        );
+    }
+
+    /// Same join through `sweep_tasks` / `fleet_open_counts` / `fleet_working_count`:
+    /// a dispatch with no `agent=` and a `started` pane is counted by pane.
+    #[test]
+    fn fleet_open_counts_and_working_count_a_pane_only_routing_log_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("here");
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-pane01\tproject=here\trole=builder\taccount=seat\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-pane01\tpane=w1:p9\n",
+        )
+        .unwrap();
+        let toml = format!(
+            "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:test\"\n\
+             [projects.here]\npath = \"{}\"\n",
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let live = HashMap::from([("w1:p9".into(), "working".into())]);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+        assert_eq!(fleet_working_count(&config, &live), 1);
+        assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 0);
+        assert_eq!(fleet_working_count(&config, &HashMap::new()), 0);
+    }
+
+    /// Critic 97b294: `cached_lane_porcelain` returning None for an
+    /// existing lane (git unreadable) must hold the slot. A missing
+    /// worktree is still not dirty by omission and may free it.
+    #[test]
+    fn fleet_open_counts_holds_a_slot_when_lane_porcelain_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("here");
+        let task = "20250101-builder-aaaaaa";
+        std::fs::create_dir_all(root.join(".multiverse/tasks").join(task)).unwrap();
+        std::fs::write(
+            root.join(".multiverse/tasks").join(task).join("status"),
+            "done",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=here\trole=builder\taccount=seat\tagent=here-buil-st\tbranch=main\n"
+            ),
+        )
+        .unwrap();
+        // Directory exists but is not a git worktree, so `git status
+        // --porcelain` fails and `cached_lane_porcelain` returns None.
+        std::fs::create_dir_all(root.join(".multiverse/worktrees").join(task)).unwrap();
+        let toml = format!(
+            "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:test\"\n\
+             [projects.here]\npath = \"{}\"\n",
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let live = HashMap::from([("here-buil-st".into(), "done".into())]);
+        assert_eq!(
+            fleet_open_counts(&config, "", Some(&live)).0,
+            1,
+            "unreadable porcelain on an existing lane must not free a slot"
+        );
+
+        std::fs::remove_dir_all(root.join(".multiverse/worktrees").join(task)).unwrap();
+        assert_eq!(
+            fleet_open_counts(&config, "", Some(&live)).0,
+            0,
+            "a gone worktree is never dirty by omission"
+        );
+    }
+
     fn ok_result(payload: serde_json::Value) -> CommandResult {
         CommandResult {
             argv: Vec::new(),
@@ -11054,6 +11241,26 @@ review_scope = "repo"
             checked_agent_statuses(&ok_result(serde_json::json!({"result": {"agents": []}}))),
             Some(HashMap::new())
         );
+    }
+
+    #[test]
+    fn agent_status_by_name_indexes_pane_id_so_pane_only_tasks_can_join() {
+        let statuses = agent_status_by_name(&ok_result(serde_json::json!({
+            "result": {
+                "agents": [
+                    {
+                        "name": "here-buil-st",
+                        "pane_id": "w1:p9",
+                        "agent_status": "working"
+                    }
+                ]
+            }
+        })));
+        assert_eq!(
+            statuses.get("here-buil-st").map(String::as_str),
+            Some("working")
+        );
+        assert_eq!(statuses.get("w1:p9").map(String::as_str), Some("working"));
     }
 
     /// Card `20261105-fixer-9d070c`: before this task, a seat's open count
@@ -11348,6 +11555,274 @@ review_scope = "repo"
             Some(&1),
             "grace must credit the live short when the recorded account name is gone"
         );
+    }
+
+    fn pane_only_seat_config(project: &Path, dir: &Path) -> Config {
+        let toml = format!(
+            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            project.display(),
+            dir.display(),
+        );
+        load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+    }
+
+    fn write_pane_only_routing_log(project: &Path) {
+        std::fs::create_dir_all(project.join(".multiverse/tasks/20261207-builder-pane01")).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-pane01\tproject=p\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-pane01\tpane=w1:p9\n",
+        )
+        .unwrap();
+    }
+
+    fn write_named_seat_routing_log(project: &Path) {
+        std::fs::create_dir_all(project.join(".multiverse/tasks/20261207-builder-named1")).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-builder-named1\tproject=p\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tagent=here-buil-se\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-builder-named1\tpane=w1:p9\n",
+        )
+        .unwrap();
+    }
+
+    /// Card `20261211-b-9cfbb4`: a pane-only routing-log task (no `agent=`)
+    /// whose pane is listed `working` occupies the dispatch account's seat
+    /// cap, the same count a named task produces. Revert check: restore
+    /// `latest_tasks_by_agent` to insert only `task.agent` and this count
+    /// is missing while the named control below still returns 1.
+    #[test]
+    fn live_seat_counts_counts_a_pane_only_working_task_against_its_dispatch_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        write_pane_only_routing_log(&project);
+        let config = pane_only_seat_config(&project, dir.path());
+        let latest = latest_tasks_by_agent(&config);
+        assert!(
+            latest.contains_key("w1:p9"),
+            "a pane-only task must be keyed by its pane"
+        );
+
+        let mut statuses = HashMap::new();
+        statuses.insert("w1:p9".to_string(), "working".to_string());
+        let pane_only = live_seat_counts(&statuses, &latest, &config);
+
+        write_named_seat_routing_log(&project);
+        let named_latest = latest_tasks_by_agent(&config);
+        let mut named_statuses = HashMap::new();
+        named_statuses.insert("here-buil-se".to_string(), "working".to_string());
+        let named = live_seat_counts(&named_statuses, &named_latest, &config);
+        assert_eq!(
+            pane_only.get("se"),
+            Some(&1),
+            "a live pane-only worker must occupy the routing-log account's cap"
+        );
+        assert_eq!(
+            pane_only.get("se"),
+            named.get("se"),
+            "pane-only and named occupancy of the same seat must match"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: the same pane-only task with its pane
+    /// absent and past startup grace does not occupy the seat — matching
+    /// [`is_task_pane_still_open`]. Revert check: credit every unrecorded
+    /// pane-only row in `grace_open_counts` without the grace window and
+    /// this returns 1.
+    #[test]
+    fn live_seat_counts_frees_a_pane_only_task_whose_pane_is_gone_past_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        write_pane_only_routing_log(&project);
+        let config = pane_only_seat_config(&project, dir.path());
+        let latest = latest_tasks_by_agent(&config);
+        let statuses = HashMap::new();
+        let counts = live_seat_counts(&statuses, &latest, &config);
+        assert_eq!(
+            counts.get("se"),
+            None,
+            "an unlisted pane-only task is not live-open"
+        );
+        let past_grace = time::macros::datetime!(2020-01-01 01:00:00 UTC);
+        let grace = grace_open_counts(&config, &statuses, &latest, past_grace);
+        assert_eq!(
+            grace.get("se"),
+            None,
+            "past grace, a gone pane-only pane must free the seat"
+        );
+        let pane_only = latest.get("w1:p9").expect("pane-only keyed by pane");
+        assert!(
+            !is_task_pane_still_open(&config, pane_only, Some(&statuses)),
+            "is_task_pane_still_open's past-grace rule must match the seat-cap fold"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: a listing that cannot be asked must still
+    /// count the pane-only task, the same fail-closed rule
+    /// [`is_task_pane_still_open`] applies to a named task. Revert check:
+    /// drop the `live_statuses` `None => true` arm in
+    /// `is_task_pane_still_open` and this is false.
+    #[test]
+    fn is_task_pane_still_open_fails_closed_for_a_pane_only_task_when_the_listing_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        write_pane_only_routing_log(&project);
+        let config = pane_only_seat_config(&project, dir.path());
+        let latest = latest_tasks_by_agent(&config);
+        let pane_only = latest.get("w1:p9").expect("pane-only keyed by pane");
+        assert!(
+            is_task_pane_still_open(&config, pane_only, None),
+            "a failed listing must not free a pane-only task"
+        );
+        assert_eq!(
+            fleet_open_counts(&config, "", None).0,
+            1,
+            "fleet occupancy must keep the pane-only slot when the listing fails"
+        );
+        write_named_seat_routing_log(&project);
+        let named_latest = latest_tasks_by_agent(&config);
+        let named = named_latest
+            .get("here-buil-se")
+            .expect("named task keyed by agent");
+        assert_eq!(
+            is_task_pane_still_open(&config, pane_only, None),
+            is_task_pane_still_open(&config, named, None),
+            "fail-closed must apply identically to pane-only and named tasks"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: grace must not double-count a pane-only
+    /// task Herdr already lists as working. Revert check: restore
+    /// `already_open` to a name-only `statuses.get(agent)` lookup and this
+    /// credits the seat a second time.
+    #[test]
+    fn grace_open_counts_does_not_double_count_a_listed_pane_only_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        write_pane_only_routing_log(&project);
+        let config = pane_only_seat_config(&project, dir.path());
+        let latest = latest_tasks_by_agent(&config);
+        let mut listed = HashMap::new();
+        listed.insert("w1:p9".to_string(), "working".to_string());
+        let just_after_started = time::macros::datetime!(2020-01-01 00:00:30 UTC);
+        let counts = grace_open_counts(&config, &listed, &latest, just_after_started);
+        assert_eq!(
+            counts.get("se"),
+            None,
+            "already open per Herdr's listing — grace adds nothing more"
+        );
+        let unlisted = HashMap::new();
+        let counts = grace_open_counts(&config, &unlisted, &latest, just_after_started);
+        assert_eq!(
+            counts.get("se"),
+            Some(&1),
+            "within grace and unlisted, a pane-only task still credits the seat"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: a cap-1 seat holding a pane-only working
+    /// pane refuses the next dispatch with the same `at cap: 1/1 open
+    /// agents` text a named task produces. Revert check: restore
+    /// `latest_tasks_by_agent` to insert only `task.agent` and the
+    /// pane-only plan selects the seat instead of refusing.
+    #[test]
+    fn a_cap1_seat_refuses_the_next_dispatch_for_a_pane_only_working_task() {
+        let pane_only_agents =
+            r#"[{"name":"here-buil-se","pane_id":"w1:p9","agent_status":"working"}]"#;
+        let named_agents =
+            r#"[{"name":"demo-scou-sa","pane_id":"w1:p9","agent_status":"working"}]"#;
+        let pane_only_log =
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-scout-pane01\tproject=demo\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\treason=\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-scout-pane01\tpane=w1:p9\n";
+        let named_log =
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-scout-named1\tproject=demo\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\treason=\tagent=demo-scou-sa\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-scout-named1\tpane=w1:p9\n";
+
+        let pane_only_text = cap1_plan_refusal(pane_only_agents, pane_only_log);
+        let named_text = cap1_plan_refusal(named_agents, named_log);
+        assert!(
+            pane_only_text.contains("at cap: 1/1 open agents"),
+            "pane-only working pane must refuse a cap-1 seat: {pane_only_text}"
+        );
+        assert!(
+            named_text.contains("at cap: 1/1 open agents"),
+            "named working pane is the control refusal: {named_text}"
+        );
+        let pane_line = pane_only_text
+            .lines()
+            .find(|line| line.contains("at cap: 1/1 open agents"))
+            .expect("pane-only refusal names the cap");
+        let named_line = named_text
+            .lines()
+            .find(|line| line.contains("at cap: 1/1 open agents"))
+            .expect("named refusal names the cap");
+        assert_eq!(
+            pane_line, named_line,
+            "pane-only and named cap refusals must use the same text"
+        );
+    }
+
+    /// Card `20261211-b-9cfbb4`: the same pane-only task with an empty
+    /// listing, past grace, frees the cap-1 seat so the next dispatch is
+    /// selected. Revert check: count every unrecorded pane-only row as
+    /// open regardless of listing/grace and this plan refuses.
+    #[test]
+    fn a_cap1_seat_admits_when_a_pane_only_task_is_gone_past_grace() {
+        let script = write_fake_herdr_agents("[]");
+        let _guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n\
+                 [seats.seat-a]\nmax_lanes = 1\n",
+                project.display()
+            ),
+            "",
+        );
+        write_routing_log(
+            &project,
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261207-scout-pane01\tproject=demo\trole=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\treason=\tbranch=main\n\
+             2020-01-01T00:00:00+00:00\tevent=started\ttask=20261207-scout-pane01\tpane=w1:p9\n",
+        );
+        let request = grant_dispatch_request(&project, &config_path, "scout", true);
+        let plan = RealEngine
+            .plan(&request)
+            .expect("past-grace gone pane must free the seat");
+        assert!(
+            plan.dry_run_report.contains("seat-a"),
+            "cap-1 seat must be selected once the pane-only occupant is gone: {}",
+            plan.dry_run_report
+        );
+    }
+
+    fn cap1_plan_refusal(agents_json: &str, routing_log: &str) -> String {
+        let script = write_fake_herdr_agents(agents_json);
+        let _guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n\
+                 [seats.seat-a]\nmax_lanes = 1\n",
+                project.display()
+            ),
+            "",
+        );
+        write_routing_log(&project, routing_log);
+        let request = grant_dispatch_request(&project, &config_path, "scout", true);
+        match RealEngine.plan(&request) {
+            Ok(plan) => panic!("expected a cap refusal, got plan:\n{}", plan.dry_run_report),
+            Err(err) => super::engine_error_text(err),
+        }
     }
 
     /// Critic finding 3 / card `20261102-b-47a7b3`: `--role` is new input
