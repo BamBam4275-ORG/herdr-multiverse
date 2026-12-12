@@ -2492,6 +2492,8 @@ const HEAVY_SLOT_CAPACITY_MAX: u32 = 4;
 pub struct Heavy {
     pub local_slots: u32,
     pub remote_slots: u32,
+    pub per_project_held: u32,
+    pub per_project_waiting: u32,
     /// Operator-owned SSH alias; never emitted in status output.
     pub build_host: Option<String>,
     /// Optional cross-state-directory lock; off by default.
@@ -2504,6 +2506,8 @@ impl Default for Heavy {
         Self {
             local_slots: 1,
             remote_slots: 1,
+            per_project_held: 1,
+            per_project_waiting: 1,
             build_host: None,
             host_lock: None,
             default_wait: std::time::Duration::from_secs(30 * 60),
@@ -2560,6 +2564,8 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
         &[
             "local_slots",
             "remote_slots",
+            "per_project_held",
+            "per_project_waiting",
             "build_host",
             "host_lock",
             "default_wait",
@@ -2571,6 +2577,13 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
     if local_slots > HEAVY_SLOT_CAPACITY_MAX || remote_slots > HEAVY_SLOT_CAPACITY_MAX {
         return Err(ConfigError::new(format!(
             "heavy: local_slots and remote_slots must be 0..={HEAVY_SLOT_CAPACITY_MAX}"
+        )));
+    }
+    let per_project_held = u32_with_default(table, "heavy", "per_project_held", 0, 1)?;
+    let per_project_waiting = u32_with_default(table, "heavy", "per_project_waiting", 0, 1)?;
+    if per_project_held > HEAVY_SLOT_CAPACITY_MAX || per_project_waiting > HEAVY_SLOT_CAPACITY_MAX {
+        return Err(ConfigError::new(format!(
+            "heavy: per_project_held and per_project_waiting must be 0..={HEAVY_SLOT_CAPACITY_MAX}"
         )));
     }
     let build_host = optional_str(table, "heavy", "build_host")?;
@@ -2598,6 +2611,8 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
     Ok(Heavy {
         local_slots,
         remote_slots,
+        per_project_held,
+        per_project_waiting,
         build_host,
         host_lock,
         default_wait,
@@ -5964,6 +5979,39 @@ mod heavy_tests {
             .warnings
             .iter()
             .any(|w| w.contains("unknown_setting")));
+    }
+
+    #[test]
+    fn heavy_per_project_caps_default_validate_and_accept_boundaries() {
+        let defaults = load_config_str("", Path::new("config.toml")).unwrap();
+        assert_eq!(defaults.heavy.per_project_held, 1);
+        assert_eq!(defaults.heavy.per_project_waiting, 1);
+        for key in ["per_project_held", "per_project_waiting"] {
+            for value in ["0", "4"] {
+                let config = load_config_str(
+                    &format!("[heavy]\n{key} = {value}\n"),
+                    Path::new("config.toml"),
+                )
+                .unwrap();
+                assert!(config.warnings.is_empty());
+                let actual = if key == "per_project_held" {
+                    config.heavy.per_project_held
+                } else {
+                    config.heavy.per_project_waiting
+                };
+                assert_eq!(actual, value.parse::<u32>().unwrap());
+            }
+            for value in ["5", "-1", "true", "'1'", "1.5"] {
+                assert!(
+                    load_config_str(
+                        &format!("[heavy]\n{key} = {value}\n"),
+                        Path::new("config.toml")
+                    )
+                    .is_err(),
+                    "{key} = {value}"
+                );
+            }
+        }
     }
 
     #[test]

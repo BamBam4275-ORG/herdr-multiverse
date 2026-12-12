@@ -987,7 +987,7 @@ fn prepare_dispatch_hub_mail(
     None
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Rectangle {
     pane: String,
     x: f64,
@@ -1037,8 +1037,17 @@ fn rectangles(result: &CommandResult) -> Option<Vec<Rectangle>> {
 /// nothing with every new worker.
 const MIN_PANE_ROWS: f64 = 12.0;
 
-/// [`placement`]'s decision: split an existing pane in two, or give up on
-/// this tab's column and open a new tab instead.
+/// A new pane narrower than this many columns is crowded: an agent's
+/// composer and tool output wrap every few words, and a width split halves
+/// the pane it splits. Unlike `MIN_PANE_ROWS`, this floor never stops a
+/// split — a worker always gets a pane in the caller's own tab, never a new
+/// tab (card `20261212-b-f5b6ea`) — it only makes dispatch warn that the
+/// tab is crowded.
+const MIN_PANE_COLS: f64 = 40.0;
+
+/// `placement`'s decision: which pane to split in two, and which way.
+/// There is deliberately no new-tab outcome (card `20261212-b-f5b6ea`):
+/// every worker pane is a split in the caller's own tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Placement {
     /// `None` pane means "split `--current`", matching Python's own `None`
@@ -1046,78 +1055,78 @@ enum Placement {
     /// own believe-neither-the-layout-nor-our-id cases: the origin pane
     /// missing from the layout here mirrors Python's `mine not in rects`.
     Split(Option<String>, &'static str),
-    /// No pane in the target column can be split without a half dropping
-    /// below [`MIN_PANE_ROWS`].
-    NewTab,
 }
 
-/// Where to put the next pane. Reuses the nearest specialist column to the
-/// right, stacking below its **tallest** pane rather than its most
-/// recently created one — splitting the smallest pane in the column over
-/// and over is exactly what squashed a live builder to 4 rows (card
-/// `20261108-b-35a7f8`). With no such column yet, make the first
-/// right-hand split: a width split, so no pane's row count is ever at
-/// risk. If the column's tallest pane cannot be split in half without
-/// either half dropping below [`MIN_PANE_ROWS`], no pane in it is safe to
-/// split at all, so a new tab is called for instead.
+/// Where to put the next pane: always a split in the origin's own tab,
+/// never a new tab (card `20261212-b-f5b6ea`).
+///
+/// The worker columns are the panes right of the origin, grouped by left
+/// edge. Walking them from the **rightmost** back toward the origin, the
+/// first column whose tallest pane can be halved without either half
+/// dropping below `MIN_PANE_ROWS` gets a down split of that pane —
+/// the tallest rather than the most recently created, since splitting the
+/// smallest pane in a column over and over is exactly what squashed a live
+/// builder to 4 rows (card `20261108-b-35a7f8`). When no column has such a
+/// pane, a new column is added on the right: a width split of the
+/// rightmost column's tallest pane, whatever its width (`crowding_warning`
+/// reports a split under `MIN_PANE_COLS`). Equally tall panes resolve to
+/// the lowest one, so the choice never depends on the order Herdr lists
+/// panes in. With no worker column yet, the first right-hand split is a
+/// width split of the origin itself, so no pane's row count is ever at
+/// risk.
 fn placement(current: &str, layout: &[Rectangle]) -> Placement {
     let Some(origin) = layout.iter().find(|r| r.pane == current) else {
         return Placement::Split(None, "right");
     };
-    let right = layout
+    let workers: Vec<&Rectangle> = layout
         .iter()
         .filter(|r| r.x >= origin.x + origin.width - 1.0)
-        .min_by(|a, b| a.x.total_cmp(&b.x));
-    let Some(column) = right else {
-        return Placement::Split(Some(current.into()), "right");
+        .collect();
+    let mut columns: Vec<f64> = Vec::new();
+    for pane in &workers {
+        if !columns.iter().any(|x| (x - pane.x).abs() <= 1.0) {
+            columns.push(pane.x);
+        }
+    }
+    columns.sort_by(|a, b| b.total_cmp(a));
+    let tallest = |column: f64| {
+        workers
+            .iter()
+            .filter(|r| (r.x - column).abs() <= 1.0)
+            .max_by(|a, b| a.height.total_cmp(&b.height).then(a.y.total_cmp(&b.y)))
     };
-    let tallest = layout
+    if let Some(roomy) = columns
         .iter()
-        .filter(|r| (r.x - column.x).abs() <= 1.0)
-        .max_by(|a, b| a.height.total_cmp(&b.height))
-        .unwrap_or(column);
-    if tallest.height >= 2.0 * MIN_PANE_ROWS {
-        Placement::Split(Some(tallest.pane.clone()), "down")
-    } else {
-        Placement::NewTab
+        .filter_map(|&column| tallest(column))
+        .find(|pane| pane.height >= 2.0 * MIN_PANE_ROWS)
+    {
+        return Placement::Split(Some(roomy.pane.clone()), "down");
+    }
+    match columns.first().and_then(|&column| tallest(column)) {
+        Some(rightmost) => Placement::Split(Some(rightmost.pane.clone()), "right"),
+        None => Placement::Split(Some(current.into()), "right"),
     }
 }
 
-/// The Herdr calls needed to open a new tab in `current`'s own workspace,
-/// as [`placement`]'s fallback once no pane in its target column can be
-/// split without dropping below [`MIN_PANE_ROWS`] — card
-/// `20261108-b-35a7f8`. Returns the new tab's root pane.
-fn open_overflow_tab(
-    herdr: &mut impl Herdr,
-    current: &str,
-    cwd: &Path,
-    label: &str,
-    env: &[(&str, &str)],
-) -> Result<String, RunnerError> {
-    let got = checked(herdr, argv::pane_get(current), COMMAND_TIMEOUT)?;
-    let workspace = got
-        .payload
-        .as_ref()
-        .and_then(|payload| payload["result"]["pane"]["workspace_id"].as_str())
-        .ok_or_else(|| {
-            RunnerError::Refused(format!(
-                "pane {current:?} has no workspace_id; cannot open an overflow tab for it"
-            ))
-        })?
-        .to_string();
-    let created = checked(
-        herdr,
-        argv::tab_create(&workspace, cwd, label, env, false),
-        COMMAND_TIMEOUT,
-    )?;
-    created
-        .payload
-        .as_ref()
-        .and_then(|payload| payload["result"]["root_pane"]["pane_id"].as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            RunnerError::Refused("new tab created, but its pane was not returned".into())
-        })
+/// The one dispatch warning line for a width split whose halves fall under
+/// `MIN_PANE_COLS`. The split still happens — a worker is never sent to a
+/// new tab (card `20261212-b-f5b6ea`) — but the tab is now crowded, and
+/// the warning names the pane being split and the size of each half.
+/// `None` for a down split, a split of `--current` (nothing to measure),
+/// or halves at or above the floor.
+fn crowding_warning(decision: &Placement, layout: &[Rectangle]) -> Option<String> {
+    let Placement::Split(Some(pane), "right") = decision else {
+        return None;
+    };
+    let rect = layout.iter().find(|r| r.pane == *pane)?;
+    let half = rect.width / 2.0;
+    (half < MIN_PANE_COLS).then(|| {
+        format!(
+            "the Nexus tab is crowded: splitting pane {pane} ({:.0}x{:.0}) right \
+             leaves two {half:.0}x{:.0} panes, under the {MIN_PANE_COLS:.0}-column floor",
+            rect.width, rect.height, rect.height
+        )
+    })
 }
 
 fn equalize(herdr: &mut impl Herdr, pane: &str) {
@@ -1219,13 +1228,53 @@ fn row_panes(layout: &[Rectangle], anchor: &str) -> Option<Vec<Rectangle>> {
 /// divider. Stops once every width is within 1 column of an equal share,
 /// a resize comes back `changed: false`, or 10 passes have run.
 fn equalize_row(herdr: &mut impl Herdr, anchor: &str) {
+    equalize_widths(herdr, anchor, |layout| row_panes(layout, anchor));
+}
+
+/// The worker panes crossing `anchor`'s vertical midpoint, sorted left to
+/// right: one pane per worker column at that height, and never `origin`
+/// (the caller's own pane, the Nexus) or anything left of it. `None` when
+/// either pane is missing from `layout`.
+fn worker_row(layout: &[Rectangle], origin: &str, anchor: &str) -> Option<Vec<Rectangle>> {
+    let home = layout.iter().find(|r| r.pane == origin)?;
+    let target = layout.iter().find(|r| r.pane == anchor)?;
+    let edge = home.x + home.width - 1.0;
+    let middle = target.y + target.height / 2.0;
+    let mut row: Vec<Rectangle> = layout
+        .iter()
+        .filter(|r| r.x >= edge && r.y <= middle && middle < r.y + r.height)
+        .cloned()
+        .collect();
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    Some(row)
+}
+
+/// Evens out the widths of the worker columns right of `origin`, measured
+/// across the row `anchor` (the pane just split off) sits in — card
+/// `20261212-b-f5b6ea`'s re-balance after every split, alongside
+/// `equalize`'s row heights within a column. `origin`'s own width is never
+/// touched: the row starts at the first worker column's left edge, and
+/// only dividers between worker panes move. Same bounded, fail-open loop
+/// as `equalize_row`: a resize refusal never loses the dispatch.
+fn equalize_columns(herdr: &mut impl Herdr, origin: &str, anchor: &str) {
+    equalize_widths(herdr, anchor, |layout| worker_row(layout, origin, anchor));
+}
+
+/// The resize loop behind `equalize_row` and `equalize_columns`: `select`
+/// picks the row to even out of each layout read, and a reply whose row
+/// changes length ends it.
+fn equalize_widths(
+    herdr: &mut impl Herdr,
+    anchor: &str,
+    select: impl Fn(&[Rectangle]) -> Option<Vec<Rectangle>>,
+) {
     let Ok(result) = checked(herdr, argv::pane_layout(anchor), COMMAND_TIMEOUT) else {
         return;
     };
     let Some(layout) = rectangles(&result) else {
         return;
     };
-    let Some(mut row) = row_panes(&layout, anchor) else {
+    let Some(mut row) = select(&layout) else {
         return;
     };
     if row.len() < 2 {
@@ -1280,7 +1329,7 @@ fn equalize_row(herdr: &mut impl Herdr, anchor: &str) {
                 let Some(new_layout) = rectangles(&synthetic) else {
                     break;
                 };
-                let Some(new_row) = row_panes(&new_layout, anchor) else {
+                let Some(new_row) = select(&new_layout) else {
                     break;
                 };
                 if new_row.len() != count {
@@ -2835,7 +2884,8 @@ pub struct StartedDispatch {
 /// project has none, in a fresh workspace of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanePlacement {
-    /// Split beside this pane, or open an overflow tab in its workspace.
+    /// Split a pane in this pane's own tab — never a new tab — then
+    /// re-balance the worker columns there.
     Beside(String),
     /// Create a workspace with this label, rooted at the launch's working
     /// directory, and run the dispatch in its root pane.
@@ -3006,9 +3056,10 @@ pub fn start_dispatch_at(
     )
 }
 
-/// Open the dispatch's pane — a split beside the anchor pane, an overflow
-/// tab, or a fresh workspace's root pane ([`PanePlacement`]) — after a
-/// last fleet-halt check, record it the instant it exists, and label it.
+/// Open the dispatch's pane — a split in the anchor pane's own tab (never
+/// a new tab, card `20261212-b-f5b6ea`), or a fresh workspace's root pane
+/// ([`PanePlacement`]) — after a last fleet-halt check, record it the
+/// instant it exists, and label it.
 /// `owned_pane`/`owned_agent` are set as soon as the pane exists, and
 /// `owned_workspace` as soon as a [`PanePlacement::NewWorkspace`] exists,
 /// so [`finalize_dispatch_attempt`] knows what to clean up even when a
@@ -3045,49 +3096,44 @@ fn create_pane<S: DispatchStore>(
         .map_or(Placement::Split(None, "right"), |panes| {
             placement(current_pane, panes)
         });
+    let crowded = layout
+        .as_deref()
+        .and_then(|panes| crowding_warning(&decision, panes));
     // The fleet could have been halted since planning; this is the last
     // check before a pane is actually created (finding 5).
     store.check_halt_before_pane_creation()?;
-    let pane = match decision {
-        Placement::Split(split_pane, direction) => {
-            let split = checked(
-                herdr,
-                argv::pane_split(
-                    &launch.cwd,
-                    &env,
-                    split_pane.as_deref(),
-                    split_pane.is_none(),
-                    Some(direction),
-                    false,
-                ),
-                COMMAND_TIMEOUT,
-            )?;
-            let pane = pane_id_from(&split)?;
-            if pane.trim().is_empty()
-                || pane == current_pane
-                || split_pane.as_deref() == Some(pane.as_str())
-                || layout
-                    .as_ref()
-                    .is_some_and(|panes| panes.iter().any(|p| p.pane == pane))
-            {
-                return Err(RunnerError::Refused(
-                    "split did not return a new pane id".into(),
-                ));
-            }
-            equalize(herdr, &pane);
-            pane
-        }
-        Placement::NewTab => {
-            let pane =
-                open_overflow_tab(herdr, current_pane, &launch.cwd, &pane_label(launch), &env)?;
-            if pane.trim().is_empty() || pane == current_pane {
-                return Err(RunnerError::Refused(
-                    "new tab did not return a usable pane id".into(),
-                ));
-            }
-            pane
-        }
-    };
+    let Placement::Split(split_pane, direction) = decision;
+    let split = checked(
+        herdr,
+        argv::pane_split(
+            &launch.cwd,
+            &env,
+            split_pane.as_deref(),
+            split_pane.is_none(),
+            Some(direction),
+            false,
+        ),
+        COMMAND_TIMEOUT,
+    )?;
+    let pane = pane_id_from(&split)?;
+    if pane.trim().is_empty()
+        || pane == current_pane
+        || split_pane.as_deref() == Some(pane.as_str())
+        || layout
+            .as_ref()
+            .is_some_and(|panes| panes.iter().any(|p| p.pane == pane))
+    {
+        return Err(RunnerError::Refused(
+            "split did not return a new pane id".into(),
+        ));
+    }
+    if let Some(warning) = crowded {
+        store.warn(&warning);
+    }
+    // Re-balance after every split (card `20261212-b-f5b6ea`): row heights
+    // within the new pane's column, then widths across the worker columns.
+    equalize(herdr, &pane);
+    equalize_columns(herdr, current_pane, &pane);
     label_created_pane(store, herdr, launch, pane, owned_pane, owned_agent)
 }
 
@@ -4837,8 +4883,9 @@ mod tests {
     // module's test suite. `pane layout` is never implemented by
     // `fake-herdr` either (confirmed by reading it: no such arm exists),
     // so every dispatch through `fixture()`'s `Fake` already takes
-    // `Placement::Split(None, "right")` and never reaches `pane resize`/
-    // `tab create`; only the actions below are ever exercised here.
+    // `Placement::Split(None, "right")` and never reaches `pane resize`
+    // (dispatch never calls `tab create` at all); only the actions below
+    // are ever exercised here.
     // `Shape::record`/`Shape::envelope`/`pre_rename_agent` are reused
     // directly from `mv_herdr::shapes` so record defaults, template
     // fields, and shape validation stay identical to the real fake.
@@ -9286,12 +9333,12 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         assert_eq!(fake.called("pane", "close").len(), 1);
     }
 
-    /// Updated for card `20261108-b-35a7f8`: `placement` now returns the
-    /// `Placement` enum (to make room for the `NewTab` fallback) instead of
-    /// a bare `(Option<String>, &str)` tuple. The panes chosen are
-    /// unchanged — `top` and `bottom` are equally tall here, and a tie
-    /// still resolves to the later pane, same as the old bottom-of-column
-    /// pick — only the wrapping type is new.
+    /// `placement` returns the `Placement` enum (card `20261108-b-35a7f8`)
+    /// rather than a bare tuple. `top` and `bottom` are equally tall, and a
+    /// tie resolves to the lower pane, same as the old bottom-of-column
+    /// pick. Card `20261212-b-f5b6ea` widened the search from the nearest
+    /// right column to every worker column, rightmost first, so `far` (a
+    /// second, roomy worker column) takes the next pane once it exists.
     #[test]
     fn split_placement_stacks_in_the_nearest_right_column() {
         let rectangle = |pane: &str, x, y, height| Rectangle {
@@ -9301,6 +9348,15 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             width: 100.0,
             height,
         };
+        let column = [
+            rectangle("caller", 0.0, 0.0, 100.0),
+            rectangle("top", 100.0, 0.0, 50.0),
+            rectangle("bottom", 100.0, 50.0, 50.0),
+        ];
+        assert_eq!(
+            placement("caller", &column),
+            Placement::Split(Some("bottom".into()), "down")
+        );
         let layout = [
             rectangle("caller", 0.0, 0.0, 100.0),
             rectangle("top", 100.0, 0.0, 50.0),
@@ -9309,7 +9365,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         ];
         assert_eq!(
             placement("caller", &layout),
-            Placement::Split(Some("bottom".into()), "down")
+            Placement::Split(Some("far".into()), "down")
         );
         assert_eq!(
             placement("far", &layout),
@@ -9355,13 +9411,14 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         );
     }
 
-    /// Card `20261108-b-35a7f8`, done-when (2): when every pane in the
-    /// target column is too short to halve without a side dropping below
-    /// `MIN_PANE_ROWS` (here both are 10 rows; 10.0 < 2.0 * 12.0), no split
-    /// is safe, so placement gives up on this tab's column and asks for a
-    /// new tab instead.
+    /// Card `20261212-b-f5b6ea` (replacing card `20261108-b-35a7f8`'s
+    /// new-tab fallback): when every pane in the worker column is too
+    /// short to halve without a side dropping below `MIN_PANE_ROWS`
+    /// (12 and 10 rows here; both < 2.0 * 12.0), placement adds a column
+    /// to the right by splitting the column's tallest pane by width — never
+    /// a new tab. Among equally tall panes, the lowest one is split.
     #[test]
-    fn split_placement_opens_a_new_tab_when_no_pane_can_be_split_within_the_minimum() {
+    fn split_placement_splits_right_when_no_pane_can_be_split_within_the_minimum() {
         let rectangle = |pane: &str, x, y, height| Rectangle {
             pane: pane.into(),
             x,
@@ -9369,12 +9426,106 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             width: 100.0,
             height,
         };
-        let layout = [
+        let uneven = [
+            rectangle("caller", 0.0, 0.0, 22.0),
+            rectangle("a", 100.0, 0.0, 12.0),
+            rectangle("b", 100.0, 12.0, 10.0),
+        ];
+        assert_eq!(
+            placement("caller", &uneven),
+            Placement::Split(Some("a".into()), "right")
+        );
+        let even = [
             rectangle("caller", 0.0, 0.0, 20.0),
             rectangle("a", 100.0, 0.0, 10.0),
             rectangle("b", 100.0, 10.0, 10.0),
         ];
-        assert_eq!(placement("caller", &layout), Placement::NewTab);
+        assert_eq!(
+            placement("caller", &even),
+            Placement::Split(Some("b".into()), "right")
+        );
+    }
+
+    /// Card `20261212-b-f5b6ea`: with two worker columns, the rightmost
+    /// takes the next pane while it has room — even when the nearer column
+    /// is taller — then the nearer column once the rightmost is full, and
+    /// a width split of the rightmost column's tallest (here: lowest of
+    /// equals) pane once neither has room.
+    #[test]
+    fn split_placement_targets_the_rightmost_worker_column_first_while_it_has_room() {
+        let rectangle = |pane: &str, x, y, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width: 50.0,
+            height,
+        };
+        let roomy = [
+            rectangle("caller", 0.0, 0.0, 48.0),
+            rectangle("near", 50.0, 0.0, 48.0),
+            rectangle("r1", 100.0, 0.0, 30.0),
+            rectangle("r2", 100.0, 30.0, 18.0),
+        ];
+        assert_eq!(
+            placement("caller", &roomy),
+            Placement::Split(Some("r1".into()), "down")
+        );
+        let rightmost_full = [
+            rectangle("caller", 0.0, 0.0, 48.0),
+            rectangle("near", 50.0, 0.0, 48.0),
+            rectangle("r1", 100.0, 0.0, 16.0),
+            rectangle("r2", 100.0, 16.0, 16.0),
+            rectangle("r3", 100.0, 32.0, 16.0),
+        ];
+        assert_eq!(
+            placement("caller", &rightmost_full),
+            Placement::Split(Some("near".into()), "down")
+        );
+        let both_full = [
+            rectangle("caller", 0.0, 0.0, 48.0),
+            rectangle("n1", 50.0, 0.0, 16.0),
+            rectangle("n2", 50.0, 16.0, 16.0),
+            rectangle("n3", 50.0, 32.0, 16.0),
+            rectangle("r1", 100.0, 0.0, 16.0),
+            rectangle("r2", 100.0, 16.0, 16.0),
+            rectangle("r3", 100.0, 32.0, 16.0),
+        ];
+        assert_eq!(
+            placement("caller", &both_full),
+            Placement::Split(Some("r3".into()), "right")
+        );
+    }
+
+    /// Card `20261212-b-f5b6ea`: only a width split whose halves fall under
+    /// `MIN_PANE_COLS` warns, and the warning names the pane and both sizes.
+    #[test]
+    fn crowding_warning_names_the_pane_sizes_only_under_the_column_floor() {
+        let rectangle = |pane: &str, width| Rectangle {
+            pane: pane.into(),
+            x: 100.0,
+            y: 0.0,
+            width,
+            height: 18.0,
+        };
+        let layout = [rectangle("narrow", 60.0), rectangle("wide", 80.0)];
+        let warning = crowding_warning(&Placement::Split(Some("narrow".into()), "right"), &layout)
+            .expect("30-column halves are under the 40-column floor");
+        assert!(warning.contains("Nexus tab is crowded"), "{warning}");
+        assert!(warning.contains("narrow (60x18)"), "{warning}");
+        assert!(warning.contains("two 30x18 panes"), "{warning}");
+        assert_eq!(
+            crowding_warning(&Placement::Split(Some("wide".into()), "right"), &layout),
+            None,
+            "40-column halves sit exactly on the floor, not under it"
+        );
+        assert_eq!(
+            crowding_warning(&Placement::Split(Some("narrow".into()), "down"), &layout),
+            None
+        );
+        assert_eq!(
+            crowding_warning(&Placement::Split(None, "right"), &layout),
+            None
+        );
     }
 
     /// Card `20261102-b-01b66f`: `rectangles()` must read each pane's
@@ -9408,84 +9559,414 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         );
     }
 
-    // --- open_overflow_tab (card 20261108-b-35a7f8) -------------------------
+    // --- create_pane in the Nexus tab (card 20261212-b-f5b6ea) -------------
 
-    /// A minimal in-process [`Herdr`] for [`open_overflow_tab`] alone:
-    /// handles exactly `pane get` and `tab create`, panicking on anything
-    /// else, so a call this function was not supposed to make fails loudly
-    /// instead of silently falling through to some unrelated default.
-    struct OverflowFake {
-        workspace: Option<&'static str>,
-        root_pane: Option<&'static str>,
+    /// One tab's binary split tree, as `fake-herdr` models it: `"right"` is
+    /// side by side, `"down"` is stacked, and the ratio is the first
+    /// child's share of the split.
+    enum SplitTree {
+        Leaf(String),
+        Split(&'static str, f64, Box<SplitTree>, Box<SplitTree>),
     }
-    impl Herdr for OverflowFake {
+
+    fn leaf(pane: &str) -> Box<SplitTree> {
+        Box::new(SplitTree::Leaf(pane.into()))
+    }
+
+    fn side_by_side(ratio: f64, first: Box<SplitTree>, second: Box<SplitTree>) -> Box<SplitTree> {
+        Box::new(SplitTree::Split("right", ratio, first, second))
+    }
+
+    fn stacked(ratio: f64, first: Box<SplitTree>, second: Box<SplitTree>) -> Box<SplitTree> {
+        Box::new(SplitTree::Split("down", ratio, first, second))
+    }
+
+    impl SplitTree {
+        fn contains(&self, pane: &str) -> bool {
+            match self {
+                SplitTree::Leaf(id) => id == pane,
+                SplitTree::Split(_, _, first, second) => {
+                    first.contains(pane) || second.contains(pane)
+                }
+            }
+        }
+
+        fn rects(&self, x: f64, y: f64, width: f64, height: f64, out: &mut Vec<Value>) {
+            match self {
+                SplitTree::Leaf(id) => out.push(json!({
+                    "pane_id": id,
+                    "rect": {"x": x, "y": y, "width": width, "height": height},
+                })),
+                SplitTree::Split("right", ratio, first, second) => {
+                    let left = width * ratio;
+                    first.rects(x, y, left, height, out);
+                    second.rects(x + left, y, width - left, height, out);
+                }
+                SplitTree::Split(_, ratio, first, second) => {
+                    let top = height * ratio;
+                    first.rects(x, y, width, top, out);
+                    second.rects(x, y + top, width, height - top, out);
+                }
+            }
+        }
+
+        /// `pane split`: replace leaf `pane` with an even split of it and
+        /// `new`, `new` second (right of or below it).
+        fn split_leaf(&mut self, pane: &str, direction: &'static str, new: &str) -> bool {
+            if matches!(self, SplitTree::Leaf(id) if *id == pane) {
+                let old = std::mem::replace(self, SplitTree::Leaf(String::new()));
+                *self = SplitTree::Split(direction, 0.5, Box::new(old), leaf(new));
+                return true;
+            }
+            match self {
+                SplitTree::Leaf(_) => false,
+                SplitTree::Split(_, _, first, second) => {
+                    first.split_leaf(pane, direction, new)
+                        || second.split_leaf(pane, direction, new)
+                }
+            }
+        }
+
+        /// `pane resize`, as `equalize` and `equalize_widths` read it:
+        /// `down`/`up` grow/shrink `pane` by `amount` of its innermost
+        /// stacked split; `right` moves `pane`'s own right edge right and
+        /// `left` its own left edge left, by `amount` of the side-by-side
+        /// split that edge divides.
+        fn resize(&mut self, pane: &str, direction: &str, amount: f64) -> bool {
+            let SplitTree::Split(split, ratio, first, second) = self else {
+                return false;
+            };
+            let in_first = first.contains(pane);
+            if !in_first && !second.contains(pane) {
+                return false;
+            }
+            let child = if in_first { first } else { second };
+            if child.resize(pane, direction, amount) {
+                return true;
+            }
+            let change = match (*split, direction, in_first) {
+                ("down", "down", true) | ("down", "up", false) => amount,
+                ("down", "down", false) | ("down", "up", true) => -amount,
+                ("right", "right", true) => amount,
+                ("right", "left", false) => -amount,
+                _ => return false,
+            };
+            let next = (*ratio + change).clamp(0.05, 0.95);
+            if (next - *ratio).abs() < 1e-12 {
+                return false;
+            }
+            *ratio = next;
+            true
+        }
+    }
+
+    /// A minimal in-process [`Herdr`] for `create_pane`'s placement and
+    /// re-balance alone: one tab, `width` x `height`, laid out by `tree`.
+    /// Handles `pane layout`/`split`/`resize`/`rename` and panics on
+    /// anything else — a `tab create` above all — so a call dispatch was
+    /// not supposed to make fails loudly.
+    struct TabFake {
+        tree: Box<SplitTree>,
+        width: f64,
+        height: f64,
+        splits: usize,
+        /// Every call's argv after the binary.
+        calls: Vec<Vec<String>>,
+    }
+
+    impl TabFake {
+        fn new(width: f64, height: f64, tree: Box<SplitTree>) -> Self {
+            Self {
+                tree,
+                width,
+                height,
+                splits: 0,
+                calls: Vec::new(),
+            }
+        }
+
+        fn layout(&self) -> Value {
+            let mut panes = Vec::new();
+            self.tree
+                .rects(0.0, 0.0, self.width, self.height, &mut panes);
+            json!({"panes": panes})
+        }
+
+        fn rect(&self, pane: &str) -> Rectangle {
+            let result = CommandResult {
+                argv: vec![],
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                payload: Some(json!({"result": {"layout": self.layout()}})),
+                protocol_error: None,
+            };
+            rectangles(&result)
+                .expect("the fake's own layout must parse")
+                .into_iter()
+                .find(|r| r.pane == pane)
+                .unwrap_or_else(|| panic!("pane {pane} is not in the layout"))
+        }
+
+        fn calls_to(&self, action: &str) -> Vec<&Vec<String>> {
+            self.calls
+                .iter()
+                .filter(|c| c[0] == "pane" && c[1] == action)
+                .collect()
+        }
+
+        /// `(pane, direction)` for every `pane resize`, in order.
+        fn resizes(&self) -> Vec<(String, String)> {
+            self.calls_to("resize")
+                .into_iter()
+                .map(|c| {
+                    (
+                        flag_value(c, "--pane").unwrap().to_owned(),
+                        flag_value(c, "--direction").unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    fn flag_value<'a>(call: &'a [String], name: &str) -> Option<&'a str> {
+        let at = call.iter().position(|a| a == name)?;
+        call.get(at + 1).map(String::as_str)
+    }
+
+    impl Herdr for TabFake {
         fn call(
             &mut self,
             command: &HerdrCommand,
             _timeout: Duration,
         ) -> Result<CommandResult, RunnerError> {
-            let ok = |payload: Option<Value>| CommandResult {
-                argv: command.argv.clone(),
+            let argv = &command.argv;
+            self.calls.push(argv[1..].to_vec());
+            let ok = |payload: Value| CommandResult {
+                argv: argv.clone(),
                 returncode: 0,
                 stdout: String::new(),
                 stderr: String::new(),
-                payload,
+                payload: Some(payload),
                 protocol_error: None,
             };
-            match (command.argv[1].as_str(), command.argv[2].as_str()) {
-                ("pane", "get") => {
-                    let pane = match self.workspace {
-                        Some(workspace) => json!({"workspace_id": workspace}),
-                        None => json!({}),
+            let flag = |name: &str| flag_value(&argv[1..], name).map(str::to_owned);
+            match (argv[1].as_str(), argv[2].as_str()) {
+                ("pane", "layout") => Ok(ok(json!({"result": {"layout": self.layout()}}))),
+                ("pane", "split") => {
+                    let target = flag("--pane").expect("dispatch must name the pane it splits");
+                    let direction = match flag("--direction").as_deref() {
+                        Some("down") => "down",
+                        _ => "right",
                     };
-                    Ok(ok(Some(json!({"result": {"pane": pane}}))))
+                    self.splits += 1;
+                    let new = format!("new{}", self.splits);
+                    assert!(
+                        self.tree.split_leaf(&target, direction, &new),
+                        "split of a pane not in the tab: {target}"
+                    );
+                    Ok(ok(json!({"result": {"pane": {"pane_id": new}}})))
                 }
-                ("tab", "create") => {
-                    let result = match self.root_pane {
-                        Some(pane) => json!({"root_pane": {"pane_id": pane}}),
-                        None => json!({}),
-                    };
-                    Ok(ok(Some(json!({"result": result}))))
+                ("pane", "resize") => {
+                    let pane = flag("--pane").unwrap();
+                    let direction = flag("--direction").unwrap();
+                    let amount: f64 = flag("--amount").unwrap().parse().unwrap();
+                    let changed = self.tree.resize(&pane, &direction, amount);
+                    Ok(ok(json!({"result": {"resize": {
+                        "changed": changed,
+                        "layout": self.layout(),
+                    }}})))
                 }
-                _ => panic!("unexpected herdr call in OverflowFake: {:?}", command.argv),
+                ("pane", "rename") => Ok(ok(json!({"result": {}}))),
+                _ => panic!("unexpected herdr call in TabFake: {argv:?}"),
             }
         }
     }
 
-    #[test]
-    fn open_overflow_tab_returns_the_new_tabs_root_pane() {
-        let mut fake = OverflowFake {
-            workspace: Some("w1"),
-            root_pane: Some("w1:p9"),
-        };
-        let pane = open_overflow_tab(&mut fake, "w1:p1", Path::new("/tmp/project"), "label", &[])
-            .expect("workspace and root pane are both present");
-        assert_eq!(pane, "w1:p9");
-    }
-
-    #[test]
-    fn open_overflow_tab_fails_when_the_current_pane_has_no_workspace_id() {
-        let mut fake = OverflowFake {
-            workspace: None,
-            root_pane: Some("w1:p9"),
-        };
-        let error = open_overflow_tab(&mut fake, "w1:p1", Path::new("/tmp/project"), "label", &[])
-            .unwrap_err();
-        assert!(error.to_string().contains("workspace_id"), "{error}");
-    }
-
-    #[test]
-    fn open_overflow_tab_fails_when_the_new_tab_has_no_root_pane() {
-        let mut fake = OverflowFake {
-            workspace: Some("w1"),
-            root_pane: None,
-        };
-        let error = open_overflow_tab(&mut fake, "w1:p1", Path::new("/tmp/project"), "label", &[])
-            .unwrap_err();
+    /// Run `create_pane` beside `caller` against `tab`, under the fleet
+    /// lock the real caller holds, and return the store for its warnings.
+    fn place_in_tab(tab: &mut TabFake) -> (Sandbox, Store, String) {
+        let (sandbox, mut store, _fake) = fixture();
+        let launch = store.launch.clone();
+        let fleet = store.lock_fleet().unwrap();
+        let (mut owned_pane, mut owned_agent, mut owned_workspace) = (None, None, None);
+        let pane = create_pane(
+            &mut store,
+            tab,
+            &launch,
+            &PanePlacement::Beside("caller".into()),
+            &mut owned_pane,
+            &mut owned_agent,
+            &mut owned_workspace,
+        )
+        .expect("a split in the caller's own tab must succeed");
+        drop(fleet);
+        assert_eq!(owned_pane.as_deref(), Some(pane.as_str()));
         assert!(
-            error.to_string().contains("pane was not returned"),
-            "{error}"
+            !tab.calls.iter().any(|c| c[0] == "tab"),
+            "dispatch must never call `tab create`: {:?}",
+            tab.calls
         );
+        assert!(
+            !tab.calls_to("resize")
+                .iter()
+                .any(|c| flag_value(c, "--pane") == Some("caller")),
+            "the caller's own pane must never be resized: {:?}",
+            tab.calls
+        );
+        (sandbox, store, pane)
+    }
+
+    fn assert_near(actual: f64, expected: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= 1.0,
+            "{what}: {actual} is not within 1 of {expected}"
+        );
+    }
+
+    /// Card `20261212-b-f5b6ea`: a full worker column (18, 15 and 15 rows,
+    /// none halvable above `MIN_PANE_ROWS`) gets a new column to its right
+    /// — a width split of its tallest pane — in the same tab, never a new
+    /// tab. The halves are 90 columns, so nothing is crowded and nothing
+    /// needs evening out.
+    #[test]
+    fn dispatch_splits_a_full_worker_column_to_the_right_without_a_tab() {
+        let mut tab = TabFake::new(
+            240.0,
+            48.0,
+            side_by_side(
+                0.25,
+                leaf("caller"),
+                stacked(0.375, leaf("a"), stacked(0.5, leaf("b"), leaf("c"))),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("a"));
+        assert_eq!(flag_value(split, "--direction"), Some("right"));
+        let new = tab.rect("new1");
+        assert_eq!(
+            (new.x, new.y, new.width, new.height),
+            (150.0, 0.0, 90.0, 18.0)
+        );
+        assert!(tab.resizes().is_empty(), "{:?}", tab.resizes());
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-f5b6ea`: with a second worker column (`d`) already
+    /// beside `a` and both full, the next split goes right of the rightmost
+    /// column's tallest pane, and the worker widths across that row (90, 45
+    /// and 45 columns) are then evened out to 60 each by moving the
+    /// divider between `a` and `d` — never the caller's own edge.
+    #[test]
+    fn dispatch_equalizes_worker_column_widths_after_a_right_split() {
+        let mut tab = TabFake::new(
+            240.0,
+            48.0,
+            side_by_side(
+                0.25,
+                leaf("caller"),
+                stacked(
+                    0.375,
+                    side_by_side(0.5, leaf("a"), leaf("d")),
+                    stacked(0.5, leaf("b"), leaf("c")),
+                ),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("d"));
+        assert_eq!(flag_value(split, "--direction"), Some("right"));
+        assert_eq!(tab.resizes(), [("d".to_owned(), "left".to_owned())]);
+        for worker in ["a", "d", "new1"] {
+            assert_near(tab.rect(worker).width, 60.0, worker);
+        }
+        for full_width in ["b", "c"] {
+            assert_eq!(tab.rect(full_width).width, 180.0, "{full_width}");
+        }
+        let caller = tab.rect("caller");
+        assert_eq!(
+            (caller.x, caller.y, caller.width, caller.height),
+            (0.0, 0.0, 60.0, 48.0)
+        );
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-f5b6ea`: a down split in the rightmost column (its
+    /// 36-row pane halves to 18 + 18 beside a 12-row one) is followed by
+    /// both re-balances — rows evened to 16 each within the column, then
+    /// the 135/45 worker column widths evened to 90 each — and the caller's
+    /// own pane keeps its 60 columns.
+    #[test]
+    fn dispatch_equalizes_rows_and_column_widths_after_a_down_split() {
+        let mut tab = TabFake::new(
+            240.0,
+            48.0,
+            side_by_side(
+                0.25,
+                leaf("caller"),
+                side_by_side(
+                    0.75,
+                    leaf("wide"),
+                    stacked(0.75, leaf("tall"), leaf("short")),
+                ),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("tall"));
+        assert_eq!(flag_value(split, "--direction"), Some("down"));
+        assert_eq!(
+            tab.resizes(),
+            [
+                ("short".to_owned(), "down".to_owned()),
+                ("new1".to_owned(), "left".to_owned()),
+            ]
+        );
+        for row in ["tall", "new1", "short"] {
+            assert_near(tab.rect(row).height, 16.0, row);
+        }
+        for worker in ["wide", "tall", "new1", "short"] {
+            assert_near(tab.rect(worker).width, 90.0, worker);
+        }
+        let caller = tab.rect("caller");
+        assert_eq!(
+            (caller.x, caller.y, caller.width, caller.height),
+            (0.0, 0.0, 60.0, 48.0)
+        );
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-f5b6ea`: a full worker column only 60 columns wide
+    /// still splits right — 30-column halves, under `MIN_PANE_COLS` — rather
+    /// than opening a tab, and dispatch prints exactly one warning naming
+    /// the crowded tab and the pane sizes.
+    #[test]
+    fn a_crowded_nexus_tab_still_splits_right_and_warns_once() {
+        let mut tab = TabFake::new(
+            160.0,
+            48.0,
+            side_by_side(
+                0.625,
+                leaf("caller"),
+                stacked(0.375, leaf("a"), stacked(0.5, leaf("b"), leaf("c"))),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("a"));
+        assert_eq!(flag_value(split, "--direction"), Some("right"));
+        assert_eq!(store.warnings.len(), 1, "{:?}", store.warnings);
+        let warning = &store.warnings[0];
+        assert!(warning.contains("Nexus tab is crowded"), "{warning}");
+        assert!(warning.contains("a (60x18)"), "{warning}");
+        assert!(warning.contains("two 30x18 panes"), "{warning}");
+        let new = tab.rect("new1");
+        assert_eq!((new.x, new.width), (130.0, 30.0));
     }
 
     // --- teardown's equalize_row (card 20261106-b-724e9c) -----------------

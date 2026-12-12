@@ -81,9 +81,25 @@ impl Sandbox {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn add_project(&self, name: &str, relative: &str) {
+        fs::create_dir_all(self.path(relative)).unwrap();
+        let config = self.path("config/config.toml");
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[projects.{name}]\npath = {:?}\n",
+            self.path(relative)
+        ));
+        fs::write(config, text).unwrap();
+    }
+
     fn spawn(&self, args: &[&str]) -> Running {
+        self.spawn_in(args, "project")
+    }
+
+    fn spawn_in(&self, args: &[&str], relative: &str) -> Running {
         Running(Some(
             self.command(args)
+                .current_dir(self.path(relative))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -96,11 +112,15 @@ impl Sandbox {
     }
 
     fn hold_pool(&self, pool: &str, name: &str) -> Gate {
+        self.hold_pool_in(pool, name, "project")
+    }
+
+    fn hold_pool_in(&self, pool: &str, name: &str, relative: &str) -> Gate {
         let started = self.path(&format!("{name}-started"));
         let release = self.path(&format!("{name}-release"));
-        let gate = Gate { release, running: self.spawn(&["heavy", "run", "--pool", pool, "--label", name, "--", "sh", "-c",
+        let gate = Gate { release, running: self.spawn_in(&["heavy", "run", "--pool", pool, "--label", name, "--", "sh", "-c",
             "printf '%s' $$ > \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); [ \"$n\" -lt 1000 ] || exit 98; sleep 0.02; done",
-            "gate", started.to_str().unwrap(), self.path(&format!("{name}-release")).to_str().unwrap()]) };
+            "gate", started.to_str().unwrap(), self.path(&format!("{name}-release")).to_str().unwrap()], relative) };
         until(|| started.exists());
         gate
     }
@@ -312,7 +332,7 @@ fn busy_and_timeout_do_not_execute_the_command() {
 
 #[test]
 fn waiters_are_visible_and_admitted_in_fifo_order() {
-    let sandbox = Sandbox::new("");
+    let sandbox = Sandbox::new("[heavy]\nper_project_waiting = 2\n");
     let mut holder = sandbox.hold("holder");
     let mut first = sandbox.spawn(&[
         "heavy",
@@ -925,7 +945,7 @@ fn task_id_comes_from_the_worktree_cwd_unless_task_is_passed() {
 
 #[test]
 fn status_text_shows_two_of_two_held_on_a_capacity_two_pool() {
-    let sandbox = Sandbox::new("[heavy]\nlocal_slots = 2\n");
+    let sandbox = Sandbox::new("[heavy]\nlocal_slots = 2\nper_project_held = 2\n");
     let mut holder_a = sandbox.hold("job-a");
     let mut holder_b = sandbox.hold("job-b");
     let status = sandbox.status();
@@ -941,4 +961,232 @@ fn status_text_shows_two_of_two_held_on_a_capacity_two_pool() {
     holder_b.release();
     assert!(holder_a.running.wait().success());
     assert!(holder_b.running.wait().success());
+}
+
+#[test]
+fn project_caps_refuse_second_waiter_without_affecting_other_projects_or_pools() {
+    let sandbox = Sandbox::new("[heavy]\nlocal_slots = 2\nbuild_host = 'build-alias'\n");
+    sandbox.add_project("other", "other");
+    let mut holder = sandbox.hold("nexus-job");
+    let lane = "project/.multiverse/worktrees/20260101-builder-abcdef";
+    fs::create_dir_all(sandbox.path(lane)).unwrap();
+    let mut waiting = sandbox.spawn_in(
+        &[
+            "heavy", "run", "--wait", "30s", "--label", "lane-job", "--", "true",
+        ],
+        lane,
+    );
+    sandbox.wait_for_waiters(1);
+    let refused = sandbox.cli(&["heavy", "run", "--", "touch", "refused"]);
+    code(&refused, 1);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    for text in [
+        "sandbox",
+        "local",
+        "held 1/1",
+        "waiting 1/1",
+        "per-project cap",
+        "multiverse heavy grant sandbox",
+    ] {
+        assert!(error.contains(text), "{error}");
+    }
+    assert!(!sandbox.path("project/refused").exists());
+    sandbox.wait_for_waiters(1);
+    let mut other = sandbox.hold_pool_in("local", "other-job", "other");
+    let mut remote = sandbox.hold_pool("remote", "remote-job");
+    let status = sandbox.status();
+    let projects = status["pools"][0]["projects"].as_array().unwrap();
+    let project = projects
+        .iter()
+        .find(|project| project["project"] == "sandbox")
+        .unwrap();
+    assert_eq!(project["held"], 1);
+    assert_eq!(project["waiting"], 1);
+    assert_eq!(project["held_cap"], 1);
+    assert_eq!(project["waiting_cap"], 1);
+    assert!(project["grant"].is_null());
+    assert!(sandbox
+        .status_text()
+        .contains("project sandbox held 1/1; waiting 1/1"));
+    waiting.kill();
+    holder.release();
+    other.release();
+    remote.release();
+    assert!(holder.running.wait().success());
+    assert!(other.running.wait().success());
+    assert!(remote.running.wait().success());
+}
+
+#[test]
+fn racing_cli_requests_allow_exactly_one_waiter_per_project() {
+    let sandbox = Sandbox::new("");
+    let mut holder = sandbox.hold("holder");
+    let args = ["heavy", "run", "--wait", "30s", "--", "true"];
+    let mut contenders = [sandbox.spawn(&args), sandbox.spawn(&args)];
+    until(|| {
+        contenders
+            .iter_mut()
+            .any(|running| running.0.as_mut().unwrap().try_wait().unwrap().is_some())
+    });
+    let codes: Vec<_> = contenders
+        .iter_mut()
+        .map(|running| {
+            running
+                .0
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .map(|status| status.code())
+        })
+        .collect();
+    assert_eq!(
+        codes.iter().filter(|code| **code == Some(Some(1))).count(),
+        1
+    );
+    assert_eq!(codes.iter().filter(|code| code.is_none()).count(), 1);
+    sandbox.wait_for_waiters(1);
+    holder.release();
+    assert!(holder.running.wait().success());
+    let mut codes: Vec<_> = contenders
+        .iter_mut()
+        .map(|running| running.wait().code())
+        .collect();
+    codes.sort();
+    assert_eq!(codes, [Some(0), Some(1)]);
+}
+
+#[test]
+fn heavy_grants_are_audited_replaced_expired_and_revoked() {
+    let sandbox = Sandbox::new("[heavy]\nlocal_slots = 2\nbuild_host = 'build-alias'\n");
+    sandbox.add_project("multiverse", "hub");
+    let mut holder = sandbox.hold("holder");
+    let mut waiter = sandbox.spawn(&[
+        "heavy", "run", "--wait", "30s", "--label", "waiter", "--", "true",
+    ]);
+    sandbox.wait_for_waiters(1);
+    code(
+        &sandbox.cli(&["heavy", "run", "--no-wait", "--", "true"]),
+        1,
+    );
+    code(
+        &sandbox.cli(&["heavy", "grant", "sandbox", "--slots", "1", "--for", "1h"]),
+        0,
+    );
+    assert!(waiter.wait().success());
+    let grant_path = sandbox.path("state/heavy/grants/sandbox.json");
+    let grant: Value = serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
+    assert_eq!(grant["local_slots"], 1);
+    assert_eq!(grant["remote_slots"], 1);
+    let status = sandbox.status();
+    let project = status["pools"][0]["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project"] == "sandbox")
+        .unwrap();
+    assert_eq!(project["held_cap"], 2);
+    assert_eq!(project["waiting_cap"], 2);
+    assert_eq!(project["grant"]["expires_at"], grant["expires_at"]);
+    let text = sandbox.status_text();
+    assert!(
+        text.contains("grant local +1, remote +1; expires"),
+        "{text}"
+    );
+    let log = sandbox.path("hub/.multiverse/mail/routing.log");
+    let audit = fs::read_to_string(&log).unwrap();
+    assert_eq!(audit.lines().count(), 1);
+    assert!(audit.contains("event=heavy-grant"), "{audit}");
+    assert!(audit.contains("project=sandbox"), "{audit}");
+    code(
+        &sandbox.cli(&[
+            "heavy", "grant", "sandbox", "--slots", "2", "--pool", "remote", "--for", "24h",
+        ]),
+        0,
+    );
+    let mut grant: Value = serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
+    assert_eq!(grant["local_slots"], 0);
+    assert_eq!(grant["remote_slots"], 2);
+    grant["expires_at"] = Value::String("2000-01-01T00:00:00Z".into());
+    fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
+    let status = sandbox.status();
+    let project = status["pools"][0]["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project"] == "sandbox")
+        .unwrap();
+    assert!(project["grant"].is_null());
+    assert_eq!(project["held_cap"], 1);
+    assert!(!grant_path.exists());
+    for revoke in [vec!["--revoke"], vec!["--slots", "0"]] {
+        code(
+            &sandbox.cli(&["heavy", "grant", "sandbox", "--slots", "1", "--for", "1h"]),
+            0,
+        );
+        let mut args = vec!["heavy", "grant", "sandbox"];
+        args.extend(revoke);
+        code(&sandbox.cli(&args), 0);
+        assert!(!grant_path.exists());
+    }
+    let audit = fs::read_to_string(&log).unwrap();
+    assert_eq!(audit.lines().count(), 6);
+    assert_eq!(
+        audit
+            .lines()
+            .filter(|line| line.contains("action=revoke"))
+            .count(),
+        2
+    );
+    holder.release();
+    assert!(holder.running.wait().success());
+}
+
+#[test]
+fn heavy_grant_audit_failure_warns_without_undoing_the_grant() {
+    let sandbox = Sandbox::new("");
+    let output = sandbox.cli(&["heavy", "grant", "sandbox", "--slots", "1", "--for", "1h"]);
+    code(&output, 0);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("warning:") && error.contains("hub routing log"),
+        "{error}"
+    );
+    assert!(sandbox.path("state/heavy/grants/sandbox.json").exists());
+}
+
+#[test]
+fn heavy_grant_and_cap_validation_preserve_usage_and_config_exit_codes() {
+    let sandbox = Sandbox::new("");
+    for args in [
+        vec!["heavy", "grant", "sandbox", "--slots", "1"],
+        vec!["heavy", "grant", "sandbox", "--slots", "1", "--for", "25h"],
+        vec!["heavy", "grant", "sandbox", "--slots", "1", "--for", "0s"],
+        vec!["heavy", "grant", "sandbox", "--slots", "5", "--for", "1h"],
+        vec!["heavy", "grant", "sandbox", "--slots", "-1", "--for", "1h"],
+        vec!["heavy", "grant", "sandbox", "--revoke", "--slots", "1"],
+        vec!["heavy", "grant", "sandbox", "--for", "1h"],
+    ] {
+        code(&sandbox.cli(&args), 2);
+        assert!(!sandbox.path("state").exists());
+    }
+    for key in ["per_project_held", "per_project_waiting"] {
+        for value in ["5", "-1", "true"] {
+            let config = Sandbox::new(&format!("[heavy]\n{key} = {value}\n"));
+            code(&config.cli(&["heavy", "run", "--", "true"]), 3);
+            assert!(!config.path("state").exists());
+        }
+    }
+}
+
+#[test]
+fn unconfigured_working_directory_bypasses_zero_project_caps() {
+    let sandbox = Sandbox::new("[heavy]\nper_project_held = 0\nper_project_waiting = 0\n");
+    code(&sandbox.cli(&["heavy", "run", "--", "true"]), 1);
+    let output = sandbox
+        .command(&["heavy", "run", "--", "true"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    code(&output, 0);
 }

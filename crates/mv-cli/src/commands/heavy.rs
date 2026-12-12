@@ -1,6 +1,7 @@
 //! Synchronous heavy-command wrapper. Admission and FIFO rules live in
 //! `mv-state`; this module owns CLI policy, subprocess lifetime and display.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -142,6 +143,7 @@ fn age(stamp: &str) -> u64 {
 
 fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failure> {
     let projected = heavy_store::project_pools(state, &config.heavy).map_err(operation)?;
+    let grants = heavy_store::active_grants(state).map_err(operation)?;
     let filter = args.get_one::<String>("pool").map(String::as_str);
     let mut pools = Vec::new();
     for pool in projected {
@@ -170,6 +172,39 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                 "queued_at": ticket.queued_at, "position": waiter.position})
             })
             .collect();
+        let mut names: BTreeSet<&str> = config.projects.keys().map(String::as_str).collect();
+        names.extend(grants.keys().map(String::as_str));
+        names.extend(
+            pool.holders
+                .iter()
+                .filter_map(|holder| holder.ticket.project.as_deref()),
+        );
+        names.extend(
+            pool.waiting
+                .iter()
+                .filter_map(|waiter| waiter.ticket.project.as_deref()),
+        );
+        let projects: Vec<Value> = names
+            .into_iter()
+            .map(|project| {
+                let held = pool
+                    .holders
+                    .iter()
+                    .filter(|holder| holder.ticket.project.as_deref() == Some(project))
+                    .count();
+                let waiting = pool
+                    .waiting
+                    .iter()
+                    .filter(|waiter| waiter.ticket.project.as_deref() == Some(project))
+                    .count();
+                let grant = grants.get(project);
+                let extra = grant.map_or(0, |grant| grant.slots(pool.pool));
+                json!({"project": project, "held": held, "waiting": waiting,
+                "held_cap": config.heavy.per_project_held.saturating_add(extra),
+                "waiting_cap": config.heavy.per_project_waiting.saturating_add(extra),
+                "grant": grant})
+            })
+            .collect();
         pools.push(json!({
             "pool": pool.pool,
             "capacity": pool.capacity,
@@ -178,6 +213,7 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
             "external": pool.external,
             "holders": holders,
             "waiting": waiting,
+            "projects": projects,
         }));
     }
     if args.get_flag("json") {
@@ -199,6 +235,25 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                 pool["waiting"].as_array().unwrap().len(),
                 note
             );
+            for project in pool["projects"].as_array().unwrap() {
+                println!(
+                    "  project {} held {}/{}; waiting {}/{}",
+                    project["project"].as_str().unwrap(),
+                    project["held"],
+                    project["held_cap"],
+                    project["waiting"],
+                    project["waiting_cap"]
+                );
+                if !project["grant"].is_null() {
+                    let grant = &project["grant"];
+                    println!(
+                        "    grant local +{}, remote +{}; expires {}",
+                        grant["local_slots"],
+                        grant["remote_slots"],
+                        grant["expires_at"].as_str().unwrap()
+                    );
+                }
+            }
             for holder in pool["holders"].as_array().unwrap() {
                 println!(
                     "  holder {} ({}s)",
@@ -358,8 +413,14 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     };
     let signals = SignalFlags::install().map_err(operation)?;
     let started = Instant::now();
-    let mut ticket =
-        heavy_store::enqueue(state, pool, meta).map_err(|error| store_operation(state, error))?;
+    let mut ticket = heavy_store::enqueue_capped(
+        state,
+        pool,
+        meta,
+        config.heavy.per_project_held,
+        config.heavy.per_project_waiting,
+    )
+    .map_err(|error| store_operation(state, error))?;
     let mut last_position = None;
     let mut position = 1;
     let mut slot = None;
@@ -512,6 +573,82 @@ fn role_from_task_id(task: &str) -> Option<String> {
         .map(|role| role.config_key().to_owned())
 }
 
+fn grant_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failure> {
+    let project = args.get_one::<String>("project").expect("required project");
+    if !mv_core::id::is_valid_identifier(project) {
+        eprintln!("heavy: invalid project name");
+        return Err(Failure::Reported(2));
+    }
+    // Resolve from loaded config; do not derive the grant's project from cwd.
+    super::project_root_by_name(config, project)?;
+    let slots = args.get_one::<u32>("slots").copied().unwrap_or(0);
+    let revoke = args.get_flag("revoke") || slots == 0;
+    let pool = args.get_one::<String>("pool").expect("default pool");
+    let grant = if revoke {
+        heavy_store::revoke_grant(state, project).map_err(|error| store_operation(state, error))?;
+        None
+    } else {
+        let duration = args.get_one::<String>("for")
+            .and_then(|raw| heavy_wait_duration(raw).ok())
+            .filter(|duration| duration.as_secs() <= 86_400)
+            .ok_or_else(|| {
+                eprintln!("heavy: --for is required with --slots 1..=4 and must be a positive duration at most 24h");
+                Failure::Reported(2)
+            })?;
+        let local = if pool == "local" || pool == "all" {
+            slots
+        } else {
+            0
+        };
+        let remote = if pool == "remote" || pool == "all" {
+            slots
+        } else {
+            0
+        };
+        Some(
+            heavy_store::set_grant(state, project, local, remote, duration)
+                .map_err(|error| store_operation(state, error))?,
+        )
+    };
+    // Grant state is durable before audit is attempted. Never nest the hub's
+    // routing-log lock inside heavy.lock, and never roll back on log failure.
+    let action = if revoke { "revoke" } else { "grant" };
+    let expires = grant.as_ref().map_or("", |grant| grant.expires_at.as_str());
+    let slots_text = slots.to_string();
+    let audit = super::project_root_by_name(config, mv_state::activity::HUB_PROJECT_NAME)
+        .map_err(|error| error.to_string())
+        .and_then(|root| {
+            if !root.is_dir() {
+                return Err("hub directory is unavailable".to_string());
+            }
+            mv_state::log::ProjectLog::new_for_project(root, true)
+                .append_versioned(
+                    &mv_core::time::now_stamp(),
+                    "heavy-grant",
+                    &[
+                        ("project", project.as_str()),
+                        ("action", action),
+                        ("pool", pool.as_str()),
+                        ("slots", slots_text.as_str()),
+                        ("expires_at", expires),
+                    ],
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = audit {
+        eprintln!("heavy: warning: {action} applied, but hub routing log is unavailable: {error}");
+    }
+    if revoke {
+        println!("heavy: revoked grant for {project}");
+    } else {
+        println!(
+            "heavy: granted {project} +{slots} held and waiting slots in {pool} until {expires}"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let (name, args) = args.subcommand().expect("required heavy verb");
     let config = super::load_config(args)?;
@@ -519,6 +656,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     match name {
         "run" => run_command(args, &config, &state),
         "status" => status(args, &config, &state),
+        "grant" => grant_command(args, &config, &state),
         _ => unreachable!("clap validates heavy verbs"),
     }
 }

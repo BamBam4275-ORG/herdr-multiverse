@@ -16,6 +16,7 @@
 //! heavy/<pool>.holder.json          slot 0's last admission (request_id, admitted_at)
 //! heavy/<pool>.slot-<k>.lock        slots 1..N-1
 //! heavy/<pool>.holder-<k>.json      slots 1..N-1 last admission
+//! heavy/grants/<project>.json       per-pool extra slots and expiry
 //! heavy/tickets/<pool>/<seq:012>-<request_id>.json   one per live waiter or holder
 //! ```
 //!
@@ -27,8 +28,9 @@
 //! `flock` that *succeeds* on a ticket proves its owner is dead, and the
 //! ticket is reaped. Admission is FIFO by `seq` within a pool, with no
 //! priorities: the first `free` waiters may take any free slot (`free` is
-//! caller-supplied `capacity` minus currently held slots). A waiter never
-//! overtakes an earlier live ticket.
+//! caller-supplied `capacity` minus currently held slots). Capped requests
+//! preserve FIFO among eligible waiters; a project at its held cap keeps
+//! its queue position while other projects may use their allowance.
 //!
 //! [`snapshot`] takes no lock and creates nothing. It probes each ticket and
 //! slot with a nonblocking *shared* `flock` on a read-only descriptor and
@@ -42,7 +44,7 @@
 //! The state directory must be on a local filesystem: `flock` over a network
 //! filesystem does not give these guarantees.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -75,6 +77,15 @@ pub enum StoreError {
     UnsupportedSchema(u32),
     #[error("invalid heavy-slot state: {0}")]
     Invalid(String),
+    #[error("project {project} pool {pool} is busy: held {held}/{held_cap}, waiting {waiting}/{waiting_cap} (per-project cap); adjust it with `multiverse heavy grant {project} --slots N --pool {pool} --for 1h` (N=1..=4, replaces any active grant)")]
+    ProjectBusy {
+        project: String,
+        pool: String,
+        held: u32,
+        waiting: u32,
+        held_cap: u32,
+        waiting_cap: u32,
+    },
 }
 
 /// What a caller says about the job it is queueing. The store adds the
@@ -222,11 +233,35 @@ pub struct Ticket {
     // Only ever closed, never explicitly unlocked: the lock goes with it.
     _file: File,
     unlink_on_drop: bool,
+    project_held_cap: Option<u32>,
 }
 
 /// Queue a request at the back of `pool`. Reaps dead tickets first, then
 /// takes `seq` = 1 + the highest live `seq` in the pool.
 pub fn enqueue(state_dir: &Path, pool: &str, meta: TicketMeta) -> Result<Ticket, StoreError> {
+    enqueue_with_caps(state_dir, pool, meta, None)
+}
+
+/// Queue with per-project caps, checked atomically with ticket creation.
+/// A request is busy only when both its held and waiting limits are reached.
+/// Unattributed requests bypass project caps. Grants add to both limits in
+/// this pool; pool capacity and FIFO admission still apply.
+pub fn enqueue_capped(
+    state_dir: &Path,
+    pool: &str,
+    meta: TicketMeta,
+    held_cap: u32,
+    waiting_cap: u32,
+) -> Result<Ticket, StoreError> {
+    enqueue_with_caps(state_dir, pool, meta, Some((held_cap, waiting_cap)))
+}
+
+fn enqueue_with_caps(
+    state_dir: &Path,
+    pool: &str,
+    meta: TicketMeta,
+    caps: Option<(u32, u32)>,
+) -> Result<Ticket, StoreError> {
     if !is_valid_pool(pool) {
         return Err(invalid(&format!("invalid pool name {pool:?}")));
     }
@@ -234,6 +269,23 @@ pub fn enqueue(state_dir: &Path, pool: &str, meta: TicketMeta) -> Result<Ticket,
     let dir = tickets_dir(state_dir, pool);
     create_private_dir(&dir)?;
     let live = reap_pool(&dir)?;
+    if let (Some(project), Some((held_cap, waiting_cap))) = (&meta.project, caps) {
+        let counts = live_project_counts(state_dir, pool, &live)?;
+        let counts = counts.get(project).copied().unwrap_or_default();
+        let extra = read_grant_locked(state_dir, project)?.map_or(0, |grant| grant.slots(pool));
+        let held_cap = held_cap.saturating_add(extra);
+        let waiting_cap = waiting_cap.saturating_add(extra);
+        if counts.held >= held_cap && counts.waiting >= waiting_cap {
+            return Err(StoreError::ProjectBusy {
+                project: project.clone(),
+                pool: pool.to_string(),
+                held: counts.held,
+                waiting: counts.waiting,
+                held_cap,
+                waiting_cap,
+            });
+        }
+    }
     let seq = live.last().map_or(1, |ticket| ticket.seq + 1);
     let request_id = loop {
         let candidate = new_request_id(state_dir);
@@ -279,6 +331,7 @@ pub fn enqueue(state_dir: &Path, pool: &str, meta: TicketMeta) -> Result<Ticket,
         record,
         _file: file,
         unlink_on_drop: true,
+        project_held_cap: caps.map(|(held, _)| held),
     })
 }
 
@@ -302,11 +355,13 @@ impl Ticket {
 
     /// One admission attempt; callers poll (about once a second). Under
     /// `heavy.lock`: reap dead tickets, return `None` unless this ticket is
-    /// among the first `free` waiters in seq order, then try any free slot
+    /// among the first `free` eligible waiters in seq order, then try any free slot
     /// in `0..capacity` without blocking. `free` is `capacity` minus every
     /// currently held slot, including slots above `capacity` still held after
     /// a reduction. On success, records the admission in that slot's holder
-    /// file and returns the slot. The ticket stays queued until dropped.
+    /// file and returns the slot. Project-capped waiters keep their queue
+    /// position but do not block other projects with available allowance.
+    /// The ticket stays queued until dropped.
     pub fn try_admit(&mut self, capacity: u32) -> Result<Option<SlotGuard>, StoreError> {
         let _lock = mv_core::lock::acquire_default(&lock_path(&self.state_dir), "heavy")?;
         let live = reap_pool(&tickets_dir(&self.state_dir, self.pool()))?;
@@ -322,14 +377,55 @@ impl Ticket {
             .iter()
             .filter_map(|slot| slot.request_id.as_deref())
             .collect();
-        let waiter_rank = live
-            .iter()
-            .filter(|ticket| !holding.contains(ticket.request_id.as_str()))
-            .position(|ticket| ticket.seq == self.seq);
-        let Some(rank) = waiter_rank else {
-            return Ok(None);
+        let mut counts = if self.project_held_cap.is_some() {
+            live_project_counts(&self.state_dir, self.pool(), &live)?
+        } else {
+            BTreeMap::new()
         };
-        if (rank as u32) >= free {
+        let mut limits = BTreeMap::new();
+        let mut eligible = 0;
+        let mut our_turn = false;
+        for ticket in &live {
+            if eligible >= free {
+                break;
+            }
+            if holding.contains(ticket.request_id.as_str()) {
+                continue;
+            }
+            if let Some(cap) = self.project_held_cap {
+                let bytes = match fs::read(&ticket.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let record = parse_ticket(&bytes)?;
+                if let Some(project) = record.project {
+                    let limit = match limits.get(&project) {
+                        Some(limit) => *limit,
+                        None => {
+                            let extra = read_grant_locked(&self.state_dir, &project)?
+                                .map_or(0, |grant| grant.slots(self.pool()));
+                            let limit = cap.saturating_add(extra);
+                            limits.insert(project.clone(), limit);
+                            limit
+                        }
+                    };
+                    let count = counts.entry(project).or_default();
+                    if count.held >= limit {
+                        continue;
+                    }
+                    // Reserve an eligible earlier waiter's project allowance
+                    // for this attempt, even if it has not polled yet.
+                    count.held += 1;
+                }
+            }
+            if ticket.seq == self.seq {
+                our_turn = true;
+                break;
+            }
+            eligible += 1;
+        }
+        if !our_turn {
             return Ok(None);
         }
         let locked_indices: BTreeSet<u32> = locked.iter().map(|slot| slot.index).collect();
@@ -615,6 +711,175 @@ fn snapshot_pool(state_dir: &Path, pool: &str) -> Result<PoolSnapshot, StoreErro
     })
 }
 
+/// Project usage in one pool. Counts require live tickets; orphaned slots
+/// still consume pool capacity but cannot be attributed to a project.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProjectCounts {
+    held: u32,
+    waiting: u32,
+}
+
+fn live_project_counts(
+    state_dir: &Path,
+    pool: &str,
+    live: &[TicketName],
+) -> Result<BTreeMap<String, ProjectCounts>, StoreError> {
+    let locked = locked_slots(state_dir, pool)?;
+    let holding: BTreeSet<&str> = locked
+        .iter()
+        .filter_map(|slot| slot.request_id.as_deref())
+        .collect();
+    let mut counts: BTreeMap<String, ProjectCounts> = BTreeMap::new();
+    for ticket in live {
+        let bytes = match fs::read(&ticket.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let record = parse_ticket(&bytes)?;
+        if record.pool != pool || record.request_id != ticket.request_id {
+            return Err(invalid("ticket name does not match its contents"));
+        }
+        if let Some(project) = record.project {
+            let count = counts.entry(project).or_default();
+            if holding.contains(record.request_id.as_str()) {
+                count.held += 1;
+            } else {
+                count.waiting += 1;
+            }
+        }
+    }
+    Ok(counts)
+}
+
+/// Extra project slots in each pool until `expires_at` (RFC 3339).
+/// A new grant replaces all fields of the previous one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGrant {
+    pub project: String,
+    pub local_slots: u32,
+    pub remote_slots: u32,
+    pub expires_at: String,
+}
+
+impl ProjectGrant {
+    pub fn slots(&self, pool: &str) -> u32 {
+        match pool {
+            "local" => self.local_slots,
+            "remote" => self.remote_slots,
+            _ => 0,
+        }
+    }
+}
+
+fn grant_path(state_dir: &Path, project: &str) -> Result<PathBuf, StoreError> {
+    if !mv_core::id::is_valid_identifier(project) {
+        return Err(invalid("invalid grant project name"));
+    }
+    Ok(heavy_dir(state_dir)
+        .join("grants")
+        .join(format!("{project}.json")))
+}
+
+/// Atomically replace a project's grant under the queue mutex. Duration must
+/// be positive and at most 24 hours; extras in either pool must be 0..=4.
+pub fn set_grant(
+    state_dir: &Path,
+    project: &str,
+    local_slots: u32,
+    remote_slots: u32,
+    duration: std::time::Duration,
+) -> Result<ProjectGrant, StoreError> {
+    let path = grant_path(state_dir, project)?;
+    if local_slots > 4
+        || remote_slots > 4
+        || (local_slots == 0 && remote_slots == 0)
+        || duration.is_zero()
+        || duration > std::time::Duration::from_secs(86_400)
+    {
+        return Err(invalid(
+            "grant needs 1..=4 extra slots and a positive duration at most 24h",
+        ));
+    }
+    let grant = ProjectGrant {
+        project: project.to_string(),
+        local_slots,
+        remote_slots,
+        expires_at: mv_core::time::format_seconds_utc(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(duration.as_secs() as i64),
+        ),
+    };
+    let _lock = mv_core::lock::acquire_default(&lock_path(state_dir), "heavy")?;
+    create_private_dir(path.parent().expect("grant directory"))?;
+    let mut bytes = serde_json::to_vec_pretty(&grant)?;
+    bytes.push(b'\n');
+    mv_core::atomic::write_atomic(&path, &bytes)?;
+    Ok(grant)
+}
+
+/// Remove a grant, including an already expired one. Missing grants are OK.
+pub fn revoke_grant(state_dir: &Path, project: &str) -> Result<(), StoreError> {
+    let path = grant_path(state_dir, project)?;
+    let _lock = mv_core::lock::acquire_default(&lock_path(state_dir), "heavy")?;
+    remove_grant_file(&path)?;
+    Ok(())
+}
+
+fn remove_grant_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => mv_core::atomic::fsync_dir(path.parent().expect("grant directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+// Caller holds heavy.lock, so expiry cleanup cannot remove a replacement.
+fn read_grant_locked(state_dir: &Path, project: &str) -> Result<Option<ProjectGrant>, StoreError> {
+    let path = grant_path(state_dir, project)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let grant: ProjectGrant = serde_json::from_slice(&bytes)?;
+    if grant.project != project || grant.local_slots > 4 || grant.remote_slots > 4 {
+        return Err(invalid("invalid project grant"));
+    }
+    let expires = mv_core::time::parse_flexible(&grant.expires_at)
+        .map_err(|_| invalid("invalid grant expiry"))?;
+    if expires <= time::OffsetDateTime::now_utc() {
+        remove_grant_file(&path)?;
+        return Ok(None);
+    }
+    Ok(Some(grant))
+}
+
+/// Read active grants, deleting expired ones under the queue mutex. Creates
+/// nothing when the grants directory is absent. Queue snapshots remain lock-free.
+pub fn active_grants(state_dir: &Path) -> Result<BTreeMap<String, ProjectGrant>, StoreError> {
+    let dir = heavy_dir(state_dir).join("grants");
+    if !dir.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    let _lock = mv_core::lock::acquire_default(&lock_path(state_dir), "heavy")?;
+    let mut grants = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let project = name
+            .strip_suffix(".json")
+            .ok_or_else(|| invalid("invalid grant filename"))?;
+        if let Some(grant) = read_grant_locked(state_dir, project)? {
+            grants.insert(project.to_string(), grant);
+        }
+    }
+    Ok(grants)
+}
+
 /// One currently locked slot, with the holder record's request id when present.
 struct SlotProbe {
     index: u32,
@@ -870,6 +1135,167 @@ mod tests {
 
     fn queue(dir: &Path, label: &str) -> Ticket {
         enqueue(dir, "local", meta(label)).unwrap()
+    }
+
+    fn project_meta(project: &str) -> TicketMeta {
+        TicketMeta {
+            project: Some(project.to_string()),
+            ..meta("check")
+        }
+    }
+
+    #[test]
+    fn project_caps_are_per_pool_and_per_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut alpha = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let _alpha_slot = alpha.try_admit(2).unwrap().unwrap();
+        let _waiting = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let mut beta = enqueue_capped(dir.path(), "local", project_meta("beta"), 1, 1).unwrap();
+        let _beta_slot = beta
+            .try_admit(2)
+            .unwrap()
+            .expect("capped alpha must leave beta's allowance available");
+        let error = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::ProjectBusy {
+                held: 1,
+                waiting: 1,
+                held_cap: 1,
+                waiting_cap: 1,
+                ..
+            }
+        ));
+        let mut remote = enqueue_capped(dir.path(), "remote", project_meta("alpha"), 1, 1).unwrap();
+        assert!(remote.try_admit(1).unwrap().is_some());
+        assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 1);
+    }
+
+    #[test]
+    fn dead_tickets_do_not_count_and_unattributed_runs_are_uncapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead = enqueue_capped(dir.path(), "local", project_meta("alpha"), 0, 1).unwrap();
+        let path = dead.path.clone();
+        dead.die_without_unlinking();
+        let _live = enqueue_capped(dir.path(), "local", project_meta("alpha"), 0, 1).unwrap();
+        assert!(!path.exists());
+        let _outside = enqueue_capped(dir.path(), "local", meta("outside"), 0, 0).unwrap();
+        let _another = enqueue_capped(dir.path(), "local", meta("another"), 0, 0).unwrap();
+        let mut remote = enqueue_capped(dir.path(), "remote", meta("remote"), 0, 0).unwrap();
+        assert!(remote.try_admit(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn racing_project_waiters_check_and_enqueue_under_one_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let _slot = holder.try_admit(1).unwrap().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(StoreError::ProjectBusy { .. })))
+                .count(),
+            1
+        );
+        assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 1);
+    }
+
+    #[test]
+    fn eligible_fifo_reserves_project_allowance_for_earlier_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let mut second = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let mut other = enqueue_capped(dir.path(), "local", project_meta("beta"), 1, 1).unwrap();
+        assert!(
+            second.try_admit(2).unwrap().is_none(),
+            "second must not take the first alpha allowance"
+        );
+        let other_slot = other.try_admit(2).unwrap().unwrap();
+        let first_slot = first.try_admit(2).unwrap().unwrap();
+        assert!(second.try_admit(2).unwrap().is_none());
+        drop(first_slot);
+        drop(first);
+        assert!(second.try_admit(2).unwrap().is_some());
+        drop(other_slot);
+    }
+
+    #[test]
+    fn grants_raise_caps_until_expiry_and_replacement_and_revoke_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let _slot = holder.try_admit(4).unwrap().unwrap();
+        let mut waiter = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        assert!(
+            waiter.try_admit(4).unwrap().is_none(),
+            "project held cap must apply even with free pool slots"
+        );
+        assert!(enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).is_err());
+        let grant = set_grant(dir.path(), "alpha", 1, 0, Duration::from_secs(60)).unwrap();
+        assert_eq!(active_grants(dir.path()).unwrap()["alpha"], grant);
+        assert_eq!(grant.slots("remote"), 0);
+        let extra = waiter.try_admit(4).unwrap().unwrap();
+        let _first = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        let _second = enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).unwrap();
+        assert!(enqueue_capped(dir.path(), "local", project_meta("alpha"), 1, 1).is_err());
+        drop(extra);
+        let path = grant_path(dir.path(), "alpha").unwrap();
+        let mut expired = grant;
+        expired.expires_at = "2000-01-01T00:00:00Z".into();
+        fs::write(&path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        assert!(
+            waiter.try_admit(4).unwrap().is_none(),
+            "queued requests must recheck expired grants"
+        );
+        assert!(!path.exists());
+        assert!(active_grants(dir.path()).unwrap().is_empty());
+        set_grant(dir.path(), "alpha", 1, 1, Duration::from_secs(60)).unwrap();
+        let replacement = set_grant(dir.path(), "alpha", 0, 2, Duration::from_secs(60)).unwrap();
+        assert_eq!(replacement.slots("local"), 0);
+        assert_eq!(active_grants(dir.path()).unwrap()["alpha"], replacement);
+        revoke_grant(dir.path(), "alpha").unwrap();
+        revoke_grant(dir.path(), "alpha").unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn grant_validation_and_status_expiry_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(active_grants(dir.path()).unwrap().is_empty());
+        assert!(!heavy_dir(dir.path()).exists());
+        for (project, slots, seconds) in [
+            ("../alpha", 1, 60),
+            ("alpha", 5, 60),
+            ("alpha", 0, 60),
+            ("alpha", 1, 0),
+            ("alpha", 1, 86_401),
+        ] {
+            assert!(
+                set_grant(dir.path(), project, slots, 0, Duration::from_secs(seconds)).is_err()
+            );
+        }
+        assert!(!heavy_dir(dir.path()).exists());
+        let mut grant = set_grant(dir.path(), "alpha", 4, 4, Duration::from_secs(86_400)).unwrap();
+        grant.expires_at = "2000-01-01T00:00:00Z".into();
+        let path = grant_path(dir.path(), "alpha").unwrap();
+        fs::write(&path, serde_json::to_vec(&grant).unwrap()).unwrap();
+        assert!(active_grants(dir.path()).unwrap().is_empty());
+        assert!(!path.exists());
     }
 
     /// Every path under `root`, for "creates nothing" assertions.

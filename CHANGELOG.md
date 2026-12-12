@@ -9,6 +9,26 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.47] - 2026-12-12
+
+### Added
+
+- Heavy commands now apply per-project held and waiting caps separately in each
+  pool, with temporary `heavy grant` overrides, hub routing-log audit records,
+  and per-project counts and grant expiry in `heavy status` and its JSON output.
+
+### Changed
+
+- Dispatch: workers never open a new tab. Once every worker column in
+  the Nexus tab is too short to split down (each half must keep at least 12
+  rows), dispatch adds a column to the right by splitting the tallest pane
+  of the rightmost worker column by width. Rows are evened out within the new
+  pane's column, then widths across the worker columns. The Nexus pane's
+  own width is never changed. A width split that leaves panes under 40
+  columns still happens, and dispatch prints one warning that the Nexus tab
+  is crowded, naming the pane sizes. With several worker columns, the
+  rightmost one takes new panes first while it has room.
+
 ## [0.1.46] - 2026-12-12
 
 ### Fixed

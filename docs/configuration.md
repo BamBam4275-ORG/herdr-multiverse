@@ -984,6 +984,8 @@ without it gets the defaults below.
 ```toml
 [heavy]
 local_slots = 1                 # 0..=4; 0 disables local heavy runs
+per_project_held = 1            # 0..=4; per project, in each pool
+per_project_waiting = 1         # 0..=4; per project, in each pool
 default_wait = "30m"            # queue wait when --wait is not given
 # build_host = "build-alias"    # SSH alias; enables the remote pool
 # remote_slots = 1              # 0..=4; only used with build_host
@@ -994,15 +996,18 @@ default_wait = "30m"            # queue wait when --wait is not given
 |---|---|---|---|
 | `local_slots` | `0`..=`4` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
 | `remote_slots` | `0`..=`4` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
+| `per_project_held` | `0`..=`4` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
+| `per_project_waiting` | `0`..=`4` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
 | `default_wait` | duration of whole `s`/`m`/`h`/`d` parts, such as `30m` or `1h30m`; positive, at most `30d` | `30m` | How long `heavy run` queues before giving up when `--wait` is not passed. |
 
-A capacity above 4, a relative `host_lock`, a malformed `build_host` or
-`default_wait`, or a value of the wrong type is a load-time config error
+A pool capacity or project cap outside `0`..=`4`, a relative `host_lock`, a
+malformed `build_host` or `default_wait`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
-keys. With capacity N, the first N waiters in FIFO order hold slots
-concurrently; a later waiter never overtakes an earlier one.
+keys. With capacity N, the first N eligible waiters in FIFO order hold slots
+concurrently. A waiter whose project has reached its held cap keeps its
+queue position while other projects can use available capacity.
 
 **Pools.** `heavy run --pool local` (the default) admits against the
 `local` pool. `--pool remote` admits against the `remote` pool and needs
@@ -1013,9 +1018,49 @@ wrapped command and never runs `ssh` itself: the command is expected to use
 that alias. A local run removes `MULTIVERSE_HEAVY_HOST` from the child's
 environment. Only the `local` pool takes `host_lock`.
 
+**Project caps.** Counts apply separately to `local` and `remote`. A project
+holding a local slot can still enqueue a remote run. The working directory
+resolves to the configured project with the longest matching root; lane
+worktrees and Nexus-run commands count together. A working directory that
+resolves to no configured project is not capped. Only live tickets count:
+dead tickets are reaped using their locks, and orphaned slots still consume
+pool capacity but cannot be attributed to a project without a live ticket.
+
+Before creating a ticket, `heavy run` checks the project's live held and
+waiting counts under the same mutex as enqueueing. It refuses with exit 1
+when **both** counts have reached their respective configured caps plus
+the active grant's extra slots for that pool. The error names the project,
+pool, counts, caps, and the `heavy grant` command. Otherwise it enqueues;
+FIFO among eligible waiters, the project's held cap, and pool capacity
+still govern admission. The waiting threshold is an enqueue check, not an
+eviction rule: reducing a cap or expiring a grant does not terminate jobs
+or remove existing waiters.
+
+**Temporary grants.** `multiverse heavy grant <project> --slots N --for DURATION`
+adds N held and N waiting slots to that configured project's cap. N is
+`1`..=`4`; the positive duration uses the same whole `s`/`m`/`h`/`d` parts
+as `--wait` and is at most `24h`. `--pool local|remote|all` defaults to
+`all`. Pool capacity is unchanged. For example:
+
+```sh
+multiverse heavy grant example --slots 1 --pool local --for 2h
+multiverse heavy grant example --revoke
+# Equivalent revocation, with no --for required:
+multiverse heavy grant example --slots 0
+```
+
+Each new grant atomically replaces `<state dir>/heavy/grants/<project>.json`,
+including both pools' extra slots and `expires_at`; granting only `remote`
+clears any previous local extras. Expired grants are ignored and removed
+when next seen by a run or `heavy status`. Each grant or revoke appends one
+`event=heavy-grant` record to the hub's routing log using its normal mail
+path and lock. If the hub log is unavailable, the grant or revoke still
+applies and the command prints a warning. These commands need write access
+to the fleet's heavy state and, for successful auditing, the hub mail log.
+
 **Waiting.** `--wait <duration>` overrides `default_wait` for one run, and
 `--no-wait` refuses at once when the slot is busy. Either way a run that
-does not get the slot exits 1, naming its queue position. Usage errors,
+has queued but does not get the slot exits 1, naming its queue position. Usage errors,
 such as a bad `--wait` value or an invalid `--task` id, exit 2. Once
 admitted, the wrapper passes the child's exit code through, mapping a
 signal death to `128 + n`, and forwards `SIGINT` and `SIGTERM` to the
@@ -1033,9 +1078,14 @@ lease or timeout. The state directory must be on a local filesystem,
 because `flock` over a network filesystem does not give these guarantees.
 
 **Inspecting.** `multiverse heavy status [--json] [--pool local|remote]`
-lists each pool's holders and FIFO waiters without creating any state, and
-it still works under `MULTIVERSE_READ_ONLY=1`. The `remote` pool is listed
-only when `build_host` is set. `--label TEXT` and `--task ID` on
+lists each pool's holders, FIFO waiters, and each project's held/waiting
+counts and effective caps. JSON adds a `projects` array to each pool, with
+`project`, `held`, `waiting`, `held_cap`, `waiting_cap`, and `grant` (null
+or the active grant including per-pool extras and `expires_at`). Text also
+shows the grant and expiry. Queue snapshots create no state; expired grant
+cleanup uses the queue mutex and may delete grant files. Inspection still
+works under `MULTIVERSE_READ_ONLY=1` when those paths are accessible. The
+`remote` pool is listed only when `build_host` is set. `--label TEXT` and `--task ID` on
 `heavy run` set what these views show; the default label is the
 executable plus its first argument when that argument is not a flag, and
 labels are redacted before they are stored. `status --json` reports the

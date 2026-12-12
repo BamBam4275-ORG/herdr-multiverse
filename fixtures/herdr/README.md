@@ -62,7 +62,9 @@ Supported commands:
 - `pane get ID`, `pane rename ID LABEL`, `pane close ID`.
 - `tab create --workspace ID --cwd PATH --label LABEL` with repeated
   `--env` and `--focus` or `--no-focus`. Returns `result.root_pane` (and
-  `result.tab`) so overflow-tab dispatch can read the new pane id.
+  `result.tab`) so a tab's opener (`start`'s dashboard and board tabs) can
+  read the new pane id. Dispatch never creates a tab: every worker pane is
+  a split in the caller's own tab.
 - `agent start NAME --kind KIND --pane ID [--timeout MS] -- NATIVE_ARGS`.
 - `agent rename TARGET NAME`, including command-routed pane targets.
 - `agent get NAME`, `agent prompt NAME TEXT [--wait] [--timeout MS]`.
