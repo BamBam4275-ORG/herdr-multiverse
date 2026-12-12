@@ -20,6 +20,17 @@ available, and stub-`gh` provenance cases on the default GitHub URL (too
 old, unauthenticated, offline, missing attestation, mismatch, success).
 Cargo is a fixture in this fast check.
 
+`test_bootstrap_signed.py` (also loaded by `scripts/test_plugin.py`)
+covers the signed-release path against a `file://` mirror or a local
+`http.server` on `127.0.0.1`, with `gh` and cargo absent: valid install,
+invalid or missing signatures, checksum mismatch, a signed manifest naming
+another version, tag or target, a redirect to another artifact, an
+unreachable mirror, missing `minisign` or key, the cargo fallback, the
+no-cargo message, existing and stale binaries, all four target triples, and
+the unchanged no-key path. Policy tests use an argv-recording fake
+`minisign`; real-key tests skip only when `minisign` is absent and
+`MV_TEST_REQUIRE_MINISIGN` is unset.
+
 `test_private_names.py` covers `check-private-names.sh`'s `git grep` ERE
 validation, including that an invalid ERE exits 2 with a message rather
 than silently passing.

@@ -4,6 +4,192 @@ Use `export-fresh.sh` only to seed the initial public repository. For later
 releases, use `sync-public.sh` with an existing public clone so its commits
 and tags remain intact. Never replace the public history or force-push.
 
+## Host-held release signing
+
+The local packaging path prepares files for an operator-controlled artifact
+endpoint. It makes no network calls and does not build, tag, push, or publish.
+The existing `sync-public.sh` and GitHub release workflow remain in place
+until the later cutover slice. The installer verifies these signed files
+when a release public key is configured (see "Installer verification").
+
+The operator provisions build and signing hosts, the receipt store and gate
+public key, and an HTTPS/object-store endpoint with immutable `v<version>/`
+directories. The operator creates, rotates and revokes the real minisign key,
+protects its file, and approves the release public-key fingerprint over a
+trusted channel. Agents must never create or handle the real private key.
+Commit only the approved public key as
+`docs/release/keys/release-signing.pub`; until it exists, pass its approved
+file explicitly to the verifier. Gate and release signing keys have separate
+roles. A checksum from the artifact endpoint alone establishes no trust.
+
+Prerequisites are POSIX sh, Git, Python 3.11+, minisign, and either
+`sha256sum` or `shasum`. The host-held secret key and optional passphrase
+files must be regular files owned by the runner user, with no group or other
+permissions (for example, mode 0600). Symlinks are refused.
+
+1. Collect changelog fragments before committing the release source. Match
+   `[workspace.package].version` and the plugin manifest version. Run the
+   local gate (`scripts/ci/gate.sh`) for that exact source commit and keep its
+   signed receipt in `MV_GATE_RECEIPT_DIR/<commit>/`. Configure
+   `MV_GATE_PUBLIC_KEY` for `scripts/ci/verify-gate.sh`; its normal freshness,
+   command-set, signature and artifact checks all apply.
+2. Create the plain Git tag `v<version>` for that commit. Both lightweight
+   and annotated tags are accepted. Review before pushing the source and tag
+   to the Git remote. Packaging requires the tag locally and verifies the
+   versions from the committed files, independent of working-tree edits.
+3. On build hosts, use the pinned toolchains and lockfile to build the four
+   targets below. Each archive contains the executable named `multiverse`.
+   Gather the archives into a separate input directory. The packager hashes
+   the copied bytes itself; existing per-archive `.sha256` files are ignored.
+4. Package locally, then revalidate and sign on the signing host, which has
+   the same committed source, tag, and signed gate receipt available:
+
+```sh
+version=0.2.0
+commit=$(git rev-parse "v$version^{commit}")
+export MV_GATE_RECEIPT_DIR=/srv/receipts
+export MV_GATE_PUBLIC_KEY=/srv/public/gate.pub
+sh scripts/release/package.sh "$version" "$commit" /srv/archives /srv/staging/v0.2.0
+
+# Set these only on the signing host. Do not enable shell tracing.
+export MV_RELEASE_SIGNING_KEY_FILE=/srv/secrets/release.key
+# Optional for an encrypted key; the file contains the passphrase and newline.
+export MV_RELEASE_PASSPHRASE_FILE=/srv/secrets/release.passphrase
+sh scripts/release/sign-release.sh /srv/staging/v0.2.0
+sh scripts/release/verify-release.sh /srv/staging/v0.2.0 /srv/public/release-signing.pub
+```
+
+The four required archive names are:
+
+- `multiverse-aarch64-apple-darwin.tar.gz`
+- `multiverse-aarch64-unknown-linux-gnu.tar.gz`
+- `multiverse-x86_64-apple-darwin.tar.gz`
+- `multiverse-x86_64-unknown-linux-gnu.tar.gz`
+
+`package.sh VERSION COMMIT ARCHIVE_DIR OUTPUT_DIR` requires a full lowercase
+commit object ID and a version without `v`. It discovers `.tar.gz` files
+recursively so duplicate host uploads, missing targets and unsupported
+archives fail. Use separate input/output directories. An existing output
+of any kind is refused, including an identical release. A sibling
+`.<output-name>.lock` serializes packaging. Files are staged and validated
+before the new output directory appears. After an interrupted run, inspect
+any staging directory or lock and remove it only when no packager is running.
+
+`RELEASE.json` schema 1 uses UTF-8 JSON with two-space indentation and a
+trailing newline. Its keys are ordered `schema_version`, `version`, `tag`,
+`source_commit`, `targets`; each target entry has `target`, `archive`,
+`sha256`, in that order. Targets use the alphabetical order above.
+`SHA256SUMS` contains the same archive hashes, one lowercase SHA-256 hash,
+two spaces and a basename per line, in that order. Neither file contains
+host paths or timestamps, so identical inputs produce identical metadata.
+
+`sign-release.sh RELEASE_DIR` checks hashes, metadata, source versions, the
+tag and gate receipt again. It passes the secret key as `/dev/fd/3` and
+reads any passphrase through stdin. Secret paths and passphrases never enter
+minisign arguments or its captured diagnostics. It signs staged snapshots,
+rechecks the release after signing and exposes signatures only after those
+checks pass. Existing signatures refuse; a failed second signature leaves
+neither signature. A `.sign-lock` directory prevents concurrent signing;
+inspect a stale lock before removing it. Keep staging writable only by the
+trusted runner user throughout packaging, signing and publication.
+
+5. Verify from a clean machine using the approved public key before
+   extraction. The wrapper checks both signatures, canonical manifest
+   structure, all four targets, and agreement between the manifest,
+   checksums and archive bytes. The underlying commands are:
+
+```sh
+cd /srv/staging/v0.2.0
+minisign -Vm RELEASE.json -p /srv/public/release-signing.pub -x RELEASE.json.minisig
+minisign -Vm SHA256SUMS -p /srv/public/release-signing.pub -x SHA256SUMS.minisig
+sha256sum -c SHA256SUMS
+# macOS alternative: shasum -a 256 -c SHA256SUMS
+```
+
+`verify-release.sh RELEASE_DIR [PUBLIC_KEY]` defaults to the approved key in
+`docs/release/keys/release-signing.pub`. Its internal `--unsigned` mode is
+used only to check structure and hashes before signing; it establishes no
+signature trust. `package.sh --check RELEASE_DIR` is the signing host's
+internal source/receipt revalidation entry point.
+
+6. Only after verification, the operator publishes the four archives,
+   `RELEASE.json`, `SHA256SUMS`, `RELEASE.json.minisig` and
+   `SHA256SUMS.minisig` together into a new immutable endpoint version
+   directory. Never replace an existing version. Endpoint access controls
+   and an atomic publication mechanism are operator responsibilities.
+   `scripts/bootstrap-plugin.sh` consumes this layout (below); workflow
+   removal follows successful cutover.
+
+Run `python3 scripts/release/test_package.py` and
+`python3 scripts/ci/test_gate.py` for offline regressions. Tests use synthetic
+source commits, fixture archives and throwaway keys in temporary directories.
+Policy tests always run with an argv-recording minisign shim. Real minisign
+checks run when installed; when absent they visibly skip unless
+`MV_TEST_REQUIRE_MINISIGN=1` requires failure. No test uses a production key
+or performs a build or publication.
+
+## Installer verification
+
+`scripts/bootstrap-plugin.sh` (the plugin's `[[build]]` hook) verifies a
+signed release before extracting it whenever a release public key is
+available: `MULTIVERSE_RELEASE_PUBLIC_KEY` (a file path) when set, else the
+checkout's `docs/release/keys/release-signing.pub`. Verification is then
+mandatory. For this platform's archive the hook downloads the archive,
+`SHA256SUMS`, `RELEASE.json` and both `.minisig` files; runs
+`minisign -Vm <file> -p <key> -x <file>.minisig` for `RELEASE.json` then
+`SHA256SUMS`; checks the archive hash against `SHA256SUMS`; and checks that
+`RELEASE.json` names the plugin manifest's version, tag `v<version>`, the
+target triple, the archive and its hash. Any missing file, missing
+`minisign`, unreadable configured key, or failed check refuses the archive,
+and the hook falls back to the locked Cargo source build or fails with a
+recovery message. The signed path never calls `gh` or a GitHub API.
+
+When `MULTIVERSE_RELEASE_ENDPOINT` selects the download source, a release
+public key is required. Without one, the hook prints "a release endpoint is
+configured but no release public key is available; refusing unsigned archives"
+and skips downloads, using the locked Cargo source build or failing with the
+recovery message when Cargo is absent. Same-origin checksums do not establish
+publisher trust. An explicit `MULTIVERSE_RELEASE_BASE_URL` mirror override
+still permits checksum-only verification without a key, including when an
+endpoint is configured. The default GitHub Release retains its checksum-only
+path and optional `gh` attestation without a key.
+
+The hook does not call `verify-release.sh`: that wrapper needs Python and
+all four archives, while an install needs one. It runs the same minisign
+commands and reads the canonical `RELEASE.json` lines this packager
+writes, so a noncanonical manifest is refused rather than parsed loosely.
+
+To configure, the operator:
+
+1. Commits the approved public key as `docs/release/keys/release-signing.pub`
+   (every later install of that checkout then requires signatures), or has
+   users set `MULTIVERSE_RELEASE_PUBLIC_KEY` to its approved file.
+2. Publishes each release to `<endpoint>/v<version>/` and sets
+   `MULTIVERSE_RELEASE_ENDPOINT=<endpoint>`. To make the endpoint the
+   default, set the fallback on the `RELEASE_ENDPOINT=` line of
+   `scripts/bootstrap-plugin.sh`. Until then the default remains the tag's
+   GitHub Release, which serves no signatures, so committing the key before
+   the endpoint is the default would send key-holding installs to the Cargo
+   fallback. `MULTIVERSE_RELEASE_BASE_URL` still overrides both with a
+   specific versioned directory.
+
+Clean-machine check, after publication and before announcing a release: on
+a host with no Cargo, no `gh`, and `minisign` installed, fetch the approved
+public key over a trusted channel, then
+
+```sh
+export MULTIVERSE_RELEASE_PUBLIC_KEY=/path/to/release-signing.pub
+export MULTIVERSE_RELEASE_ENDPOINT=https://<endpoint>
+herdr plugin install BamBam4275-ORG/herdr-multiverse --ref v0.2.0 --yes
+```
+
+The install must print `installed bin/multiverse 0.2.0 (<triple>) from
+release` and no `signed release verification` line. Also run
+`verify-release.sh` against a downloaded copy of the whole
+`v<version>/` directory. Offline regressions for every refusal are in
+`scripts/tests/test_bootstrap_signed.py`, loaded by
+`python3 scripts/test_plugin.py`.
+
 ## Later releases
 
 Commit the release source, including matching `[workspace.package].version`

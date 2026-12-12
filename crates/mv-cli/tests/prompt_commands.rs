@@ -101,7 +101,7 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-scout.md:224, prompts/role-builder.md:295",
+            source: "prompts/role-scout.md:238, prompts/role-builder.md:309",
             expect: "multiverse notify",
             args: s(&["notify"]),
         },

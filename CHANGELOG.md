@@ -9,6 +9,26 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.49] - 2026-12-12
+
+### Added
+
+- Install: with a release public key configured
+  (`MULTIVERSE_RELEASE_PUBLIC_KEY` or the checkout's
+  `docs/release/keys/release-signing.pub`), `scripts/bootstrap-plugin.sh`
+  verifies the minisign signatures on `RELEASE.json` and `SHA256SUMS`, the
+  archive hash, and the manifest's version, tag and target before
+  extracting, and falls back to the Cargo source build on any failure. The
+  new `MULTIVERSE_RELEASE_ENDPOINT` selects an operator endpoint's
+  `v<version>/` directory. Without a key the checksum-only install is
+  unchanged.
+- Release packaging now validates signed gate receipts, source tags and all four target archives, writes canonical metadata and checksums, and supports host-held minisign signing and offline release verification.
+
+### Fixed
+
+- Builder and Scout load watchdogs use a GNU Awk compatible variable name and
+  stop the run if any watchdog comparison fails with an awk error.
+
 ## [0.1.48] - 2026-12-12
 
 ### Fixed

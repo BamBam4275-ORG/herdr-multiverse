@@ -559,6 +559,35 @@ mod tests {
     }
 
     #[test]
+    fn builder_and_scout_awk_variables_avoid_gawk_builtins() {
+        let builtins = [
+            "load", "length", "close", "system", "index", "split", "substr", "sub", "gsub",
+            "match", "sprintf", "tolower", "toupper", "srand", "rand", "int", "log", "exp", "sqrt",
+            "sin", "cos", "atan2", "systime", "strftime", "mktime", "gensub", "and", "or", "xor",
+            "compl", "lshift", "rshift", "typeof", "isarray", "patsplit", "asort", "asorti",
+            "fflush",
+        ];
+        let calls = regex::Regex::new(r"\bawk[^\S\n]+([^\n]*)").unwrap();
+        let bindings = regex::Regex::new(r"(?:^|\s)-v\s+([A-Za-z_][A-Za-z0-9_]*)=").unwrap();
+        for role in ["builder", "scout"] {
+            let prompt = role_prompt_from(role, &Source::Embedded).unwrap();
+            let text = prompt.text.replace("\\\n", " ");
+            let mut checked = 0;
+            for call in calls.captures_iter(&text) {
+                for binding in bindings.captures_iter(&call[1]) {
+                    let name = &binding[1];
+                    assert!(
+                        !builtins.contains(&name),
+                        "{role}: awk -v {name}= uses a gawk builtin name"
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "{role}: no awk -v bindings checked");
+        }
+    }
+
+    #[test]
     fn builder_and_artisan_prompts_run_the_full_suite_once() {
         for role in ["builder", "artisan"] {
             let body = role_prompt_from(role, &Source::Embedded)

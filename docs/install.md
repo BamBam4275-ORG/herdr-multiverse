@@ -47,6 +47,46 @@ and `sha256sum` or `shasum` for verification. Rust is unnecessary for a
 successful prebuilt install. Downloads use HTTPS; checksums protect against
 corruption, but are not independent signatures of the release publisher.
 
+### Signed releases
+
+When a release public key is available, the hook verifies minisign
+signatures before it extracts anything, and that verification is
+mandatory. The key is `MULTIVERSE_RELEASE_PUBLIC_KEY` (a file path) when
+set, otherwise the checkout's `docs/release/keys/release-signing.pub` when
+present. The hook then also downloads `RELEASE.json`, `RELEASE.json.minisig`
+and `SHA256SUMS.minisig`; checks both signatures with that key; checks the
+archive against `SHA256SUMS`; and checks that `RELEASE.json` names this
+version, tag `v<version>`, target triple, archive and hash. A missing file,
+a missing `minisign`, an unreadable configured key, or any failed check
+refuses the archive: the hook falls back to the locked Cargo source build,
+or, without Cargo, exits with a message naming the refusal. The signed path
+never runs `gh` and needs no GitHub API or token; it needs `minisign` on
+`PATH`.
+
+A configured `MULTIVERSE_RELEASE_ENDPOINT` requires a release public key.
+Without one, the hook prints "a release endpoint is configured but no release
+public key is available; refusing unsigned archives" and takes the locked
+Cargo source-build fallback. Without Cargo it fails with the recovery message.
+It does not download or extract the endpoint's archive.
+
+An explicit `MULTIVERSE_RELEASE_BASE_URL` mirror override keeps checksum-only
+verification when no key is available, even if an endpoint is also configured.
+The default GitHub Release also keeps checksum-only verification without a key,
+including the optional `gh` attestation. These paths print one line saying
+signed verification is not configured.
+
+The asset directory is chosen in this order: `MULTIVERSE_RELEASE_BASE_URL`
+(the versioned directory itself), then `MULTIVERSE_RELEASE_ENDPOINT` (the
+operator endpoint root; the hook uses `<endpoint>/v<version>/`), then the
+tag's GitHub Release. `MULTIVERSE_RELEASE_ENDPOINT` is unset by default
+until the operator endpoint exists. For example:
+
+```sh
+MULTIVERSE_RELEASE_PUBLIC_KEY=/path/to/release-signing.pub \
+MULTIVERSE_RELEASE_ENDPOINT=https://releases.example.invalid/multiverse \
+herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes
+```
+
 ## Configure before invoking an action
 
 Locate the editable configuration directory:
@@ -810,5 +850,12 @@ behavior.
   provenance attestation; the prebuilt was refused. Source build may still
   succeed. Check the release assets and retry before reporting the exact
   tag/platform.
+- **Signed release verification failed:** the named check (signature,
+  checksum, manifest version/target, missing `minisign`, missing key, or
+  an unreachable endpoint) refused the prebuilt; nothing from that archive
+  was extracted. Install `minisign`, check `MULTIVERSE_RELEASE_PUBLIC_KEY`
+  and `MULTIVERSE_RELEASE_ENDPOINT`, or let the Cargo source build run.
+  Report the exact tag/platform and message for a signature or checksum
+  failure; do not bypass it.
 - **A linked action runs old code:** copy the rebuilt executable to `bin/`;
   relink after manifest changes and inspect the registered actions.

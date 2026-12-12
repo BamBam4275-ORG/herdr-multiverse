@@ -1429,6 +1429,8 @@ def load_tests(loader, tests, _pattern):
     tests_dir = REPO / "scripts/tests"
     # Keep bootstrap lifecycle regressions in the plugin boundary check.
     tests.addTests(loader.discover(str(tests_dir), pattern="test_bootstrap.py", top_level_dir=str(tests_dir)))
+    # Keep signed-release bootstrap regressions (local mirror, gh absent) there too.
+    tests.addTests(loader.discover(str(tests_dir), pattern="test_bootstrap_signed.py", top_level_dir=str(tests_dir)))
     # Keep private-name regressions (git-grep ERE validity) in the plugin boundary check.
     tests.addTests(loader.discover(str(tests_dir), pattern="test_private_names.py", top_level_dir=str(tests_dir)))
     # Keep changelog-fragment-collector regressions in the plugin boundary check.

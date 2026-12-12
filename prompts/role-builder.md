@@ -245,11 +245,13 @@ held another project's pushes, and a third project's suite flaked as collateral.
         on_host ls / >/dev/null 2>&1 || :
       fi
       finished=$(now_seconds)
-      if awk -v start="$started" -v end="$finished" 'BEGIN {exit !(end-start > 15)}'; then
-        slow_probes=$((slow_probes + 1))
-      else
-        slow_probes=0
-      fi
+      awk_status=0
+      awk -v start="$started" -v end="$finished" 'BEGIN {exit !(end-start > 15)}' || awk_status=$?
+      case "$awk_status" in
+        0) slow_probes=$((slow_probes + 1)) ;;
+        1) slow_probes=0 ;;
+        *) stop_run "Responsiveness watchdog awk failed (exit $awk_status)"; break ;;
+      esac
       if [ "$slow_probes" -ge 2 ]; then
         stop_run 'Two consecutive responsiveness probes exceeded 15 s'; break
       fi
@@ -275,18 +277,30 @@ held another project's pushes, and a third project's suite flaked as collateral.
         high_since=0
         continue
       fi
-      if awk -v ram="$3" 'BEGIN {exit !(ram < 3000000000)}'; then
-        stop_run 'Available RAM below 3 GB'; break
-      fi
+      awk_status=0
+      awk -v ram="$3" 'BEGIN {exit !(ram < 3000000000)}' || awk_status=$?
+      case "$awk_status" in
+        0) stop_run 'Available RAM below 3 GB'; break ;;
+        1) ;;
+        *) stop_run "RAM watchdog awk failed (exit $awk_status)"; break ;;
+      esac
       now=$(now_seconds)
-      if awk -v load="$2" -v n="$1" 'BEGIN {exit !(load > 4*n)}'; then
-        if [ "$high_since" = 0 ]; then high_since=$now; fi
-        if awk -v now="$now" -v since="$high_since" 'BEGIN {exit !(now-since >= 300)}'; then
-          stop_run '5-minute load above 4*N sustained for 5+ minutes'; break
-        fi
-      else
-        high_since=0
-      fi
+      awk_status=0
+      awk -v l5="$2" -v n="$1" 'BEGIN {exit !(l5 > 4*n)}' || awk_status=$?
+      case "$awk_status" in
+        0)
+          if [ "$high_since" = 0 ]; then high_since=$now; fi
+          awk_status=0
+          awk -v now="$now" -v since="$high_since" 'BEGIN {exit !(now-since >= 300)}' || awk_status=$?
+          case "$awk_status" in
+            0) stop_run '5-minute load above 4*N sustained for 5+ minutes'; break ;;
+            1) ;;
+            *) stop_run "Sustained-load watchdog awk failed (exit $awk_status)"; break ;;
+          esac
+          ;;
+        1) high_since=0 ;;
+        *) stop_run "Load watchdog awk failed (exit $awk_status)"; break ;;
+      esac
     done
   ) &
   WATCH_PID=$!
