@@ -21,7 +21,7 @@
 //! Claude interactive seats use `mv_engine::trust::claude_orchestrator_launch`
 //! for their pane script; summaries retain the bare configured command.
 //!
-//! The project-level `_project_lock` around check-then-create (with a
+//! The per-project `start.lock` around check-then-create (with a
 //! fresh `workspace list`/`pane list` taken under that lock) and the
 //! `--dashboard` tab (`cli.cmd_start` / `_ensure_dashboard_tab`) are
 //! ported. Deduping `wanted` still guards a single process naming the
@@ -256,6 +256,12 @@ fn project_lock_path(project_root: &Path, is_hub: bool) -> std::io::Result<PathB
     } else {
         mv_state::log::routing_log_lock_path(project_root, false)
     }
+}
+
+/// Sibling of `routing.log.lock`. Serializes concurrent `start <project>`
+/// runs without blocking ordinary log writers across workspace create.
+fn start_lock_path(project_root: &Path, is_hub: bool) -> std::io::Result<PathBuf> {
+    Ok(project_lock_path(project_root, is_hub)?.with_file_name("start.lock"))
 }
 
 /// `config.dashboard_for` (`config.py:1623-1627`): `--dashboard` is the
@@ -1627,11 +1633,12 @@ fn launch_project<H: Herdr>(
     }
 
     // Card `20261022-b-c62a28` finding 1: two concurrent `start <project>`
-    // runs can both pass the snapshot check above. `_project_lock` plus a
+    // runs can both pass the snapshot check above. `start.lock` plus a
     // fresh listing taken under it lets the second run see the first's
-    // workspace instead of creating a duplicate.
-    let is_hub = name == mv_state::activity::HUB_PROJECT_NAME;
-    let lock_path = match project_lock_path(path, is_hub) {
+    // workspace instead of creating a duplicate. Card `20261212-b-8cb203`:
+    // this is same-command exclusion, not a log write, so it does not hold
+    // `routing.log.lock` across the Herdr round trips below.
+    let lock_path = match start_lock_path(path, is_hub) {
         Ok(lock_path) => lock_path,
         Err(error) => {
             return Outcome::Failed {
@@ -1639,7 +1646,7 @@ fn launch_project<H: Herdr>(
             };
         }
     };
-    let _lock = match mv_core::lock::acquire_default(&lock_path, "project") {
+    let _lock = match mv_core::lock::acquire_default(&lock_path, "start") {
         Ok(guard) => guard,
         Err(error) => {
             return Outcome::Failed {
@@ -1666,7 +1673,7 @@ fn launch_project<H: Herdr>(
     // Python `cli.cmd_start`: the expected orchestrator name is a lease.
     // If the workspace listing missed it but the roster still holds it,
     // refuse rather than opening a duplicate Nexus. Checked against `live`
-    // (fetched under the project lock just above), not `fleet` (the
+    // (fetched under the start lock just above), not `fleet` (the
     // pre-lock snapshot) — otherwise the lock does nothing for this guard.
     if let Some(account) = seat_account {
         let (seat, short) = naming_parts(project, Some(account));
@@ -2933,7 +2940,7 @@ mod tests {
     }
 
     #[test]
-    fn a_re_list_under_the_project_lock_reports_a_concurrent_start() {
+    fn a_re_list_under_the_start_lock_reports_a_concurrent_start() {
         let _state = StateDirEnvGuard::new();
         let (_dir, sandbox, config, config_path) = sandbox_fixture("sandbox");
         let project = &config.projects["sandbox"];
@@ -3569,7 +3576,7 @@ mod tests {
     #[test]
     fn duplicate_nexus_guard_reads_the_listing_taken_under_the_project_lock() {
         // Critic finding critic-safety.md#8: the lease check must answer
-        // from `live` (fetched under the project lock, with agents) — not
+        // from `live` (fetched under the start lock, with agents) — not
         // from `fleet`, the pre-lock snapshot `run()` took before the lock
         // was acquired and before a concurrent `start` could have landed
         // the very agent this guard exists to catch.

@@ -1,6 +1,6 @@
 //! `scratch open|read [pane]|close [pane]`: isolated scratch panes.
 //!
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::ArgMatches;
@@ -32,11 +32,19 @@ fn checked(herdr: &mut impl Herdr, command: argv::HerdrCommand) -> Result<Comman
     Ok(result)
 }
 
-/// Reserve private intent before splitting and keep the project lock until
+/// Sibling of `routing.log.lock` in the same mail directory. Serializes
+/// concurrent `scratch open` runs without blocking ordinary log writers
+/// across the Herdr pane split and rename.
+fn scratch_lock_path(project: &Path) -> PathBuf {
+    mv_state::log::ProjectLog::new(project)
+        .path()
+        .with_file_name("scratch.lock")
+}
+
+/// Reserve private intent before splitting and keep the scratch lock until
 /// completion. Every failure after a split closes the pane and removes intent.
 fn do_open(project: &Path, root: &Path, task: &str, herdr: &mut impl Herdr) -> Result<(), Failure> {
-    let _lock = mv_state::log::ProjectLog::new(project)
-        .lock()
+    let _lock = mv_core::lock::acquire_default(&scratch_lock_path(project), "scratch")
         .map_err(|error| Failure::Operation(error.to_string()))?;
     let store = ScratchStore::new(root).map_err(|error| Failure::Operation(error.to_string()))?;
     store
@@ -227,16 +235,30 @@ mod tests {
                         0o600
                     );
                     assert_eq!(store.load(TASK).unwrap().unwrap().pane, "");
-                    let root = root.clone();
+                    let log_root = root.clone();
+                    let scratch_lock = scratch_lock_path(root);
                     assert!(
                         std::thread::spawn(move || {
-                            mv_state::log::ProjectLog::new(root)
-                                .lock_timeout(Duration::from_millis(20))
-                                .is_err()
+                            mv_core::lock::acquire(
+                                &scratch_lock,
+                                "scratch",
+                                Duration::from_millis(20),
+                            )
+                            .is_err()
                         })
                         .join()
                         .unwrap(),
-                        "project lock must cover pane split"
+                        "scratch lock must cover pane split"
+                    );
+                    assert!(
+                        std::thread::spawn(move || {
+                            mv_state::log::ProjectLog::new(log_root)
+                                .lock_timeout(Duration::from_millis(20))
+                                .is_ok()
+                        })
+                        .join()
+                        .unwrap(),
+                        "routing.log lock must be free during pane split"
                     );
                 }
             }

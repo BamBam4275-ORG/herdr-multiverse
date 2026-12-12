@@ -9,6 +9,19 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.46] - 2026-12-12
+
+### Fixed
+
+- CLI: `scratch open` and `start` no longer hold `routing.log.lock` across
+  Herdr pane-split and workspace-create calls. Each command takes a sibling
+  `scratch.lock` / `start.lock` for same-command exclusion instead, so
+  ordinary log writers are not blocked behind those round trips.
+- State: writers that used to drop a project-log lock timeout now retry
+  twice and emit a warning naming the lock path when the line is still
+  not recorded. `LogError::LockTimeout` display includes the waited
+  duration.
+
 ## [0.1.45] - 2026-12-12
 
 ### Changed

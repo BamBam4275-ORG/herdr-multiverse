@@ -162,6 +162,55 @@ impl Drop for SlowPaneLayoutDispatch {
     }
 }
 
+/// See [`Sandbox::start_background_with_slow_workspace_create`].
+pub struct SlowWorkspaceCreateStart {
+    child: KillOnDrop,
+    create_started: PathBuf,
+    create_release: PathBuf,
+}
+
+impl SlowWorkspaceCreateStart {
+    /// Blocks until the fake Herdr is parked inside `workspace create`.
+    pub fn wait_until_workspace_create_parked(&mut self) {
+        let guard = std::time::Instant::now() + HANG_GUARD;
+        while !self.create_started.exists() {
+            if self.child.has_exited() {
+                let output = KillOnDrop(self.child.0.take()).wait_with_output().unwrap();
+                panic!(
+                    "start exited before reaching the parked workspace create call\n\
+                     stdout:\n{}\nstderr:\n{}",
+                    stdout(&output),
+                    stderr(&output)
+                );
+            }
+            assert!(
+                std::time::Instant::now() < guard,
+                "hang guard: start neither reached workspace create nor exited \
+                 within {HANG_GUARD:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Lets the parked `workspace create` call proceed.
+    pub fn release_workspace_create(&self) {
+        fs::write(&self.create_release, b"").unwrap();
+    }
+
+    /// Waits for start to exit — call [`Self::release_workspace_create`] first.
+    pub fn wait_with_output(mut self) -> Output {
+        KillOnDrop(self.child.0.take())
+            .wait_with_output()
+            .expect("start must exit")
+    }
+}
+
+impl Drop for SlowWorkspaceCreateStart {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.create_release, b"");
+    }
+}
+
 pub struct Sandbox {
     pub root: PathBuf,
     pub project: PathBuf,
@@ -426,6 +475,49 @@ recipient = ["sandbox"]
             child: KillOnDrop::new(child),
             layout_started,
             layout_release,
+        }
+    }
+
+    /// Spawns `start` in the background against a `HERDR_BIN_PATH` wrapper
+    /// that parks on `workspace create` — the Herdr call that actually opens
+    /// the project — then execs the repository's real `fake-herdr` so start
+    /// still completes. Same event handshake as
+    /// [`Self::dispatch_background_with_slow_pane_layout`]: the wrapper
+    /// drops a marker when it parks and stays there until the test writes
+    /// the release marker. Used to prove `start` holds `start.lock` across
+    /// that call and does not hold `routing.log.lock` (card `20261212-b-8cb203`).
+    pub fn start_background_with_slow_workspace_create(&self) -> SlowWorkspaceCreateStart {
+        let script_path = self.root.join("slow-start-herdr.sh");
+        let create_started = self.root.join("create-started");
+        let create_release = self.root.join("create-release");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = workspace ] && [ \"$2\" = create ]; then\n  : > \"{started}\"\n  while [ ! -f \"{release}\" ]; do\n    [ -d \"{root}\" ] || exit 1\n    sleep 0.1\n  done\nfi\nexec \"{real}\" \"$@\"\n",
+                started = create_started.display(),
+                release = create_release.display(),
+                root = self.root.display(),
+                real = fake_binary().display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let child = self
+            .command(env!("CARGO_BIN_EXE_multiverse"))
+            .env("HERDR_BIN_PATH", &script_path)
+            .args(["start", "sandbox"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn background start");
+        SlowWorkspaceCreateStart {
+            child: KillOnDrop::new(child),
+            create_started,
+            create_release,
         }
     }
 

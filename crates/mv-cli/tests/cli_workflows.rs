@@ -93,6 +93,66 @@ fn dispatch_releases_the_project_lock_before_pane_creation() {
     assert_code(&output, 0);
 }
 
+/// Card `20261212-b-8cb203`: `start` must not hold `routing.log.lock` across
+/// the Herdr `workspace create` call. Same parking handshake as the dispatch
+/// pane-layout test above: a fake Herdr parks on that call, then a
+/// non-blocking `flock` proves the log lock is free while `start.lock` is
+/// held. Nothing here is timed.
+#[test]
+fn start_releases_the_log_lock_across_workspace_create() {
+    let sandbox = Sandbox::new();
+    let mut start = sandbox.start_background_with_slow_workspace_create();
+
+    start.wait_until_workspace_create_parked();
+
+    let start_lock_path = sandbox.project.join(".multiverse/start.lock");
+    let start_lock = fs::File::open(&start_lock_path)
+        .expect("start is parked in workspace create so it must already have created start.lock");
+    rustix::fs::flock(
+        &start_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .expect_err(
+        "start is parked in workspace create yet does not hold start.lock \
+             — the dedicated start lock must cover workspace creation",
+    );
+
+    let log_lock_path = sandbox.project.join(".multiverse/routing.log.lock");
+    let log_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&log_lock_path)
+        .expect("open routing.log.lock to probe it");
+    rustix::fs::flock(
+        &log_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .expect(
+        "start is parked in workspace create yet still holds routing.log.lock \
+         — the log lock must be free during workspace creation",
+    );
+    rustix::fs::flock(&log_lock, rustix::fs::FlockOperation::Unlock).unwrap();
+    drop(log_lock);
+
+    let send = sandbox.cli_in(
+        &sandbox.recipient,
+        &[
+            "activity",
+            "send",
+            "sandbox",
+            "concurrent while start is parked in workspace create",
+        ],
+    );
+    assert_code(&send, 0);
+
+    start.release_workspace_create();
+
+    let output = start.wait_with_output();
+    assert_code(&output, 0);
+}
+
 #[test]
 fn retired_role_inputs_exit_three_and_hint_at_current_names() {
     let sandbox = Sandbox::new();

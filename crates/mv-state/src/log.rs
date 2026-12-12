@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use mv_core::atomic::fsync_dir;
 use mv_core::crc32::crc32_hex;
-use mv_core::lock::{self, LockError, LockGuard};
+use mv_core::lock::{self, LockAcquireTimeoutError, LockError, LockGuard};
 use mv_core::time::parse_flexible;
 use rustix::fs::{fchmod, Mode, OFlags};
 use rustix::io::Errno;
@@ -210,10 +210,28 @@ pub enum LogError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Damaged(#[from] DamagedRecord),
-    #[error("timed out acquiring project lock {0}")]
-    LockTimeout(PathBuf),
+    #[error(transparent)]
+    LockTimeout(#[from] LockAcquireTimeoutError),
     #[error("routing sequence exhausted")]
     SequenceExhausted,
+}
+
+/// Retry `f` when it fails with [`LogError::LockTimeout`].
+///
+/// One initial call plus at most two extra attempts. Any other error is
+/// returned immediately.
+pub fn with_lock_retry<T, F>(mut f: F) -> Result<T, LogError>
+where
+    F: FnMut() -> Result<T, LogError>,
+{
+    let mut result = f();
+    for _ in 0..2 {
+        if !matches!(result, Err(LogError::LockTimeout(_))) {
+            return result;
+        }
+        result = f();
+    }
+    result
 }
 
 fn normalize_path_best_effort(path: &Path) -> PathBuf {
@@ -712,7 +730,7 @@ impl ProjectLog {
 
     /// Acquire the project lock using the default timeout.
     pub fn lock(&self) -> Result<ProjectLock, LogError> {
-        self.lock_timeout(lock::LOCK_ACQUIRE_TIMEOUT)
+        self.lock_timeout(lock_acquire_timeout())
     }
 
     /// Acquire the project lock, waiting up to `timeout`. Exposed
@@ -738,7 +756,7 @@ impl ProjectLog {
             private_file(&lock_path, false)?;
             let guard =
                 lock::acquire(&lock_path, "project", timeout).map_err(|error| match error {
-                    LockError::Timeout(_) => LogError::LockTimeout(lock_path.clone()),
+                    LockError::Timeout(timeout_err) => LogError::LockTimeout(timeout_err),
                     LockError::Io(error) => LogError::Io(error),
                 })?;
             Rc::new(guard)
@@ -797,6 +815,29 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static APPEND_LINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_LOCK_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn lock_acquire_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = TEST_LOCK_TIMEOUT.with(std::cell::Cell::get) {
+        return timeout;
+    }
+    lock::LOCK_ACQUIRE_TIMEOUT
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_lock_timeout<T>(timeout: Duration, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LOCK_TIMEOUT.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = TEST_LOCK_TIMEOUT.with(|slot| slot.replace(Some(timeout)));
+    let _restore = Restore(previous);
+    f()
 }
 
 #[cfg(test)]
@@ -1196,6 +1237,68 @@ pub(crate) mod tests {
         assert_eq!(fs::read(log.path()).unwrap(), b"torn");
     }
 
+    fn sample_lock_timeout() -> LogError {
+        LogError::LockTimeout(LockAcquireTimeoutError {
+            lock_name: "project".into(),
+            path: PathBuf::from("/tmp/routing.log.lock"),
+            timeout: Duration::from_secs(30),
+        })
+    }
+
+    #[test]
+    fn with_lock_retry_retries_lock_timeout_then_succeeds() {
+        let mut calls = 0;
+        let result = with_lock_retry(|| {
+            calls += 1;
+            if calls < 2 {
+                Err(sample_lock_timeout())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn with_lock_retry_does_not_retry_a_different_error() {
+        let mut calls = 0;
+        let result: Result<(), _> = with_lock_retry(|| {
+            calls += 1;
+            Err(LogError::SequenceExhausted)
+        });
+        assert!(matches!(result, Err(LogError::SequenceExhausted)));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn with_lock_retry_gives_up_after_the_bound() {
+        let mut calls = 0;
+        let result: Result<(), _> = with_lock_retry(|| {
+            calls += 1;
+            Err(sample_lock_timeout())
+        });
+        assert!(matches!(result, Err(LogError::LockTimeout(_))));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn lock_timeout_display_includes_the_waited_duration() {
+        let inner = LockAcquireTimeoutError {
+            lock_name: "project".into(),
+            path: PathBuf::from("/tmp/routing.log.lock"),
+            timeout: Duration::from_secs(30),
+        };
+        let error = LogError::LockTimeout(inner.clone());
+        assert_eq!(error.to_string(), inner.to_string());
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("after {:?}", Duration::from_secs(30))),
+            "{text}"
+        );
+        assert!(text.contains("/tmp/routing.log.lock"), "{text}");
+    }
+
     #[test]
     fn append_versioned_seqs_match_the_full_scan_baseline_across_many_calls_and_a_deleted_index() {
         let project = TempProject::new();
@@ -1251,6 +1354,12 @@ pub(crate) mod tests {
         assert_eq!(records[0].parse().unwrap().seq, Some(1));
     }
 
+    fn last_lines(bytes: &[u8], n: usize) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
+
     #[test]
     fn append_process_worker() {
         let Some(root) = std::env::var_os("MV_STATE_APPEND_TEST_PROJECT") else {
@@ -1261,14 +1370,22 @@ pub(crate) mod tests {
         let barrier = log.path().parent().unwrap().parent().unwrap().join("start");
         while !barrier.exists() {
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < Duration::from_secs(120),
                 "barrier timed out"
             );
             thread::sleep(Duration::from_millis(5));
         }
+        // LockTimeout is the production project-lock budget; two workers on a
+        // loaded host can exhaust it on a correct run. Retry only that error.
+        let retry_until = Instant::now() + Duration::from_secs(120);
         for _ in 0..50 {
-            log.append_versioned(WHEN, "message", &[("body", "\"concurrent\"")])
-                .unwrap();
+            loop {
+                match log.append_versioned(WHEN, "message", &[("body", "\"concurrent\"")]) {
+                    Ok(_) => break,
+                    Err(LogError::LockTimeout(_)) if Instant::now() < retry_until => continue,
+                    Err(error) => panic!("{error}"),
+                }
+            }
         }
     }
 
@@ -1286,7 +1403,8 @@ pub(crate) mod tests {
                         "--nocapture",
                     ])
                     .env("MV_STATE_APPEND_TEST_PROJECT", &project.0)
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .spawn()
                     .unwrap(),
             );
@@ -1294,14 +1412,18 @@ pub(crate) mod tests {
         fs::write(project.0.join("start"), b"go").unwrap();
         // Card `20261123-b-c2b3f1`: waits for each worker however long a
         // loaded host makes it take; a 20s cap here failed a correct run.
-        let mut failure = None;
-        for child in &mut children {
-            let status = child.wait().unwrap();
-            if !status.success() {
-                failure = Some(format!("child exited {status}"));
+        let mut failures = Vec::new();
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() {
+                failures.push(format!(
+                    "child exited {}; stderr tail:\n{}",
+                    output.status,
+                    last_lines(&output.stderr, 40)
+                ));
             }
         }
-        assert!(failure.is_none(), "{failure:?}");
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
         let log = project.log();
         let records = index::records(log.path(), Selector::All).unwrap();
         assert_eq!(records.len(), 100);

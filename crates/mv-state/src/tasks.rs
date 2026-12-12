@@ -19,7 +19,7 @@ use time::OffsetDateTime;
 
 use crate::backlog::{self, json_encode_str, BacklogError};
 use crate::index::{records as index_records, IndexedRecord, Selector};
-use crate::log::{LogError, ProjectLog};
+use crate::log::{with_lock_retry, LogError, ProjectLog};
 
 /// The three values a specialist may write to its status file.
 ///
@@ -1863,7 +1863,8 @@ fn reconcile_project_inner(
         Vec::new()
     } else {
         let log = ProjectLog::new(root);
-        if let Ok(lock) = log.lock() {
+        match with_lock_retry(|| {
+            let lock = log.lock()?;
             let pending_ids: HashSet<&str> =
                 pending.iter().map(|item| item.task_id.as_str()).collect();
             let mut already_recorded = recorded_among(root, &pending_ids);
@@ -1885,13 +1886,17 @@ fn reconcile_project_inner(
                 batch_indices.push(pending_idx);
                 batch_lines.push(line);
             }
-            if !batch_lines.is_empty() && lock.append_lines(&batch_lines).is_ok() {
-                batch_indices
-            } else {
+            if batch_lines.is_empty() {
+                return Ok(Vec::new());
+            }
+            lock.append_lines(&batch_lines)?;
+            Ok(batch_indices)
+        }) {
+            Ok(indices) => indices,
+            Err(error) => {
+                eprintln!("warning: {error}; did not record reconcile outcomes");
                 Vec::new()
             }
-        } else {
-            Vec::new()
         }
     };
 
@@ -2154,16 +2159,23 @@ fn append_outcome_if_absent(
     state: &str,
     pane: Option<&str>,
 ) -> bool {
-    let log = ProjectLog::new(root);
-    let Ok(lock) = log.lock() else {
-        return false;
-    };
-    if has_recorded_result(root, task_id) {
-        return false;
+    match with_lock_retry(|| {
+        let log = ProjectLog::new(root);
+        let lock = log.lock()?;
+        if has_recorded_result(root, task_id) {
+            return Ok(false);
+        }
+        let when = mv_core::time::now_stamp();
+        let line = format_outcome_line(&when, task_id, status, state, pane);
+        lock.append(&line)?;
+        Ok(true)
+    }) {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            eprintln!("warning: {error}; did not record outcome for {task_id}");
+            false
+        }
     }
-    let when = mv_core::time::now_stamp();
-    let line = format_outcome_line(&when, task_id, status, state, pane);
-    lock.append(&line).is_ok()
 }
 
 /// `tasks --reconcile`'s own state for a `done` status with no usable
@@ -3806,7 +3818,18 @@ pub fn expire_awaiting(
         // (inside `record_stranded_closure` below) re-enters rather than
         // blocks on, so a status landing in the gap between this check
         // and that append can never race it (critic-codex-areas.md M1).
-        let _lock = apply.then(|| ProjectLog::new(root).lock().ok()).flatten();
+        let _lock = apply
+            .then(|| match with_lock_retry(|| ProjectLog::new(root).lock()) {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    eprintln!(
+                        "warning: {error}; did not record stranded close for {}",
+                        task.task_id
+                    );
+                    None
+                }
+            })
+            .flatten();
         if has_current_status_file(root, task) {
             continue;
         }
@@ -4121,7 +4144,13 @@ pub fn append_stale_pane_if_absent(root: &Path, task: &str, pane: &str) -> bool 
     }
     let when = mv_core::time::now_stamp();
     let line = format!("{when}\tevent=stale-pane\ttask={task}\tpane={pane}");
-    ProjectLog::new(root).append(&line).is_ok()
+    match with_lock_retry(|| ProjectLog::new(root).append(&line)) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("warning: {error}; did not record stale-pane for {task}");
+            false
+        }
+    }
 }
 
 /// Which of `root`'s RECORDED tasks hold a pane nobody needs anymore
@@ -4236,7 +4265,9 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     /// Removed on drop, including on panic (card `20261115-b-3e0fde`: the
     /// plain `PathBuf` this replaced only cleaned up on each test's own
@@ -8064,6 +8095,71 @@ mod tests {
             std::fs::read_to_string(batched_root.join(".multiverse/routing.log")).unwrap(),
             batched_log
         );
+    }
+
+    fn hold_project_lock(root: &Path) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let root = root.to_path_buf();
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _guard = ProjectLog::new(&root).lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        (release_tx, handle)
+    }
+
+    #[test]
+    fn append_outcome_if_absent_retries_a_held_lock_and_records() {
+        let root = temp_dir("outcome-lock-retry");
+        write(&root.join(".multiverse/routing.log"), UNRECORDED_LOG);
+        write(
+            &root.join(".multiverse/tasks/20250101-fixer-aaaaaa/status"),
+            "done",
+        );
+        write(
+            &root.join(".multiverse/tasks/20250101-fixer-aaaaaa/result.md"),
+            "# Result\ndone.\n",
+        );
+        let (release_tx, holder) = hold_project_lock(&root);
+        let root_for_writer = root.to_path_buf();
+        let writer = thread::spawn(move || {
+            crate::log::with_test_lock_timeout(Duration::from_millis(80), || {
+                append_outcome_if_absent(
+                    &root_for_writer,
+                    "20250101-fixer-aaaaaa",
+                    TaskStatus::Done,
+                    "reconciled",
+                    None,
+                )
+            })
+        });
+        thread::sleep(Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(writer.join().unwrap());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(log.contains("event=result\ttask=20250101-fixer-aaaaaa\tstatus=done"));
+    }
+
+    #[test]
+    fn reconcile_batch_retries_a_held_lock_and_records() {
+        let root = temp_dir("reconcile-lock-retry");
+        let expected = seed_unrecorded_candidates(&root, 3);
+        let (release_tx, holder) = hold_project_lock(&root);
+        let root_for_writer = root.to_path_buf();
+        let writer = thread::spawn(move || {
+            crate::log::with_test_lock_timeout(Duration::from_millis(80), || {
+                let mut agents = FakeAgents::new(&[]);
+                reconcile_settled(&root_for_writer, None, &mut agents)
+            })
+        });
+        thread::sleep(Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let written = writer.join().unwrap();
+        assert_eq!(written, expected);
     }
 
     #[test]

@@ -1387,7 +1387,14 @@ pub(crate) fn redeliver_cleared_trust_dialogs(
         if let Ok(()) = deliver_prompt_to(herdr, agent, pane, &prompt, kind, baseline_seq, timing) {
             let when = mv_core::time::now_stamp();
             let line = format!("{when}\tevent=started\ttask={}\tpane={pane}", task.task_id);
-            let _ = mv_state::log::ProjectLog::new(root).append(&line);
+            if let Err(error) = mv_state::log::with_lock_retry(|| {
+                mv_state::log::ProjectLog::new(root).append(&line)
+            }) {
+                eprintln!(
+                    "warning: {error}; did not record event=started for {}",
+                    task.task_id
+                );
+            }
             actions.push(TrustRedeliver {
                 task_id: task.task_id.clone(),
                 pane: pane.to_string(),

@@ -6141,7 +6141,11 @@ impl RealDispatchStore {
         if !pane.is_empty() {
             line.push_str(&format!("\tpane={pane}"));
         }
-        let _ = self.append_routing(&line);
+        if let Err(error) = mv_state::log::with_lock_retry(|| {
+            mv_state::log::ProjectLog::new(&self.project_root).append(&line)
+        }) {
+            eprintln!("warning: {error}; did not record wait result for {task_id}");
+        }
     }
 }
 
