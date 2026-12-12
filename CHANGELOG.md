@@ -9,6 +9,24 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.50] - 2026-12-12
+
+### Changed
+
+- Status, workers and board: the GitHub freshness line now names which side
+  is behind. A mirror reads `GitHub 3 commits behind local (unpushed;
+  origin/main, pushed 1d ago)` instead of `3 behind origin/main (pushed 1d
+  ago)`, and an export reads `GitHub export 5 source commits behind local
+  (exported 1d ago)`; a count of 1 uses the singular `commit`. The short
+  `gh N↓` board chip is unchanged.
+
+### Fixed
+
+- Merge secrets scans now import repository global Gitleaks allowlists while
+  retaining every built-in rule. The gate reads the lane tip first, reports
+  lane policy changes and dropped custom rules, refuses malformed files, and
+  removes its private temporary config after the scan.
+
 ## [0.1.49] - 2026-12-12
 
 ### Added

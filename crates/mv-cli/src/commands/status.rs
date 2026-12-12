@@ -3152,7 +3152,7 @@ path = "{project}"
                     Some(3),
                     None,
                 ),
-                "    github: 3 behind origin/main (pushed 1d ago)\n",
+                "    github: GitHub 3 commits behind local (unpushed; origin/main, pushed 1d ago)\n",
             ),
             (
                 github_entry(
@@ -3161,7 +3161,7 @@ path = "{project}"
                     Some(5),
                     None,
                 ),
-                "    github: export 5 source commits behind (exported 1d ago)\n",
+                "    github: GitHub export 5 source commits behind local (exported 1d ago)\n",
             ),
             (
                 github_entry(

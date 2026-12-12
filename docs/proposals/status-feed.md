@@ -453,7 +453,7 @@ Project lane counts come from the project's routing log, the same count dispatch
 | `checked_at` | When this cache file was last written |
 | `error` | Last probe error; a failed probe keeps previous counts, sets this, and updates `checked_at` |
 
-Plain `status` prints one short line per project when a cache file exists: `github: 3 behind origin/main (pushed 2h ago)`, `github: export 5 source commits behind (exported 1d ago)`, `github: up to date`, `github: no GitHub target`, or `github: unknown (<error>)`. `workers` uses the same short label (JSON key `github`). The board header shows `gh 3↓`, `gh ok`, `gh –`, or `gh ?`, and omits the label when there is no cache file.
+Plain `status` prints one short line per project when a cache file exists: `github: GitHub 3 commits behind local (unpushed; origin/main, pushed 2h ago)`, `github: GitHub export 5 source commits behind local (exported 1d ago)`, `github: up to date`, `github: no GitHub target`, or `github: unknown (<error>)`. `workers` uses the same short label (JSON key `github`). The board header shows `gh 3↓`, `gh ok`, `gh –`, or `gh ?`, and omits the label when there is no cache file.
 
 No-secrets: URL userinfo is stripped from `target` and from error strings. A halt reason is still redacted as in §5.
 

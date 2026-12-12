@@ -366,15 +366,15 @@ fn mirror_label(entry: &GithubFreshness, now: OffsetDateTime) -> String {
     match entry.behind {
         Some(0) => "up to date".into(),
         Some(n) => {
-            let mut line = format!("{n} behind {}", entry.target);
+            let mut detail = format!("unpushed; {}", entry.target);
             if let Some(pushed) = entry
                 .last_push_at
                 .as_deref()
                 .and_then(|stamp| age_ago(stamp, now))
             {
-                line.push_str(&format!(" (pushed {pushed} ago)"));
+                detail.push_str(&format!(", pushed {pushed} ago"));
             }
-            line
+            format!("GitHub {n} {} behind local ({detail})", commits(n))
         }
         None => "unknown".into(),
     }
@@ -384,7 +384,7 @@ fn export_label(entry: &GithubFreshness, now: OffsetDateTime) -> String {
     match entry.behind {
         Some(0) => "up to date".into(),
         Some(n) => {
-            let mut line = format!("export {n} source commits behind");
+            let mut line = format!("GitHub export {n} source {} behind local", commits(n));
             if let Some(exported) = entry
                 .last_export_at
                 .as_deref()
@@ -395,6 +395,14 @@ fn export_label(entry: &GithubFreshness, now: OffsetDateTime) -> String {
             line
         }
         None => "unknown".into(),
+    }
+}
+
+fn commits(n: u64) -> &'static str {
+    if n == 1 {
+        "commit"
+    } else {
+        "commits"
     }
 }
 
@@ -804,14 +812,40 @@ path = "{project}"
                 &sample(GithubKind::Mirror, "origin/main", Some(3), None),
                 now
             ),
-            "3 behind origin/main (pushed 1d ago)"
+            "GitHub 3 commits behind local (unpushed; origin/main, pushed 1d ago)"
         );
         assert_eq!(
             status_label(
                 &sample(GithubKind::Export, "origin/main", Some(5), None),
                 now
             ),
-            "export 5 source commits behind (exported 1d ago)"
+            "GitHub export 5 source commits behind local (exported 1d ago)"
+        );
+        assert_eq!(
+            status_label(
+                &sample(GithubKind::Mirror, "origin/main", Some(1), None),
+                now
+            ),
+            "GitHub 1 commit behind local (unpushed; origin/main, pushed 1d ago)"
+        );
+        assert_eq!(
+            status_label(
+                &sample(GithubKind::Export, "origin/main", Some(1), None),
+                now
+            ),
+            "GitHub export 1 source commit behind local (exported 1d ago)"
+        );
+        let mut unstamped = sample(GithubKind::Mirror, "origin/main", Some(2), None);
+        unstamped.last_push_at = None;
+        unstamped.last_export_at = None;
+        assert_eq!(
+            status_label(&unstamped, now),
+            "GitHub 2 commits behind local (unpushed; origin/main)"
+        );
+        unstamped.kind = GithubKind::Export;
+        assert_eq!(
+            status_label(&unstamped, now),
+            "GitHub export 2 source commits behind local"
         );
         assert_eq!(
             status_label(&sample(GithubKind::None, "", None, None), now),

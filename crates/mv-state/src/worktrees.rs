@@ -137,8 +137,9 @@ pub struct MergeResult {
     /// which for an adopted (`dispatch --into`) task id names the lane it
     /// adopted, not that id.
     pub branch: String,
-    /// Lines a caller should print even though nothing was refused — e.g.
-    /// a non-required `gitleaks` that could not be run, so the merge went
+    /// Lines a caller should print, including the allowlist source and
+    /// policy-change warnings, or a non-required `gitleaks` that could not
+    /// be run, so the merge went
     /// ahead unscanned (see [`Worktrees::merge`]'s own doc).
     pub warnings: Vec<String>,
 }
@@ -638,6 +639,19 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+/// Restrict the overlay directory before creating any config contents.
+fn write_gitleaks_overlay(dir: &Path, contents: &[u8]) -> io::Result<()> {
+    private_dir(dir)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("config.toml"))?;
+    // Creation modes are masked by umask; restore owner access explicitly.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)
+}
+
 /// Marker written into a fresh `.multiverse/.gitignore`: everything under
 /// the directory is Multiverse's own scaffolding except `roster.toml`, the
 /// one file a human is meant to commit (a project's own role chains).
@@ -793,12 +807,14 @@ fn conflicting_paths(root: &Path) -> Result<Vec<String>> {
 /// any caller sees it. [`ScanError::Missing`] covers only "could not even
 /// run it" (absent or not executable); any other nonzero exit is
 /// [`ScanError::Failed`], since this module cannot tell a real tool error
-/// from a findings exit code it was not told to expect.
+/// from a findings exit code it was not told to expect. `fallback_config`
+/// pins Gitleaks' environment fallback to built-in rules; TruffleHog uses None.
 fn run_scanner(
     cwd: &Path,
     program: &str,
     args: &[String],
     findings_code: i32,
+    fallback_config: Option<&str>,
 ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
     let mut command = Command::new(program);
     command
@@ -807,6 +823,13 @@ fn run_scanner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(config) = fallback_config {
+        // Gitleaks otherwise auto-loads environment or checkout configs even
+        // without --config, which could replace the built-in rules.
+        command
+            .env_remove("GITLEAKS_CONFIG")
+            .env("GITLEAKS_CONFIG_TOML", config);
+    }
     let output = match command.output() {
         Ok(output) => output,
         Err(e)
@@ -4888,31 +4911,167 @@ impl Worktrees {
         Ok(path)
     }
 
-    /// `gitleaks git --log-opts=<trunk>..<lane-branch> --redact --exit-code 1
-    /// [--config <allowlist>]`, in the project root — card `20261114-b-069836`
-    /// option (a)'s own spelling of the command. `allowlist` is passed only
-    /// when it actually exists under the project being merged; a configured
-    /// path that is not there is silently not an error (same "use it if
-    /// present" reading `[secrets_scan]`'s own doc comment gives it), never a
-    /// reason to refuse the merge on its own.
+    /// Read a tracked file without consulting a lane's mutable checkout.
+    /// Listing first distinguishes an absent path from a failed git command.
+    fn allowlist_at(&self, revision: &str, path: &str) -> Result<Option<String>> {
+        let literal = format!(":(literal){path}");
+        let entry = git(
+            &self.project,
+            &["ls-tree", "--full-tree", revision, "--", &literal],
+            None,
+        )?;
+        if entry.is_empty() {
+            return Ok(None);
+        }
+        git(
+            &self.project,
+            &["show", &format!("{revision}:{path}")],
+            None,
+        )
+        .map(Some)
+    }
+
+    /// Build an allowlist-only overlay in an owner-only temporary directory.
+    /// The repository's extend settings and rules can never replace defaults.
+    fn gitleaks_config(
+        &self,
+        secrets: &SecretsScan,
+        trunk: &str,
+        branch: &str,
+        messages: &mut Vec<String>,
+    ) -> Result<Option<tempfile::TempDir>> {
+        let path = Path::new(&secrets.allowlist);
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(WorktreeError::Refused(
+                "gitleaks allowlist must be a project-relative file path".into(),
+            ));
+        }
+        let lane = self.allowlist_at(branch, &secrets.allowlist)?;
+        let base = git(&self.project, &["merge-base", trunk, branch], None)?;
+        let changed = lane != self.allowlist_at(base.trim(), &secrets.allowlist)?;
+        let (source, content) = if let Some(content) = lane {
+            ("lane tip", Some(content))
+        } else {
+            let root_path = guarded_path(&self.project, path, true)?;
+            match fs::read_to_string(&root_path) {
+                Ok(content) => ("project root", Some(content)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => ("none", None),
+                Err(error) => {
+                    return Err(WorktreeError::Refused(format!(
+                        "cannot read project root gitleaks allowlist {:?}: {error}",
+                        secrets.allowlist
+                    )))
+                }
+            }
+        };
+        messages.push(format!(
+            "{}gitleaks allowlist source: {source} ({:?}); lane changed: {}{}",
+            if changed { "WARNING: " } else { "" },
+            secrets.allowlist,
+            if changed { "yes" } else { "no" },
+            if changed {
+                "; review this scan policy change"
+            } else {
+                ""
+            }
+        ));
+        let Some(content) = content else {
+            return Ok(None);
+        };
+        let malformed = |message: &str| {
+            WorktreeError::Refused(format!(
+                "malformed gitleaks allowlist {:?} from {source}: {message}; merge refused",
+                secrets.allowlist
+            ))
+        };
+        let original: toml::Table = toml::from_str(&content)
+            .map_err(|error: toml::de::Error| malformed(error.message()))?;
+        let mut config = toml::Table::new();
+        let mut extend = toml::Table::new();
+        extend.insert("useDefault".into(), toml::Value::Boolean(true));
+        config.insert("extend".into(), toml::Value::Table(extend));
+        if let Some(allowlist) = original.get("allowlist") {
+            if !allowlist.is_table() {
+                return Err(malformed("[allowlist] must be a table"));
+            }
+            config.insert("allowlist".into(), allowlist.clone());
+        }
+        if let Some(allowlists) = original.get("allowlists") {
+            let entries = allowlists
+                .as_array()
+                .filter(|entries| entries.iter().all(toml::Value::is_table))
+                .ok_or_else(|| malformed("[[allowlists]] must be an array of tables"))?;
+            let mut entries = entries.clone();
+            // Gitleaks 8.30.1 refuses both spellings together. Preserve each
+            // table's values while combining them in the modern spelling.
+            if let Some(legacy) = config.remove("allowlist") {
+                entries.insert(0, legacy);
+            }
+            config.insert("allowlists".into(), toml::Value::Array(entries));
+        }
+        if let Some(rules) = original.get("rules") {
+            let rules = rules
+                .as_array()
+                .filter(|rules| rules.iter().all(toml::Value::is_table))
+                .ok_or_else(|| malformed("[[rules]] must be an array of tables"))?;
+            for (index, rule) in rules.iter().enumerate() {
+                let id = rule.get("id").and_then(toml::Value::as_str);
+                messages.push(format!(
+                    "WARNING: dropped repository gitleaks rule {:?} (entry {}) from {:?}; \
+                     only global allowlists are imported",
+                    id.unwrap_or("<unnamed>"),
+                    index + 1,
+                    secrets.allowlist
+                ));
+            }
+        }
+        let serialized = toml::to_string(&config)
+            .map_err(|error| malformed(&format!("cannot serialize overlay: {error}")))?;
+        let dir = tempfile::Builder::new()
+            .prefix("mv-gitleaks-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        write_gitleaks_overlay(dir.path(), serialized.as_bytes())?;
+        Ok(Some(dir))
+    }
+
+    /// Scan every lane commit with `<trunk>..<lane>`, including secrets
+    /// removed by a later commit: merging preserves that earlier history,
+    /// so scanning only a squashed diff would miss secrets still pushed.
+    /// A temporary config imports only global allowlists and always extends
+    /// the scanner's built-in rules. Its directory is removed on every return.
     fn run_gitleaks(
         &self,
         secrets: &SecretsScan,
-        log_opts: &str,
+        trunk: &str,
+        branch: &str,
+        messages: &mut Vec<String>,
     ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
+        let config = self
+            .gitleaks_config(secrets, trunk, branch, messages)
+            .map_err(|error| ScanError::Failed(error.to_string()))?;
         let mut args = vec![
             "git".to_string(),
-            format!("--log-opts={log_opts}"),
+            format!("--log-opts={trunk}..{branch}"),
             "--redact".to_string(),
             "--exit-code".to_string(),
             "1".to_string(),
         ];
-        let allowlist = self.project.join(&secrets.allowlist);
-        if allowlist.is_file() {
+        if let Some(dir) = &config {
             args.push("--config".to_string());
-            args.push(allowlist.display().to_string());
+            args.push(dir.path().join("config.toml").display().to_string());
         }
-        run_scanner(&self.project, &secrets.gitleaks, &args, 1)
+        run_scanner(
+            &self.project,
+            &secrets.gitleaks,
+            &args,
+            1,
+            Some("[extend]\nuseDefault = true\n"),
+        )
     }
 
     /// `trufflehog git file://<root> --since-commit <trunk> --branch <lane>
@@ -4947,7 +5106,7 @@ impl Worktrees {
             "--fail".to_string(),
             "--json".to_string(),
         ];
-        run_scanner(&self.project, trufflehog, &args, 183)
+        run_scanner(&self.project, trufflehog, &args, 183, None)
             .map(|found| found.map(|raw| redact_trufflehog_output(&raw)))
     }
 
@@ -5034,13 +5193,14 @@ impl Worktrees {
             .to_string();
 
         let mut warnings = Vec::new();
-        let log_opts = format!("{trunk}..{branch}");
-        match self.run_gitleaks(secrets, &log_opts) {
+        let scan = self.run_gitleaks(secrets, &trunk, &branch, &mut warnings);
+        let scan_context = warnings.join("\n");
+        match scan {
             Ok(Some(findings)) => {
                 let evidence = self.write_secrets_evidence(task, "gitleaks", &findings)?;
                 return Err(MergeError::Refused(format!(
                     "secrets scan (gitleaks) found a match in {task}'s commits; evidence \
-                     written to {}; merge refused",
+                     written to {}; merge refused\n{scan_context}",
                     evidence.display()
                 )));
             }
@@ -5050,7 +5210,7 @@ impl Worktrees {
                     return Err(MergeError::ScannerMissing(format!(
                         "gitleaks ({}) was not found or could not be run; install it \
                          (https://github.com/gitleaks/gitleaks#installing) and retry, or set \
-                         [secrets_scan] required = false to merge unscanned.",
+                         [secrets_scan] required = false to merge unscanned.\n{scan_context}",
                         secrets.gitleaks
                     )));
                 }
@@ -5061,7 +5221,9 @@ impl Worktrees {
                 ));
             }
             Err(ScanError::Failed(message)) => {
-                return Err(MergeError::Refused(format!("gitleaks failed: {message}")));
+                return Err(MergeError::Refused(format!(
+                    "gitleaks failed: {message}\n{scan_context}"
+                )));
             }
         }
 
@@ -5071,7 +5233,7 @@ impl Worktrees {
                     let evidence = self.write_secrets_evidence(task, "trufflehog", &findings)?;
                     return Err(MergeError::Refused(format!(
                         "secrets scan (trufflehog) found a verified match in {task}'s commits; \
-                         evidence written to {}; merge refused",
+                         evidence written to {}; merge refused\n{scan_context}",
                         evidence.display()
                     )));
                 }
@@ -5082,7 +5244,7 @@ impl Worktrees {
                             "trufflehog ({trufflehog}) was not found or could not be run; install \
                              it (https://github.com/trufflesecurity/trufflehog#installation) and \
                              retry, unset [secrets_scan] trufflehog, or set [secrets_scan] \
-                             required = false to merge without it."
+                             required = false to merge without it.\n{scan_context}"
                         )));
                     }
                     warnings.push(format!(
@@ -5091,7 +5253,9 @@ impl Worktrees {
                     ));
                 }
                 Err(ScanError::Failed(message)) => {
-                    return Err(MergeError::Refused(format!("trufflehog failed: {message}")));
+                    return Err(MergeError::Refused(format!(
+                        "trufflehog failed: {message}\n{scan_context}"
+                    )));
                 }
             }
         }
@@ -13714,6 +13878,399 @@ pub(crate) mod tests {
         lane
     }
 
+    /// Fake gitleaks resolved on PATH, recording its arguments, inherited
+    /// fallback, and the config bytes while the temporary file still exists.
+    struct RecordingGitleaks {
+        _path: PathEnvGuard,
+        dir: tempfile::TempDir,
+    }
+
+    impl RecordingGitleaks {
+        fn new(exit_code: i32) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("gitleaks");
+            fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+record_dir=$(dirname "$0")
+printf '%s\n' "$@" > "$record_dir/args"
+printf '%s' "$GITLEAKS_CONFIG_TOML" > "$record_dir/fallback"
+printf '%s' "${{GITLEAKS_CONFIG-unset}}" > "$record_dir/config-env"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--config" ]; then
+        shift
+        printf '%s' "$1" > "$record_dir/config-path"
+        cp "$1" "$record_dir/config-copy" || exit 97
+    fi
+    shift
+done
+exit {exit_code}
+"#
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = PathEnvGuard::prepend(dir.path());
+            Self { _path: path, dir }
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.dir.path().join(name)).unwrap()
+        }
+
+        fn config(&self) -> toml::Table {
+            let path = PathBuf::from(self.read("config-path"));
+            assert!(!path.exists(), "temporary config survived the scan");
+            assert!(
+                !path.parent().unwrap().exists(),
+                "private directory survived"
+            );
+            let config: toml::Table = toml::from_str(&self.read("config-copy")).unwrap();
+            assert_eq!(config["extend"]["useDefault"].as_bool(), Some(true));
+            assert_eq!(config["extend"].as_table().unwrap().len(), 1);
+            assert!(!config.contains_key("rules"));
+            config
+        }
+    }
+
+    fn commit_allowlist(root: &Path, content: &str) {
+        fs::write(root.join(".gitleaks.toml"), content).unwrap();
+        git(root, &["add", ".gitleaks.toml"], None).unwrap();
+        git(root, &["commit", "-m", "update allowlist"], None).unwrap();
+    }
+
+    #[test]
+    fn merge_gitleaks_without_allowlist_uses_defaults_without_config_flag() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let result = store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        assert!(!scanner.read("args").lines().any(|arg| arg == "--config"));
+        assert_eq!(scanner.read("fallback"), "[extend]\nuseDefault = true\n");
+        assert_eq!(scanner.read("config-env"), "unset");
+        assert!(result.warnings[0].contains("source: none"));
+        assert!(result.warnings[0].contains("lane changed: no"));
+    }
+
+    #[test]
+    fn merge_gitleaks_missing_custom_path_ignores_implicit_checkout_config() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        fs::write(repo.0.join(".gitleaks.toml"), "invalid = [").unwrap();
+        let mut secrets = secrets_scan_with(Path::new("gitleaks"));
+        secrets.allowlist = "security/missing.toml".into();
+        let result = store.merge("task", &secrets, &[]).unwrap();
+        assert!(!scanner.read("args").lines().any(|arg| arg == "--config"));
+        assert_eq!(scanner.read("fallback"), "[extend]\nuseDefault = true\n");
+        assert!(result.warnings[0].contains("source: none"));
+    }
+
+    #[test]
+    fn merge_gitleaks_lane_deletion_uses_project_root_and_reports_change() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        commit_allowlist(&repo.0, "[allowlist]\npaths = ['fixtures/.*']\n");
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        git(&lane.path, &["rm", ".gitleaks.toml"], None).unwrap();
+        git(&lane.path, &["commit", "-m", "remove allowlist"], None).unwrap();
+        let result = store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        assert_eq!(
+            scanner.config()["allowlist"]["paths"][0].as_str(),
+            Some("fixtures/.*")
+        );
+        assert!(result.warnings[0].contains("source: project root"));
+        assert!(result.warnings[0].contains("lane changed: yes"));
+    }
+
+    #[test]
+    fn merge_gitleaks_project_allowlist_preserves_values_and_default_rules() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let content = r#"[allowlist]
+description = "fixture exceptions"
+paths = ['tests/fixtures/.*', 'redacted/.*']
+regexes = ['test-token-[0-9]+']
+stopwords = ['fixture-marker']
+commits = ['0000000000000000000000000000000000000000']
+regexTarget = "line"
+condition = "OR"
+"#;
+        fs::write(repo.0.join(".gitleaks.toml"), content).unwrap();
+        let result = store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        let original: toml::Table = toml::from_str(content).unwrap();
+        let config = scanner.config();
+        assert_eq!(config["allowlist"], original["allowlist"]);
+        assert_eq!(config.len(), 2);
+        assert!(result.warnings[0].contains("source: project root"));
+        assert!(result.warnings[0].contains("lane changed: no"));
+    }
+
+    #[test]
+    fn merge_gitleaks_drops_each_repository_rule_and_extend_override() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        let content = r#"[extend]
+useDefault = false
+disabledRules = ['generic-api-key']
+path = "untrusted.toml"
+[[allowlists]]
+paths = ['fixtures/.*']
+[[rules]]
+id = "first-fixture-rule"
+regex = "unused"
+[[rules.allowlists]]
+paths = ['.*']
+[[rules]]
+id = "second-fixture-rule"
+regex = "unused"
+"#;
+        commit_allowlist(&repo.0, content);
+        let store = repo.store();
+        done_lane(&store, "task");
+        let result = store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        let original: toml::Table = toml::from_str(content).unwrap();
+        assert_eq!(scanner.config()["allowlists"], original["allowlists"]);
+        for id in ["first-fixture-rule", "second-fixture-rule"] {
+            assert!(result.warnings.iter().any(|line| {
+                line.contains("WARNING: dropped repository gitleaks rule") && line.contains(id)
+            }));
+        }
+        assert!(result.warnings[0].contains("source: lane tip"));
+        assert!(result.warnings[0].contains("lane changed: no"));
+    }
+
+    #[test]
+    fn merge_gitleaks_uses_lane_added_allowlist_and_reports_change() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        commit_allowlist(&lane.path, "[[allowlists]]\npaths = ['lane-fixtures/.*']\n");
+        // A malformed checkout copy must not override the committed lane file.
+        fs::write(repo.0.join(".gitleaks.toml"), "invalid = [").unwrap();
+        let trunk = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        let mut messages = Vec::new();
+        let overlay = store
+            .gitleaks_config(
+                &secrets_scan_with(Path::new("gitleaks")),
+                trunk.trim(),
+                &lane.branch,
+                &mut messages,
+            )
+            .unwrap();
+        assert!(messages[0].contains("source: lane tip"));
+        drop(overlay);
+        // Leave the project checkout ready for git to add the lane's file.
+        fs::remove_file(repo.0.join(".gitleaks.toml")).unwrap();
+        let result = store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        assert_eq!(
+            scanner.config()["allowlists"][0]["paths"][0].as_str(),
+            Some("lane-fixtures/.*")
+        );
+        assert!(result.warnings[0].contains("WARNING:"));
+        assert!(result.warnings[0].contains("source: lane tip"));
+        assert!(result.warnings[0].contains("lane changed: yes"));
+    }
+
+    #[test]
+    fn gitleaks_overlay_tightens_directory_permissions_without_changing_umask() {
+        // Reproduce umask 002's directory mode explicitly: changing the process
+        // umask would race unrelated filesystem operations in parallel tests.
+        // Mode 000 also proves that owner access is restored after masking.
+        for mode in [0o775, 0o000] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let contents = b"[extend]\nuseDefault = true\n";
+            write_gitleaks_overlay(dir.path(), contents).unwrap();
+            assert_eq!(
+                fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let path = dir.path().join("config.toml");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&path).unwrap(), contents);
+            assert_eq!(
+                write_gitleaks_overlay(dir.path(), b"replacement")
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn merge_gitleaks_uses_lane_edit_and_does_not_attribute_trunk_edits_to_lane() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        commit_allowlist(&repo.0, "[allowlist]\npaths = ['original/.*']\n");
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        commit_allowlist(&lane.path, "[allowlist]\npaths = ['lane/.*']\n");
+        let mut messages = Vec::new();
+        let trunk = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        let config = store
+            .gitleaks_config(
+                &secrets_scan_with(Path::new("gitleaks")),
+                trunk.trim(),
+                &lane.branch,
+                &mut messages,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::metadata(config.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(config.path().join("config.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(messages[0].contains("lane changed: yes"));
+        drop(config);
+        // Revert the lane's file to its base, then move trunk independently.
+        commit_allowlist(&lane.path, "[allowlist]\npaths = ['original/.*']\n");
+        commit_allowlist(&repo.0, "[allowlist]\npaths = ['trunk/.*']\n");
+        let trunk = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        messages.clear();
+        assert!(store
+            .run_gitleaks(
+                &secrets_scan_with(Path::new("gitleaks")),
+                trunk.trim(),
+                &lane.branch,
+                &mut messages,
+            )
+            .is_ok());
+        assert_eq!(
+            scanner.config()["allowlist"]["paths"][0].as_str(),
+            Some("original/.*")
+        );
+        assert!(messages[0].contains("lane changed: no"));
+    }
+
+    #[test]
+    fn merge_gitleaks_malformed_allowlist_refuses_before_scanning() {
+        let scanner = RecordingGitleaks::new(0);
+        for (content, lane_file) in [("[allowlist\n", false), ("allowlists = 42\n", true)] {
+            let repo = TempRepo::new();
+            let store = repo.store();
+            let lane = done_lane(&store, "task");
+            if lane_file {
+                commit_allowlist(&lane.path, content);
+            } else {
+                fs::write(repo.0.join(".gitleaks.toml"), content).unwrap();
+            }
+            let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+            let mut secrets = secrets_scan_with(Path::new("gitleaks"));
+            secrets.required = false;
+            let error = store.merge("task", &secrets, &[]).unwrap_err();
+            assert!(
+                matches!(&error, MergeError::Refused(message) if message.contains("malformed gitleaks allowlist"))
+            );
+            assert_eq!(before, git(&repo.0, &["rev-parse", "HEAD"], None).unwrap());
+            assert!(!scanner.dir.path().join("args").exists());
+        }
+    }
+
+    #[test]
+    fn merge_gitleaks_combines_legacy_and_modern_global_allowlists() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        commit_allowlist(
+            &repo.0,
+            "[allowlist]\npaths = ['legacy/.*']\n[[allowlists]]\nstopwords = ['fixture-marker']\n",
+        );
+        let store = repo.store();
+        done_lane(&store, "task");
+        store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        let config = scanner.config();
+        assert!(!config.contains_key("allowlist"));
+        assert_eq!(config["allowlists"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            config["allowlists"][0]["paths"][0].as_str(),
+            Some("legacy/.*")
+        );
+        assert_eq!(
+            config["allowlists"][1]["stopwords"][0].as_str(),
+            Some("fixture-marker")
+        );
+    }
+
+    #[test]
+    fn merge_gitleaks_removes_temporary_config_on_findings_and_tool_failure() {
+        for exit_code in [1, 2] {
+            let scanner = RecordingGitleaks::new(exit_code);
+            let repo = TempRepo::new();
+            let store = repo.store();
+            let lane = done_lane(&store, "task");
+            commit_allowlist(&lane.path, "[allowlist]\npaths = ['fixtures/.*']\n");
+            let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+            let error = store
+                .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+                .unwrap_err();
+            assert!(matches!(&error, MergeError::Refused(_)));
+            let message = error.to_string();
+            assert!(message.contains("source: lane tip"));
+            assert!(message.contains("lane changed: yes"));
+            scanner.config();
+            assert_eq!(before, git(&repo.0, &["rev-parse", "HEAD"], None).unwrap());
+        }
+    }
+
+    #[test]
+    fn merge_gitleaks_scans_commits_before_a_secret_was_removed() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        let trunk = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        fs::write(lane.path.join("removed.txt"), "fixture marker\n").unwrap();
+        git(&lane.path, &["add", "removed.txt"], None).unwrap();
+        git(&lane.path, &["commit", "-m", "add fixture marker"], None).unwrap();
+        git(&lane.path, &["rm", "removed.txt"], None).unwrap();
+        git(&lane.path, &["commit", "-m", "remove fixture marker"], None).unwrap();
+        store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        let range = format!("{}..{}", trunk.trim(), lane.branch);
+        assert!(scanner
+            .read("args")
+            .lines()
+            .any(|arg| arg == format!("--log-opts={range}")));
+        assert_eq!(
+            git(&repo.0, &["rev-list", "--count", &range], None)
+                .unwrap()
+                .trim(),
+            "3"
+        );
+    }
+
     #[test]
     fn merge_refuses_a_task_with_no_recorded_terminal_status() {
         let repo = TempRepo::new();
@@ -13809,7 +14366,8 @@ pub(crate) mod tests {
         let secrets = secrets_scan_with(&script);
 
         let result = store.merge("clean-task", &secrets, &[]).unwrap();
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(result.warnings[0].contains("allowlist source: none"));
         let message = git(&repo.0, &["log", "-1", "--format=%B"], None).unwrap();
         assert_eq!(message.trim(), "Merge lane clean-task");
         assert!(
@@ -13849,7 +14407,8 @@ pub(crate) mod tests {
         let result = store
             .merge_with_mode("ff-task", &secrets, &[], ProjectMerge::Ff)
             .unwrap();
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(result.warnings[0].contains("allowlist source: none"));
         let sha = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
         assert_eq!(sha.trim(), result.sha);
         assert_eq!(sha.trim(), lane_tip);
@@ -13991,14 +14550,14 @@ pub(crate) mod tests {
         secrets.required = false;
 
         let result = store.merge("task", &secrets, &[]).unwrap();
-        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
         assert!(
-            result.warnings[0].starts_with("WARNING:"),
+            result.warnings[1].starts_with("WARNING:"),
             "{:?}",
             result.warnings
         );
         assert!(
-            result.warnings[0].contains("required = false"),
+            result.warnings[1].contains("required = false"),
             "{:?}",
             result.warnings
         );
@@ -14119,7 +14678,8 @@ pub(crate) mod tests {
         assert!(secrets.required);
 
         let result = store.merge("task", &secrets, &[]).unwrap();
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(result.warnings[0].contains("allowlist source: none"));
         fs::remove_file(&gitleaks).ok();
     }
 
@@ -14141,11 +14701,11 @@ pub(crate) mod tests {
         );
 
         let result = store.merge("task", &secrets, &[]).unwrap();
-        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
         assert!(
-            result.warnings[0].starts_with("WARNING:")
-                && result.warnings[0].contains("trufflehog")
-                && result.warnings[0].contains("required = false"),
+            result.warnings[1].starts_with("WARNING:")
+                && result.warnings[1].contains("trufflehog")
+                && result.warnings[1].contains("required = false"),
             "{:?}",
             result.warnings
         );

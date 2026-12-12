@@ -1140,8 +1140,38 @@ default, spelled out):
   than letting an unscanned lane land silently; `false` only warns and
   lets the merge proceed.
 - `allowlist` (default `".gitleaks.toml"`) — a path relative to the
-  project being merged (not to `config.toml`), passed to gitleaks as
-  `--config` only when that file exists there.
+  project being merged (not to `config.toml`). Read from the lane's tip
+  commit first, falling back to the project root checkout if the path is
+  absent at that tip. If neither has the file, scan with the built-in rules
+  and no `--config` argument.
+
+When an allowlist exists, the gate parses it as TOML and passes a generated
+config to Gitleaks. This config always sets `[extend] useDefault = true`
+and imports only the global `[allowlist]` or `[[allowlists]]` tables,
+including paths, regexes, stopwords, commits, and other table fields.
+When both spellings occur, their tables are combined under `[[allowlists]]`
+because Gitleaks rejects both together. Repository `[[rules]]` entries are
+dropped with a warning naming each entry. Other settings, including
+`extend.path` and `extend.disabledRules`, are discarded. The config is
+written atomically at mode `0600` inside a private temporary directory and
+removed after the scan, including on failure. Malformed TOML or invalid
+allowlist table shapes refuse the merge (exit 1), even with `required = false`.
+Gitleaks validates the remaining allowlist fields when it loads the config;
+a scanner error also refuses the merge.
+
+Merge output names the allowlist source (`none`, `project root`, or `lane tip`)
+and whether the lane changed the file relative to its merge base with trunk.
+A lane addition, edit, or deletion emits a warning asking for review of the
+scan policy change. This information also appears in secrets-scan refusal
+messages. A deletion at the lane tip still falls back to the project checkout.
+Environment configs and Gitleaks' implicit checkout config cannot replace
+the gate's built-in rules, including when no allowlist was selected.
+
+The gate scans every commit in `<trunk>..<lane>`. A secret removed in a later
+lane commit remains in the history that merging pushes, so scanning only the
+final diff would miss it. The repository pins Gitleaks 8.30.1; its
+[configuration documentation](https://github.com/gitleaks/gitleaks/blob/v8.30.1/README.md#configuration)
+confirms that a custom config replaces built-in rules unless it extends them.
 
 A finding refuses the merge (exit code 1) and writes the triggering
 tool's output to `.multiverse/evidence/<task>-secrets.txt` in the

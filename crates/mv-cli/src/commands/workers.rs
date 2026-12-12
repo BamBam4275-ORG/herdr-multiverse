@@ -3819,13 +3819,13 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                 mv_state::github_freshness::GithubKind::Mirror,
                 Some(3),
                 None,
-                "3 behind origin/main (pushed 1d ago)",
+                "GitHub 3 commits behind local (unpushed; origin/main, pushed 1d ago)",
             ),
             (
                 mv_state::github_freshness::GithubKind::Export,
                 Some(5),
                 None,
-                "export 5 source commits behind (exported 1d ago)",
+                "GitHub export 5 source commits behind local (exported 1d ago)",
             ),
             (
                 mv_state::github_freshness::GithubKind::Mirror,
