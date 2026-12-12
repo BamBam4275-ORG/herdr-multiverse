@@ -16,8 +16,11 @@
 //! covers the live-branch case and explicitly defers merged-lane recovery
 //! as a separate, larger port (see that function's own doc comment).
 //! Rather than edit `mv-state`, this module duplicates its minimal
-//! branch/base-ref git plumbing and extends it with the two-step tip
-//! recovery Python's `_merged_lane_tip` performs.
+//! branch/base-ref git plumbing and extends it with merged-lane tip
+//! recovery: the `refs/multiverse/merged/<task>` ref written by
+//! `worktrees --merge`, then a merge-commit subject search (both
+//! `Merge lane <task-id>` and the older `Merge branch '<branch>'`
+//! form), then a `Task:` trailer fallback.
 
 use std::path::Path;
 use std::process::Command;
@@ -75,33 +78,50 @@ fn ref_exists(root: &Path, reference: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Port of Python's `_merged_lane_tip`: recovers a lane's last commit once
-/// its own branch is gone, searching `HEAD`'s own history only (never
-/// `--all` — a ref this lane's commits never actually merged into isn't
-/// this lane's history just because some commit on it happens to match),
-/// in the same two-step order Python tries.
+/// Recovers a lane's last commit once its own branch is gone, searching
+/// `HEAD`'s own history only (never `--all` — a ref this lane's commits
+/// never actually merged into isn't this lane's history just because some
+/// commit on it happens to match).
 ///
-/// 1. The merge that brought it in, if there is one: a merge commit on
-///    `HEAD` whose *subject* is exactly git's own default message for
-///    merging `branch` — `"Merge branch '<branch>'"`, optionally followed
-///    by `" into <x>"` — compared against the whole subject, never
+/// 1. `refs/multiverse/merged/<task_id>`, written by `worktrees --merge`
+///    on every successful landing (ff or no-ff). Checked first because an
+///    ff landing leaves no merge commit for the subject search below.
+/// 2. The merge that brought it in, if there is one: a merge commit on
+///    `HEAD` whose *subject* is exactly `"Merge lane <task_id>"` (the
+///    current `worktrees --merge` message) or git's own default for
+///    merging `branch` — `"Merge branch '<branch>'"` — each optionally
+///    followed by `" into <x>"`. Compared against the whole subject, never
 ///    grepped as a substring (a substring match on the branch name alone
 ///    would also catch a merge of some other branch whose name contains
 ///    it). Its second parent is, by how a merge commit is built, the
 ///    branch tip as it stood at merge time — still live in the object
 ///    database as long as the merge commit itself is reachable, even
-///    though no ref points at it directly any more.
-/// 2. A lane that landed by fast-forward or cherry-pick leaves no such
-///    merge — a fast-forward just moves the branch pointer, and a
-///    cherry-pick never creates one. Every writer lane is told to stamp
-///    its own commits with a `Task: <task_id>` trailer, so the newest
-///    `HEAD`-reachable commit carrying that exact line (a fixed-string
-///    match against the whole line, not a substring search) stands in as
-///    the tip instead — skipping any commit whose subject is a `git
-///    revert` of another commit (`Revert "..."`): a revert on `HEAD`
-///    carries the original's trailers right along with it, and is the one
-///    commit that must never be mistaken for the lane tip it undoes.
+///    though no ref points at it directly any more. Both subjects are
+///    accepted so history readers keep reading old on-disk forms.
+/// 3. A lane that landed by fast-forward or cherry-pick and has no merged
+///    ref leaves no such merge — a fast-forward just moves the branch
+///    pointer, and a cherry-pick never creates one. Every writer lane is
+///    told to stamp its own commits with a `Task: <task_id>` trailer, so
+///    the newest `HEAD`-reachable commit carrying that exact line (a
+///    fixed-string match against the whole line, not a substring search)
+///    stands in as the tip instead — skipping any commit whose subject is
+///    a `git revert` of another commit (`Revert "..."`): a revert on
+///    `HEAD` carries the original's trailers right along with it, and is
+///    the one commit that must never be mistaken for the lane tip it
+///    undoes.
 fn merged_lane_tip(root: &Path, task_id: &str, branch: &str) -> Option<String> {
+    let merged_ref = format!("refs/multiverse/merged/{task_id}");
+    if ref_exists(root, &merged_ref) {
+        if let Some(tip) = git(root, &["rev-parse", "--verify", "--quiet", &merged_ref]) {
+            let tip = tip.trim();
+            if !tip.is_empty() {
+                return Some(tip.to_owned());
+            }
+        }
+    }
+
+    let new_subject = format!("Merge lane {task_id}");
+    let new_subject_into = format!("{new_subject} into ");
     let merge_subject = format!("Merge branch '{branch}'");
     let merge_subject_into = format!("{merge_subject} into ");
     let merges = git(root, &["log", "HEAD", "--merges", "--format=%H%x1f%s"])?;
@@ -109,7 +129,11 @@ fn merged_lane_tip(root: &Path, task_id: &str, branch: &str) -> Option<String> {
         let Some((sha, subject)) = line.split_once('\u{1f}') else {
             continue;
         };
-        if subject == merge_subject || subject.starts_with(&merge_subject_into) {
+        if subject == new_subject
+            || subject.starts_with(&new_subject_into)
+            || subject == merge_subject
+            || subject.starts_with(&merge_subject_into)
+        {
             let tip = git(
                 root,
                 &["rev-parse", "--verify", "--quiet", &format!("{sha}^2")],
@@ -549,6 +573,66 @@ mod tests {
 
         let diff = lane_diff(repo.path(), task, 1500).unwrap();
         assert_eq!(diff.touched_files, vec!["src/auth/login.rs".to_string()]);
+        assert!(diff.body_text.contains("+fn login() {}"));
+    }
+
+    #[test]
+    fn a_merged_lane_recovers_its_tip_from_the_new_merge_subject() {
+        let repo = Repo::new();
+        let task = "20261101-fixer-abcdef";
+        let branch = format!("multiverse/{task}");
+        repo.record_base(task);
+        git_ok(repo.path(), &["checkout", "-q", "-b", &branch]);
+        repo.write_commit("src/auth/login.rs", "fn login() {}\n", "work");
+        git_ok(repo.path(), &["checkout", "-q", "main"]);
+        git_ok(
+            repo.path(),
+            &[
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("Merge lane {task}"),
+                &branch,
+            ],
+        );
+        git_ok(repo.path(), &["branch", "-D", &branch]);
+
+        let diff = lane_diff(repo.path(), task, 1500).unwrap();
+        assert_eq!(diff.touched_files, vec!["src/auth/login.rs".to_string()]);
+        assert!(diff.body_text.contains("+fn login() {}"));
+    }
+
+    #[test]
+    fn a_fast_forwarded_lane_recovers_its_tip_from_the_merged_ref() {
+        let repo = Repo::new();
+        let task = "20261101-fixer-abcdef";
+        let branch = format!("multiverse/{task}");
+        repo.record_base(task);
+        git_ok(repo.path(), &["checkout", "-q", "-b", &branch]);
+        // No `Task:` trailer and no merge commit: recovery must use the
+        // merged ref, not the subject search or the trailer fallback.
+        repo.write_commit("src.rs", "fn login() {}\n", "work");
+        let tip = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let tip = tip.trim();
+        git_ok(repo.path(), &["checkout", "-q", "main"]);
+        git_ok(repo.path(), &["merge", "--ff-only", &branch]);
+        git_ok(
+            repo.path(),
+            &["update-ref", &format!("refs/multiverse/merged/{task}"), tip],
+        );
+        git_ok(repo.path(), &["branch", "-D", &branch]);
+
+        let diff = lane_diff(repo.path(), task, 1500).unwrap();
+        assert_eq!(diff.touched_files, vec!["src.rs".to_string()]);
         assert!(diff.body_text.contains("+fn login() {}"));
     }
 

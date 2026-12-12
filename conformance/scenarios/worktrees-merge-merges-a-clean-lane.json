@@ -1,6 +1,6 @@
 {
   "id": "worktrees-merge-merges-a-clean-lane",
-  "description": "`worktrees --merge` merges a clean, done lane once the (fake) scanner passes, printing the merge sha (card 20261114-b-069836). `/usr/bin/true` stands in for a gitleaks that found nothing (never the network, per the card's own test requirement). The fixture lane has no commits of its own beyond the project's initial commit, so this pins the exit code and message shape rather than a new merge commit landing; `mv-state`'s own unit tests cover the `Merge branch '...'` commit this produces for a lane with real work.",
+  "description": "`worktrees --merge` merges a clean, done lane once the (fake) scanner passes, printing the merge sha (card 20261114-b-069836). `/usr/bin/true` stands in for a gitleaks that found nothing (never the network, per the card's own test requirement). The fixture lane has no commits of its own beyond the project's initial commit, so this pins the exit code and message shape rather than a new merge commit landing; `mv-state`'s own unit tests cover the `Merge lane <task-id>` commit this produces for a lane with real work.",
   "projects": {
     "sandbox": {
       "git": true,

@@ -9,6 +9,24 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.45] - 2026-12-12
+
+### Changed
+
+- worktrees `--merge` writes the subject `Merge lane <task-id>` (never the
+  `multiverse/` branch name), records the landed tip at
+  `refs/multiverse/merged/<task-id>`, and honors per-project
+  `merge = "ff"` to fast-forward a descendant lane (falling back to no-ff
+  when HEAD has moved on). Git uses the repo's own identity; `--merge`
+  does not set `user.name` / `user.email`.
+
+### Fixed
+
+- CLI: `projects rename` now also renames live Herdr agents whose names were
+  derived from the old project slug (the Nexus and any lane panes), using the
+  same naming helper as `start` and `dispatch`. A failed `agent rename` warns
+  and does not roll back, matching workspace-rename failure handling.
+
 ## [0.1.44] - 2026-12-12
 
 ### Added

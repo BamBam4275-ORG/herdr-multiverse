@@ -167,12 +167,15 @@ is recorded at that commit (the cut point `Worktrees.create` would have
 written), a `multiverse/<task_id>` branch is cut from it, `files` is written
 and committed there, and the sandbox returns to the project's original
 branch. `"merge": true` additionally `--no-ff` merges the lane branch back
-in (commit subject `Merge branch 'multiverse/<task_id>'`, matching git's own
-default message) and deletes the lane branch — simulating a lane
-`--prune` already reclaimed, so `lane_diff` must recover the tip from the
-merge commit's second parent rather than the branch itself. This is plain
-`git` plumbing, independent of either CLI implementation, so it drives the
-Python oracle and the Rust binary identically.
+in with git's old default subject (`Merge branch 'multiverse/<task_id>'`)
+and deletes the lane branch — a backward-compat fixture, so `lane_diff`
+must still recover the tip from that old merge commit's second parent.
+`"merge": "lane"` uses the current `Merge lane <task_id>` subject instead.
+`"merge": "ff"` fast-forwards and writes `refs/multiverse/merged/<task_id>`,
+the ref `worktrees --merge` now records so an ff landing still recovers
+after the branch is gone. This is plain `git` plumbing, independent of
+either CLI implementation, so it drives the Python oracle and the Rust
+binary identically.
 
 ### The fake Herdr transcript
 

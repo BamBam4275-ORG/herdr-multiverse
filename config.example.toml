@@ -556,6 +556,14 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
 # sharing a short would.
 # short = "exam"
 
+# How `worktrees --merge` lands a lane onto this project's current HEAD.
+# "no-ff" (default): `git merge --no-ff -m "Merge lane <task-id>"`.
+# "ff": fast-forward when the lane is a descendant of HEAD; otherwise the
+# same no-ff merge. Any other value is a load-time config error.
+# Every successful merge records the lane tip at
+# refs/multiverse/merged/<task-id>.
+# merge = "no-ff"
+
 [projects.example.chains]
 # Ordered by preference; first available wins.
 #

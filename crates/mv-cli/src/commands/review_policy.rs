@@ -898,13 +898,80 @@ mod tests {
     }
 
     #[test]
+    fn lane_flag_recovers_a_merged_lane_from_the_new_merge_subject() {
+        let task = "20261101-fixer-abcdef";
+        let branch = format!("multiverse/{task}");
+        let repo = repo_with_lane_branch("20261101-fixer-abcdef", "src/auth/login.rs");
+        git(
+            repo.path(),
+            &[
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("Merge lane {task}"),
+                &branch,
+            ],
+        );
+        git(repo.path(), &["branch", "-D", &branch]);
+
+        let content = format!(
+            "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
+            repo.path().to_str().unwrap()
+        );
+        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+
+        assert_eq!(
+            format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
+            "20261101-fixer-abcdef: auth"
+        );
+    }
+
+    #[test]
+    fn lane_flag_recovers_a_fast_forwarded_lane_from_the_merged_ref() {
+        let task = "20261101-fixer-abcdef";
+        let branch = format!("multiverse/{task}");
+        let repo = repo_with_lane_branch("20261101-fixer-abcdef", "src/auth/login.rs");
+        git(repo.path(), &["checkout", "-q", &branch]);
+        let tip = {
+            let output = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(repo.path(), &["checkout", "-q", "main"]);
+        git(repo.path(), &["merge", "--ff-only", &branch]);
+        git(
+            repo.path(),
+            &[
+                "update-ref",
+                &format!("refs/multiverse/merged/{task}"),
+                &tip,
+            ],
+        );
+        git(repo.path(), &["branch", "-D", &branch]);
+
+        let content = format!(
+            "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
+            repo.path().to_str().unwrap()
+        );
+        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+
+        assert_eq!(
+            format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
+            "20261101-fixer-abcdef: auth"
+        );
+    }
+
+    #[test]
     fn lane_flag_recovers_a_fast_forwarded_lane_from_its_task_trailer() {
         let task = "20261101-fixer-abcdef";
         let branch = format!("multiverse/{task}");
         let repo = repo_with_lane_branch("20261101-fixer-abcdef", "src/auth/login.rs");
         // Overwrite the lane's one commit with a `Task:` trailer so
-        // `_merged_lane_tip`'s second recovery path has something to find
-        // once the fast-forward leaves no merge commit at all.
+        // `merged_lane_tip`'s trailer fallback has something to find once
+        // the fast-forward leaves no merge commit and no merged ref.
         git(
             repo.path(),
             &["checkout", "-q", "-b", "amend-trailer", &branch],

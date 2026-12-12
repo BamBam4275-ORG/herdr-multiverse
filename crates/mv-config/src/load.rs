@@ -1379,6 +1379,8 @@ const PROJECT_KEYS: &[&str] = &[
     "max_lanes",
     "seat_caps",
     "borrow_critic",
+    // How `worktrees --merge` lands a lane; parsed by `parse_project_placement`.
+    "merge",
     // Optional GitHub freshness target, parsed by `parse_project_github`.
     "github",
 ];
@@ -1554,6 +1556,29 @@ impl ProjectQueue {
     }
 }
 
+/// How `worktrees --merge` lands a lane onto the project's current HEAD.
+///
+/// Parsed from `[projects.<name>] merge`; unknown values are a config
+/// error. The default when the key is omitted is [`Self::NoFf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectMerge {
+    /// `git merge --no-ff -m "Merge lane <task-id>"` (the default).
+    #[default]
+    NoFf,
+    /// `git merge --ff-only` when the lane branch is a descendant of
+    /// HEAD; otherwise the same no-ff merge as [`Self::NoFf`].
+    Ff,
+}
+
+impl ProjectMerge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoFf => "no-ff",
+            Self::Ff => "ff",
+        }
+    }
+}
+
 /// Default own-queue lane ceiling when `queue = "own"` omits `max_lanes`.
 pub const DEFAULT_OWN_QUEUE_MAX_LANES: u32 = 2;
 
@@ -1576,6 +1601,9 @@ pub struct ProjectPlacement {
     /// vendor when dispatched with `--exclude-vendor` naming the pinned
     /// seat's vendor.
     pub borrow_critic: bool,
+    /// `merge`: how `worktrees --merge` lands a lane. Defaults to
+    /// [`ProjectMerge::NoFf`].
+    pub merge: ProjectMerge,
 }
 
 impl ProjectPlacement {
@@ -1678,12 +1706,24 @@ fn parse_project_placement(
         }
     }
     let borrow_critic = bool_with_default(table, &scope, "borrow_critic", false)?;
+    let merge = match optional_str(table, &scope, "merge")? {
+        Some(raw) => {
+            require_one_of(&scope, "merge", &raw, &["no-ff", "ff"])?;
+            if raw == "ff" {
+                ProjectMerge::Ff
+            } else {
+                ProjectMerge::NoFf
+            }
+        }
+        None => ProjectMerge::NoFf,
+    };
     Ok(ProjectPlacement {
         seat,
         queue,
         max_lanes,
         seat_caps,
         borrow_critic,
+        merge,
     })
 }
 
@@ -4702,6 +4742,64 @@ min_slots = 2
             "{}",
             err.message()
         );
+    }
+
+    /// Inserts `merge = {value}` into `minimal_config`'s `[projects.example]`
+    /// block — same placement as [`minimal_config_with_autostart`].
+    fn minimal_config_with_merge(project_path: &Path, value: &str) -> String {
+        minimal_config(project_path).replacen(
+            "[projects.example]\n",
+            &format!("[projects.example]\nmerge = {value}\n"),
+            1,
+        )
+    }
+
+    #[test]
+    fn a_project_with_no_merge_key_defaults_to_no_ff() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("example-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config = load_config_str(
+            &minimal_config(&project_root),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(config.placement("example").merge, ProjectMerge::NoFf);
+    }
+
+    #[test]
+    fn merge_no_ff_is_accepted() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("example-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let content = minimal_config_with_merge(&project_root, "\"no-ff\"");
+        let config = load_config_str(&content, &dir.path().join("config.toml")).unwrap();
+        assert_eq!(config.placement("example").merge, ProjectMerge::NoFf);
+    }
+
+    #[test]
+    fn merge_ff_is_accepted() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("example-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let content = minimal_config_with_merge(&project_root, "\"ff\"");
+        let config = load_config_str(&content, &dir.path().join("config.toml")).unwrap();
+        assert_eq!(config.placement("example").merge, ProjectMerge::Ff);
+    }
+
+    #[test]
+    fn a_bad_merge_value_is_a_config_error() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("example-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let content = minimal_config_with_merge(&project_root, "\"squash\"");
+        let err = load_config_str(&content, &dir.path().join("config.toml")).unwrap_err();
+        assert!(
+            err.message().contains("merge must be one of no-ff, ff"),
+            "{}",
+            err.message()
+        );
+        assert!(err.message().contains("squash"), "{}", err.message());
     }
 
     #[test]

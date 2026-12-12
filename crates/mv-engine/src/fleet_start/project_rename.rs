@@ -2,8 +2,9 @@
 //! [--path <new-dir>] [--dry-run] [--wait <dur>]`.
 //!
 //! Renames a registered project across config, fleet state, standing
-//! directives, optional repo directory (with `git worktree repair`), and the
-//! Herdr workspace tab label without rewriting append-only project logs
+//! directives, optional repo directory (with `git worktree repair`), the
+//! Herdr workspace tab label, and live Nexus/lane agent names without
+//! rewriting append-only project logs
 //! (`routing.log`). Instead, `<old>` is recorded in
 //! `[projects.<new>].previous_names` so readers attach pre-rename history to
 //! `<new>` and report clear `renamed to <new>` messages on old-name lookups.
@@ -43,7 +44,7 @@
 //! root has moved (`ProjectLog`'s moved-root check), so the sender fails
 //! loudly instead of writing into an orphaned directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -65,7 +66,7 @@ use mv_state::{
 use serde_json::Value;
 use toml_edit::DocumentMut;
 
-use super::{rename_workspace, FleetState};
+use super::{rename_agent, rename_workspace, FleetState};
 use crate::directives;
 use crate::runner::{naming, Herdr};
 
@@ -157,12 +158,20 @@ struct WorkspaceRename {
 }
 
 #[derive(Debug, Clone)]
+struct AgentRename {
+    pane_id: String,
+    old_name: String,
+    new_name: String,
+}
+
+#[derive(Debug, Clone)]
 struct RenamePlan {
     config_update: FileUpdate,
     state_updates: Vec<FileUpdate>,
     directive_move: Option<DirectiveMove>,
     repo_move: Option<RepoMove>,
     workspace_rename: Option<WorkspaceRename>,
+    agent_renames: Vec<AgentRename>,
     plan_lines: Vec<String>,
 }
 
@@ -370,13 +379,22 @@ fn execute_rename_inner(
         )));
     }
 
-    // Step 5: rename Herdr workspace label if open. Failure is a warning, NEVER a rollback.
+    // Step 5: rename Herdr workspace label and live agents. Failure is a
+    // warning, NEVER a rollback.
     let mut warnings = Vec::new();
     if let Some(ws) = &plan.workspace_rename {
         if let Err(err) = rename_workspace(herdr, &ws.workspace_id, &ws.new_label) {
             warnings.push(format!(
                 "Herdr workspace {} ({}) could not be renamed to {}: {err}",
                 ws.workspace_id, ws.old_label, ws.new_label
+            ));
+        }
+    }
+    for agent in &plan.agent_renames {
+        if let Err(err) = rename_agent(herdr, &agent.pane_id, &agent.new_name) {
+            warnings.push(format!(
+                "Herdr agent {} ({}) could not be renamed to {}: {err}",
+                agent.pane_id, agent.old_name, agent.new_name
             ));
         }
     }
@@ -851,6 +869,89 @@ fn is_project_worker_name(config: &Config, project_name: &str, agent_name: &str)
     false
 }
 
+/// Four-character role codes `naming::agent_name` receives from start
+/// (Nexus current + Python-era) and dispatch (each role's config key),
+/// plus the truncated legacy config keys `is_project_worker_name` already
+/// uses so a live pane minted under either vocabulary still remaps.
+fn naming_role_codes() -> BTreeSet<&'static str> {
+    let mut codes = BTreeSet::new();
+    for role in Role::ALL {
+        let current = role.config_key();
+        let legacy = role.legacy_config_key();
+        codes.insert(&current[..current.len().min(4)]);
+        codes.insert(&legacy[..legacy.len().min(4)]);
+    }
+    codes
+}
+
+/// Seat shorts `naming::agent_name` can have been called with for this
+/// project: every configured account, plus the empty seat start uses when
+/// no Nexus account is seated.
+fn naming_seats(config: &Config) -> Vec<&str> {
+    let mut seats: Vec<&str> = config
+        .accounts
+        .values()
+        .map(|account| account.short.as_str())
+        .collect();
+    seats.push("");
+    seats.sort_unstable();
+    seats.dedup();
+    seats
+}
+
+/// Old live name → new live name, each side minted by `naming::agent_name`
+/// with the same role/seat/instance/short. Names that do not change (a
+/// configured project `short` does not include the slug) are omitted.
+fn agent_rename_map(config: &Config, old: &str, new: &str) -> BTreeMap<String, String> {
+    let short = config
+        .projects
+        .get(old)
+        .and_then(|project| project.short.as_deref())
+        .unwrap_or("");
+    let seats = naming_seats(config);
+    let mut map = BTreeMap::new();
+    for code in naming_role_codes() {
+        for seat in &seats {
+            for instance in 1..=naming::MAX_NAME_INSTANCE {
+                let suffix = instance.to_string();
+                let instance_arg = (instance > 1).then_some(suffix.as_str());
+                let Ok(old_name) = naming::agent_name(old, code, instance_arg, seat, short) else {
+                    continue;
+                };
+                let Ok(new_name) = naming::agent_name(new, code, instance_arg, seat, short) else {
+                    continue;
+                };
+                if old_name != new_name {
+                    map.entry(old_name).or_insert(new_name);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn planned_agent_renames(
+    config: &Config,
+    old: &str,
+    new: &str,
+    fleet: &FleetState,
+) -> Vec<AgentRename> {
+    let names = agent_rename_map(config, old, new);
+    let mut out = Vec::new();
+    for (name, pane_id) in fleet.named_agents() {
+        let Some(new_name) = names.get(name) else {
+            continue;
+        };
+        out.push(AgentRename {
+            pane_id: pane_id.to_string(),
+            old_name: name.to_string(),
+            new_name: new_name.clone(),
+        });
+    }
+    out.sort_by(|a, b| (&a.old_name, &a.pane_id).cmp(&(&b.old_name, &b.pane_id)));
+    out
+}
+
 fn build_plan(
     canonical_config: &Path,
     config: &Config,
@@ -1222,19 +1323,31 @@ fn build_plan(
         None
     };
 
-    // 4. Herdr workspace label check.
-    let workspace_rename = match FleetState::fetch(herdr, false) {
-        Ok(fleet) => fleet.workspace_id_by_label(old).map(|workspace_id| {
-            plan_lines.push(format!(
-                "herdr workspace rename: {workspace_id} ({old} -> {new})"
-            ));
-            WorkspaceRename {
-                workspace_id,
-                old_label: old.to_string(),
-                new_label: new.to_string(),
+    // 4. Herdr workspace label and live agent names from one FleetState
+    // fetch. Agent names are reminted with `naming::agent_name`, never a
+    // string replace on the old slug.
+    let (workspace_rename, agent_renames) = match FleetState::fetch(herdr, true) {
+        Ok(fleet) => {
+            let workspace_rename = fleet.workspace_id_by_label(old).map(|workspace_id| {
+                plan_lines.push(format!(
+                    "herdr workspace rename: {workspace_id} ({old} -> {new})"
+                ));
+                WorkspaceRename {
+                    workspace_id,
+                    old_label: old.to_string(),
+                    new_label: new.to_string(),
+                }
+            });
+            let agent_renames = planned_agent_renames(config, old, new, &fleet);
+            for agent in &agent_renames {
+                plan_lines.push(format!(
+                    "herdr agent rename: {} ({} -> {})",
+                    agent.pane_id, agent.old_name, agent.new_name
+                ));
             }
-        }),
-        Err(_) => None,
+            (workspace_rename, agent_renames)
+        }
+        Err(_) => (None, Vec::new()),
     };
 
     plan_lines.push(format!(
@@ -1247,6 +1360,7 @@ fn build_plan(
         directive_move,
         repo_move,
         workspace_rename,
+        agent_renames,
         plan_lines,
     })
 }
@@ -1700,7 +1814,9 @@ mod tests {
         agents: Vec<Value>,
         agent_list: AgentList,
         fail_rename: bool,
+        fail_agent_rename: bool,
         renamed: Vec<(String, String)>,
+        agent_renamed: Vec<(String, String)>,
     }
 
     impl FakeHerdr {
@@ -1710,9 +1826,19 @@ mod tests {
                 agents: Vec::new(),
                 agent_list: AgentList::Ok,
                 fail_rename: false,
+                fail_agent_rename: false,
                 renamed: Vec::new(),
+                agent_renamed: Vec::new(),
             }
         }
+    }
+
+    fn live_agent(name: &str, pane_id: &str) -> Value {
+        serde_json::json!({
+            "name": name,
+            "pane_id": pane_id,
+            "agent_status": "idle",
+        })
     }
 
     impl Herdr for FakeHerdr {
@@ -1786,6 +1912,33 @@ mod tests {
                     let id = command.argv.get(3).cloned().unwrap_or_default();
                     let label = command.argv.get(4).cloned().unwrap_or_default();
                     self.renamed.push((id, label));
+                    Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    })
+                }
+                ("agent", "rename") => {
+                    if self.fail_agent_rename {
+                        return Ok(CommandResult {
+                            argv: command.argv.clone(),
+                            returncode: 1,
+                            stdout: String::new(),
+                            stderr: "herdr agent rename refused".into(),
+                            payload: None,
+                            protocol_error: None,
+                        });
+                    }
+                    let mut idx = 3;
+                    if command.argv.get(idx).map(String::as_str) == Some("--") {
+                        idx += 1;
+                    }
+                    let pane = command.argv.get(idx).cloned().unwrap_or_default();
+                    let name = command.argv.get(idx + 1).cloned().unwrap_or_default();
+                    self.agent_renamed.push((pane, name));
                     Ok(CommandResult {
                         argv: command.argv.clone(),
                         returncode: 0,
@@ -2452,6 +2605,108 @@ mod tests {
         assert!(outcome.warnings[0].contains("w99"));
         assert!(outcome.backup_dir.is_some());
         let reloaded = load::load_config(&config_path).unwrap();
+        assert!(reloaded.projects.contains_key("beta"));
+        assert_eq!(reloaded.renamed_to("alpha"), Some("beta"));
+    }
+
+    #[test]
+    fn rename_plans_and_renames_live_agents_derived_from_the_old_slug() {
+        let (_tmp, mut req) = lane_fixture();
+        let nexus_old = crate::fleet_start::nexus_agent_name("alpha", "", "").unwrap();
+        let nexus_new = crate::fleet_start::nexus_agent_name("beta", "", "").unwrap();
+        let lane_old = naming::agent_name("alpha", "buil", None, "", "").unwrap();
+        let lane_new = naming::agent_name("beta", "buil", None, "", "").unwrap();
+        let other = crate::fleet_start::nexus_agent_name("gamma", "", "").unwrap();
+        let mut herdr = FakeHerdr {
+            agents: vec![
+                live_agent(&nexus_old, "w1:p1"),
+                live_agent(&lane_old, "w1:p2"),
+                live_agent(&other, "w2:p1"),
+            ],
+            workspaces: vec![serde_json::json!({
+                "workspace_id": "w1",
+                "label": "alpha",
+            })],
+            ..FakeHerdr::empty()
+        };
+
+        req.dry_run = true;
+        let preview = execute_rename(&req, &mut herdr).unwrap();
+        assert!(
+            preview.plan_lines.iter().any(|line| {
+                line.contains("herdr agent rename: w1:p1")
+                    && line.contains(&nexus_old)
+                    && line.contains(&nexus_new)
+            }),
+            "{:?}",
+            preview.plan_lines
+        );
+        assert!(
+            preview.plan_lines.iter().any(|line| {
+                line.contains("herdr agent rename: w1:p2")
+                    && line.contains(&lane_old)
+                    && line.contains(&lane_new)
+            }),
+            "{:?}",
+            preview.plan_lines
+        );
+        assert!(
+            preview.plan_lines.iter().all(|line| !line.contains(&other)),
+            "{:?}",
+            preview.plan_lines
+        );
+        assert!(herdr.agent_renamed.is_empty(), "{:?}", herdr.agent_renamed);
+
+        req.dry_run = false;
+        let outcome = execute_rename(&req, &mut herdr).unwrap();
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(herdr.agent_renamed.len(), 2, "{:?}", herdr.agent_renamed);
+        assert!(
+            herdr
+                .agent_renamed
+                .contains(&("w1:p1".into(), nexus_new.clone())),
+            "{:?}",
+            herdr.agent_renamed
+        );
+        assert!(
+            herdr
+                .agent_renamed
+                .contains(&("w1:p2".into(), lane_new.clone())),
+            "{:?}",
+            herdr.agent_renamed
+        );
+        assert!(
+            herdr.agent_renamed.iter().all(|(_, name)| name != &other),
+            "{:?}",
+            herdr.agent_renamed
+        );
+        let reloaded = load::load_config(&req.config_path).unwrap();
+        assert!(reloaded.projects.contains_key("beta"));
+        assert_eq!(reloaded.renamed_to("alpha"), Some("beta"));
+    }
+
+    #[test]
+    fn refused_agent_rename_warns_and_the_project_rename_still_completes() {
+        let (_tmp, req) = lane_fixture();
+        let nexus_old = crate::fleet_start::nexus_agent_name("alpha", "", "").unwrap();
+        let nexus_new = crate::fleet_start::nexus_agent_name("beta", "", "").unwrap();
+        let mut herdr = FakeHerdr {
+            agents: vec![live_agent(&nexus_old, "w1:p1")],
+            fail_agent_rename: true,
+            ..FakeHerdr::empty()
+        };
+        let outcome = execute_rename(&req, &mut herdr).unwrap();
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].contains("w1:p1")
+                && outcome.warnings[0].contains(&nexus_old)
+                && outcome.warnings[0].contains(&nexus_new),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(herdr.agent_renamed.is_empty(), "{:?}", herdr.agent_renamed);
+        assert!(outcome.backup_dir.is_some());
+        let reloaded = load::load_config(&req.config_path).unwrap();
         assert!(reloaded.projects.contains_key("beta"));
         assert_eq!(reloaded.renamed_to("alpha"), Some("beta"));
     }

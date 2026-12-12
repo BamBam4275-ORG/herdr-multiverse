@@ -293,6 +293,17 @@ impl FleetState {
             .any(|agent| agent.get("name").and_then(Value::as_str) == Some(agent_name))
     }
 
+    /// Live named agents from this fetch: `(name, pane_id)`. Empty when the
+    /// fetch was taken without `include_agents`, and skips an entry that
+    /// has no name or no pane — `agent rename` needs both.
+    pub(crate) fn named_agents(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.agents.iter().filter_map(|agent| {
+            let name = agent.get("name").and_then(Value::as_str)?;
+            let pane_id = agent.get("pane_id").and_then(Value::as_str)?;
+            (!name.is_empty() && !pane_id.is_empty()).then_some((name, pane_id))
+        })
+    }
+
     /// Find `agent_name`'s live entry, if it is both named correctly and
     /// seated in `project_name`/`project_root`'s open workspace — the
     /// orchestrator-identity-by-name match Python's
@@ -401,6 +412,19 @@ pub fn rename_workspace(
             &argv::workspace_rename(workspace_id, new_label),
             COMMAND_TIMEOUT,
         )
+        .map_err(|error| error.to_string())?;
+    if result.ok() {
+        Ok(())
+    } else {
+        Err(result.message())
+    }
+}
+
+/// Rename a live Herdr agent. `pane` is the pane id `herdr agent rename`
+/// takes as its target.
+pub fn rename_agent(herdr: &mut impl Herdr, pane: &str, new_name: &str) -> Result<(), String> {
+    let result = herdr
+        .call(&argv::agent_rename(pane, new_name), COMMAND_TIMEOUT)
         .map_err(|error| error.to_string())?;
     if result.ok() {
         Ok(())

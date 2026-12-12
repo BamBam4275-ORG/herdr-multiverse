@@ -257,7 +257,7 @@ fn cases(project: &str) -> Vec<Case> {
             args: s(&["worktrees", project, "--prune"]),
         },
         Case {
-            source: "prompts/role-nexus.md:920, prompts/skills/worktrees.md:74",
+            source: "prompts/role-nexus.md:920, prompts/skills/worktrees.md:79",
             expect: "multiverse worktrees <path>",
             args: s(&["worktrees", project]),
         },

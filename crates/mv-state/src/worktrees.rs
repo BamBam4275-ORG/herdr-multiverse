@@ -28,7 +28,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mv_config::load::{resolve_home_dir, SecretsScan};
+use mv_config::load::{resolve_home_dir, ProjectMerge, SecretsScan};
 use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_with_mode};
 use mv_core::lock::{self, LockGuard};
 use mv_core::redact::redact_text;
@@ -124,13 +124,14 @@ pub fn rescue_project_lanes(project: &Path, dry_run: bool) -> Result<Vec<LaneRes
     Ok(outcomes)
 }
 
-/// [`Worktrees::merge`]'s success case: the merge commit it made, plus any
-/// warning lines a caller should print (`required = false` proceeding
-/// unscanned past a missing `gitleaks`) even though nothing was refused.
+/// [`Worktrees::merge`]'s success case: the new `HEAD` after the lane
+/// landed, plus any warning lines a caller should print (`required =
+/// false` proceeding unscanned past a missing `gitleaks`) even though
+/// nothing was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeResult {
-    /// The merge commit's own sha, after `git merge --no-ff --no-edit`
-    /// landed `task`'s branch onto `HEAD`.
+    /// The new `HEAD` sha after the lane landed — a no-ff merge commit, or
+    /// the lane tip itself when `merge = "ff"` fast-forwarded.
     pub sha: String,
     /// The branch that landed — the worktree's own `multiverse/<lane>`,
     /// which for an adopted (`dispatch --into`) task id names the lane it
@@ -733,12 +734,44 @@ fn git(root: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
         .map_err(|_| WorktreeError::Refused("non-UTF-8 git output".into()))
 }
 
+/// `git merge-base --is-ancestor A B`: true when `A` is an ancestor of `B`
+/// (so `B` is a descendant of `A`, including when they name the same
+/// commit). A spawn or git failure is treated as "not an ancestor".
+fn is_ancestor(root: &Path, ancestor: &str, rev: &str) -> bool {
+    git_output(root, &["merge-base", "--is-ancestor", ancestor, rev], None)
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Records the landed lane tip at `refs/multiverse/merged/<owner>` and,
+/// when `task` names a different (adopted) id, at
+/// `refs/multiverse/merged/<task>` as well.
+fn record_merged_tips(root: &Path, task: &str, owner: &str, tip: &str) -> Result<()> {
+    git(
+        root,
+        &[
+            "update-ref",
+            &format!("refs/multiverse/merged/{owner}"),
+            tip,
+        ],
+        None,
+    )?;
+    if task != owner {
+        git(
+            root,
+            &["update-ref", &format!("refs/multiverse/merged/{task}"), tip],
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 /// Paths `git` currently reports as unmerged — conflicted stage `U` in
 /// `git status --porcelain` — via `git diff --name-only --diff-filter=U`.
 /// [`Worktrees::merge`] uses this both to refuse before starting when the
 /// trunk checkout already has some left over from an earlier operation,
-/// and to name them after aborting a merge its own `git merge --no-ff
-/// --no-edit` just conflicted into.
+/// and to name them after aborting a merge its own `git merge` just
+/// conflicted into.
 fn conflicting_paths(root: &Path) -> Result<Vec<String>> {
     let output = git(root, &["diff", "--name-only", "--diff-filter=U"], None)?;
     Ok(output
@@ -4907,8 +4940,13 @@ impl Worktrees {
     /// `multiverse worktrees <path> --merge <task>`: the one enforced choke
     /// point card `20261114-b-069836` recommends (option (a)) — gate a
     /// lane's own commits through a secrets scan before landing them with
-    /// `git merge --no-ff --no-edit`, so an agent-authored lane cannot reach
-    /// `main` carrying a planted key the way raw `git merge` always could.
+    /// `git merge --no-ff -m "Merge lane <task-id>"` (or `--ff-only` when
+    /// [`mv_config::load::ProjectMerge::Ff`] and the lane is a descendant
+    /// of HEAD), so an agent-authored lane cannot reach `main` carrying a
+    /// planted key the way raw `git merge` always could. The subject uses
+    /// the lane's own task id only, never the `multiverse/` branch name.
+    /// Does not set or override `user.name` / `user.email`, so git uses
+    /// the repo's own identity.
     ///
     /// `task` may name the worktree's own id or any `dispatch --into` round
     /// that adopted it ([`lane_task_for`]); either way the worktree's own
@@ -4936,14 +4974,31 @@ impl Worktrees {
     /// Also refuses outright, before anything else runs, when this
     /// checkout is already mid-merge (`MERGE_HEAD` present, or unmerged
     /// paths left over from an earlier crashed or conflicted merge); and
-    /// if this call's own `git merge --no-ff --no-edit` conflicts, it runs
+    /// if this call's own `git merge` conflicts, it runs
     /// `git merge --abort` before returning, so a conflicting lane never
     /// leaves the checkout mid-merge for the next caller to trip over.
+    ///
+    /// Every successful merge (ff or no-ff) records the landed lane tip at
+    /// `refs/multiverse/merged/<lane-task-id>` so a later lane-diff
+    /// recovery can find it after the branch is deleted. When `task` names
+    /// an adopted round, the same tip is also recorded under that id.
     pub fn merge(
         &self,
         task: &str,
         secrets: &SecretsScan,
         regenerable: &[String],
+    ) -> std::result::Result<MergeResult, MergeError> {
+        self.merge_with_mode(task, secrets, regenerable, ProjectMerge::NoFf)
+    }
+
+    /// [`Self::merge`] with an explicit [`mv_config::load::ProjectMerge`]
+    /// mode from `[projects.<name>] merge`.
+    pub fn merge_with_mode(
+        &self,
+        task: &str,
+        secrets: &SecretsScan,
+        regenerable: &[String],
+        mode: ProjectMerge,
     ) -> std::result::Result<MergeResult, MergeError> {
         self.refuse_if_trunk_mid_merge()?;
         let owner = lane_task_for(&self.project, task)?.ok_or_else(|| {
@@ -5027,12 +5082,22 @@ impl Worktrees {
             }
         }
 
+        let tip = git(&self.project, &["rev-parse", "--verify", &branch], None)?
+            .trim()
+            .to_string();
+        let message = format!("Merge lane {owner}");
+        let can_ff = mode == ProjectMerge::Ff && is_ancestor(&self.project, "HEAD", &branch);
         let _lock = lock(&self.project)?;
-        if let Err(error) = git(
-            &self.project,
-            &["merge", "--no-ff", "--no-edit", &branch],
-            None,
-        ) {
+        let merge_result = if can_ff {
+            git(&self.project, &["merge", "--ff-only", &branch], None)
+        } else {
+            git(
+                &self.project,
+                &["merge", "--no-ff", "--no-edit", "-m", &message, &branch],
+                None,
+            )
+        };
+        if let Err(error) = merge_result {
             let conflicts = conflicting_paths(&self.project).unwrap_or_default();
             let _ = git(&self.project, &["merge", "--abort"], None);
             return Err(MergeError::Refused(if conflicts.is_empty() {
@@ -5045,6 +5110,7 @@ impl Worktrees {
                 )
             }));
         }
+        record_merged_tips(&self.project, task, &owner, &tip)?;
         let sha = git(&self.project, &["rev-parse", "--verify", "HEAD"], None)?
             .trim()
             .to_string();
@@ -13580,9 +13646,9 @@ pub(crate) mod tests {
         fs::remove_file(&script).ok();
     }
 
-    /// Proof item: a clean, done lane merges with git's own default no-ff
-    /// message — `Merge branch 'multiverse/<task>'` — and `merge`'s own
-    /// returned sha matches what main now points at.
+    /// Proof item: a clean, done lane merges with the neutral no-ff
+    /// subject — `Merge lane <task-id>` — never the `multiverse/` branch
+    /// name, and `merge`'s own returned sha matches what main now points at.
     #[test]
     fn merge_merges_a_clean_lane_with_the_default_no_ff_message() {
         let repo = TempRepo::new();
@@ -13594,9 +13660,111 @@ pub(crate) mod tests {
         let result = store.merge("clean-task", &secrets, &[]).unwrap();
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         let message = git(&repo.0, &["log", "-1", "--format=%B"], None).unwrap();
-        assert_eq!(message.trim(), "Merge branch 'multiverse/clean-task'");
+        assert_eq!(message.trim(), "Merge lane clean-task");
+        assert!(
+            !message.contains("multiverse/"),
+            "merge subject must not name the lane branch: {message}"
+        );
         let sha = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
         assert_eq!(sha.trim(), result.sha);
+        let parents = git(&repo.0, &["log", "-1", "--format=%P"], None).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2);
+        let tip = git(
+            &repo.0,
+            &["rev-parse", "refs/multiverse/merged/clean-task"],
+            None,
+        )
+        .unwrap();
+        let second = git(&repo.0, &["rev-parse", "HEAD^2"], None).unwrap();
+        assert_eq!(tip.trim(), second.trim());
+        fs::remove_file(&script).ok();
+    }
+
+    /// `merge = "ff"`: a lane that is a descendant of HEAD fast-forwards
+    /// (HEAD == lane tip, no merge commit) and still records
+    /// `refs/multiverse/merged/<task>`.
+    #[test]
+    fn merge_ff_fast_forwards_a_descendant_lane() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "ff-task");
+        let lane_tip = git(&repo.0, &["rev-parse", "multiverse/ff-task"], None)
+            .unwrap()
+            .trim()
+            .to_string();
+        let script = fake_scanner("exit 0");
+        let secrets = secrets_scan_with(&script);
+
+        let result = store
+            .merge_with_mode("ff-task", &secrets, &[], ProjectMerge::Ff)
+            .unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let sha = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        assert_eq!(sha.trim(), result.sha);
+        assert_eq!(sha.trim(), lane_tip);
+        let parents = git(&repo.0, &["log", "-1", "--format=%P"], None).unwrap();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            1,
+            "ff merge must not create a merge commit"
+        );
+        let recorded = git(
+            &repo.0,
+            &["rev-parse", "refs/multiverse/merged/ff-task"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(recorded.trim(), lane_tip);
+        fs::remove_file(&script).ok();
+    }
+
+    /// `merge = "ff"`: when HEAD has moved on, fall back to the no-ff
+    /// merge with the neutral subject.
+    #[test]
+    fn merge_ff_falls_back_to_no_ff_when_head_has_moved_on() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "moved-task");
+        fs::write(repo.0.join("main.txt"), "trunk moved\n").unwrap();
+        git(&repo.0, &["add", "main.txt"], None).unwrap();
+        git(&repo.0, &["commit", "-m", "trunk moved"], None).unwrap();
+        let script = fake_scanner("exit 0");
+        let secrets = secrets_scan_with(&script);
+
+        let result = store
+            .merge_with_mode("moved-task", &secrets, &[], ProjectMerge::Ff)
+            .unwrap();
+        let sha = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        assert_eq!(sha.trim(), result.sha);
+        let message = git(&repo.0, &["log", "-1", "--format=%B"], None).unwrap();
+        assert_eq!(message.trim(), "Merge lane moved-task");
+        assert!(!message.contains("multiverse/"), "{message}");
+        let parents = git(&repo.0, &["log", "-1", "--format=%P"], None).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2);
+        fs::remove_file(&script).ok();
+    }
+
+    /// `--merge` never sets `user.name`/`user.email` or passes `-c user.*`;
+    /// a repo-local `user.email` is what the merge commit records.
+    #[test]
+    fn merge_uses_the_repos_own_identity() {
+        let repo = TempRepo::new();
+        git(
+            &repo.0,
+            &["config", "user.email", "ci@example.invalid"],
+            None,
+        )
+        .unwrap();
+        let store = repo.store();
+        done_lane(&store, "ident-task");
+        let script = fake_scanner("exit 0");
+        let secrets = secrets_scan_with(&script);
+
+        store.merge("ident-task", &secrets, &[]).unwrap();
+        let author = git(&repo.0, &["log", "-1", "--format=%ae"], None).unwrap();
+        let committer = git(&repo.0, &["log", "-1", "--format=%ce"], None).unwrap();
+        assert_eq!(author.trim(), "ci@example.invalid");
+        assert_eq!(committer.trim(), "ci@example.invalid");
         fs::remove_file(&script).ok();
     }
 
@@ -14256,7 +14424,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(result.branch, "multiverse/owner");
         let message = git(&repo.0, &["log", "-1", "--format=%B"], None).unwrap();
-        assert_eq!(message.trim(), "Merge branch 'multiverse/owner'");
+        assert_eq!(message.trim(), "Merge lane owner");
         fs::remove_file(&script).ok();
     }
 
@@ -14279,6 +14447,23 @@ pub(crate) mod tests {
         assert_eq!(result.branch, "multiverse/owner");
         let head = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
         assert_eq!(head.trim(), result.sha);
+        let message = git(&repo.0, &["log", "-1", "--format=%B"], None).unwrap();
+        assert_eq!(message.trim(), "Merge lane owner");
+        let owner_ref = git(
+            &repo.0,
+            &["rev-parse", "refs/multiverse/merged/owner"],
+            None,
+        )
+        .unwrap();
+        let adopted_ref = git(
+            &repo.0,
+            &["rev-parse", "refs/multiverse/merged/round-two"],
+            None,
+        )
+        .unwrap();
+        let tip = git(&repo.0, &["rev-parse", "HEAD^2"], None).unwrap();
+        assert_eq!(owner_ref.trim(), tip.trim());
+        assert_eq!(adopted_ref.trim(), tip.trim());
         fs::remove_file(&script).ok();
     }
 

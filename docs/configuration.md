@@ -310,8 +310,12 @@ intended fleet-wide schema:
   `dormant (manual start)`. A non-boolean value is a configuration error
   (exit code 3).
   Projects also take the optional placement keys `seat`, `queue`,
-  `max_lanes`, `seat_caps`, and `borrow_critic`, and the top level takes
-  `[seats.<seat>]` tables; see [Single-seat projects](#single-seat-projects).
+  `max_lanes`, `seat_caps`, and `borrow_critic`, the optional `merge`
+  key (`"no-ff"` (default) or `"ff"`; any other value is a load-time
+  config error, exit code 3) that selects how `worktrees --merge` lands
+  a lane — see [Merge commit, fast-forward, and the merged-tip ref](#merge-commit-fast-forward-and-the-merged-tip-ref) —
+  and the top level takes `[seats.<seat>]` tables; see
+  [Single-seat projects](#single-seat-projects).
 - Optional `[review_policy]`, `[secrets_scan]`, `[activity.pairs]`, and
   `[mail.pairs]`. Like every other section, `[activity]` and `[mail]` warn
   on any key other than `pairs` and suggest the closest match (a typo'd
@@ -644,8 +648,12 @@ moves its repository directory while keeping history and open cards intact:
   `--path`, a sender holding the old root refuses (`was moved or replaced`)
   instead of writing into the old location; re-run it.
 - **Herdr workspace**: if an open workspace has label `<old>`, renames it via
-  `herdr workspace rename <id> <new>` after file changes succeed; a Herdr
-  failure is reported as a warning and does not roll back.
+  `herdr workspace rename <id> <new>` after file changes succeed. Live Nexus
+  and lane agents whose names were minted from the old project slug are
+  renamed the same way (`herdr agent rename <pane> <new-name>`), using the
+  same naming helper as `start` and `dispatch`, never a string replace. A
+  Herdr failure on either step is reported as a warning and does not roll
+  back.
 
 ### Project name & path inventory
 
@@ -668,6 +676,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
 | `<project>/.multiverse/worktrees/*` & `.git/worktrees/*` | Absolute worktree `gitdir` pointers | **Move + repair** on `--path` via `fs::rename` then `git -C <new-dir> worktree repair` |
 | Herdr workspace label | Workspace `label` | **Rename** via `herdr workspace rename` if open (warn-only on failure) |
+| Herdr agent names | Live Nexus and lane `name`s minted from `<old>` | **Rename** via `herdr agent rename <pane> <new>` using the start/dispatch naming helper (warn-only on failure; agents whose names do not match the old slug are left untouched) |
 
 ## Single-seat projects
 
@@ -1134,6 +1143,35 @@ things before it lands a lane:
   any other ignored file, the refusal names the path and shows the
   `regenerable` entry that would declare it. This list applies only to
   `--merge`; `--prune` still uses just the built-in list.
+
+## Merge commit, fast-forward, and the merged-tip ref
+
+`worktrees --merge` lands a lane with a subject that names only the
+lane's own task id: `Merge lane <task-id>`. It never puts the
+`multiverse/` branch name in the message (git's default
+`Merge branch 'multiverse/<task-id>'` is a private term some
+project pre-push hooks refuse). `--merge` does not set or override
+`user.name` / `user.email` and does not pass `-c user.*`; git uses the
+repo's own identity (repo-local, then global).
+
+The default landing is `git merge --no-ff` with that subject. Per
+project, `[projects.<name>] merge` selects the strategy:
+
+- `"no-ff"` (default) — always a no-ff merge with `Merge lane <task-id>`.
+- `"ff"` — if the lane branch is a descendant of the current `HEAD`,
+  `git merge --ff-only <branch>` (no merge commit; `HEAD` becomes the
+  lane tip). Otherwise the same no-ff merge as `"no-ff"`.
+- Any other value is a load-time config error (exit code 3).
+
+The `--merge` output's printed sha is the new `HEAD` in both modes.
+
+Every successful merge, ff or no-ff, records the landed lane tip at
+`refs/multiverse/merged/<task-id>` (the lane's own id, and also the
+adopted id when `--merge` was given a `dispatch --into` round). After
+`--prune` deletes the lane branch, `review-policy --lane` recovers the
+tip from that ref first, then from a merge commit whose subject is
+either `Merge lane <task-id>` or the older `Merge branch
+'multiverse/<task-id>'` form, then from a `Task: <task-id>` trailer.
 
 ## Board colour
 

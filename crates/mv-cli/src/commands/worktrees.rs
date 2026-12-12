@@ -64,6 +64,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+use mv_config::load::{Config, ProjectMerge};
 use mv_state::worktrees::{
     BranchOutcome, HerdrLaneObserver, MergeError, OrphanedBuildDir, PruneOutcome,
     QuarantineOutcome, QuarantineReason, RescueReport, Worktrees, BRANCH_ALREADY_RETIRED,
@@ -983,10 +984,13 @@ fn print_quarantine_outcomes(worktrees: &Worktrees, dry_run: bool) -> Result<(),
 
 /// `--merge <task>`: the one enforced choke point card `20261114-b-069836`
 /// (option (a)) asks for — scans `task`'s own commits for secrets before
-/// landing them with `git merge --no-ff --no-edit`, so a lane cannot reach
-/// this checkout's `HEAD` the way a raw `git merge` always could. Reads
-/// `[secrets_scan]` from the resolved fleet config; every other `worktrees`
-/// mode needs no config at all, so this is the one branch that loads one.
+/// landing them with `git merge --no-ff -m "Merge lane <task-id>"` (or
+/// `--ff-only` when `[projects.<name>] merge = "ff"` and the lane is a
+/// descendant of HEAD), so a lane cannot reach this checkout's `HEAD` the
+/// way a raw `git merge` always could. Reads `[secrets_scan]` and the
+/// matching project's `merge` key from the resolved fleet config; every
+/// other `worktrees` mode needs no config at all, so this is the one
+/// branch that loads one.
 ///
 /// [`Worktrees::merge`] itself now also refuses outright (same exit 1 as
 /// every other refusal) when this checkout is already mid-merge —
@@ -1010,6 +1014,8 @@ fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Fai
     let regenerable = mv_config::roster::lane_setup_regenerable(worktrees.project())
         .map_err(|error| Failure::Config(error.to_string()))?;
 
+    let mode = merge_mode_for(&config, worktrees.project());
+
     // Card `20261123-b-ccc2cc`: a refusal for a live process cwd is
     // checked for known-benign leftovers, ended, and retried once.
     let mut leftovers = HostMergeLeftovers {
@@ -1020,7 +1026,7 @@ fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Fai
     };
     let (notes, outcome) =
         merge_through_leftovers(worktrees.project(), &mut leftovers, &mut || {
-            worktrees.merge(task, &config.secrets_scan, &regenerable)
+            worktrees.merge_with_mode(task, &config.secrets_scan, &regenerable, mode)
         });
     for note in notes {
         println!("{note}");
@@ -1036,6 +1042,18 @@ fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Fai
         }
         Err(MergeError::ScannerMissing(message)) => Err(Failure::Config(message)),
         Err(MergeError::Refused(message)) => Err(Failure::Operation(message)),
+    }
+}
+
+/// `[projects.<name>] merge` for the project that contains `project`, or
+/// [`ProjectMerge::NoFf`] when the path is not a configured project (CLI
+/// tests that only declare `[secrets_scan]`, a hub path that has not been
+/// registered).
+fn merge_mode_for(config: &Config, project: &Path) -> ProjectMerge {
+    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    match super::project_for_path(config, &canonical) {
+        Some((name, _)) => config.placement(name).merge,
+        None => ProjectMerge::NoFf,
     }
 }
 
@@ -1791,7 +1809,11 @@ mod tests {
                 .stdout,
         )
         .unwrap();
-        assert_eq!(message.trim(), format!("Merge branch 'multiverse/{task}'"));
+        assert_eq!(message.trim(), format!("Merge lane {task}"));
+        assert!(
+            !message.contains("multiverse/"),
+            "merge subject must not name the lane branch: {message}"
+        );
         let _ = sha;
     }
 
@@ -1833,6 +1855,139 @@ mod tests {
         .to_string()
     }
 
+    fn git_stdout(repo: &TempRepo, args: &[&str]) -> String {
+        String::from_utf8(
+            Command::new("git")
+                .current_dir(&repo.0)
+                .args(args)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+    }
+
+    fn cli_merge_with_project(
+        repo: &TempRepo,
+        task: &str,
+        scanner: &Path,
+        project_extra: &str,
+    ) -> Result<(), Failure> {
+        let config_path = repo.0.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[projects.sandbox]\npath = {:?}\n{project_extra}\n[secrets_scan]\ngitleaks = {:?}\n",
+                repo.0,
+                scanner
+            ),
+        )
+        .unwrap();
+        let matches = crate::args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "worktrees",
+                repo.0.to_str().unwrap(),
+                "--merge",
+                task,
+                "--config",
+                config_path.to_str().unwrap(),
+            ])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        run(sub)
+    }
+
+    /// `--merge` never sets `user.name`/`user.email`; a repo-local
+    /// `user.email=ci@example.invalid` is what the merge commit records.
+    #[test]
+    fn cli_merge_uses_the_repos_own_identity() {
+        let _cwd = CwdProbeOverride::none();
+        let repo = TempRepo::new();
+        assert!(Command::new("git")
+            .current_dir(&repo.0)
+            .args(["config", "user.email", "ci@example.invalid"])
+            .status()
+            .unwrap()
+            .success());
+        let worktrees = Worktrees::new(&repo.0).unwrap();
+        let task = "20261101-fixer-ident";
+        done_lane(&worktrees, task);
+        let script = fake_scanner("exit 0");
+        cli_merge(&repo, task, &script).unwrap();
+        assert_eq!(
+            git_stdout(&repo, &["log", "-1", "--format=%ae"]),
+            "ci@example.invalid"
+        );
+        assert_eq!(
+            git_stdout(&repo, &["log", "-1", "--format=%ce"]),
+            "ci@example.invalid"
+        );
+        assert_eq!(head_message(&repo), format!("Merge lane {task}"));
+    }
+
+    /// `merge = "ff"` fast-forwards a descendant lane: HEAD == lane tip,
+    /// no merge commit, and `refs/multiverse/merged/<task>` records the tip.
+    #[test]
+    fn cli_merge_ff_fast_forwards_a_descendant_lane() {
+        let _cwd = CwdProbeOverride::none();
+        let repo = TempRepo::new();
+        let worktrees = Worktrees::new(&repo.0).unwrap();
+        let task = "20261101-fixer-ff0000";
+        done_lane(&worktrees, task);
+        let lane_tip = git_stdout(&repo, &["rev-parse", &format!("multiverse/{task}")]);
+        let script = fake_scanner("exit 0");
+        cli_merge_with_project(&repo, task, &script, "merge = \"ff\"\n").unwrap();
+        assert_eq!(git_stdout(&repo, &["rev-parse", "HEAD"]), lane_tip);
+        assert_eq!(
+            git_stdout(&repo, &["log", "-1", "--format=%P"])
+                .split_whitespace()
+                .count(),
+            1
+        );
+        assert_eq!(
+            git_stdout(
+                &repo,
+                &["rev-parse", &format!("refs/multiverse/merged/{task}")]
+            ),
+            lane_tip
+        );
+    }
+
+    /// `merge = "ff"` falls back to no-ff with the neutral subject when
+    /// HEAD has moved on.
+    #[test]
+    fn cli_merge_ff_falls_back_to_no_ff_when_head_has_moved_on() {
+        let _cwd = CwdProbeOverride::none();
+        let repo = TempRepo::new();
+        let worktrees = Worktrees::new(&repo.0).unwrap();
+        let task = "20261101-fixer-moved0";
+        done_lane(&worktrees, task);
+        std::fs::write(repo.0.join("main.txt"), "trunk moved\n").unwrap();
+        for args in [
+            ["add", "main.txt"].as_slice(),
+            &["commit", "-q", "-m", "trunk moved"],
+        ] {
+            assert!(Command::new("git")
+                .current_dir(&repo.0)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let script = fake_scanner("exit 0");
+        cli_merge_with_project(&repo, task, &script, "merge = \"ff\"\n").unwrap();
+        assert_eq!(head_message(&repo), format!("Merge lane {task}"));
+        assert_eq!(
+            git_stdout(&repo, &["log", "-1", "--format=%P"])
+                .split_whitespace()
+                .count(),
+            2
+        );
+    }
+
     /// Card 20261122-b-40cb46 proof item: `--merge <adopted id>` — a
     /// `dispatch --into` round whose own id has no worktree directory —
     /// resolves to the lane it adopted and lands that lane's branch, even
@@ -1863,10 +2018,7 @@ mod tests {
 
         let script = fake_scanner("exit 0");
         cli_merge(&repo, adopted, &script).unwrap();
-        assert_eq!(
-            head_message(&repo),
-            format!("Merge branch 'multiverse/{owner}'")
-        );
+        assert_eq!(head_message(&repo), format!("Merge lane {owner}"));
     }
 
     /// Card `20261123-b-970200` proof item: a lane abandoned, resumed by
@@ -1913,10 +2065,7 @@ mod tests {
         )
         .unwrap();
         cli_merge(&repo, owner, &script).unwrap();
-        assert_eq!(
-            head_message(&repo),
-            format!("Merge branch 'multiverse/{owner}'")
-        );
+        assert_eq!(head_message(&repo), format!("Merge lane {owner}"));
     }
 
     /// Card 20261122-b-40cb46: `--merge` reads the project's own
@@ -1955,10 +2104,7 @@ mod tests {
         )
         .unwrap();
         cli_merge(&repo, task, &script).unwrap();
-        assert_eq!(
-            head_message(&repo),
-            format!("Merge branch 'multiverse/{task}'")
-        );
+        assert_eq!(head_message(&repo), format!("Merge lane {task}"));
     }
 
     /// Card `20261122-b-4961e4`: `--merge` treats a gitignored
@@ -1988,10 +2134,7 @@ mod tests {
         std::fs::write(egg.join("PKG-INFO"), "Name: foo\n").unwrap();
         let script = fake_scanner("exit 0");
         cli_merge(&repo, task, &script).unwrap();
-        assert_eq!(
-            head_message(&repo),
-            format!("Merge branch 'multiverse/{task}'")
-        );
+        assert_eq!(head_message(&repo), format!("Merge lane {task}"));
     }
 
     /// Proof item: a missing required scanner exits 3 (needs config) with

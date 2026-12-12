@@ -152,11 +152,15 @@ def _add_lane_branch(repo: Path, task_id: str, spec: dict) -> None:
     (`worktrees.py`'s `branch_name`/`base_ref`/`_record_base`; mirrored by
     `mv_state::worktrees` and `review_policy.rs`'s own test helper,
     `repo_with_lane_branch`). `spec["files"]` is written and committed on
-    the lane branch; `spec["merge"]` additionally `--no-ff` merges the lane
-    into the project's original branch and deletes the lane branch
-    afterward, simulating a lane `--prune` has already reclaimed — `
-    lane_diff` must then recover the tip from the merge commit's second
-    parent rather than the branch itself.
+    the lane branch; `spec["merge"]` lands the lane into the project's
+    original branch and deletes the lane branch afterward, simulating a
+    lane `--prune` has already reclaimed. `"merge": true` uses git's old
+    default subject (`Merge branch 'multiverse/<task>'`) so
+    backward-compat fixtures stay old-form; `"merge": "lane"` uses the
+    current `Merge lane <task-id>` subject; `"merge": "ff"` fast-forwards
+    and writes `refs/multiverse/merged/<task_id>`. `lane_diff` must then
+    recover the tip from the merge commit's second parent, the merged
+    ref, or the `Task:` trailer rather than the branch itself.
     """
     original_branch = _run_git_capture(["branch", "--show-current"], cwd=repo).strip()
     branch = f"multiverse/{task_id}"
@@ -170,10 +174,23 @@ def _add_lane_branch(repo: Path, task_id: str, spec: dict) -> None:
     _run_git(["commit", "-q", "-m", spec.get("message", "lane work")], cwd=repo)
     _run_git(["checkout", "-q", original_branch], cwd=repo)
     if spec.get("merge"):
-        _run_git(
-            ["merge", "--no-ff", "-m", f"Merge branch '{branch}'", branch],
-            cwd=repo,
-        )
+        kind = spec.get("merge")
+        if kind == "ff":
+            _run_git(["merge", "--ff-only", branch], cwd=repo)
+            tip = _run_git_capture(["rev-parse", branch], cwd=repo).strip()
+            _run_git(
+                ["update-ref", f"refs/multiverse/merged/{task_id}", tip],
+                cwd=repo,
+            )
+        else:
+            if kind == "lane":
+                message = f"Merge lane {task_id}"
+            else:
+                message = f"Merge branch '{branch}'"
+            _run_git(
+                ["merge", "--no-ff", "-m", message, branch],
+                cwd=repo,
+            )
         _run_git(["branch", "-D", branch], cwd=repo)
 
 

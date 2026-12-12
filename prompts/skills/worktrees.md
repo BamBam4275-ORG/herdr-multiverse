@@ -69,7 +69,12 @@ directory and a branch; use it where that is cheaper than the mistake.
   differ from what actually landed; don't treat it
   as settling the question. `git log --merges --grep=<task-id>` only finds
   a lane that landed via a merge commit — a fast-forward landing leaves no
-  trace there.
+  merge commit. `worktrees --merge` records the landed tip at
+  `refs/multiverse/merged/<task-id>` in both modes, and a no-ff landing
+  uses the subject `Merge lane <task-id>` (never the `multiverse/`
+  branch name). `[projects.<name>] merge = "ff"` fast-forwards a
+  descendant lane and falls back to that no-ff merge when HEAD has
+  moved on.
 - **To get an archived lane's *work* back** — a different question from
   whether it landed — `multiverse worktrees <path>` lists every archived
   lane with its task id, short sha, and the restore command, printing
