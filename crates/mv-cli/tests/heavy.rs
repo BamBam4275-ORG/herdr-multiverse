@@ -208,7 +208,7 @@ fn exit_codes_signals_and_spawn_failures_pass_through() {
 }
 
 #[test]
-fn status_and_read_only_run_create_nothing_in_a_fresh_state_dir() {
+fn status_under_read_only_creates_nothing_and_run_still_joins_the_queue() {
     let sandbox = Sandbox::new("");
     let snapshot = sandbox
         .command(&["heavy", "status", "--json"])
@@ -219,16 +219,40 @@ fn status_and_read_only_run_create_nothing_in_a_fresh_state_dir() {
     let snapshot: Value = serde_json::from_slice(&snapshot.stdout).unwrap();
     assert_eq!(local(&snapshot)["capacity"], 1);
     assert_eq!(local(&snapshot)["held"], 0);
-    let denied = sandbox
-        .command(&["heavy", "run", "--", "touch", "must-not-exist"])
+    assert!(!sandbox.path("state").exists());
+    assert!(!sandbox.path("plugin-state").exists());
+    let ran = sandbox
+        .command(&["heavy", "run", "--", "touch", "allowed-under-read-only"])
         .env("MULTIVERSE_READ_ONLY", "1")
         .output()
         .unwrap();
-    code(&denied, 1);
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("MULTIVERSE_READ_ONLY"));
-    assert!(!sandbox.path("project/must-not-exist").exists());
-    assert!(!sandbox.path("state").exists());
-    assert!(!sandbox.path("plugin-state").exists());
+    code(&ran, 0);
+    assert!(sandbox.path("project/allowed-under-read-only").exists());
+    assert!(sandbox.path("state/heavy").exists());
+}
+
+#[test]
+fn a_non_writable_state_dir_names_the_heavy_queue_grant() {
+    let sandbox = Sandbox::new("");
+    let state = sandbox.path("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Restore(state.clone());
+    let output = sandbox.cli(&["heavy", "run", "--", "true"]);
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let heavy = state.join("heavy");
+    assert!(stderr.contains(&heavy.display().to_string()), "{stderr}");
+    assert!(
+        stderr.contains("the lane lacks the heavy-queue grant"),
+        "{stderr}"
+    );
 }
 
 #[test]

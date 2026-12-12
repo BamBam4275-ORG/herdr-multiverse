@@ -18,6 +18,8 @@ REPO = Path(__file__).resolve().parents[2]
 SECRET = "ExampleSecretName"
 LIST_ONLY = "ListOnlyTokenNeverInRepo_9f3c"
 SKIP_LINE = "pre-push: private-names check skipped"
+REQUIRED_EMAIL = "ci@example.invalid"
+OTHER_EMAIL = "other@example.invalid"
 GITLEAKS_VERSION_SCRIPT = REPO / "scripts/release/gitleaks-version.sh"
 PINNED_GITLEAKS_VERSION = re.search(
     r"^GITLEAKS_VERSION=(\S+)$", GITLEAKS_VERSION_SCRIPT.read_text(), re.MULTILINE
@@ -107,10 +109,12 @@ class PrePushPrivateNamesTests(unittest.TestCase):
             check=check,
         )
 
-    def make_repo(self):
+    def make_repo(self, extra=None):
         """Build a throwaway git repo with the real pre-push, install.sh and
         check-private-names.sh copied in, a committed SECRET, the hook
-        installed via install.sh, and a bare remote wired up as origin."""
+        installed via install.sh, and a bare remote wired up as origin.
+        `extra` is overlaid on the env of the initial commit so tests can
+        set GIT_AUTHOR_EMAIL / GIT_COMMITTER_EMAIL independently."""
         repo = self.work / "hook checkout's files"
         if repo.exists():
             shutil.rmtree(repo)
@@ -131,7 +135,7 @@ class PrePushPrivateNamesTests(unittest.TestCase):
         self.git(repo, ["config", "user.email", "hook-test@example.com"])
         self.git(repo, ["config", "commit.gpgsign", "false"])
         self.git(repo, ["add", "note.txt", "scripts", ".gitleaks.toml"])
-        self.git(repo, ["commit", "-q", "-m", "add secret word"])
+        self.git(repo, ["commit", "-q", "-m", "add secret word"], extra=extra)
         install = subprocess.run(
             ["sh", str(repo / "scripts/hooks/install.sh")],
             cwd=repo, env=env, text=True, capture_output=True, check=True,
@@ -281,6 +285,137 @@ class PrePushPrivateNamesTests(unittest.TestCase):
         self.assertIn(root, result.stderr)
         self.assertIn("refs/heads/old-history", result.stderr)
         self.assertIn("squash cutover", result.stderr)
+
+    def test_require_email_unset_allows_push(self):
+        """When multiverse.requireEmail is unset, a push is allowed
+        regardless of author/committer email -- today's no-op."""
+        repo = self.make_repo(extra={
+            "GIT_AUTHOR_EMAIL": OTHER_EMAIL,
+            "GIT_COMMITTER_EMAIL": OTHER_EMAIL,
+        })
+        cfg = self.git(
+            repo, ["config", "--get", "multiverse.requireEmail"], check=False,
+        )
+        self.assertNotEqual(cfg.returncode, 0, cfg.stdout + cfg.stderr)
+        result = self.push(repo)
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        self.assertNotIn("required identity", result.stderr)
+
+    def test_require_email_matching_commits_allowed(self):
+        """When every author and committer email matches
+        multiverse.requireEmail (case-insensitively), the push is
+        allowed and gitleaks still ran."""
+        repo = self.make_repo(extra={
+            "GIT_AUTHOR_EMAIL": REQUIRED_EMAIL,
+            "GIT_COMMITTER_EMAIL": REQUIRED_EMAIL,
+        })
+        self.git(repo, ["config", "multiverse.requireEmail", "CI@EXAMPLE.INVALID"])
+        result = self.push(repo)
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        self.assertNotIn("required identity", result.stderr)
+        self.assertTrue(self.gitleaks_log.exists())
+        self.assertIn("gitleaks", self.gitleaks_log.read_text())
+
+    def test_require_email_author_mismatch_refused(self):
+        """An author email that differs from multiverse.requireEmail
+        refuses the push, names the short sha and the author field, and
+        never prints the offending email."""
+        repo = self.make_repo(extra={
+            "GIT_AUTHOR_EMAIL": OTHER_EMAIL,
+            "GIT_COMMITTER_EMAIL": REQUIRED_EMAIL,
+        })
+        self.git(repo, ["config", "multiverse.requireEmail", REQUIRED_EMAIL])
+        short = self.git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        result = self.push(repo)
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn(short, result.stderr)
+        self.assertIn("author email does not match the required identity", result.stderr)
+        self.assertNotIn("committer email does not match the required identity", result.stderr)
+        self.assertNotIn(OTHER_EMAIL, combined)
+        self.assertNotIn(REQUIRED_EMAIL, combined)
+
+    def test_require_email_committer_only_mismatch_refused(self):
+        """A committer-only mismatch (author matches) refuses the push,
+        names the short sha and the committer field, and never prints
+        the offending email."""
+        repo = self.make_repo(extra={
+            "GIT_AUTHOR_EMAIL": REQUIRED_EMAIL,
+            "GIT_COMMITTER_EMAIL": OTHER_EMAIL,
+        })
+        self.git(repo, ["config", "multiverse.requireEmail", REQUIRED_EMAIL])
+        short = self.git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        result = self.push(repo)
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn(short, result.stderr)
+        self.assertIn("committer email does not match the required identity", result.stderr)
+        self.assertNotIn("author email does not match the required identity", result.stderr)
+        self.assertNotIn(OTHER_EMAIL, combined)
+        self.assertNotIn(REQUIRED_EMAIL, combined)
+
+    def test_require_email_deletion_allowed(self):
+        """Deleting a remote ref is allowed even when
+        multiverse.requireEmail is set and the deleted history would
+        not match it."""
+        repo = self.make_repo(extra={
+            "GIT_AUTHOR_EMAIL": OTHER_EMAIL,
+            "GIT_COMMITTER_EMAIL": OTHER_EMAIL,
+        })
+        first = subprocess.run(
+            ["git", "-C", str(repo), "push", "origin", "HEAD:topic"],
+            env=self.git_env(),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.git(repo, ["config", "multiverse.requireEmail", REQUIRED_EMAIL])
+        if self.gitleaks_log.exists():
+            self.gitleaks_log.unlink()
+        result = subprocess.run(
+            ["git", "-C", str(repo), "push", "origin", ":topic"],
+            env=self.git_env(),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        self.assertNotIn("required identity", result.stderr)
+
+    def test_require_email_new_ref_ignores_old_remote_commits(self):
+        """A new ref uses `git rev-list <local> --not --remotes`, so an
+        already-pushed commit with a different email does not block a
+        new branch whose new commits match."""
+        repo = self.make_repo(extra={
+            "GIT_AUTHOR_EMAIL": OTHER_EMAIL,
+            "GIT_COMMITTER_EMAIL": OTHER_EMAIL,
+        })
+        first = self.push(repo)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.git(repo, ["config", "multiverse.requireEmail", REQUIRED_EMAIL])
+        (repo / "note.txt").write_text("new work on a new ref\n")
+        self.git(repo, ["add", "note.txt"])
+        self.git(repo, ["commit", "-q", "-m", "matching identity"], extra={
+            "GIT_AUTHOR_EMAIL": REQUIRED_EMAIL,
+            "GIT_COMMITTER_EMAIL": REQUIRED_EMAIL,
+        })
+        if self.gitleaks_log.exists():
+            self.gitleaks_log.unlink()
+        result = subprocess.run(
+            ["git", "-C", str(repo), "push", "origin", "HEAD:new-branch"],
+            env=self.git_env(),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        combined = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        self.assertNotIn("required identity", result.stderr)
+        self.assertNotIn(OTHER_EMAIL, combined)
 
 
 if __name__ == "__main__":

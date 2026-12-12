@@ -45,7 +45,8 @@ how much of the engine is wired to them.
 - **Default interaction:** read-only vendor CLI session in the target
   worktree.
 - **Writes / side effects:** only the result and status paths named in the
-  brief. Nothing in the repository itself.
+  brief, plus the fleet heavy queue folder (`<state dir>/heavy/`).
+  Nothing in the repository itself.
 - **Automatic or explicit:** dispatched with `--role scout`.
 - **Escalates to:** Nexus.
 
@@ -69,7 +70,8 @@ how much of the engine is wired to them.
 - **Default interaction:** read-only network, browser, or documentation
   lookup.
 - **Writes / side effects:** only the result and status paths named in the
-  brief, including anything cloned or downloaded to read.
+  brief, including anything cloned or downloaded to read, plus the
+  fleet heavy queue folder (`<state dir>/heavy/`).
 - **Automatic or explicit:** dispatched with `--role archivist`.
 - **Escalates to:** Nexus.
 
@@ -80,7 +82,8 @@ how much of the engine is wired to them.
 - **Default interaction:** read-only review of a Builder's worktree plus
   test and log output.
 - **Writes / side effects:** only the result and status paths named in the
-  brief. Never the code under review.
+  brief, plus the fleet heavy queue folder (`<state dir>/heavy/`).
+  Never the code under review.
 - **Automatic or explicit:** dispatched with `--role critic`, including
   `--reviewing` for a dedicated review pass.
 - **Escalates to:** Council for disputed findings, or Nexus for routine
@@ -98,7 +101,8 @@ how much of the engine is wired to them.
   cost of being wrong is high and the answer is not obvious.
 - **Default interaction:** read-only analysis of the question in the brief.
 - **Writes / side effects:** only the result and status paths named in the
-  brief. Never implements its own recommendation in code.
+  brief, plus the fleet heavy queue folder (`<state dir>/heavy/`).
+  Never implements its own recommendation in code.
 - **Automatic or explicit:** dispatched with `--role seer`. Queue for this
   role rather than degrading to a weaker one.
 - **Escalates to:** Nexus.
@@ -110,7 +114,8 @@ how much of the engine is wired to them.
 - **Default interaction:** explicit, opt-in parallel sessions across
   multiple vendor CLIs, via `multiverse council` (which requires `--yes`).
 - **Writes / side effects:** consumes the highest quota of any role; writes
-  only the result and status named in the brief; never implements.
+  only the result and status named in the brief, plus the fleet heavy
+  queue folder (`<state dir>/heavy/`); never implements.
 - **Automatic or explicit:** explicit only. Council never dispatches itself.
 - **Escalates to:** Nexus.
 
@@ -134,7 +139,8 @@ how much of the engine is wired to them.
 - **Default interaction:** read-only inspection of the media named in the
   brief.
 - **Writes / side effects:** only the result and status paths named in the
-  brief. No skills are granted to this role.
+  brief, plus the fleet heavy queue folder (`<state dir>/heavy/`).
+  No skills are granted to this role.
 - **Automatic or explicit:** dispatched with `--role watcher`.
 - **Escalates to:** Nexus.
 

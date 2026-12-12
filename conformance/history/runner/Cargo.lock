@@ -206,7 +206,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mv-config"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "dirs",
  "mv-core",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "mv-core"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "crc32fast",
  "regex",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "mv-herdr"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "mv-core",
  "serde",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "mv-state"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "crc32fast",
  "mv-config",

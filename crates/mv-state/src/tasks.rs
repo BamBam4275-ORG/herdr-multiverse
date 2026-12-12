@@ -3964,6 +3964,11 @@ fn reclaim_lane_is_safe(task: &SweepTask, checks: &HashMap<String, Option<bool>>
 /// `worktrees.unrescued_artifacts` without performing rescue writes.
 /// Kept here with task-output safety so this bounded port does not change
 /// the worktree lifecycle module's API.
+///
+/// Compare-path failures (a missing, non-regular, or otherwise unreadable
+/// artifact on either side) hold that lane and continue. `Err` remains
+/// for path-guard refusals, worktree listing failures, and directory-walk
+/// I/O from `collect_lane_artifacts`.
 pub fn lanes_holding_unrescued_output(
     root: &Path,
 ) -> Result<Vec<String>, crate::worktrees::WorktreeError> {
@@ -4021,18 +4026,22 @@ pub fn lanes_holding_unrescued_output(
             if clean.contains(&artifact) {
                 continue;
             }
-            let source = lane_artifact_bytes(&lane.path, &artifact)?;
+            // Unknown on either side is unverifiable: hold this lane and
+            // keep scanning, rather than failing the project on one
+            // artifact's compare error.
+            let source = match lane_artifact_bytes(&lane.path, &artifact) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    held.push(lane.task.clone());
+                    break;
+                }
+            };
             match lane_artifact_bytes(root, &artifact) {
                 Ok(destination) if source == destination => {}
-                Ok(_) => {
+                _ => {
                     held.push(lane.task.clone());
                     break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    held.push(lane.task.clone());
-                    break;
-                }
-                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -6976,7 +6985,12 @@ mod tests {
         write(&lane.join(relative), "output\n");
         std::fs::create_dir_all(root.join(relative).parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(lane.join(relative), root.join(relative)).unwrap();
-        assert!(lanes_holding_unrescued_output(&root).is_err());
+        // A non-regular rescued copy is unverifiable for this lane, not a
+        // project-wide refusal — hold it and return Ok.
+        assert_eq!(
+            lanes_holding_unrescued_output(&root).unwrap(),
+            ["20260101-builder-aaaaaa"]
+        );
         std::fs::remove_file(root.join(relative)).unwrap();
         std::fs::remove_file(lane.join(relative)).unwrap();
         std::os::unix::fs::symlink(root.join("README"), lane.join(relative)).unwrap();
@@ -7061,6 +7075,48 @@ mod tests {
         let held = lanes_holding_unrescued_output(&root)
             .expect("a non-regular task entry must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
+    }
+
+    #[test]
+    fn stop_artifact_gate_holds_a_symlink_destination_per_lane() {
+        let root = temp_dir("stop-artifact-dest-link");
+        let lane_a = artifact_lane_fixture(&root);
+        let lane_b = add_artifact_lane(&root, "20260101-builder-cccccc");
+        let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/result.md");
+        write(&lane_a.join(relative), "output\n");
+        std::fs::create_dir_all(root.join(relative).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(lane_a.join(relative), root.join(relative)).unwrap();
+        write(&lane_b.join(".multiverse/.gitignore"), "*\n");
+
+        let held = lanes_holding_unrescued_output(&root)
+            .expect("a non-regular rescued copy must not fail the project-wide scan");
+        assert_eq!(held, ["20260101-builder-aaaaaa"]);
+    }
+
+    #[test]
+    fn stop_artifact_gate_holds_an_unreadable_source_per_lane() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("stop-artifact-unreadable-source");
+        let lane_a = artifact_lane_fixture(&root);
+        let lane_b = add_artifact_lane(&root, "20260101-builder-cccccc");
+        let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/result.md");
+        let source = lane_a.join(relative);
+        write(&source, "output\n");
+        write(&root.join(relative), "output\n");
+        write(&lane_b.join(".multiverse/.gitignore"), "*\n");
+
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&source).is_ok() {
+            let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
+            eprintln!("skipping: running as root, mode 000 does not stop the read");
+            return;
+        }
+
+        let held = lanes_holding_unrescued_output(&root)
+            .expect("an unreadable source artifact must not fail the project-wide scan");
+        assert_eq!(held, ["20260101-builder-aaaaaa"]);
+        let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
     }
 
     #[test]

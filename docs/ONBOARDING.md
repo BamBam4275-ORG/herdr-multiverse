@@ -338,17 +338,18 @@ contract for each role is in [`docs/roles.md`](roles.md).
 | Role | Config key | Does | Writes | Dispatched |
 |---|---|---|---|---|
 | Nexus | `nexus` | Coordinates one project: plans, routes, reconciles, verifies | Briefs, routing log; never the worktree | By `multiverse start`, on the interactive seat; never `--role` |
-| Scout | `scout` | Fast read-only reconnaissance; returns a map, not file contents | Nothing (result/status only) | `dispatch --role scout`, before a change is planned |
+| Scout | `scout` | Fast read-only reconnaissance; returns a map, not file contents | Result/status and the fleet heavy queue folder | `dispatch --role scout`, before a change is planned |
 | Builder | `builder` | Carries out a change that has already been decided, in its own worktree | Exactly the files the brief names | `dispatch --role builder`, with a declared write scope |
-| Archivist | `archivist` | Looks things up outside the repo: docs, APIs, release notes | Nothing | `dispatch --role archivist` |
-| Critic | `critic` | Adversarial review on a vendor other than the author's | Nothing | `dispatch --role critic [--reviewing <task>]`, before a merge |
-| Seer | `seer` | Architecture, risk, hard debugging | Nothing | `dispatch --role seer`; waits for capacity rather than settling for a weaker seat |
-| Council | `council` | Several vendors weigh in on a high-stakes decision; the disagreement is the output | Nothing | `multiverse council --yes` only |
+| Archivist | `archivist` | Looks things up outside the repo: docs, APIs, release notes | Result/status and the fleet heavy queue folder | `dispatch --role archivist` |
+| Critic | `critic` | Adversarial review on a vendor other than the author's | Result/status and the fleet heavy queue folder | `dispatch --role critic [--reviewing <task>]`, before a merge |
+| Seer | `seer` | Architecture, risk, hard debugging | Result/status and the fleet heavy queue folder | `dispatch --role seer`; waits for capacity rather than settling for a weaker seat |
+| Council | `council` | Several vendors weigh in on a high-stakes decision; the disagreement is the output | Result/status and the fleet heavy queue folder | `multiverse council --yes` only |
 | Artisan | `artisan` | UI/UX design and the edits that ship it | The visual files the brief names (nothing on a review card) | `dispatch --role artisan` |
-| Watcher | `watcher` | Reads images, PDFs and screenshots and reports them as text | Nothing | `dispatch --role watcher`; multimodal seats only |
+| Watcher | `watcher` | Reads images, PDFs and screenshots and reports them as text | Result/status and the fleet heavy queue folder | `dispatch --role watcher`; multimodal seats only |
 
-Roles marked "Nothing" write only their result and status files, which
-live under `.multiverse/`. History written under the old names
+Read-only roles write their result and status files, which live under
+`.multiverse/`, and the fleet heavy queue folder (`<state dir>/heavy/`).
+History written under the old names
 (`orchestrator`, `explorer`, `fixer`, `librarian`, `reviewer`, `oracle`,
 `designer`, `observer`) still reads correctly. Config files must use the
 new keys; `multiverse config migrate` rewrites old ones.

@@ -881,6 +881,8 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
 /// the filesystem table cannot be built. The select and the profile
 /// therefore cannot diverge. A table that cannot be expressed (card
 /// `20261124-b-2498b4`) refuses the launch instead of running without it.
+/// `MULTIVERSE_STATE_DIR` on the launch environment is passed through as
+/// `fleet_state` so every role can write `<state>/heavy`.
 fn apply_codex_worktree_permissions(
     store: &mut impl DispatchStore,
     launch: &mut PreparedLaunch,
@@ -894,11 +896,17 @@ fn apply_codex_worktree_permissions(
         .push(codex_worktree_permissions::CODEX_FLEET_PROFILE_EXTENDS.to_string());
     let hub_root = resolve_dispatch_hub_root(store);
     let hub_root = prepare_dispatch_hub_mail(store, hub_root);
+    let fleet_state = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
+        .map(|(_, value)| PathBuf::from(value));
     if let Some(permissions) = codex_worktree_permissions::codex_worktree_permissions(
         &launch.cwd,
         &launch.project_root,
         &launch.task_id,
         hub_root.as_deref(),
+        fleet_state.as_deref(),
     )
     .map_err(|e| RunnerError::Refused(e.to_string()))?
     {

@@ -105,7 +105,7 @@ use mv_engine::runner::{self, DispatchStore, Herdr as _, PreparedLaunch, RunnerE
 use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
 use super::doctor::state_dir_from_config;
-use crate::exit::Failure;
+use crate::exit::{Failure, UNKNOWN};
 
 /// Python's `AUTH_VARS_TO_CLEAR` (`config.py:297-300`): auth tokens the
 /// orchestrator may have inherited that would otherwise shadow a worker's
@@ -716,10 +716,30 @@ fn request_from(args: &ArgMatches) -> Request {
     }
 }
 
+/// Usage-error text when the positional brief is empty or whitespace-only.
+/// Printed to stderr; the process then exits 2 with no dispatch artifacts.
+const EMPTY_BRIEF: &str = "dispatch: the brief is empty; nothing was dispatched";
+
+/// Refuse a missing or whitespace-only positional brief before planning,
+/// claiming a seat, enqueueing, or creating a worktree. `--from-revise`
+/// supplies the goal from the source task's `brief.md`, so its absent
+/// positional is expected.
+fn refuse_empty_brief(request: &Request) -> Result<(), Failure> {
+    if request.from_revise.is_some() {
+        return Ok(());
+    }
+    if request.task.trim().is_empty() {
+        eprintln!("{EMPTY_BRIEF}");
+        return Err(Failure::Reported(UNKNOWN));
+    }
+    Ok(())
+}
+
 /// Run `dispatch` against any [`Engine`]. `commands::run`'s `dispatch` match
 /// arm calls [`run_default`], which binds [`RealEngine`].
 pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Result<(), Failure> {
     let request = request_from(args);
+    refuse_empty_brief(&request)?;
     let dry_run = request.dry_run;
     let planned = engine.plan(&request);
     // Python checks the fleet halt first and exits immediately
@@ -9627,6 +9647,85 @@ review_scope = "repo"
              \x20 task 20261102-builder-abc123\n\
              \x20 status file /repo/.multiverse/tasks/20261102-builder-abc123/status\n"
         );
+    }
+
+    /// Card `20261212-b-b29dde`: an empty or whitespace-only positional
+    /// brief is a usage error. The engine must not be reached — no plan,
+    /// seat claim, enqueue, worktree, or pane.
+    struct PanicEngine;
+
+    impl Engine for PanicEngine {
+        fn plan(&self, _request: &Request) -> Result<Plan, EngineError> {
+            panic!("empty brief must not reach plan");
+        }
+
+        fn dispatch(&self, _request: &Request, _plan: Plan) -> Result<Plan, EngineError> {
+            panic!("empty brief must not reach dispatch");
+        }
+
+        fn enqueue(&self, _request: &Request) -> Result<Option<Queued>, EngineError> {
+            panic!("empty brief must not reach enqueue");
+        }
+    }
+
+    fn assert_empty_brief_usage(args: &clap::ArgMatches) {
+        let mut out = Vec::new();
+        let error = run(args, &PanicEngine, &mut out).unwrap_err();
+        assert!(matches!(error, Failure::Reported(UNKNOWN)), "{error:?}");
+        assert_eq!(error.code(), 2);
+        assert_eq!(error.to_string(), "");
+        assert!(out.is_empty(), "usage refusal must not print to stdout");
+        assert_eq!(
+            EMPTY_BRIEF,
+            "dispatch: the brief is empty; nothing was dispatched"
+        );
+    }
+
+    #[test]
+    fn an_empty_brief_is_a_usage_error_and_never_reaches_the_engine() {
+        assert_empty_brief_usage(&matches(&[
+            "dispatch", "proj", "", "--role", "builder", "--yes",
+        ]));
+    }
+
+    #[test]
+    fn a_whitespace_only_brief_is_a_usage_error_and_never_reaches_the_engine() {
+        assert_empty_brief_usage(&matches(&[
+            "dispatch", "proj", "  \n\t", "--role", "builder", "--yes",
+        ]));
+    }
+
+    #[test]
+    fn into_with_an_empty_brief_is_refused_before_the_engine() {
+        assert_empty_brief_usage(&matches(&[
+            "dispatch",
+            "proj",
+            "",
+            "--role",
+            "builder",
+            "--into",
+            "20250101-builder-abcdef",
+            "--yes",
+        ]));
+    }
+
+    #[test]
+    fn from_revise_with_no_positional_task_still_reaches_the_engine() {
+        let fake = Fake {
+            plan: Err(EngineError::Refused("reached plan".into())),
+            dispatch: Err(EngineError::Refused("must not be called".into())),
+        };
+        let args = matches(&[
+            "dispatch",
+            "proj",
+            "--from-revise",
+            "20250101-builder-abcdef",
+            "--yes",
+        ]);
+        let mut out = Vec::new();
+        let error = run(&args, &fake, &mut out).unwrap_err();
+        assert_eq!(error.to_string(), "reached plan");
+        assert_eq!(error.code(), 1);
     }
 
     #[test]

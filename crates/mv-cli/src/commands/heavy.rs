@@ -105,6 +105,31 @@ fn operation(error: impl std::fmt::Display) -> Failure {
     Failure::Operation(format!("heavy: {error}"))
 }
 
+fn io_permission_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn store_permission_denied(error: &heavy_store::StoreError) -> bool {
+    match error {
+        heavy_store::StoreError::Io(error) => io_permission_denied(error),
+        heavy_store::StoreError::Lock(mv_core::lock::LockError::Io(error)) => {
+            io_permission_denied(error)
+        }
+        _ => false,
+    }
+}
+
+fn store_operation(state: &Path, error: heavy_store::StoreError) -> Failure {
+    if store_permission_denied(&error) {
+        operation(format!(
+            "{}: the lane lacks the heavy-queue grant",
+            heavy_store::heavy_dir(state).display()
+        ))
+    } else {
+        operation(error)
+    }
+}
+
 fn age(stamp: &str) -> u64 {
     mv_core::time::parse_flexible(stamp)
         .map(|then| {
@@ -247,9 +272,6 @@ fn label(args: &ArgMatches, argv: &[OsString]) -> Result<String, Failure> {
 }
 
 fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failure> {
-    if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
-        return Err(operation("run refused under MULTIVERSE_READ_ONLY=1"));
-    }
     let requested_pool = args
         .get_one::<String>("pool")
         .expect("default pool")
@@ -336,7 +358,8 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     };
     let signals = SignalFlags::install().map_err(operation)?;
     let started = Instant::now();
-    let mut ticket = heavy_store::enqueue(state, pool, meta).map_err(operation)?;
+    let mut ticket =
+        heavy_store::enqueue(state, pool, meta).map_err(|error| store_operation(state, error))?;
     let mut last_position = None;
     let mut position = 1;
     let mut slot = None;
@@ -346,7 +369,9 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
             return Err(Failure::Reported(signal_exit_code(signal)));
         }
         if slot.is_none() {
-            slot = ticket.try_admit(capacity).map_err(operation)?;
+            slot = ticket
+                .try_admit(capacity)
+                .map_err(|error| store_operation(state, error))?;
         }
         if slot.is_some() {
             if pool == "local" {
@@ -378,7 +403,8 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
             }
         }
         if slot.is_none() {
-            let snapshot = heavy_store::snapshot(state).map_err(operation)?;
+            let snapshot =
+                heavy_store::snapshot(state).map_err(|error| store_operation(state, error))?;
             let (current, holder) = queue_position(&snapshot, pool, ticket.request_id());
             position = current;
             if !no_wait && last_position != Some(current) {
@@ -499,7 +525,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::{role_from_task_id, task_id_from_cwd};
+    use super::{role_from_task_id, store_operation, task_id_from_cwd};
+    use std::io::{Error, ErrorKind};
     use std::path::Path;
 
     #[test]
@@ -523,5 +550,29 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn permission_denied_on_the_state_dir_names_the_heavy_queue_grant() {
+        let state = Path::new("/isolated/state");
+        let eperm = mv_state::heavy_store::StoreError::Io(Error::from_raw_os_error(1));
+        let eacces = mv_state::heavy_store::StoreError::Io(Error::from_raw_os_error(13));
+        let mapped =
+            mv_state::heavy_store::StoreError::Io(Error::from(ErrorKind::PermissionDenied));
+        let lock = mv_state::heavy_store::StoreError::Lock(mv_core::lock::LockError::Io(
+            Error::from(ErrorKind::PermissionDenied),
+        ));
+        for error in [eperm, eacces, mapped, lock] {
+            let message = store_operation(state, error).to_string();
+            assert!(message.contains("/isolated/state/heavy"), "{message}");
+            assert!(
+                message.contains("the lane lacks the heavy-queue grant"),
+                "{message}"
+            );
+        }
+        let other = mv_state::heavy_store::StoreError::Io(Error::other("disk full"));
+        let message = store_operation(state, other).to_string();
+        assert!(message.contains("disk full"), "{message}");
+        assert!(!message.contains("heavy-queue grant"), "{message}");
     }
 }

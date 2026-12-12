@@ -1819,6 +1819,11 @@ mod tests {
             assert!(status.success(), "git {args:?} failed");
         };
         run(&["init", "-q"]);
+        // Fixture repos plant `.git/worktrees` admin entries that auto gc /
+        // `git maintenance` would otherwise prune after later git commands.
+        run(&["config", "gc.auto", "0"]);
+        run(&["config", "maintenance.auto", "false"]);
+        run(&["config", "gc.worktreePruneExpire", "never"]);
         run(&["config", "user.email", "test@example.invalid"]);
         run(&["config", "user.name", "Test"]);
         fs::write(dir.join("README.md"), "hello\n").unwrap();
@@ -1996,8 +2001,12 @@ mod tests {
         fs::create_dir_all(&config_dir).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         init_git_repo(&repo);
-        // Admin entry with no `gitdir` file.
-        fs::create_dir_all(repo.join(".git/worktrees/broken")).unwrap();
+        // `locked` plus a symlink `gitdir`: prune keeps the admin entry,
+        // discover_worktrees still refuses it as unrecognised.
+        let broken = repo.join(".git/worktrees/broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("locked"), "test fixture\n").unwrap();
+        std::os::unix::fs::symlink("not-a-checkout", broken.join("gitdir")).unwrap();
         let config_path = config_dir.join("config.toml");
         fs::write(
             &config_path,

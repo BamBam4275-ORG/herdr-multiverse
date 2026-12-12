@@ -86,6 +86,13 @@
 //! access. An unconfigured hub is silently omitted; dispatch reports resolution
 //! failures through its warning channel.
 //!
+//! Every role, reader included, also gets `write` on the fleet state
+//! directory's `heavy/` subdirectory (`<MULTIVERSE_STATE_DIR>/heavy`) so
+//! `multiverse heavy run` can join the FIFO queue. That is a queue write,
+//! not a project write. The fleet state directory itself stays `read`;
+//! sibling names there (grants, dispatch-queue, gauges) are not granted.
+//! `None` for `fleet_state` adds no heavy-queue access.
+//!
 //! A reader dispatch (`worktree` and `project_root` resolve to the same
 //! place) has to write its own `result.md`/`status` under the project's
 //! `.multiverse/tasks/<task-id>` and still append to `routing.log`. It
@@ -601,6 +608,10 @@ fn git_file_descendant_denies(path: &Path) -> Vec<String> {
 ///
 /// `hub_root` comes from the dispatch's loaded configuration. `None` grants
 /// no hub access; this function never loads config or discovers a hub itself.
+/// `fleet_state` is the fleet's `MULTIVERSE_STATE_DIR`. `None` grants no
+/// heavy-queue access. Every role, reader included, gets `write` on
+/// `<fleet_state>/heavy` when this is present; the rest of that directory
+/// stays unwritable.
 ///
 /// # Errors
 ///
@@ -613,6 +624,7 @@ pub fn codex_worktree_permissions(
     project_root: &Path,
     task_id: &str,
     hub_root: Option<&Path>,
+    fleet_state: Option<&Path>,
 ) -> Result<Option<String>, UnrepresentablePath> {
     permissions_table(
         worktree,
@@ -621,6 +633,7 @@ pub fn codex_worktree_permissions(
         mv_config::load::resolve_home_dir(),
         std::env::var_os("CARGO_HOME").map(PathBuf::from),
         hub_root,
+        fleet_state,
     )
 }
 
@@ -631,6 +644,7 @@ fn permissions_table(
     home: Option<PathBuf>,
     cargo_home: Option<PathBuf>,
     hub_root: Option<&Path>,
+    fleet_state: Option<&Path>,
 ) -> Result<Option<String>, UnrepresentablePath> {
     if !worktree.exists() {
         return Ok(None);
@@ -783,6 +797,14 @@ fn permissions_table(
     if let Some(cargo_home) = cargo_home {
         let cargo_home = cargo_home.canonicalize().unwrap_or(cargo_home);
         granted.push(cargo_home.join("shared-build"));
+    }
+
+    if let Some(fleet_state) = fleet_state.filter(|path| !path.as_os_str().is_empty()) {
+        let fleet_state = fleet_state
+            .canonicalize()
+            .unwrap_or_else(|_| fleet_state.to_path_buf());
+        granted.push(fleet_state.join("heavy"));
+        read_only.push(fleet_state);
     }
 
     let granted = unique_paths(granted);
@@ -1083,9 +1105,10 @@ mod tests {
             for name in ["notify-state.json", "brief.md", "cap-tune.sh", "heavy.json"] {
                 std::fs::write(state.join(name), "").unwrap();
             }
-            let permissions = permissions_table(&lane, &project, "task", None, None, Some(&hub))
-                .unwrap()
-                .unwrap();
+            let permissions =
+                permissions_table(&lane, &project, "task", None, None, Some(&hub), None)
+                    .unwrap()
+                    .unwrap();
             let entries = parse(&permissions);
             for path in std::iter::once(mail.clone()).chain(
                 HUB_MAIL_ENTRIES
@@ -1169,7 +1192,7 @@ mod tests {
         let mail = mv_state::log::prepare_hub_mail_dir(&project).unwrap();
         for cwd in [&lane, &project] {
             let entries = parse(
-                &permissions_table(cwd, &project, "task", None, None, Some(&project))
+                &permissions_table(cwd, &project, "task", None, None, Some(&project), None)
                     .unwrap()
                     .unwrap(),
             );
@@ -1214,7 +1237,7 @@ mod tests {
         std::fs::write(state.join("PASSDOWN.md"), "").unwrap();
         std::fs::write(state.join("routing.log"), "").unwrap();
 
-        let permissions = codex_worktree_permissions(&project, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&project, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1265,7 +1288,7 @@ mod tests {
         init_repo(project.path());
         let not_yet = project.path().join("not-created-yet");
         assert_eq!(
-            codex_worktree_permissions(&not_yet, project.path(), TASK, None),
+            codex_worktree_permissions(&not_yet, project.path(), TASK, None, None),
             Ok(None)
         );
     }
@@ -1295,7 +1318,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane", "other"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1388,7 +1411,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane", "other"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1425,7 +1448,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         init_repo(&project);
 
-        let permissions = permissions_table(&project, &project, TASK, None, None, None)
+        let permissions = permissions_table(&project, &project, TASK, None, None, None, None)
             .unwrap()
             .unwrap();
         assert!(!permissions.contains(".docker/buildx"), "{permissions}");
@@ -1461,7 +1484,7 @@ mod tests {
             (None, Some(custom.clone()), custom.clone()),
         ] {
             let permissions =
-                permissions_table(&lane, &project, TASK, resolved_home, cargo_home, None)
+                permissions_table(&lane, &project, TASK, resolved_home, cargo_home, None, None)
                     .unwrap()
                     .unwrap();
             let entries = parse(&permissions);
@@ -1499,10 +1522,17 @@ mod tests {
             std::fs::create_dir_all(home.join(name)).unwrap();
         }
 
-        let permissions =
-            permissions_table(&project, &project, TASK, Some(home.clone()), None, None)
-                .unwrap()
-                .unwrap();
+        let permissions = permissions_table(
+            &project,
+            &project,
+            TASK,
+            Some(home.clone()),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         let entries = parse(&permissions);
 
         // `.ssh` created after launch is denied all the same.
@@ -1575,7 +1605,7 @@ mod tests {
         let planted = code_root.join("sib\nling");
         std::fs::create_dir(&planted).unwrap();
 
-        let permissions = codex_worktree_permissions(&project, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&project, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         assert!(permissions.contains("sib\\nling"), "{permissions}");
@@ -1595,7 +1625,7 @@ mod tests {
         let code = tempfile::tempdir().unwrap();
         let project = code.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
-        let permissions = codex_worktree_permissions(&project, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&project, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1618,9 +1648,10 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         init_repo(other.path());
 
-        let permissions = codex_worktree_permissions(project.path(), other.path(), TASK, None)
-            .unwrap()
-            .unwrap();
+        let permissions =
+            codex_worktree_permissions(project.path(), other.path(), TASK, None, None)
+                .unwrap()
+                .unwrap();
         let gitdir = project.path().canonicalize().unwrap().join(".git");
         assert!(
             permissions.contains(&format!("\"{}\"=\"read\"", gitdir.display())),
@@ -1699,7 +1730,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane", "other"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1763,7 +1794,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1814,7 +1845,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane", "other"]);
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1855,7 +1886,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &[&id]);
         let lane = worktrees.join(&id);
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -1872,7 +1903,7 @@ mod tests {
         assert!(!denied(&entries, &lane.join("src")), "{permissions}");
 
         let reader = parse(
-            &codex_worktree_permissions(&project, &project, TASK, None)
+            &codex_worktree_permissions(&project, &project, TASK, None, None)
                 .unwrap()
                 .unwrap(),
         );
@@ -1902,10 +1933,10 @@ mod tests {
         let common = project.join(".git");
         let lane_gitdir = common.join("worktrees").join("lane");
 
-        let writer = codex_worktree_permissions(&lane, &project, "lane", None)
+        let writer = codex_worktree_permissions(&lane, &project, "lane", None, None)
             .unwrap()
             .unwrap();
-        let reader = codex_worktree_permissions(&project, &project, TASK, None)
+        let reader = codex_worktree_permissions(&project, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         for permissions in [&writer, &reader] {
@@ -1973,7 +2004,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &[TASK, "other"]);
         let lane = worktrees.join(TASK);
         let common = project.canonicalize().unwrap().join(".git");
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -2042,7 +2073,7 @@ mod tests {
         let lane = worktrees.join(TASK);
         git(&project, &["pack-refs", "--all"]);
         let common = project.canonicalize().unwrap().join(".git");
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -2082,7 +2113,7 @@ mod tests {
                 git(&lane, &["checkout", "--detach", "-q"]);
             }
             let entries = parse(
-                &codex_worktree_permissions(cwd, &project, TASK, None)
+                &codex_worktree_permissions(cwd, &project, TASK, None, None)
                     .unwrap()
                     .unwrap(),
             );
@@ -2095,7 +2126,7 @@ mod tests {
         }
         git(&lane, &["checkout", "-q", "-b", "ordinary-branch"]);
         let entries = parse(
-            &codex_worktree_permissions(&lane, &project, TASK, None)
+            &codex_worktree_permissions(&lane, &project, TASK, None, None)
                 .unwrap()
                 .unwrap(),
         );
@@ -2124,7 +2155,7 @@ mod tests {
         let lane = worktrees.join(owner);
         assert_ne!(owner, TASK);
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -2177,9 +2208,10 @@ mod tests {
         init_repo(&project);
         let worktrees = project.join(".multiverse/worktrees");
         add_worktrees(&project, &worktrees, &[TASK]);
-        let permissions = codex_worktree_permissions(&worktrees.join(TASK), &project, TASK, None)
-            .unwrap()
-            .unwrap();
+        let permissions =
+            codex_worktree_permissions(&worktrees.join(TASK), &project, TASK, None, None)
+                .unwrap()
+                .unwrap();
         let entries = parse(&permissions);
         for prefix in ["refs/heads", "logs/refs/heads"] {
             let own = project
@@ -2205,7 +2237,7 @@ mod tests {
         let worktrees = project.join(".multiverse/worktrees");
         add_worktrees(&project, &worktrees, &["other"]);
         for cwd in [&project, &worktrees.join("other")] {
-            let permissions = codex_worktree_permissions(cwd, &project, TASK, None)
+            let permissions = codex_worktree_permissions(cwd, &project, TASK, None, None)
                 .unwrap()
                 .unwrap();
             let entries = parse(&permissions);
@@ -2264,7 +2296,7 @@ mod tests {
         );
         let lane = worktrees.join("lane");
 
-        let permissions = codex_worktree_permissions(&lane, &project, TASK, None)
+        let permissions = codex_worktree_permissions(&lane, &project, TASK, None, None)
             .unwrap()
             .unwrap();
         let entries = parse(&permissions);
@@ -2317,7 +2349,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane"]);
         let lane = worktrees.join("lane");
 
-        let refused = codex_worktree_permissions(&lane, &project, TASK, None).unwrap_err();
+        let refused = codex_worktree_permissions(&lane, &project, TASK, None, None).unwrap_err();
         assert_eq!(refused.access, "write");
         assert_eq!(refused.path, lane);
         assert!(
@@ -2329,7 +2361,7 @@ mod tests {
         let reader = code_root.join("reader");
         std::fs::create_dir_all(reader.join("x[1]")).unwrap();
         init_repo(&reader);
-        let refused = codex_worktree_permissions(&reader, &reader, TASK, None).unwrap_err();
+        let refused = codex_worktree_permissions(&reader, &reader, TASK, None, None).unwrap_err();
         assert_eq!(refused.access, "read");
         assert_eq!(refused.path, reader.join("x[1]"));
 
@@ -2350,8 +2382,9 @@ mod tests {
                 worktrees.join("lane").to_str().unwrap(),
             ],
         );
-        let refused = codex_worktree_permissions(&worktrees.join("lane"), &project, "lane]", None)
-            .unwrap_err();
+        let refused =
+            codex_worktree_permissions(&worktrees.join("lane"), &project, "lane]", None, None)
+                .unwrap_err();
         assert_eq!(refused.access, "write");
         assert_eq!(
             refused.path,
@@ -2364,5 +2397,115 @@ mod tests {
         assert_eq!(toml_basic_string_body(r#"a"b\c"#), r#"a\"b\\c"#);
         assert_eq!(toml_basic_string_body("a\nb\t"), r#"a\nb\t"#);
         assert_eq!(toml_basic_string_body("\u{0001}"), r#"\u0001"#);
+    }
+
+    #[test]
+    fn a_read_only_role_codex_lane_grants_write_on_fleet_heavy_and_excludes_the_project_tree() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(code_root.join("sibling")).unwrap();
+        init_repo(&project);
+        std::fs::write(project.join("README"), "main").unwrap();
+        let state = project.join(".multiverse");
+        let task_dir = state.join("tasks").join(TASK);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::create_dir_all(state.join("tasks").join("other")).unwrap();
+        std::fs::write(state.join("PASSDOWN.md"), "").unwrap();
+        std::fs::write(state.join("routing.log"), "").unwrap();
+        let fleet = tempfile::tempdir().unwrap();
+        let fleet_state = fleet.path().canonicalize().unwrap();
+        std::fs::write(fleet_state.join("grant-state.json"), "").unwrap();
+        let heavy = fleet_state.join("heavy");
+
+        let permissions = permissions_table(
+            &project,
+            &project,
+            TASK,
+            None,
+            None,
+            None,
+            Some(&fleet_state),
+        )
+        .unwrap()
+        .unwrap();
+        let entries = parse(&permissions);
+
+        assert_eq!(access(&entries, &heavy).as_deref(), Some("write"));
+        assert_eq!(
+            effective(&entries, &heavy.join("heavy.lock")).as_deref(),
+            Some("write")
+        );
+        assert_eq!(
+            effective(&entries, &heavy.join("tickets/local/ticket.json")).as_deref(),
+            Some("write")
+        );
+        assert_eq!(access(&entries, &fleet_state).as_deref(), Some("read"));
+        assert_ne!(
+            effective(&entries, &fleet_state.join("grant-state.json")).as_deref(),
+            Some("write")
+        );
+        assert_eq!(access(&entries, &project), None, "{permissions}");
+        assert_eq!(
+            access(&entries, &project.join("README")).as_deref(),
+            Some("read")
+        );
+        assert_eq!(
+            access(&entries, &state.join("PASSDOWN.md")).as_deref(),
+            Some("read")
+        );
+        assert_eq!(
+            effective(&entries, &code_root.join("sibling")).as_deref(),
+            Some("deny"),
+            "{permissions}"
+        );
+        assert_eq!(access(&entries, &task_dir).as_deref(), Some("write"));
+    }
+
+    #[test]
+    fn a_writer_codex_lane_grants_write_on_fleet_heavy_and_denies_the_project_tree() {
+        let code = tempfile::tempdir().unwrap();
+        let code_root = code.path().canonicalize().unwrap();
+        let project = code_root.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(code_root.join("sibling")).unwrap();
+        init_repo(&project);
+        std::fs::write(project.join("README"), "main").unwrap();
+        let worktrees = project.join(".multiverse").join("worktrees");
+        add_worktrees(&project, &worktrees, &["lane"]);
+        let lane = worktrees.join("lane");
+        let fleet = tempfile::tempdir().unwrap();
+        let fleet_state = fleet.path().canonicalize().unwrap();
+        std::fs::write(fleet_state.join("grant-state.json"), "").unwrap();
+        let heavy = fleet_state.join("heavy");
+
+        let permissions =
+            permissions_table(&lane, &project, TASK, None, None, None, Some(&fleet_state))
+                .unwrap()
+                .unwrap();
+        let entries = parse(&permissions);
+
+        assert_eq!(access(&entries, &heavy).as_deref(), Some("write"));
+        assert_eq!(
+            effective(&entries, &heavy.join("local.slot.lock")).as_deref(),
+            Some("write")
+        );
+        assert_eq!(access(&entries, &fleet_state).as_deref(), Some("read"));
+        assert_ne!(
+            effective(&entries, &fleet_state.join("grant-state.json")).as_deref(),
+            Some("write")
+        );
+        assert_eq!(access(&entries, &lane).as_deref(), Some("write"));
+        assert_eq!(
+            effective(&entries, &project.join("README")).as_deref(),
+            Some("deny"),
+            "{permissions}"
+        );
+        assert_eq!(
+            effective(&entries, &code_root.join("sibling")).as_deref(),
+            Some("deny"),
+            "{permissions}"
+        );
     }
 }

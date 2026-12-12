@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-12
+
+### Added
+
+- Hooks: `scripts/hooks/pre-push` refuses a push when local git config
+  `multiverse.requireEmail` is set and any author or committer email in
+  the commits being pushed differs from that address (case-insensitive;
+  no-op when the key is unset). The address is never hard-coded.
+
+### Fixed
+
+- State: `lanes_holding_unrescued_output` holds only the affected lane when
+  a rescued destination is a symlink or otherwise unreadable, or when the
+  source artifact cannot be compared, instead of aborting the project-wide
+  scan.
+- CLI: `heavy run` joins the FIFO queue from every role, including
+  read-only lanes. Codex seats grant write on `<fleet state>/heavy/`
+  only. A permission error on that directory names the path and says
+  the lane lacks the heavy-queue grant, rather than a bare "Operation
+  not permitted". `MULTIVERSE_READ_ONLY=1` no longer refuses `heavy run`.
+- CLI: `dispatch` refuses an empty or whitespace-only brief as a usage
+  error (exit 2) before claiming a seat, enqueueing, or creating a
+  worktree, branch, routing-log dispatch, or pane. `council` refuses an
+  empty question the same way.
+
 ## [0.1.43] - 2026-12-11
 
 ### Added

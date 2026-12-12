@@ -1010,7 +1010,9 @@ does not get the slot exits 1, naming its queue position. Usage errors,
 such as a bad `--wait` value or an invalid `--task` id, exit 2. Once
 admitted, the wrapper passes the child's exit code through, mapping a
 signal death to `128 + n`, and forwards `SIGINT` and `SIGTERM` to the
-child. `heavy run` is refused under `MULTIVERSE_READ_ONLY=1`.
+child. `heavy run` still joins the FIFO queue under
+`MULTIVERSE_READ_ONLY=1`; the queue write is allowed, and the wrapped
+command still runs inside the lane's own sandbox.
 
 **Slot lifetime.** A slot is an exclusive `flock` that the wrapped command
 inherits, so the kernel frees it when the job's last process exits. Slot 0
@@ -1206,7 +1208,7 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
 | `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check` |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` or `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `heavy run` still joins the FIFO queue | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `heavy` |
 | `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
@@ -1325,6 +1327,9 @@ consulted for it:
   `result.md`/`status` and append to the routing log. Only the code
   root gets complement globs for a reader; a new child of the project or
   its `.multiverse` created after launch stays writable to it.
+- Every Codex lane, reader included, gets `write` on exactly
+  `<state dir>/heavy/` so `heavy run` can join the FIFO queue. The
+  rest of the fleet state directory is not granted.
 - For cross-project worker mail to Home (`[projects.multiverse]`, resolved
   through `mv-config` including its pathless default), a lane in another
   project gets `write` only on `<hub>/.multiverse/mail` and its mail files

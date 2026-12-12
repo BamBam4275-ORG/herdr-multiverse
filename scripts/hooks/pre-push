@@ -9,7 +9,16 @@
 # a minisign-signed gate receipt that scripts/ci/verify-gate.sh accepts
 # before the gitleaks scan. When multiverse.cutoverRoot is set, each
 # non-deletion local sha must be a descendant of that commit (no-op
-# when the key is unset). Installed via scripts/hooks/install.sh
+# when the key is unset). When multiverse.requireEmail is set, each
+# non-deletion pushed ref is refused if any author (%ae) or committer
+# (%ce) email in the commits being pushed differs from that address,
+# compared case-insensitively (no-op when the key is unset). The
+# address lives only in local git config -- never hard-coded. Offending
+# short shas are printed with which field failed; email values are
+# never printed. Commits checked: <remote sha>..<local sha> when the
+# remote sha is non-zero and present locally; otherwise `git rev-list
+# <local sha> --not --remotes`, or when multiverse.cutoverRoot is set,
+# $ROOT..<local sha> plus ROOT. Installed via scripts/hooks/install.sh
 # (opt-in; see CONTRIBUTING.md's dev setup).
 #
 # Git's pre-push protocol (githooks(5)) feeds one line per updated ref on
@@ -79,6 +88,7 @@ else
 fi
 
 cutover_root=$(git config --get multiverse.cutoverRoot </dev/null) || true
+require_email=$(git config --get multiverse.requireEmail </dev/null) || true
 
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ "$local_sha" = "$ZERO" ] && continue # deleting a ref: nothing to scan
@@ -87,6 +97,42 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         if ! git merge-base --is-ancestor "$cutover_root" "$local_sha" </dev/null; then
             echo "pre-push: $local_ref is not built on the cutover root ($cutover_root) -- refusing to push." >&2
             echo "pre-push: this would upload history from before the squash cutover." >&2
+            fail=1
+            continue
+        fi
+    fi
+
+    if [ -n "$require_email" ]; then
+        email_fail=0
+        req_lc=$(printf '%s' "$require_email" | LC_ALL=C tr 'A-Z' 'a-z')
+        if [ "$remote_sha" != "$ZERO" ] \
+                && git cat-file -e "${remote_sha}^{commit}" </dev/null 2>/dev/null; then
+            email_commits=$(git rev-list "${remote_sha}..${local_sha}" </dev/null)
+        elif [ -n "$cutover_root" ]; then
+            # A..B excludes A; ROOT^! names ROOT itself.
+            email_commits=$(git rev-list "${cutover_root}^!" "${cutover_root}..${local_sha}" </dev/null)
+        else
+            email_commits=$(git rev-list "$local_sha" --not --remotes </dev/null)
+        fi
+        while IFS= read -r email_sha || [ -n "${email_sha:-}" ]; do
+            [ -n "$email_sha" ] || continue
+            ae=$(git log -1 --format='%ae' "$email_sha" </dev/null)
+            ce=$(git log -1 --format='%ce' "$email_sha" </dev/null)
+            ae_lc=$(printf '%s' "$ae" | LC_ALL=C tr 'A-Z' 'a-z')
+            ce_lc=$(printf '%s' "$ce" | LC_ALL=C tr 'A-Z' 'a-z')
+            short=$(git rev-parse --short "$email_sha" </dev/null)
+            if [ "$ae_lc" != "$req_lc" ]; then
+                echo "pre-push: $short author email does not match the required identity -- refusing to push." >&2
+                email_fail=1
+            fi
+            if [ "$ce_lc" != "$req_lc" ]; then
+                echo "pre-push: $short committer email does not match the required identity -- refusing to push." >&2
+                email_fail=1
+            fi
+        done <<EOF
+$email_commits
+EOF
+        if [ "$email_fail" -eq 1 ]; then
             fail=1
             continue
         fi

@@ -65,7 +65,7 @@ use mv_engine::selector::LocalLivenessProbe as _;
 
 use super::dispatch::RealDispatchStore;
 use super::doctor::state_dir_from_config;
-use crate::exit::Failure;
+use crate::exit::{Failure, UNKNOWN};
 
 /// Everything this command needs from Council's seat/convene logic.
 pub trait Engine {
@@ -194,6 +194,18 @@ fn request_from(args: &ArgMatches) -> Request {
     }
 }
 
+/// Usage-error text when the positional question is empty or whitespace-only.
+/// Printed to stderr; the process then exits 2 with no council artifacts.
+const EMPTY_QUESTION: &str = "council: the question is empty; nothing was convened";
+
+fn refuse_empty_question(request: &Request) -> Result<(), Failure> {
+    if request.question.trim().is_empty() {
+        eprintln!("{EMPTY_QUESTION}");
+        return Err(Failure::Reported(UNKNOWN));
+    }
+    Ok(())
+}
+
 /// The project at `request.project_path` and its council candidate pool —
 /// `[projects.<name>.chains.council]`, read whole, "a candidate pool, not
 /// a chain" (`migrate.rs`'s own commentary), not a first-available walk —
@@ -278,6 +290,7 @@ pub fn refuse_without_yes(args: &ArgMatches) -> Result<(), Failure> {
 /// settled status and `result.md` path.
 pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Result<(), Failure> {
     let request = request_from(args);
+    refuse_empty_question(&request)?;
     let dry_run = request.dry_run;
     let roster = engine.plan(&request).map_err(to_failure)?;
     for seat in &roster.seats {
@@ -1572,6 +1585,40 @@ mod tests {
         assert_eq!(request.timeout_seconds, 60.0);
         assert!(!request.dry_run);
         assert_eq!(request.config_override, None);
+    }
+
+    struct PanicEngine;
+
+    impl Engine for PanicEngine {
+        fn plan(&self, _request: &Request) -> Result<Roster, EngineError> {
+            panic!("empty question must not reach plan");
+        }
+
+        fn convene(&self, _request: &Request, _roster: Roster) -> Result<Convened, EngineError> {
+            panic!("empty question must not reach convene");
+        }
+    }
+
+    fn assert_empty_question_usage(args: &clap::ArgMatches) {
+        let mut out = Vec::new();
+        let error = run(args, &PanicEngine, &mut out).unwrap_err();
+        assert!(matches!(error, Failure::Reported(UNKNOWN)), "{error:?}");
+        assert_eq!(error.code(), 2);
+        assert!(out.is_empty(), "usage refusal must not print to stdout");
+        assert_eq!(
+            EMPTY_QUESTION,
+            "council: the question is empty; nothing was convened"
+        );
+    }
+
+    #[test]
+    fn an_empty_question_is_a_usage_error_and_never_reaches_the_engine() {
+        assert_empty_question_usage(&matches(&["council", "proj", "", "--yes"]));
+    }
+
+    #[test]
+    fn a_whitespace_only_question_is_a_usage_error_and_never_reaches_the_engine() {
+        assert_empty_question_usage(&matches(&["council", "proj", "  \n\t", "--yes"]));
     }
 
     #[test]

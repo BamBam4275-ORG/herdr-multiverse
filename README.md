@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.43`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.44`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -363,14 +363,14 @@ configuration; no role silently broadens its scope.
 | Role | Purpose | Default interaction | Writes / side effects | Escalates to |
 |---|---|---|---|---|
 | **Nexus** | Long-lived coordinator and task router | Reads project/config state; starts explicit role work in Herdr panes | Orchestration metadata, briefs, routing log; may open panes; must not silently spend quota or modify a worktree | Human; Council; Critic |
-| **Scout** | Fast codebase reconnaissance; returns a map, not file contents | Read-only vendor CLI in the target worktree | Result and status only | Nexus |
+| **Scout** | Fast codebase reconnaissance; returns a map, not file contents | Read-only vendor CLI in the target worktree | Result, status, and the fleet heavy queue folder | Nexus |
 | **Builder** | Implement a scoped, already-decided change in an isolated worktree | Vendor CLI with the task worktree as cwd | Only the brief's write scope | Critic, then Nexus |
-| **Archivist** | External knowledge retrieval (library docs, APIs, web) | Read-only network/docs lookup | Result and status only | Nexus |
-| **Critic** | Adversarial, cross-vendor review of another agent's work | Read-only review of the Builder worktree plus test/log output | Result and status only; never the code under review | Council or Nexus |
-| **Seer** | Architecture, risk, and hard debugging | Read-only analysis of the brief | Result and status only; never implements its recommendation | Nexus |
-| **Council** | High-stakes multi-vendor decision support | Explicit `multiverse council` (requires `--yes`) | Highest quota; result and status only; no automatic code changes | Nexus |
+| **Archivist** | External knowledge retrieval (library docs, APIs, web) | Read-only network/docs lookup | Result, status, and the fleet heavy queue folder | Nexus |
+| **Critic** | Adversarial, cross-vendor review of another agent's work | Read-only review of the Builder worktree plus test/log output | Result, status, and the fleet heavy queue folder; never the code under review | Council or Nexus |
+| **Seer** | Architecture, risk, and hard debugging | Read-only analysis of the brief | Result, status, and the fleet heavy queue folder; never implements its recommendation | Nexus |
+| **Council** | High-stakes multi-vendor decision support | Explicit `multiverse council` (requires `--yes`) | Highest quota; result, status, and the fleet heavy queue folder; no automatic code changes | Nexus |
 | **Artisan** | UI/UX design and the edits that implement it | Designs and ships scoped presentation changes | Files the brief names; nothing on a review card | Critic, then Nexus |
-| **Watcher** | Visual and media analysis (images, PDFs, diagrams) | Read-only inspection of the named media | Result and status only | Nexus |
+| **Watcher** | Visual and media analysis (images, PDFs, diagrams) | Read-only inspection of the named media | Result, status, and the fleet heavy queue folder | Nexus |
 
 `--role` accepts `scout`, `builder`, `archivist`, `critic`, `seer`,
 `council`, `artisan`, `watcher`. Nexus is not a `--role`; it is launched

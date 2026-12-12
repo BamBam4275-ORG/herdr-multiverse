@@ -39,7 +39,7 @@ in the right place.
    --release` yourself first.
 
 4. Opt in to the repository's git hooks (currently a pre-push secrets and
-   private-names scan):
+   private-names scan, plus optional identity and cutover checks):
 
    ```sh
    sh scripts/hooks/install.sh
@@ -55,6 +55,14 @@ in the right place.
    printing one skip line when neither is present. With
    `MV_REQUIRE_GATE=1`, it also refuses any ref without a gate receipt that
    `scripts/ci/verify-gate.sh` accepts (see [Gate receipts](#gate-receipts)).
+   When local git config `multiverse.requireEmail` is set, the hook refuses
+   any pushed commit whose author or committer email differs from that
+   address (compared case-insensitively). The address is never hard-coded
+   in the repository; set it per clone, for example:
+
+   ```sh
+   git config multiverse.requireEmail ci@example.invalid
+   ```
 
 ## Required checks
 

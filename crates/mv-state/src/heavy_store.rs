@@ -1241,9 +1241,29 @@ mod tests {
     const HELPER_MODE: &str = "MV_STATE_HEAVY_TEST_MODE";
     const HELPER_STATE: &str = "MV_STATE_HEAVY_TEST_STATE";
     const HELPER_READY: &str = "MV_STATE_HEAVY_TEST_READY";
+    const HELPER_HOLD: &str = "MV_STATE_HEAVY_TEST_HOLD";
     const HELPER_CAPACITY: &str = "MV_STATE_HEAVY_TEST_CAPACITY";
+    const HELPER_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+    const HELPER_POLL: Duration = Duration::from_millis(20);
 
-    /// Re-exec'd helper entry point; a no-op in a normal test run.
+    fn wait_while_present(path: &Path) {
+        while path.exists() {
+            thread::sleep(HELPER_POLL);
+        }
+    }
+
+    fn until(mut pred: impl FnMut() -> bool, message: &str) {
+        let deadline = Instant::now() + HELPER_SYNC_TIMEOUT;
+        while !pred() {
+            assert!(Instant::now() < deadline, "{message}");
+            thread::sleep(HELPER_POLL);
+        }
+    }
+
+    /// Re-exec'd helper: enqueue, optionally admit, write READY, then block
+    /// until the test removes HOLD (or SIGKILLs this process). `hold-inherit`
+    /// also spawns a child that inherits the slot and waits on the same HOLD
+    /// file so it outlives a killed wrapper.
     #[test]
     fn heavy_helper_process() {
         let Ok(mode) = std::env::var(HELPER_MODE) else {
@@ -1251,12 +1271,13 @@ mod tests {
         };
         let state = PathBuf::from(std::env::var(HELPER_STATE).unwrap());
         let ready = PathBuf::from(std::env::var(HELPER_READY).unwrap());
+        let hold = PathBuf::from(std::env::var(HELPER_HOLD).unwrap());
         let capacity: u32 = std::env::var(HELPER_CAPACITY)
             .ok()
             .and_then(|raw| raw.parse().ok())
             .unwrap_or(1);
         let mut ticket = enqueue(&state, "local", meta(&format!("helper-{mode}"))).unwrap();
-        let mut sleeper = None;
+        let mut inheritor = None;
         let _guard = match mode.as_str() {
             "wait" => None,
             "hold" | "hold-inherit" => {
@@ -1267,10 +1288,14 @@ mod tests {
                 if mode == "hold-inherit" {
                     guard.inheritable_fd().unwrap();
                     // The parent kills this helper first, so this child
-                    // outlives it, holding the inherited slot until it exits.
-                    sleeper = Some(
-                        Command::new("sleep")
-                            .arg("3")
+                    // outlives it, holding the inherited slot until the test
+                    // removes HOLD.
+                    inheritor = Some(
+                        Command::new("sh")
+                            .arg("-c")
+                            .arg("while [ -f \"$1\" ]; do sleep 0.02; done")
+                            .arg("hold")
+                            .arg(&hold)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
@@ -1283,14 +1308,19 @@ mod tests {
             other => panic!("unknown helper mode {other}"),
         };
         fs::write(&ready, b"").unwrap();
-        thread::sleep(Duration::from_secs(30));
-        if let Some(mut sleeper) = sleeper {
-            let _ = sleeper.wait();
+        wait_while_present(&hold);
+        if let Some(mut inheritor) = inheritor {
+            let _ = inheritor.wait();
         }
     }
 
     /// Our own tracked child, killed and reaped on drop if a test fails.
-    struct Helper(Child);
+    /// `hold` exists until `release` or drop; the helper (and any
+    /// inherited-slot child) block until it is gone.
+    struct Helper {
+        child: Child,
+        hold: PathBuf,
+    }
 
     impl Helper {
         fn spawn(state: &Path, mode: &str) -> Helper {
@@ -1299,40 +1329,52 @@ mod tests {
 
         fn spawn_with_capacity(state: &Path, mode: &str, capacity: u32) -> Helper {
             let ready = state.join(format!("ready-{mode}"));
+            let hold = state.join(format!("hold-{mode}"));
+            fs::write(&hold, b"").unwrap();
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "heavy_store::tests::heavy_helper_process"])
                 .env(HELPER_MODE, mode)
                 .env(HELPER_STATE, state)
                 .env(HELPER_READY, &ready)
+                .env(HELPER_HOLD, &hold)
                 .env(HELPER_CAPACITY, capacity.to_string())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            let helper = Helper(child);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !ready.exists() {
-                assert!(Instant::now() < deadline, "helper never became ready");
-                thread::sleep(Duration::from_millis(20));
-            }
+            let mut helper = Helper { child, hold };
+            until(
+                || {
+                    if let Some(status) = helper.child.try_wait().unwrap() {
+                        panic!("helper exited before ready with {status}");
+                    }
+                    ready.exists()
+                },
+                "helper never signalled ready (slot held or ticket queued)",
+            );
             fs::remove_file(&ready).unwrap();
             helper
         }
 
         fn pid(&self) -> u32 {
-            self.0.id()
+            self.child.id()
         }
 
-        fn kill(mut self) {
-            self.0.kill().unwrap();
-            self.0.wait().unwrap();
+        fn kill(&mut self) {
+            self.child.kill().unwrap();
+            self.child.wait().unwrap();
+        }
+
+        fn release(&self) {
+            let _ = fs::remove_file(&self.hold);
         }
     }
 
     impl Drop for Helper {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_file(&self.hold);
         }
     }
 
@@ -1345,7 +1387,7 @@ mod tests {
     #[test]
     fn a_killed_holder_process_frees_the_slot_without_releasing() {
         let dir = tempfile::tempdir().unwrap();
-        let helper = Helper::spawn(dir.path(), "hold");
+        let mut helper = Helper::spawn(dir.path(), "hold");
         let mut b = queue(dir.path(), "b");
         assert!(b.try_admit(1).unwrap().is_none());
         let pool = &snapshot(dir.path()).unwrap().pools[0];
@@ -1373,7 +1415,7 @@ mod tests {
     fn a_killed_waiter_process_ticket_is_reaped() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
-        let helper = Helper::spawn(dir.path(), "wait");
+        let mut helper = Helper::spawn(dir.path(), "wait");
         let mut c = queue(dir.path(), "c");
         let guard = a.try_admit(1).unwrap().unwrap();
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 2);
@@ -1391,26 +1433,21 @@ mod tests {
     #[test]
     fn a_child_that_inherited_the_slot_keeps_it_until_it_exits() {
         let dir = tempfile::tempdir().unwrap();
-        let helper = Helper::spawn(dir.path(), "hold-inherit");
+        let mut helper = Helper::spawn(dir.path(), "hold-inherit");
         let mut b = queue(dir.path(), "b");
         helper.kill();
-        // The wrapper is gone, but its `sleep 3` child still holds the slot.
+        // The wrapper is gone, but its child still holds the inherited slot
+        // until the test removes HOLD.
         assert!(
             b.try_admit(1).unwrap().is_none(),
             "admitted past a live child"
         );
         assert!(snapshot(dir.path()).unwrap().pools[0].orphaned);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if b.try_admit(1).unwrap().is_some() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "slot never freed after child exit"
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
+        helper.release();
+        until(
+            || b.try_admit(1).unwrap().is_some(),
+            "slot never freed after child exit",
+        );
     }
 
     #[test]
@@ -1577,7 +1614,7 @@ mod tests {
     #[test]
     fn a_killed_holder_frees_a_slot_under_capacity_two() {
         let dir = tempfile::tempdir().unwrap();
-        let helper = Helper::spawn_with_capacity(dir.path(), "hold", 2);
+        let mut helper = Helper::spawn_with_capacity(dir.path(), "hold", 2);
         let mut a = queue(dir.path(), "a");
         let _guard = a.try_admit(2).unwrap().expect("second slot");
         let mut b = queue(dir.path(), "b");
