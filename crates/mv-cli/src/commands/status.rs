@@ -1851,7 +1851,7 @@ mod tests {
     fn init_git_lane(lane_root: &Path, dirty: bool) {
         std::fs::create_dir_all(lane_root).unwrap();
         let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(lane_root)
                 .args(args)
@@ -2196,7 +2196,7 @@ mod tests {
                 }],
             );
             let lane_root = root.join(".multiverse/worktrees").join(id);
-            let porcelain = std::process::Command::new("git")
+            let porcelain = mv_state::worktrees::test_support::git()
                 .arg("--no-optional-locks")
                 .arg("-C")
                 .arg(&lane_root)

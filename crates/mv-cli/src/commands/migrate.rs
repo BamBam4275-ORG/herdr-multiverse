@@ -889,6 +889,14 @@ reviewer = ["codex-work", "grok"]
             tx.send(run(&args, &mut Vec::new()).map_err(|e| e.code()))
                 .unwrap();
         });
+        // Card `20261212-b-dd1ba7`: a positive signal that migrate opened
+        // the sidecar inside `acquire` (a migrate that skipped the lock
+        // never does, and this wait fails), then a short window for it to
+        // poll the flock.
+        mv_state::worktrees::test_support::wait_for_open_descriptors(
+            &dir.path().join("config.toml.lock"),
+            2,
+        );
         let premature = rx.recv_timeout(std::time::Duration::from_millis(150));
 
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -897,11 +905,10 @@ reviewer = ["codex-work", "grok"]
         drop(file);
         drop(lock);
 
-        let result = premature
-            .as_ref()
-            .ok()
-            .cloned()
-            .unwrap_or_else(|| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let result = premature.as_ref().ok().cloned().unwrap_or_else(|| {
+            rx.recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+                .unwrap()
+        });
         worker.join().unwrap();
         assert!(premature.is_err(), "migrate must wait for the config lock");
         assert_eq!(result, Ok(()));

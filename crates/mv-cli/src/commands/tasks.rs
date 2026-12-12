@@ -2614,7 +2614,7 @@ mod tests {
     /// confusing failure before landing on this helper.
     fn init_clean_lane(lane: &Path) -> std::path::PathBuf {
         std::fs::create_dir_all(lane).unwrap();
-        assert!(std::process::Command::new("git")
+        assert!(mv_state::worktrees::test_support::git()
             .current_dir(lane)
             .args(["init", "-q"])
             .status()
@@ -5381,7 +5381,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = mv_state::worktrees::test_support::git()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -5399,7 +5399,7 @@ mod tests {
         std::fs::write(root.join("README"), "seed\n").unwrap();
         git(&root, &["add", "README"]);
         git(&root, &["commit", "-q", "-m", "seed"]);
-        let base = std::process::Command::new("git")
+        let base = mv_state::worktrees::test_support::git()
             .current_dir(&root)
             .args(["rev-parse", "HEAD"])
             .output()

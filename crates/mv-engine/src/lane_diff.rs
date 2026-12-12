@@ -368,7 +368,7 @@ mod tests {
     use std::fs;
 
     fn git_ok(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = mv_state::worktrees::test_support::git()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -397,7 +397,7 @@ mod tests {
 
         fn record_base(&self, task: &str) {
             let sha = String::from_utf8(
-                Command::new("git")
+                mv_state::worktrees::test_support::git()
                     .arg("-C")
                     .arg(self.path())
                     .args(["rev-parse", "HEAD"])
@@ -426,7 +426,7 @@ mod tests {
 
         fn head(&self) -> String {
             String::from_utf8(
-                Command::new("git")
+                mv_state::worktrees::test_support::git()
                     .arg("-C")
                     .arg(self.path())
                     .args(["rev-parse", "HEAD"])
@@ -478,7 +478,7 @@ mod tests {
         repo.write_commit("src/auth/login.rs", "fn login() {}\n", "work");
         git_ok(repo.path(), &["checkout", "-q", "main"]);
         let merge_base = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["merge-base", "HEAD", &branch])
@@ -499,7 +499,7 @@ mod tests {
             "advance main past the fork point",
         );
         let expected_base = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["rev-parse", "--short", &merge_base])
@@ -531,7 +531,7 @@ mod tests {
         git_ok(repo.path(), &["checkout", "-q", "main"]);
 
         let expected_base = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["rev-parse", "--short", "HEAD"])
@@ -613,7 +613,7 @@ mod tests {
         // merged ref, not the subject search or the trailer fallback.
         repo.write_commit("src.rs", "fn login() {}\n", "work");
         let tip = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["rev-parse", "HEAD"])
@@ -691,7 +691,7 @@ mod tests {
             ],
         );
         let trailer_sha = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["rev-parse", "HEAD"])
@@ -767,7 +767,7 @@ mod tests {
         let task = "20261101-fixer-abcdef";
         repo.record_base(task);
         let expected_base = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["rev-parse", "--short", "HEAD"])
@@ -819,7 +819,7 @@ mod tests {
         assert!(diff.body_text.contains("+fn b() {}"));
         assert!(!diff.body_text.contains("+fn a() {}"));
         let expected_base = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["rev-parse", "--short", &commit_a])

@@ -517,7 +517,7 @@ mod tests {
         let config = dir.path().join("config.toml");
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
-        assert!(std::process::Command::new("git")
+        assert!(mv_state::worktrees::test_support::git()
             .args(["init", "-q"])
             .arg(&project)
             .status()
@@ -541,6 +541,13 @@ mod tests {
             tx.send(run(args.subcommand_matches("add").unwrap()).map_err(|e| e.code()))
                 .unwrap();
         });
+        // Card `20261212-b-dd1ba7`: a positive signal that add opened the
+        // sidecar inside `acquire` (an add that skipped the lock never does,
+        // and this wait fails), then a short window for it to poll the flock.
+        mv_state::worktrees::test_support::wait_for_open_descriptors(
+            &dir.path().join("config.toml.lock"),
+            2,
+        );
         let premature = rx.recv_timeout(std::time::Duration::from_millis(150));
         std::fs::write(
             &config,
@@ -551,11 +558,10 @@ mod tests {
         )
         .unwrap();
         drop(lock);
-        let result = premature
-            .as_ref()
-            .ok()
-            .cloned()
-            .unwrap_or_else(|| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let result = premature.as_ref().ok().cloned().unwrap_or_else(|| {
+            rx.recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+                .unwrap()
+        });
         worker.join().unwrap();
         assert!(premature.is_err(), "add must wait for the config sidecar");
         assert_eq!(

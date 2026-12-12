@@ -1412,7 +1412,7 @@ mod tests {
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let git = |args: &[&str]| {
-                let status = Command::new("git")
+                let status = mv_state::worktrees::test_support::git()
                     .current_dir(&dir)
                     .args(args)
                     .status()
@@ -1685,7 +1685,7 @@ mod tests {
         std::fs::write(task_dir.join("result.md"), "findings\n").unwrap();
         std::fs::write(lane.path.join("change.txt"), "lane work\n").unwrap();
         for args in [["add", "change.txt"].as_slice(), &["commit", "-m", "work"]] {
-            assert!(Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .current_dir(&lane.path)
                 .args(args)
                 .status()
@@ -1706,7 +1706,7 @@ mod tests {
         let task = "20261101-fixer-abcdef";
         done_lane(&worktrees, task);
         let before = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -1747,7 +1747,7 @@ mod tests {
         );
 
         let after = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -1792,7 +1792,7 @@ mod tests {
         assert!(run(sub).is_ok());
 
         let sha = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -1801,7 +1801,7 @@ mod tests {
         )
         .unwrap();
         let message = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["log", "-1", "--format=%B"])
                 .output()
@@ -1843,7 +1843,7 @@ mod tests {
 
     fn head_message(repo: &TempRepo) -> String {
         String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["log", "-1", "--format=%B"])
                 .output()
@@ -1857,7 +1857,7 @@ mod tests {
 
     fn git_stdout(repo: &TempRepo, args: &[&str]) -> String {
         String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(args)
                 .output()
@@ -1906,7 +1906,7 @@ mod tests {
     fn cli_merge_uses_the_repos_own_identity() {
         let _cwd = CwdProbeOverride::none();
         let repo = TempRepo::new();
-        assert!(Command::new("git")
+        assert!(mv_state::worktrees::test_support::git()
             .current_dir(&repo.0)
             .args(["config", "user.email", "ci@example.invalid"])
             .status()
@@ -1970,7 +1970,7 @@ mod tests {
             ["add", "main.txt"].as_slice(),
             &["commit", "-q", "-m", "trunk moved"],
         ] {
-            assert!(Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(args)
                 .status()
@@ -2080,7 +2080,7 @@ mod tests {
             ["add", ".gitignore"].as_slice(),
             &["commit", "-q", "-m", "ignore gen"],
         ] {
-            assert!(Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(args)
                 .status()
@@ -2119,7 +2119,7 @@ mod tests {
             ["add", ".gitignore"].as_slice(),
             &["commit", "-q", "-m", "ignore egg-info"],
         ] {
-            assert!(Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(args)
                 .status()
@@ -2184,7 +2184,7 @@ mod tests {
         let task = "20261101-fixer-abcdef";
         done_lane(&worktrees, task);
         let before = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -2224,7 +2224,7 @@ mod tests {
         assert!(message.contains("install"), "{message}");
 
         let after = String::from_utf8(
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -2249,7 +2249,7 @@ mod tests {
         done_lane(&worktrees, task);
 
         let git = |args: &[&str]| {
-            Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .current_dir(&repo.0)
                 .args(args)
                 .status()
@@ -2700,7 +2700,7 @@ mod tests {
         // reaching the live-process check this test is about. Merging the
         // lane's branch first makes the live process cwd the only
         // remaining reason to keep it.
-        assert!(Command::new("git")
+        assert!(mv_state::worktrees::test_support::git()
             .current_dir(&repo.0)
             .args(["merge", "--ff-only", &format!("multiverse/{task}")])
             .status()

@@ -2067,7 +2067,10 @@ usage_file = "/legacy.json"
     #[test]
     fn usage_provider_timeout_keeps_old_value_and_observed_at() {
         let dir = tempfile::tempdir().unwrap();
-        let script = capacity_script(dir.path(), "exec sleep 2");
+        // Card `20261212-b-dd1ba7`: the child would run 5s on its own, so
+        // the 4s bound below still proves the 50ms timeout killed it, with
+        // room for a loaded host.
+        let script = capacity_script(dir.path(), "exec sleep 5");
         let mut account = capacity_account();
         let mut provider = capacity_provider(&script);
         provider.kind = mv_config::load::UsageKind::Command;
@@ -2094,7 +2097,7 @@ usage_file = "/legacy.json"
             refresh_usage_provider(&account, dir.path(), now).unwrap(),
             UsageRefresh::Failed(UsageProviderError::Timeout)
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(4));
         let stored = mv_state::gauge::load(dir.path())[&account.pool].clone();
         assert_eq!(stored.observed_at, old.observed_at);
         assert_eq!(stored.percent_left, old.percent_left);
@@ -2339,57 +2342,71 @@ scale = "percent"
 
     #[test]
     fn usage_provider_http_timeout_kills_child_and_preserves_observation() {
-        let dir = tempfile::tempdir().unwrap();
-        let curl = fake_capacity_curl(dir.path(), "echo $$ > pid; exec sleep 10");
-        let mut provider = http_capacity_provider(dir.path());
-        provider.timeout_ms = 1000;
-        let mut account = capacity_account();
-        account.usage = Some(provider);
-        let now = time::macros::datetime!(2026-12-06 00:00 UTC);
-        let old = mv_state::gauge::GaugeEntry {
-            percent_left: Some(61.0),
-            percent_left_secondary: Some(12.0),
-            observed_at: Some(mv_core::time::format_seconds_utc(
-                now - time::Duration::hours(1),
-            )),
-            ..Default::default()
-        };
-        mv_state::gauge::save(
-            dir.path(),
-            &std::collections::BTreeMap::from([(account.pool.clone(), old.clone())]),
-        )
-        .unwrap();
-        let started = Instant::now();
-        assert_eq!(
-            refresh_http_capacity(&account, dir.path(), now, &curl),
-            UsageRefresh::Failed(UsageProviderError::Timeout)
-        );
-        assert!(started.elapsed() < Duration::from_secs(3));
-        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
-        assert!(
-            !Command::new("ps")
-                .args(["-p", pid.trim()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success(),
-            "timed-out curl still running"
-        );
-        let stored = mv_state::gauge::load(dir.path())[&account.pool].clone();
-        assert_eq!(stored.percent_left, old.percent_left);
-        assert_eq!(stored.percent_left_secondary, old.percent_left_secondary);
-        assert_eq!(stored.observed_at, old.observed_at);
-        assert_eq!(stored.extra["last_error"], "timeout");
-        assert_eq!(
-            refresh_http_capacity(
-                &account,
+        // Each attempt owns fresh state so provider throttling cannot skip
+        // a retry. All budgets remain shorter than the child's ten-second sleep.
+        for timeout_ms in [1000, 2000, 4000, 8000] {
+            let dir = tempfile::tempdir().unwrap();
+            let curl = fake_capacity_curl(dir.path(), "echo $$ > pid; exec sleep 10");
+            let mut provider = http_capacity_provider(dir.path());
+            provider.timeout_ms = timeout_ms;
+            let mut account = capacity_account();
+            account.usage = Some(provider);
+            let now = time::macros::datetime!(2026-12-06 00:00 UTC);
+            let old = mv_state::gauge::GaugeEntry {
+                percent_left: Some(61.0),
+                percent_left_secondary: Some(12.0),
+                observed_at: Some(mv_core::time::format_seconds_utc(
+                    now - time::Duration::hours(1),
+                )),
+                ..Default::default()
+            };
+            mv_state::gauge::save(
                 dir.path(),
-                now + time::Duration::seconds(1),
-                &curl
-            ),
-            UsageRefresh::Throttled
-        );
+                &std::collections::BTreeMap::from([(account.pool.clone(), old.clone())]),
+            )
+            .unwrap();
+            let started = Instant::now();
+            assert_eq!(
+                refresh_http_capacity(&account, dir.path(), now, &curl),
+                UsageRefresh::Failed(UsageProviderError::Timeout)
+            );
+            let elapsed = started.elapsed();
+            // A killed child that never ran cannot prove the kill path. Retry
+            // only that unmet precondition, with a doubled scheduling budget.
+            let Some(pid) = std::fs::read_to_string(dir.path().join("pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+            else {
+                continue;
+            };
+            assert!(elapsed < Duration::from_secs(9), "timeout took {elapsed:?}");
+            let output = Command::new("ps")
+                .args(["-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "timed-out curl still running: stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stored = mv_state::gauge::load(dir.path())[&account.pool].clone();
+            assert_eq!(stored.percent_left, old.percent_left);
+            assert_eq!(stored.percent_left_secondary, old.percent_left_secondary);
+            assert_eq!(stored.observed_at, old.observed_at);
+            assert_eq!(stored.extra["last_error"], "timeout");
+            assert_eq!(
+                refresh_http_capacity(
+                    &account,
+                    dir.path(),
+                    now + time::Duration::seconds(1),
+                    &curl
+                ),
+                UsageRefresh::Throttled
+            );
+            return;
+        }
+        panic!("fake curl never recorded its pid, even with an eight-second budget");
     }
 
     #[test]
@@ -3224,7 +3241,9 @@ scale = "percent"
         .unwrap();
         std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = run_grok_usage_command(&ok_script, None, None, Duration::from_secs(2)).unwrap();
+        // Card `20261212-b-dd1ba7`: the success path is not about timing,
+        // so give it a timeout no loaded host reaches.
+        let out = run_grok_usage_command(&ok_script, None, None, Duration::from_secs(30)).unwrap();
         assert!(out.contains("77"), "{out}");
 
         let slow_script = dir.path().join("fake-grok-slow");
@@ -3234,7 +3253,9 @@ scale = "percent"
         let start = Instant::now();
         let timed_out = run_grok_usage_command(&slow_script, None, None, Duration::from_millis(80));
         assert_eq!(timed_out, None);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // Just under the child's own 10s: only a kill at the 80ms timeout
+        // returns this early, however loaded the host.
+        assert!(start.elapsed() < Duration::from_secs(9));
     }
 
     #[test]
@@ -3349,13 +3370,15 @@ scale = "percent"
     fn usage_provider_fetch_does_not_block_concurrent_gauge_writer() {
         let dir = tempfile::tempdir().unwrap();
         let started_marker = dir.path().join("provider-started");
+        let release_marker = dir.path().join("provider-release");
         let payload_path = dir.path().join("capacity.json");
         std::fs::write(&payload_path, capacity_fixture().to_string()).unwrap();
         let script = capacity_script(
             dir.path(),
             &format!(
-                "touch '{}'\nsleep 1.5\ncat '{}'",
+                "touch '{}'\nn=0; while [ ! -f '{}' ]; do n=$((n+1)); [ \"$n\" -lt 30000 ] || exit 98; sleep 0.02; done\ncat '{}'",
                 started_marker.display(),
+                release_marker.display(),
                 payload_path.display()
             ),
         );
@@ -3363,17 +3386,24 @@ scale = "percent"
         provider.kind = mv_config::load::UsageKind::Command;
         provider.path = None;
         provider.argv = vec![script.to_str().unwrap().into()];
-        provider.timeout_ms = 5000;
+        provider.timeout_ms = 600_000;
         let mut account = capacity_account();
         account.usage = Some(provider);
         let now = time::macros::datetime!(2026-12-06 00:00 UTC);
 
+        struct ReleaseFile(PathBuf);
+        impl Drop for ReleaseFile {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "");
+            }
+        }
+        let release = ReleaseFile(release_marker);
         let state_dir = dir.path().to_path_buf();
         let refresh_account = account.clone();
         let handle =
             std::thread::spawn(move || refresh_usage_provider(&refresh_account, &state_dir, now));
 
-        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let wait_deadline = Instant::now() + Duration::from_secs(30);
         while !started_marker.exists() {
             assert!(
                 Instant::now() < wait_deadline,
@@ -3382,23 +3412,29 @@ scale = "percent"
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        let writer_start = Instant::now();
-        mv_state::gauge::with_locked(dir.path(), |gauges| {
-            gauges.insert(
-                "other:pool".to_owned(),
-                mv_state::gauge::GaugeEntry {
-                    vendor: Some("other".to_owned()),
-                    percent_left: Some(88.0),
-                    ..Default::default()
-                },
-            );
-        })
-        .unwrap();
-        let writer_elapsed = writer_start.elapsed();
-        assert!(
-            writer_elapsed < Duration::from_secs(1),
-            "concurrent gauge writer waited {writer_elapsed:?} for slow provider"
-        );
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let writer_state = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            let result = mv_state::gauge::with_locked(&writer_state, |gauges| {
+                gauges.insert(
+                    "other:pool".to_owned(),
+                    mv_state::gauge::GaugeEntry {
+                        vendor: Some("other".to_owned()),
+                        percent_left: Some(88.0),
+                        ..Default::default()
+                    },
+                );
+            });
+            written_tx.send(result).unwrap();
+        });
+        let written = written_rx.recv_timeout(Duration::from_secs(30));
+        let still_parked = !handle.is_finished();
+        drop(release);
+        assert!(still_parked, "provider exited before its release");
+        written
+            .expect("gauge writer blocked while provider was parked")
+            .unwrap();
+        writer.join().unwrap();
 
         assert_eq!(handle.join().unwrap().unwrap(), UsageRefresh::Updated);
         let gauges = mv_state::gauge::load(dir.path());

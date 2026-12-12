@@ -1632,6 +1632,11 @@ pub fn shared_build_root(project_root: &Path) -> Option<PathBuf> {
     resolve_build_dir_prefix(prefix, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILD_DIR_SCAN_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// Bounds a whole scan over every candidate hash dir under a shared build
 /// root by wall-clock time alone — a whole-run safety net, never what
 /// decides any one hash dir (see `PerDirFileBudget` for that). Scaled by
@@ -1663,6 +1668,15 @@ struct BuildDirScanBudget {
 }
 
 impl BuildDirScanBudget {
+    // Tests can advance scan time on a counted event instead of sleeping.
+    fn now() -> Instant {
+        #[cfg(test)]
+        if let Some(now) = BUILD_DIR_SCAN_CLOCK.with(std::cell::Cell::get) {
+            return now;
+        }
+        Instant::now()
+    }
+
     /// Per hash dir the scan must get through, on top of the floor below.
     /// Generous relative to how long reading at most
     /// `PerDirFileBudget::FILE_BUDGET` (500) small text files actually
@@ -1684,7 +1698,7 @@ impl BuildDirScanBudget {
     fn for_candidates(candidate_count: usize) -> Self {
         let scaled = Self::TIME_PER_HASH_DIR.saturating_mul(candidate_count.max(1) as u32);
         Self {
-            deadline: Instant::now() + scaled.max(Self::MIN_TIME_BUDGET),
+            deadline: Self::now() + scaled.max(Self::MIN_TIME_BUDGET),
         }
     }
 
@@ -1697,13 +1711,13 @@ impl BuildDirScanBudget {
     /// them.
     fn for_complete_reads(dir_count: usize) -> Self {
         Self {
-            deadline: Instant::now()
+            deadline: Self::now()
                 + Self::COMPLETE_READ_TIME_PER_DIR.saturating_mul(dir_count.max(1) as u32),
         }
     }
 
     fn exhausted(&self) -> bool {
-        Instant::now() >= self.deadline
+        Self::now() >= self.deadline
     }
 
     /// Runs `work` without charging its time to this budget: the deadline
@@ -1715,9 +1729,9 @@ impl BuildDirScanBudget {
     /// had listed them all. This deadline bounds the scan, not the
     /// reclaim.
     fn paused<T>(&mut self, work: impl FnOnce() -> T) -> T {
-        let started = Instant::now();
+        let started = Self::now();
         let result = work();
-        self.deadline += started.elapsed();
+        self.deadline += Self::now().duration_since(started);
         result
     }
 
@@ -1728,7 +1742,7 @@ impl BuildDirScanBudget {
     /// floor is still cut short (`OrphanVerdict::cut_short`); the next
     /// candidate gets its own floor in turn.
     fn ensure_dir_slice(&mut self) {
-        let floor = Instant::now() + Self::TIME_PER_HASH_DIR.max(Self::MIN_TIME_BUDGET);
+        let floor = Self::now() + Self::TIME_PER_HASH_DIR.max(Self::MIN_TIME_BUDGET);
         if self.deadline < floor {
             self.deadline = floor;
         }
@@ -7081,6 +7095,83 @@ fn process_command(pid: u32) -> String {
     }
 }
 
+/// Card `20261212-b-dd1ba7`: test-only fixtures shared by this crate's,
+/// `mv-engine`'s and `mv-cli`'s unit tests. Like
+/// [`CWD_PROBE_OVERRIDE_ENV`]
+/// it compiles only under `cfg(test)` or the `test-support` feature, so a
+/// release build never contains it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// A `git` command for a test fixture, isolated from the host's own
+    /// git config (no system or global file) so a host hook, signing key
+    /// or maintenance schedule never reaches it, with auto gc and auto
+    /// maintenance off so no detached maintenance process outlives the
+    /// command and races a fixture's `remove_dir_all`, and with a fixed
+    /// identity so a commit never depends on the host's `user.name`.
+    /// Command-line config reaches any git child process too. Add `-C`,
+    /// the subcommand and its arguments as usual.
+    pub fn git() -> Command {
+        let mut command = Command::new("git");
+        for setting in [
+            "user.name=Multiverse Test",
+            "user.email=test@example.invalid",
+            "commit.gpgsign=false",
+            "maintenance.auto=false",
+            "gc.auto=0",
+        ] {
+            command.args(["-c", setting]);
+        }
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        command
+    }
+
+    /// How many descriptors this process holds open on the file at `path`,
+    /// matched by inode through `/dev/fd` (macOS reports its own device
+    /// number there, so only the inode is compared). A missing file or an
+    /// unreadable `/dev/fd` counts as none.
+    pub fn open_descriptors(path: &Path) -> usize {
+        let Ok(target) = std::fs::metadata(path) else {
+            return 0;
+        };
+        let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+            return 0;
+        };
+        entries
+            .filter_map(|entry| std::fs::metadata(entry.ok()?.path()).ok())
+            .filter(|open| open.is_file() && open.ino() == target.ino())
+            .count()
+    }
+
+    /// Waits until this process holds at least `count` descriptors on the
+    /// lock file at `path`: a positive signal that a waiter on another
+    /// thread has opened it inside `mv_core::lock::acquire`, the step just
+    /// before it polls the held `flock`. A waiter that never takes the
+    /// lock never opens the file, so this fails after 30s instead of a
+    /// short sleep passing whether or not the waiter was blocked.
+    pub fn wait_for_open_descriptors(path: &Path, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let open = open_descriptors(path);
+            if open >= count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {count} open descriptors on {} (have {open})",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -7097,20 +7188,41 @@ pub(crate) mod tests {
                 std::env::temp_dir().join(format!("mv-lanes-{}-{}", std::process::id(), nonce()));
             fs::create_dir(&path).unwrap();
             let repo = Self(fs::canonicalize(path).unwrap());
-            git(&repo.0, &["init", "-b", branch], None).unwrap();
-            git(&repo.0, &["config", "user.name", "Lane Test"], None).unwrap();
-            git(
-                &repo.0,
-                &["config", "user.email", "lane@example.invalid"],
-                None,
-            )
-            .unwrap();
-            git(&repo.0, &["config", "commit.gpgsign", "false"], None).unwrap();
+            repo.fixture_git(&["init", "-b", branch]);
+            // Card `20261212-b-dd1ba7`: repo-local, so the production git
+            // calls under test (lane worktrees, merges, reflog rewrites)
+            // never start a detached auto gc or maintenance that could race
+            // Drop's `remove_dir_all` or prune a vanished lane's metadata.
+            for (key, value) in [
+                ("user.name", "Lane Test"),
+                ("user.email", "lane@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("gc.auto", "0"),
+                ("maintenance.auto", "false"),
+                ("gc.worktreePruneExpire", "never"),
+            ] {
+                repo.fixture_git(&["config", key, value]);
+            }
             fs::write(repo.0.join(".gitignore"), ".multiverse/\nignored/\n").unwrap();
             fs::write(repo.0.join("README.md"), "initial\n").unwrap();
-            git(&repo.0, &["add", "."], None).unwrap();
-            git(&repo.0, &["commit", "-m", "initial"], None).unwrap();
+            repo.fixture_git(&["add", "."]);
+            repo.fixture_git(&["commit", "-m", "initial"]);
             repo
+        }
+        /// The fixture's own git, isolated from the host's config by
+        /// [`test_support::git`].
+        fn fixture_git(&self, args: &[&str]) {
+            let output = test_support::git()
+                .arg("-C")
+                .arg(&self.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         fn store(&self) -> Worktrees {
             Worktrees::new(&self.0).unwrap()
@@ -10416,8 +10528,9 @@ pub(crate) mod tests {
     /// nothing about the second. The sweep measured and deleted each dir
     /// on its own scan deadline, so one multi-GB delete used it up and the
     /// next candidate was dropped without a line. A `free` that takes
-    /// longer than the whole deadline stands in for that delete here: one
-    /// real run must still free both, and agree with its own dry run.
+    /// longer than the whole deadline is simulated by advancing a test
+    /// clock on each delete: one real run must still free both, and
+    /// agree with its own dry run.
     #[test]
     fn prune_orphaned_build_dirs_frees_every_orphan_its_dry_run_lists_despite_a_slow_delete() {
         let repo = TempRepo::new();
@@ -10443,23 +10556,57 @@ pub(crate) mod tests {
             },
         ];
 
+        struct ScanClock;
+        impl Drop for ScanClock {
+            fn drop(&mut self) {
+                BUILD_DIR_SCAN_CLOCK.with(|clock| clock.set(None));
+            }
+        }
+        let _clock = ScanClock;
+        BUILD_DIR_SCAN_CLOCK.with(|clock| clock.set(Some(Instant::now())));
         let deadline: fn(usize) -> BuildDirScanBudget = |_| BuildDirScanBudget {
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: BuildDirScanBudget::now() + Duration::from_secs(60),
         };
+        let deletes = std::cell::Cell::new(0);
         let mut slow_free = |root: &Path, dir: PathBuf, dry_run: bool| {
             let outcome = free_orphaned_build_dir(root, dir, dry_run);
             if !dry_run {
-                std::thread::sleep(Duration::from_millis(1200));
+                deletes.set(deletes.get() + 1);
+                BUILD_DIR_SCAN_CLOCK.with(|clock| {
+                    clock.set(Some(clock.get().unwrap() + Duration::from_secs(120)));
+                });
             }
             outcome
         };
+        let mut after_candidate = |budget: &mut BuildDirScanBudget| {
+            // The per-candidate floor could hide an unpaused delete. Check
+            // that the full scan allowance survived, not just its floor.
+            assert_eq!(
+                budget.deadline,
+                BuildDirScanBudget::now() + Duration::from_secs(60)
+            );
+        };
         let preview = store
-            .prune_orphaned_build_dirs_within(true, &[], deadline, &mut slow_free, &mut |_| {})
+            .prune_orphaned_build_dirs_within(
+                true,
+                &[],
+                deadline,
+                &mut slow_free,
+                &mut after_candidate,
+            )
             .unwrap();
         assert_eq!(preview, expected, "the dry run lists both orphans");
+        assert_eq!(deletes.get(), 0);
         let real = store
-            .prune_orphaned_build_dirs_within(false, &[], deadline, &mut slow_free, &mut |_| {})
+            .prune_orphaned_build_dirs_within(
+                false,
+                &[],
+                deadline,
+                &mut slow_free,
+                &mut after_candidate,
+            )
             .unwrap();
+        assert_eq!(deletes.get(), 2);
         assert_eq!(real, preview, "one real run frees what its dry run listed");
         assert!(!first.exists() && !second.exists());
     }
@@ -11086,8 +11233,10 @@ pub(crate) mod tests {
         let error = lsof_lane_cwds(Path::new(LANE), OWN, &mut probe)
             .unwrap_err()
             .to_string();
+        // Card `20261212-b-dd1ba7`: just under the child's own 5s, so only a
+        // kill at the injected deadline returns this early on a loaded host.
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(4),
             "hung lsof waited {:?}",
             started.elapsed()
         );
@@ -11250,8 +11399,10 @@ pub(crate) mod tests {
         let started = Instant::now();
         match run_with_deadline(&mut command, Duration::from_millis(30)).unwrap() {
             DeadlineRun::TimedOut { pid } => {
+                // Card `20261212-b-dd1ba7`: just under `sleep 5`'s own
+                // runtime, so only the deadline kill returns this early.
                 assert!(
-                    started.elapsed() < Duration::from_secs(2),
+                    started.elapsed() < Duration::from_secs(4),
                     "deadline waited {:?}",
                     started.elapsed()
                 );
@@ -15227,6 +15378,7 @@ pub(crate) mod tests {
         let (second_acquired_tx, second_acquired_rx) = mpsc::channel();
 
         let first = lock(&root).unwrap();
+        let held_descriptors = test_support::open_descriptors(&lock_path);
         let prev = active.fetch_add(1, Ordering::SeqCst);
         assert_eq!(prev, 0);
         max_active.fetch_max(1, Ordering::SeqCst);
@@ -15252,9 +15404,13 @@ pub(crate) mod tests {
         });
 
         second_starting_rx.recv().unwrap();
-        // Wait past multiple lock poll intervals (50ms each) to ensure the
-        // second acquirer is genuinely contending on the flock and has not
-        // clobbered the live holder's diagnostic pid.
+        // Card `20261212-b-dd1ba7`: a positive signal, not a sleep. Each
+        // acquirer opens the lock file twice (its pid file, then the
+        // flock), so the second has reached the flock poll once both of its
+        // descriptors are open; one that skipped the lock never opens the
+        // second and this wait fails. Then wait out a few 50ms polls so the
+        // pid check below sees any clobber.
+        test_support::wait_for_open_descriptors(&lock_path, held_descriptors + 2);
         thread::sleep(Duration::from_millis(180));
         assert!(
             matches!(
@@ -15273,7 +15429,7 @@ pub(crate) mod tests {
         drop(first);
 
         second_acquired_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
             .expect("second acquirer should acquire lock once first releases");
         handle.join().unwrap();
 

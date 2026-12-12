@@ -229,6 +229,8 @@ where
         if !matches!(result, Err(LogError::LockTimeout(_))) {
             return result;
         }
+        #[cfg(test)]
+        run_lock_retry_hook();
         result = f();
     }
     result
@@ -837,6 +839,38 @@ pub(crate) fn with_test_lock_timeout<T>(timeout: Duration, f: impl FnOnce() -> T
     }
     let previous = TEST_LOCK_TIMEOUT.with(|slot| slot.replace(Some(timeout)));
     let _restore = Restore(previous);
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCK_RETRY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_lock_retry_hook() {
+    let hook = LOCK_RETRY_HOOK.with(std::cell::RefCell::take);
+    if let Some(mut hook) = hook {
+        hook();
+        LOCK_RETRY_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+}
+
+/// Run `f` with `hook` called on this thread each time [`with_lock_retry`]
+/// is about to retry after a `LockTimeout`, so a test can release a held
+/// lock exactly when the first attempt has timed out instead of guessing
+/// with a sleep.
+#[cfg(test)]
+pub(crate) fn with_lock_retry_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCK_RETRY_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    LOCK_RETRY_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let _restore = Restore;
     f()
 }
 

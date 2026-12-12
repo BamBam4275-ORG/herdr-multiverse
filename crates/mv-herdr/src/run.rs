@@ -221,6 +221,35 @@ fn is_transient_spawn_error(error: &std::io::Error) -> bool {
         || error.kind() == std::io::ErrorKind::Interrupted
 }
 
+/// Files registered by [`hold_open_until_spawn_retry`], keyed by the
+/// binary string a spawn reports.
+#[cfg(any(test, feature = "test-support"))]
+static HELD_UNTIL_SPAWN_RETRY: std::sync::Mutex<Vec<(String, std::fs::File)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test-only: keep `file` (normally `binary` itself, opened for writing
+/// so Linux `execve` reports `ExecutableFileBusy`) open until a spawn of
+/// `binary` first fails with a retryable error, then close it before the
+/// retry delay. A timer thread that closes the file instead must run
+/// within the retry budget, which a loaded host does not guarantee.
+/// Entries are keyed by `binary`, so concurrent tests using distinct
+/// paths never release each other's files.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hold_open_until_spawn_retry(binary: &str, file: std::fs::File) {
+    HELD_UNTIL_SPAWN_RETRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((binary.to_string(), file));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn release_held_until_spawn_retry(binary: &str) {
+    HELD_UNTIL_SPAWN_RETRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(held, _)| held != binary);
+}
+
 /// Spawn via `spawn`, retrying a bounded number of times on
 /// `ExecutableFileBusy` (Linux ETXTBSY, see below) or a transient
 /// resource shortage ([`is_transient_spawn_error`]), and classifying
@@ -261,6 +290,8 @@ fn spawn_with_retry(
         let retryable = source.kind() == std::io::ErrorKind::ExecutableFileBusy
             || is_transient_spawn_error(&source);
         if retryable && attempt < SPAWN_RETRIES {
+            #[cfg(any(test, feature = "test-support"))]
+            release_held_until_spawn_retry(binary);
             thread::sleep(SPAWN_RETRY_DELAY);
             continue;
         }
@@ -1055,22 +1086,23 @@ mod tests {
     /// error at all) on the non-Linux hosts this workspace develops on,
     /// which is why CI's `rust:*` Linux container is what actually
     /// exercises `spawn_with_retry`'s retry arm.
+    ///
+    /// The write fd closes on the first retryable spawn error
+    /// ([`hold_open_until_spawn_retry`]), not after a timer: the first
+    /// attempt always sees the busy binary, and only a retry can succeed.
     #[test]
     #[cfg(target_os = "linux")]
     fn run_retries_past_a_transient_executable_file_busy_and_still_succeeds() {
         let script = fake_herdr_script("printf 'ok\\n'");
+        let binary = script.to_string_lossy().into_owned();
         let held_open = std::fs::OpenOptions::new()
             .write(true)
             .open(&script)
             .unwrap();
-        let closer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(30));
-            drop(held_open);
-        });
+        hold_open_until_spawn_retry(&binary, held_open);
 
-        let command = HerdrCommand::new(vec![script.to_string_lossy().into_owned()]);
+        let command = HerdrCommand::new(vec![binary]);
         let result = run(&command, None);
-        closer.join().unwrap();
         std::fs::remove_file(&script).ok();
 
         let result = result.unwrap();
@@ -1225,7 +1257,11 @@ mod tests {
             )
         });
 
-        for _ in 0..40 {
+        // Card `20261212-b-dd1ba7`: up to 30s for a loaded host to finish
+        // the kill (the grandchild's own `sleep 60` still outlasts it, so a
+        // missed kill fails), checking for a zombie on every poll.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));
             let parent_state = process_state(parent);
             let child_state = process_state(grandchild);

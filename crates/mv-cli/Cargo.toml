@@ -33,7 +33,9 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-mv-herdr = { workspace = true }
+# The ExecutableFileBusy tests close a held-open fake binary through
+# mv_herdr::run::hold_open_until_spawn_retry rather than a timer thread.
+mv-herdr = { workspace = true, features = ["test-support"] }
 # Card 20261124-b-831813: the test binary honours MULTIVERSE_TEST_CWD_PROBE
 # (tests/support sets it), so no integration test runs the host lsof probe.
 mv-state = { workspace = true, features = ["test-support"] }

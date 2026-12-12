@@ -1060,50 +1060,58 @@ enum Placement {
 /// Where to put the next pane: always a split in the origin's own tab,
 /// never a new tab (card `20261212-b-f5b6ea`).
 ///
-/// The worker columns are the panes right of the origin, grouped by left
-/// edge. Walking them from the **rightmost** back toward the origin, the
-/// first column whose tallest pane can be halved without either half
-/// dropping below `MIN_PANE_ROWS` gets a down split of that pane —
-/// the tallest rather than the most recently created, since splitting the
-/// smallest pane in a column over and over is exactly what squashed a live
-/// builder to 4 rows (card `20261108-b-35a7f8`). When no column has such a
-/// pane, a new column is added on the right: a width split of the
-/// rightmost column's tallest pane, whatever its width (`crowding_warning`
-/// reports a split under `MIN_PANE_COLS`). Equally tall panes resolve to
-/// the lowest one, so the choice never depends on the order Herdr lists
-/// panes in. With no worker column yet, the first right-hand split is a
-/// width split of the origin itself, so no pane's row count is ever at
-/// risk.
+/// Herdr lays a tab out as a binary split tree: a split divides one pane
+/// in two and nothing else. A `"right"` split never makes a full-height
+/// column, only two panes side by side in the split pane's own row band,
+/// and a `"down"` split only stacks two panes in its own column band. So
+/// the target is chosen across every worker pane — every pane right of
+/// the origin — never by column (card `20261212-b-051b18`): picking "the
+/// rightmost column" kept choosing the pane the last right split made,
+/// crowding every later worker into that one row while the other rows
+/// kept their full width.
+///
+/// While any worker pane can be halved without either half dropping
+/// below `MIN_PANE_ROWS`, the one with the largest area gets a down split
+/// — never the smallest or most recently created pane, which is exactly
+/// what squashed a live builder to 4 rows (card `20261108-b-35a7f8`).
+/// Equal areas resolve to the tallest, then the rightmost, then the lowest
+/// pane. Otherwise the widest worker pane gets a right split, whatever
+/// its width (`crowding_warning` reports a split under `MIN_PANE_COLS`);
+/// equal widths resolve to the largest area, then the rightmost, then the
+/// lowest pane. Each order is total over distinct panes, so the choice
+/// never depends on the order Herdr lists panes in. With no worker pane
+/// yet, the first split is a width split of the origin itself, so no
+/// pane's row count is ever at risk.
 fn placement(current: &str, layout: &[Rectangle]) -> Placement {
     let Some(origin) = layout.iter().find(|r| r.pane == current) else {
         return Placement::Split(None, "right");
     };
-    let workers: Vec<&Rectangle> = layout
+    let workers = layout
         .iter()
-        .filter(|r| r.x >= origin.x + origin.width - 1.0)
-        .collect();
-    let mut columns: Vec<f64> = Vec::new();
-    for pane in &workers {
-        if !columns.iter().any(|x| (x - pane.x).abs() <= 1.0) {
-            columns.push(pane.x);
-        }
-    }
-    columns.sort_by(|a, b| b.total_cmp(a));
-    let tallest = |column: f64| {
-        workers
-            .iter()
-            .filter(|r| (r.x - column).abs() <= 1.0)
-            .max_by(|a, b| a.height.total_cmp(&b.height).then(a.y.total_cmp(&b.y)))
-    };
-    if let Some(roomy) = columns
-        .iter()
-        .filter_map(|&column| tallest(column))
-        .find(|pane| pane.height >= 2.0 * MIN_PANE_ROWS)
+        .filter(|r| r.x >= origin.x + origin.width - 1.0);
+    let area = |r: &&Rectangle| r.width * r.height;
+    if let Some(roomiest) = workers
+        .clone()
+        .filter(|r| r.height >= 2.0 * MIN_PANE_ROWS)
+        .max_by(|a, b| {
+            area(a)
+                .total_cmp(&area(b))
+                .then(a.height.total_cmp(&b.height))
+                .then(a.x.total_cmp(&b.x))
+                .then(a.y.total_cmp(&b.y))
+        })
     {
-        return Placement::Split(Some(roomy.pane.clone()), "down");
+        return Placement::Split(Some(roomiest.pane.clone()), "down");
     }
-    match columns.first().and_then(|&column| tallest(column)) {
-        Some(rightmost) => Placement::Split(Some(rightmost.pane.clone()), "right"),
+    let widest = workers.max_by(|a, b| {
+        a.width
+            .total_cmp(&b.width)
+            .then(area(a).total_cmp(&area(b)))
+            .then(a.x.total_cmp(&b.x))
+            .then(a.y.total_cmp(&b.y))
+    });
+    match widest {
+        Some(widest) => Placement::Split(Some(widest.pane.clone()), "right"),
         None => Placement::Split(Some(current.into()), "right"),
     }
 }
@@ -1251,11 +1259,12 @@ fn worker_row(layout: &[Rectangle], origin: &str, anchor: &str) -> Option<Vec<Re
 
 /// Evens out the widths of the worker columns right of `origin`, measured
 /// across the row `anchor` (the pane just split off) sits in — card
-/// `20261212-b-f5b6ea`'s re-balance after every split, alongside
-/// `equalize`'s row heights within a column. `origin`'s own width is never
-/// touched: the row starts at the first worker column's left edge, and
-/// only dividers between worker panes move. Same bounded, fail-open loop
-/// as `equalize_row`: a resize refusal never loses the dispatch.
+/// `20261212-b-f5b6ea`'s re-balance after a right split, as `equalize`
+/// evens row heights within a column after a down split. `origin`'s own
+/// width is never touched: the row starts at the first worker column's
+/// left edge, and only dividers between worker panes move. Same bounded,
+/// fail-open loop as `equalize_row`: a resize refusal never loses the
+/// dispatch.
 fn equalize_columns(herdr: &mut impl Herdr, origin: &str, anchor: &str) {
     equalize_widths(herdr, anchor, |layout| worker_row(layout, origin, anchor));
 }
@@ -3130,10 +3139,15 @@ fn create_pane<S: DispatchStore>(
     if let Some(warning) = crowded {
         store.warn(&warning);
     }
-    // Re-balance after every split (card `20261212-b-f5b6ea`): row heights
-    // within the new pane's column, then widths across the worker columns.
-    equalize(herdr, &pane);
-    equalize_columns(herdr, current_pane, &pane);
+    // Re-balance after every split (card `20261212-b-f5b6ea`), among the
+    // panes the split actually shares a band with (card
+    // `20261212-b-051b18`): row heights within the new pane's column after
+    // a down split, widths across the new pane's row after a right split.
+    if direction == "down" {
+        equalize(herdr, &pane);
+    } else {
+        equalize_columns(herdr, current_pane, &pane);
+    }
     label_created_pane(store, herdr, launch, pane, owned_pane, owned_agent)
 }
 
@@ -5566,7 +5580,7 @@ mod tests {
         let project_root = store.launch.project_root.clone();
         let lane = store.launch.cwd.clone();
         let git = |dir: &Path, args: &[&str]| {
-            let output = Command::new("git")
+            let output = mv_state::worktrees::test_support::git()
                 .current_dir(dir)
                 .args(args)
                 .output()
@@ -5654,7 +5668,7 @@ mod tests {
         assert_ne!(store.launch.task_id, owner);
 
         let git = |dir: &Path, args: &[&str]| {
-            let output = Command::new("git")
+            let output = mv_state::worktrees::test_support::git()
                 .current_dir(dir)
                 .args(args)
                 .output()
@@ -9334,13 +9348,13 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     }
 
     /// `placement` returns the `Placement` enum (card `20261108-b-35a7f8`)
-    /// rather than a bare tuple. `top` and `bottom` are equally tall, and a
-    /// tie resolves to the lower pane, same as the old bottom-of-column
-    /// pick. Card `20261212-b-f5b6ea` widened the search from the nearest
-    /// right column to every worker column, rightmost first, so `far` (a
-    /// second, roomy worker column) takes the next pane once it exists.
+    /// rather than a bare tuple. `top` and `bottom` are equal in area and
+    /// height, and the tie resolves to the lower pane, same as the old
+    /// bottom-of-column pick. Card `20261212-b-051b18` widened the search
+    /// to every worker pane, so `far` (the largest worker pane) takes the
+    /// next pane once it exists.
     #[test]
-    fn split_placement_stacks_in_the_nearest_right_column() {
+    fn split_placement_stacks_in_the_largest_worker_pane() {
         let rectangle = |pane: &str, x, y, height| Rectangle {
             pane: pane.into(),
             x,
@@ -9412,11 +9426,11 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     }
 
     /// Card `20261212-b-f5b6ea` (replacing card `20261108-b-35a7f8`'s
-    /// new-tab fallback): when every pane in the worker column is too
-    /// short to halve without a side dropping below `MIN_PANE_ROWS`
-    /// (12 and 10 rows here; both < 2.0 * 12.0), placement adds a column
-    /// to the right by splitting the column's tallest pane by width — never
-    /// a new tab. Among equally tall panes, the lowest one is split.
+    /// new-tab fallback): when every worker pane is too short to halve
+    /// without a side dropping below `MIN_PANE_ROWS` (12 and 10 rows here;
+    /// both < 2.0 * 12.0), placement splits a pane by width — never a new
+    /// tab. Among equally wide panes the larger area wins (card
+    /// `20261212-b-051b18`), and among equal areas the lowest one.
     #[test]
     fn split_placement_splits_right_when_no_pane_can_be_split_within_the_minimum() {
         let rectangle = |pane: &str, x, y, height| Rectangle {
@@ -9446,13 +9460,14 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         );
     }
 
-    /// Card `20261212-b-f5b6ea`: with two worker columns, the rightmost
-    /// takes the next pane while it has room — even when the nearer column
-    /// is taller — then the nearer column once the rightmost is full, and
-    /// a width split of the rightmost column's tallest (here: lowest of
-    /// equals) pane once neither has room.
+    /// Card `20261212-b-051b18` (replacing card `20261212-b-f5b6ea`'s
+    /// rightmost-column-first walk): the down split goes to the largest
+    /// worker pane in any column — `near`, though `r1` sits in the
+    /// rightmost column and has room too — and once no pane can be halved
+    /// above `MIN_PANE_ROWS`, the widest pane splits right, here the
+    /// rightmost and then lowest of six equal panes.
     #[test]
-    fn split_placement_targets_the_rightmost_worker_column_first_while_it_has_room() {
+    fn split_placement_splits_the_largest_worker_pane_down_in_any_column() {
         let rectangle = |pane: &str, x, y, height| Rectangle {
             pane: pane.into(),
             x,
@@ -9468,7 +9483,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         ];
         assert_eq!(
             placement("caller", &roomy),
-            Placement::Split(Some("r1".into()), "down")
+            Placement::Split(Some("near".into()), "down")
         );
         let rightmost_full = [
             rectangle("caller", 0.0, 0.0, 48.0),
@@ -9494,6 +9509,176 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             placement("caller", &both_full),
             Placement::Split(Some("r3".into()), "right")
         );
+    }
+
+    /// Card `20261212-b-051b18`: after several overflows, one row is
+    /// already split right twice (`m1`, `m2`, `m3` at 90, 45 and 45
+    /// columns) while the rows above and below it keep their full 180.
+    /// The next right split goes to a full-width pane in another row —
+    /// the lower of the two — never back into the crowded row, though
+    /// `m3` is the rightmost pane in the tab and the old
+    /// rightmost-column walk picked it.
+    #[test]
+    fn split_placement_sends_a_right_split_to_a_full_width_row_not_the_crowded_one() {
+        let rectangle = |pane: &str, x, y, width| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width,
+            height: 16.0,
+        };
+        let layout = [
+            Rectangle {
+                pane: "caller".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 60.0,
+                height: 48.0,
+            },
+            rectangle("top", 60.0, 0.0, 180.0),
+            rectangle("m1", 60.0, 16.0, 90.0),
+            rectangle("m2", 150.0, 16.0, 45.0),
+            rectangle("m3", 195.0, 16.0, 45.0),
+            rectangle("bottom", 60.0, 32.0, 180.0),
+        ];
+        assert_eq!(
+            placement("caller", &layout),
+            Placement::Split(Some("bottom".into()), "right")
+        );
+        let crowding = crowding_warning(&placement("caller", &layout), &layout);
+        assert_eq!(crowding, None, "90-column halves are not crowded");
+    }
+
+    /// Card `20261212-b-051b18`: a down split wins while any worker pane is
+    /// at least `2.0 * MIN_PANE_ROWS` (24) rows tall — even a narrow pane
+    /// under half the area of a wide, short one — and a pane one row
+    /// shorter than that leaves the wide pane to split right.
+    #[test]
+    fn split_placement_prefers_a_down_split_while_any_pane_is_24_rows_tall() {
+        let rectangle = |pane: &str, x, y, width, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let tall = [
+            rectangle("caller", 0.0, 0.0, 40.0, 40.0),
+            rectangle("wide", 40.0, 0.0, 200.0, 16.0),
+            rectangle("narrow", 40.0, 16.0, 50.0, 24.0),
+        ];
+        assert_eq!(
+            placement("caller", &tall),
+            Placement::Split(Some("narrow".into()), "down")
+        );
+        let short = [
+            rectangle("caller", 0.0, 0.0, 40.0, 39.0),
+            rectangle("wide", 40.0, 0.0, 200.0, 16.0),
+            rectangle("narrow", 40.0, 16.0, 50.0, 23.0),
+        ];
+        assert_eq!(
+            placement("caller", &short),
+            Placement::Split(Some("wide".into()), "right")
+        );
+    }
+
+    /// Every ordering of `panes`, for the listing-order checks below.
+    fn orderings(panes: &[Rectangle]) -> Vec<Vec<Rectangle>> {
+        if panes.len() <= 1 {
+            return vec![panes.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..panes.len() {
+            let mut rest = panes.to_vec();
+            let first = rest.remove(i);
+            for mut tail in orderings(&rest) {
+                tail.insert(0, first.clone());
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    /// Card `20261212-b-051b18`: each tie-break step picks the same pane
+    /// in every one of the layout's listing orders. Down splits: equal
+    /// areas go to the tallest, then equal heights to the rightmost, then
+    /// equal columns to the lowest. Right splits: equal widths go to the
+    /// largest area, then the rightmost, then the lowest.
+    #[test]
+    fn split_placement_tie_breaks_ignore_the_layout_listing_order() {
+        let rectangle = |pane: &str, x, y, width, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let cases = [
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 48.0),
+                    rectangle("tallest", 50.0, 0.0, 50.0, 48.0),
+                    rectangle("upper", 100.0, 0.0, 100.0, 24.0),
+                    rectangle("lower", 100.0, 24.0, 100.0, 24.0),
+                ],
+                Placement::Split(Some("tallest".into()), "down"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 48.0),
+                    rectangle("left", 50.0, 0.0, 50.0, 48.0),
+                    rectangle("right", 100.0, 0.0, 50.0, 48.0),
+                    rectangle("short", 150.0, 0.0, 50.0, 20.0),
+                ],
+                Placement::Split(Some("right".into()), "down"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 48.0),
+                    rectangle("upper", 50.0, 0.0, 100.0, 24.0),
+                    rectangle("lower", 50.0, 24.0, 100.0, 24.0),
+                    rectangle("short", 150.0, 0.0, 50.0, 20.0),
+                ],
+                Placement::Split(Some("lower".into()), "down"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 30.0),
+                    rectangle("larger", 50.0, 0.0, 100.0, 16.0),
+                    rectangle("smaller", 50.0, 16.0, 100.0, 14.0),
+                    rectangle("narrow", 150.0, 0.0, 60.0, 20.0),
+                ],
+                Placement::Split(Some("larger".into()), "right"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 32.0),
+                    rectangle("left", 50.0, 0.0, 60.0, 16.0),
+                    rectangle("right", 110.0, 0.0, 60.0, 16.0),
+                    rectangle("below", 50.0, 16.0, 40.0, 16.0),
+                ],
+                Placement::Split(Some("right".into()), "right"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 32.0),
+                    rectangle("upper", 50.0, 0.0, 60.0, 16.0),
+                    rectangle("lower", 50.0, 16.0, 60.0, 16.0),
+                    rectangle("beside", 110.0, 0.0, 40.0, 16.0),
+                ],
+                Placement::Split(Some("lower".into()), "right"),
+            ),
+        ];
+        for (layout, expected) in cases {
+            for ordering in orderings(&layout) {
+                let listed: Vec<&str> = ordering.iter().map(|r| r.pane.as_str()).collect();
+                assert_eq!(
+                    placement("caller", &ordering),
+                    expected,
+                    "listing order {listed:?}"
+                );
+            }
+        }
     }
 
     /// Card `20261212-b-f5b6ea`: only a width split whose halves fall under
@@ -9692,7 +9877,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             json!({"panes": panes})
         }
 
-        fn rect(&self, pane: &str) -> Rectangle {
+        fn panes(&self) -> Vec<Rectangle> {
             let result = CommandResult {
                 argv: vec![],
                 returncode: 0,
@@ -9701,8 +9886,11 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
                 payload: Some(json!({"result": {"layout": self.layout()}})),
                 protocol_error: None,
             };
-            rectangles(&result)
-                .expect("the fake's own layout must parse")
+            rectangles(&result).expect("the fake's own layout must parse")
+        }
+
+        fn rect(&self, pane: &str) -> Rectangle {
+            self.panes()
                 .into_iter()
                 .find(|r| r.pane == pane)
                 .unwrap_or_else(|| panic!("pane {pane} is not in the layout"))
@@ -9854,11 +10042,13 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         assert!(store.warnings.is_empty(), "{:?}", store.warnings);
     }
 
-    /// Card `20261212-b-f5b6ea`: with a second worker column (`d`) already
-    /// beside `a` and both full, the next split goes right of the rightmost
-    /// column's tallest pane, and the worker widths across that row (90, 45
-    /// and 45 columns) are then evened out to 60 each by moving the
-    /// divider between `a` and `d` — never the caller's own edge.
+    /// Card `20261212-b-f5b6ea`: a right split is followed by evening out
+    /// the worker widths across the split pane's row. `a` (100 columns,
+    /// the widest worker pane; every other row is already 90 + 90) splits
+    /// into two 50s beside `d`'s 80, and those three are then evened out
+    /// to 60 each by moving only the dividers between them (card
+    /// `20261212-b-051b18`: never a row height, never another row, never
+    /// the caller's own edge).
     #[test]
     fn dispatch_equalizes_worker_column_widths_after_a_right_split() {
         let mut tab = TabFake::new(
@@ -9869,22 +10059,35 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
                 leaf("caller"),
                 stacked(
                     0.375,
-                    side_by_side(0.5, leaf("a"), leaf("d")),
-                    stacked(0.5, leaf("b"), leaf("c")),
+                    side_by_side(5.0 / 9.0, leaf("a"), leaf("d")),
+                    stacked(
+                        0.5,
+                        side_by_side(0.5, leaf("b"), leaf("e")),
+                        side_by_side(0.5, leaf("c"), leaf("f")),
+                    ),
                 ),
             ),
         );
         let (_sandbox, store, pane) = place_in_tab(&mut tab);
         assert_eq!(pane, "new1");
         let split = tab.calls_to("split")[0];
-        assert_eq!(flag_value(split, "--pane"), Some("d"));
+        assert_eq!(flag_value(split, "--pane"), Some("a"));
         assert_eq!(flag_value(split, "--direction"), Some("right"));
-        assert_eq!(tab.resizes(), [("d".to_owned(), "left".to_owned())]);
-        for worker in ["a", "d", "new1"] {
+        let resizes = tab.resizes();
+        assert!(!resizes.is_empty(), "the 50/50/80 row must be evened out");
+        assert!(
+            resizes
+                .iter()
+                .all(|(_, direction)| direction == "left" || direction == "right"),
+            "a right split evens widths only: {resizes:?}"
+        );
+        for worker in ["a", "new1", "d"] {
             assert_near(tab.rect(worker).width, 60.0, worker);
+            assert_eq!(tab.rect(worker).height, 18.0, "{worker}");
         }
-        for full_width in ["b", "c"] {
-            assert_eq!(tab.rect(full_width).width, 180.0, "{full_width}");
+        for untouched in ["b", "e", "c", "f"] {
+            assert_eq!(tab.rect(untouched).width, 90.0, "{untouched}");
+            assert_eq!(tab.rect(untouched).height, 15.0, "{untouched}");
         }
         let caller = tab.rect("caller");
         assert_eq!(
@@ -9894,13 +10097,15 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         assert!(store.warnings.is_empty(), "{:?}", store.warnings);
     }
 
-    /// Card `20261212-b-f5b6ea`: a down split in the rightmost column (its
-    /// 36-row pane halves to 18 + 18 beside a 12-row one) is followed by
-    /// both re-balances — rows evened to 16 each within the column, then
-    /// the 135/45 worker column widths evened to 90 each — and the caller's
-    /// own pane keeps its 60 columns.
+    /// Card `20261212-b-f5b6ea`: a down split is followed by evening out
+    /// the row heights within the split pane's column. `tall` (90x36, the
+    /// largest worker pane) halves to 18 + 18 above `short`'s 12, and the
+    /// three are then evened to 16 each; the other worker column (`o1`,
+    /// `o2`) and every width stay as they were (card `20261212-b-051b18`:
+    /// a down split evens heights only), and the caller keeps its 60
+    /// columns.
     #[test]
-    fn dispatch_equalizes_rows_and_column_widths_after_a_down_split() {
+    fn dispatch_equalizes_rows_after_a_down_split() {
         let mut tab = TabFake::new(
             240.0,
             48.0,
@@ -9908,9 +10113,9 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
                 0.25,
                 leaf("caller"),
                 side_by_side(
-                    0.75,
-                    leaf("wide"),
+                    0.5,
                     stacked(0.75, leaf("tall"), leaf("short")),
+                    stacked(0.5, leaf("o1"), leaf("o2")),
                 ),
             ),
         );
@@ -9919,18 +10124,14 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         let split = tab.calls_to("split")[0];
         assert_eq!(flag_value(split, "--pane"), Some("tall"));
         assert_eq!(flag_value(split, "--direction"), Some("down"));
-        assert_eq!(
-            tab.resizes(),
-            [
-                ("short".to_owned(), "down".to_owned()),
-                ("new1".to_owned(), "left".to_owned()),
-            ]
-        );
+        assert_eq!(tab.resizes(), [("short".to_owned(), "down".to_owned())]);
         for row in ["tall", "new1", "short"] {
             assert_near(tab.rect(row).height, 16.0, row);
+            assert_eq!(tab.rect(row).width, 90.0, "{row}");
         }
-        for worker in ["wide", "tall", "new1", "short"] {
-            assert_near(tab.rect(worker).width, 90.0, worker);
+        for other in ["o1", "o2"] {
+            let rect = tab.rect(other);
+            assert_eq!((rect.width, rect.height), (90.0, 24.0), "{other}");
         }
         let caller = tab.rect("caller");
         assert_eq!(
@@ -9938,6 +10139,68 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             (0.0, 0.0, 60.0, 48.0)
         );
         assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-051b18`: ten dispatches in a row into a 240x48 tab
+    /// whose caller keeps 60 columns. Down splits come first while a pane
+    /// is 24 rows tall (three rows of 16), then right splits spread across
+    /// all three rows instead of piling into one. Every dispatch before
+    /// the tab is genuinely full — no worker pane 24 rows tall or 80
+    /// columns wide — leaves every worker pane at least 40x12 with no
+    /// warning; the crowding warning fires exactly on the dispatches made
+    /// into a full tab, and only from the ninth worker on (nine 60x16
+    /// panes is the first full layout).
+    #[test]
+    fn sequential_dispatches_spread_across_the_nexus_tab_until_it_is_full() {
+        let mut tab = TabFake::new(240.0, 48.0, side_by_side(0.25, leaf("caller"), leaf("w0")));
+        let workers = |tab: &TabFake| -> Vec<Rectangle> {
+            tab.panes()
+                .into_iter()
+                .filter(|r| r.pane != "caller")
+                .collect()
+        };
+        let mut quiet = 0;
+        for dispatch in 1..=10 {
+            let before = workers(&tab);
+            let full = before
+                .iter()
+                .all(|r| r.height < 2.0 * MIN_PANE_ROWS && r.width < 2.0 * MIN_PANE_COLS);
+            let (_sandbox, store, _pane) = place_in_tab(&mut tab);
+            let after = workers(&tab);
+            assert_eq!(after.len(), dispatch + 1, "dispatch {dispatch}");
+            if full {
+                assert_eq!(
+                    store.warnings.len(),
+                    1,
+                    "dispatch {dispatch} into a full tab: {:?}",
+                    store.warnings
+                );
+                assert!(store.warnings[0].contains("Nexus tab is crowded"));
+            } else {
+                quiet += 1;
+                assert!(
+                    store.warnings.is_empty(),
+                    "dispatch {dispatch} warned before the tab was full: {:?}",
+                    store.warnings
+                );
+                for pane in &after {
+                    assert!(
+                        pane.width >= MIN_PANE_COLS && pane.height >= MIN_PANE_ROWS,
+                        "dispatch {dispatch} left {} at {}x{}: {after:?}",
+                        pane.pane,
+                        pane.width,
+                        pane.height
+                    );
+                }
+            }
+            let caller = tab.rect("caller");
+            assert_eq!(
+                (caller.x, caller.y, caller.width, caller.height),
+                (0.0, 0.0, 60.0, 48.0),
+                "dispatch {dispatch}"
+            );
+        }
+        assert_eq!(quiet, 8, "eight workers fit before the tab is full");
     }
 
     /// Card `20261212-b-f5b6ea`: a full worker column only 60 columns wide

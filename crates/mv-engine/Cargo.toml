@@ -31,3 +31,6 @@ test-support = []
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Card 20261212-b-dd1ba7: unit tests share mv-state's isolated fixture git
+# and lock-waiter signal (mv_state::worktrees::test_support).
+mv-state = { workspace = true, features = ["test-support"] }

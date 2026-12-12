@@ -2662,6 +2662,10 @@ mod tests {
         });
 
         rx.recv().unwrap();
+        // Card `20261212-b-dd1ba7`: a positive signal that the worker opened
+        // the lock file inside `acquire` (one that skipped the lock never
+        // does, and this wait fails), then a short window for it to poll.
+        mv_state::worktrees::test_support::wait_for_open_descriptors(&lock_path, 2);
         thread::sleep(Duration::from_millis(100));
         assert!(
             !worker.is_finished(),

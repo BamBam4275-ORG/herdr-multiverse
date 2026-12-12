@@ -3756,7 +3756,7 @@ mod tests {
             ["config", "user.email", "lane@example.invalid"].as_slice(),
             ["config", "user.name", "Lane Test"].as_slice(),
         ] {
-            assert!(std::process::Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(&lane)
                 .args(args)
@@ -3822,7 +3822,7 @@ mod tests {
             ["config", "user.email", "lane@example.invalid"].as_slice(),
             ["config", "user.name", "Lane Test"].as_slice(),
         ] {
-            assert!(std::process::Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(&lane)
                 .args(args)
@@ -5515,7 +5515,7 @@ vendor = "grok"
     // -- `close_merged_backlog_links` (card `20261102-b-0d8b17`) ---------
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = mv_state::worktrees::test_support::git()
             .current_dir(dir)
             .args(args)
             .status()
@@ -5532,7 +5532,7 @@ vendor = "grok"
         std::fs::write(root.join("README"), "seed\n").unwrap();
         git(&root, &["add", "README"]);
         git(&root, &["commit", "-q", "-m", "seed"]);
-        let base = std::process::Command::new("git")
+        let base = mv_state::worktrees::test_support::git()
             .current_dir(&root)
             .args(["rev-parse", "HEAD"])
             .output()
@@ -5806,7 +5806,7 @@ vendor = "grok"
         std::fs::write(project_root.join("README"), "seed\n").unwrap();
         git(&project_root, &["add", "README"]);
         git(&project_root, &["commit", "-q", "-m", "seed"]);
-        let base = std::process::Command::new("git")
+        let base = mv_state::worktrees::test_support::git()
             .current_dir(&project_root)
             .args(["rev-parse", "HEAD"])
             .output()

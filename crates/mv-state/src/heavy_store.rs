@@ -1507,14 +1507,22 @@ mod tests {
             held_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+            .unwrap();
         let started = Instant::now();
         let snap = snapshot(dir.path());
         let waited = started.elapsed();
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert_eq!(snap.unwrap().pools[0].held, 1);
-        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: a snapshot that took the held lock
+        // would wait the full timeout, while a lock-free read slowed by a
+        // loaded host still finishes well inside this.
+        assert!(
+            waited < mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2,
+            "waited {waited:?}"
+        );
     }
 
     #[test]
@@ -1715,7 +1723,8 @@ mod tests {
                     guard.inheritable_fd().unwrap();
                     // The parent kills this helper first, so this child
                     // outlives it, holding the inherited slot until the test
-                    // removes HOLD.
+                    // removes HOLD. Its stderr is this helper's: a file, so
+                    // outliving the helper never holds a pipe open.
                     inheritor = Some(
                         Command::new("sh")
                             .arg("-c")
@@ -1724,7 +1733,6 @@ mod tests {
                             .arg(&hold)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
-                            .stderr(Stdio::null())
                             .spawn()
                             .unwrap(),
                     );
@@ -1746,6 +1754,20 @@ mod tests {
     struct Helper {
         child: Child,
         hold: PathBuf,
+        stderr: tempfile::TempPath,
+    }
+
+    /// The last `lines` lines of a helper's captured stderr, or why it
+    /// could not be read.
+    fn stderr_tail(path: &Path, lines: usize) -> String {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let all: Vec<&str> = text.lines().collect();
+                all[all.len().saturating_sub(lines)..].join("\n")
+            }
+            Err(error) => format!("<could not read stderr: {error}>"),
+        }
     }
 
     impl Helper {
@@ -1757,22 +1779,41 @@ mod tests {
             let ready = state.join(format!("ready-{mode}"));
             let hold = state.join(format!("hold-{mode}"));
             fs::write(&hold, b"").unwrap();
+            // Card `20261212-b-dd1ba7`: stderr goes to a file, never a pipe
+            // (a `hold-inherit` child outlives this helper), so an early exit
+            // reports the helper's own panic instead of a bare status.
+            let stderr = tempfile::Builder::new()
+                .prefix("heavy-helper-stderr-")
+                .tempfile()
+                .unwrap()
+                .into_temp_path();
             let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "heavy_store::tests::heavy_helper_process"])
+                .args([
+                    "--exact",
+                    "heavy_store::tests::heavy_helper_process",
+                    "--nocapture",
+                ])
                 .env(HELPER_MODE, mode)
                 .env(HELPER_STATE, state)
                 .env(HELPER_READY, &ready)
                 .env(HELPER_HOLD, &hold)
                 .env(HELPER_CAPACITY, capacity.to_string())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
                 .spawn()
                 .unwrap();
-            let mut helper = Helper { child, hold };
+            let mut helper = Helper {
+                child,
+                hold,
+                stderr,
+            };
             until(
                 || {
                     if let Some(status) = helper.child.try_wait().unwrap() {
-                        panic!("helper exited before ready with {status}");
+                        panic!(
+                            "helper exited before ready with {status}; stderr (last 40 lines):\n{}",
+                            stderr_tail(&helper.stderr, 40)
+                        );
                     }
                     ready.exists()
                 },

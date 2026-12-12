@@ -20,3 +20,10 @@ mv-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+# Test-only: exposes `run::hold_open_until_spawn_retry`, so mv-cli's
+# ExecutableFileBusy tests release a held-open fake binary on the first
+# retryable spawn error instead of on a timer. Enabled only from mv-cli's
+# [dev-dependencies], never by a release build.
+test-support = []

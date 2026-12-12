@@ -2454,13 +2454,19 @@ mod tests {
         // fixed pre-sleep can land after admission (and the fleet lock
         // with it) has already finished, passing for the wrong reason.
         // Instead the probe waits for admission to actually begin, which
-        // is also the instant the fleet lock is known held.
+        // is also the instant the fleet lock is known held. Admission in
+        // turn waits for the probe's acquire to finish rather than for a
+        // fixed sleep, so a late-scheduled probe still runs its whole
+        // acquire while the fleet lock is held.
         let (admitting_tx, admitting_rx) = std::sync::mpsc::channel::<()>();
+        let (probed_tx, probed_rx) = std::sync::mpsc::channel::<()>();
 
         let probe_path = lock_path.clone();
         let probe = std::thread::spawn(move || {
             admitting_rx.recv().unwrap();
-            mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(80))
+            let result = mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(80));
+            probed_tx.send(()).unwrap();
+            result
         });
 
         convene_with_admission(
@@ -2472,7 +2478,9 @@ mod tests {
             Duration::from_secs(5),
             |_| {
                 admitting_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                probed_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the probe never finished its acquire while admit ran");
                 Ok::<(), std::convert::Infallible>(())
             },
         )

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
 struct Sandbox {
     root: TempDir,
 }
@@ -54,6 +56,10 @@ impl Sandbox {
             .env("MULTIVERSE_CONFIG", self.path("config/config.toml"))
             // Deliberately different: heavy and status must share MULTIVERSE_STATE_DIR.
             .env("MULTIVERSE_STATE_DIR", self.path("state"))
+            .env(
+                "HANG_GUARD_POLLS",
+                (HANG_GUARD.as_millis() / 20).to_string(),
+            )
             .current_dir(self.path("project"))
             .args(args);
         command
@@ -97,14 +103,22 @@ impl Sandbox {
     }
 
     fn spawn_in(&self, args: &[&str], relative: &str) -> Running {
-        Running(Some(
-            self.command(args)
-                .current_dir(self.path(relative))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        ))
+        self.spawn_command(self.command(args).current_dir(self.path(relative)))
+    }
+
+    fn spawn_command(&self, command: &mut Command) -> Running {
+        let stderr = tempfile::Builder::new()
+            .prefix("helper-stderr-")
+            .tempfile_in(self.root.path())
+            .unwrap()
+            .into_temp_path();
+        // Descendants may outlive the wrapper, so never wait for pipe EOF.
+        let child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
+            .spawn()
+            .unwrap();
+        Running(Some(child), stderr)
     }
 
     fn hold(&self, name: &str) -> Gate {
@@ -119,7 +133,7 @@ impl Sandbox {
         let started = self.path(&format!("{name}-started"));
         let release = self.path(&format!("{name}-release"));
         let gate = Gate { release, running: self.spawn_in(&["heavy", "run", "--pool", pool, "--label", name, "--", "sh", "-c",
-            "printf '%s' $$ > \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); [ \"$n\" -lt 1000 ] || exit 98; sleep 0.02; done",
+            "printf '%s' $$ > \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); [ \"$n\" -lt \"$HANG_GUARD_POLLS\" ] || exit 98; sleep 0.02; done",
             "gate", started.to_str().unwrap(), self.path(&format!("{name}-release")).to_str().unwrap()], relative) };
         until(|| started.exists());
         gate
@@ -136,14 +150,35 @@ impl Sandbox {
     }
 }
 
-struct Running(Option<Child>);
+struct Running(Option<Child>, tempfile::TempPath);
 impl Running {
     fn pid(&self) -> rustix::process::Pid {
         let raw = i32::try_from(self.0.as_ref().unwrap().id()).unwrap();
         rustix::process::Pid::from_raw(raw).unwrap()
     }
     fn wait(&mut self) -> std::process::ExitStatus {
-        self.0.take().unwrap().wait().unwrap()
+        let status = self.0.take().unwrap().wait().unwrap();
+        self.report_failure(status);
+        status
+    }
+    fn report_failure(&self, status: std::process::ExitStatus) {
+        if status.success() {
+            return;
+        }
+        let stderr = match fs::read(&self.1) {
+            Ok(stderr) => stderr,
+            Err(error) => {
+                eprintln!("child exited {status}: could not read stderr: {error}");
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&stderr);
+        let mut tail: Vec<_> = text.lines().rev().take(40).collect();
+        tail.reverse();
+        eprintln!(
+            "child exited {status}: stderr (last 40 lines): {}",
+            tail.join("\n")
+        );
     }
     fn kill(&mut self) {
         self.0.as_mut().unwrap().kill().unwrap();
@@ -154,7 +189,9 @@ impl Drop for Running {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(status) = child.wait() {
+                self.report_failure(status);
+            }
         }
     }
 }
@@ -385,8 +422,9 @@ fn waiters_are_visible_and_admitted_in_fifo_order() {
 fn concurrent_command_intervals_do_not_overlap() {
     let sandbox = Sandbox::new("");
     let script = "mkdir active || exit 91; echo start >> intervals; sleep 0.2; echo end >> intervals; rmdir active";
-    let mut first = sandbox.spawn(&["heavy", "run", "--wait", "10s", "--", "sh", "-c", script]);
-    let mut second = sandbox.spawn(&["heavy", "run", "--wait", "10s", "--", "sh", "-c", script]);
+    let spawn = || sandbox.spawn(&["heavy", "run", "--wait", "120s", "--", "sh", "-c", script]);
+    let mut first = spawn();
+    let mut second = spawn();
     assert!(first.wait().success());
     assert!(second.wait().success());
     assert_eq!(
@@ -401,11 +439,11 @@ fn default_label_uses_only_executable_and_first_argument() {
     let tool = sandbox.path("tool");
     let started = sandbox.path("label-ready");
     let release = sandbox.path("label-release");
-    fs::write(&tool, "#!/bin/sh\nprintf '%s' $$ > \"$READY\"\nn=0; while [ ! -f \"$RELEASE\" ]; do n=$((n+1)); [ \"$n\" -lt 1000 ] || exit 98; sleep 0.02; done\n").unwrap();
+    fs::write(&tool, "#!/bin/sh\nprintf '%s' $$ > \"$READY\"\nn=0; while [ ! -f \"$RELEASE\" ]; do n=$((n+1)); [ \"$n\" -lt \"$HANG_GUARD_POLLS\" ] || exit 98; sleep 0.02; done\n").unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
     let mut gate = Gate {
         release: release.clone(),
-        running: Running(Some(
+        running: sandbox.spawn_command(
             sandbox
                 .command(&[
                     "heavy",
@@ -416,12 +454,8 @@ fn default_label_uses_only_executable_and_first_argument() {
                     "sensitive-extra",
                 ])
                 .env("READY", &started)
-                .env("RELEASE", &release)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        )),
+                .env("RELEASE", &release),
+        ),
     };
     until(|| started.exists());
     assert_eq!(
@@ -774,20 +808,29 @@ fn ctrl_c_and_sigterm_to_wrapper_stop_child_and_release_slot() {
 #[test]
 fn labels_are_short_redacted_and_never_scan_past_flags() {
     let sandbox = Sandbox::new("");
-    let pid = sandbox.path("label-started");
-    let mut running = sandbox.spawn(&[
-        "heavy",
-        "run",
-        "--",
-        "sh",
-        "-c",
-        "touch \"$1\"; exec sleep 2",
-        "secret-argv",
-        pid.to_str().unwrap(),
-    ]);
-    until(|| pid.exists());
+    let started = sandbox.path("label-started");
+    let release = sandbox.path("label-release");
+    // Unlabelled, unlike `hold`: the label under test is the one derived
+    // from argv. The holder stays until released, not for a fixed sleep a
+    // slow `status` subprocess could outlast.
+    let mut unlabelled = Gate {
+        release: release.clone(),
+        running: sandbox.spawn(&[
+            "heavy",
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "touch \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); [ \"$n\" -lt 3000 ] || exit 98; sleep 0.02; done",
+            "secret-argv",
+            started.to_str().unwrap(),
+            release.to_str().unwrap(),
+        ]),
+    };
+    until(|| started.exists());
     assert_eq!(local(&sandbox.status())["holders"][0]["label"], "sh");
-    assert!(running.wait().success());
+    unlabelled.release();
+    assert!(unlabelled.running.wait().success());
     let mut holder = sandbox.hold("token=secret-value");
     let snapshot = sandbox.status().to_string();
     assert!(!snapshot.contains("secret-value"), "{snapshot}");
@@ -887,17 +930,13 @@ fn task_id_comes_from_the_worktree_cwd_unless_task_is_passed() {
     fs::create_dir_all(&lane).unwrap();
     let holder = sandbox.hold("holder");
 
-    let mut from_cwd = Running(Some(
+    let mut from_cwd = sandbox.spawn_command(
         sandbox
             .command(&[
-                "heavy", "run", "--wait", "10s", "--label", "from-cwd", "--", "true",
+                "heavy", "run", "--wait", "600s", "--label", "from-cwd", "--", "true",
             ])
-            .current_dir(&lane)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    ));
+            .current_dir(&lane),
+    );
     sandbox.wait_for_waiters(1);
     let status = sandbox.status();
     let waiting = &local(&status)["waiting"][0];
@@ -907,20 +946,20 @@ fn task_id_comes_from_the_worktree_cwd_unless_task_is_passed() {
     sandbox.wait_for_waiters(0);
 
     let mut outside = sandbox.spawn(&[
-        "heavy", "run", "--wait", "10s", "--label", "outside", "--", "true",
+        "heavy", "run", "--wait", "600s", "--label", "outside", "--", "true",
     ]);
     sandbox.wait_for_waiters(1);
     assert!(local(&sandbox.status())["waiting"][0]["task"].is_null());
     outside.kill();
     sandbox.wait_for_waiters(0);
 
-    let mut over = Running(Some(
+    let mut over = sandbox.spawn_command(
         sandbox
             .command(&[
                 "heavy",
                 "run",
                 "--wait",
-                "10s",
+                "600s",
                 "--task",
                 "20260101-critic-bbbbbb",
                 "--label",
@@ -928,12 +967,8 @@ fn task_id_comes_from_the_worktree_cwd_unless_task_is_passed() {
                 "--",
                 "true",
             ])
-            .current_dir(&lane)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    ));
+            .current_dir(&lane),
+    );
     sandbox.wait_for_waiters(1);
     let status = sandbox.status();
     let waiting = &local(&status)["waiting"][0];

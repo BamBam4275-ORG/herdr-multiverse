@@ -4443,6 +4443,7 @@ mod tests {
         assert!(new_root.join(".multiverse/routing.log").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_handle_waiting_on_the_lock_when_its_root_moves_refuses_after_waking() {
         let dir = tempdir().unwrap();
@@ -4458,8 +4459,21 @@ mod tests {
         let holder = mv_core::lock::acquire(&lock_path, "activity", LOCK_TIMEOUT).unwrap();
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
+            let _hook = LockOpenAtHookGuard::install(Box::new(move |dirfd, name, flags, mode| {
+                let fd = rustix::fs::openat(dirfd, name, flags, mode).unwrap();
+                assert_eq!(
+                    rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+                    Err(rustix::io::Errno::WOULDBLOCK),
+                    "writer must have opened the held lock before the move"
+                );
+                started_tx.send(()).unwrap();
+                resume_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap();
+                Some(Ok(fd))
+            }));
             send_message(
                 &stale,
                 "20000101-fixer-000005",
@@ -4473,11 +4487,13 @@ mod tests {
             )
         });
 
-        started_rx.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
         assert!(!writer.is_finished(), "writer should be blocked on flock");
         fs::rename(&old_root, &new_root).unwrap();
         drop(holder);
+        resume_tx.send(()).unwrap();
 
         let err = writer.join().unwrap().unwrap_err();
         assert!(err.to_string().contains("was moved or replaced"), "{err}");

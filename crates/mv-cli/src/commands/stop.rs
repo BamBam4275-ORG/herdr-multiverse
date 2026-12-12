@@ -596,24 +596,20 @@ mod tests {
     }
 
     /// Writes `body` as a fake Herdr in `dir`, then holds it open for
-    /// writing for 30ms on a background thread — exactly what makes
-    /// Linux's `execve` return `ExecutableFileBusy` (the same helper as
-    /// `workers.rs`'s `busy_fake_herdr`).
+    /// writing until the first retryable spawn of it fails — exactly what
+    /// makes Linux's `execve` return `ExecutableFileBusy` (the same helper
+    /// as `workers.rs`'s `busy_fake_herdr`). Closing on that error rather
+    /// than on a timer means the first attempt always sees the busy binary
+    /// and only the runner's retry can succeed, however loaded the host.
     #[cfg(target_os = "linux")]
-    fn busy_fake_herdr(
-        dir: &Path,
-        body: &str,
-    ) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+    fn busy_fake_herdr(dir: &Path, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("herdr-fake");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let held_open = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            drop(held_open);
-        });
-        (path, closer)
+        mv_engine::mv_herdr::run::hold_open_until_spawn_retry(path.to_str().unwrap(), held_open);
+        path
     }
 
     /// Card `20261119-b-f540ec`: `stop`'s `workspace list` must ride out a
@@ -626,14 +622,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn workspace_list_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let (fake, closer) = busy_fake_herdr(
+        let fake = busy_fake_herdr(
             dir.path(),
             r#"[ "$*" = "workspace list" ] || exit 7
 printf '%s\n' '{"result":{"workspaces":[{"workspace_id":"w1","label":"alpha"}]}}'"#,
         );
 
         let records = fetch_records(fake.to_str().unwrap(), "workspace", "workspaces");
-        closer.join().unwrap();
 
         let records = records.expect("workspace list must survive ExecutableFileBusy");
         assert_eq!(records.len(), 1);

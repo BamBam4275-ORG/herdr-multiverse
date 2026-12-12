@@ -925,12 +925,11 @@ fn permissions_table(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     const TASK: &str = "20261122-critic-abcdef";
 
     fn git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = mv_state::worktrees::test_support::git()
             .current_dir(dir)
             .args(args)
             .output()

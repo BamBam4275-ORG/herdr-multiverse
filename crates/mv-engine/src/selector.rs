@@ -3183,7 +3183,9 @@ mod tests {
     fn probe_local_http_reports_ok_for_a_2xx_response() {
         let addr = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
         let url = format!("http://{addr}/v1/models");
-        let result = probe_local_http("local", &url, Duration::from_secs(2));
+        // Card `20261212-b-dd1ba7`: the answer depends on `serve_once`'s
+        // thread being scheduled, so allow a loaded host 30s.
+        let result = probe_local_http("local", &url, Duration::from_secs(30));
         assert_eq!(result, Ok(()));
     }
 
@@ -3191,7 +3193,7 @@ mod tests {
     fn probe_local_http_reports_the_status_for_a_non_2xx_response() {
         let addr = serve_once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
         let url = format!("http://{addr}/v1/models");
-        let result = probe_local_http("local", &url, Duration::from_secs(2));
+        let result = probe_local_http("local", &url, Duration::from_secs(30));
         assert_eq!(
             result,
             Err(format!(
@@ -3208,7 +3210,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let url = format!("http://{addr}/v1/models");
-        let result = probe_local_http("local", &url, Duration::from_secs(2));
+        // Refused connections fail at once; 30s only bounds the unlikely
+        // case that a parallel test rebound the port in between.
+        let result = probe_local_http("local", &url, Duration::from_secs(30));
         assert!(result.is_err());
         assert!(result
             .unwrap_err()

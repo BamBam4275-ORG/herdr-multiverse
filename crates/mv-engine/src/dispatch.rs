@@ -3880,7 +3880,7 @@ mod tests {
     // --- card 20261204-b-8ac789: --reviewing fix-round lane resolution ---
 
     fn git_ok(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = mv_state::worktrees::test_support::git()
             .arg("-C")
             .arg(dir)
             .args(args)

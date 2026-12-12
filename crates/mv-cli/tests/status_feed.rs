@@ -980,7 +980,9 @@ fn sweep_grok_probe_honours_test_timeout_override() {
         .command()
         .args(["sweep", "--tick"])
         .env(mv_engine::usage::GROK_BIN_ENV, &grok)
-        .env(mv_engine::usage::GROK_USAGE_TIMEOUT_OVERRIDE_ENV, "20000")
+        // Card `20261212-b-dd1ba7`: 120s, so a loaded host never times out
+        // the 3s fake; the production 2s budget still would.
+        .env(mv_engine::usage::GROK_USAGE_TIMEOUT_OVERRIDE_ENV, "120000")
         .output()
         .unwrap();
     assert_code(&output, 0);

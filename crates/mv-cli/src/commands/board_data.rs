@@ -5181,7 +5181,9 @@ esac"#,
     /// write fd (see `mv_herdr::run`'s own
     /// `run_retries_past_a_transient_executable_file_busy_and_still_succeeds`).
     /// The board's `agent list` must ride that out through the shared
-    /// runner's retry rather than render the fleet as unreachable.
+    /// runner's retry rather than render the fleet as unreachable. The
+    /// write fd closes on the first retryable spawn error, not on a timer,
+    /// so the first attempt always sees the busy binary.
     /// Linux-only: macOS `exec` ignores an open write fd, so this would
     /// pass vacuously there.
     #[test]
@@ -5206,13 +5208,9 @@ esac"#,
 esac"#,
         );
         let held_open = std::fs::OpenOptions::new().write(true).open(&fake).unwrap();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            drop(held_open);
-        });
+        mv_engine::mv_herdr::run::hold_open_until_spawn_retry(fake.to_str().unwrap(), held_open);
 
         let snapshot = source.snapshot_with(&BoardScope::All, fake.to_str().unwrap());
-        closer.join().unwrap();
 
         let (header, view) = snapshot.unwrap();
         assert_eq!(header.as_deref(), Some("fleet: all 1 project"));
@@ -5614,7 +5612,7 @@ cat "$(dirname "$0")/pane-text""#,
     fn init_git_lane(lane_root: &Path) {
         std::fs::create_dir_all(lane_root).unwrap();
         let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
+            assert!(mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(lane_root)
                 .args(args)

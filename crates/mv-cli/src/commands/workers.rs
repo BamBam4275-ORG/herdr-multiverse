@@ -3300,7 +3300,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             release_rx.recv().unwrap();
         });
         held_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
             .unwrap();
         let started = std::time::Instant::now();
         let grants = GrantReservations::load(dir.path(), 100);
@@ -3308,8 +3308,11 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert!(grants.unwrap().reserved_lanes() > 0);
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: a projection that took the held lock
+        // would wait the full timeout, while a lock-free read slowed by a
+        // loaded host still finishes well inside this.
         assert!(
-            waited < std::time::Duration::from_secs(1),
+            waited < mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2,
             "waited {waited:?}"
         );
     }
@@ -3453,26 +3456,23 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     }
 
     /// Writes `body` as a fake Herdr in `dir`, then holds it open for
-    /// writing for 30ms on a background thread — exactly what makes
-    /// Linux's `execve` return `ExecutableFileBusy`, the condition another
-    /// test thread's `fork()` leaves behind by inheriting its write fd (see
-    /// `mv_herdr::run`'s own
+    /// writing until the first retryable spawn of it fails — exactly what
+    /// makes Linux's `execve` return `ExecutableFileBusy`, the condition
+    /// another test thread's `fork()` leaves behind by inheriting its write
+    /// fd (see `mv_herdr::run`'s own
     /// `run_retries_past_a_transient_executable_file_busy_and_still_succeeds`).
+    /// Closing on that error rather than on a timer means the first attempt
+    /// always sees the busy binary and only the runner's retry can succeed,
+    /// however loaded the host.
     #[cfg(target_os = "linux")]
-    fn busy_fake_herdr(
-        dir: &Path,
-        body: &str,
-    ) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+    fn busy_fake_herdr(dir: &Path, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("herdr-fake");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let held_open = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            drop(held_open);
-        });
-        (path, closer)
+        mv_engine::mv_herdr::run::hold_open_until_spawn_retry(path.to_str().unwrap(), held_open);
+        path
     }
 
     /// Card `20261119-b-5f7cf6`: `workers`' `agent list` must ride out a
@@ -3483,13 +3483,12 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     #[cfg(target_os = "linux")]
     fn agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let (fake, closer) = busy_fake_herdr(
+        let fake = busy_fake_herdr(
             dir.path(),
             r#"printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"sandbox-scou-sb","agent_status":"working"}]}}'"#,
         );
 
         let agents = fetch_live_agents(fake.to_str().unwrap());
-        closer.join().unwrap();
 
         let agents = agents.expect("agent list must survive ExecutableFileBusy");
         assert_eq!(agents.len(), 1);
@@ -3505,10 +3504,9 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     #[cfg(target_os = "linux")]
     fn pane_read_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let (fake, closer) = busy_fake_herdr(dir.path(), r#"printf 'argv:%s\n' "$*""#);
+        let fake = busy_fake_herdr(dir.path(), r#"printf 'argv:%s\n' "$*""#);
 
         let content = fetch_pane_content(fake.to_str().unwrap(), "w1:p1");
-        closer.join().unwrap();
 
         assert_eq!(
             content.as_deref(),

@@ -268,7 +268,7 @@ codex = \"m\"
 
     fn init_git_repo(path: &Path) {
         std::fs::create_dir(path).unwrap();
-        assert!(std::process::Command::new("git")
+        assert!(mv_state::worktrees::test_support::git()
             .args(["init", "-q"])
             .arg(path)
             .status()
@@ -339,6 +339,14 @@ codex = \"m\"
                 )
                 .unwrap();
         });
+        // Card `20261212-b-dd1ba7`: a positive signal first. The holder
+        // has one descriptor on the sidecar; `new` and `add` each open one
+        // inside `acquire`, so three means both reached the flock poll. One
+        // that skipped the lock never opens it, and this wait fails.
+        mv_state::worktrees::test_support::wait_for_open_descriptors(
+            &dir.path().join("config.toml.lock"),
+            3,
+        );
         // Long enough that an unlocked `new` would have git-init'd and
         // registered (the skipped-lock falsifier writes within this
         // window). A locked `new` must not touch the file until we drop.
@@ -360,8 +368,12 @@ codex = \"m\"
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(lock);
-        let new_result = new_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let add_result = add_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let new_result = new_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+            .unwrap();
+        let add_result = add_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+            .unwrap();
         new_worker.join().unwrap();
         add_worker.join().unwrap();
         assert_eq!(
@@ -417,7 +429,11 @@ codex = \"m\"
             tx.send(run(args.subcommand_matches("new").unwrap()).map_err(|e| e.code()))
                 .unwrap();
         });
-        let result = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: a dry-run that took the held
+        // sidecar would wait the full timeout and then fail.
+        let result = rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2)
+            .unwrap();
         worker.join().unwrap();
         assert_eq!(result, Ok(()), "dry-run must not wait on the config lock");
         assert!(

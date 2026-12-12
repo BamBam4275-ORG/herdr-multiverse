@@ -769,14 +769,25 @@ mod tests {
     #[test]
     fn a_ticket_persists_after_the_enqueuing_process_exits() {
         let dir = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "queue_store::tests::queue_helper_process"])
+        // Card `20261212-b-dd1ba7`: capture the helper's output so a failed
+        // enqueue reports its own panic, not a bare status. The helper
+        // spawns no descendants, so its pipes close when it exits.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "queue_store::tests::queue_helper_process",
+                "--nocapture",
+            ])
             .env(HELPER_STATE, dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stdin(Stdio::null())
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "helper exited {}; stderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         let snap = store(dir.path()).snapshot().unwrap();
         assert_eq!(task_ids(&snap), ["task-from-child"]);
     }
@@ -795,14 +806,22 @@ mod tests {
             held_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+            .unwrap();
         let started = Instant::now();
         let snap = store.snapshot();
         let waited = started.elapsed();
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert_eq!(task_ids(&snap.unwrap()), ["task-a"]);
-        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: a snapshot that took the held lock
+        // would wait the full timeout, while a lock-free read slowed by a
+        // loaded host still finishes well inside this.
+        assert!(
+            waited < mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2,
+            "waited {waited:?}"
+        );
     }
 
     // Revert that fails it: skip (or treat as empty) a ticket that does not

@@ -662,14 +662,22 @@ mod tests {
             held_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+            .unwrap();
         let started = std::time::Instant::now();
         let state = load_snapshot(dir.path());
         let waited = started.elapsed();
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert_eq!(state.unwrap().active["g"].remaining_lanes, 2);
-        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: a snapshot that took the held lock
+        // would wait the full timeout, while a lock-free read slowed by a
+        // loaded host still finishes well inside this.
+        assert!(
+            waited < mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2,
+            "waited {waited:?}"
+        );
     }
 
     #[test]

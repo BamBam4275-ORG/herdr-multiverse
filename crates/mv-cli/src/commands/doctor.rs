@@ -1060,8 +1060,10 @@ mod tests {
     /// Card `20261119-b-5f7cf6`: doctor's Herdr probes run through the
     /// shared runner, so a binary briefly held open for writing — exactly
     /// what makes Linux's `execve` return `ExecutableFileBusy` — is
-    /// retried rather than reported as a missing Herdr. Linux-only: macOS
-    /// `exec` ignores an open write fd, so this would pass vacuously there.
+    /// retried rather than reported as a missing Herdr. The write fd closes
+    /// on the first retryable spawn error, not on a timer, so the first
+    /// attempt always sees the busy binary. Linux-only: macOS `exec`
+    /// ignores an open write fd, so this would pass vacuously there.
     #[test]
     #[cfg(target_os = "linux")]
     fn herdr_probe_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
@@ -1071,13 +1073,9 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\nprintf 'herdr 0.9.5\\n'\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         let held_open = std::fs::OpenOptions::new().write(true).open(&fake).unwrap();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            drop(held_open);
-        });
+        mv_engine::mv_herdr::run::hold_open_until_spawn_retry(fake.to_str().unwrap(), held_open);
 
         let probe = run_herdr(fake.to_str().unwrap(), &["--version"]);
-        closer.join().unwrap();
 
         assert_eq!(probe, Some((0, "herdr 0.9.5\n".to_string())));
     }

@@ -9,6 +9,21 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.48] - 2026-12-12
+
+### Fixed
+
+- Dispatch: overflow workers no longer pile into one row of the Nexus tab.
+  Herdr splits one pane at a time, so a width split never makes a new
+  full-height column; the old pick of the rightmost column's tallest pane
+  kept choosing the pane the last width split made, narrowing that one row
+  while the others kept their full width. Dispatch now picks across every
+  worker pane: while any is at least 24 rows tall, the largest one splits
+  down; otherwise the widest one splits right. Ties go to the tallest (down)
+  or largest (right), then the rightmost, then the lowest pane. After a down
+  split, rows are evened out within the new pane's column; after a right
+  split, widths are evened out across the new pane's row.
+
 ## [0.1.47] - 2026-12-12
 
 ### Added

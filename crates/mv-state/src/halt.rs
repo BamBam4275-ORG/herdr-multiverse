@@ -788,14 +788,18 @@ mod tests {
                 };
                 tx.send(result.map_err(|e| e.kind())).unwrap();
             });
+            // Card `20261212-b-dd1ba7`: a positive signal that the worker
+            // opened halt.lock inside `acquire` (a mutation that skipped the
+            // lock never does, and this wait fails), then a short window for
+            // it to poll the held flock instead of a bare sleep.
+            crate::worktrees::test_support::wait_for_open_descriptors(&halt_lock_path(&dir), 2);
             let premature = rx.recv_timeout(Duration::from_millis(150));
             let halted_while_locked = read_halt_state(&dir).halted;
             drop(lock);
-            let result = premature
-                .as_ref()
-                .ok()
-                .cloned()
-                .unwrap_or_else(|| rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            let result = premature.as_ref().ok().cloned().unwrap_or_else(|| {
+                rx.recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+                    .unwrap()
+            });
             worker.join().unwrap();
 
             assert!(premature.is_err(), "clear={clear}: must wait for halt.lock");

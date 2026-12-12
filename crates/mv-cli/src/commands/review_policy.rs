@@ -700,7 +700,7 @@ mod tests {
     // -- finding 5: `--lane` risk classification -------------------------
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = mv_state::worktrees::test_support::git()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -933,7 +933,7 @@ mod tests {
         let repo = repo_with_lane_branch("20261101-fixer-abcdef", "src/auth/login.rs");
         git(repo.path(), &["checkout", "-q", &branch]);
         let tip = {
-            let output = std::process::Command::new("git")
+            let output = mv_state::worktrees::test_support::git()
                 .current_dir(repo.path())
                 .args(["rev-parse", "HEAD"])
                 .output()

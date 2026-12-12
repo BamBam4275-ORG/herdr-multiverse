@@ -259,17 +259,31 @@ mod tests {
 
         let guard = acquire(&path, "test", Duration::from_secs(5)).unwrap();
 
+        // Card `20261212-b-dd1ba7`: prove the block positively rather than
+        // sleeping and checking the thread has not finished. A short
+        // acquire must time out while the lock is held, and the blocking
+        // acquire that follows may only return after the release is flagged.
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let path_for_thread = path.clone();
+        let released_for_thread = std::sync::Arc::clone(&released);
         let handle = thread::spawn(move || {
+            let contended = acquire(&path_for_thread, "test", Duration::from_millis(100));
+            assert!(
+                matches!(contended, Err(LockError::Timeout(_))),
+                "second thread acquired a held lock"
+            );
             tx.send(()).unwrap();
-            let _second = acquire(&path_for_thread, "test", Duration::from_secs(5)).unwrap();
+            let _second = acquire(&path_for_thread, "test", LOCK_ACQUIRE_TIMEOUT).unwrap();
+            assert!(
+                released_for_thread.load(std::sync::atomic::Ordering::SeqCst),
+                "second thread acquired the lock before the first released it"
+            );
         });
 
-        rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert!(!handle.is_finished(), "second thread acquired a held lock");
-
+        rx.recv_timeout(LOCK_ACQUIRE_TIMEOUT)
+            .expect("second thread never reported contention");
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(guard);
         handle.join().unwrap();
     }
@@ -317,15 +331,32 @@ mod tests {
     /// path to hold, and the child skips the test body entirely.
     const HOLD_MARKER_VAR: &str = "MV_CORE_LOCK_TEST_HOLD_PATH";
 
+    fn stderr_tail(bytes: &[u8], n: usize) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
+
     #[test]
     fn a_second_process_times_out_while_another_process_holds_it() {
         // This test doubles as its own helper child: re-exec'd with
         // `HOLD_MARKER_VAR` set, it holds the lock instead of asserting
         // anything, so the parent can observe real cross-process
-        // contention rather than two threads in one process.
+        // contention rather than two threads in one process. It reports
+        // the lock held with a ready file and keeps it until the parent
+        // writes the release file, not for a fixed time.
         if let Ok(path) = std::env::var(HOLD_MARKER_VAR) {
-            let _guard = acquire(Path::new(&path), "test", Duration::from_secs(10)).unwrap();
-            thread::sleep(Duration::from_secs(10));
+            let path = PathBuf::from(path);
+            let _guard = acquire(&path, "test", Duration::from_secs(30)).unwrap();
+            fs::write(path.with_extension("ready"), b"").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !path.with_extension("release").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "parent never released the held lock"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
             return;
         }
 
@@ -338,37 +369,47 @@ mod tests {
             .arg("lock::tests::a_second_process_times_out_while_another_process_holds_it")
             .arg("--nocapture")
             .env(HOLD_MARKER_VAR, &path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("failed to spawn helper child process");
 
-        // Poll for the child to actually hold the lock rather than
-        // sleeping a fixed guess: try to acquire it ourselves — an
-        // uncontended acquire returns immediately, so sleep between
-        // attempts ourselves — retrying until it fails (meaning the child
-        // now holds it) or we give up and fail the test outright.
-        let child_has_lock = (0..150).any(|_| {
-            let acquired = match acquire(&path, "test", Duration::from_millis(1)) {
-                Ok(_guard) => false,
-                Err(LockError::Timeout(_)) => true,
-                Err(other) => panic!("unexpected error while polling: {other}"),
-            };
-            if !acquired {
+        // The ready file appears only once the child holds the lock. Wait
+        // however long a loaded host takes to start it, but stop at once
+        // if it exits first, with its stderr in the message.
+        let ready = path.with_extension("ready");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready.exists() {
+            let exited = child.try_wait().unwrap();
+            if exited.is_none() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
+                continue;
             }
-            acquired
-        });
-        assert!(child_has_lock, "child process never acquired the lock");
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "child process never acquired the lock (exit {}); stderr tail:\n{}",
+                output.status,
+                stderr_tail(&output.stderr, 40)
+            );
+        }
 
-        match acquire(&path, "test", Duration::from_millis(300)) {
+        let contended = acquire(&path, "test", Duration::from_millis(300));
+        fs::write(path.with_extension("release"), b"").unwrap();
+        let output = child.wait_with_output().unwrap();
+        match contended {
             Err(LockError::Timeout(timeout_err)) => {
                 assert_eq!(timeout_err.path, path);
             }
             Ok(_guard) => panic!("acquired a lock a separate process holds"),
             Err(other) => panic!("expected a timeout error, got {other}"),
         }
-
-        let _ = child.kill();
-        let _ = child.wait();
+        assert!(
+            output.status.success(),
+            "lock-holding child exited {}; stderr tail:\n{}",
+            output.status,
+            stderr_tail(&output.stderr, 40)
+        );
     }
 
     #[cfg(unix)]

@@ -695,7 +695,7 @@ fn running_lane_refuses_and_wait_succeeds_once_finished() {
     );
     assert_code(&existing_name, 1);
 
-    // With --wait 5s, finish the task from a background thread after 300ms -> succeeds!
+    // Allow the background finisher and rename process ample scheduling time.
     let status_file = task_dir.join("status");
     let finisher = thread::spawn(move || {
         thread::sleep(Duration::from_millis(300));
@@ -704,7 +704,7 @@ fn running_lane_refuses_and_wait_succeeds_once_finished() {
     let waited = mv_in(
         &fx.sandbox,
         &fx.hub,
-        &["projects", "rename", "alpha", "beta", "--wait", "5s"],
+        &["projects", "rename", "alpha", "beta", "--wait", "120s"],
     );
     finisher.join().unwrap();
     assert_code(&waited, 0);

@@ -2208,7 +2208,7 @@ mod tests {
 
     fn git_init(path: &Path) {
         fs::create_dir_all(path).unwrap();
-        assert!(std::process::Command::new("git")
+        assert!(mv_state::worktrees::test_support::git()
             .args(["init", "-q"])
             .arg(path)
             .status()
@@ -3277,6 +3277,10 @@ mod tests {
                 .unwrap();
             })
         };
+        // Card `20261212-b-dd1ba7`: a positive signal that the write opened
+        // the sidecar inside `acquire` (a write that skipped the lock never
+        // does, and this wait fails), then a short window for it to poll.
+        mv_state::worktrees::test_support::wait_for_open_descriptors(Path::new(&lock_path), 2);
         let premature = rx.recv_timeout(std::time::Duration::from_millis(150));
         fs::write(
             &config_path,
@@ -3287,11 +3291,10 @@ mod tests {
         )
         .unwrap();
         drop(lock);
-        let result = premature
-            .as_ref()
-            .ok()
-            .cloned()
-            .unwrap_or_else(|| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let result = premature.as_ref().ok().cloned().unwrap_or_else(|| {
+            rx.recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+                .unwrap()
+        });
         worker.join().unwrap();
         assert!(
             premature.is_err(),
@@ -3398,8 +3401,11 @@ codex = \"m\"
             )
             .unwrap();
         });
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: an add blocked on a sidecar that
+        // onboard held while prompting would wait the full timeout, while a
+        // slow but unblocked add on a loaded host still finishes in time.
         let result = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2)
             .expect("add must not block while onboard is prompting");
         worker.join().unwrap();
         result
@@ -3497,6 +3503,10 @@ codex = \"m\"
             tx.send(result).unwrap();
         });
 
+        // Card `20261212-b-dd1ba7`: a positive signal that onboard opened
+        // the sidecar inside `acquire` (a write that skipped the lock never
+        // does, and this wait fails), then a short window for it to poll.
+        mv_state::worktrees::test_support::wait_for_open_descriptors(Path::new(&lock_path), 2);
         let premature = rx.recv_timeout(std::time::Duration::from_millis(250));
         let while_held = fs::read_to_string(&config).unwrap();
         let concurrent_canonical = fs::canonicalize(&concurrent_repo).unwrap();
@@ -3514,7 +3524,7 @@ codex = \"m\"
         let result = match premature {
             Ok(result) => result,
             Err(_) => rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
                 .expect("onboard should finish once the config sidecar lock drops"),
         };
         worker.join().unwrap();
@@ -3621,8 +3631,10 @@ codex = \"m\"
             .map_err(|error| error.to_string());
             tx.send(result).unwrap();
         });
+        // Half of `LOCK_ACQUIRE_TIMEOUT`: a dry-run that took the held
+        // sidecar would wait the full timeout and then fail.
         let result = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2)
             .expect("onboard --dry-run must not wait on the config sidecar lock");
         worker.join().unwrap();
         result.expect("dry-run should succeed");

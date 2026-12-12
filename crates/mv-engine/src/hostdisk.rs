@@ -1420,7 +1420,7 @@ mod tests {
     /// the same refusal `multiverse worktrees <root> --prune` itself hits.
     fn init_repo(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
-        let output = std::process::Command::new("git")
+        let output = mv_state::worktrees::test_support::git()
             .current_dir(dir)
             .args(["init", "-q"])
             .output()

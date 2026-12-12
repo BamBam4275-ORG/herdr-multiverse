@@ -1895,6 +1895,8 @@ fn reconcile_project_inner(
             Ok(indices) => indices,
             Err(error) => {
                 eprintln!("warning: {error}; did not record reconcile outcomes");
+                #[cfg(test)]
+                RECONCILE_WRITE_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
                 Vec::new()
             }
         }
@@ -2035,6 +2037,17 @@ pub fn reconcile_settled(
 #[cfg(test)]
 thread_local! {
     static LOCKED_RECORD_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECONCILE_WRITE_ERROR: std::cell::RefCell<Option<LogError>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The error behind this thread's last "did not record reconcile
+/// outcomes" warning, if any since the previous call. `reconcile_settled`
+/// reports that failure only on stderr, so a test needs this to tell a
+/// `LockTimeout` from any other write failure.
+#[cfg(test)]
+fn take_reconcile_write_error() -> Option<LogError> {
+    RECONCILE_WRITE_ERROR.with(std::cell::RefCell::take)
 }
 
 fn read_task_index_records(log_path: &Path) -> std::io::Result<Vec<crate::index::IndexedRecord>> {
@@ -5362,7 +5375,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = crate::worktrees::test_support::git()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -8110,6 +8123,42 @@ mod tests {
         (release_tx, handle)
     }
 
+    /// The receiving end of a writer's first `LockTimeout`, and the hook
+    /// that writer installs with `crate::log::with_lock_retry_hook`: it
+    /// reports each timeout, then holds the retry until the lock holder
+    /// has let go, so the retry never races the release.
+    fn lock_retry_signals() -> (
+        mpsc::Receiver<mpsc::Sender<()>>,
+        impl FnMut() + Send + 'static,
+    ) {
+        let (timed_out_tx, timed_out_rx) = mpsc::channel();
+        let hook = move || {
+            let (released_tx, released_rx) = mpsc::channel();
+            if timed_out_tx.send(released_tx).is_ok() {
+                let _ = released_rx.recv_timeout(Duration::from_secs(60));
+            }
+        };
+        (timed_out_rx, hook)
+    }
+
+    /// Wait for the writer's first `LockTimeout` while `holder` still has
+    /// the lock, release it, then let the writer retry. `timed_out` drops
+    /// here, so any later timeout's hook returns at once.
+    fn release_after_first_lock_timeout(
+        timed_out: mpsc::Receiver<mpsc::Sender<()>>,
+        release_tx: mpsc::Sender<()>,
+        holder: thread::JoinHandle<()>,
+    ) {
+        let released_tx = timed_out
+            .recv_timeout(Duration::from_secs(60))
+            .expect("writer never reported a LockTimeout while the lock was held");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // An error only means the writer stopped waiting; its own result
+        // still decides the test.
+        let _ = released_tx.send(());
+    }
+
     #[test]
     fn append_outcome_if_absent_retries_a_held_lock_and_records() {
         let root = temp_dir("outcome-lock-retry");
@@ -8123,21 +8172,22 @@ mod tests {
             "# Result\ndone.\n",
         );
         let (release_tx, holder) = hold_project_lock(&root);
+        let (timed_out, hook) = lock_retry_signals();
         let root_for_writer = root.to_path_buf();
         let writer = thread::spawn(move || {
-            crate::log::with_test_lock_timeout(Duration::from_millis(80), || {
-                append_outcome_if_absent(
-                    &root_for_writer,
-                    "20250101-fixer-aaaaaa",
-                    TaskStatus::Done,
-                    "reconciled",
-                    None,
-                )
+            crate::log::with_lock_retry_hook(hook, || {
+                crate::log::with_test_lock_timeout(Duration::from_secs(1), || {
+                    append_outcome_if_absent(
+                        &root_for_writer,
+                        "20250101-fixer-aaaaaa",
+                        TaskStatus::Done,
+                        "reconciled",
+                        None,
+                    )
+                })
             })
         });
-        thread::sleep(Duration::from_millis(150));
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
+        release_after_first_lock_timeout(timed_out, release_tx, holder);
         assert!(writer.join().unwrap());
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(log.contains("event=result\ttask=20250101-fixer-aaaaaa\tstatus=done"));
@@ -8148,16 +8198,17 @@ mod tests {
         let root = temp_dir("reconcile-lock-retry");
         let expected = seed_unrecorded_candidates(&root, 3);
         let (release_tx, holder) = hold_project_lock(&root);
+        let (timed_out, hook) = lock_retry_signals();
         let root_for_writer = root.to_path_buf();
         let writer = thread::spawn(move || {
-            crate::log::with_test_lock_timeout(Duration::from_millis(80), || {
-                let mut agents = FakeAgents::new(&[]);
-                reconcile_settled(&root_for_writer, None, &mut agents)
+            crate::log::with_lock_retry_hook(hook, || {
+                crate::log::with_test_lock_timeout(Duration::from_secs(1), || {
+                    let mut agents = FakeAgents::new(&[]);
+                    reconcile_settled(&root_for_writer, None, &mut agents)
+                })
             })
         });
-        thread::sleep(Duration::from_millis(150));
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
+        release_after_first_lock_timeout(timed_out, release_tx, holder);
         let written = writer.join().unwrap();
         assert_eq!(written, expected);
     }
@@ -8273,13 +8324,30 @@ mod tests {
         let start = std::time::Instant::now();
         while !barrier.exists() {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
+                start.elapsed() < std::time::Duration::from_secs(120),
                 "reconcile worker barrier timed out"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // LockTimeout is the production project-lock budget; two workers on
+        // a loaded host can exhaust it on a correct run. Retry only that
+        // error: a rerun skips whatever the other worker already recorded.
+        let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut agents = FakeAgents::new(&[]);
-        let _ = reconcile_settled(&root, None, &mut agents);
+        loop {
+            let _ = reconcile_settled(&root, None, &mut agents);
+            match take_reconcile_write_error() {
+                None => break,
+                Some(LogError::LockTimeout(_)) if std::time::Instant::now() < retry_until => {}
+                Some(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    fn stderr_tail(bytes: &[u8], n: usize) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
     }
 
     #[test]
@@ -8300,15 +8368,24 @@ mod tests {
                     .env_remove("HERDR_PANE_ID")
                     .env_remove("HERDR_SOCKET_PATH")
                     .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
                     .spawn()
                     .unwrap(),
             );
         }
         std::fs::write(root.join("start"), b"go").unwrap();
-        for child in &mut children {
-            let status = child.wait().unwrap();
-            assert!(status.success(), "reconcile worker failed: {status}");
+        let mut failures = Vec::new();
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() {
+                failures.push(format!(
+                    "reconcile worker exited {}; stderr tail:\n{}",
+                    output.status,
+                    stderr_tail(&output.stderr, 40)
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 
         let log_text = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         let mut result_counts: HashMap<String, usize> = HashMap::new();

@@ -12147,7 +12147,7 @@ review_scope = "repo"
     // --- --into lane adoption (critic finding 1, card 20261102-b-0a4062) --
 
     fn git(dir: &Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
+        let output = mv_state::worktrees::test_support::git()
             .current_dir(dir)
             .args(args)
             .output()
@@ -12934,7 +12934,7 @@ review_scope = "repo"
             ],
         );
         let commit_a = String::from_utf8(
-            std::process::Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(&project)
                 .args(["rev-parse", "HEAD"])
@@ -12959,7 +12959,7 @@ review_scope = "repo"
             ],
         );
         let commit_b = String::from_utf8(
-            std::process::Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(&project)
                 .args(["rev-parse", "HEAD"])
@@ -12983,7 +12983,7 @@ review_scope = "repo"
         let out = store.review_scope().unwrap();
 
         let expected_base = String::from_utf8(
-            std::process::Command::new("git")
+            mv_state::worktrees::test_support::git()
                 .arg("-C")
                 .arg(&project)
                 .args(["rev-parse", "--short", &commit_a])
