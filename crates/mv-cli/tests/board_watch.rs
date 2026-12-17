@@ -19,6 +19,75 @@ const PTY_TEST: &str = r#"
 import errno, fcntl, json, os, pathlib, pty, select, signal, struct
 import subprocess, sys, tempfile, termios, time
 
+# Like a shell, this session leader keeps the controlling terminal alive
+# until the test has checked the board child's terminal restoration.
+LEADER = """
+import os, pathlib, subprocess, sys, time
+root = pathlib.Path(os.environ['WATCH_FIXTURE'])
+parent_pid = int(sys.argv[1])
+deadline = time.monotonic() + 60
+p = subprocess.Popen(sys.argv[2:])
+try:
+    (root / 'pid.tmp').write_text(str(p.pid))
+    (root / 'pid.tmp').rename(root / 'pid')
+    while p.poll() is None:
+        if (os.getppid() != parent_pid or (root / 'leader-exit').exists()
+                or time.monotonic() >= deadline):
+            break
+        time.sleep(0.01)
+    else:
+        (root / 'rc.tmp').write_text(str(p.returncode))
+        (root / 'rc.tmp').rename(root / 'rc')
+        while not (root / 'leader-exit').exists():
+            if os.getppid() != parent_pid or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+finally:
+    if p.poll() is None:
+        p.kill()
+    p.wait(timeout=5)
+"""
+
+
+class Board:
+    def __init__(self, leader, root):
+        self.leader, self.root = leader, root
+        self.pid, self.returncode = None, None
+
+    def wait_for_pid(self):
+        deadline = time.monotonic() + 5
+        while not (self.root / 'pid').exists():
+            assert self.leader.poll() is None, 'terminal leader exited before publishing board pid'
+            assert time.monotonic() < deadline, 'terminal leader never published board pid'
+            time.sleep(0.01)
+        self.pid = int((self.root / 'pid').read_text())
+
+    def poll(self):
+        if self.returncode is None and (self.root / 'rc').exists():
+            self.returncode = int((self.root / 'rc').read_text())
+        assert self.leader.poll() is None, 'terminal leader exited before terminal checks'
+        return self.returncode
+
+    def close(self):
+        try:
+            # Startup may have failed before wait_for_pid returned.
+            if self.pid is None and (self.root / 'pid').exists():
+                self.pid = int((self.root / 'pid').read_text())
+            if self.pid is not None and not (self.root / 'rc').exists():
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        finally:
+            (self.root / 'leader-exit').touch()
+            try:
+                self.leader.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.leader.kill()
+                self.leader.wait(timeout=5)
+                raise
+
+
 binary = sys.argv[1]
 for action, expected in [(signal.SIGTERM, 143), (signal.SIGINT, 130),
                          (signal.SIGHUP, 129), (b'\x03', 0), (b'q', 0), (b'\x1b', 0)]:
@@ -78,9 +147,12 @@ else:
                     if error.errno != errno.EIO:
                         raise
         try:
-            proc = subprocess.Popen([binary, 'board', '--all', '--watch', '0.1', '--read-only'],
-                                    cwd=project, env=env, stdin=slave, stdout=slave, stderr=slave,
-                                    preexec_fn=attach_tty)
+            proc = Board(subprocess.Popen(
+                [sys.executable, '-c', LEADER, str(os.getpid()), binary,
+                 'board', '--all', '--watch', '0.1', '--read-only'],
+                cwd=project, env=env, stdin=slave, stdout=slave, stderr=slave,
+                preexec_fn=attach_tty), root)
+            proc.wait_for_pid()
             deadline = time.monotonic() + 30
             while not (root / 'blocked').exists():
                 drain(0.02)
@@ -109,16 +181,18 @@ else:
             assert b'\x1b[?25h' in chunks, ('cursor not shown', action, bytes(chunks))
             assert termios.tcgetattr(slave) == before, ('termios not restored', action)
         finally:
-            (root / 'release').touch()
-            if proc is not None:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=5)
-            if (root / 'blocked').exists():
-                deadline = time.monotonic() + 5
-                while not (root / 'finished').exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                assert (root / 'finished').exists(), 'fake Herdr failed to finish after release'
-            os.close(slave)
-            os.close(master)
+            try:
+                (root / 'release').touch()
+                try:
+                    if proc is not None:
+                        proc.close()
+                finally:
+                    if (root / 'blocked').exists():
+                        deadline = time.monotonic() + 5
+                        while not (root / 'finished').exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        assert (root / 'finished').exists(), 'fake Herdr failed to finish after release'
+            finally:
+                os.close(slave)
+                os.close(master)
 "#;

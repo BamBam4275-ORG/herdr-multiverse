@@ -9,6 +9,22 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-12-17
+
+### Security
+
+- Heavy-job queue operations now use verified directory descriptors and
+  refuse symlinked directories and symlinked, hard-linked, or non-regular
+  files, preventing hostile queue entries from redirecting filesystem access
+  outside the queue. FIFO order, capacity rules, grants, and inherited slot
+  locks keep their existing formats and behavior.
+- Queue file validation also verifies the opened inode against its directory
+  entry before chmod, locks, or writes, while tolerating concurrent removal
+  and replacement. Queue records are limited to 64 KiB, ticket publication
+  preserves existing names, and unrelated pool or grant directories no longer
+  block operations. Every binary sharing a host queue must be upgraded for
+  the filesystem hardening to protect that host.
+
 ## [0.1.51] - 2026-12-17
 
 ### Fixed

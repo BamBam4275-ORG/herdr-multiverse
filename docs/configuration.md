@@ -1077,6 +1077,21 @@ that daemonizes keeps the slot until it exits. That shows as `orphaned` in
 lease or timeout. The state directory must be on a local filesystem,
 because `flock` over a network filesystem does not give these guarantees.
 
+Queue access anchors `heavy/` and its subdirectories to open directory
+descriptors. Symlinked queue directories and symlinked, hard-linked, or
+non-regular queue files are refused with an error naming the entry. Queue
+files remain `0600` and directories `0700`. Records larger than 64 KiB are
+refused. Operations inspect only the pool and grants directories they use;
+snapshots inspect all pools and skip dot-names in `tickets/`. This protects
+filesystem access once every binary sharing the queue on the host has been
+upgraded. It does not authenticate the contents of records written by a lane.
+
+New tickets use no-replace rename on Linux and macOS when the filesystem
+supports it. Otherwise, the destination is checked under `heavy.lock` before
+rename; that mutex serializes cooperating ticket publishers, so an existing
+ticket cannot be overwritten by another publisher. A hostile writer can still
+forge queue contents. Holder and grant updates replace their previous records.
+
 **Inspecting.** `multiverse heavy status [--json] [--pool local|remote]`
 lists each pool's holders, FIFO waiters, and each project's held/waiting
 counts and effective caps. JSON adds a `projects` array to each pool, with

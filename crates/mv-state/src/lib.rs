@@ -10,6 +10,7 @@ pub mod gauge;
 pub mod github_freshness;
 pub mod grant_store;
 pub mod halt;
+mod heavy_dir;
 pub mod heavy_store;
 pub mod hostsleep_store;
 pub mod index;
