@@ -9,6 +9,16 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.51] - 2026-12-17
+
+### Fixed
+
+- The plugin board pane now prints once and leaves an interactive shell prompt,
+  including after report failures, without leaking managed-action exports.
+- Explicit `board --watch` responds to q, Esc and Ctrl-C during blocked refreshes
+  and restores terminal modes, the primary screen and the cursor on termination
+  signals before exiting with status 128 plus the signal number.
+
 ## [0.1.50] - 2026-12-12
 
 ### Changed

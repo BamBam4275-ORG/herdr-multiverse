@@ -125,7 +125,10 @@ pub struct BoardFrame {
 /// call `watch` directly to pin behavior (such as failing fast on the
 /// first resolve) without entering raw terminal mode.
 pub trait BoardWatchLoop {
-    fn watch(&self, render: &dyn Fn() -> Result<BoardFrame, Failure>) -> Result<(), Failure>;
+    fn watch(
+        &self,
+        render: Box<dyn FnMut() -> Result<BoardFrame, Failure> + Send>,
+    ) -> Result<(), Failure>;
 }
 
 struct LiveWatch {
@@ -141,22 +144,22 @@ impl Default for LiveWatch {
 }
 
 impl BoardWatchLoop for LiveWatch {
-    fn watch(&self, render: &dyn Fn() -> Result<BoardFrame, Failure>) -> Result<(), Failure> {
-        // Fail fast on the first resolve, with the same error the
-        // non-watch path would show, before ever entering raw mode.
+    fn watch(
+        &self,
+        mut render: Box<dyn FnMut() -> Result<BoardFrame, Failure> + Send>,
+    ) -> Result<(), Failure> {
+        // Resolve errors before changing terminal modes. Subsequent renders
+        // run on watch's detached worker and cannot block terminal input.
         let first = render()?;
 
-        struct Adapter<'a> {
-            render: &'a dyn Fn() -> Result<BoardFrame, Failure>,
+        struct Adapter {
+            render: Box<dyn FnMut() -> Result<BoardFrame, Failure> + Send>,
             last: BoardFrame,
             first: bool,
         }
-        impl watch::BoardSource for Adapter<'_> {
+        impl watch::BoardSource for Adapter {
             fn poll(&mut self) -> (Vec<String>, watch::Fingerprint) {
-                // `mv_board::watch::BoardSource::poll` has no way to
-                // surface a `Result` — a mid-watch resolve failure keeps
-                // the last good frame on screen rather than tearing down
-                // the loop or showing a blank one.
+                // A mid-watch resolve failure preserves the last good frame.
                 if self.first {
                     self.first = false;
                 } else if let Ok(lines) = (self.render)() {
@@ -171,8 +174,12 @@ impl BoardWatchLoop for LiveWatch {
             last: first,
             first: true,
         };
-        watch::run(adapter, self.tick)
-            .map_err(|error| Failure::Operation(format!("board --watch failed: {error}")))
+        match watch::run(adapter, self.tick)
+            .map_err(|error| Failure::Operation(format!("board --watch failed: {error}")))?
+        {
+            Some(signal) => Err(Failure::Reported((128 + signal) as u8)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -257,7 +264,7 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     validate_scope_combination(args)?;
     let source = board_data::LiveSource::load(args)?;
     let tick = watch_tick(args, source.refresh_seconds());
-    run_with(args, &source, &LiveWatch { tick })
+    run_with(args, source, &LiveWatch { tick })
 }
 
 /// Non-tty / missing-`COLUMNS` fallback — `cmd_board`'s own
@@ -406,7 +413,7 @@ fn validate_scope_combination(args: &ArgMatches) -> Result<(), Failure> {
 
 fn run_with(
     args: &ArgMatches,
-    source: &dyn BoardDataSource,
+    source: impl BoardDataSource + Send + 'static,
     watch_loop: &dyn BoardWatchLoop,
 ) -> Result<(), Failure> {
     let is_tty = {
@@ -421,8 +428,8 @@ fn run_with(
         watch_loop,
         is_tty,
         clear,
-        &|| resolve_width_for(is_tty),
-        &|| resolve_height_for(is_tty),
+        move || resolve_width_for(is_tty),
+        move || resolve_height_for(is_tty),
         &mut stdout,
     )
 }
@@ -430,17 +437,20 @@ fn run_with(
 #[allow(clippy::too_many_arguments)]
 fn run_with_io(
     args: &ArgMatches,
-    source: &dyn BoardDataSource,
+    source: impl BoardDataSource + Send + 'static,
     watch_loop: &dyn BoardWatchLoop,
     is_tty: bool,
     clear: bool,
-    width_probe: &dyn Fn() -> usize,
-    height_probe: &dyn Fn() -> usize,
+    width_probe: impl Fn() -> usize + Send + 'static,
+    height_probe: impl Fn() -> usize + Send + 'static,
     out: &mut impl std::io::Write,
 ) -> Result<(), Failure> {
     validate_scope_combination(args)?;
     let scope = BoardScope::resolve(args);
+    let watching = is_watch(args);
+    let owned_args = args.clone();
     let render_fn = move || -> Result<BoardFrame, Failure> {
+        let args = &owned_args;
         let options = RenderOptions {
             width: width_probe(),
             height: auto_height(args, is_tty, height_probe()),
@@ -463,8 +473,8 @@ fn run_with_io(
         }
         Ok(BoardFrame { lines, fingerprint })
     };
-    if is_watch(args) {
-        return watch_loop.watch(&render_fn);
+    if watching {
+        return watch_loop.watch(Box::new(render_fn));
     }
     let frame = render_fn()?;
     write_one_shot(out, &frame.lines, clear)
@@ -478,6 +488,7 @@ mod tests {
     use mv_board::card::DispatchedTaskSnapshot;
     use mv_board::render::{FleetHealth, ProjectSnapshot};
 
+    #[derive(Clone, Copy)]
     struct Fixed(fn() -> BoardView);
     impl BoardDataSource for Fixed {
         fn snapshot(&self, _scope: &BoardScope) -> Result<(Option<String>, BoardView), Failure> {
@@ -643,7 +654,7 @@ mod tests {
 
     #[test]
     fn unconfigured_board_needs_config() {
-        let err = run_with(&matches(&["board"]), &Unconfigured, &LiveWatch::default()).unwrap_err();
+        let err = run_with(&matches(&["board"]), Unconfigured, &LiveWatch::default()).unwrap_err();
         assert_eq!(err.code(), 3);
     }
 
@@ -651,7 +662,7 @@ mod tests {
     fn here_and_all_together_is_an_error_not_needs_config() {
         let err = run_with(
             &matches(&["board", "--here", "--all"]),
-            &Unconfigured,
+            Unconfigured,
             &LiveWatch::default(),
         )
         .unwrap_err();
@@ -662,7 +673,7 @@ mod tests {
     fn here_and_active_together_is_also_an_error() {
         let err = run_with(
             &matches(&["board", "--here", "--active"]),
-            &Unconfigured,
+            Unconfigured,
             &LiveWatch::default(),
         )
         .unwrap_err();
@@ -673,7 +684,7 @@ mod tests {
     fn here_and_named_projects_together_is_also_an_error() {
         let err = run_with(
             &matches(&["board", "one", "--here"]),
-            &Unconfigured,
+            Unconfigured,
             &LiveWatch::default(),
         )
         .unwrap_err();
@@ -684,7 +695,7 @@ mod tests {
     fn all_and_named_projects_together_is_an_error() {
         let err = run_with(
             &matches(&["board", "one", "--all"]),
-            &Unconfigured,
+            Unconfigured,
             &LiveWatch::default(),
         )
         .unwrap_err();
@@ -714,7 +725,7 @@ mod tests {
                 fleet_health: FleetHealth::default(),
             })
         });
-        assert!(run_with(&matches(&["board"]), &source, &LiveWatch::default()).is_ok());
+        assert!(run_with(&matches(&["board"]), source, &LiveWatch::default()).is_ok());
     }
 
     #[test]
@@ -725,12 +736,7 @@ mod tests {
                 fleet_health: FleetHealth::default(),
             })
         });
-        assert!(run_with(
-            &matches(&["board", "--all"]),
-            &source,
-            &LiveWatch::default()
-        )
-        .is_ok());
+        assert!(run_with(&matches(&["board", "--all"]), source, &LiveWatch::default()).is_ok());
     }
 
     #[test]
@@ -741,7 +747,9 @@ mod tests {
         // any of that happens, which this proves without touching a
         // terminal.
         let err = LiveWatch::default()
-            .watch(&|| Err(Failure::Config("no projects configured".into())))
+            .watch(Box::new(|| {
+                Err(Failure::Config("no projects configured".into()))
+            }))
             .unwrap_err();
         assert_eq!(err.code(), 3);
     }
@@ -750,7 +758,7 @@ mod tests {
     fn watch_without_a_configured_source_reports_the_same_error_as_the_non_watch_path() {
         let err = run_with(
             &matches(&["board", "--watch"]),
-            &Unconfigured,
+            Unconfigured,
             &LiveWatch::default(),
         )
         .unwrap_err();
@@ -762,7 +770,7 @@ mod tests {
         let source = Fixed(|| BoardView::Message(vec!["no active projects".to_string()]));
         assert!(run_with(
             &matches(&["board", "--active"]),
-            &source,
+            source,
             &LiveWatch::default()
         )
         .is_ok());
@@ -947,12 +955,12 @@ mod tests {
         let mut small_buf = Vec::new();
         run_with_io(
             &args,
-            &source,
+            source,
             &LiveWatch::default(),
             true,
             should_clear_screen(true, Some("xterm-256color")),
-            &|| 100,
-            &|| 26,
+            || 100,
+            || 26,
             &mut small_buf,
         )
         .unwrap();
@@ -971,12 +979,12 @@ mod tests {
         let mut large_buf = Vec::new();
         run_with_io(
             &args,
-            &source,
+            source,
             &LiveWatch::default(),
             true,
             should_clear_screen(true, Some("xterm-256color")),
-            &|| 100,
-            &|| 56,
+            || 100,
+            || 56,
             &mut large_buf,
         )
         .unwrap();
@@ -1015,12 +1023,12 @@ mod tests {
         let mut buf = Vec::new();
         run_with_io(
             &matches(&["board", "--no-color"]),
-            &source,
+            source,
             &LiveWatch::default(),
             false,
             should_clear_screen(false, Some("xterm-256color")),
-            &|| 80,
-            &|| 24,
+            || 80,
+            || 24,
             &mut buf,
         )
         .unwrap();

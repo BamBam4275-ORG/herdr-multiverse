@@ -17,7 +17,7 @@
 #   - [[link_handlers]]: there is no Multiverse link type to handle.
 id = "multiverse"
 name = "Multiverse"
-version = "0.1.50"
+version = "0.1.51"
 min_herdr_version = "0.9.0"
 description = "A Herdr-native multi-agent system: read-only reports, an explicit Start action that opens live agent sessions, and an Import Python action that copies config and state."
 platforms = ["linux", "macos"]
@@ -94,8 +94,8 @@ command = ["scripts/plugin-action.sh", "import-python"]
 
 [[actions]]
 id = "multiverse-dashboard"
-title = "Multiverse: Open live board"
-description = "Focus the live card board if it is already open in this workspace or session; otherwise open it. Read-only — writes nothing."
+title = "Multiverse: Open board"
+description = "Focus the board pane if it is already open in this workspace or session; otherwise print the board once and leave a shell prompt. The report is read-only."
 contexts = ["global"]
 # Idempotent wrapper around the dashboard [[panes]] entrypoint: list, then
 # plugin pane focus or plugin pane open. Never closes or kills a pane.
@@ -117,10 +117,10 @@ command = ["scripts/reclaim-preview.sh"]
 
 [[panes]]
 id = "dashboard"
-title = "Multiverse Dashboard"
-description = "Opt-in live card board (opened explicitly via `multiverse-dashboard` or `plugin pane open`, never by default on `start`), redrawing until q/Ctrl-C or the pane is closed. Read-only — writes nothing."
+title = "Multiverse Board"
+description = "Print the read-only board once, then leave an interactive shell prompt to run it again. Open explicitly via `multiverse-dashboard` or `plugin pane open`."
 placement = "tab"
-command = ["scripts/plugin-action.sh", "board", "--all", "--watch", "--read-only"]
+command = ["scripts/dashboard-pane.sh"]
 
 [[events]]
 # Herdr 0.9.5 has no interval event; wake a debounced, status-file-gated

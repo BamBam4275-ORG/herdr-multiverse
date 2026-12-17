@@ -165,10 +165,15 @@ herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse
 herdr plugin pane open --plugin multiverse --entrypoint dashboard
 ```
 
-`multiverse-dashboard` ("Multiverse: Open live board") focuses a live
-dashboard pane already open in the current workspace, or elsewhere in this
-session, and opens the `dashboard` pane if none is open. It never closes or
-kills a pane. Bind it in your own Herdr config (`~/.config/herdr/config.toml`
+`multiverse-dashboard` ("Multiverse: Open board") focuses a board pane already
+open in the current workspace, or elsewhere in this session, and opens the
+`dashboard` pane if none is open. A new pane prints
+`board --all --read-only` once and then leaves an interactive shell prompt,
+even if the report fails. Run the command again when you want a fresh board.
+The managed-action environment stays in the report process. The prompt uses
+`$SHELL` when executable, otherwise `/bin/sh`. Focusing an existing pane
+preserves its current shell. It never closes or kills a pane. Bind it in your
+own Herdr config (`~/.config/herdr/config.toml`
 or wherever you keep it) — do not put this in a project repo:
 
 ```toml
@@ -176,7 +181,7 @@ or wherever you keep it) — do not put this in a project repo:
 key = "prefix+d"
 type = "plugin_action"
 command = "multiverse.multiverse-dashboard"
-description = "open live Multiverse board"
+description = "open Multiverse board"
 ```
 
 The `type = "plugin_action"` / `command = "<plugin-id>.<action-id>"` shape is
@@ -211,9 +216,8 @@ the home `multiverse` workspace — a Nexus pane seeded as your cross-project
 chat, plus an unfocused `board` tab and pane that runs
 `board --all --read-only` once (no `--watch` by default; pass `--dashboard`
 to `multiverse start`, set `[board].dashboard_tab = ["multiverse"]` or
-`true` in `config.toml`, or invoke `multiverse-dashboard` when you want
-auto-refresh). Add a `[projects.multiverse]` section to
-`config.toml` to use it; only a `short` (e.g. `short = "mv"`) is required,
+`true` in `config.toml` when you want auto-refresh). Add a
+`[projects.multiverse]` section to `config.toml` to use it; only a `short` (e.g. `short = "mv"`) is required,
 and `path` is optional — it defaults to `<state dir>/home`, created on first
 `start` if it does not exist. Open (or focus) an individual project's own
 Nexus with `multiverse start` from inside its directory, `multiverse start

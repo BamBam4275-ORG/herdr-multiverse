@@ -158,7 +158,8 @@ Plugin actions in `herdr-plugin.toml` invoke the same binary:
 (opens or focuses the `dashboard` pane), `multiverse-inspect-task` (runs
 `tasks --read-only --for-pane` for the focused pane),
 `multiverse-reclaim-preview` (runs `tasks --read-only --reclaimable`),
-and the `dashboard` pane (`board --all --watch --read-only`).
+and the `dashboard` pane (`board --all --read-only` once, followed by an
+interactive shell prompt).
 `multiverse-start` runs the same `start` handler as the CLI.
 `dispatch` and `council` are deliberately absent from the action list.
 See [`docs/install.md`](install.md) for the install path.

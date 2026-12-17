@@ -225,63 +225,81 @@ fn is_quit(event: &Event) -> bool {
     classify_event(event) == WatchAction::Quit
 }
 
-fn watch_loop<B>(
-    terminal: &mut Terminal<B>,
-    source: &mut impl BoardSource,
-    tick: Duration,
-) -> io::Result<()>
-where
-    B: Backend,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
-    watch_loop_with(
-        terminal,
-        source,
-        tick,
-        |timeout| {
-            if event::poll(timeout)? {
-                Ok(Some(event::read()?))
-            } else {
-                Ok(None)
-            }
-        },
-        std::time::Instant::now,
-    )
-}
-
+// Only this thread owns the terminal. The worker owns all source state and
+// sends completed frames; quitting never waits for a blocked source to return.
 fn watch_loop_with<B>(
     terminal: &mut Terminal<B>,
-    source: &mut impl BoardSource,
+    mut source: impl BoardSource + Send + 'static,
     tick: Duration,
     mut read_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
-    mut now: impl FnMut() -> std::time::Instant,
-) -> io::Result<()>
+    signal: impl Fn() -> Option<i32>,
+) -> io::Result<Option<i32>>
 where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let (lines, fingerprint) = source.poll();
-    draw(terminal, &lines)?;
-    let mut last_fingerprint = Some(fingerprint);
-    let mut next_refresh = now() + tick;
+    use std::sync::mpsc::{self, TryRecvError};
+    use std::time::Instant;
+
+    let (request, requests) = mpsc::sync_channel(1);
+    let (frames, ready) = mpsc::sync_channel(1);
+    // Deliberately detached: a scoped thread or join on quit would hang
+    // behind a slow filesystem/subprocess read. No terminal writes here.
+    let _worker = std::thread::Builder::new()
+        .name("board-render".into())
+        .spawn(move || {
+            while requests.recv().is_ok() {
+                let frame =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.poll()));
+                let panicked = frame.is_err();
+                if frames.send(frame).is_err() || panicked {
+                    break;
+                }
+            }
+        })?;
+    request.send(()).map_err(io::Error::other)?;
+    let mut pending = true;
+    let mut last_fingerprint = None;
+    let mut last_lines: Option<Vec<String>> = None;
+    let mut next_refresh = Instant::now();
+    let mut next_poll = Instant::now();
     loop {
-        // Never wait more than 1s for an event even when `tick` is much
-        // longer, so q/Esc/Ctrl-C and a resize stay responsive instead of
-        // being stuck behind a long refresh interval.
-        let timeout = Duration::from_secs(1).min(next_refresh.saturating_duration_since(now()));
-        if let Some(ev) = read_event(timeout)? {
+        if let Some(signal) = signal() {
+            return Ok(Some(signal));
+        }
+        if let Some(ev) = read_event(Duration::from_millis(50))? {
             match classify_event(&ev) {
-                WatchAction::Quit => return Ok(()),
-                WatchAction::Resize => last_fingerprint = None,
+                WatchAction::Quit => return Ok(None),
+                WatchAction::Resize => {
+                    last_fingerprint = None;
+                    if let Some(lines) = &last_lines {
+                        draw(terminal, lines)?;
+                    }
+                }
                 WatchAction::Ignore => {}
             }
         }
-        let (lines, fingerprint) = source.poll();
-        let current = now();
-        if redraw_due(last_fingerprint, fingerprint, current >= next_refresh) {
-            draw(terminal, &lines)?;
-            last_fingerprint = Some(fingerprint);
-            next_refresh = current + tick;
+        match ready.try_recv() {
+            Ok(Ok((lines, fingerprint))) => {
+                pending = false;
+                let current = Instant::now();
+                if redraw_due(last_fingerprint, fingerprint, current >= next_refresh) {
+                    draw(terminal, &lines)?;
+                    last_fingerprint = Some(fingerprint);
+                    next_refresh = current + tick;
+                }
+                last_lines = Some(lines);
+                next_poll = current + Duration::from_secs(1).min(tick);
+            }
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(TryRecvError::Disconnected) => {
+                return Err(io::Error::other("board render worker disconnected"));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if !pending && Instant::now() >= next_poll {
+            request.send(()).map_err(io::Error::other)?;
+            pending = true;
         }
     }
 }
@@ -290,10 +308,45 @@ fn redraw_due(last: Option<Fingerprint>, current: Fingerprint, interval_elapsed:
     interval_elapsed || should_redraw(last, current)
 }
 
-/// Restores cooked mode, the primary screen, and the cursor on every
-/// exit path — including a panic inside `watch_loop` — so a failed
-/// `disable_raw_mode` cannot skip `LeaveAlternateScreen` the way the
-/// previous `?` chain did.
+/// Install before touching terminal modes, and keep installed until restoration
+/// finishes. Signal handlers only set flags; all terminal IO runs normally here.
+struct WatchSignals {
+    received: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl WatchSignals {
+    fn install() -> io::Result<Self> {
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = Self {
+            received: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ids: Vec::new(),
+        };
+        for signal in [SIGINT, SIGTERM, SIGHUP] {
+            signals.ids.push(signal_hook::flag::register_usize(
+                signal,
+                std::sync::Arc::clone(&signals.received),
+                signal as usize,
+            )?);
+        }
+        Ok(signals)
+    }
+
+    fn received(&self) -> Option<i32> {
+        let signal = self.received.load(std::sync::atomic::Ordering::SeqCst);
+        (signal != 0).then_some(signal as i32)
+    }
+}
+
+impl Drop for WatchSignals {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+/// Restores even when raw-mode entry or alternate-screen setup fails partway.
 struct TerminalRestore;
 
 impl Drop for TerminalRestore {
@@ -304,17 +357,43 @@ impl Drop for TerminalRestore {
     }
 }
 
-/// Run the `--watch` loop against a real terminal: an alternate screen,
-/// crossterm event polling on `tick`, and `q`/Esc/Ctrl-C to quit. Restores
-/// the terminal on the way out even if `source` or the draw call errors.
-pub fn run(mut source: impl BoardSource, tick: Duration) -> io::Result<()> {
-    enable_raw_mode()?;
+/// Run watch with responsive input and an owned background source. Returns the
+/// received termination signal, if any, after restoring the terminal. The CLI
+/// maps it to exit status 128+signal. Normal key quits return `None`.
+pub fn run(source: impl BoardSource + Send + 'static, tick: Duration) -> io::Result<Option<i32>> {
+    let signals = WatchSignals::install()?;
+    let outcome = with_raw_terminal(|| {
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        watch_loop_with(
+            &mut terminal,
+            source,
+            tick,
+            |timeout| {
+                if event::poll(timeout)? {
+                    Ok(Some(event::read()?))
+                } else {
+                    Ok(None)
+                }
+            },
+            || signals.received(),
+        )
+    });
+    // A signal may have arrived during cleanup or alongside a key/error.
+    if let Some(signal) = signals.received() {
+        return Ok(Some(signal));
+    }
+    outcome
+}
+
+// Arm restoration before enabling raw mode. In particular, failure in the
+// following setup action must not strand a terminal after raw-mode entry.
+fn with_raw_terminal<T>(action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let _restore = TerminalRestore;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    watch_loop(&mut terminal, &mut source, tick)
+    enable_raw_mode()?;
+    action()
 }
 
 #[cfg(test)]
@@ -323,36 +402,165 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
-    fn row10_watch_paints_before_waiting_for_the_first_event() {
+    fn keys_quit_within_one_second_while_render_is_blocked() {
         use crossterm::event::KeyEvent;
-        use std::cell::Cell;
-        let polls = Cell::new(0);
-        struct Source<'a>(&'a Cell<usize>);
-        impl BoardSource for Source<'_> {
-            fn poll(&mut self) -> (Vec<String>, Fingerprint) {
-                self.0.set(self.0.get() + 1);
-                (vec!["first frame".into()], 1)
+        use std::sync::mpsc;
+        use std::time::Instant;
+        for key in [
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            struct Blocked {
+                entered: mpsc::Sender<()>,
+                release: mpsc::Receiver<()>,
+                first: bool,
             }
+            impl BoardSource for Blocked {
+                fn poll(&mut self) -> (Vec<String>, Fingerprint) {
+                    if self.first {
+                        self.first = false;
+                    } else {
+                        self.entered.send(()).unwrap();
+                        // Would block for 30s without the test's release.
+                        let _ = self.release.recv_timeout(Duration::from_secs(30));
+                    }
+                    (vec!["first frame".into()], 1)
+                }
+            }
+            let (entered, started) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+            let mut quit_at = None;
+            let guard = Instant::now();
+            let result = watch_loop_with(
+                &mut terminal,
+                Blocked {
+                    entered,
+                    release: wait,
+                    first: true,
+                },
+                Duration::from_millis(1),
+                |timeout| {
+                    assert!(
+                        guard.elapsed() < Duration::from_secs(5),
+                        "worker never blocked"
+                    );
+                    if started.try_recv().is_ok() {
+                        quit_at = Some(Instant::now());
+                        return Ok(Some(Event::Key(key)));
+                    }
+                    std::thread::sleep(timeout);
+                    Ok(None)
+                },
+                || None,
+            );
+            let elapsed = quit_at
+                .expect("quit was sent during blocked render")
+                .elapsed();
+            let _ = release.send(());
+            assert_eq!(result.unwrap(), None);
+            assert!(elapsed < Duration::from_secs(1), "quit took {elapsed:?}");
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(0, 0)].symbol(), "f", "first frame was drawn");
         }
-        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-        watch_loop_with(
-            &mut terminal,
-            &mut Source(&polls),
-            Duration::from_secs(300),
-            |timeout| {
-                assert!(polls.get() > 0, "first frame must be painted immediately");
-                assert!(
-                    timeout <= Duration::from_secs(1),
-                    "probe at least once a second"
-                );
-                Ok(Some(Event::Key(KeyEvent::new(
-                    KeyCode::Char('q'),
-                    KeyModifiers::NONE,
-                ))))
-            },
-            std::time::Instant::now,
-        )
-        .unwrap();
+    }
+
+    // Invoked only by the PTY driver below, with an isolated environment.
+    #[test]
+    fn terminal_cleanup_child() {
+        let Ok(mode) = std::env::var("MV_WATCH_CLEANUP_TEST") else {
+            return;
+        };
+        match mode.as_str() {
+            "early-error" => {
+                // Inject failure precisely after raw entry, before alt-screen entry.
+                assert!(with_raw_terminal(|| Err::<(), _>(io::Error::other("setup"))).is_err());
+            }
+            "error" => {
+                assert!(with_raw_terminal(|| {
+                    execute!(io::stdout(), EnterAlternateScreen)?;
+                    Err::<(), _>(io::Error::other("input/draw"))
+                })
+                .is_err());
+            }
+            "panic" => {
+                struct Panics;
+                impl BoardSource for Panics {
+                    fn poll(&mut self) -> (Vec<String>, Fingerprint) {
+                        panic!("render panic");
+                    }
+                }
+                run(Panics, Duration::from_secs(300)).unwrap();
+            }
+            _ => panic!("unknown cleanup test mode"),
+        }
+    }
+
+    #[test]
+    fn terminal_restores_after_setup_failure_error_and_render_panic() {
+        let output = std::process::Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import fcntl, os, pathlib, pty, select, struct, subprocess, sys, tempfile, termios, time
+for mode in ('early-error', 'error', 'panic'):
+    with tempfile.TemporaryDirectory(prefix='mv-watch-cleanup-') as tmp:
+        root = pathlib.Path(tmp)
+        for name in ('home', 'config', 'state', 'project'):
+            (root / name).mkdir()
+        fake = root / 'fake-herdr'
+        fake.write_text('#!/bin/sh\nexit 99\n')
+        fake.chmod(0o700)
+        env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(root / 'home'),
+               'HERDR_BIN_PATH': str(fake), 'HERDR_PLUGIN_CONFIG_DIR': str(root / 'config'),
+               'HERDR_PLUGIN_STATE_DIR': str(root / 'state'), 'TERM': 'xterm-256color',
+               'MV_WATCH_CLEANUP_TEST': mode, 'RUST_TEST_THREADS': '1'}
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 20, 80, 0, 0))
+        before = termios.tcgetattr(slave)
+        data = bytearray()
+        child = None
+        def attach():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        def drain(timeout):
+            if select.select([master], [], [], timeout)[0]:
+                data.extend(os.read(master, 65536))
+        try:
+            child = subprocess.Popen([sys.argv[1], '--exact', 'watch::tests::terminal_cleanup_child',
+                                      '--nocapture'], stdin=slave, stdout=slave, stderr=slave,
+                                     cwd=root / 'project', env=env, preexec_fn=attach)
+            deadline = time.monotonic() + 10
+            while child.poll() is None and time.monotonic() < deadline:
+                drain(0.02)
+            assert child.poll() is not None, ('cleanup child hung', mode, bytes(data))
+            for _ in range(10):
+                drain(0)
+            assert child.returncode == (101 if mode == 'panic' else 0), (mode, bytes(data))
+            assert b'\x1b[?1049l' in data, (mode, bytes(data))
+            assert b'\x1b[?25h' in data, (mode, bytes(data))
+            assert termios.tcgetattr(slave) == before, ('raw mode leaked', mode)
+            if mode != 'early-error':
+                assert b'\x1b[?1049h' in data, ('alternate screen never entered', mode)
+        finally:
+            if child is not None:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+            os.close(slave)
+            os.close(master)
+"#,
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .output()
+            .expect("run terminal cleanup PTY regression");
+        assert!(
+            output.status.success(),
+            "terminal cleanup regression failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     #[test]

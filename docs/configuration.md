@@ -1296,6 +1296,15 @@ shell-backed `board` pane (so pressing `q` returns to the shell rather than
 closing the tab, and a stale tab record whose pane is gone is detected and
 reopened on the next `start`).
 
+The plugin `dashboard` pane opened by `multiverse-dashboard` prints the board
+once and leaves an interactive shell prompt, also after a report failure.
+It does not auto-refresh. Explicit `board --watch` uses an alternate screen;
+`q`, Esc and Ctrl-C return promptly even while a refresh is blocked. SIGINT,
+SIGTERM and SIGHUP restore cooked input, the primary screen and the cursor
+before exiting with status 128 plus the signal number (130, 143 and 129).
+Errors and panics also restore the terminal. Frame collection runs on an
+owned background thread; quitting does not join a blocked refresh.
+
 ## Roster files
 
 Accounts and roles both live in `config.toml` — there is no separate

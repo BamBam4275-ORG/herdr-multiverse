@@ -1,6 +1,6 @@
 #!/bin/sh
-# Open or focus the live Multiverse dashboard pane (herdr-plugin.toml
-# [[panes]] id = "dashboard", title = "Multiverse Dashboard").
+# Open or focus the one-shot Multiverse board pane (herdr-plugin.toml
+# [[panes]] id = "dashboard", title = "Multiverse Board").
 #
 # Idempotent: if a dashboard pane is already open in the current workspace,
 # focus it; otherwise focus one already open in this session; otherwise
@@ -21,7 +21,7 @@ PLUGIN_ID=multiverse
 ENTRYPOINT=dashboard
 # Must match [[panes]] title. Herdr copies that onto the pane label when
 # the dashboard opens (finish_plugin_pane_open / set_manual_label).
-DASHBOARD_LABEL="Multiverse Dashboard"
+DASHBOARD_LABEL="Multiverse Board"
 
 if [ -n "${HERDR_BIN_PATH:-}" ]; then
     HERDR=$HERDR_BIN_PATH

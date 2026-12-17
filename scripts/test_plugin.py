@@ -76,6 +76,7 @@ class PluginTests(unittest.TestCase):
         (self.root / "bin").mkdir()
         shutil.copy2(REPO / "scripts/plugin-action.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/open-dashboard.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/dashboard-pane.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/inspect-task.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reclaim-preview.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reconcile-event.sh", self.root / "scripts")
@@ -91,6 +92,7 @@ class PluginTests(unittest.TestCase):
         self.env = {
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
             "HOME": self.temp.name,
+            "SHELL": "/bin/true",
             "HERDR_BIN_PATH": str(fake_herdr),
             "HERDR_PLUGIN_CONFIG_DIR": str(self.config),
             "HERDR_PLUGIN_STATE_DIR": str(self.state),
@@ -130,7 +132,7 @@ class PluginTests(unittest.TestCase):
             "multiverse-workers": ["workers"],
             "multiverse-import-python": ["import-python"],
             "multiverse-inspect-task": ["tasks", "--read-only", "--for-pane", "w1:p1"],
-            "dashboard": ["board", "--all", "--watch", "--read-only"],
+            "dashboard": ["board", "--all", "--read-only"],
         }
         entries = self.manifest["actions"] + self.manifest["panes"]
         self.assertEqual(
@@ -141,7 +143,7 @@ class PluginTests(unittest.TestCase):
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-dashboard"
         )
         self.assertEqual(dashboard["command"], ["scripts/open-dashboard.sh"])
-        self.assertEqual(dashboard["title"], "Multiverse: Open live board")
+        self.assertEqual(dashboard["title"], "Multiverse: Open board")
         self.assertEqual(dashboard["contexts"], ["global"])
         for entry in entries:
             if entry["id"] in ("multiverse-dashboard", "multiverse-reclaim-preview"):
@@ -161,6 +163,47 @@ class PluginTests(unittest.TestCase):
                 else:
                     self.assertEqual(env["MULTIVERSE_READ_ONLY"], "1")
 
+    def test_dashboard_prints_once_then_hands_over_to_clean_interactive_shell(self):
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "dashboard")
+        self.assertEqual(entry["command"], ["scripts/dashboard-pane.sh"])
+        shell = self.root / "fixture-shell"
+        shell.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "print(json.dumps({'shell': sys.argv[1:], 'env': dict(os.environ)}))\n"
+        )
+        shell.chmod(0o755)
+        for code in (0, 7):
+            with self.subTest(board_exit=code):
+                env = dict(self.env, SHELL=str(shell), FIXTURE_EXIT=str(code))
+                for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                    env.pop(key)
+                result = self.run_entry(entry, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                board, prompt = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(board["argv"], ["board", "--all", "--read-only"])
+                self.assertEqual(board["env"]["MULTIVERSE_READ_ONLY"], "1")
+                self.assertEqual(prompt["shell"], ["-i"])
+                for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                    self.assertNotIn(key, prompt["env"])
+
+    def test_dashboard_shell_fallback_and_config_failure_still_leave_prompt(self):
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "dashboard")
+        (self.config / "config.toml").unlink()
+        for shell in (None, "/no-such-shell", str(self.config)):
+            env = dict(self.env)
+            env.pop("SHELL", None)
+            if shell is not None:
+                env["SHELL"] = shell
+            result = subprocess.run(
+                entry["command"], cwd=self.root, env=env, input="echo shell-ready\nexit 0\n",
+                text=True, capture_output=True, timeout=5, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("config.toml", result.stderr)
+            self.assertEqual(result.stdout, "shell-ready\n")
+
     def test_missing_config_refuses_global_fallback_before_bootstrap(self):
         (self.config / "config.toml").unlink()
         self.binary.unlink()
@@ -172,7 +215,7 @@ class PluginTests(unittest.TestCase):
         entries = [
             entry
             for entry in self.manifest["actions"] + self.manifest["panes"]
-            if entry["id"] not in ("multiverse-import-python", "multiverse-dashboard")
+            if entry["id"] not in ("multiverse-import-python", "multiverse-dashboard", "dashboard")
         ]
         for entry in entries:
             with self.subTest(entry=entry["id"]):
@@ -572,7 +615,7 @@ class PluginTests(unittest.TestCase):
                 self._pane(
                     "w52:p99",
                     "w52",
-                    label="Multiverse Dashboard",
+                    label="Multiverse Board",
                 ),
             ]
         )
@@ -586,8 +629,8 @@ class PluginTests(unittest.TestCase):
     def test_dashboard_prefers_current_workspace(self):
         self._install_dashboard_herdr(
             [
-                self._pane("w52:p99", "w52", label="Multiverse Dashboard"),
-                self._pane("w99:p1", "w99", label="Multiverse Dashboard"),
+                self._pane("w52:p99", "w52", label="Multiverse Board"),
+                self._pane("w99:p1", "w99", label="Multiverse Board"),
             ]
         )
         env = self.env.copy()
@@ -602,7 +645,7 @@ class PluginTests(unittest.TestCase):
 
     def test_dashboard_focuses_session_pane_when_workspace_has_none(self):
         self._install_dashboard_herdr(
-            [self._pane("w52:p99", "w52", label="Multiverse Dashboard")]
+            [self._pane("w52:p99", "w52", label="Multiverse Board")]
         )
         env = self.env.copy()
         env["HERDR_WORKSPACE_ID"] = "w1"
@@ -616,7 +659,7 @@ class PluginTests(unittest.TestCase):
 
     def test_dashboard_parses_pretty_json_and_real_0_9_5_capture(self):
         self._install_dashboard_herdr(
-            [self._pane("w7:p3", "w7", label="Multiverse Dashboard")],
+            [self._pane("w7:p3", "w7", label="Multiverse Board")],
             pretty=True,
         )
         result = self._run_dashboard()
@@ -628,7 +671,7 @@ class PluginTests(unittest.TestCase):
 
         capture = json.loads((REPO / "fixtures/herdr/pane-list-0.9.5.json").read_text())
         capture["result"]["panes"].append(
-            self._pane("w99:p1", "w99", label="Multiverse Dashboard")
+            self._pane("w99:p1", "w99", label="Multiverse Board")
         )
         self._install_dashboard_herdr(
             None, raw=json.dumps(capture, separators=(",", ":"))
