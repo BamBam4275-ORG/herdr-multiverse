@@ -250,6 +250,23 @@ output directory must be empty. The script exports committed `HEAD`, creates
 one new commit on `main`, and runs the build, Rust tests, conformance checks,
 and available name/secret checks. It never adds a remote or pushes.
 
+Every exporter run streams stdout and stderr to the caller and saves both in
+one persistent log outside the export directory. The final summary prints
+`log: <absolute path>` after `overall: PASS` or `overall: FAIL`; failed runs
+also repeat each `FAIL:` check line in order. Early fatal exits print the log
+path too. `sync-public.sh` inherits this behavior, so diagnostics survive the
+removal of its disposable export even when a check fails.
+
+Set `MV_EXPORT_LOG_DIR` to an absolute directory to choose the log location.
+Otherwise it defaults to
+`${XDG_STATE_HOME:-$HOME/.local/state}/multiverse/export-logs`. The directory
+has mode `0700`, and each run creates a unique log with mode `0600`. A
+relative directory refuses with exit `2`; an unusable log location refuses
+with exit `1` before checks run. The log directory must be outside the
+export directory. Logs are never deleted automatically; retain or remove
+them as needed. Temporary capture pipes and archives are removed on exit,
+including HUP, INT, and TERM, while the log remains.
+
 Archive creation and extraction are checked separately. An archive failure
 stops before creating the new repository or running checks, even if Git has
 already emitted an otherwise readable archive. The temporary archive is

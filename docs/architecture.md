@@ -279,3 +279,7 @@ logic they cover.
   dispatches work to.
 - [`docs/configuration.md`](configuration.md) — how configuration and state
   are loaded and migrated.
+
+## Registered heavy-suite broker
+
+`mv-engine::codex_execpolicy` renders and validates the operator-installed Codex rule. Dispatch only reads matching rule bytes and adds the exact command or an owed-suite instruction to Codex briefs. `mv-cli::commands::heavy` checks raw argv, opens the trusted main-checkout script with descriptor-relative no-follow operations, clears the environment, and runs it through the existing remote FIFO store. No daemon or remote harness is added. Remote isolation belongs to the registered script; running lane code with host credentials defeats this boundary. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes).

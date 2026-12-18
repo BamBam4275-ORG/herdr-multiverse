@@ -11,6 +11,45 @@ their lanes; an uncapped run is how one lane takes the machine down.
 Running cargo or a test suite on a shared build host is a permissioned
 recipe, not a default you wait to be told. Caps are the defaults.
 
+### Registered suite broker
+
+If the dispatch brief names an exact absolute `multiverse --config … heavy
+suite` command, use that command unchanged for the registered remote suite.
+It accepts no extra arguments and already holds the remote FIFO slot. The
+operator-owned script applies remote isolation and resource caps. Do not wrap
+it in `heavy run`, which would try to acquire a second slot.
+
+If the brief says the rule is missing or stale after an upgrade, list the suite as owed in result.md.
+Do not install a rule from a lane, invoke the main-checkout script directly,
+request SSH/key access, or work around the sandbox. The operator installs the
+rule outside dispatched lanes with `heavy suite-rule --install --yes`, including
+after every plugin upgrade.
+
+The broker binds the run to the nearest same-uid Codex ancestor's exact lane
+root. Changing the command's cwd to a sibling lane, another project or a main
+checkout refuses before queue state is touched.
+
+The lane root is untrusted data on the local machine. Never run Git or project
+tooling in it or against it, including cwd, `-C`, `--work-tree` or `GIT_DIR`.
+Read tracked files through the trusted main repository instead:
+
+```sh
+git --git-dir="$MULTIVERSE_HEAVY_MAIN_ROOT/.git" archive "refs/heads/multiverse/$MULTIVERSE_TASK_ID"
+```
+
+The broker sets `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` for
+the script. Never use rsync merge filters (`-F`, `--filter=': ...'`) or
+symlink-following options such as `--copy-links`. Keep the registered script
+untracked or ignored and denied to lanes. If it is tracked, every change to
+that path, including its shebang, needs explicit review before merge.
+
+Scripts must treat a broken output pipe as lost contact and clean up the remote
+job. A shell script can use `trap '' PIPE` and handle write failures rather than
+let SIGPIPE terminate it before cleanup. If cleanup is uncertain, keep the
+session and slot held for operator handling. Lanes must set their tool timeout
+above the queue wait (`default_wait`) plus the suite runtime and cleanup time.
+The broker cannot forward signals after it is killed.
+
 ### Caps
 
 Export these, and wrap the heavy command:

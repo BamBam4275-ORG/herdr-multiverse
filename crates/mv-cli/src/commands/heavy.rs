@@ -3,11 +3,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -649,8 +651,748 @@ fn grant_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(),
     Ok(())
 }
 
+/// Resolve the account database, never HOME/USER or a caller-selected helper.
+/// The helper runs with an empty environment and a fixed absolute executable.
+fn operator_home() -> Result<PathBuf, Failure> {
+    let uid = rustix::process::getuid().as_raw();
+    #[cfg(target_os = "macos")]
+    let output = Command::new("/usr/bin/dscl")
+        .env_clear()
+        .args([".", "-search", "/Users", "UniqueID", &uid.to_string()])
+        .output()
+        .map_err(operation)?;
+    #[cfg(not(target_os = "macos"))]
+    let output = Command::new("/usr/bin/getent")
+        .env_clear()
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .map_err(operation)?;
+    if !output.status.success() {
+        return Err(operation(
+            "could not resolve operator home from account database",
+        ));
+    }
+    let account = String::from_utf8_lossy(&output.stdout);
+    #[cfg(target_os = "macos")]
+    let home = {
+        let name = account
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| operation("missing operator account"))?;
+        if name.contains('/') || name.starts_with('-') {
+            return Err(operation("invalid operator account"));
+        }
+        let output = Command::new("/usr/bin/dscl")
+            .env_clear()
+            .args([
+                ".",
+                "-read",
+                &["", "Users", name].join("/"),
+                "NFSHomeDirectory",
+            ])
+            .output()
+            .map_err(operation)?;
+        if !output.status.success() {
+            return Err(operation("could not resolve operator home"));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .strip_prefix("NFSHomeDirectory: ")
+            .unwrap_or("")
+            .to_owned()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let home = account.split(':').nth(5).unwrap_or("").to_owned();
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err(operation("could not resolve absolute operator home"));
+    }
+    Ok(home)
+}
+
+/// Compare raw argv before config loading or subprocess creation. The allow
+/// rule pins the *particular* canonical config/executable; this also enforces
+/// ordering and rejects every suffix that a Codex prefix rule would allow.
+fn suite_argv(argv: &[OsString]) -> Result<PathBuf, Failure> {
+    let valid = || -> Option<PathBuf> {
+        if argv.len() != 5 || argv[1] != "--config" || argv[3] != "heavy" || argv[4] != "suite" {
+            return None;
+        }
+        let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+        if Path::new(&argv[0]) != executable {
+            return None;
+        }
+        let config = PathBuf::from(&argv[2]);
+        if !config.is_absolute() || config.canonicalize().ok()? != config {
+            return None;
+        }
+        Some(config)
+    };
+    valid().ok_or_else(|| {
+        eprintln!("heavy: suite accepts no arguments");
+        Failure::Reported(2)
+    })
+}
+
+/// Every traversal is relative to an opened directory and refuses symlinks.
+/// Validation uses descriptor metadata, and execution keeps this same file.
+fn open_suite(root: &Path, relative: &Path) -> std::io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut directory = File::from(openat(CWD, root, flags | OFlags::DIRECTORY, Mode::empty())?);
+    let uid = rustix::process::getuid().as_raw();
+    let safe = |file: &File, directory: bool| -> std::io::Result<()> {
+        let meta = file.metadata()?;
+        if meta.uid() != uid
+            || meta.mode() & 0o022 != 0
+            || (directory && !meta.is_dir())
+            || (!directory && (!meta.is_file() || meta.nlink() != 1))
+        {
+            return Err(std::io::Error::other("unsafe suite file"));
+        }
+        Ok(())
+    };
+    safe(&directory, true)?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(std::io::Error::other(
+                "suite must stay beneath its main checkout",
+            ));
+        };
+        let is_dir = parts.peek().is_some();
+        let extra = if is_dir {
+            OFlags::DIRECTORY
+        } else {
+            OFlags::empty()
+        };
+        let file = File::from(openat(&directory, name, flags | extra, Mode::empty())?);
+        safe(&file, is_dir)?;
+        if !is_dir {
+            return Ok(file);
+        }
+        directory = file;
+    }
+    Err(std::io::Error::other("empty suite path"))
+}
+
+/// Read at offset zero without advancing the descriptor the interpreter uses.
+fn suite_interpreter(script: &File) -> std::io::Result<(&'static str, Option<String>)> {
+    let mut header = [0u8; 4096];
+    let n = script.read_at(&mut header, 0)?;
+    let end = header[..n]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(n);
+    let line = std::str::from_utf8(&header[..end]).unwrap_or("");
+    let invalid = || std::io::Error::other("unsafe suite interpreter");
+    let words: Vec<_> = line.split(' ').collect();
+    let (interpreter, rest) = match words.as_slice() {
+        ["#!/bin/sh", rest @ ..] => ("/bin/sh", rest),
+        ["#!/bin/bash", rest @ ..] => ("/bin/bash", rest),
+        ["#!/usr/bin/env", "bash", rest @ ..] => ("/bin/bash", rest),
+        _ => return Err(invalid()),
+    };
+    let option = match rest {
+        [] => None,
+        [option]
+            if option.starts_with('-')
+                && option.len() > 1
+                && option.as_bytes()[1..]
+                    .iter()
+                    .all(|byte| b"euxv".contains(byte)) =>
+        {
+            Some((*option).to_owned())
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((interpreter, option))
+}
+
+/// Own the process group from the instant spawn succeeds. On every early error,
+/// allow cleanup on TERM, then kill resistant descendants before dropping locks.
+struct SuiteChild {
+    child: Child,
+    complete: bool,
+}
+impl SuiteChild {
+    fn restored(child: Child, restored: Result<(), Errno>) -> std::io::Result<Self> {
+        let guard = Self {
+            child,
+            complete: false,
+        };
+        restored?;
+        Ok(guard)
+    }
+
+    fn wait_forwarding(&mut self, signals: &SignalFlags) -> std::io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                self.complete = true;
+                return Ok(status);
+            }
+            while let Some(signal) = signals.take() {
+                if let Some(pid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
+                    let _ = rustix::process::kill_process_group(pid, signal);
+                }
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+}
+impl Drop for SuiteChild {
+    fn drop(&mut self) {
+        if !self.complete {
+            if let Some(pid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
+                let _ = rustix::process::kill_process_group(pid, Signal::TERM);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                // Do not reap the leader before KILL: its pid pins the group
+                // id even if it exits while descendants are still cleaning up.
+                while Instant::now() < deadline {
+                    if rustix::process::test_kill_process_group(pid) == Err(Errno::SRCH) {
+                        break;
+                    }
+                    std::thread::sleep(WAIT_STEP);
+                }
+                let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+const SUITE_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// Drain after truncation so output cannot wedge the slot holder. Return one
+/// flag to the broker, which prints a single notice after both readers finish.
+fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: &Path) -> bool {
+    let mut remaining = SUITE_OUTPUT_LIMIT;
+    let mut truncated = false;
+    let mut buffer = [0; 4096];
+    let mut line = Vec::new();
+    let mut oversized = false;
+    let mut emit = |line: &[u8], newline: bool, oversized: bool| {
+        if oversized {
+            truncated = true;
+            return;
+        }
+        let text = String::from_utf8_lossy(line);
+        let text: String = text
+            .chars()
+            .filter(|c| (!c.is_control() || *c == '\t') && !unicode_format(*c))
+            .collect();
+        let mut text = mv_core::redact::redact_text(&text)
+            .replace(host, "[host]")
+            .replace(home.to_string_lossy().as_ref(), "[home]");
+        if newline {
+            text.push('\n');
+        }
+        let count = text.len().min(remaining);
+        let _ = output.write_all(&text.as_bytes()[..count]);
+        let _ = output.flush();
+        truncated |= count < text.len();
+        remaining -= count;
+    };
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &byte in &buffer[..n] {
+            if byte == b'\n' {
+                emit(&line, true, oversized);
+                line.clear();
+                oversized = false;
+            } else if line.len() < 16384 {
+                line.push(byte);
+            } else {
+                oversized = true;
+            }
+        }
+    }
+    if !line.is_empty() || oversized {
+        emit(&line, false, oversized);
+    }
+    truncated
+}
+
+// Unicode General_Category=Cf, including bidi controls and tag characters.
+fn unicode_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00ad | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f |
+        0x0890..=0x0891 | 0x08e2 | 0x180e | 0x200b..=0x200f |
+        0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f |
+        0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd |
+        0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a |
+        0xe0001 | 0xe0020..=0xe007f)
+}
+
+const CALLER_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CallerProcess {
+    pid: u32,
+    parent: u32,
+    uid: u32,
+    comm: PathBuf,
+}
+
+fn caller_refusal() -> Failure {
+    Failure::Config(
+        "heavy: suite requires its calling Codex session's own lane; no command was run".into(),
+    )
+}
+
+fn decimal(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn caller_process(pid: u32) -> Option<CallerProcess> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let field = |key: &str| -> Option<&str> {
+        let mut values = text.lines().filter_map(|line| line.strip_prefix(key));
+        let value = values.next()?.trim();
+        values.next().is_none().then_some(value)
+    };
+    let comm = field("Name:")?;
+    if comm.is_empty() || comm.chars().any(char::is_control) {
+        return None;
+    }
+    let found_pid = decimal(field("Pid:")?)?;
+    let parent = decimal(field("PPid:")?)?;
+    let uids = field("Uid:")?
+        .split_whitespace()
+        .map(decimal)
+        .collect::<Option<Vec<_>>>()?;
+    if found_pid != pid || uids.len() != 4 || uids.iter().any(|uid| *uid != uids[0]) {
+        return None;
+    }
+    Some(CallerProcess {
+        pid,
+        parent,
+        uid: uids[0],
+        comm: comm.into(),
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_caller_ps(pid: u32, text: &str) -> Option<CallerProcess> {
+    let line = text.strip_suffix('\n')?;
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    let (parent, rest) = line.trim_start().split_once(char::is_whitespace)?;
+    let (uid, comm) = rest.trim_start().split_once(char::is_whitespace)?;
+    let comm = comm.trim_start();
+    if comm.is_empty() {
+        return None;
+    }
+    Some(CallerProcess {
+        pid,
+        parent: decimal(parent)?,
+        uid: decimal(uid)?,
+        comm: PathBuf::from(comm),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn caller_process(pid: u32) -> Option<CallerProcess> {
+    let output = Command::new("/bin/ps")
+        .env_clear()
+        .args(["-o", "ppid=,uid=,comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    parse_caller_ps(pid, std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn caller_process(_: u32) -> Option<CallerProcess> {
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_caller_lsof(pid: u32, text: &str) -> Option<PathBuf> {
+    let lines: Vec<_> = text.split_terminator('\n').collect();
+    let [process, "fcwd", name] = lines.as_slice() else {
+        return None;
+    };
+    if !text.ends_with('\n') || *process != format!("p{pid}") {
+        return None;
+    }
+    let path = name.strip_prefix('n')?;
+    if path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
+        return None;
+    }
+    Some(path.into())
+}
+
+fn caller_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()?
+            .canonicalize()
+            .ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/sbin/lsof")
+            .env_clear()
+            .args(["-w", "-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .ok()?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return None;
+        }
+        parse_caller_lsof(pid, std::str::from_utf8(&output.stdout).ok()?)?
+            .canonicalize()
+            .ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[derive(Clone)]
+struct CallerIdentity {
+    own: CallerProcess,
+    chain: Vec<CallerProcess>,
+    cwd: Option<PathBuf>,
+    rechecked_own: Option<CallerProcess>,
+    rechecked: Option<Vec<CallerProcess>>,
+}
+
+fn calling_codex() -> Option<CallerIdentity> {
+    let own = caller_process(std::process::id())?;
+    let mut pid = own.parent;
+    let mut chain = Vec::new();
+    for _ in 0..CALLER_DEPTH {
+        if pid == 0 || chain.iter().any(|info: &CallerProcess| info.pid == pid) {
+            return None;
+        }
+        let info = caller_process(pid)?;
+        let codex = info.comm.file_name().is_some_and(|name| name == "codex");
+        pid = info.parent;
+        chain.push(info);
+        if codex {
+            let pid = chain.last()?.pid;
+            let cwd = caller_cwd(pid);
+            // Re-read every link after cwd, including the broker's parent.
+            // Refuse disappearing or changed records anywhere in the chain.
+            let rechecked_own = caller_process(own.pid);
+            let rechecked = chain.iter().map(|info| caller_process(info.pid)).collect();
+            return Some(CallerIdentity {
+                own,
+                chain,
+                cwd,
+                rechecked_own,
+                rechecked,
+            });
+        }
+    }
+    None
+}
+
+/// Pure admission decision. All paths supplied here have been canonicalized.
+/// The ancestor must be at the exact lane root; the broker may be below it.
+fn caller_lane(
+    caller: &CallerIdentity,
+    broker_cwd: &Path,
+    projects: &[PathBuf],
+) -> Option<(usize, String, PathBuf)> {
+    if caller.chain.is_empty()
+        || caller.chain.len() > CALLER_DEPTH
+        || caller.rechecked_own.as_ref() != Some(&caller.own)
+        || caller.rechecked.as_ref() != Some(&caller.chain)
+    {
+        return None;
+    }
+    let mut expected = caller.own.parent;
+    let mut seen = BTreeSet::new();
+    for (index, info) in caller.chain.iter().enumerate() {
+        if info.pid == 0
+            || info.pid != expected
+            || info.uid != caller.own.uid
+            || !seen.insert(info.pid)
+        {
+            return None;
+        }
+        expected = info.parent;
+        if info.comm.file_name().is_some_and(|name| name == "codex") {
+            if index + 1 != caller.chain.len() {
+                return None;
+            }
+            let lane = caller.cwd.as_ref()?;
+            if !broker_cwd.starts_with(lane) {
+                return None;
+            }
+            for (project, root) in projects.iter().enumerate() {
+                let worktrees = root.join(".multiverse/worktrees");
+                let relative = lane.strip_prefix(&worktrees).ok();
+                let Some(relative) = relative else {
+                    continue;
+                };
+                let mut parts = relative.components();
+                let Component::Normal(task) = parts.next()? else {
+                    return None;
+                };
+                let task = task.to_str()?;
+                if parts.next().is_none() && mv_core::id::is_valid_identifier(task) {
+                    return Some((project, task.to_owned(), lane.clone()));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn run_suite(config_path: &Path) -> Result<(), Failure> {
+    // Raw argv has already been checked. Scrub *before* parsing, whose default
+    // project paths may otherwise consult HOME/config/state environment.
+    // Detection only: a dynamic loader may have acted before main entered.
+    use std::os::unix::ffi::OsStrExt;
+    if std::env::vars_os()
+        .any(|(key, _)| key.as_bytes().starts_with(b"DYLD_") || key.as_bytes().starts_with(b"LD_"))
+    {
+        return Err(Failure::Config(
+            "heavy: loader environment is forbidden; no command was run".into(),
+        ));
+    }
+    let executable = std::env::current_exe().map_err(|_| caller_refusal())?;
+    mv_engine::codex_execpolicy::validate_broker_paths(&executable, config_path).map_err(|_| {
+        Failure::Config(
+            "heavy: unsafe broker executable/config location; no command was run".into(),
+        )
+    })?;
+    let caller = calling_codex().ok_or_else(caller_refusal)?;
+    let home = operator_home()?;
+    for (key, _) in std::env::vars_os() {
+        std::env::remove_var(key);
+    }
+    std::env::set_var("HOME", &home);
+    std::env::set_var("PATH", "/usr/bin:/bin");
+    let config =
+        mv_config::load::load_config(config_path).map_err(|e| Failure::Config(e.to_string()))?;
+    let state = config.heavy.suite_state_dir.as_deref().ok_or_else(|| {
+        Failure::Config("heavy: suite requires [heavy] suite_state_dir; no command was run".into())
+    })?;
+    mv_engine::codex_execpolicy::validate_broker_locations(&executable, config_path, &config)
+        .map_err(|_| {
+            Failure::Config(
+                "heavy: unsafe broker executable/config location; no command was run".into(),
+            )
+        })?;
+    let cwd = std::env::current_dir()
+        .and_then(|path| path.canonicalize())
+        .map_err(|_| caller_refusal())?;
+    let projects: Vec<_> = config
+        .projects
+        .iter()
+        .filter_map(|(name, project)| {
+            let path = Path::new(project.path.value()?);
+            if !path.is_absolute() {
+                return None;
+            }
+            Some((name, path.canonicalize().ok()?))
+        })
+        .collect();
+    let roots: Vec<_> = projects.iter().map(|(_, root)| root.clone()).collect();
+    let (index, task, lane) = caller_lane(&caller, &cwd, &roots).ok_or_else(caller_refusal)?;
+    let (project, root) = &projects[index];
+    let project = project.as_str();
+    let relative = config.heavy.suites.get(project).ok_or_else(|| {
+        Failure::Config(format!(
+            "heavy: no suite is registered for project {project:?}; no command was run"
+        ))
+    })?;
+    let host = config
+        .heavy
+        .build_host
+        .as_deref()
+        .filter(|_| config.heavy.remote_slots > 0)
+        .ok_or_else(|| {
+            Failure::Config(
+                "heavy: suite requires [heavy] build_host and remote_slots > 0; no command was run"
+                    .into(),
+            )
+        })?;
+    let unsafe_suite = || {
+        Failure::Config(format!(
+        "heavy: registered suite for project {project:?} is not a safe regular file beneath {}; no command was run", root.display()))
+    };
+    let script = open_suite(root, relative).map_err(|_| unsafe_suite())?;
+    let (interpreter, option) = suite_interpreter(&script).map_err(|_| unsafe_suite())?;
+    let limit = config.heavy.default_wait;
+    let meta = TicketMeta {
+        project: Some(project.to_owned()),
+        role: role_from_task_id(&task),
+        task_id: Some(task.clone()),
+        label: "registered remote suite".into(),
+        deadline: Some(mv_core::time::format_seconds_utc(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(limit.as_secs() as i64),
+        )),
+    };
+    let signals = SignalFlags::install().map_err(operation)?;
+    let started = Instant::now();
+    let mut ticket = heavy_store::enqueue_capped(
+        state,
+        "remote",
+        meta,
+        config.heavy.per_project_held,
+        config.heavy.per_project_waiting,
+    )
+    .map_err(|e| store_operation(state, e))?;
+    let mut last_position = None;
+    let slot = loop {
+        if let Some(signal) = signals.take() {
+            return Err(Failure::Reported(signal_exit_code(signal)));
+        }
+        if let Some(slot) = ticket
+            .try_admit(config.heavy.remote_slots)
+            .map_err(|e| store_operation(state, e))?
+        {
+            break slot;
+        }
+        let snapshot = heavy_store::snapshot(state).map_err(|e| store_operation(state, e))?;
+        let (position, holder) = queue_position(&snapshot, "remote", ticket.request_id());
+        let holder: String = holder
+            .chars()
+            .filter(|c| !c.is_control() && !unicode_format(*c))
+            .take(256)
+            .collect();
+        let holder = holder.replace(host, "[host]");
+        if last_position != Some(position) {
+            eprintln!("heavy: waiting for remote slot (position {position}; holder {holder})");
+            last_position = Some(position);
+        }
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(operation(format!(
+                "timed out after {}s waiting for remote slot (position {position})",
+                limit.as_secs()
+            )));
+        }
+        std::thread::sleep(WAIT_STEP.min(remaining));
+    };
+    if let Some(signal) = signals.take() {
+        return Err(Failure::Reported(signal_exit_code(signal)));
+    }
+    let mut command = Command::new(interpreter);
+    if let Some(option) = option {
+        command.arg(option);
+    }
+    command.arg(format!("/dev/fd/{}", script.as_raw_fd()));
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("MULTIVERSE_HEAVY_HOST", host)
+        .env("MULTIVERSE_HEAVY_MAIN_ROOT", root)
+        .env("MULTIVERSE_HEAVY_LANE_ROOT", &lane)
+        .env("MULTIVERSE_TASK_ID", &task)
+        .env("MULTIVERSE_HEAVY_JOB_ID", ticket.request_id())
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    // Production CLI is single-threaded until after this spawn. Restore both
+    // descriptors before starting the output readers; no unsafe pre_exec.
+    let fd = slot.inheritable_fd().map_err(operation)?;
+    let flags = fcntl_getfd(&script).map_err(operation)?;
+    fcntl_setfd(&script, flags.difference(FdFlags::CLOEXEC)).map_err(operation)?;
+    let child = command.spawn();
+    let restored_script = fcntl_setfd(&script, flags);
+    let restored_slot = fcntl_setfd(fd, FdFlags::CLOEXEC);
+    let mut child = SuiteChild::restored(
+        child.map_err(|_| operation("could not start registered suite"))?,
+        restored_script.and(restored_slot),
+    )
+    .map_err(operation)?;
+    let stdout = child.child.stdout.take().expect("piped suite stdout");
+    let stderr = child.child.stderr.take().expect("piped suite stderr");
+    let host_owned = host.to_owned();
+    let out_home = home.clone();
+    let out_host = host_owned.clone();
+    let out =
+        std::thread::spawn(move || suite_output(stdout, std::io::stdout(), &out_host, &out_home));
+    let err =
+        std::thread::spawn(move || suite_output(stderr, std::io::stderr(), &host_owned, &home));
+    let status = child.wait_forwarding(&signals).map_err(operation)?;
+    let out_truncated = out.join().unwrap_or(false);
+    let err_truncated = err.join().unwrap_or(false);
+    if out_truncated || err_truncated {
+        eprintln!("heavy: suite output truncated (1 MiB per stream; oversized lines discarded)");
+    }
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(Failure::Reported(code as u8))
+    }
+}
+
+fn suite_rule(args: &ArgMatches) -> Result<(), Failure> {
+    if std::env::var_os("MULTIVERSE_TASK_ID").is_some()
+        || std::env::current_dir()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .as_deref()
+            .and_then(task_id_from_cwd)
+            .is_some()
+    {
+        return Err(operation("suite-rule cannot run from a dispatched lane"));
+    }
+    let config = super::load_config(args)?;
+    let state = super::doctor::state_dir_from_config(&config.source_path);
+    if config.heavy.suite_state_dir.as_deref() != Some(state.as_path()) {
+        return Err(operation("suite-rule requires [heavy] suite_state_dir to equal the state directory ordinary commands currently resolve"));
+    }
+    let codex_home = args
+        .get_one::<String>("codex-home")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .unwrap_or_else(|| mv_config::load::home_dir_from_env().join(".codex"));
+    let executable = std::env::current_exe().map_err(operation)?;
+    let rule =
+        mv_engine::codex_execpolicy::SuiteRule::new(&executable, &config.source_path, &codex_home)
+            .map_err(operation)?;
+    rule.validate_locations(&config).map_err(operation)?;
+    println!("Target: {}\n{}", rule.target.display(), rule.text);
+    println!("Broker: {}", rule.command());
+    if args.get_flag("install") && args.get_flag("yes") {
+        let codex = args
+            .get_one::<String>("codex-bin")
+            .map(Path::new)
+            .unwrap_or(Path::new("codex"));
+        rule.install(codex).map_err(operation)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let (name, args) = args.subcommand().expect("required heavy verb");
+    if name == "suite" {
+        let config_path = suite_argv(&std::env::args_os().collect::<Vec<_>>())?;
+        return run_suite(&config_path);
+    }
+    if name == "suite-rule" {
+        return suite_rule(args);
+    }
     let config = super::load_config(args)?;
     let state = super::doctor::state_dir_from_config(&config.source_path);
     match name {
@@ -666,6 +1408,215 @@ mod tests {
     use super::{role_from_task_id, store_operation, task_id_from_cwd};
     use std::io::{Error, ErrorKind};
     use std::path::Path;
+
+    fn suite_test_temp() -> tempfile::TempDir {
+        use std::os::unix::fs::DirBuilderExt;
+        // Cargo supplies CARGO_TARGET_TMPDIR for integration tests, but not
+        // always for binary unit tests. Their executable is also in target.
+        let root = option_env!("CARGO_TARGET_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("heavy-suite-unit")
+            });
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    fn identity() -> super::CallerIdentity {
+        let process = super::CallerProcess {
+            pid: 20,
+            parent: 1,
+            uid: 1000,
+            comm: "codex".into(),
+        };
+        let own = super::CallerProcess {
+            pid: 22,
+            parent: 21,
+            uid: 1000,
+            comm: "multiverse".into(),
+        };
+        let chain = vec![
+            super::CallerProcess {
+                pid: 21,
+                parent: 20,
+                uid: 1000,
+                comm: "sh".into(),
+            },
+            process,
+        ];
+        super::CallerIdentity {
+            rechecked_own: Some(own.clone()),
+            own,
+            rechecked: Some(chain.clone()),
+            chain,
+            cwd: Some("/project/.multiverse/worktrees/20260101-builder-aaaaaa".into()),
+        }
+    }
+
+    #[test]
+    fn caller_identity_refuses_every_unbound_or_changed_observation() {
+        use super::{caller_lane, CallerProcess};
+        use std::path::PathBuf;
+        let caller = identity();
+        let roots = vec![PathBuf::from("/project"), PathBuf::from("/other")];
+        let lane = caller.cwd.as_deref().unwrap();
+        let admit = |caller: &super::CallerIdentity, cwd: &Path| caller_lane(caller, cwd, &roots);
+        assert_eq!(admit(&caller, lane).unwrap().1, "20260101-builder-aaaaaa");
+        assert!(admit(&caller, &lane.join("src")).is_some());
+        for cwd in [
+            "/project",
+            "/project/.multiverse/worktrees/20260101-builder-bbbbbb",
+            "/other/.multiverse/worktrees/20260101-builder-cccccc",
+            "/unregistered",
+        ] {
+            assert!(admit(&caller, Path::new(cwd)).is_none(), "{cwd}");
+        }
+        for cwd in [
+            "/project",
+            "/project/.multiverse/worktrees",
+            "/project/.multiverse/worktrees/20260101-builder-aaaaaa/src",
+            "/unregistered/.multiverse/worktrees/20260101-builder-aaaaaa",
+        ] {
+            let mut changed = caller.clone();
+            changed.cwd = Some(cwd.into());
+            assert!(admit(&changed, Path::new(cwd)).is_none(), "{cwd}");
+        }
+        let mut changed = caller.clone();
+        changed.cwd = None;
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.chain.clear();
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.chain[1].comm = "codex-helper".into();
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.chain[1].uid += 1;
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.chain[0].uid += 1;
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.chain[0].parent = 22;
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.rechecked = None;
+        assert!(admit(&changed, lane).is_none());
+        changed = caller.clone();
+        changed.rechecked_own = None;
+        assert!(admit(&changed, lane).is_none());
+        for observation in ["broker", "middle", "codex"] {
+            for field in ["parent", "uid", "pid", "comm"] {
+                let mut changed = caller.clone();
+                let process = match observation {
+                    "broker" => changed.rechecked_own.as_mut().unwrap(),
+                    "middle" => &mut changed.rechecked.as_mut().unwrap()[0],
+                    _ => changed.rechecked.as_mut().unwrap().last_mut().unwrap(),
+                };
+                match field {
+                    "parent" => process.parent += 1,
+                    "uid" => process.uid += 1,
+                    "pid" => process.pid += 1,
+                    _ => process.comm = "other".into(),
+                }
+                assert!(admit(&changed, lane).is_none(), "{observation} {field}");
+            }
+        }
+        changed = caller.clone();
+        changed.chain[1].comm = "/fixed/bin/codex".into();
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_some(), "executable basename");
+        changed = caller.clone();
+        changed.chain[1].pid = 21;
+        changed.chain[0].parent = 21;
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none(), "cycle");
+        changed = caller.clone();
+        changed.chain[0].comm = "codex".into();
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none(), "must use nearest ancestor");
+        changed = caller.clone();
+        changed.chain = (0..=super::CALLER_DEPTH)
+            .map(|i| CallerProcess {
+                pid: 100 + i as u32,
+                parent: 101 + i as u32,
+                uid: 1000,
+                comm: "sh".into(),
+            })
+            .collect();
+        changed.own.parent = 100;
+        changed.rechecked_own = Some(changed.own.clone());
+        changed.rechecked = Some(changed.chain.clone());
+        assert!(admit(&changed, lane).is_none(), "bounded depth");
+    }
+
+    #[test]
+    fn process_helpers_refuse_surprising_records() {
+        use super::{parse_caller_lsof, parse_caller_ps};
+        assert_eq!(
+            parse_caller_ps(20, " 1 1000 codex\n").unwrap().comm,
+            Path::new("codex")
+        );
+        for comm in ["/Library/Application Support/bin/codex", "codex extra"] {
+            assert_eq!(
+                parse_caller_ps(20, &format!(" 1 1000 {comm}\n"))
+                    .unwrap()
+                    .comm,
+                Path::new(comm)
+            );
+        }
+        for text in [
+            "1 1000 codex",
+            "1 1000 codex\n\n",
+            "1 1000 \n",
+            "1 1000\n",
+            "-1 1000 codex\n",
+            "1 x codex\n",
+            "1 1000 codex\r\n",
+            "1 1000 /path/with\tcontrol/codex\n",
+        ] {
+            assert!(parse_caller_ps(20, text).is_none(), "{text:?}");
+        }
+        assert_eq!(
+            parse_caller_lsof(20, "p20\nfcwd\nn/lane with spaces\n").unwrap(),
+            Path::new("/lane with spaces")
+        );
+        for text in [
+            "p21\nfcwd\nn/lane\n",
+            "p20\nn/lane\n",
+            "p20\nfcwd\nnrelative\n",
+            "p20\nfcwd\nn/lane",
+            "p20\nfcwd\nn/lane\nn/extra\n",
+            "p20\nfcwd\nn/lane\r\n",
+        ] {
+            assert!(parse_caller_lsof(20, text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn output_strips_format_and_bidi_controls() {
+        let mut output = Vec::new();
+        super::suite_output(
+            "a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{e0001}f\n".as_bytes(),
+            &mut output,
+            "fixture-host",
+            Path::new("/operator-home"),
+        );
+        assert_eq!(output, b"abcdef\n");
+    }
 
     #[test]
     fn a_cwd_inside_a_worktree_records_the_lane_id_and_role() {
@@ -712,5 +1663,137 @@ mod tests {
         let message = store_operation(state, other).to_string();
         assert!(message.contains("disk full"), "{message}");
         assert!(!message.contains("heavy-queue grant"), "{message}");
+    }
+
+    #[test]
+    fn suite_output_has_one_budget_for_newlines_and_unterminated_tail() {
+        use super::{suite_output, SUITE_OUTPUT_LIMIT};
+        let home = Path::new("/fixture/home");
+        let mut prefix = vec![b'a'; SUITE_OUTPUT_LIMIT - 1];
+        for chunk in prefix.chunks_mut(4096) {
+            *chunk.last_mut().unwrap() = b'\n';
+        }
+        let exact = [prefix.as_slice(), b"\n"].concat();
+        for (input, expected, truncated) in [
+            (b"tail".to_vec(), b"tail".to_vec(), false),
+            (exact.clone(), exact.clone(), false),
+            ([exact.as_slice(), b"\n"].concat(), exact, true),
+            (
+                [prefix.as_slice(), b"tail"].concat(),
+                [prefix.as_slice(), b"t"].concat(),
+                true,
+            ),
+            (
+                [prefix.as_slice(), b"x\n"].concat(),
+                [prefix.as_slice(), b"x"].concat(),
+                true,
+            ),
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(
+                suite_output(input.as_slice(), &mut output, "fixture-host", home),
+                truncated
+            );
+            assert_eq!(output, expected);
+            assert!(output.len() <= SUITE_OUTPUT_LIMIT);
+        }
+        let mut output = Vec::new();
+        assert!(suite_output(
+            vec![b'x'; 16385].as_slice(),
+            &mut output,
+            "fixture-host",
+            home
+        ));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn restoration_error_allows_term_cleanup_before_kill() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let temp = suite_test_temp();
+        let ready = temp.path().join("ready");
+        let cleaned = temp.path().join("cleaned");
+        let child = Command::new("/bin/sh").env_clear()
+            .args(["-c", "trap '/bin/sleep 1; printf cleaned > \"$2\"; exit 0' TERM; printf ready > \"$1\"; while :; do /bin/sleep 0.01; done", "fixture"])
+            .arg(&ready).arg(&cleaned).process_group(0)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(super::SuiteChild::restored(child, Err(rustix::io::Errno::IO)).is_err());
+        assert!(ready.exists(), "fixture never started");
+        assert!(cleaned.exists(), "TERM trap had no opportunity to clean up");
+    }
+
+    #[test]
+    fn restoration_error_skips_grace_when_process_group_is_absent() {
+        use std::process::{Command, Stdio};
+        // This child inherits our group, so no group has the child's pid.
+        let child = Command::new("/bin/sleep")
+            .env_clear()
+            .arg("60")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(super::SuiteChild::restored(child, Err(rustix::io::Errno::IO)).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "waited for the five-second grace without a process group"
+        );
+    }
+
+    #[test]
+    fn restoration_error_kills_process_group_and_reaps_child() {
+        use super::SuiteChild;
+        use rustix::io::Errno;
+        use rustix::process::{kill_process_group, test_kill_process, Pid, Signal};
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let temp = suite_test_temp();
+        let ready = temp.path().join("ready");
+        // Both processes retain stdout. EOF proves the descendant also died.
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .args([
+                "-c",
+                "trap '' TERM; /bin/sleep 60 & echo ready > \"$1\"; wait",
+                "fixture",
+            ])
+            .arg(&ready)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = sender.send(stdout.read_to_end(&mut output));
+        });
+        let result = SuiteChild::restored(child, Err(Errno::IO));
+        let eof = receiver.recv_timeout(Duration::from_secs(3));
+        if eof.is_err() {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+        reader.join().unwrap();
+        assert!(ready.exists(), "fixture never started");
+        assert!(result.is_err());
+        assert!(eof.is_ok(), "descendant outlived the broker error");
+        assert!(
+            test_kill_process(pid).is_err(),
+            "direct child was not reaped"
+        );
     }
 }

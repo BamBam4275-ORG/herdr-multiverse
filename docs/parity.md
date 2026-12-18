@@ -1354,3 +1354,7 @@ Success records the pane ID; split, rename, or completion failure attempts to
 close any created pane and unlinks intent. Empty intent is retryable and cannot
 be used by read/close. Rollback is best effort if Herdr or the filesystem also
 fails during cleanup; a killed process cannot execute rollback.
+
+## Registered heavy suites
+
+Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It runs the configured project’s main-checkout script through the remote queue. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.

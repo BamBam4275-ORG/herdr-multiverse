@@ -360,6 +360,8 @@ pub enum EngineError {
     /// that stands when the dispatch is not parked; never raised for any
     /// other dispatch, so today's refusals keep their variant and exit.
     AtCapacity(Box<EngineError>),
+    /// An explicit preference names a configured seat outside this role's chain.
+    InvalidPreference(String),
 }
 
 /// The refusal text any [`EngineError`] carries.
@@ -370,7 +372,8 @@ fn engine_error_text(error: EngineError) -> String {
         | EngineError::ProjectResolution(text)
         | EngineError::NeedsConfig(text)
         | EngineError::Refused(text)
-        | EngineError::RoleNotImplemented(text) => text,
+        | EngineError::RoleNotImplemented(text)
+        | EngineError::InvalidPreference(text) => text,
         EngineError::AtCapacity(refusal) => engine_error_text(*refusal),
     }
 }
@@ -382,6 +385,10 @@ fn to_failure(error: EngineError) -> Failure {
         }
         EngineError::ProjectResolution(message) => Failure::Config(message),
         EngineError::NeedsConfig(message) => Failure::AccountSelection(message),
+        EngineError::InvalidPreference(message) => {
+            eprintln!("{message}");
+            Failure::Reported(2)
+        }
         EngineError::Refused(message) => Failure::Operation(message),
         EngineError::RoleNotImplemented(message) => Failure::RoleNotImplemented(message),
         EngineError::AtCapacity(refusal) => to_failure(*refusal),
@@ -2485,6 +2492,23 @@ fn render_chain_exhausted(
     role_display: &str,
     project: &str,
 ) -> String {
+    render_chain_exhausted_with_source(err, role_display, project, false)
+}
+
+fn chain_source_note(locally_overridden: bool) -> &'static str {
+    if locally_overridden {
+        " (.multiverse/roster.toml overrides config.toml)"
+    } else {
+        ""
+    }
+}
+
+fn render_chain_exhausted_with_source(
+    err: &selector::ChainExhaustedError,
+    role_display: &str,
+    project: &str,
+    locally_overridden: bool,
+) -> String {
     let bullets = err
         .skipped
         .iter()
@@ -2492,7 +2516,8 @@ fn render_chain_exhausted(
         .collect::<Vec<_>>()
         .join("\n");
     let mut message = format!(
-        "\nevery account in the {role_display} chain for '{project}' is unavailable:\n{bullets}"
+        "\nevery account in the {role_display} chain for '{project}'{} is unavailable:\n{bullets}",
+        chain_source_note(locally_overridden)
     );
     // When every skip is marked transient, the chain is fine and the
     // seats will free; say so after the bullets and before the existing
@@ -2820,7 +2845,11 @@ fn render_card(
         "  project     {}  →  {}\n  chain       {}\n",
         resolved.project_name,
         resolved.project_root.display(),
-        resolved.chain_names.join(" → "),
+        format_args!(
+            "{}{}",
+            resolved.chain_names.join(" → "),
+            chain_source_note(resolved.locally_overridden)
+        ),
     ));
     if let Some(pref) = resolved
         .selection
@@ -3161,6 +3190,7 @@ struct Resolved {
     role_display: String,
     minted_role_key: &'static str,
     chain_names: Vec<String>,
+    locally_overridden: bool,
     task_id: String,
     task_text: String,
     into: Option<String>,
@@ -3482,6 +3512,27 @@ impl RealEngine {
                 }
             }
         };
+        let roster = mv_config::roster::load_roster(&project_root.join(".multiverse/roster.toml"))
+            .map_err(|e| EngineError::NeedsConfig(e.to_string()))?;
+        let locally_overridden = pinned_seat.is_none()
+            && mv_config::roster::is_locally_overridden(roster.as_ref(), role);
+        // Validate explicit preferences before capacity checks, provider refresh,
+        // or enqueue admission. Fleet preferences may still name off-chain seats.
+        let preferred =
+            engine_dispatch::resolve_preferred_seats(dispatch_prefer, &ConfigAccounts(&config))
+                .map_err(|e| to_engine_error(e, &role_display, &project_name))?;
+        if let Some(seat) = engine_dispatch::preferred_seat_outside_chain(&preferred, &chain_names)
+        {
+            let source = if locally_overridden {
+                ".multiverse/roster.toml (overrides config.toml)"
+            } else {
+                "config.toml"
+            };
+            return Err(EngineError::InvalidPreference(format!(
+                "--prefer seat {seat:?} is outside the {role_display} chain: {} (from {source})",
+                chain_names.join(" → ")
+            )));
+        }
         // This project's own lanes per seat, for its `seat_caps`. Read once
         // per chain read (history only, no Herdr call).
         let project_seat_lanes_now = || {
@@ -3831,6 +3882,16 @@ impl RealEngine {
                 },
                 (_, e) => e,
             };
+            if let engine_dispatch::DispatchError::ChainExhausted(ref chain_err) = e {
+                if locally_overridden {
+                    return EngineError::NeedsConfig(render_chain_exhausted_with_source(
+                        chain_err,
+                        &role_display,
+                        &project_name,
+                        locally_overridden,
+                    ));
+                }
+            }
             capacity_engine_error(e, queue_gate, &role_display, &project_name)
         })?;
         // `breaker` is an opaque `impl Trait` (closures capturing
@@ -3892,6 +3953,7 @@ impl RealEngine {
             role_display,
             minted_role_key,
             chain_names,
+            locally_overridden,
             task_id,
             task_text: effective_task,
             into: effective_into,
@@ -5556,10 +5618,14 @@ impl RealDispatchStore {
             .get(&resolved.project_name)
             .and_then(|p| p.lane_setup.clone());
         let outcome = resolved.selection.outcome();
-        let reason = dispatch_reason(
-            &resolved.selection,
-            &resolved.role_display,
-            &resolved.project_name,
+        let reason = format!(
+            "{}{}",
+            dispatch_reason(
+                &resolved.selection,
+                &resolved.role_display,
+                &resolved.project_name,
+            ),
+            chain_source_note(resolved.locally_overridden)
         );
         let account = resolved.config.accounts[&resolved.selection.seat.name].clone();
         let title = resolved_title(request.title.as_deref(), &resolved.task_text)
@@ -5951,6 +6017,46 @@ impl RealDispatchStore {
                  no parent directories, and no other project checkouts."
                     .to_string(),
             );
+        }
+        // Opt-in only. This is deliberately a read-only inspection of the
+        // selected seat's rules, shared by previews, queued and live briefs.
+        if self.account.kind == "codex" {
+            let project =
+                super::project_for_path(&self.config, &self.project_root).map(|(name, _)| name);
+            if project.is_some_and(|name| self.config.heavy.suites.contains_key(name)) {
+                let rule = std::env::current_exe().ok().and_then(|exe| {
+                    self.account.config_dir.value().and_then(|home| {
+                        mv_engine::codex_execpolicy::SuiteRule::new(
+                            &exe,
+                            &self.config.source_path,
+                            Path::new(home),
+                        )
+                        .ok()
+                        .filter(|rule| rule.validate_locations(&self.config).is_ok())
+                    })
+                });
+                let rule_status = rule.as_ref().map(|rule| rule.status());
+                if let Some(rule) = rule.filter(|_| {
+                    rule_status == Some(mv_engine::codex_execpolicy::RuleStatus::Matching)
+                }) {
+                    constraints.push(format!(
+                        "Run the registered remote heavy suite with exactly `{}`. It accepts no extra arguments. Do not invoke the main-checkout script directly.",
+                        rule.command()
+                    ));
+                } else {
+                    let reason = match rule_status {
+                        Some(mv_engine::codex_execpolicy::RuleStatus::Stale) => {
+                            "stale after an upgrade"
+                        }
+                        Some(mv_engine::codex_execpolicy::RuleStatus::Conflict) => {
+                            "conflicting or unsafe"
+                        }
+                        _ => "missing",
+                    };
+                    eprintln!("warning: registered heavy suite Codex rule is {reason}; the operator must run multiverse heavy suite-rule --install --yes");
+                    constraints.push(format!("List the registered remote heavy suite as owed in result.md. Its Codex rule is {reason}; ask the operator to run multiverse heavy suite-rule --install --yes outside a lane. Do not work around the sandbox."));
+                }
+            }
         }
         brief.constraints = constraints;
 

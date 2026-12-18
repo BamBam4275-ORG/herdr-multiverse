@@ -420,14 +420,17 @@ order without editing `config.toml`:
 - **Per-dispatch override:** `multiverse dispatch <path> "<task>" --prefer <seat>`
   (repeatable, ordered; accepts canonical seat names or short codes). Moves the
   named seats to the front of the role's chain in the given order when they are
-  eligible. Unknown `--prefer` names are refused (exit 3); seats outside the
-  role's chain are never forced.
+  eligible. Unknown `--prefer` names are refused (exit 3). A configured seat
+  outside the effective chain is refused (exit 2), naming the seat, the chain
+  in order, and its source file. Every explicit value must belong to the chain,
+  including on dry runs, `--into`, `--from-revise`, and queue admission.
+  Seat-pinned projects keep their `--prefer ignored` note and proceed.
 - **Fleet-wide default:** `multiverse accounts prefer <seat>...` stores an
   ordered fleet preference in `$HERDR_PLUGIN_STATE_DIR/fleet-prefer.json` that
   the selector applies as the default preference for every dispatch;
   `multiverse accounts prefer --clear` clears it and restores config chain
   order. Passing `--prefer` on `dispatch` overrides the fleet preference for
-  that dispatch.
+  that dispatch. Fleet preferences outside the chain are silently ignored.
 
 Preferences only reorder eligible seats: an ineligible preferred seat
 (unavailable, lent off, vendor-excluded, at cap, open breaker, or at the quota
@@ -975,6 +978,197 @@ quota floor) is not parked either: its cap refusal stands. The role's
 
 ## `[heavy]`: heavy-job slots
 
+### Registered remote suites for Codex lanes
+
+**Register only a script whose remote runner isolates lane code. Registering a
+script that runs lane code with host credentials defeats the sandbox.** The
+broker does not provide that remote isolation. Build scripts, tests, compiler
+plugins and project tools in the synced tree are arbitrary hostile code.
+
+This feature is off unless the project's name has a `heavy.suites` entry:
+
+```toml
+[heavy]
+build_host = "build-alias"
+remote_slots = 1
+suite_state_dir = "/absolute/fleet/state"
+
+[heavy.suites.example]
+script = ".multiverse/remote-suite.sh"
+```
+
+`example` must already name a `[projects.example]` entry. The script is relative
+to that project's canonical **main checkout**, never the lane checkout. It must
+be a regular operator-owned script with an accepted shebang. Its root,
+intermediate directories and file must not be group/world writable. Symlinks,
+hard-linked files, absolute script paths and `..` components are refused before
+enqueueing. The broker opens each component with no-follow descriptor-relative
+operations and reads the first line from that descriptor without moving its
+read offset. Accepted shebangs are `#!/bin/sh`, `#!/bin/bash` and
+`#!/usr/bin/env bash`, optionally followed by one space and one plain option
+such as `-eu` (a single `-` followed by ASCII letters). The env form maps to
+`/bin/bash`; it never searches PATH. All other interpreters or argument forms
+exit 3 before enqueueing. On both macOS and Linux the fixed interpreter reads
+the same open file through `/dev/fd/N`; a pathname replacement while waiting
+cannot select another script. `$0` is that descriptor path. Scripts must use
+`MULTIVERSE_HEAVY_MAIN_ROOT`, rather than `dirname "$0"`, for trusted resources.
+
+Outside a dispatched lane, the operator previews the rule and target file with:
+
+```sh
+multiverse --config /absolute/fleet/config.toml heavy suite-rule
+multiverse --config /absolute/fleet/config.toml heavy suite-rule --install --yes
+```
+
+Select a seat with `--codex-home /absolute/seat` (otherwise active `CODEX_HOME`,
+then `$HOME/.codex`). The seat directory must already exist. `--codex-bin PATH`
+selects the executable used for `codex execpolicy check`; default `codex`.
+Neither switch alone installs anything. Installation checks that Codex returns
+`decision: allow` for the generated rule before publishing it; unsupported Codex
+versions refuse with upgrade/non-Codex-seat guidance. The generated file is
+`CODEX_HOME/rules/multiverse-heavy-suite.rules`, mode `0600`, with a versioned
+header and an exact canonical executable/config pattern. Repeats validate and
+leave matching bytes unchanged. An older generated file with the same header,
+exactly one rule of this shape and only the two paths different is atomically
+replaced after validation. Any other content, including added comments or rules,
+is refused. Installation also uses an owner-only lock and temporary validation
+file in that rules directory. The command refuses when invoked from a lane or
+with `MULTIVERSE_TASK_ID` set.
+
+The executable, config and every canonical parent directory must not be
+group/world-writable, including sticky-bit parents. Both files must be outside
+`temp_dir()`, `/tmp`, `/private/tmp`, `/var/tmp`, `<suite_state_dir>/heavy`, every
+configured project's `.multiverse`, the hub mail directory, and Cargo's
+shared-build directory (`$CARGO_HOME/shared-build`, or
+`$HOME/.cargo/shared-build` without a nonempty `CARGO_HOME`). These roots are
+canonicalized, including existing ancestors of missing paths. Preview, install,
+dispatch and the broker share this check. The broker checks its executable and
+config before using configured projects. Use the installed plugin executable rather than a lane's build output.
+`suite-rule` also requires `[heavy] suite_state_dir` to equal the fleet state
+directory ordinary commands resolve in the operator's current environment.
+It refuses before printing or installing a rule if the locations disagree.
+
+Dispatch only reads that file. Existing Codex folder-trust setup is unchanged;
+dispatch never creates or changes anything under `CODEX_HOME/rules`. A registered
+Codex project's brief gives the exact broker command if the rule matches. A
+missing rule produces a warning naming `heavy suite-rule`, still launches, and
+tells the lane to list the suite as owed. A generated rule with an old binding
+instead warns that it is stale after an upgrade. Re-run `heavy suite-rule
+--install --yes` after every plugin upgrade, since each installation changes the
+executable path. Unregistered projects and other vendors
+receive no new rule setup or brief instruction. Start a fresh Codex session after
+installing, since Codex loads rules at startup.
+
+The command in the brief has this exact shape, using canonical absolute paths:
+
+```sh
+/absolute/bin/multiverse --config /absolute/fleet/config.toml heavy suite
+```
+
+Codex's operator-owned rule pins those particular executable/config paths. Its
+prefix match also permits suffixes, so the broker separately compares raw argv
+before loading config or starting a subprocess. It rejects suffixes, `--`, a
+second `--config`, relative/aliased paths and alternate ordering (exit 2,
+`heavy: suite accepts no arguments`). Plain `--help` prints usage and starts nothing.
+There is no project, host, command, pool,
+wait, script or environment option. A different absolute config/executable is
+outside that installed Codex rule and runs inside the sandbox with no extra
+access. That pinned Codex rule is the authority for which config is allowed;
+the broker checks argv shape and canonical paths, and does not bind itself to a
+compiled-in config or reject a different canonical config on its own. Install
+validates exactly the generated command with `codex execpolicy check`.
+Before opening a suite script or touching queue state, the broker walks at most
+64 ancestors to the nearest process whose comm basename is exactly `codex`.
+The Codex executable must be named exactly `codex`. This check relies on one
+Codex process per lane, as dispatch starts it with `--no-daemon`. It is not valid
+for a Codex server process shared across sessions.
+It requires the same uid and reads that process's canonical cwd, then rechecks
+the broker's own record and every ancestor record for unchanged pid, parent,
+uid and comm. On Linux it reads `/proc`; on macOS it uses fixed `ps` and
+`lsof` helpers with empty environments and strictly parsed output. That cwd
+must be exactly a registered project's `.multiverse/worktrees/<task-id>` root.
+The broker's own cwd must be within that same lane. No Codex ancestor,
+unreadable or changed identity/cwd, a main checkout, a sibling lane, another
+project or a deeper/shallower ancestor cwd exits 3 before any queue write, with
+no other project's path in the refusal. Operators run the script directly
+instead of using the lane broker. The broker uses only that project's registered
+main-checkout script and `[heavy] build_host`, and always queues in `remote`.
+No registration, unsafe script, missing host or zero remote capacity exits 3.
+A present `DYLD_*` or `LD_*` variable also refuses at entry. This is detection
+only: a dynamic loader may already have acted before the broker starts.
+
+The broker ignores the caller's environment for config/state selection and
+starts its script with an empty environment plus these values:
+
+| Variable | Source |
+|---|---|
+| `PATH` | Fixed `/usr/bin:/bin` |
+| `HOME` | Operator account database, not the lane's `HOME` |
+| `GIT_CONFIG_NOSYSTEM` / `GIT_CONFIG_GLOBAL` | `1` / `/dev/null` |
+| `MULTIVERSE_HEAVY_HOST` | Trusted `[heavy] build_host` |
+| `MULTIVERSE_HEAVY_MAIN_ROOT` | Canonical configured main checkout |
+| `MULTIVERSE_HEAVY_LANE_ROOT` | Canonical calling Codex session lane root |
+| `MULTIVERSE_TASK_ID` | Calling Codex session lane directory's task id |
+| `MULTIVERSE_HEAVY_JOB_ID` | Generated heavy-queue request id |
+
+Fleet queue state for the broker comes only from `[heavy] suite_state_dir`, an
+absolute path without `..` components. The broker never takes it from caller
+environment variables, including `MULTIVERSE_STATE_DIR`,
+`HERDR_PLUGIN_STATE_DIR` or HOME. A missing value exits 3 with
+`config error: heavy: suite requires [heavy] suite_state_dir; no command was run`
+before touching any queue. Set it to the same state directory ordinary fleet
+commands use, even when plugin config and state directories are separate. FIFO,
+project held/waiting caps, active grants and `default_wait` use the same heavy
+store as `heavy run`. Queue failure/timeout and spawn/transport failure exit 1;
+script exits pass through, including `128 + signal`. INT/TERM are forwarded to
+the script's own local process group and the child is reaped before releasing
+the wrapper's slot. An internal error after spawn sends TERM to the local
+process group, allows up to 5 seconds for cleanup, ending the grace early if
+the group no longer exists, then sends KILL and reaps the child before returning.
+The leader is not reaped before the group kill, so its id cannot be reused.
+An internal error may release the slot while remote cleanup is still uncertain.
+Slot inheritance continues to account for
+surviving local descendants after normal completion. Suite output has one strict
+1 MiB budget per stream, including newlines and any final unterminated line;
+that final line stays unterminated. Oversized lines are discarded, terminal
+controls and Unicode format/bidi characters stripped and host/home values
+redacted. Readers keep draining after the cap. One broker diagnostic reports truncation after the readers finish, outside
+the suite payload budget. The broker creates no durable output log.
+
+The **registered script's contract** is to use fixed SSH/rsync arguments and
+`--` boundaries, preserve rather than follow lane symlinks, exclude `.git`,
+`.multiverse`, sockets/devices and untracked secrets, and generate destinations
+from the broker's job id. It must run the synced tree in a disposable sandbox or
+container without credentials, host mounts or uncontrolled network access, with
+fixed entrypoints and resource limits. Remote jobs must stay attached, trap
+channel loss/INT/TERM, and finish cleanup before returning. If cleanup is
+uncertain, the script must keep the session/slot held and report an orphan for
+operator handling. Never daemonize a remote job or report uncertain cleanup as
+success. This contract must be verified by the project operator; no remote
+harness ships with the broker.
+
+The lane root is untrusted data on the local machine. Never run Git or project
+tooling in it or against it, including cwd, `-C`, `--work-tree` or `GIT_DIR`.
+Read tracked files through the trusted main repository instead:
+
+```sh
+git --git-dir="$MULTIVERSE_HEAVY_MAIN_ROOT/.git" archive "refs/heads/multiverse/$MULTIVERSE_TASK_ID"
+```
+
+The broker sets `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` for
+the script. Never use rsync merge filters (`-F`, `--filter=': ...'`) or
+symlink-following options such as `--copy-links`. Keep the registered script
+untracked or ignored and denied to lanes. If it is tracked, every change to
+that path, including its shebang, needs explicit review before merge.
+
+Scripts must treat a broken output pipe as lost contact and clean up the remote
+job. A shell script can use `trap '' PIPE` and handle write failures rather than
+let SIGPIPE terminate it before cleanup. If cleanup is uncertain, keep the
+session and slot held for operator handling. Lanes must set their tool timeout
+above the queue wait (`default_wait`) plus the suite runtime and cleanup time.
+The broker cannot forward signals after it is killed.
+
+
 `multiverse heavy run -- <command>...` runs a heavy command, such as a
 cargo build, a full test suite, or a targeted check, only once it holds its
 pool's slot. Waiters queue first in, first out. `[heavy]` sets the capacity
@@ -999,6 +1193,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `per_project_held` | `0`..=`4` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
 | `per_project_waiting` | `0`..=`4` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
+| `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
 | `default_wait` | duration of whole `s`/`m`/`h`/`d` parts, such as `30m` or `1h30m`; positive, at most `30d` | `30m` | How long `heavy run` queues before giving up when `--wait` is not passed. |
 
@@ -1330,7 +1525,10 @@ optionally, the merge gate's `[lane_setup] regenerable` list (see
 [Merge gate: outcome and ignored files](#merge-gate-outcome-and-ignored-files)).
 An override
 replaces the named role's chain entirely; roles the file does not
-mention keep the chain from `config.toml`. An unknown top-level table
+mention keep the chain from `config.toml`. Dispatch names
+`.multiverse/roster.toml` and says it overrides `config.toml` in the card's
+`chain` row, the routing log's `reason`, and chain-exhausted refusals when
+that role has a local override. An unknown top-level table
 there is a hard error, not a warning or a silently ignored key. A
 worker chain may not name an `interactive = true` account unless
 `lend_interactive_to_workers` is true; the Nexus chain may.

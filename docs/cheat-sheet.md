@@ -34,7 +34,7 @@ of this command list is printed at the end of `multiverse onboard`
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
 | `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
 | `multiverse dispatch <path> --from-revise <task-id> [--dry-run]` | Re-dispatches a task from its original brief plus its `revise` sidecar, reusing its lane via `--into` when present (`--yes` to run) | A Builder stopped with a `revise` sidecar asking for wider write scope |
-| `multiverse dispatch <path> "<task>" --prefer <seat> [--prefer <seat>...]` | Moves named eligible seats to the front of the role's chain in order for this dispatch (overrides fleet preference); ineligible or hard-ceiling seats are skipped with a logged reason, never forced | You want one dispatch to try a specific seat first |
+| `multiverse dispatch <path> "<task>" --prefer <seat> [--prefer <seat>...]` | Moves named eligible seats to the front of the role's chain in order for this dispatch (overrides fleet preference); configured seats outside the effective chain refuse with exit 2 and name the chain and source file; ineligible chain seats are skipped with a logged reason. Seat-pinned projects ignore `--prefer` | You want one dispatch to try a specific seat first |
 | `multiverse dispatch <path> "<task>" --role scout --input <file> [--input <file>...]` | Gives Scout, Seer, Archivist and Critic a `Read these inputs:` section naming absolute paths to read in place; writer roles copy inputs into their lane | Passing evidence to a task (`--dry-run` to preview, `--yes` to dispatch) |
 | `multiverse accounts prefer <seat>...` / `multiverse accounts prefer --clear` | Sets or clears the fleet-wide ordered default seat preference in `$HERDR_PLUGIN_STATE_DIR` for all dispatches (`--prefer` on `dispatch` overrides it) | Acting on fleet advice like preferring one seat ahead of others without editing `config.toml` |
 
@@ -266,3 +266,7 @@ become one-cell ASCII (`+` `-` `|` for boxes, `*` `x` `!` for status)
 via `crates/mv-board/src/layout.rs` `to_ascii_plain`. `start` never
 prints literal `**Nexus**` markdown
 (`crates/mv-cli/src/commands/start.rs`, `batch_summary`).
+
+## Registered remote suite
+
+When a Codex brief provides an exact absolute `multiverse --config … heavy suite` command, run it unchanged. No arguments or outer `heavy run` wrapper. A missing or stale rule means the suite is owed. Operators re-run the installer after every plugin upgrade. Outside lanes, operators preview with `multiverse --config /absolute/fleet/config.toml heavy suite-rule` and install with `--install --yes` after reviewing [the script isolation contract](configuration.md#registered-remote-suites-for-codex-lanes).

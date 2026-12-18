@@ -9,6 +9,44 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.53] - 2026-12-17
+
+### Added
+
+- Add opt-in `heavy suite` for registered main-checkout remote suites, with
+  strict broker argv, no-follow file validation, an isolated child environment,
+  and existing remote FIFO admission. Operators preview and explicitly install
+  a validated Codex rule with `heavy suite-rule --install --yes`; dispatch only
+  reads that rule and tells lanes when their suite remains owed.
+- Bind suite queue state to explicit `[heavy] suite_state_dir`, execute opened
+  scripts with an allowed fixed shell on macOS and Linux, replace generated
+  Codex rules after upgrades, reject lane-writable broker/config paths, cap
+  output across its final line, and reap the child group on broker errors.
+
+### Fixed
+
+- Heavy suite: allow standalone config files in the fleet state directory while
+  refusing bindings under its heavy queue, recheck the full caller process chain,
+  accept macOS command paths with spaces, and allow five seconds for error cleanup.
+- Dispatch names `.multiverse/roster.toml` when it overrides a role's
+  `config.toml` chain, in the card, routing reason, and exhausted-chain refusal.
+  Explicit `--prefer` seats outside the effective chain now refuse with exit 2
+  before launch or queue admission; fleet preferences and seat pins keep their
+  existing behavior.
+- Release exports retain private, complete stdout/stderr logs outside the export
+  directory and repeat failed checks in the final summary, including during
+  public sync and remote verification.
+- Worker rendering tests use isolated temporary project paths instead of fixed
+  `/tmp/a`, `/tmp/b`, and `/tmp/hub` paths.
+
+### Security
+
+- Bind registered heavy-suite admission to the calling Codex session's lane,
+  reject broker/config bindings in lane-writable locations, and detect loader
+  environment variables. Restrict shell options, strip Unicode format controls,
+  allow bounded TERM cleanup on internal errors, and document safe local script
+  inputs, review requirements and timeout handling.
+
 ## [0.1.52] - 2026-12-17
 
 ### Security

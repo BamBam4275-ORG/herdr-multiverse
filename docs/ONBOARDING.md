@@ -902,3 +902,28 @@ crates/mv-board/src/status_cards.rs (GrantsSnapshot, grants_card_lines),
 crates/mv-board/src/accounts.rs (account_grant_lines),
 crates/mv-cli/src/commands/status.rs (Fleet, grants),
 crates/mv-state/src/grant_store.rs (load_snapshot) -->
+
+## Registered remote suites
+
+Projects may opt into `[heavy.suites.<project>] script = ".multiverse/remote-suite.sh"`. Set `[heavy] suite_state_dir` to the ordinary fleet state directory, which may differ from the config directory. Only register a trusted main-checkout script that runs lane code remotely without host credentials or host mounts. Outside a lane, preview `heavy suite-rule` using the fleet config and selected Codex home, then add `--install --yes` to validate and install. Re-run the installer after every plugin upgrade to update the executable binding. Dispatch only reads the rule and supplies the exact broker command, or launches with a warning and tells the lane to record the suite as owed. See [configuration and operator contract](configuration.md#registered-remote-suites-for-codex-lanes).
+
+The lane root is untrusted data on the local machine. Never run Git or project
+tooling in it or against it, including cwd, `-C`, `--work-tree` or `GIT_DIR`.
+Read tracked files through the trusted main repository instead:
+
+```sh
+git --git-dir="$MULTIVERSE_HEAVY_MAIN_ROOT/.git" archive "refs/heads/multiverse/$MULTIVERSE_TASK_ID"
+```
+
+The broker sets `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` for
+the script. Never use rsync merge filters (`-F`, `--filter=': ...'`) or
+symlink-following options such as `--copy-links`. Keep the registered script
+untracked or ignored and denied to lanes. If it is tracked, every change to
+that path, including its shebang, needs explicit review before merge.
+
+Scripts must treat a broken output pipe as lost contact and clean up the remote
+job. A shell script can use `trap '' PIPE` and handle write failures rather than
+let SIGPIPE terminate it before cleanup. If cleanup is uncertain, keep the
+session and slot held for operator handling. Lanes must set their tool timeout
+above the queue wait (`default_wait`) plus the suite runtime and cleanup time.
+The broker cannot forward signals after it is killed.

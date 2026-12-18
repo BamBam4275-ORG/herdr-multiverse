@@ -25,6 +25,8 @@
 #   GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL
 #
 # Optional environment:
+#   MV_EXPORT_LOG_DIR       absolute persistent log directory; defaults to
+#                           ${XDG_STATE_HOME:-$HOME/.local/state}/multiverse/export-logs.
 #   MV_PRIVATE_NAMES        inherited by the private-names check below exactly
 #                           as scripts/check-private-names.sh already defines
 #                           it: unset skips that check.
@@ -57,6 +59,85 @@
 set -eu
 
 OUT_DIR=${1:-}
+
+# Keep logs outside the disposable export, including when sync-public calls us.
+# Validate the override before creating anything or running any checks.
+LOG_DIR=${MV_EXPORT_LOG_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/multiverse/export-logs}
+case "$LOG_DIR" in
+    /*) ;;
+    *) echo "export-fresh: log directory must be absolute" >&2; exit 2 ;;
+esac
+saved_umask=$(umask)
+umask 077
+if ! mkdir -p "$LOG_DIR" || ! chmod 700 "$LOG_DIR"; then
+    echo "export-fresh: could not create log directory $LOG_DIR" >&2
+    exit 1
+fi
+LOG_DIR=$(CDPATH='' cd -- "$LOG_DIR" && pwd -P)
+if [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    _out=$(CDPATH='' cd -- "$OUT_DIR" && pwd -P)
+    case "$LOG_DIR/" in
+        "$_out/"*)
+            echo "export-fresh: log directory must be outside the export directory" >&2
+            exit 2
+            ;;
+    esac
+fi
+if ! LOG_FILE=$(mktemp "$LOG_DIR/export.XXXXXX") || ! chmod 600 "$LOG_FILE"; then
+    echo "export-fresh: could not create log file in $LOG_DIR" >&2
+    exit 1
+fi
+CAPTURE_DIR=""
+OUT_TEE=""
+ERR_TEE=""
+ARCHIVE=""
+REMOTE_CLEANUP_READY=0
+SUMMARY=""
+finish() {
+    _exit_status=$?
+    trap - 0 HUP INT TERM
+    set +e
+    if [ "$REMOTE_CLEANUP_READY" -eq 1 ]; then
+        cleanup_remote_work || :
+    fi
+    if [ -n "$ARCHIVE" ]; then rm -f "$ARCHIVE"; fi
+    if [ -n "$OUT_TEE" ]; then
+        # Close every FIFO writer before waiting for tee to drain. Its status
+        # can fail a successful run, but must not hide the export's own status.
+        exec 1>&3 2>&4 3>&- 4>&-
+        wait "$OUT_TEE" || { [ "$_exit_status" -ne 0 ] || _exit_status=1; }
+        wait "$ERR_TEE" || { [ "$_exit_status" -ne 0 ] || _exit_status=1; }
+    fi
+    if [ -n "$CAPTURE_DIR" ]; then rm -rf "$CAPTURE_DIR"; fi
+    # Drain both streams before the summary so even a caller merging them
+    # sees the failed check names and log path at the end of its output.
+    {
+        if [ -n "$SUMMARY" ]; then printf '\n%s\n' "$SUMMARY"; fi
+        if [ -n "${failures:-}" ]; then printf '%s' "$failures"; fi
+        printf 'log: %s\n' "$LOG_FILE"
+    } | tee -a "$LOG_FILE" || { [ "$_exit_status" -ne 0 ] || _exit_status=1; }
+    exit "$_exit_status"
+}
+trap finish 0
+interrupted=0
+trap 'interrupted=1' HUP INT TERM
+if ! CAPTURE_DIR=$(mktemp -d "$LOG_DIR/.capture.XXXXXX") ||
+    ! mkfifo "$CAPTURE_DIR/stdout" "$CAPTURE_DIR/stderr"; then
+    echo "export-fresh: could not create log capture pipes" | tee -a "$LOG_FILE" >&2
+    exit 1
+fi
+# Separate readers preserve the caller's stdout/stderr streams. Both append
+# to the same log; neither is a pipeline around the exporter. Ignore signals
+# in the readers so they drain output from the export's termination trap.
+exec 3>&1 4>&2
+(trap '' HUP INT TERM; exec tee -a "$LOG_FILE" < "$CAPTURE_DIR/stdout" >&3 2>&4) &
+OUT_TEE=$!
+(trap '' HUP INT TERM; exec tee -a "$LOG_FILE" < "$CAPTURE_DIR/stderr" >&4 2>&4) &
+ERR_TEE=$!
+exec > "$CAPTURE_DIR/stdout" 2> "$CAPTURE_DIR/stderr"
+umask "$saved_umask"
+trap 'exit 1' HUP INT TERM
+if [ "$interrupted" -eq 1 ]; then exit 1; fi
 
 if [ -z "$OUT_DIR" ]; then
     echo "usage: $0 OUTPUT_DIR" >&2
@@ -149,8 +230,14 @@ fi
 
 note() { printf '%s\n' "$1"; }
 ok() { printf 'PASS: %s\n' "$1"; }
-bad() { printf 'FAIL: %s\n' "$1"; fail=1; }
+bad() {
+    printf 'FAIL: %s\n' "$1"
+    failures="${failures}FAIL: $1
+"
+    fail=1
+}
 fail=0
+failures=""
 
 # $1=have $2=want, each "MAJOR.MINOR.PATCH" -- true if have >= want.
 # Pure parameter expansion, no external tools, so this never depends on
@@ -244,19 +331,19 @@ run_remote_step() {
     ssh -o BatchMode=yes -o ClearAllForwardings=yes -- "$REMOTE_HOST" "sh -c $(sh_quote "$_inner")" </dev/null
 }
 
+REMOTE_CLEANUP_READY=1
+
 note "== exporting tracked tree at HEAD =="
 # POSIX pipelines report only the last command's status. Stage the archive
 # first so successful extraction cannot hide a failed git archive.
 ARCHIVE=$(mktemp "${TMPDIR:-/tmp}/multiverse-export.XXXXXX")
-trap 'rm -f "$ARCHIVE"' 0
-trap 'exit 1' HUP INT TERM
 if ! (cd "$PLUGIN_ROOT" && git archive --output="$ARCHIVE" HEAD) ||
     ! tar -x -f "$ARCHIVE" -C "$OUT_DIR"; then
     echo "export-fresh: could not archive $PLUGIN_ROOT into $OUT_DIR" >&2
     exit 1
 fi
 rm -f "$ARCHIVE"
-trap - 0 HUP INT TERM
+ARCHIVE=""
 ok "exported $(git -C "$PLUGIN_ROOT" rev-parse --short HEAD) into $OUT_DIR"
 
 note "== changelog.d fragments collected =="
@@ -308,8 +395,6 @@ if [ "$VERIFY_MODE" = remote ]; then
 
     REMOTE_LOCKED=0
     REMOTE_UPLOADED=0
-    trap 'cleanup_remote_work || :' 0
-    trap 'exit 1' HUP INT TERM
 
     # Guard the shared remote workspace with an atomic mkdir lock; never wait
     # or steal an existing lock.
@@ -467,7 +552,6 @@ if [ "$VERIFY_MODE" = remote ]; then
     else
         bad "remote cleanup"
     fi
-    trap - 0 HUP INT TERM
 fi
 
 note "== tracked tree unchanged by checks =="
@@ -479,10 +563,9 @@ else
     bad "tracked tree unchanged by checks -- a build/test/conformance/scan step modified a committed file"
 fi
 
-note ""
 if [ "$fail" -eq 0 ]; then
-    note "overall: PASS -- export at $OUT_DIR"
+    SUMMARY="overall: PASS -- export at $OUT_DIR"
 else
-    note "overall: FAIL -- export at $OUT_DIR"
+    SUMMARY="overall: FAIL -- export at $OUT_DIR"
 fi
 exit "$fail"

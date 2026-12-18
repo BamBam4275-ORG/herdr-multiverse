@@ -1,0 +1,1413 @@
+//! Broker fixtures use private target-directory trees and fake suites/Herdr.
+//! No SSH, model session or operator config is exercised.
+use std::fs;
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use mv_state::heavy_store::{self, TicketMeta};
+use rustix::process::{kill_process, Pid, Signal};
+use tempfile::TempDir;
+
+#[allow(dead_code)]
+mod support;
+
+fn private_directory(path: &Path) {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn target_temp() -> TempDir {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    private_directory(root);
+    tempfile::Builder::new()
+        .prefix("heavy-suite-")
+        .tempdir_in(root)
+        .unwrap()
+}
+
+fn binding_available(executable: &Path, config_path: &Path) -> bool {
+    let config = mv_config::load::load_config(config_path).unwrap();
+    if let Err(error) = mv_engine::codex_execpolicy::validate_broker_paths(executable, config_path)
+    {
+        eprintln!("heavy-suite integration unavailable: {error}; private CARGO_TARGET_TMPDIR ancestors are required");
+        return false;
+    }
+    match mv_engine::codex_execpolicy::validate_broker_locations(executable, config_path, &config) {
+        Ok(()) => true,
+        Err(error) => {
+            // Some shared build hosts cannot provide private target ancestors.
+            // Do not bypass the production check or change those ancestors.
+            eprintln!("heavy-suite integration unavailable: {error}; private CARGO_TARGET_TMPDIR ancestors outside forbidden roots are required");
+            false
+        }
+    }
+}
+
+#[test]
+fn suite_codex_parent() {
+    let Some(broker) = std::env::var_os("MV_SUITE_BROKER") else {
+        return;
+    };
+    let int = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let term = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, int.clone()).unwrap();
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone()).unwrap();
+    let mut command = Command::new(broker);
+    command
+        .arg("--config")
+        .arg(std::env::var_os("MV_SUITE_CONFIG").unwrap())
+        .args(["heavy", "suite"]);
+    if let Some(cwd) = std::env::var_os("MV_SUITE_BROKER_CWD") {
+        command.current_dir(cwd);
+    }
+    // The harness has already printed its banner. Prefix a separator so the
+    // outer fixture can discard harness output without altering broker bytes.
+    use std::io::Write;
+    std::io::stdout()
+        .write_all(b"MV_BROKER_OUTPUT_BEGIN\n")
+        .unwrap();
+    std::io::stdout().flush().unwrap();
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            // Exit directly so the Rust harness emits no payload on the pipes.
+            std::process::exit(status.code().unwrap_or(99));
+        }
+        for (flag, signal) in [(&int, Signal::INT), (&term, Signal::TERM)] {
+            if flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                kill_process(Pid::from_raw(child.id() as i32).unwrap(), signal).unwrap();
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("broker fixture exceeded hang guard");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Keep this file's fixtures under Cargo's target tree without changing the
+// shared Sandbox constructor used by unrelated integration tests.
+fn target_sandbox() -> Option<support::Sandbox> {
+    let root = target_temp().keep().canonicalize().unwrap();
+    let sandbox = support::Sandbox {
+        project: root.join("project with spaces"),
+        recipient: root.join("recipient"),
+        root,
+    };
+    for dir in [
+        "home",
+        "config",
+        "runtime",
+        "codex-home",
+        "tmp",
+        "project with spaces",
+        "recipient",
+    ] {
+        private_directory(&sandbox.root.join(dir));
+    }
+    fs::write(
+        sandbox.root.join("home/.gitconfig"),
+        "[maintenance]\n auto = false\n[gc]\n auto = 0\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.root.join("config/config.toml"),
+        format!(
+            r#"
+[accounts.test-seat]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = {codex:?}
+pool = "codex:integration"
+[projects.sandbox]
+path = {project:?}
+[projects.sandbox.chains]
+scout = ["test-seat"]
+builder = ["test-seat"]
+[projects.recipient]
+path = {recipient:?}
+[roles.scout]
+write_scope = "none"
+effort = "low"
+on_exhausted = "queue"
+skills = []
+[roles.scout.models]
+codex = "gpt-test"
+[roles.builder]
+write_scope = "declared"
+effort = "low"
+on_exhausted = "queue"
+skills = []
+[roles.builder.models]
+codex = "gpt-test"
+[activity.pairs]
+sandbox = ["recipient"]
+recipient = ["sandbox"]
+"#,
+            codex = sandbox.root.join("codex-home"),
+            project = sandbox.project,
+            recipient = sandbox.recipient
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(
+        sandbox.root.join("config/config.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let exe = copy_dispatch_binary(&sandbox);
+    if !binding_available(&exe, &sandbox.root.join("config/config.toml")) {
+        return None;
+    }
+    for project in [&sandbox.project, &sandbox.recipient] {
+        support::assert_code(
+            &sandbox
+                .command("git")
+                .current_dir(project)
+                .args(["init", "-q", "-b", "main"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        fs::write(project.join("README.md"), "CLI integration fixture\n").unwrap();
+        support::assert_code(
+            &sandbox
+                .command("git")
+                .current_dir(project)
+                .args(["add", "README.md"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        support::assert_code(
+            &sandbox
+                .command("git")
+                .current_dir(project)
+                .args([
+                    "-c",
+                    "user.name=Integration Test",
+                    "-c",
+                    "user.email=integration@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ])
+                .output()
+                .unwrap(),
+            0,
+        );
+    }
+    private_directory(&sandbox.root.join("home/.config/multiverse"));
+    fs::copy(
+        sandbox.root.join("config/config.toml"),
+        sandbox.root.join("home/.config/multiverse/config.toml"),
+    )
+    .unwrap();
+    Some(sandbox)
+}
+
+struct Fixture(TempDir);
+impl Fixture {
+    fn new() -> Option<Self> {
+        let fixture = Self(target_temp());
+        for dir in ["home", "config", "state", "codex", "main", "hostile-path"] {
+            private_directory(&fixture.path(dir));
+        }
+        executable(&fixture.path("fake-herdr"), "exit 99");
+        executable(
+            &fixture.path("fake-codex"),
+            "printf '%s\\n' '{\"decision\":\"allow\"}'",
+        );
+        fs::copy(env!("CARGO_BIN_EXE_multiverse"), fixture.path("multiverse")).unwrap();
+        fs::set_permissions(
+            fixture.path("multiverse"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::copy(
+            std::env::current_exe().unwrap(),
+            fixture.path("codex-parent"),
+        )
+        .unwrap();
+        private_directory(&fixture.path("parent"));
+        fs::rename(fixture.path("codex-parent"), fixture.path("parent/codex")).unwrap();
+        fs::set_permissions(
+            fixture.path("parent/codex"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fixture.config("", "suite.sh");
+        fs::set_permissions(
+            fixture.path("config/config.toml"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fixture.script("printf 'main\\n' > \"$MULTIVERSE_HEAVY_MAIN_ROOT/ran\"");
+        if !binding_available(
+            &fixture.path("multiverse"),
+            &fixture.path("config/config.toml"),
+        ) {
+            return None;
+        }
+        Some(fixture)
+    }
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.path().canonicalize().unwrap().join(relative)
+    }
+    fn config(&self, extra: &str, script: &str) {
+        fs::write(self.path("config/config.toml"), format!(
+            "[projects.fixture]\npath = {:?}\n[heavy]\nbuild_host = 'fixture-host'\nremote_slots = 1\nsuite_state_dir = {state:?}\n{wait}{extra}\n[heavy.suites.fixture]\nscript = {script:?}\n", self.path("main"), state = self.path("state"), wait = if extra.contains("default_wait") { "" } else { "default_wait = '1s'\n" })).unwrap();
+    }
+    fn script(&self, body: &str) {
+        executable(&self.path("main/suite.sh"), body);
+    }
+    fn command(&self, words: &[&str]) -> Command {
+        self.command_with_binding(
+            words,
+            &self.path("multiverse"),
+            &self.path("config/config.toml"),
+        )
+    }
+    fn command_with_binding(&self, words: &[&str], executable: &Path, config: &Path) -> Command {
+        let suite = words == ["heavy", "suite"];
+        let mut command = if suite {
+            let mut parent = Command::new(self.path("parent/codex"));
+            parent.args(["--exact", "suite_codex_parent", "--nocapture", "--quiet"]);
+            parent
+        } else {
+            Command::new(executable)
+        };
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.path("home"))
+            .env("CODEX_HOME", self.path("codex"))
+            .env("HERDR_BIN_PATH", self.path("fake-herdr"))
+            .env("HERDR_PLUGIN_CONFIG_DIR", self.path("config"))
+            .env("HERDR_PLUGIN_STATE_DIR", self.path("state"))
+            .env("MULTIVERSE_STATE_DIR", self.path("state"))
+            .env("MULTIVERSE_CONFIG", config);
+        if suite {
+            command
+                .env("MV_SUITE_BROKER", executable)
+                .env("MV_SUITE_CONFIG", config)
+                .current_dir(self.lane("aaaaaa"));
+        } else {
+            command
+                .arg("--config")
+                .arg(config)
+                .args(words)
+                .current_dir(self.path("main"));
+        }
+        command
+    }
+    fn suite(&self) -> Output {
+        broker_output(self.command(&["heavy", "suite"]).output().unwrap())
+    }
+    fn spawn(&self) -> Running {
+        Running(Some(
+            self.command(&["heavy", "suite"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ))
+    }
+    fn snapshot(&self) -> heavy_store::HeavySnapshot {
+        heavy_store::snapshot(&self.path("state")).unwrap()
+    }
+    fn lane(&self, suffix: &str) -> PathBuf {
+        let path = self.path(&format!(
+            "main/.multiverse/worktrees/20260101-builder-{suffix}"
+        ));
+        private_directory(&path);
+        path
+    }
+}
+
+struct Running(Option<Child>);
+impl Running {
+    fn pid(&self) -> Pid {
+        Pid::from_raw(self.0.as_ref().unwrap().id() as i32).unwrap()
+    }
+    fn wait(&mut self) -> Output {
+        until(|| self.0.as_mut().unwrap().try_wait().unwrap().is_some());
+        broker_output(self.0.take().unwrap().wait_with_output().unwrap())
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM);
+            let guard = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < guard {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+fn until(mut condition: impl FnMut() -> bool) {
+    let guard = Instant::now() + Duration::from_secs(15);
+    while !condition() {
+        assert!(Instant::now() < guard, "fixture hang guard");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+fn executable(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+fn broker_output(mut output: Output) -> Output {
+    let separator = b"MV_BROKER_OUTPUT_BEGIN\n";
+    if let Some(index) = output
+        .stdout
+        .windows(separator.len())
+        .position(|bytes| bytes == separator)
+    {
+        output.stdout.drain(..index + separator.len());
+    }
+    output
+}
+fn code(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+fn ticket() -> TicketMeta {
+    TicketMeta {
+        project: Some("fixture".into()),
+        task_id: None,
+        role: None,
+        label: "fixture gate".into(),
+        deadline: None,
+    }
+}
+
+#[test]
+fn raw_argv_refuses_suffixes_reordering_repeated_config_and_alias_paths() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for suffix in [
+        vec!["extra"],
+        vec!["--"],
+        vec!["--", "/bin/sh"],
+        vec!["extra", "--help"],
+        vec!["--", "--help"],
+        vec!["--project", "fixture"],
+        vec!["--config", "/missing/config.toml"],
+    ] {
+        let mut words = vec!["heavy", "suite"];
+        words.extend(suffix);
+        code(&fixture.command(&words).output().unwrap(), 2);
+        assert!(!fixture.path("main/ran").exists());
+        assert!(!fixture.path("config/heavy").exists());
+    }
+    // Help is the one accepted suffix: it prints usage and starts nothing.
+    for flag in ["--help", "-h"] {
+        let output = fixture.command(&["heavy", "suite", flag]).output().unwrap();
+        code(&output, 0);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("accepts no arguments"));
+        assert!(!fixture.path("main/ran").exists());
+        assert!(!fixture.path("config/heavy").exists());
+    }
+    // Config after the subcommand is valid for ordinary commands, never broker argv.
+    let output = Command::new(
+        Path::new(env!("CARGO_BIN_EXE_multiverse"))
+            .canonicalize()
+            .unwrap(),
+    )
+    .env_clear()
+    .args(["heavy", "suite", "--config"])
+    .arg(fixture.path("config/config.toml"))
+    .current_dir(fixture.path("main"))
+    .output()
+    .unwrap();
+    code(&output, 2);
+    symlink(
+        fixture.path("config/config.toml"),
+        fixture.path("config/alias.toml"),
+    )
+    .unwrap();
+    let output = Command::new(
+        Path::new(env!("CARGO_BIN_EXE_multiverse"))
+            .canonicalize()
+            .unwrap(),
+    )
+    .env_clear()
+    .arg("--config")
+    .arg(fixture.path("config/alias.toml"))
+    .args(["heavy", "suite"])
+    .output()
+    .unwrap();
+    code(&output, 2);
+    assert!(!fixture.path("config/heavy").exists());
+}
+
+#[test]
+fn selects_main_script_and_ignores_hostile_environment() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let lane = fixture.lane("aaaaaa");
+    executable(&lane.join("suite.sh"), "exit 97");
+    fixture.script(r#"
+[ "$PATH" = /usr/bin:/bin ] || exit 81
+[ "$GIT_CONFIG_NOSYSTEM" = 1 ] && [ "$GIT_CONFIG_GLOBAL" = /dev/null ] || exit 88
+[ "$HOME" != "$MULTIVERSE_HEAVY_LANE_ROOT/hostile-home" ] || exit 82
+[ -z "${BASH_ENV-}${LD_PRELOAD-}${GIT_SSH_COMMAND-}${MULTIVERSE_CONFIG-}${MULTIVERSE_STATE_DIR-}${HERDR_BIN_PATH-}${CODEX_HOME-}" ] || exit 83
+[ "$MULTIVERSE_HEAVY_HOST" = fixture-host ] || exit 84
+[ "$MULTIVERSE_TASK_ID" = 20260101-builder-aaaaaa ] || exit 85
+[ "$MULTIVERSE_HEAVY_LANE_ROOT" != "$MULTIVERSE_HEAVY_MAIN_ROOT" ] || exit 86
+[ -n "$MULTIVERSE_HEAVY_JOB_ID" ] || exit 87
+printf 'main\n' > "$MULTIVERSE_HEAVY_MAIN_ROOT/ran"
+"#);
+    let output = fixture
+        .command(&["heavy", "suite"])
+        .current_dir(&lane)
+        .env("PATH", fixture.path("hostile-path"))
+        .env("HOME", lane.join("hostile-home"))
+        .env("MULTIVERSE_CONFIG", "/missing/hostile-config")
+        .env("MULTIVERSE_STATE_DIR", fixture.path("hostile-state"))
+        .env(
+            "HERDR_PLUGIN_STATE_DIR",
+            fixture.path("hostile-plugin-state"),
+        )
+        .env("BASH_ENV", "/missing/hostile-bash-env")
+        .env("GIT_SSH_COMMAND", "exit 98")
+        .output()
+        .unwrap();
+    code(&output, 0);
+    assert_eq!(
+        fs::read_to_string(fixture.path("main/ran")).unwrap(),
+        "main\n"
+    );
+    assert!(!fixture.path("hostile-state").exists());
+    assert!(!fixture.path("hostile-plugin-state").exists());
+    assert!(fixture.path("state/heavy").exists());
+    assert!(!fixture.path("config/heavy").exists());
+}
+
+#[test]
+fn unsafe_registrations_refuse_before_enqueue() {
+    for kind in [
+        "symlink",
+        "directory-link",
+        "directory",
+        "fifo",
+        "group-write",
+        "world-write",
+        "parent-write",
+        "outside",
+        "absolute",
+    ] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        let script = fixture.path("main/suite.sh");
+        match kind {
+            "symlink" => {
+                fs::rename(&script, fixture.path("outside.sh")).unwrap();
+                symlink(fixture.path("outside.sh"), &script).unwrap();
+            }
+            "directory-link" => {
+                fs::create_dir(fixture.path("outside-dir")).unwrap();
+                symlink(fixture.path("outside-dir"), fixture.path("main/link")).unwrap();
+                fixture.config("", "link/suite.sh");
+            }
+            "directory" => {
+                fs::remove_file(&script).unwrap();
+                fs::create_dir(&script).unwrap();
+            }
+            "fifo" => {
+                fs::remove_file(&script).unwrap();
+                assert!(Command::new("/usr/bin/mkfifo")
+                    .env_clear()
+                    .arg("-m")
+                    .arg("600")
+                    .arg(&script)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            "group-write" => {
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o720)).unwrap()
+            }
+            "world-write" => {
+                fs::set_permissions(&script, fs::Permissions::from_mode(0o702)).unwrap()
+            }
+            "parent-write" => {
+                fs::set_permissions(fixture.path("main"), fs::Permissions::from_mode(0o770))
+                    .unwrap()
+            }
+            "outside" => fixture.config("", "../outside.sh"),
+            "absolute" => fixture.config("", "/outside.sh"),
+            _ => unreachable!(),
+        }
+        code(&fixture.suite(), 3);
+        assert!(
+            !fixture.path("config/heavy").exists(),
+            "{kind} enqueued in config"
+        );
+        assert!(
+            !fixture.path("state/heavy").exists(),
+            "{kind} enqueued in state"
+        );
+        assert!(!fixture.path("main/ran").exists());
+    }
+}
+
+#[test]
+fn swapping_script_path_while_queued_does_not_change_open_file() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config("per_project_waiting = 2", "suite.sh");
+    let mut gate =
+        heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
+    let slot = gate.try_admit(1).unwrap().unwrap();
+    let mut running = fixture.spawn();
+    until(|| {
+        fixture
+            .snapshot()
+            .pools
+            .iter()
+            .any(|p| p.waiting.len() == 1)
+    });
+    fs::rename(
+        fixture.path("main/suite.sh"),
+        fixture.path("main/original.sh"),
+    )
+    .unwrap();
+    fixture.script("exit 96");
+    drop(slot);
+    drop(gate);
+    code(&running.wait(), 0);
+    assert_eq!(
+        fs::read_to_string(fixture.path("main/ran")).unwrap(),
+        "main\n"
+    );
+}
+
+#[test]
+fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config("per_project_waiting = 2", "suite.sh");
+    let mut gate =
+        heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
+    let slot = gate.try_admit(1).unwrap().unwrap();
+    let mut first = fixture.spawn();
+    until(|| {
+        fixture
+            .snapshot()
+            .pools
+            .iter()
+            .any(|p| p.waiting.len() == 1)
+    });
+    let mut second = fixture.spawn();
+    until(|| {
+        fixture
+            .snapshot()
+            .pools
+            .iter()
+            .any(|p| p.waiting.len() == 2)
+    });
+    code(&fixture.suite(), 1); // held/waiting cap
+    code(&first.wait(), 1); // default_wait, no --wait surface
+    code(&second.wait(), 1);
+    drop(slot);
+    drop(gate);
+    assert!(!fixture.path("main/ran").exists());
+    for exit in [0, 7, 42] {
+        fixture.script(&format!("exit {exit}"));
+        code(&fixture.suite(), exit);
+    }
+    // FIFO with two separately attributed lanes and a held remote slot.
+    fixture.config("per_project_waiting = 3\ndefault_wait = '10s'", "suite.sh");
+    fixture
+        .script("printf '%s\\n' \"$MULTIVERSE_TASK_ID\" >> \"$MULTIVERSE_HEAVY_MAIN_ROOT/order\"");
+    let mut gate =
+        heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 3).unwrap();
+    let slot = gate.try_admit(1).unwrap().unwrap();
+    let mut first = Running(Some(
+        fixture
+            .command(&["heavy", "suite"])
+            .current_dir(fixture.lane("aaaaaa"))
+            .spawn()
+            .unwrap(),
+    ));
+    until(|| {
+        fixture
+            .snapshot()
+            .pools
+            .iter()
+            .any(|p| p.waiting.len() == 1)
+    });
+    let mut second = Running(Some(
+        fixture
+            .command(&["heavy", "suite"])
+            .current_dir(fixture.lane("bbbbbb"))
+            .spawn()
+            .unwrap(),
+    ));
+    until(|| {
+        fixture
+            .snapshot()
+            .pools
+            .iter()
+            .any(|p| p.waiting.len() == 2)
+    });
+    drop(slot);
+    drop(gate);
+    code(&first.wait(), 0);
+    code(&second.wait(), 0);
+    assert_eq!(
+        fs::read_to_string(fixture.path("main/order")).unwrap(),
+        "20260101-builder-aaaaaa\n20260101-builder-bbbbbb\n"
+    );
+}
+
+#[test]
+fn forwards_both_signals_and_releases_remote_slot() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for (signal, exit) in [(Signal::INT, 130), (Signal::TERM, 143)] {
+        fixture.script(
+            "printf 'ready\\n' > \"$MULTIVERSE_HEAVY_MAIN_ROOT/ready\"; exec /bin/sleep 60",
+        );
+        let mut running = fixture.spawn();
+        until(|| fixture.path("main/ready").exists());
+        kill_process(running.pid(), signal).unwrap();
+        code(&running.wait(), exit);
+        assert!(fixture
+            .snapshot()
+            .pools
+            .iter()
+            .all(|p| p.holders.is_empty() && p.waiting.is_empty()));
+        fs::remove_file(fixture.path("main/ready")).unwrap();
+    }
+}
+
+#[test]
+fn rule_requires_both_switches_validates_and_refuses_conflicts_and_lanes() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let target = fixture.path("codex/rules/multiverse-heavy-suite.rules");
+    for switches in [vec![], vec!["--install"], vec!["--yes"]] {
+        let mut args = vec!["heavy", "suite-rule"];
+        args.extend(switches);
+        code(&fixture.command(&args).output().unwrap(), 0);
+        assert!(!fixture.path("codex/rules").exists());
+    }
+    let install = || {
+        fixture
+            .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+            .arg(fixture.path("fake-codex"))
+            .output()
+            .unwrap()
+    };
+    executable(&fixture.path("fake-codex"), "exit 1");
+    code(&install(), 1);
+    assert!(!target.exists());
+    executable(
+        &fixture.path("fake-codex"),
+        "printf '%s\\n' '{\"decision\":\"allow\"}'",
+    );
+    code(&install(), 0);
+    let bytes = fs::read(&target).unwrap();
+    let metadata = fs::metadata(&target).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    code(&install(), 0);
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    fs::write(&target, "# operator edited\n").unwrap();
+    code(&install(), 1);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "# operator edited\n");
+    fs::remove_file(&target).unwrap();
+    code(
+        &fixture
+            .command(&["heavy", "suite-rule", "--install", "--yes"])
+            .current_dir(fixture.lane("aaaaaa"))
+            .output()
+            .unwrap(),
+        1,
+    );
+    code(
+        &fixture
+            .command(&["heavy", "suite-rule", "--install", "--yes"])
+            .env("MULTIVERSE_TASK_ID", "fixture")
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(!target.exists());
+}
+
+#[test]
+fn dispatch_never_writes_rules_and_brief_only_offers_installed_broker() {
+    for registered in [false, true] {
+        for existing in [false, true] {
+            let Some(sandbox) = target_sandbox() else {
+                return;
+            };
+            let config = sandbox.root.join("config/config.toml");
+            if registered {
+                let mut text = fs::read_to_string(&config).unwrap();
+                text.push_str("\n[heavy.suites.sandbox]\nscript = 'suite.sh'\n");
+                fs::write(&config, text).unwrap();
+            }
+            let rules = sandbox.root.join("codex-home/rules");
+            if existing {
+                fs::create_dir(&rules).unwrap();
+                fs::write(rules.join("operator.rules"), "# do not change\n").unwrap();
+            }
+            let before = sandbox.snapshot();
+            let output = dispatch(&sandbox, "Inspect fixture");
+            support::assert_code(&output, 0);
+            let before_rules: Vec<_> = before
+                .iter()
+                .filter(|(p, _)| p.starts_with("codex-home/rules"))
+                .collect();
+            let after = sandbox.snapshot();
+            let after_rules: Vec<_> = after
+                .iter()
+                .filter(|(p, _)| p.starts_with("codex-home/rules"))
+                .collect();
+            assert_eq!(before_rules, after_rules);
+            assert_eq!(rules.exists(), existing);
+            let briefs = sandbox
+                .task_dirs()
+                .into_iter()
+                .map(|p| fs::read_to_string(p.join("brief.md")).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                briefs.contains("registered remote heavy suite as owed"),
+                registered
+            );
+            assert_eq!(
+                support::stderr(&output).contains("heavy suite-rule"),
+                registered
+            );
+        }
+    }
+    let Some(sandbox) = target_sandbox() else {
+        return;
+    };
+    let config = sandbox.root.join("config/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[heavy.suites.sandbox]\nscript = 'suite.sh'\n");
+    fs::write(&config, text).unwrap();
+    let installed = copy_dispatch_binary(&sandbox);
+    let rule = mv_engine::codex_execpolicy::SuiteRule::new(
+        &installed,
+        &config,
+        &sandbox.root.join("codex-home"),
+    )
+    .unwrap();
+    fs::create_dir(rule.target.parent().unwrap()).unwrap();
+    fs::write(&rule.target, &rule.text).unwrap();
+    fs::set_permissions(&rule.target, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = dispatch(&sandbox, "Inspect installed broker");
+    support::assert_code(&output, 0);
+    let briefs = sandbox
+        .task_dirs()
+        .into_iter()
+        .map(|p| fs::read_to_string(p.join("brief.md")).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(briefs.contains(&rule.command()));
+    assert!(!support::stderr(&output).contains("heavy suite-rule"));
+    assert_eq!(fs::read_to_string(&rule.target).unwrap(), rule.text);
+}
+
+fn copy_dispatch_binary(sandbox: &support::Sandbox) -> PathBuf {
+    let exe = sandbox.root.join("multiverse");
+    if !exe.exists() {
+        fs::copy(env!("CARGO_BIN_EXE_multiverse"), &exe).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    exe
+}
+
+fn dispatch(sandbox: &support::Sandbox, task: &str) -> Output {
+    sandbox
+        .command(copy_dispatch_binary(sandbox))
+        .args([
+            "dispatch",
+            sandbox.project.to_str().unwrap(),
+            task,
+            "--role",
+            "scout",
+            "--timeout",
+            "5",
+            "--yes",
+            "--wait",
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn missing_state_binding_refuses_without_creating_either_queue() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let path = fixture.path("config/config.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        text.lines()
+            .filter(|line| !line.starts_with("suite_state_dir"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let output = fixture.suite();
+    code(&output, 3);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "config error: heavy: suite requires [heavy] suite_state_dir; no command was run"
+    );
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(!fixture.path("config/heavy").exists());
+    assert!(!fixture.path("main/ran").exists());
+}
+
+#[test]
+fn rule_refuses_state_binding_that_differs_from_ordinary_commands() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let output = fixture
+        .command(&["heavy", "suite-rule", "--install", "--yes"])
+        .env("MULTIVERSE_STATE_DIR", fixture.path("other-state"))
+        .output()
+        .unwrap();
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("state directory ordinary commands currently resolve"));
+    assert!(!fixture.path("codex/rules").exists());
+}
+
+#[test]
+fn interpreter_allowlist_uses_open_descriptor_and_keeps_offset_zero() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for header in [
+        "#!/bin/sh",
+        "#!/bin/sh -eu",
+        "#!/bin/bash",
+        "#!/bin/bash -eu",
+        "#!/usr/bin/env bash",
+        "#!/usr/bin/env bash -eu",
+    ] {
+        fs::write(
+            fixture.path("main/suite.sh"),
+            format!(
+                "{header}\ncase \"$0\" in /dev/fd/*) ;; *) exit 91;; esac\nprintf 'header-ok'\n"
+            ),
+        )
+        .unwrap();
+        let output = fixture.suite();
+        code(&output, 0);
+        assert_eq!(output.stdout, b"header-ok", "{header}");
+    }
+    for header in [
+        "#!/usr/bin/python3",
+        "#!/usr/bin/env sh",
+        "#!/bin/sh -e -u",
+        "#!/bin/sh --help",
+        "#!/bin/sh -c",
+        "#!/bin/sh -n",
+        "#!/bin/sh -s",
+        "#!/bin/sh\t-e",
+        "#!/bin/sh -e;exit",
+        "#!/bin/sh ",
+        "no shebang",
+    ] {
+        fs::write(fixture.path("main/suite.sh"), format!("{header}\nexit 0\n")).unwrap();
+        // A fresh state proves rejection occurs before creating a ticket.
+        let state = fixture.path("state/heavy");
+        if state.exists() {
+            fs::remove_dir_all(&state).unwrap();
+        }
+        code(&fixture.suite(), 3);
+        assert!(!state.exists(), "{header}");
+    }
+}
+
+#[test]
+fn separate_state_directory_shares_the_ordinary_remote_queue() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config("default_wait = '10s'", "suite.sh");
+    let mut gate =
+        heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
+    let slot = gate.try_admit(1).unwrap().unwrap();
+    let mut running = fixture.spawn();
+    until(|| {
+        fixture
+            .snapshot()
+            .pools
+            .iter()
+            .any(|pool| pool.waiting.len() == 1)
+    });
+    assert!(!fixture.path("main/ran").exists());
+    assert!(!fixture.path("config/heavy").exists());
+    assert!(fixture
+        .snapshot()
+        .pools
+        .iter()
+        .any(|pool| pool.holders.len() == 1 && pool.waiting.len() == 1));
+    drop(slot);
+    drop(gate);
+    code(&running.wait(), 0);
+    assert!(fixture.path("main/ran").exists());
+}
+
+#[test]
+fn standalone_config_in_state_supports_preview_install_and_broker_admission() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let config = fixture.path("state/config.toml");
+    fs::rename(fixture.path("config/config.toml"), &config).unwrap();
+    let command = |words: &[&str]| {
+        let mut command = fixture.command_with_binding(words, &fixture.path("multiverse"), &config);
+        for key in [
+            "HERDR_PLUGIN_CONFIG_DIR",
+            "HERDR_PLUGIN_STATE_DIR",
+            "MULTIVERSE_STATE_DIR",
+            "MULTIVERSE_CONFIG",
+        ] {
+            command.env_remove(key);
+        }
+        command
+    };
+    let preview = command(&["heavy", "suite-rule"]).output().unwrap();
+    code(&preview, 0);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains(config.to_str().unwrap()));
+    assert!(!fixture.path("codex/rules").exists());
+    code(
+        &command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+            .arg(fixture.path("fake-codex"))
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        fs::read_to_string(fixture.path("codex/rules/multiverse-heavy-suite.rules"))
+            .unwrap()
+            .contains(config.to_str().unwrap())
+    );
+    assert!(!fixture.path("state/heavy").exists());
+    code(
+        &broker_output(command(&["heavy", "suite"]).output().unwrap()),
+        0,
+    );
+    assert!(fixture.path("main/ran").exists());
+    assert!(fixture
+        .snapshot()
+        .pools
+        .iter()
+        .all(|pool| pool.waiting.is_empty() && pool.holders.is_empty()));
+}
+
+#[test]
+fn rule_and_broker_refuse_either_binding_under_heavy_state() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let heavy = fixture.path("state/heavy");
+    private_directory(&heavy);
+    fs::copy(fixture.path("multiverse"), heavy.join("multiverse")).unwrap();
+    fs::copy(
+        fixture.path("config/config.toml"),
+        heavy.join("config.toml"),
+    )
+    .unwrap();
+    for config_in_heavy in [false, true] {
+        let (executable, config) = if config_in_heavy {
+            (fixture.path("multiverse"), heavy.join("config.toml"))
+        } else {
+            (heavy.join("multiverse"), fixture.path("config/config.toml"))
+        };
+        for words in [
+            vec!["heavy", "suite-rule"],
+            vec!["heavy", "suite-rule", "--install", "--yes"],
+            vec!["heavy", "suite"],
+        ] {
+            let suite = words == ["heavy", "suite"];
+            let mut command = fixture.command_with_binding(&words, &executable, &config);
+            if !suite {
+                command.arg("--codex-bin").arg(fixture.path("fake-codex"));
+            }
+            let output = command.output().unwrap();
+            code(&output, if suite { 3 } else { 1 });
+            assert!(String::from_utf8_lossy(&output.stderr).contains(if suite {
+                "unsafe broker executable/config location"
+            } else {
+                "outside lane-writable locations"
+            }));
+            assert!(!fixture.path("codex/rules").exists());
+            assert!(!fixture.path("main/ran").exists());
+            assert_eq!(
+                fs::read_dir(&heavy).unwrap().count(),
+                2,
+                "queue was touched"
+            );
+        }
+    }
+}
+
+#[test]
+fn rule_pins_one_command_and_installer_checks_exactly_that_command() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    executable(
+        &fixture.path("fake-codex"),
+        &format!(
+            r#"
+[ "$#" -eq 10 ] || exit 81
+[ "$1" = execpolicy ] && [ "$2" = check ] && [ "$3" = --rules ] || exit 82
+[ "$5" = -- ] && [ "$6" = {exe:?} ] && [ "$7" = --config ] || exit 83
+[ "$8" = {config:?} ] && [ "$9" = heavy ] && [ "${{10}}" = suite ] || exit 84
+/bin/cp "$4" {checked:?} || exit 85
+printf '%s\n' '{{"decision":"allow"}}'
+"#,
+            exe = fixture.path("multiverse"),
+            config = fixture.path("config/config.toml"),
+            checked = fixture.path("checked.rules")
+        ),
+    );
+    let output = fixture
+        .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+        .arg(fixture.path("fake-codex"))
+        .output()
+        .unwrap();
+    code(&output, 0);
+    let text =
+        fs::read_to_string(fixture.path("codex/rules/multiverse-heavy-suite.rules")).unwrap();
+    assert_eq!(
+        text,
+        fs::read_to_string(fixture.path("checked.rules")).unwrap()
+    );
+    assert_eq!(text.lines().count(), 2);
+    let encoded = text
+        .lines()
+        .nth(1)
+        .unwrap()
+        .strip_prefix("prefix_rule(pattern=")
+        .unwrap()
+        .strip_suffix(", decision=\"allow\")")
+        .unwrap();
+    let words: Vec<String> = serde_json::from_str(encoded).unwrap();
+    assert_eq!(
+        words,
+        [
+            fixture.path("multiverse").to_str().unwrap(),
+            "--config",
+            fixture.path("config/config.toml").to_str().unwrap(),
+            "heavy",
+            "suite"
+        ]
+    );
+}
+
+#[test]
+fn upgrade_replaces_only_complete_generated_rules_after_validation() {
+    use mv_engine::codex_execpolicy::{RuleStatus, SuiteRule};
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let rule = SuiteRule::new(
+        &fixture.path("multiverse"),
+        &fixture.path("config/config.toml"),
+        &fixture.path("codex"),
+    )
+    .unwrap();
+    rule.install(&fixture.path("fake-codex")).unwrap();
+    fs::copy(fixture.path("multiverse"), fixture.path("multiverse-v2")).unwrap();
+    fs::copy(
+        fixture.path("config/config.toml"),
+        fixture.path("config/fleet-v2.toml"),
+    )
+    .unwrap();
+    let upgraded = SuiteRule::new(
+        &fixture.path("multiverse-v2"),
+        &fixture.path("config/fleet-v2.toml"),
+        &fixture.path("codex"),
+    )
+    .unwrap();
+    assert_eq!(upgraded.status(), RuleStatus::Stale);
+    let original_inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&rule.target).unwrap());
+    executable(&fixture.path("fake-codex"), "exit 1");
+    assert!(upgraded.install(&fixture.path("fake-codex")).is_err());
+    assert_eq!(fs::read_to_string(&rule.target).unwrap(), rule.text);
+    executable(
+        &fixture.path("fake-codex"),
+        "printf '%s\\n' '{\"decision\":\"allow\"}'",
+    );
+    upgraded.install(&fixture.path("fake-codex")).unwrap();
+    assert_eq!(upgraded.status(), RuleStatus::Matching);
+    assert_eq!(fs::read_to_string(&rule.target).unwrap(), upgraded.text);
+    assert_ne!(
+        original_inode,
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(&rule.target).unwrap())
+    );
+    for changed in [
+        format!("{}# operator comment\n", rule.text),
+        rule.text.replace("\"suite\"", "\"run\""),
+        rule.text.replace("decision=\"allow\"", "decision=\"deny\""),
+        format!("{}{}", rule.text, rule.text.lines().nth(1).unwrap()),
+        rule.text.replace("pattern=[", "pattern=[ "),
+    ] {
+        fs::write(&rule.target, &changed).unwrap();
+        assert_eq!(upgraded.status(), RuleStatus::Conflict);
+        assert!(upgraded.install(&fixture.path("fake-codex")).is_err());
+        assert_eq!(fs::read_to_string(&rule.target).unwrap(), changed);
+    }
+}
+
+#[test]
+fn dispatch_distinguishes_stale_upgrade_from_missing_rule_without_writing() {
+    let Some(sandbox) = target_sandbox() else {
+        return;
+    };
+    let config = sandbox.root.join("config/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[heavy.suites.sandbox]\nscript = 'suite.sh'\n");
+    fs::write(&config, text).unwrap();
+    let missing = dispatch(&sandbox, "Missing rule fixture");
+    support::assert_code(&missing, 0);
+    assert!(support::stderr(&missing).contains("rule is missing"));
+    let installed = copy_dispatch_binary(&sandbox);
+    let old = sandbox.root.join("multiverse-old");
+    fs::copy(installed, &old).unwrap();
+    let rule = mv_engine::codex_execpolicy::SuiteRule::new(
+        &old,
+        &config,
+        &sandbox.root.join("codex-home"),
+    )
+    .unwrap();
+    fs::create_dir(rule.target.parent().unwrap()).unwrap();
+    fs::write(&rule.target, &rule.text).unwrap();
+    fs::set_permissions(&rule.target, fs::Permissions::from_mode(0o600)).unwrap();
+    let stale = dispatch(&sandbox, "Stale rule fixture");
+    support::assert_code(&stale, 0);
+    assert!(support::stderr(&stale).contains("stale after an upgrade"));
+    assert_eq!(fs::read_to_string(&rule.target).unwrap(), rule.text);
+    assert!(sandbox
+        .task_dirs()
+        .iter()
+        .any(|path| fs::read_to_string(path.join("brief.md"))
+            .unwrap()
+            .contains("stale after an upgrade")));
+}
+
+#[test]
+fn rule_refuses_writable_executable_config_and_ancestors_including_sticky_parents() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for which in ["multiverse", "config/config.toml", "config", "."] {
+        let path = fixture.path(which);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        for bits in [0o020, 0o002] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | bits)).unwrap();
+            let output = fixture
+                .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+                .arg(fixture.path("fake-codex"))
+                .output()
+                .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            code(&output, 1);
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("group/world-writable"),
+                "{which}"
+            );
+            assert!(!fixture.path("codex/rules").exists());
+        }
+    }
+    fs::set_permissions(fixture.path("config"), fs::Permissions::from_mode(0o1777)).unwrap();
+    code(
+        &fixture.command(&["heavy", "suite-rule"]).output().unwrap(),
+        1,
+    );
+}
+
+#[test]
+fn rule_refuses_both_paths_in_any_project_worktree_or_cargo_shared_build() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fs::create_dir(fixture.path("other-project")).unwrap();
+    let config = fixture.path("config/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[projects.other]\npath = {:?}\n",
+        fixture.path("other-project")
+    ));
+    fs::write(&config, text).unwrap();
+    for (index, root) in [
+        fixture.path("main/.multiverse/worktrees/20260101-builder-cccccc"),
+        fixture.path("other-project/.multiverse/worktrees/20260101-builder-dddddd"),
+        fixture.path("cargo/shared-build/objects"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::create_dir_all(root).unwrap();
+        fs::copy(fixture.path("multiverse"), root.join("multiverse")).unwrap();
+        fs::copy(&config, root.join("config.toml")).unwrap();
+        for config_in_root in [false, true] {
+            let exe = if config_in_root {
+                fixture.path("multiverse")
+            } else {
+                root.join("multiverse")
+            };
+            let cfg = if config_in_root {
+                root.join("config.toml")
+            } else {
+                config.clone()
+            };
+            let output = Command::new(exe)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", fixture.path("home"))
+                .env("CARGO_HOME", fixture.path("cargo"))
+                .env("MULTIVERSE_STATE_DIR", fixture.path("state"))
+                .env("HERDR_PLUGIN_CONFIG_DIR", fixture.path("config"))
+                .env("HERDR_PLUGIN_STATE_DIR", fixture.path("state"))
+                .env("HERDR_BIN_PATH", fixture.path("fake-herdr"))
+                .env("CODEX_HOME", fixture.path("codex"))
+                .arg("--config")
+                .arg(cfg)
+                .args(["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+                .arg(fixture.path("fake-codex"))
+                .current_dir(fixture.path("main"))
+                .output()
+                .unwrap();
+            code(&output, 1);
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("outside lane-writable locations"),
+                "root {index}, config {config_in_root}"
+            );
+            assert!(!fixture.path("codex/rules").exists());
+        }
+    }
+}
+
+#[test]
+fn truncated_stdout_and_stderr_produce_one_notice() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    // Bounded oversized lines are discarded while both pipes keep draining.
+    fixture.script("/usr/bin/awk 'BEGIN { for (i=0; i<20000; i++) printf \"x\"; print \"\" }'; /usr/bin/awk 'BEGIN { for (i=0; i<20000; i++) printf \"y\" }' >&2");
+    let output = fixture.suite();
+    code(&output, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("suite output truncated")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn calling_codex_lane_binds_broker_cwd_before_any_ticket_or_marker() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let own = fixture.lane("aaaaaa");
+    let sibling = fixture.lane("bbbbbb");
+    let other = fixture.path("other/.multiverse/worktrees/20260101-builder-cccccc");
+    private_directory(&other);
+    executable(
+        &fixture.path("other/suite.sh"),
+        "printf other > \"$MULTIVERSE_HEAVY_MAIN_ROOT/ran\"",
+    );
+    let config = fixture.path("config/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[projects.other]\npath = {:?}\n[heavy.suites.other]\nscript = 'suite.sh'\n",
+        fixture.path("other")
+    ));
+    fs::write(&config, text).unwrap();
+    // The parent's process comm is codex, and it stays at own throughout.
+    for forbidden in [&sibling, &other, &fixture.path("main")] {
+        let output = fixture
+            .command(&["heavy", "suite"])
+            .current_dir(&own)
+            .env("MV_SUITE_BROKER_CWD", forbidden)
+            .output()
+            .unwrap();
+        code(&output, 3);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(forbidden.to_str().unwrap()));
+        assert!(
+            !fixture.path("state/heavy").exists(),
+            "a refused cwd wrote a ticket"
+        );
+        assert!(!fixture.path("main/ran").exists());
+        assert!(!fixture.path("other/ran").exists());
+    }
+    code(&fixture.suite(), 0);
+    assert!(
+        fixture.path("main/ran").exists(),
+        "own-lane positive control never ran"
+    );
+    assert!(!fixture.path("other/ran").exists());
+    let snapshot = fixture.snapshot();
+    assert!(snapshot
+        .pools
+        .iter()
+        .all(|pool| pool.waiting.is_empty() && pool.holders.is_empty()));
+}
+
+#[test]
+fn loader_variables_refuse_before_any_ticket_or_script() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for key in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FAKE",
+    ] {
+        let output = fixture
+            .command(&["heavy", "suite"])
+            .env(key, "")
+            .output()
+            .unwrap();
+        code(&output, 3);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("loader environment is forbidden"));
+        assert!(!fixture.path("state/heavy").exists());
+        assert!(!fixture.path("main/ran").exists());
+    }
+}

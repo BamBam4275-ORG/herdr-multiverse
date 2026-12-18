@@ -83,7 +83,8 @@ EXPORT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/multiverse-sync.XXXXXX")
 trap 'rm -rf "$EXPORT_DIR"' 0
 trap 'exit 1' HUP INT TERM
 # This disposable repo provides exactly the same export and checks, including
-# git-backed private-name checking. Its fresh history never enters the clone.
+# git-backed private-name checking and a persistent log outside EXPORT_DIR.
+# Its fresh history never enters the clone.
 if [ "${MV_EXPORT_VERIFY:-}" = remote ]; then
     # Remote verify runs Cargo on the build host using the host's own Cargo
     # environment/config (unless MV_EXPORT_VERIFY_CARGO_HOME or

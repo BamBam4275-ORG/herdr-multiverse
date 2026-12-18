@@ -198,6 +198,19 @@ pub fn resolve_preferred_seats(
     Ok(resolved)
 }
 
+/// Find the first explicit preferred seat outside the role's effective chain.
+/// Callers resolve canonical names first and omit preferences for seat pins.
+/// Fleet defaults deliberately do not use this validation.
+pub fn preferred_seat_outside_chain<'a>(
+    preferred: &'a [String],
+    chain: &[String],
+) -> Option<&'a str> {
+    preferred
+        .iter()
+        .find(|seat| !chain.contains(seat))
+        .map(String::as_str)
+}
+
 /// Resolve fleet-wide default preferred seats from runtime state, failing open
 /// on stale/removed seats so an old state file never breaks dispatch.
 fn resolve_fleet_preferred_seats(

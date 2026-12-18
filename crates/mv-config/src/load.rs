@@ -2500,6 +2500,10 @@ pub struct Heavy {
     /// Optional cross-state-directory lock; off by default.
     pub host_lock: Option<PathBuf>,
     pub default_wait: std::time::Duration,
+    /// Opt-in operator-owned scripts, keyed by registered project name.
+    pub suites: BTreeMap<String, PathBuf>,
+    /// Fixed fleet queue location for the privileged suite broker.
+    pub suite_state_dir: Option<PathBuf>,
 }
 
 impl Default for Heavy {
@@ -2512,6 +2516,8 @@ impl Default for Heavy {
             build_host: None,
             host_lock: None,
             default_wait: std::time::Duration::from_secs(30 * 60),
+            suites: BTreeMap::new(),
+            suite_state_dir: None,
         }
     }
 }
@@ -2554,7 +2560,11 @@ pub fn heavy_wait_duration(raw: &str) -> Result<std::time::Duration, ConfigError
     Ok(std::time::Duration::from_secs(seconds))
 }
 
-fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, ConfigError> {
+fn parse_heavy(
+    root: &Table,
+    projects: &BTreeMap<String, Project>,
+    warnings: &mut Vec<String>,
+) -> Result<Heavy, ConfigError> {
     let Some(value) = root.get("heavy") else {
         return Ok(Heavy::default());
     };
@@ -2570,6 +2580,8 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
             "build_host",
             "host_lock",
             "default_wait",
+            "suites",
+            "suite_state_dir",
         ],
         warnings,
     );
@@ -2605,10 +2617,44 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
             "heavy: host_lock must be an absolute path",
         ));
     }
+    let suite_state_dir = optional_str(table, "heavy", "suite_state_dir")?.map(PathBuf::from);
+    if suite_state_dir.as_ref().is_some_and(|path| {
+        !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+    }) {
+        return Err(ConfigError::new(
+            "heavy: suite_state_dir must be an absolute path with no '..' components",
+        ));
+    }
     let default_wait = optional_str(table, "heavy", "default_wait")?
         .map(|raw| heavy_wait_duration(&raw))
         .transpose()?
         .unwrap_or_else(|| Heavy::default().default_wait);
+    let mut suites = BTreeMap::new();
+    if let Some(value) = table.get("suites") {
+        for (name, value) in require_table(value, "heavy.suites")? {
+            let scope = format!("heavy.suites.{name}");
+            if !projects.contains_key(name) {
+                return Err(ConfigError::new(format!(
+                    "{scope}: unknown project {name:?}"
+                )));
+            }
+            let suite = require_table(value, &scope)?;
+            warn_unknown_keys(suite, &scope, &["script"], warnings);
+            let script = PathBuf::from(require_str(suite, &scope, "script")?);
+            if script.as_os_str().is_empty()
+                || script.is_absolute()
+                || script
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(ConfigError::new(format!("{scope}: script must be relative beneath the main checkout with no '..' components")));
+            }
+            suites.insert(name.clone(), script);
+        }
+    }
     Ok(Heavy {
         local_slots,
         remote_slots,
@@ -2617,6 +2663,8 @@ fn parse_heavy(root: &Table, warnings: &mut Vec<String>) -> Result<Heavy, Config
         build_host,
         host_lock,
         default_wait,
+        suites,
+        suite_state_dir,
     })
 }
 
@@ -2879,8 +2927,8 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
     let quota_backup_accounts =
         resolve_quota_backup_accounts(content, &accounts, quota_backup_accounts)
             .map_err(|e| ConfigError::at(path, e.message()))?;
-    let heavy =
-        parse_heavy(&root, &mut warnings).map_err(|e| ConfigError::at(path, e.message()))?;
+    let heavy = parse_heavy(&root, &projects, &mut warnings)
+        .map_err(|e| ConfigError::at(path, e.message()))?;
     let docker =
         parse_docker(&root, &mut warnings).map_err(|e| ConfigError::at(path, e.message()))?;
     let host_disk_warn_gb = u32_with_default(&root, "<config>", "host_disk_warn_gb", 1, 30)
@@ -6610,5 +6658,65 @@ enabled = true
             "{}",
             err.message()
         );
+    }
+}
+
+#[cfg(test)]
+mod heavy_suite_tests {
+    use super::*;
+
+    #[test]
+    fn suite_state_dir_is_optional_but_must_be_absolute_without_parent_components() {
+        let path = Path::new("/isolated/config.toml");
+        assert!(load_config_str("", path)
+            .unwrap()
+            .heavy
+            .suite_state_dir
+            .is_none());
+        let config =
+            load_config_str("[heavy]\nsuite_state_dir = '/isolated/state'\n", path).unwrap();
+        assert_eq!(
+            config.heavy.suite_state_dir.as_deref(),
+            Some(Path::new("/isolated/state"))
+        );
+        for value in ["relative", "/isolated/../state", ""] {
+            let text = format!("[heavy]\nsuite_state_dir = {value:?}\n");
+            assert!(load_config_str(&text, path)
+                .unwrap_err()
+                .to_string()
+                .contains("suite_state_dir"));
+        }
+    }
+
+    #[test]
+    fn registered_suites_are_opt_in_and_name_existing_projects() {
+        let path = Path::new("config.toml");
+        assert!(load_config_str("", path).unwrap().heavy.suites.is_empty());
+        let config = load_config_str("[projects.demo]\npath = '/isolated/demo'\n[heavy.suites.demo]\nscript = '.multiverse/suite.sh'\n", path).unwrap();
+        assert_eq!(
+            config.heavy.suites["demo"],
+            Path::new(".multiverse/suite.sh")
+        );
+        let error =
+            load_config_str("[heavy.suites.unknown]\nscript = 'suite.sh'\n", path).unwrap_err();
+        assert!(error.to_string().contains("unknown project"));
+    }
+
+    #[test]
+    fn suite_paths_must_stay_relative_beneath_the_main_root() {
+        for script in [
+            "''",
+            "'/absolute'",
+            "'../outside'",
+            "'nested/../../outside'",
+            "42",
+            "true",
+        ] {
+            let content = format!("[projects.demo]\npath = '/isolated/demo'\n[heavy.suites.demo]\nscript = {script}\n");
+            assert!(
+                load_config_str(&content, Path::new("config.toml")).is_err(),
+                "{script}"
+            );
+        }
     }
 }

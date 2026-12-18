@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -42,7 +44,7 @@ class ExportFixture(unittest.TestCase):
         check.chmod(0o755)
         tools = self.work / "tools"
         tools.mkdir()
-        for name in ("dirname", "find", "mkdir", "mktemp", "rm", "rsync", "sh", "tar"):
+        for name in ("chmod", "dirname", "find", "mkdir", "mkfifo", "mktemp", "rm", "rsync", "sh", "tar", "tee"):
             (tools / name).symlink_to(shutil.which(name))
         git = tools / "git"
         git.write_text(
@@ -50,6 +52,10 @@ class ExportFixture(unittest.TestCase):
             'if [ "${FAIL_STATUS:-}" = 1 ] && [ "${3:-}" = status ]; then\n'
             '    echo "fixture status failure" >&2\n    exit 42\nfi\n'
             '"$REAL_GIT" "$@"\nrc=$?\n'
+            'if [ "$1" = archive ] && [ "${PAUSE_ARCHIVE:-}" = 1 ]; then\n'
+            '    exec "$REAL_PYTHON" -c \'import os, pathlib, time; '
+            'print("waiting stdout", flush=True); '
+            'pathlib.Path(os.environ["READY_FILE"]).touch(); time.sleep(30)\'\nfi\n'
             'if [ "$1" = archive ] && [ "${FAIL_ARCHIVE:-}" = 1 ] && [ "$rc" -eq 0 ]; then\n'
             '    exit 41\nfi\nexit "$rc"\n'
         )
@@ -61,6 +67,8 @@ class ExportFixture(unittest.TestCase):
                 'if [ "$1" = - ]; then exec "$REAL_PYTHON" "$@"; fi\n'
                 f'check="{name} $*"\n'
                 'printf "%s\\n" "$check" >> "$CHECK_LOG"\n'
+                'printf "stdout: %s\\n" "$check"\n'
+                'printf "stderr: %s\\n" "$check" >&2\n'
                 'mkdir -p target\nprintf "artifact\\n" > target/build-output\n'
                 'printf "artifact\\n" > untracked-check-output\n'
                 '[ "${FAIL_CHECK:-}" != "$check" ]\n'
@@ -82,6 +90,7 @@ class ExportFixture(unittest.TestCase):
             "PATH": f"{tools}:{scanner}",
             "HOME": str(self.work),
             "TMPDIR": str(self.work),
+            "MV_EXPORT_LOG_DIR": str(self.work / "export logs"),
             "REAL_GIT": shutil.which("git"),
             "REAL_PYTHON": sys.executable,
             "CHECK_LOG": str(self.work / "checks.log"),
@@ -104,13 +113,79 @@ class ExportFixture(unittest.TestCase):
             [self.env["REAL_GIT"], *args], cwd=cwd, env=self.env, text=True,
         ).strip()
 
-    def export(self):
+    def export(self, merge_stderr=False):
         """Run export-fresh.sh against the fixture source, writing to
         self.output."""
-        return subprocess.run(
+        result = subprocess.run(
             ["sh", str(self.source / "scripts/release/export-fresh.sh"), str(self.output)],
-            env=self.env, text=True, capture_output=True, check=False,
+            env=self.env, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, check=False,
         )
+        if merge_stderr:
+            result.stderr = ""
+        return result
+
+    def assert_complete_log(self, result, failed_checks=()):
+        """Check the final summary and persistent capture, outside the export."""
+        lines = result.stdout.splitlines()
+        self.assertTrue(lines[-1].startswith("log: "), result.stdout + result.stderr)
+        log = Path(lines[-1].removeprefix("log: "))
+        self.assertTrue(log.is_absolute())
+        self.assertFalse(log.is_relative_to(self.output))
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(log.parent.stat().st_mode & 0o777, 0o700)
+        content = log.read_text()
+        for line in (result.stdout + result.stderr).splitlines():
+            self.assertIn(line, content)
+        if failed_checks:
+            self.assertEqual(
+                lines[-len(failed_checks) - 1:-1],
+                [f"FAIL: {check}" for check in failed_checks],
+            )
+            self.assertIn("overall: FAIL", lines[-len(failed_checks) - 2])
+        self.assertEqual(list(log.parent.glob(".capture.*")), [])
+        self.assertEqual(list(self.work.glob("multiverse-export.*")), [])
+        self.assertEqual(list(self.work.glob("multiverse-remote-export.*")), [])
+        return log
+
+    def assert_middle_failure_log(self, result):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        check = "cargo test --workspace --locked"
+        log = self.assert_complete_log(result, [check])
+        self.assertIn(f"stdout: {check}", log.read_text())
+        self.assertIn(f"stderr: {check}", log.read_text())
+        self.assertIn("PASS: conformance/run_all.py", result.stdout)
+        return log
+
+    def interrupt_export(self, sig, ready):
+        """Interrupt only this fixture process group after its check is live."""
+        self.env["READY_FILE"] = str(ready)
+        ready.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            ["sh", str(self.source / "scripts/release/export-fresh.sh"), str(self.output)],
+            env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "fixture check did not start")
+            # Output reaches the caller while the check is still running.
+            seen = ""
+            while "waiting stdout" not in seen:
+                seen += process.stdout.readline()
+            os.killpg(process.pid, sig)
+            stdout, stderr = process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        result = subprocess.CompletedProcess(process.args, process.returncode, seen + stdout, stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        log = self.assert_complete_log(result)
+        self.assertIn("waiting stdout", log.read_text())
+        return log
 
     def install_failing_docker(self):
         """Install a fake `docker` binary in its own dir and return
@@ -164,7 +239,7 @@ class ExportFixture(unittest.TestCase):
 
         remote_tool_helper = remote_tools / "_remote_tool.py"
         remote_tool_helper.write_text(
-            "import json, os, pathlib, sys\n"
+            "import json, os, pathlib, sys, time\n"
             "tool = sys.argv[1]\n"
             "args = sys.argv[2:]\n"
             "cmd = f'{tool} ' + ' '.join(args) if args else tool\n"
@@ -188,6 +263,12 @@ class ExportFixture(unittest.TestCase):
             "}\n"
             "with open(os.environ['REMOTE_CHECK_LOG'], 'a') as fh:\n"
             "    fh.write(json.dumps(record) + '\\n')\n"
+            "print(f'stdout: {cmd}', flush=True)\n"
+            "print(f'stderr: {cmd}', file=sys.stderr, flush=True)\n"
+            "if os.environ.get('PAUSE_REMOTE_CHECK') == cmd:\n"
+            "    print('waiting stdout', flush=True)\n"
+            "    pathlib.Path(os.environ['READY_FILE']).touch()\n"
+            "    time.sleep(30)\n"
             "if os.environ.get('FAIL_REMOTE_CHECK') == cmd:\n"
             "    sys.exit(1)\n"
         )
@@ -326,6 +407,104 @@ class ExportTests(ExportFixture):
         self.assertEqual(self.git(self.output, "remote"), "")
         self.assertEqual((self.source / ".git/config").read_bytes(), original_config)
 
+    def test_middle_failure_keeps_diagnostics_and_repeats_check_in_tail(self):
+        self.env["FAIL_CHECK"] = "cargo test --workspace --locked"
+        self.assert_middle_failure_log(self.export(merge_stderr=True))
+
+    def test_multiple_failures_are_repeated_in_order(self):
+        self.env["FAIL_CHECK"] = "cargo test --workspace --locked"
+        self.env["PATH"] = str(self.tools_dir)
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_complete_log(result, ["cargo test --workspace --locked", "gitleaks dir scan"])
+
+    def test_passing_logs_are_complete_private_and_unique(self):
+        first = self.export()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        first_log = self.assert_complete_log(first)
+        self.assertIn("overall: PASS", first_log.read_text())
+        self.output = self.work / "another export"
+        second = self.export()
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertNotEqual(first_log, self.assert_complete_log(second))
+        self.assertTrue(first_log.exists())
+
+    def test_default_log_directory_uses_temporary_state_or_home(self):
+        del self.env["MV_EXPORT_LOG_DIR"]
+        for state_home in (None, str(self.work / "state")):
+            with self.subTest(state_home=state_home):
+                if state_home:
+                    self.env["XDG_STATE_HOME"] = state_home
+                self.output = self.work / ("state export" if state_home else "home export")
+                result = self.export()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                log = self.assert_complete_log(result)
+                root = Path(state_home) if state_home else self.work / ".local/state"
+                self.assertEqual(log.parent, (root / "multiverse/export-logs").resolve())
+
+    def test_relative_log_directory_refused_before_work(self):
+        self.env["MV_EXPORT_LOG_DIR"] = "relative-logs"
+        result = self.export()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("must be absolute", result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(Path(self.env["CHECK_LOG"]).exists())
+
+    def test_unusable_log_directory_refused_before_checks(self):
+        blocked = self.work / "regular-file"
+        blocked.write_text("not a directory")
+        self.env["MV_EXPORT_LOG_DIR"] = str(blocked / "logs")
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not create log directory", result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(Path(self.env["CHECK_LOG"]).exists())
+
+    def test_log_directory_inside_export_refused(self):
+        self.env["MV_EXPORT_LOG_DIR"] = str(self.output / "logs")
+        result = self.export()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("outside the export", result.stderr)
+        self.assertFalse(list(self.output.rglob("export.*")))
+        self.assertFalse(Path(self.env["CHECK_LOG"]).exists())
+
+    def test_setup_error_keeps_log_path_and_original_exit_status(self):
+        del self.env["GIT_AUTHOR_NAME"]
+        result = self.export()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assert_complete_log(result)
+        self.assertIn("must all be set", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_unexpected_fatal_exit_preserves_status_and_diagnostics(self):
+        self.env["FAIL_STATUS"] = "1"
+        result = self.export()
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        log = self.assert_complete_log(result)
+        self.assertIn("fixture status failure", log.read_text())
+
+    def test_signals_remove_capture_and_archive_and_keep_streamed_log(self):
+        cargo = self.tools_dir / "cargo"
+        cargo.write_text(
+            '#!/bin/sh\n'
+            'exec "$REAL_PYTHON" -c \'import os, pathlib, time; '
+            'print("waiting stdout", flush=True); '
+            'print("waiting stderr", file=__import__("sys").stderr, flush=True); '
+            'pathlib.Path(os.environ["READY_FILE"]).touch(); time.sleep(30)\'\n'
+        )
+        ready = self.work / "ready"
+        self.env["READY_FILE"] = str(ready)
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                self.output = self.work / f"signal-export-{sig}"
+                log = self.interrupt_export(sig, ready)
+                self.assertIn("waiting stderr", log.read_text())
+
+    def test_interrupt_during_archive_removes_temporary_archive(self):
+        self.env["PAUSE_ARCHIVE"] = "1"
+        self.interrupt_export(signal.SIGTERM, self.work / "archive-ready")
+        self.assertFalse((self.output / ".git").exists())
+
     def test_archive_failure_after_valid_output_stops_before_commit_or_checks(self):
         """A `git archive` failure reported only after it already produced
         readable output still aborts before the new repo is committed or
@@ -334,6 +513,7 @@ class ExportTests(ExportFixture):
         result = self.export()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("could not archive", result.stderr)
+        self.assert_complete_log(result)
         self.assertFalse((self.output / ".git").exists())
         self.assertFalse((self.work / "checks.log").exists())
         self.assertEqual(list(self.work.glob("multiverse-export.*")), [])
@@ -668,6 +848,17 @@ class SyncTests(ExportFixture):
         self.assertIn("overall: FAIL", result.stdout)
         self.assert_unchanged()
 
+    def test_middle_failure_log_survives_disposable_export_removal(self):
+        self.env["FAIL_CHECK"] = "cargo test --workspace --locked"
+        result = self.sync()
+        log = self.assert_middle_failure_log(result)
+        exported = next(line.removeprefix("overall: FAIL -- export at ")
+                        for line in result.stdout.splitlines() if line.startswith("overall: FAIL"))
+        self.assertFalse(Path(exported).exists())
+        self.assertEqual(list(self.work.glob("multiverse-sync.*")), [])
+        self.assertTrue(log.exists())
+        self.assert_unchanged()
+
     def test_archive_failure_keeps_clone_unchanged(self):
         """An archive failure inside the inner export-fresh.sh run leaves
         the public clone exactly as it was."""
@@ -922,7 +1113,8 @@ class SyncTests(ExportFixture):
         self.env["FAIL_REMOTE_CHECK"] = "cargo test --workspace --locked"
 
         result = self.sync("0.2.0")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_middle_failure_log(result)
+        self.assertEqual(list(self.work.glob("multiverse-sync.*")), [])
         self.assertIn("FAIL: cargo test --workspace --locked", result.stdout)
         self.assertIn("overall: FAIL", result.stdout)
         self.assert_unchanged()
@@ -1249,13 +1441,22 @@ class RemoteVerifyTests(ExportFixture):
         self.env["FAIL_REMOTE_CHECK"] = "cargo test --workspace --locked"
 
         result = self.export()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_middle_failure_log(result)
         self.assertIn("PASS: cargo build --locked", result.stdout)
         self.assertIn("FAIL: cargo test --workspace --locked", result.stdout)
         self.assertIn("PASS: conformance/run_all.py", result.stdout)
         self.assertIn("overall: FAIL", result.stdout)
         self.assertEqual(list(remote_dir.iterdir()), [])
         self.assertFalse((remote_dir / "target").exists())
+
+    def test_remote_interruption_releases_lock_and_keeps_log(self):
+        self.install_fake_ssh()
+        remote_dir = self.work / "remote-interrupted"
+        self.enable_remote_mode(remote_dir)
+        self.env["PAUSE_REMOTE_CHECK"] = "cargo test --workspace --locked"
+        log = self.interrupt_export(signal.SIGTERM, self.work / "remote-ready")
+        self.assertEqual(list(remote_dir.iterdir()), [])
+        self.assertIn("stderr: cargo test --workspace --locked", log.read_text())
 
     def enable_remote_mode(self, remote_dir):
         """Point export-fresh.sh at the fake ssh host and `remote_dir`."""

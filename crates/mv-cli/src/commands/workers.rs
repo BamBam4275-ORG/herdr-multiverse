@@ -2933,17 +2933,22 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         // Failing observation from `conformance/diff_fuzz.py` seed 9000:
         // Python's empty table is a `(none)` body, and two projects are
         // joined with `"; "` because each entry already contains commas.
+        let root = tempfile::tempdir().unwrap();
         let config = load_config_str(
-            "[accounts.seat-b]\n\
+            &format!(
+                "[accounts.seat-b]\n\
              kind = \"codex\"\n\
              short = \"sb\"\n\
              config_dir_var = \"CODEX_HOME\"\n\
              config_dir = \"/tmp\"\n\
              pool = \"codex:b\"\n\n\
              [projects.sandbox]\n\
-             path = \"/tmp/a\"\n\n\
+             path = \"{}/a\"\n\n\
              [projects.sandbox2]\n\
-             path = \"/tmp/b\"\n",
+             path = \"{}/b\"\n",
+                root.path().display(),
+                root.path().display(),
+            ),
             Path::new("config.toml"),
         )
         .unwrap();
@@ -2972,18 +2977,23 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
 
     #[test]
     fn hub_project_is_labelled_home_hub_on_the_projects_line() {
+        let root = tempfile::tempdir().unwrap();
         let config = load_config_str(
-            "[accounts.seat-b]\n\
+            &format!(
+                "[accounts.seat-b]\n\
              kind = \"codex\"\n\
              short = \"sb\"\n\
              config_dir_var = \"CODEX_HOME\"\n\
              config_dir = \"/tmp\"\n\
              pool = \"codex:b\"\n\n\
              [projects.sandbox]\n\
-             path = \"/tmp/a\"\n\n\
+             path = \"{}/a\"\n\n\
              [projects.multiverse]\n\
-             path = \"/tmp/hub\"\n\
+             path = \"{}/hub\"\n\
              short = \"mv\"\n",
+                root.path().display(),
+                root.path().display(),
+            ),
             Path::new("config.toml"),
         )
         .unwrap();

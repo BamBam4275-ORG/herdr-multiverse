@@ -796,3 +796,15 @@ scout = ["claude-personal"]
 # with. Two projects that need a full conversation both name each other:
 # example   = ["second-project"]
 # second-project = ["example"]
+
+# Optional Codex remote-suite broker. Off unless a registered project's name
+# appears here. The script comes from its MAIN checkout, never a lane.
+# The script must isolate hostile lane code remotely without host credentials;
+# registration otherwise defeats the sandbox. See docs/configuration.md.
+# Add suite_state_dir to [heavy] above: an absolute path with no '..', equal
+# to the fleet state directory ordinary commands use (not the config directory).
+# suite_state_dir = "/absolute/fleet/state"
+# Outside a lane: multiverse heavy suite-rule --install --yes
+# Re-run after every plugin upgrade to replace the generated executable binding.
+# [heavy.suites.example]
+# script = ".multiverse/remote-suite.sh"

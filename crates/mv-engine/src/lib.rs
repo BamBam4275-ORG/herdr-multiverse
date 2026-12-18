@@ -13,6 +13,7 @@ pub use mv_herdr;
 pub mod blocking_prompt;
 pub mod breaker;
 pub mod brief;
+pub mod codex_execpolicy;
 pub mod codex_trust;
 pub mod codex_worktree_permissions;
 pub mod council;

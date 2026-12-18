@@ -434,6 +434,20 @@ fn queue() -> Command {
 
 fn heavy() -> Command {
     group("heavy", "Serialize heavy commands through FIFO job slots")
+        .subcommand(Command::new("suite")
+            .about("Run this project's registered trusted remote suite; accepts no arguments")
+            // Collect suffixes only to give the broker its exact usage refusal.
+            // The raw argv gate runs before any config load or process spawn.
+            // Plain --help is answered by clap, also before any config load.
+            .arg(Arg::new("rejected-suite-args").num_args(0..).trailing_var_arg(true)
+                .hide(true).help("Not accepted; any argument is refused")
+                .allow_hyphen_values(true).value_parser(clap::value_parser!(std::ffi::OsString))))
+        .subcommand(Command::new("suite-rule")
+            .about("Print the exact Codex broker rule; install only with --install --yes")
+            .arg(flag("install", "Install the generated rule in the selected Codex home"))
+            .arg(flag("yes", "Confirm rule installation"))
+            .arg(value("codex-home", "PATH", "Operator-selected CODEX_HOME (default active CODEX_HOME)"))
+            .arg(value("codex-bin", "PATH", "Codex executable used for execpolicy check (default codex)")))
         .subcommand(Command::new("run")
             .about("Hold a slot until the wrapped command and its inheriting descendants exit")
             .after_help("Use the slot for targeted checks as well as full suites. Run long waits in the background and wait for that job. Busy/timeout exits 1, usage exits 2, configuration exits 3; child exit codes pass through (signals: 128+n). Descendants that daemonize retain the slot until they exit. State must be on a local filesystem. [heavy]: local_slots=0..=4 (default 1), build_host=SSH alias, remote_slots=0..=4 (default 1), per_project_held=0..=4 (default 1), per_project_waiting=0..=4 (default 1), host_lock=absolute path (default off), default_wait=30m. With --pool remote (or --pool auto when build_host is set), the wrapper admits against the remote pool and exports MULTIVERSE_HEAVY_HOST=<alias> to the child without running ssh itself. Project caps apply separately per pool to runs from configured project roots, including lanes and Nexus runs; other working directories are uncapped. Raise caps temporarily with multiverse heavy grant <project> --slots N --for DURATION (at most 24h).")
