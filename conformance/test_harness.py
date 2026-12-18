@@ -14,7 +14,26 @@ import unittest
 from unittest.mock import patch
 
 import run_all
+from fake_herdr import argv_matches
 from run_scenario import run_scenario
+
+
+class NexusTokenArgumentTests(unittest.TestCase):
+    def test_only_whole_64_lowercase_hex_environment_argument_matches(self):
+        expected = ["workspace", "create", "--env", "MULTIVERSE_NEXUS_TOKEN=<NEXUS_TOKEN>"]
+        def actual(token):
+            return expected[:-1] + [f"MULTIVERSE_NEXUS_TOKEN={token}"]
+        self.assertTrue(argv_matches(expected, actual("a0" * 32)))
+        for token in ["a" * 63, "a" * 65, "A0" * 32, "", "a" * 64 + " suffix"]:
+            with self.subTest(token=token):
+                self.assertFalse(argv_matches(expected, actual(token)))
+        self.assertFalse(argv_matches(expected, ["pane"] + actual("a" * 64)[1:]))
+        self.assertFalse(argv_matches(expected, actual("a" * 64) + ["extra"]))
+        self.assertFalse(argv_matches(["<NEXUS_TOKEN>"], ["a" * 64]))
+        self.assertFalse(argv_matches(["prefix MULTIVERSE_NEXUS_TOKEN=<NEXUS_TOKEN>"],
+                                      ["prefix MULTIVERSE_NEXUS_TOKEN=" + "a" * 64]))
+        self.assertFalse(argv_matches(["MULTIVERSE_NEXUS_TOKEN="], actual("a" * 64)[-1:]))
+        self.assertTrue(argv_matches(["MULTIVERSE_NEXUS_TOKEN="], ["MULTIVERSE_NEXUS_TOKEN="]))
 
 
 class ReplayTests(unittest.TestCase):

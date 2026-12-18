@@ -461,6 +461,129 @@ fn validate(args: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
+fn flag(args: &ArgMatches, key: &str) -> bool {
+    args.try_get_one::<bool>(key)
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false)
+}
+
+fn supplied(args: &ArgMatches, key: &str) -> bool {
+    if let Ok(value) = args.try_get_one::<bool>(key) {
+        return value.copied().unwrap_or(false);
+    }
+    args.try_contains_id(key).unwrap_or(false)
+}
+
+/// The sole classification of claim-guarded writes. Read-only and preview
+/// modes remain available to a retired session for diagnosis.
+fn nexus_write(command: &str, args: &ArgMatches) -> bool {
+    if flag(args, "read-only") || flag(args, "dry-run") {
+        return false;
+    }
+    match command {
+        "dispatch" | "start" | "up" | "stop" | "down" | "upgrade-prep" | "council" => true,
+        "halt" => args.subcommand_name() != Some("status"),
+        "grant" => !flag(args, "list"),
+        "tasks" => {
+            flag(args, "reconcile")
+                || (flag(args, "yes")
+                    && ["supersede", "acknowledge", "close-stranded", "reclaimable"]
+                        .iter()
+                        .any(|key| supplied(args, key)))
+        }
+        "worktrees" => ["merge", "prune", "rescue", "restore"]
+            .iter()
+            .any(|key| supplied(args, key)),
+        "activity" => args.subcommand_name().is_some_and(|name| {
+            matches!(
+                name,
+                "send" | "reply" | "close" | "broadcast" | "nudge" | "update"
+            )
+        }),
+        "backlog" => {
+            args.subcommand_name()
+                .is_some_and(|name| !matches!(name, "list" | "show"))
+                && !args
+                    .subcommand()
+                    .is_some_and(|(_, nested)| flag(nested, "dry-run"))
+        }
+        _ => false,
+    }
+}
+
+fn guard_nexus(command: &str, args: &ArgMatches) -> Result<(), Failure> {
+    guard_nexus_token(
+        command,
+        args,
+        std::env::var_os(mv_state::nexus_claim::TOKEN_ENV),
+    )
+}
+
+fn guard_nexus_token(
+    command: &str,
+    args: &ArgMatches,
+    token: Option<std::ffi::OsString>,
+) -> Result<(), Failure> {
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Ok(());
+    };
+    if !nexus_write(command, args)
+        || (command == "tasks" && std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1"))
+    {
+        return Ok(());
+    }
+    let token = token.to_string_lossy();
+    let config = load_config(args)?;
+    let mut projects = Vec::new();
+    if let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize) {
+        if let Some((name, root)) = project_for_path(&config, &cwd) {
+            projects.push((name.to_string(), root));
+        }
+    }
+    // Mail acts as its sender. A hub session acts for the fleet using the
+    // hub's own claim; a leaf token is scoped to the selected project too.
+    let is_hub = projects
+        .iter()
+        .any(|(name, _)| name == mv_state::activity::HUB_PROJECT_NAME);
+    if !is_hub && command != "activity" && command != "backlog" {
+        for key in ["path", "project", "projects"] {
+            if let Ok(Some(values)) = args.try_get_many::<String>(key) {
+                for value in values {
+                    if let Some(project) = config.projects.get(value) {
+                        if let Some(path) = project.path.value() {
+                            projects.push((project.name.clone(), PathBuf::from(path)));
+                        }
+                    } else if let Ok(path) = std::fs::canonicalize(value) {
+                        let name = project_for_path(&config, &path)
+                            .map(|(n, _)| n.to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        projects.push((name, path));
+                    }
+                }
+            }
+        }
+        // Fleet-wide lifecycle calls act on every configured project.
+        if matches!(command, "start" | "up" | "stop" | "down" | "upgrade-prep")
+            && (flag(args, "all") || (!supplied(args, "projects") && command != "start"))
+        {
+            projects.extend(config.projects.values().filter_map(|p| {
+                p.path
+                    .value()
+                    .map(|path| (p.name.clone(), PathBuf::from(path)))
+            }));
+        }
+    }
+    for (name, root) in projects {
+        if let Err(error) = mv_state::nexus_claim::check(&root, &name, &token) {
+            eprintln!("{error}");
+            return Err(Failure::Reported(crate::exit::UNKNOWN));
+        }
+    }
+    Ok(())
+}
+
 /// The one routing table from a clap subcommand name to its handler.
 /// Validates shared argument constraints and the `--yes`/`--dry-run` gate
 /// first, then dispatches — every registered command is wired to a real
@@ -470,6 +593,7 @@ fn validate(args: &ArgMatches) -> Result<(), Failure> {
 pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
     let (name, args) = matches.subcommand().expect("clap requires a subcommand");
     validate(args)?;
+    guard_nexus(name, args)?;
     authorization(name, args)?;
     // Keep the complete routing table visible here, like Python's handlers dict.
     match name {
@@ -512,5 +636,82 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "heavy" => heavy::run(args),
         "config" => migrate::run_default(args),
         _ => unreachable!("clap only accepts commands in the routing table"),
+    }
+}
+
+#[cfg(test)]
+mod nexus_guard_tests {
+    use super::*;
+
+    #[test]
+    fn empty_token_is_absent_for_guard() {
+        // No config arguments: reaching load_config would fail. Both callers
+        // must return before reading config or comparing a project claim.
+        let args = clap::Command::new("start").get_matches_from(["start"]);
+        assert!(super::guard_nexus_token("start", &args, None).is_ok());
+        assert!(super::guard_nexus_token("start", &args, Some("".into())).is_ok());
+    }
+
+    #[test]
+    fn the_single_write_classification_covers_the_requested_surface() {
+        for argv in [
+            vec!["dispatch", ".", "task", "--yes"],
+            vec!["tasks", "--reconcile"],
+            vec!["tasks", "--supersede", "task", "--yes"],
+            vec!["tasks", "--acknowledge", "task", "--yes"],
+            vec!["tasks", "--close-stranded", "--yes"],
+            vec!["backlog", "add", "title"],
+            vec!["backlog", "done", "card"],
+            vec!["backlog", "ask", "question", "--recommend", "1"],
+            vec!["worktrees", ".", "--merge", "task"],
+            vec!["worktrees", ".", "--prune"],
+            vec!["worktrees", ".", "--rescue"],
+            vec!["worktrees", ".", "--restore", "task"],
+            vec!["activity", "send", "other", "body"],
+            vec!["activity", "reply", "1", "body"],
+            vec!["activity", "close", "1", "--reason", "done"],
+            vec!["activity", "broadcast", "body"],
+            vec!["activity", "nudge"],
+            vec!["activity", "update", "card", "--phase", "working"],
+            vec!["start"],
+            vec!["stop"],
+            vec!["up"],
+            vec!["down"],
+            vec!["upgrade-prep"],
+            vec!["halt", "on"],
+            vec!["halt", "off"],
+            vec!["grant", "demo"],
+            vec!["council", ".", "question", "--yes"],
+        ] {
+            let mut full = vec!["multiverse"];
+            full.extend(argv);
+            let matches = crate::args::command().try_get_matches_from(&full).unwrap();
+            let (name, args) = matches.subcommand().unwrap();
+            assert!(nexus_write(name, args), "{full:?}");
+        }
+        for argv in [
+            vec!["dispatch", ".", "task", "--dry-run"],
+            vec!["tasks"],
+            vec!["tasks", "--supersede", "task"],
+            vec!["tasks", "--acknowledge", "task"],
+            vec!["tasks", "--close-stranded"],
+            vec!["tasks", "--read-only", "--reconcile"],
+            vec!["backlog", "list"],
+            vec!["backlog", "show", "card"],
+            vec!["worktrees", "."],
+            vec!["worktrees", ".", "--prune", "--dry-run"],
+            vec!["activity", "inbox"],
+            vec!["activity", "show", "1"],
+            vec!["halt", "status"],
+            vec!["grant", "--list"],
+            vec!["council", ".", "question", "--dry-run"],
+            vec!["down", "--dry-run"],
+        ] {
+            let mut full = vec!["multiverse"];
+            full.extend(argv);
+            let matches = crate::args::command().try_get_matches_from(&full).unwrap();
+            let (name, args) = matches.subcommand().unwrap();
+            assert!(!nexus_write(name, args), "{full:?}");
+        }
     }
 }

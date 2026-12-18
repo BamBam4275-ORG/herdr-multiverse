@@ -91,6 +91,7 @@ fn probe_message(from: &str, to: &str, body: &str) -> MessageRecord {
         ask: false,
         reply_to: None,
         relayed_by: None,
+        nexus_verified: false,
     }
 }
 
@@ -538,7 +539,17 @@ fn open_project_log(
     name: &str,
     root: &std::path::Path,
 ) -> ProjectLog {
-    ProjectLog::open_with_aliases(name.to_owned(), config.project_aliases(name), root)
+    let log = ProjectLog::open_with_aliases(name.to_owned(), config.project_aliases(name), root);
+    let sender = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|cwd| super::project_for_path(config, &cwd));
+    if let Some((sender, sender_root)) = sender {
+        let token = std::env::var(mv_state::nexus_claim::TOKEN_ENV).ok();
+        log.with_nexus_sender(sender, &sender_root, token.as_deref())
+    } else {
+        log
+    }
 }
 
 fn project_root_for_activity(
@@ -1126,7 +1137,16 @@ fn show(args: &ArgMatches) -> Result<(), Failure> {
     let message = activity::find_message(&log, seq)
         .map_err(fail)?
         .ok_or_else(|| unknown_message(seq, &project_name))?;
-    println!("{}", format_full_message(&message));
+    if args.get_flag("json") {
+        let mut message = message;
+        message.body = redact(&message.body);
+        println!(
+            "{}",
+            serde_json::to_string(&message).map_err(|e| Failure::Operation(e.to_string()))?
+        );
+    } else {
+        println!("{}", format_full_message(&message));
+    }
     Ok(())
 }
 
@@ -1146,6 +1166,9 @@ fn format_full_message(message: &mv_state::activity::MessageRecord) -> String {
         mv_board::layout::sanitize_title(&message.to_project),
         mv_board::layout::sanitize_title(&message.when),
     )];
+    if message.nexus_verified {
+        lines.push("verified".to_string());
+    }
     if message.ask {
         lines.push("ask: yes".to_string());
     }
@@ -1211,6 +1234,31 @@ fn inbox(args: &ArgMatches) -> Result<(), Failure> {
     let (name, root) = current_project(args)?;
     let config = load_activity_config(args)?;
     let aliases = config.project_aliases(&name);
+    if args.get_flag("json") {
+        let log = ProjectLog::open_with_aliases(name.clone(), aliases, &root);
+        let mut messages = if let Some(since) = args.get_one::<u64>("replay-since") {
+            activity::replay_inbox(&log, since.saturating_sub(1), usize::MAX).map_err(fail)?
+        } else if let Some(last) = args.get_one::<u32>("replay-last") {
+            let mut messages = activity::replay_inbox(&log, 0, usize::MAX).map_err(fail)?;
+            messages.drain(..messages.len().saturating_sub(*last as usize));
+            messages
+        } else {
+            let peek = args.get_flag("peek")
+                || (carries_dispatched_task_id().is_some() && !args.get_flag("as-nexus"));
+            let limit = args.get_one::<u32>("limit").copied().unwrap_or(20) as usize;
+            activity::read_inbox(&root.join(".multiverse"), &log, limit, peek)
+                .map_err(fail)?
+                .messages
+        };
+        for message in &mut messages {
+            message.body = redact(&message.body);
+        }
+        println!(
+            "{}",
+            serde_json::to_string(&messages).map_err(|e| Failure::Operation(e.to_string()))?
+        );
+        return Ok(());
+    }
     if is_hub_inbox(&name) {
         // Said once, up front, before either branch below: the hub's own
         // cwd resolves to its own project like any other, but this command
@@ -1418,7 +1466,10 @@ fn format_inbox_line(message: &mv_state::activity::MessageRecord) -> String {
         String::new()
     };
     let body = mv_board::layout::sanitize_title(&redact_text(&message.body));
-    let from = mv_board::layout::sanitize_title(&message.from_project);
+    let mut from = mv_board::layout::sanitize_title(&message.from_project);
+    if message.nexus_verified {
+        from.push_str(" (verified)");
+    }
     let who = match &message.relayed_by {
         Some(by) => format!(
             "{from} (relayed by {})",
@@ -1523,7 +1574,9 @@ fn update_at(
     phase: UpdatePhase,
     note: &str,
 ) -> Result<(), Failure> {
-    let log = ProjectLog::open(name.to_owned(), root);
+    let token = std::env::var(mv_state::nexus_claim::TOKEN_ENV).ok();
+    let log =
+        ProjectLog::open(name.to_owned(), root).with_nexus_sender(name, root, token.as_deref());
     match activity::post_update(&log, task, phase, note, &redact).map_err(fail)? {
         Some(seq) => println!("{}", update_posted_line(task, seq)),
         None => println!("{}", update_suppressed_line(task)),
@@ -1598,6 +1651,7 @@ mod tests {
             ask: true,
             reply_to: None,
             relayed_by: None,
+            nexus_verified: false,
         }
     }
 
@@ -2274,6 +2328,7 @@ mod tests {
             ask: false,
             reply_to: None,
             relayed_by: None,
+            nexus_verified: false,
         };
         let line = format_inbox_line(&message);
         assert!(!line.contains('\u{1b}'));
@@ -2294,6 +2349,7 @@ mod tests {
             ask: true,
             reply_to: None,
             relayed_by: None,
+            nexus_verified: false,
         };
         let shown = format_full_message(&ask);
         assert!(shown.contains("#7 alpha -> beta at 12:00"), "{shown}");
@@ -2310,6 +2366,7 @@ mod tests {
             ask: false,
             reply_to: Some(7),
             relayed_by: None,
+            nexus_verified: false,
         };
         let shown = format_full_message(&reply);
         assert!(shown.contains("reply to: #7"), "{shown}");
@@ -2328,6 +2385,7 @@ mod tests {
             ask: false,
             reply_to: Some(7),
             relayed_by: Some("asker".into()),
+            nexus_verified: false,
         };
         let shown = format_full_message(&reply);
         assert!(shown.contains("#9 holder -> asker"), "{shown}");
@@ -2346,6 +2404,7 @@ mod tests {
             ask: true,
             reply_to: None,
             relayed_by: None,
+            nexus_verified: false,
         };
         assert!(format_inbox_line(&ask).contains("ASK #7 which seat?"));
         let reply = mv_state::activity::MessageRecord {
@@ -2358,6 +2417,7 @@ mod tests {
             ask: false,
             reply_to: Some(7),
             relayed_by: None,
+            nexus_verified: false,
         };
         assert!(format_inbox_line(&reply).contains("re #7 seat-a"));
     }
@@ -2374,6 +2434,7 @@ mod tests {
             ask: false,
             reply_to: Some(7),
             relayed_by: Some("asker".into()),
+            nexus_verified: false,
         };
         let line = format_inbox_line(&reply);
         assert!(

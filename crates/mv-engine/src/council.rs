@@ -1741,6 +1741,15 @@ mod tests {
             timeout: Duration,
         ) -> Result<CommandResult, RunnerError> {
             let action = command.argv[2].as_str();
+            if matches!(action, "split" | "create") {
+                assert!(!command
+                    .argv
+                    .iter()
+                    .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
+            }
+            if action == "run" {
+                assert!(command.argv[4].contains("MULTIVERSE_NEXUS_TOKEN"));
+            }
             if action == "get" {
                 self.get_calls_seen.set(self.get_calls_seen.get() + 1);
             }
@@ -1769,17 +1778,19 @@ mod tests {
                 mv_herdr::run::run(&redirected, Some(timeout))?
             };
             if action == "start" {
-                // Real Herdr panes have visible text; the fake binary does
-                // not populate any by default. A dispatch's readiness wait
-                // reads the pane, so give it something harmless to see —
-                // the same trick `runner.rs`'s own fixture uses.
+                // Keep this fixture's ready screen at the same empty
+                // vendor composer as the shared fake.
                 let mut state: Value =
                     serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
                 let pane = state["agents"].as_array().unwrap().last().unwrap()["pane_id"]
                     .as_str()
                     .unwrap()
                     .to_owned();
-                state["text"][pane] = json!("Ready >");
+                let kind = state["agents"].as_array().unwrap().last().unwrap()["agent"]
+                    .as_str()
+                    .unwrap();
+                let ready = format!("Ready >\n{} \n", runner::composer_marker(kind));
+                state["text"][pane] = json!(ready);
                 fs::write(&self.state, serde_json::to_vec(&state).unwrap()).unwrap();
             }
             if action == "prompt" && self.drop_status_after_prompt {
@@ -1843,7 +1854,10 @@ mod tests {
             seat: format!("seat-{name}"),
             brief: format!("council question, seat {vendor}\n"),
             native_args: argv::native_args("test-model", "codex", None, &cwd),
-            environment: vec![("CODEX_HOME".into(), config.to_string_lossy().into_owned())],
+            environment: vec![
+                ("CODEX_HOME".into(), config.to_string_lossy().into_owned()),
+                ("MULTIVERSE_NEXUS_TOKEN".into(), "parent-nexus-token".into()),
+            ],
             clear_auth: vec!["OPENAI_API_KEY".into()],
             command: None,
         };

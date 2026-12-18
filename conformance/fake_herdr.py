@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 
@@ -41,6 +42,17 @@ def _die(code: int, message: str) -> None:
     """Print `message` tagged with this script's name and exit with `code`."""
     print(f"fake-herdr: {message}", file=sys.stderr)
     raise SystemExit(code)
+
+
+def argv_matches(expected: list[str], actual: list[str]) -> bool:
+    """Only a whole Nexus environment argument may contain a token placeholder."""
+    if len(expected) != len(actual):
+        return False
+    return all(
+        re.fullmatch(r"MULTIVERSE_NEXUS_TOKEN=[0-9a-f]{64}", got) is not None
+        if want == "MULTIVERSE_NEXUS_TOKEN=<NEXUS_TOKEN>" else want == got
+        for want, got in zip(expected, actual)
+    )
 
 
 def main() -> int:
@@ -80,7 +92,7 @@ def main() -> int:
         )
 
     expected = transcript[index]
-    if expected["match_argv"] != argv:
+    if not argv_matches(expected["match_argv"], argv):
         state.setdefault("errors", []).append(
             f"argv mismatch: expected {expected['match_argv']!r}, got {argv!r}"
         )

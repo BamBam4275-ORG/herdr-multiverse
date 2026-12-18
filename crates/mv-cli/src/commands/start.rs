@@ -260,7 +260,7 @@ fn project_lock_path(project_root: &Path, is_hub: bool) -> std::io::Result<PathB
 
 /// Sibling of `routing.log.lock`. Serializes concurrent `start <project>`
 /// runs without blocking ordinary log writers across workspace create.
-fn start_lock_path(project_root: &Path, is_hub: bool) -> std::io::Result<PathBuf> {
+pub(crate) fn start_lock_path(project_root: &Path, is_hub: bool) -> std::io::Result<PathBuf> {
     Ok(project_lock_path(project_root, is_hub)?.with_file_name("start.lock"))
 }
 
@@ -416,6 +416,7 @@ fn ensure_tab(
     workspace_id: &str,
     label: &str,
     rename_pane: bool,
+    env: &[(&str, &str)],
 ) -> Result<String, Vec<String>> {
     let created = {
         // Hash the workspace id into a fixed-length, filesystem-safe key so
@@ -479,7 +480,7 @@ fn ensure_tab(
                 return Err(vec![format!("      {label} tab already open")]);
             }
         }
-        let create = argv::tab_create(workspace_id, path, label, &[], false);
+        let create = argv::tab_create(workspace_id, path, label, env, false);
         match herdr.call(&create, HERDR_TIMEOUT) {
             Ok(result) => result,
             Err(error) => {
@@ -524,7 +525,14 @@ fn ensure_dashboard_tab(
     path: &Path,
     workspace_id: &str,
 ) -> Vec<String> {
-    let pane = match ensure_tab(herdr, path, workspace_id, "dashboard", false) {
+    let pane = match ensure_tab(
+        herdr,
+        path,
+        workspace_id,
+        "dashboard",
+        false,
+        &[(mv_state::nexus_claim::TOKEN_ENV, "")],
+    ) {
         Ok(pane) => pane,
         Err(lines) => return lines,
     };
@@ -567,7 +575,14 @@ fn ensure_home_board_tab(
     workspace_id: &str,
     watch: bool,
 ) -> Vec<String> {
-    let pane = match ensure_tab(herdr, path, workspace_id, "board", true) {
+    let pane = match ensure_tab(
+        herdr,
+        path,
+        workspace_id,
+        "board",
+        true,
+        &[(mv_state::nexus_claim::TOKEN_ENV, "")],
+    ) {
         Ok(pane) => pane,
         Err(lines) => return lines,
     };
@@ -1381,7 +1396,53 @@ fn launch_project<H: Herdr>(
         }
     }
 
-    if fleet.is_open(name, path) {
+    // Claimed sessions are checked under the same lock used for replacement.
+    // An unreachable listing leaves the durable claim untouched.
+    let existing_claim = match mv_state::nexus_claim::read(path) {
+        Ok(claim) => claim,
+        Err(error) => {
+            return Outcome::Failed {
+                message: format!("  {name:<20} FAILED — {error}"),
+            }
+        }
+    };
+    let claim_lock = if existing_claim.is_some() {
+        match start_lock_path(path, is_hub).and_then(|p| {
+            mv_core::lock::acquire_default(&p, "start").map_err(std::io::Error::other)
+        }) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                return Outcome::Failed {
+                    message: format!("  {name:<20} FAILED — {error}"),
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let claimed_fleet = if claim_lock.is_some() {
+        match FleetState::fetch(herdr, seat_account.is_some()) {
+            Ok(fleet) => Some(fleet),
+            Err(error) => {
+                return Outcome::Failed {
+                    message: format!("  {name:<20} FAILED — {error}"),
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let fleet = claimed_fleet.as_ref().unwrap_or(fleet);
+    let stale_claim = match mv_state::nexus_claim::read(path) {
+        Ok(claim) => claim.is_some_and(|c| !fleet.has_pane(&c.workspace_id, &c.pane_id)),
+        Err(error) => {
+            return Outcome::Failed {
+                message: format!("  {name:<20} FAILED — {error}"),
+            }
+        }
+    };
+
+    if fleet.is_open(name, path) && !stale_claim {
         let workspace_id = fleet.workspace_id(name, path);
         let (seat, short) = naming_parts(project, seat_account);
         // Python `cli.cmd_start`: a workspace staying registered in Herdr's
@@ -1646,13 +1707,17 @@ fn launch_project<H: Herdr>(
             };
         }
     };
-    let _lock = match mv_core::lock::acquire_default(&lock_path, "start") {
-        Ok(guard) => guard,
-        Err(error) => {
-            return Outcome::Failed {
-                message: format!("  {name:<20} FAILED — {error}"),
-            };
-        }
+    let _lock = if claim_lock.is_some() {
+        None
+    } else {
+        Some(match mv_core::lock::acquire_default(&lock_path, "start") {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Outcome::Failed {
+                    message: format!("  {name:<20} FAILED — {error}"),
+                };
+            }
+        })
     };
     let live = match FleetState::fetch(herdr, seat_account.is_some()) {
         Ok(state) => state,
@@ -1662,12 +1727,31 @@ fn launch_project<H: Herdr>(
             };
         }
     };
-    if live.is_open(name, path) {
+    if live.is_open(name, path) && !stale_claim {
         return Outcome::Idle {
             message: format!(
                 "  {name:<20} already open — opened by a concurrent `start` while this one waited"
             ),
         };
+    }
+
+    let captured_claim = match mv_state::nexus_claim::read(path) {
+        Ok(claim) => claim,
+        Err(error) => {
+            return Outcome::Failed {
+                message: format!("  {name:<20} FAILED — {error}"),
+            }
+        }
+    };
+    if let Some(claim) = &captured_claim {
+        if live.has_pane(&claim.workspace_id, &claim.pane_id) {
+            return Outcome::Idle {
+                message: format!(
+                    "  {name:<20} already open (claimed Nexus pane {})",
+                    claim.pane_id
+                ),
+            };
+        }
     }
 
     // Python `cli.cmd_start`: the expected orchestrator name is a lease.
@@ -1697,7 +1781,46 @@ fn launch_project<H: Herdr>(
         }
     }
 
-    let created = match mv_engine::fleet_start::create_workspace(herdr, name, path) {
+    // Mint the token before shell creation. Fill in the returned Herdr ids
+    // before persisting the claim; never type the token into pane scrollback.
+    let pending_claim = if let Some(account) = seat_account {
+        let (seat, short) = naming_parts(project, Some(account));
+        let claim = nexus_agent_name(name, seat, short)
+            .map_err(|e| e.to_string())
+            .and_then(|agent| {
+                mv_state::nexus_claim::Claim::fresh(path, "", "", &agent).map_err(|e| e.to_string())
+            });
+        match claim {
+            Ok(claim) => Some(claim),
+            Err(error) => {
+                return Outcome::Failed {
+                    message: format!("  {name:<20} FAILED — {error}"),
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let creation_env = pending_claim
+        .as_ref()
+        .map(|claim| vec![(mv_state::nexus_claim::TOKEN_ENV, claim.token.as_str())])
+        .unwrap_or_default();
+    let reusing_workspace = stale_claim && live.is_open(name, path);
+    let created_result = if stale_claim {
+        if let Some(workspace) = live.workspace_id(name, path) {
+            ensure_tab(herdr, path, &workspace, "Nexus", true, &creation_env)
+                .map(|pane| mv_engine::fleet_start::CreatedWorkspace {
+                    workspace_id: workspace,
+                    pane,
+                })
+                .map_err(|lines| lines.join("\n"))
+        } else {
+            mv_engine::fleet_start::create_workspace_with_env(herdr, name, path, &creation_env)
+        }
+    } else {
+        mv_engine::fleet_start::create_workspace_with_env(herdr, name, path, &creation_env)
+    };
+    let created = match created_result {
         Ok(created) => created,
         Err(message) => {
             return Outcome::Failed {
@@ -1719,9 +1842,15 @@ fn launch_project<H: Herdr>(
         Err(error) => {
             let mut message =
                 format!("  {name:<20} FAILED — cannot preserve or write seed: {error}");
-            if let Err(cleanup) =
+            let cleanup = if reusing_workspace {
+                herdr
+                    .call(&argv::pane_close(&created.pane), HERDR_TIMEOUT)
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| if r.ok() { Ok(()) } else { Err(r.message()) })
+            } else {
                 mv_engine::fleet_start::close_workspace(herdr, &created.workspace_id)
-            {
+            };
+            if let Err(cleanup) = cleanup {
                 message.push_str(&format!(
                     "\n  {name:<20} STRANDED workspace {} — cleanup failed: {cleanup}",
                     created.workspace_id
@@ -1780,6 +1909,14 @@ fn launch_project<H: Herdr>(
                 };
             }
         };
+        let mut claim = pending_claim.expect("interactive seat has a pending claim");
+        claim.workspace_id.clone_from(&created.workspace_id);
+        claim.pane_id.clone_from(&created.pane);
+        if let Err(error) = claim.write() {
+            return Outcome::Failed {
+                message: format!("  {name:<20} FAILED — {error}"),
+            };
+        }
         // Python `cli.cmd_start:5847`: `_label_orchestrator_pane` runs right
         // before the launch script, so the pane carries its title from the
         // first moment anything is running in it. Best-effort, matching
@@ -4082,8 +4219,8 @@ mod tests {
         let fleet = stale_agent_fleet(&sandbox, "w1:p1", "idle", 1);
         let mut herdr = Scripted::new(vec![
             ("pane rename", ok(json!({"result": {}}))),
-            ("agent read", readable("ready")),
-            ("pane read", readable("ready")),
+            ("agent read", readable("ready\n❯ \n")),
+            ("pane read", readable("ready\n❯ \n")),
             ("agent prompt", ok(json!({"result": {}}))),
             (
                 "agent get",
@@ -4094,7 +4231,7 @@ mod tests {
                     "state_change_seq": 2
                 }}})),
             ),
-            ("pane read", readable("ready")),
+            ("pane read", readable("ready\n❯ \n")),
         ]);
         let timing = Timing {
             readiness: Duration::ZERO,
@@ -4166,8 +4303,8 @@ mod tests {
             ),
             ("agent rename", readable("")),
             ("pane rename", ok(json!({"result": {}}))),
-            ("agent read", readable("ready")),
-            ("pane read", readable("ready")),
+            ("agent read", readable("ready\n❯ \n")),
+            ("pane read", readable("ready\n❯ \n")),
             ("agent prompt", ok(json!({"result": {}}))),
             (
                 "agent get",
@@ -4178,7 +4315,7 @@ mod tests {
                     "state_change_seq": 1
                 }}})),
             ),
-            ("pane read", readable("ready")),
+            ("pane read", readable("ready\n❯ \n")),
         ]);
         let timing = Timing {
             readiness: Duration::ZERO,

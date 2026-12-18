@@ -6,6 +6,8 @@
 //! across subprocesses. Without it, only read-only capture queries are allowed.
 //! Set MV_FAKE_HERDR_CALLS to a disposable JSONL path to log every argv,
 //! including failed calls, and serialize logged transactions across processes.
+//! Set MV_FAKE_HERDR_COMMAND_KIND for an arbitrary command-routed wrapper.
+//! Bare codex/native Codex arguments are detected; other routes default to claude.
 //!
 //! `script queue-text --file <path>` is a test-only hook: it queues pane
 //! text that the next `agent start` / `agent rename` will stamp instead of
@@ -25,6 +27,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type FakeResult<T> = Result<T, String>;
+
+/// A settled agent redraws its empty input box below the turn output.
+fn composer_screen(message: &str, kind: &str) -> String {
+    let marker = if kind == "codex" { "›" } else { "❯" };
+    format!("{message}\n{marker} \n")
+}
 
 /// Default tab size in columns × rows. Tall enough that two equal
 /// down-splits stay at `MIN_PANE_ROWS` (12) and a third overflow is
@@ -376,9 +384,9 @@ impl State {
     /// Next `agent start`/`agent rename` ready-screen: a queued banner if
     /// one is waiting, otherwise the default prompt that `wait_ready` can
     /// treat as readable.
-    fn take_ready_text(&mut self) -> String {
+    fn take_ready_text(&mut self, kind: &str) -> String {
         if self.pending_text.is_empty() {
-            "Ready >\n".into()
+            composer_screen("Ready >", kind)
         } else {
             self.pending_text.remove(0)
         }
@@ -722,7 +730,7 @@ impl State {
             return Err(format!("agent name or pane already occupied: {name}"));
         }
         self.sequence += 1;
-        let ready = self.take_ready_text();
+        let ready = self.take_ready_text(kind);
         let pane = &mut self.panes[index];
         pane["agent"] = json!(kind);
         pane["agent_status"] = json!("idle");
@@ -810,14 +818,25 @@ impl State {
             return Ok(());
         }
         self.sequence += 1;
+        let kind = env::var("MV_FAKE_HERDR_COMMAND_KIND").unwrap_or_else(|_| {
+            if script
+                .split_whitespace()
+                .any(|word| matches!(word.trim_matches(['\'', '"']), "codex" | "--no-daemon"))
+            {
+                "codex".into()
+            } else {
+                "claude".into()
+            }
+        });
         let agent = pre_rename_agent(object(json!({
-            "pane_id": pane_id, "agent_status": agent_status,
+            "pane_id": pane_id, "agent": kind, "agent_status": agent_status,
             "workspace_id": pane["workspace_id"], "tab_id": pane["tab_id"],
             "cwd": pane["cwd"], "foreground_cwd": pane["foreground_cwd"],
             "focused": pane["focused"], "terminal_id": pane["terminal_id"],
             "state_change_seq": self.sequence
         })))
         .map_err(|e| e.to_string())?;
+        self.panes[pane_index]["agent"] = agent["agent"].clone();
         self.agents.push(agent);
         Ok(())
     }
@@ -845,18 +864,27 @@ impl State {
             if let Ok(pane_index) = self.pane_index(&pane_id) {
                 self.panes[pane_index]["agent_status"] = json!("idle");
             }
-            let ready = self.take_ready_text();
+            let kind = self.agents[index]["agent"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let ready = self.take_ready_text(&kind);
             self.text.insert(pane_id, ready);
             return Ok(Reply::Text(String::new()));
         }
         // Command-routed accounts run a wrapper in a pane, then rename it.
         // Flags before `--`, name after: safe regardless of whether `name`
         // itself looks like `--pane`/`--kind`, matching `split_start_args`.
+        let pane_index = self.pane_index(target)?;
+        let kind = self.panes[pane_index]["agent"]
+            .as_str()
+            .unwrap_or("claude")
+            .to_owned();
         self.start(&[
             "--pane".into(),
             target.into(),
             "--kind".into(),
-            "claude".into(),
+            kind,
             "--".into(),
             name.into(),
         ])?;
@@ -913,8 +941,8 @@ impl State {
             .as_str()
             .ok_or("agent has no pane_id")?
             .to_owned();
-        self.text
-            .insert(pane_id.clone(), "Task completed.\n".into());
+        let text = composer_screen("Task completed.", agent["agent"].as_str().unwrap_or(""));
+        self.text.insert(pane_id.clone(), text);
         let pane_index = self.pane_index(&pane_id)?;
         self.panes[pane_index]["agent_status"] = json!("done");
         Ok(Reply::Json(envelope(
@@ -1472,6 +1500,48 @@ mod tests {
     }
 
     #[test]
+    fn ready_renamed_and_completed_screens_end_with_an_empty_vendor_composer() {
+        for (kind, marker) in [
+            ("codex", "›"),
+            ("claude", "❯"),
+            ("grok", "❯"),
+            ("other", "❯"),
+        ] {
+            let sandbox = Sandbox::new();
+            let pane = split(&sandbox);
+            sandbox
+                .call(&[
+                    "agent",
+                    "start",
+                    "test-agent",
+                    "--kind",
+                    kind,
+                    "--pane",
+                    &pane,
+                ])
+                .unwrap();
+            for name in ["test-agent", "renamed-agent"] {
+                if name == "renamed-agent" {
+                    sandbox
+                        .call(&["agent", "rename", "test-agent", name])
+                        .unwrap();
+                }
+                match sandbox.call(&["agent", "read", name]).unwrap() {
+                    Reply::Text(text) => assert_eq!(text, format!("Ready >\n{marker} \n")),
+                    Reply::Json(value) => panic!("agent read must be plain text, got {value:?}"),
+                }
+            }
+            sandbox
+                .call(&["agent", "prompt", "renamed-agent", "Execute the task."])
+                .unwrap();
+            match sandbox.call(&["pane", "read", &pane]).unwrap() {
+                Reply::Text(text) => assert_eq!(text, format!("Task completed.\n{marker} \n")),
+                Reply::Json(value) => panic!("pane read must be plain text, got {value:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn empty_prompt_is_refused_and_enter_submits_the_pending_composer() {
         let sandbox = Sandbox::new();
         let pane = split(&sandbox);
@@ -1512,7 +1582,7 @@ mod tests {
             .unwrap();
         let state: State = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert!(!state.pending_prompts.contains_key(&pane));
-        assert_eq!(state.text[&pane], "Task completed.\n");
+        assert_eq!(state.text[&pane], "Task completed.\n❯ \n");
         let agent = &state.agents[state.agent_index("--builder").unwrap()];
         assert_eq!(agent["agent_status"], "done");
         assert_eq!(agent["completion_seq"], agent["state_change_seq"]);
@@ -1582,7 +1652,7 @@ mod tests {
             .unwrap()
         {
             Reply::Text(text) => {
-                assert_eq!(text, "Task completed.\n");
+                assert_eq!(text, "› \n");
                 assert!(serde_json::from_str::<Value>(&text).is_err());
             }
             Reply::Json(_) => panic!("agent read must be plain text"),
@@ -1951,6 +2021,37 @@ mod tests {
     }
 
     #[test]
+    fn pane_run_codex_launch_redraws_a_codex_composer() {
+        let sandbox = Sandbox::new();
+        let pane = split(&sandbox);
+        sandbox
+            .call(&["pane", "run", &pane, "CODEX_HOME='/tmp/codex-home' codex"])
+            .unwrap();
+        sandbox
+            .call(&["agent", "rename", &pane, "test-nexus"])
+            .unwrap();
+        let agent = payload(sandbox.call(&["agent", "get", "test-nexus"]).unwrap());
+        assert_eq!(agent["result"]["agent"]["agent"], "codex");
+        for expected in ["Ready >\n› \n", "Task completed.\n› \n"] {
+            match sandbox.call(&["pane", "read", &pane]).unwrap() {
+                Reply::Text(text) => assert_eq!(text, expected),
+                Reply::Json(value) => panic!("pane read must be plain text, got {value:?}"),
+            }
+            sandbox
+                .call(&["agent", "prompt", "test-nexus", "Execute the task."])
+                .unwrap();
+        }
+        let mut state: State =
+            serde_json::from_slice(&fs::read(sandbox.0.join("state.json")).unwrap()).unwrap();
+        let index = state.agent_index("test-nexus").unwrap();
+        state.agents.remove(index);
+        state
+            .rename_agent(&[pane.clone(), "recovered-nexus".into()])
+            .unwrap();
+        assert_eq!(state.text[&pane], "Ready >\n› \n");
+    }
+
+    #[test]
     fn corrupt_or_invented_state_fails_closed_and_mutation_needs_a_path() {
         let sandbox = Sandbox::new();
         fs::write(sandbox.0.join("state.json"), "broken").unwrap();
@@ -2025,7 +2126,7 @@ mod tests {
             ])
             .unwrap();
         match sandbox.call(&["pane", "read", &pane2]).unwrap() {
-            Reply::Text(text) => assert_eq!(text, "Ready >\n"),
+            Reply::Text(text) => assert_eq!(text, "Ready >\n› \n"),
             Reply::Json(value) => panic!("pane read must be plain text, got {value:?}"),
         }
     }

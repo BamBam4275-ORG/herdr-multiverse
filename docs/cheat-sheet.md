@@ -50,6 +50,40 @@ read-only roles can receive separate paths with the same basename.
 starting with a letter or digit, followed by letters, digits, `.`, `_`, `-`
 or `#`. Quote `PROJECT#SEQ` references in shell commands.
 
+## Retired Nexus sessions
+
+A new Nexus launch writes `.multiverse/nexus.claim` (JSON, mode `0600`) and
+passes `MULTIVERSE_NEXUS_TOKEN` to that session. `start --reseed` keeps its
+token. A newer launch retires the previous token. Guarded writes from an old
+session refuse with exit `2` and say `this session is no longer the Nexus
+for <project> (a newer one started at <time>); stop this session`.
+
+Stop that old session. Delete a claim by hand only when no Nexus for the
+project is running. An unreadable or malformed claim names the file in the
+refusal. Missing claims permit legacy sessions. Read-only commands and
+`--read-only` still work; tokenless human shells, host timers and worker
+lanes are unaffected. See [Current Nexus session](configuration.md#current-nexus-session)
+for the guarded commands and lifecycle rules.
+
+Activity inbox, show and replay mark messages from the current claimed Nexus
+as `verified`. Tokenless messages and relayed replies are unverified. The
+`--json` forms of inbox and show include `nexus_verified`; old records read
+as false.
+
+Project Nexus seeds accept human authority through hub mail only when all
+checks pass: `from=multiverse`, shown `verified`, no relay tag, and
+`HUMAN (verbatim, via hub)` with quoted human words and their typing time.
+Only those quoted words carry the human's authority, including approvals
+they name. Other projects' mail, unverified or relayed hub mail, hub notes,
+ticks and nudges do not. The hub never marks mail, pastes or other projects'
+text as words the human typed. Approval cannot override seat settings or
+grant a scheduled job or capability they do not already allow; irreversible
+steps need quoted human words naming the step. A relay never proves presence.
+Projects ask through `multiverse activity send multiverse "..." --ask`,
+one question per card with the card id, numbered options and recommendation
+first. The hub presents it in its pane and replies with the human's timed
+verbatim answer; a local project picker is optional.
+
 ## Where the config lives
 
 There is one fleet config file, `config.toml`. Multiverse uses the first

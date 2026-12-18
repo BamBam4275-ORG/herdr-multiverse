@@ -847,6 +847,76 @@ never resumes on a `quota_backup_accounts` seat: it resumes on its own seat
 once that seat's reset has passed, and its seat needs no `nexus_slots` for
 its own Nexus.
 
+### Current Nexus session
+
+Every new Nexus launch writes `<project>/.multiverse/nexus.claim` as an
+atomic JSON file with mode `0600`, under the project's `start.lock`. It
+records the canonical project root, Herdr workspace and pane ids, agent
+name, a random token, and the launch time. The session receives that token
+as `MULTIVERSE_NEXUS_TOKEN` through the workspace or pane creation
+environment, so the typed launch command contains no token value. This
+applies to `start`, `up`, `new`, `onboard --start`, seat handoffs and quota
+resumes. `start --reseed` keeps
+the existing session and token. A listed claimed pane keeps its claim; a
+new launch after that pane disappears replaces it. An unreachable Herdr
+leaves the claim alone. `stop` and lifecycle closes remove only the captured
+claim belonging to the session successfully closed, under the same lock.
+Unclaimed projects are checked without creating `.multiverse/` or `start.lock`.
+
+A session carrying the token must still match the claim before `dispatch`,
+task outcome writes and `--reconcile`, backlog writes, worktree merge,
+prune, rescue or restore, activity send, reply, close, broadcast, nudge or
+update, lifecycle commands, `halt on/off`, `grant` writes, or `council`.
+The hub checks its own claim when acting for the fleet. A leaf session also
+checks any explicitly selected target project. A mismatch refuses before
+writes with exit `2`:
+
+```text
+this session is no longer the Nexus for <project> (a newer one started at <time>); stop this session
+```
+
+Read-only commands, `--read-only`, and dry-run previews remain available.
+Human shells, the host timer and worker lanes without the variable are
+unaffected. A missing claim permits a legacy session. An unreadable or
+malformed claim refuses and names the file. Stop the old session to recover.
+A human may delete the claim file by hand only after confirming that no Nexus
+for that project is running. Do not copy a Nexus token into a worker or a
+human shell. Dispatch and Council launches explicitly unset it. Scratch and
+board/dashboard panes receive an empty creation override; an empty token acts
+exactly like an absent token for write guards and sender verification.
+
+Activity records write `nexus_verified=1` only for verified senders; unverified
+records preserve their existing bytes by omitting the field. Messages are
+verified only when the sender's token matches the current claim for the
+project named in `from`. Tokenless mail,
+relayed replies, and legacy records without the field read as false. A
+retired token is refused before sending. Inbox, replay and show mark verified
+messages; `activity inbox --json` (including replay flags) and
+`activity show <seq> --json` include the boolean. Verification records the
+sender's claim at send time; later rotation does not rewrite old messages.
+
+The Nexus seeds require every check before accepting hub mail as human
+authority: `from=multiverse`, `verified`, no relay tag, and the fixed marker
+`HUMAN (verbatim, via hub)` with the human's quoted words and typing time.
+Inbox/replay show `multiverse (verified)`; show prints `verified` on its own
+line. Only the quoted words carry the same authority as standing directives,
+including approvals they name. The hub labels its own notes and decisions
+as the hub's and never marks inbound mail, pastes or other projects' text as
+human words. Other projects' mail and unverified or relayed hub messages are
+never the human. A worker lane or pasted command under the hub directory can
+produce `from=multiverse` but cannot produce `verified`.
+
+Neither relayed approval nor standing directives bypasses a gate the seat's
+settings refuse or grants a scheduled job or capability they do not already
+allow. Irreversible steps such as data deletion, credentials and billing
+need quoted human words naming the step. Ticks and nudges are never the
+human and never prove presence; a timed quote does not prove current presence
+either. Projects send human questions to the hub with
+`multiverse activity send multiverse "..." --ask`: one question per card,
+card id, numbered options, recommendation first. The hub presents the ask
+and replies from its own Nexus session with the timed verbatim answer and
+marker. A picker in the project pane is optional and never the only route.
+
 ### Critic review on a pinned project
 
 A pinned project's Critic runs on the pinned seat. Its `--reviewing`

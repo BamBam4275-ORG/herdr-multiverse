@@ -17,6 +17,7 @@ pub mod index;
 pub mod lifecycle;
 pub mod log;
 pub mod mail;
+pub mod nexus_claim;
 pub mod notify;
 pub mod notify_episodes;
 pub mod nudge_memory;

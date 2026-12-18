@@ -52,7 +52,17 @@ fn do_open(project: &Path, root: &Path, task: &str, herdr: &mut impl Herdr) -> R
         .map_err(|error| Failure::Operation(error.to_string()))?;
     let mut pane = String::new();
     let opened = (|| {
-        let split = checked(herdr, argv::pane_split(root, &[], None, true, None, false))?;
+        let split = checked(
+            herdr,
+            argv::pane_split(
+                root,
+                &[(mv_state::nexus_claim::TOKEN_ENV, "")],
+                None,
+                true,
+                None,
+                false,
+            ),
+        )?;
         pane = pane_id_from(&split).map_err(|error| Failure::Operation(error.to_string()))?;
         let record =
             ScratchPane::new(task, &pane).map_err(|error| Failure::Operation(error.to_string()))?;
@@ -225,6 +235,10 @@ mod tests {
                 protocol_error: None,
             };
             if command.argv[2] == "split" {
+                assert!(command
+                    .argv
+                    .windows(2)
+                    .any(|args| args == ["--env", "MULTIVERSE_NEXUS_TOKEN="]));
                 if let Some(root) = &self.probe_root {
                     use std::os::unix::fs::PermissionsExt;
                     let store = ScratchStore::new(root).unwrap();

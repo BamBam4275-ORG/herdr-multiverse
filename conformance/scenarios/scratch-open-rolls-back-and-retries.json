@@ -41,6 +41,8 @@
             "right",
             "--cwd",
             "{{PROJECT:sandbox}}/.multiverse/worktrees/20261102-builder-ab34cd",
+            "--env",
+            "MULTIVERSE_NEXUS_TOKEN=",
             "--no-focus"
           ],
           "reply": {
@@ -98,6 +100,8 @@
             "right",
             "--cwd",
             "{{PROJECT:sandbox}}/.multiverse/worktrees/20261102-builder-ab34cd",
+            "--env",
+            "MULTIVERSE_NEXUS_TOKEN=",
             "--no-focus"
           ],
           "reply": {
@@ -133,6 +137,8 @@
             "right",
             "--cwd",
             "{{PROJECT:sandbox}}/.multiverse/worktrees/20261102-builder-ab34cd",
+            "--env",
+            "MULTIVERSE_NEXUS_TOKEN=",
             "--no-focus"
           ],
           "reply": {

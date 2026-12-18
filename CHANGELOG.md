@@ -9,6 +9,34 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.54] - 2026-12-17
+
+### Added
+
+- Nexus sessions now carry a random project claim token. New launches retire old
+  sessions, guarded writes refuse stale tokens with exit 2, reseed preserves the
+  token, and successful stop/down closes remove only their captured claim.
+- Activity mail records Nexus sender verification and shows it in inbox, show,
+  replay and JSON output. Dispatch and Council panes unset Nexus tokens; scratch
+  and board panes override them with an empty creation environment value.
+- Nexus tokens now travel through the creation environment without appearing in
+  typed launch text. Unverified activity keeps its legacy record bytes, and
+  stop/down avoids creating start locks in projects without claims.
+
+### Changed
+
+- Nexus seeds accept timed verbatim human quotes only from verified, unrelayed
+  hub messages, preserve seat gates, require honest source attribution, and
+  route project questions to the human through the hub's pane.
+
+### Fixed
+
+- Prompt delivery now distinguishes a clear input box from an unreadable one.
+  A new collapsed paste gets at most one guarded Enter; an existing placeholder
+  or unreadable idle input refuses confirmation. Working agents with unreadable
+  input keep polling and confirm at the end of the budget. Sweep leaves unknown
+  placeholders alone.
+
 ## [0.1.53] - 2026-12-17
 
 ### Added

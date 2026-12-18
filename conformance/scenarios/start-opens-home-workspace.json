@@ -40,7 +40,7 @@
           "reply": { "exit": 0, "stdout": "{\"result\": {\"tabs\": []}}\n" }
         },
         {
-          "match_argv": ["tab", "create", "--workspace", "w1", "--cwd", "{{RUNTIME_DIR}}/home", "--label", "board", "--no-focus"],
+          "match_argv": ["tab", "create", "--workspace", "w1", "--cwd", "{{RUNTIME_DIR}}/home", "--label", "board", "--env", "MULTIVERSE_NEXUS_TOKEN=", "--no-focus"],
           "reply": { "exit": 0, "stdout": "{\"result\": {\"root_pane\": {\"pane_id\": \"w1:p2\"}}}\n" }
         },
         {

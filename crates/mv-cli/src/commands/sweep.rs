@@ -5681,6 +5681,7 @@ vendor = "grok"
             ask: true,
             reply_to: None,
             relayed_by: None,
+            nexus_verified: false,
         };
         let matched = vec![mv_state::activity::UnlinkedReply {
             answer: ask.clone(),
@@ -6682,7 +6683,7 @@ vendor = "grok"
     // dialog that blocked dispatch has been cleared. ---
 
     const TRUST_DIALOG_PANE: &str = "Do you trust the contents of this directory? y/n";
-    const IDLE_COMPOSER: &str = "Ready >\n";
+    const IDLE_COMPOSER: &str = "Ready >\n❯ \n";
     const REDELIVER_TASK: &str = "20261122-builder-aaaaaa";
     const REDELIVER_AGENT: &str = "sandbox-buil-gk";
 
@@ -6777,7 +6778,7 @@ vendor = "grok"
                     self.prompts.push(command.argv[4].clone());
                     self.seq += 1;
                     self.status = "working";
-                    self.pane_text = "working on the brief\n".into();
+                    self.pane_text = "working on the brief\n❯ \n".into();
                     Ok(CommandResult {
                         argv: command.argv.clone(),
                         returncode: 0,

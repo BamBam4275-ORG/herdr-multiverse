@@ -478,8 +478,56 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             }
         }
 
+        let root = project_path(project).expect("open project has a path");
+        let has_claim = match mv_state::nexus_claim::read(root) {
+            Ok(claim) => claim.is_some(),
+            Err(error) => {
+                eprintln!("{error}");
+                refused = true;
+                continue;
+            }
+        };
+        let _lock = if has_claim {
+            let lock = super::start::start_lock_path(
+                root,
+                project.name == mv_state::activity::HUB_PROJECT_NAME,
+            )
+            .and_then(|p| {
+                mv_core::lock::acquire_default(&p, "stop").map_err(std::io::Error::other)
+            });
+            match lock {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    eprintln!("{}: {error}", project.name);
+                    refused = true;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let captured = match if has_claim {
+            mv_state::nexus_claim::read(root)
+        } else {
+            Ok(None)
+        } {
+            Ok(claim) => claim.filter(|c| {
+                c.workspace_id == *workspace_id && agents.iter().any(|a| a.pane_id == c.pane_id)
+            }),
+            Err(error) => {
+                eprintln!("{error}");
+                refused = true;
+                continue;
+            }
+        };
         match fleet.stop_project(workspace_id) {
             Ok(()) => {
+                if let Some(claim) = &captured {
+                    if let Err(error) = mv_state::nexus_claim::remove_if_token(root, &claim.token) {
+                        eprintln!("{error}");
+                        refused = true;
+                    }
+                }
                 println!(
                     "  {:<width$}closed ({workspace_id})",
                     project.name,

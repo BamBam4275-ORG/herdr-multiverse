@@ -347,7 +347,7 @@ impl UpdatePhase {
 }
 
 /// A validated `event=message` record (`activity.py:1014-1104`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MessageRecord {
     /// This record's position in its log — the value cursors, markers and
     /// `re=`/`Project#SEQ` references all key off.
@@ -377,6 +377,8 @@ pub struct MessageRecord {
     /// posted itself. Additive: a line written before this field existed
     /// has no `relayed_by=` tag and decodes to `None` here, unchanged.
     pub relayed_by: Option<String>,
+    /// The sender held its project’s current Nexus token at send time.
+    pub nexus_verified: bool,
 }
 
 /// A validated `event=update` record (`activity.py:1107-1161`).
@@ -605,6 +607,7 @@ fn encode_message(
     ask: bool,
     reply_to: Option<u64>,
     relayed_by: Option<&str>,
+    nexus_verified: bool,
 ) -> Result<String, ActivityError> {
     let mut extra: Vec<(&str, String)> = vec![
         ("id", id.to_string()),
@@ -618,11 +621,13 @@ fn encode_message(
     if let Some(re) = reply_to {
         extra.push(("re", re.to_string()));
     }
-    // Trailing and conditional, so a line written before this field
-    // existed — or any reply the holder posts itself — is byte-identical
-    // to what this function produced before `relayed_by` existed.
+    // Preserve relayed_by's conditional encoding alongside the additive
+    // verification field.
     if let Some(by) = relayed_by {
         extra.push(("relayed_by", by.to_string()));
+    }
+    if nexus_verified && relayed_by.is_none() {
+        extra.push(("nexus_verified", "1".to_string()));
     }
     encode_v1(when, seq, "message", &extra)
 }
@@ -633,12 +638,16 @@ fn encode_update(
     task: &str,
     phase: UpdatePhase,
     note: &str,
+    nexus_verified: bool,
 ) -> Result<String, ActivityError> {
-    let extra: Vec<(&str, String)> = vec![
+    let mut extra: Vec<(&str, String)> = vec![
         ("task", task.to_string()),
         ("phase", phase.as_str().to_string()),
         ("note", support::json_quote_ascii(note)),
     ];
+    if nexus_verified {
+        extra.push(("nexus_verified", "1".to_string()));
+    }
     encode_v1(when, seq, "update", &extra)
 }
 
@@ -647,11 +656,15 @@ fn encode_close(
     seq: u64,
     reply_to: u64,
     reason: &str,
+    nexus_verified: bool,
 ) -> Result<String, ActivityError> {
-    let extra: Vec<(&str, String)> = vec![
+    let mut extra: Vec<(&str, String)> = vec![
         ("re", reply_to.to_string()),
         ("reason", support::json_quote_ascii(reason)),
     ];
+    if nexus_verified {
+        extra.push(("nexus_verified", "1".to_string()));
+    }
     encode_v1(when, seq, "close", &extra)
 }
 
@@ -698,6 +711,8 @@ fn classify_message(env: &RawEnvelope) -> Result<Option<MessageRecord>, Activity
         ask,
         reply_to,
         relayed_by,
+        nexus_verified: env.field("nexus_verified") == Some("1")
+            && env.field("relayed_by").is_none(),
     }))
 }
 
@@ -765,6 +780,7 @@ pub struct ProjectLog {
     /// see [`Self::with_lock`]'s moved-root check.
     root_identity: Option<(u64, u64)>,
     log_path: PathBuf,
+    nexus_sender: Option<(String, PathBuf, Option<String>)>,
 }
 
 #[cfg(unix)]
@@ -1001,6 +1017,7 @@ impl ProjectLog {
             }
         });
         Self {
+            nexus_sender: None,
             project,
             aliases: aliases.to_vec(),
             root: project_root.to_path_buf(),
@@ -1008,6 +1025,25 @@ impl ProjectLog {
             root_identity: dir_identity(project_root),
             log_path: mail_dir.join(crate::log::ROUTING_LOG_FILENAME),
         }
+    }
+
+    /// Attach the CLI sender's identity to writes through this handle. A
+    /// missing, unreadable or different claim can never verify a sender.
+    pub fn with_nexus_sender(mut self, name: &str, root: &Path, token: Option<&str>) -> Self {
+        self.nexus_sender = Some((
+            name.to_string(),
+            root.to_path_buf(),
+            token.map(str::to_string),
+        ));
+        self
+    }
+
+    fn sender_verified(&self, from: &str) -> bool {
+        self.nexus_sender
+            .as_ref()
+            .is_some_and(|(name, root, token)| {
+                name == from && crate::nexus_claim::verified(root, token.as_deref())
+            })
     }
 
     /// Whether `name` identifies this project — either its current name or
@@ -1347,8 +1383,8 @@ pub enum SendOutcome {
 /// rather than guessing at TOML shape `mv-config` has not landed to parse.
 ///
 /// A thin, signature-frozen wrapper over [`send_message_relayed`] with
-/// `relayed_by: None` — every existing caller keeps writing an
-/// unmarked message, byte-identical to before that function existed.
+/// `relayed_by: None`. Sender verification comes from the log handle's
+/// explicit Nexus sender context; existing callers remain unverified.
 #[allow(clippy::too_many_arguments)]
 pub fn send_message(
     recipient_log: &ProjectLog,
@@ -1427,6 +1463,7 @@ pub fn send_message_relayed(
             ask,
             reply_to,
             relayed_by,
+            recipient_log.sender_verified(from_project),
         )
     })?;
     Ok(match outcome {
@@ -1694,8 +1731,8 @@ pub fn has_close_record(log: &ProjectLog, ask_seq: u64) -> Result<bool, Activity
 /// `20261116-b-57998b` finding 2) — the written message still carries
 /// `own_log.project()` as its `from`, matching an ordinary reply, but is
 /// tagged so nobody reading it mistakes it for that project's own words.
-/// `None` reproduces the message byte-for-byte as it was before this
-/// parameter existed.
+/// `None` leaves the reply unrelayed; verification is resolved separately
+/// against the sender context and current claim.
 ///
 /// `find_open_ask` and the answer-plus-close that follows it all run under
 /// `own_log`'s lock (held for the whole call, via `ProjectLog::with_lock`'s
@@ -1792,7 +1829,15 @@ pub fn close_ask(
         if has_close_record(holder_log, ask_seq)? {
             return Err(ActivityError::AskNotFound(ask_seq));
         }
-        holder_log.append_versioned_locked(|seq| encode_close(&when, seq, ask_seq, &redacted))
+        holder_log.append_versioned_locked(|seq| {
+            encode_close(
+                &when,
+                seq,
+                ask_seq,
+                &redacted,
+                holder_log.sender_verified(holder_log.project()),
+            )
+        })
     })
 }
 
@@ -1855,8 +1900,16 @@ pub fn post_update(
             }
         }
         let when = support::now_stamp();
-        let seq =
-            log.append_versioned_locked(|seq| encode_update(&when, seq, task, phase, &redacted))?;
+        let seq = log.append_versioned_locked(|seq| {
+            encode_update(
+                &when,
+                seq,
+                task,
+                phase,
+                &redacted,
+                log.sender_verified(log.project()),
+            )
+        })?;
         Ok(Some(seq))
     })
 }
@@ -2635,6 +2688,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .unwrap();
         let prefix = "2026-11-02T12:00:00+00:00\tv=1\tseq=42\tevent=message\t\
@@ -2642,6 +2696,58 @@ mod tests {
                        body=\"hello world\"";
         assert_eq!(support::crc32_hex(prefix.as_bytes()), "00fbbb8f");
         assert_eq!(line, format!("{prefix}\tcrc32=00fbbb8f"));
+    }
+
+    #[test]
+    fn legacy_messages_are_unverified_and_rotation_is_checked_at_send_time() {
+        let legacy = "2026-11-02T12:00:00+00:00\tv=1\tseq=42\tevent=message\tid=20000101-fixer-000001\tfrom=multiverse\tto=example\tbody=\"hello world\"\tcrc32=00fbbb8f";
+        assert!(
+            !classify_message(&decode_v1(legacy).unwrap())
+                .unwrap()
+                .unwrap()
+                .nexus_verified
+        );
+        let sender = tempfile::tempdir().unwrap();
+        let recipient = tempfile::tempdir().unwrap();
+        let claim =
+            crate::nexus_claim::Claim::fresh(sender.path(), "w1", "w1:p1", "sender").unwrap();
+        claim.write().unwrap();
+        let log = ProjectLog::open("recipient", recipient.path()).with_nexus_sender(
+            "sender",
+            sender.path(),
+            Some(&claim.token),
+        );
+        send_message(
+            &log,
+            "one",
+            "sender",
+            "recipient",
+            "verified",
+            false,
+            None,
+            true,
+            &no_op_redact,
+        )
+        .unwrap();
+        crate::nexus_claim::Claim::fresh(sender.path(), "w2", "w2:p1", "sender")
+            .unwrap()
+            .write()
+            .unwrap();
+        send_message(
+            &log,
+            "two",
+            "sender",
+            "recipient",
+            "unverified",
+            false,
+            None,
+            true,
+            &no_op_redact,
+        )
+        .unwrap();
+        let messages = log.inbox_messages().unwrap();
+        assert!(messages[0].nexus_verified);
+        assert!(!messages[1].nexus_verified);
     }
 
     #[test]

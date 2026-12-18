@@ -9263,7 +9263,7 @@ review_scope = "repo"
         let expected = runner::command_launch_line(&cwd, command, &native).unwrap();
         assert!(
             expected.starts_with(&format!(
-                "cd {} && WRAPPER='a b' 'tool' '--flag' 'x y' ",
+                "cd {} && unset MULTIVERSE_NEXUS_TOKEN && WRAPPER='a b' 'tool' '--flag' 'x y' ",
                 shell_quote(&cwd.to_string_lossy())
             )),
             "{expected}"
@@ -14768,7 +14768,7 @@ review_scope = "repo"
                      printf '%s' '{{\"ok\":true,\"result\":{{\"resize\":{{\"changed\":true,\"layout\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"rect\":{{\"x\":0.0,\"y\":0.0,\"width\":80.0,\"height\":48.0}}}},{{\"pane_id\":\"w1:p2\",\"rect\":{{\"x\":80.0,\"y\":0.0,\"width\":80.0,\"height\":24.0}}}},{{\"pane_id\":\"w1:p3\",\"rect\":{{\"x\":80.0,\"y\":24.0,\"width\":80.0,\"height\":24.0}}}}]}}}}}}}}'\n\
                      ;;\n\
                    \"pane get\") printf '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"%s\",\"workspace_id\":\"w1\"}}}}}}' \"${{3:-w1:p2}}\" ;;\n\
-                   \"pane read\") printf '%s\\n' 'ready >' ;;\n\
+                   \"pane read\") printf '%s\\n' 'ready >' '› ' ;;\n\
                    \"agent start\")\n\
                      PANE=\"w1:p$((COUNT + 1))\"\n\
                      printf '%s' \"$PANE\" > \"$AGENTS_DIR/$3.pane\"\n\
@@ -15532,8 +15532,8 @@ review_scope = "repo"
                  \"pane split\") printf '%s' '{{\"result\": {{\"pane_id\": \"w1:p9\"}}}}' ;;\n  \
                  \"pane new\") printf '%s' '{{\"result\": {{\"pane_id\": \"w1:p9\"}}}}' ;;\n  \
                  \"agent start\") printf '%s' '{{\"result\": {{\"ok\": true}}}}' ;;\n  \
-                 \"agent get\") printf '%s' '{{\"result\": {{\"agent\": {{\"pane_id\": \"w1:p9\", \"agent_status\": \"idle\", \"state_change_seq\": 1}}}}}}' ;;\n  \
-                 \"pane read\") printf '%s' '{{\"result\": {{\"text\": \"ready> \"}}}}' ;;\n  \
+                 \"agent get\") printf '%s' '{{\"result\": {{\"agent\": {{\"pane_id\": \"w1:p9\", \"agent_status\": \"working\", \"state_change_seq\": 2}}}}}}' ;;\n  \
+                 \"pane read\") printf '%s\\n' 'ready >' '› ' ;;\n  \
                  \"agent prompt\") printf '%s' '{{\"result\": {{\"ok\": true}}}}' ;;\n  \
                  *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n"
             ),

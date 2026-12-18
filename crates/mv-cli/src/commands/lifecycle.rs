@@ -551,7 +551,30 @@ pub(crate) fn close_if_wrapped<H: Herdr>(
     let Some(workspace_id) = fleet.workspace_id(&project.name, path) else {
         return Ok(false);
     };
-    close_workspace(herdr, &workspace_id).map(|()| true)
+    let has_claim = mv_state::nexus_claim::read(path)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    let _lock = if has_claim {
+        let lock_path = super::start::start_lock_path(
+            path,
+            project.name == mv_state::activity::HUB_PROJECT_NAME,
+        )
+        .map_err(|e| e.to_string())?;
+        Some(mv_core::lock::acquire_default(&lock_path, "close").map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let captured = if has_claim {
+        mv_state::nexus_claim::read(path).map_err(|e| e.to_string())?
+    } else {
+        None
+    }
+    .filter(|c| c.workspace_id == workspace_id && fleet.has_pane(&workspace_id, &c.pane_id));
+    close_workspace(herdr, &workspace_id)?;
+    if let Some(claim) = captured {
+        mv_state::nexus_claim::remove_if_token(path, &claim.token).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
 }
 
 // --- down ------------------------------------------------------------------

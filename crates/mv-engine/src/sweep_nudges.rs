@@ -221,7 +221,7 @@ use mv_state::tasks::{AgentPanes, LiveAgentStatus, SweepTask, TaskStatus};
 use regex::Regex;
 use time::OffsetDateTime;
 
-use crate::runner::{composer_marker, prompt_still_in_composer, visible, Herdr};
+use crate::runner::{composer_marker, prompt_still_in_composer, visible, ComposerState, Herdr};
 
 /// Prefix for a finish nudge; `nudge_prompt` adds absolute output paths.
 pub const FINISH_NUDGE_PROMPT: &str = "finish:";
@@ -1547,12 +1547,23 @@ fn submit_unsubmitted_composers(
             observe_followup_composer(project_root, &task.task_id, None, apply, now);
             continue;
         };
-        let followup = followup_composer_key(task, &text, &account.kind);
-        let followup_ready =
-            observe_followup_composer(project_root, &task.task_id, followup.as_deref(), apply, now);
+        let mut unknown = false;
         let matched = reconstructed_dispatch_prompts(project_root, &task.task_id)
             .iter()
-            .any(|prompt| prompt_still_in_composer(&text, prompt, &account.kind));
+            // Sweep has no before-send observation. A placeholder may belong
+            // to a human, so unknown never earns an Enter here.
+            .any(|prompt| {
+                let composer = prompt_still_in_composer(&text, prompt, &account.kind, true);
+                unknown |= composer == ComposerState::Unknown;
+                composer == ComposerState::HoldsPrompt
+            });
+        let followup = if unknown {
+            None
+        } else {
+            followup_composer_key(task, &text, &account.kind)
+        };
+        let followup_ready =
+            observe_followup_composer(project_root, &task.task_id, followup.as_deref(), apply, now);
         if matched || followup_ready {
             // Held out of the three senders below regardless of claim
             // state: a brief still positively matched in the composer
@@ -4110,6 +4121,43 @@ mod tests {
 
     const DONE_FOLLOWUP: &str =
         include_str!("../../../tests/fixtures/composer/claude-done-followup.txt");
+
+    #[test]
+    fn an_unknown_placeholder_never_gets_a_sweep_enter_after_repeated_idle_passes() {
+        let root = temp_project();
+        let config = config_with_claude_account("startup_grace_seconds = 30");
+        let t = task("t1", "claude-main", "w1:p1", 5);
+        let mut agents = FakeAgents {
+            live: vec![LiveAgentStatus {
+                pane_id: "w1:p1".into(),
+                name: Some("t1-agent".into()),
+                status: Some(AgentState::Idle),
+            }],
+        };
+        let mut herdr = FakeHerdr {
+            pane_text: Box::leak(
+                DONE_FOLLOWUP
+                    .replace("sample EndToEnd the same way too", "[Pasted text #1]")
+                    .into_boxed_str(),
+            ),
+            prompts: Vec::new(),
+        };
+        for _ in 0..3 {
+            let outcome = run(
+                &root,
+                std::slice::from_ref(&t),
+                &config,
+                true,
+                mv_core::time::now_utc(),
+                &[],
+                &mut agents,
+                &mut herdr,
+            );
+            assert!(outcome.composer.is_empty());
+        }
+        assert!(herdr.prompts.is_empty());
+        assert!(!composer_enter_memory_path(&root).exists());
+    }
 
     #[test]
     fn a_short_done_followup_gets_one_enter_after_two_idle_passes_even_after_dispatch_enter() {

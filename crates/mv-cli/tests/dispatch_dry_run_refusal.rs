@@ -85,7 +85,22 @@ fn valid_account_command_dry_run_exits_zero_and_matches_real_dispatch() {
 
     let real_sandbox = Sandbox::new();
     set_seat_command(&real_sandbox, command);
-    let real = real_sandbox.dispatch("Inspect the layout", &["--yes"]);
+    // The fake cannot detect a vendor behind this arbitrary wrapper name.
+    let real = real_sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("MV_FAKE_HERDR_COMMAND_KIND", "codex")
+        .args([
+            "dispatch",
+            real_sandbox.project.to_str().unwrap(),
+            "Inspect the layout",
+            "--role",
+            "scout",
+            "--timeout",
+            "5",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
 
     assert_code(&dry, 0);
     assert_code(&real, 0);

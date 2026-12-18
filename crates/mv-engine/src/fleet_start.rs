@@ -283,6 +283,14 @@ impl FleetState {
         })
     }
 
+    /// Whether a captured claim still names a listed pane in its workspace.
+    pub fn has_pane(&self, workspace: &str, pane: &str) -> bool {
+        self.panes.iter().any(|p| {
+            p.get("pane_id").and_then(Value::as_str) == Some(pane)
+                && p.get("workspace_id").and_then(Value::as_str) == Some(workspace)
+        })
+    }
+
     /// Whether the live roster holds an agent of this exact name. Python's
     /// `cmd_start` refuses to create a workspace when the expected
     /// orchestrator name is already leased (`cli.py` "workspace listing
@@ -357,18 +365,25 @@ pub struct CreatedWorkspace {
     pub pane: String,
 }
 
-/// Create a workspace for `label`, rooted at `cwd`. Python's
-/// `herdr.workspace_create(label=name, cwd=project.path)` — no `--env`,
-/// no `--focus`: account environment is carried by the seat's own launch
-/// script, not by the workspace itself.
+/// Create a workspace for `label`, rooted at `cwd`, without environment overrides.
 pub fn create_workspace(
     herdr: &mut impl Herdr,
     label: &str,
     cwd: &Path,
 ) -> Result<CreatedWorkspace, String> {
+    create_workspace_with_env(herdr, label, cwd, &[])
+}
+
+/// Open a workspace with environment overrides applied before its shell starts.
+pub fn create_workspace_with_env(
+    herdr: &mut impl Herdr,
+    label: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+) -> Result<CreatedWorkspace, String> {
     let result = herdr
         .call(
-            &argv::workspace_create(label, cwd, &[], false),
+            &argv::workspace_create(label, cwd, env, false),
             COMMAND_TIMEOUT,
         )
         .map_err(|error| error.to_string())?;

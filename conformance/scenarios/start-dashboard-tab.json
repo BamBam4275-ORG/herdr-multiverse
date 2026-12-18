@@ -43,7 +43,7 @@
           "reply": { "exit": 0, "stdout": "{\"result\": {\"agents\": []}}\n" }
         },
         {
-          "match_argv": ["workspace", "create", "--label", "sandbox", "--cwd", "{{PROJECT:sandbox}}", "--no-focus"],
+          "match_argv": ["workspace", "create", "--label", "sandbox", "--cwd", "{{PROJECT:sandbox}}", "--env", "MULTIVERSE_NEXUS_TOKEN=<NEXUS_TOKEN>", "--no-focus"],
           "reply": { "exit": 0, "stdout": "{\"result\": {\"workspace\": {\"workspace_id\": \"w1\"}, \"root_pane\": {\"pane_id\": \"w1:p1\"}}}\n" }
         },
         {
@@ -83,7 +83,7 @@
           "reply": { "exit": 0, "stdout": "{\"result\": {\"tabs\": []}}\n" }
         },
         {
-          "match_argv": ["tab", "create", "--workspace", "w1", "--cwd", "{{PROJECT:sandbox}}", "--label", "dashboard", "--no-focus"],
+          "match_argv": ["tab", "create", "--workspace", "w1", "--cwd", "{{PROJECT:sandbox}}", "--label", "dashboard", "--env", "MULTIVERSE_NEXUS_TOKEN=", "--no-focus"],
           "reply": { "exit": 0, "stdout": "{\"result\": {\"root_pane\": {\"pane_id\": \"w1:p2\"}}}\n" }
         },
         {

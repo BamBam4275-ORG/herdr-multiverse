@@ -44,7 +44,7 @@
           "reply": { "exit": 0, "stdout": "{\"result\": {\"agents\": []}}\n" }
         },
         {
-          "match_argv": ["workspace", "create", "--label", "sandbox", "--cwd", "{{PROJECT:sandbox}}", "--no-focus"],
+          "match_argv": ["workspace", "create", "--label", "sandbox", "--cwd", "{{PROJECT:sandbox}}", "--env", "MULTIVERSE_NEXUS_TOKEN=<NEXUS_TOKEN>", "--no-focus"],
           "reply": { "exit": 0, "stdout": "{\"result\": {\"workspace\": {\"workspace_id\": \"w1\"}, \"root_pane\": {\"pane_id\": \"w1:p1\"}}}\n" }
         },
         {

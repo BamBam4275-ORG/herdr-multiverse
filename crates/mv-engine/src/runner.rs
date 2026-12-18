@@ -711,7 +711,9 @@ fn command_launch_line_with_cd(
         .map(|s| quote(s))
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(format!("{cd} && {command} {args}"))
+    Ok(format!(
+        "{cd} && unset MULTIVERSE_NEXUS_TOKEN && {command} {args}"
+    ))
 }
 
 /// The command route's full launch line — `cd`, the shell-quoted
@@ -2165,6 +2167,62 @@ fn distinctive_tail(prompt: &str) -> &str {
 /// already ran.
 const GHOST_ECHO_RISK_CHARS: usize = COMPOSER_TAIL_CHARS;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerState {
+    HoldsPrompt,
+    Clear,
+    Unknown,
+}
+
+fn has_paste_placeholder(region: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    region.split("[Pastedtext#").skip(1).any(|tail| {
+        let Some((paste, _)) = tail.split_once(']') else {
+            return false;
+        };
+        match paste.split_once('+') {
+            None => digits(paste),
+            Some((id, lines)) => digits(id) && lines.strip_suffix("lines").is_some_and(digits),
+        }
+    })
+}
+
+fn composer_has_paste_placeholder(text: &str, kind: &str) -> bool {
+    text.rfind(composer_marker(kind))
+        .is_some_and(|start| has_paste_placeholder(&strip_composer_noise(&text[start..])))
+}
+
+fn submitted_composer(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    placeholder_before_send: bool,
+) -> Result<ComposerState, RunnerError> {
+    let text = if prompt.chars().count() < GHOST_ECHO_RISK_CHARS {
+        visible(herdr, name, pane, kind)?
+    } else {
+        // A successful but blank read has no marker either. Keep it unknown
+        // so a Working agent can exhaust the budget without a false failure.
+        checked(
+            herdr,
+            argv::pane_read(pane, Some("visible"), None),
+            COMMAND_TIMEOUT,
+        )?
+        .stdout
+    };
+    if let Some(reason) = dialog_or_menu_reason(&text, kind) {
+        return Err(attention(name, pane, reason));
+    }
+    Ok(prompt_still_in_composer(
+        &text,
+        prompt,
+        kind,
+        placeholder_before_send,
+    ))
+}
+
 /// Composer-specific evidence that `prompt` has not yet been submitted:
 /// not "appears anywhere in the pane" but "appears in the input-box
 /// region" — the pane's own text from the *last* occurrence of `kind`'s
@@ -2176,10 +2234,10 @@ const GHOST_ECHO_RISK_CHARS: usize = COMPOSER_TAIL_CHARS;
 /// pane's last marker, never after it, so it is excluded by construction
 /// once the search starts there instead of at byte 0.
 ///
-/// A pane with no marker at all (an unrecognisable screen) is never
-/// "still unsubmitted" either — [`nudge_stuck_composer`] must not press
-/// Enter into a screen it cannot read as a composer, only into one it has
-/// positive evidence is still holding the prompt.
+/// No marker means unknown, not clear. A collapsed paste placeholder is
+/// evidence for a long prompt only when none was present just before this
+/// send. Otherwise it may be a human's draft and also reads as unknown.
+/// Callers without a before-send reading must pass `true` for that guard.
 ///
 /// Card `20261109-b-620eeb`: claude's own composer (like grok's, both
 /// drawing the shared `❯` marker — see `composer_marker`) is boxed, not
@@ -2199,13 +2257,30 @@ const GHOST_ECHO_RISK_CHARS: usize = COMPOSER_TAIL_CHARS;
 /// an original space — from both sides before they are compared, so the
 /// match still finds the brief regardless of where the box happened to
 /// break it.
-pub(crate) fn prompt_still_in_composer(text: &str, prompt: &str, kind: &str) -> bool {
+pub(crate) fn prompt_still_in_composer(
+    text: &str,
+    prompt: &str,
+    kind: &str,
+    placeholder_before_send: bool,
+) -> ComposerState {
     let Some(start) = text.rfind(composer_marker(kind)) else {
-        return false;
+        return ComposerState::Unknown;
     };
     let region = strip_composer_noise(&text[start..]);
-    region.contains(&strip_composer_noise(prompt))
+    if prompt.chars().count() >= GHOST_ECHO_RISK_CHARS && has_paste_placeholder(&region) {
+        return if placeholder_before_send {
+            ComposerState::Unknown
+        } else {
+            ComposerState::HoldsPrompt
+        };
+    }
+    if region.contains(&strip_composer_noise(prompt))
         || region.contains(&strip_composer_noise(distinctive_tail(prompt)))
+    {
+        ComposerState::HoldsPrompt
+    } else {
+        ComposerState::Clear
+    }
 }
 
 /// Drops a composer's own box-drawing border (`│╭╮╰╯─`) and all
@@ -2407,9 +2482,8 @@ fn confirm_agy_delivered(
 }
 
 /// Whether `prompt` has actually landed with `name`/`pane`: the agent is
-/// `Working` or `state_change_seq` has moved past `baseline_seq`, *and*
-/// `prompt` is no longer [`prompt_still_in_composer`] — not merely absent
-/// from the whole pane, which scrollback can satisfy long after a real
+/// `Working` or `state_change_seq` has moved past `baseline_seq`, and
+/// the composer reads clear. Whole-pane text can retain a prompt after a real
 /// submission (reviewer HOLD `20261106-reviewer-731eab`). A moved sequence
 /// alone is not enough — see [`deliver_prompt_to`]'s own doc comment (cards
 /// `20261106-b-19efc6`, `20261106-b-f174b0`). `kind` lets a vendor-specific
@@ -2424,18 +2498,24 @@ fn confirm_agy_delivered(
 /// on and consider a bare Enter — so a budget that never once read the
 /// agent's state returns `Err` instead of silently passing for "not
 /// submitted".
+/// An unknown composer keeps polling. If the last poll still shows Working
+/// with an unknown composer when the budget ends, that activity confirms
+/// submission. Short prompts retain the earlier no-marker behavior.
+#[allow(clippy::too_many_arguments)]
 fn confirm_submitted(
     herdr: &mut impl Herdr,
     name: &str,
     pane: &str,
     prompt: &str,
     kind: &str,
+    placeholder_before_send: bool,
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<bool, RunnerError> {
     let start = Instant::now();
     let mut read_ever_succeeded = false;
     loop {
+        let mut working_unknown = false;
         if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
             if let Some((state, seq)) = result
                 .payload
@@ -2452,25 +2532,39 @@ fn confirm_submitted(
                 // `nudge_stuck_composer` decides on Enter from its own fresh
                 // read once the budget runs out.
                 if state == AgentState::Working {
-                    let text = visible(herdr, name, pane, kind)?;
-                    if !prompt_still_in_composer(&text, prompt, kind) {
-                        return Ok(true);
+                    match submitted_composer(
+                        herdr,
+                        name,
+                        pane,
+                        prompt,
+                        kind,
+                        placeholder_before_send,
+                    )? {
+                        ComposerState::Clear => return Ok(true),
+                        ComposerState::Unknown => {
+                            if prompt.chars().count() < GHOST_ECHO_RISK_CHARS {
+                                return Ok(true);
+                            }
+                            working_unknown = true;
+                        }
+                        ComposerState::HoldsPrompt => {}
                     }
                 }
                 if seq > baseline_seq && state.is_terminal_for_turn() {
-                    // A failed read is not evidence of landing either way
-                    // (`visible` propagates it), so `?` here, not a
-                    // best-effort `read_for_classification` swallow.
-                    // `visible` itself only screens the generic trust/
-                    // approval/menu shapes; the vendor-specific check below
-                    // catches a billing/model-switch dialog that replaced
-                    // the brief entirely, which would otherwise read as
-                    // "no longer contains `prompt`" and pass for landed.
-                    let text = visible(herdr, name, pane, kind)?;
-                    if let Some(reason) = vendor_dialog_reason(&text, kind) {
-                        return Err(attention(name, pane, reason));
-                    }
-                    if !prompt_still_in_composer(&text, prompt, kind) {
+                    // Failed reads propagate. Dialogs replacing the brief
+                    // must never pass for a cleared composer either.
+                    let composer = submitted_composer(
+                        herdr,
+                        name,
+                        pane,
+                        prompt,
+                        kind,
+                        placeholder_before_send,
+                    )?;
+                    if composer == ComposerState::Clear
+                        || (composer == ComposerState::Unknown
+                            && prompt.chars().count() < GHOST_ECHO_RISK_CHARS)
+                    {
                         return Ok(true);
                     }
                     // Still sitting there, unsubmitted — the sequence moved
@@ -2486,7 +2580,7 @@ fn confirm_submitted(
                      The pane is still open; read it to see what the agent is showing."
                 )));
             }
-            return Ok(false);
+            return Ok(working_unknown);
         }
     }
 }
@@ -2550,7 +2644,12 @@ pub fn deliver_prompt_to(
     let mut attempts = 0;
     while attempts < 2 {
         attempts += 1;
-        visible(herdr, name, pane, kind)?;
+        let before_send = visible(herdr, name, pane, kind)?;
+        // Without a marker, absence of a human's collapsed draft cannot be
+        // established. Only a readable composer without one authorizes a
+        // later placeholder as evidence for this send.
+        let placeholder_before_send = before_send.rfind(composer_marker(kind)).is_none()
+            || composer_has_paste_placeholder(&before_send, kind);
         let accepted = match herdr.call(
             &argv::agent_prompt(name, prompt, false, None),
             Duration::from_secs(120),
@@ -2578,8 +2677,16 @@ pub fn deliver_prompt_to(
             }
         };
 
-        let outcome = match confirm_submitted(herdr, name, pane, prompt, kind, baseline_seq, timing)
-        {
+        let outcome = match confirm_submitted(
+            herdr,
+            name,
+            pane,
+            prompt,
+            kind,
+            placeholder_before_send,
+            baseline_seq,
+            timing,
+        ) {
             Ok(true) => Ok(()),
             // Herdr never even accepted this send: nothing was typed, so a
             // second full attempt (if one remains) is the right mitigation.
@@ -2589,9 +2696,16 @@ pub fn deliver_prompt_to(
             // chance to submit with a bare Enter — never a second full
             // retype — and return whatever that decides; there is no further
             // outer retry once a send has actually been accepted.
-            Ok(false) => {
-                nudge_stuck_composer(herdr, name, pane, prompt, kind, baseline_seq, timing)
-            }
+            Ok(false) => nudge_stuck_composer(
+                herdr,
+                name,
+                pane,
+                prompt,
+                kind,
+                placeholder_before_send,
+                baseline_seq,
+                timing,
+            ),
             Err(error) => Err(error),
         };
         match outcome {
@@ -2648,18 +2762,31 @@ pub fn deliver_prompt_to(
 /// exactly like that same nudge still sitting there unsubmitted — pane
 /// text alone cannot tell the two apart. Below that length this function
 /// never touches the key at all, no matter what the fresh read shows.
+/// An unknown composer never earns Enter. Idle with unreadable input is a
+/// refusal; Working keeps polling and confirms at the budget's end only
+/// when that last fresh state is still Working and the input still unknown.
+#[allow(clippy::too_many_arguments)]
 fn nudge_stuck_composer(
     herdr: &mut impl Herdr,
     name: &str,
     pane: &str,
     prompt: &str,
     kind: &str,
+    placeholder_before_send: bool,
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<(), RunnerError> {
     let start = Instant::now();
     loop {
-        let text = match read_for_classification(herdr, pane) {
+        let text = match checked(
+            herdr,
+            argv::pane_read(pane, Some("visible"), None),
+            COMMAND_TIMEOUT,
+        )
+        .ok()
+        .map(|result| result.stdout)
+        .filter(|text| !text.trim().is_empty() || prompt.chars().count() >= GHOST_ECHO_RISK_CHARS)
+        {
             Some(text) => text,
             None => {
                 return Err(RunnerError::Refused(format!(
@@ -2685,12 +2812,11 @@ fn nudge_stuck_composer(
             // already moved on.
             return Ok(());
         }
-        if !prompt_still_in_composer(&text, prompt, kind) {
+        let composer = prompt_still_in_composer(&text, prompt, kind, placeholder_before_send);
+        if composer == ComposerState::Clear {
             // The composer moved on between the poll above and this read — a
             // slow settle, or a Working agent that submitted it while this
-            // re-polled, not a stuck paste — or the pane is not recognisable
-            // as a composer at all. Either way, never a bare Enter: nothing
-            // further to send.
+            // re-polled, not a stuck paste. Nothing further to send.
             return Ok(());
         }
 
@@ -2704,9 +2830,27 @@ fn nudge_stuck_composer(
             })
             .map(|(state, _)| state);
         match fresh_state {
-            Some(state) if state.is_ready_for_input() => break,
+            Some(state) if state.is_ready_for_input() => {
+                if composer == ComposerState::Unknown {
+                    let blank = if text.trim().is_empty() {
+                        " to confirm whether the prompt ever reached its own turn"
+                    } else {
+                        ""
+                    };
+                    return Err(RunnerError::Refused(format!(
+                        "prompt not submitted — agent {name:?} in pane {pane:?} is idle but its \
+                         input box could not be read{blank}; Enter was not pressed; \
+                         nothing further was sent.\n\
+                         The pane is still open; read it to see what the agent is showing."
+                    )));
+                }
+                break;
+            }
             Some(AgentState::Working) => {
                 if !pause(start, timing.prompt / 2, timing.poll) {
+                    if composer == ComposerState::Unknown {
+                        return Ok(());
+                    }
                     return Err(RunnerError::Refused(format!(
                         "prompt not submitted — agent {name:?} in pane {pane:?} stayed Working \
                          with the prompt still sitting in its own input box and never turned \
@@ -2759,7 +2903,16 @@ fn nudge_stuck_composer(
              was refused: {message}; nothing further was sent"
         )));
     }
-    if confirm_submitted(herdr, name, pane, prompt, kind, baseline_seq, timing)? {
+    if confirm_submitted(
+        herdr,
+        name,
+        pane,
+        prompt,
+        kind,
+        placeholder_before_send,
+        baseline_seq,
+        timing,
+    )? {
         return Ok(());
     }
 
@@ -3085,6 +3238,7 @@ fn create_pane<S: DispatchStore>(
     let env: Vec<_> = launch
         .environment
         .iter()
+        .filter(|(key, _)| key != "MULTIVERSE_NEXUS_TOKEN")
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let current_pane = match pane_placement {
@@ -3252,7 +3406,8 @@ fn start_agent_in_pane<S: DispatchStore>(
             COMMAND_TIMEOUT,
         )?;
     } else {
-        let vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
+        let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
+        vars.push("MULTIVERSE_NEXUS_TOKEN");
         let script = if vars.is_empty() {
             cd
         } else {
@@ -4314,6 +4469,11 @@ mod tests {
         /// the pane still shows the brief verbatim) — card
         /// `20261106-b-19efc6`'s "pasted but never submitted" codex pane.
         stuck_pastes: usize,
+        /// Optional screen replacing the literal text of a stuck paste.
+        stuck_composer_text: Option<&'static str>,
+        /// Command-routed Codex fixtures are detected as Claude by the
+        /// backend; their successful screen must still use Codex's marker.
+        composer_kind: Option<&'static str>,
         /// Whether a follow-up `agent send-keys Enter` (the bare-Enter
         /// nudge `deliver_prompt` sends when a stuck paste never clears)
         /// actually submits it. `false` simulates an agent whose composer
@@ -4452,7 +4612,7 @@ mod tests {
                 } else {
                     boxed_composer(text, kind, 60)
                 };
-                state["text"][&pane] = json!(composer);
+                state["text"][&pane] = json!(self.stuck_composer_text.unwrap_or(&composer));
                 if state.get("pending_prompts").is_none() {
                     state["pending_prompts"] = json!({});
                 }
@@ -4791,8 +4951,12 @@ mod tests {
                                 let seq = agent["state_change_seq"].as_u64().unwrap_or(0) + 1;
                                 agent["state_change_seq"] = json!(seq);
                                 agent["agent_status"] = json!("idle");
+                                let ready = format!(
+                                    "Ready >\n{} \n",
+                                    composer_marker(agent["agent"].as_str().unwrap())
+                                );
+                                state["text"][&pane] = json!(ready);
                             }
-                            state["text"][&pane] = json!("Ready >");
                         });
                     }
                 }
@@ -4839,6 +5003,23 @@ mod tests {
             } else {
                 fake_in_process_call(&self.state, command)
             };
+            // Command-routed Codex fixtures are detected as Claude by
+            // the backend; use the launched kind's composer for them.
+            if let Some(kind) = self
+                .composer_kind
+                .filter(|_| matches!(action, "prompt" | "send-keys") && result.ok())
+            {
+                let pane = self.agent_pane(&command.argv[3]);
+                self.edit(|state| {
+                    if state["text"][&pane]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Task completed.\n"))
+                    {
+                        let marker = composer_marker(kind);
+                        state["text"][&pane] = json!(format!("Task completed.\n{marker} \n"));
+                    }
+                });
+            }
             if action == "split" {
                 self.split_done = true;
             }
@@ -4852,12 +5033,19 @@ mod tests {
                 let banner = self.banner;
                 let never_ready = self.never_ready;
                 let agy_starting = self.agy_ready_after_reads.is_some();
+                let composer_kind = self.composer_kind;
                 self.edit(|state| {
                     let agent = state["agents"].as_array_mut().unwrap().last_mut().unwrap();
                     let pane = agent["pane_id"].as_str().unwrap().to_owned();
                     if never_ready {
                         agent["agent_status"] = json!("working");
                     }
+                    let ready = format!(
+                        "Ready >\n{} \n",
+                        composer_marker(
+                            composer_kind.unwrap_or_else(|| agent["agent"].as_str().unwrap())
+                        )
+                    );
                     state["text"][pane] = json!(if trust {
                         "Do you trust the files in this folder?"
                     } else if unreadable {
@@ -4865,7 +5053,7 @@ mod tests {
                     } else if agy_starting {
                         "Starting Antigravity..."
                     } else {
-                        banner.unwrap_or("Ready >")
+                        banner.unwrap_or(&ready)
                     });
                     if entryless {
                         state["agents"].as_array_mut().unwrap().pop();
@@ -5054,7 +5242,8 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        state["text"][&pane_id] = json!("Task completed.\n");
+        let kind = state["agents"][index]["agent"].as_str().unwrap();
+        state["text"][&pane_id] = json!(format!("Task completed.\n{} \n", composer_marker(kind)));
         if let Some(pane_index) = fake_pane_index(state, &pane_id) {
             state["panes"][pane_index]["agent_status"] = json!("done");
         }
@@ -5229,7 +5418,8 @@ mod tests {
                     state["sequence"] = json!(sequence);
                     state["panes"][pane_index]["agent"] = json!(kind);
                     state["panes"][pane_index]["agent_status"] = json!("idle");
-                    state["text"][&pane_id] = json!("Ready >\n");
+                    state["text"][&pane_id] =
+                        json!(format!("Ready >\n{} \n", composer_marker(&kind)));
                     let pane = state["panes"][pane_index].clone();
                     let agent = Shape::Agent
                         .record(object(json!({
@@ -5265,7 +5455,9 @@ mod tests {
                     if let Some(pane_index) = fake_pane_index(&state, &pane_id) {
                         state["panes"][pane_index]["agent_status"] = json!("idle");
                     }
-                    state["text"][&pane_id] = json!("Ready >\n");
+                    let kind = state["agents"][index]["agent"].as_str().unwrap();
+                    state["text"][&pane_id] =
+                        json!(format!("Ready >\n{} \n", composer_marker(kind)));
                     fake_ok_text(argv, "")
                 } else {
                     // Command-routed accounts run a wrapper in a pane, then
@@ -5429,6 +5621,8 @@ mod tests {
             detected_once: false,
             banner: None,
             stuck_pastes: 0,
+            stuck_composer_text: None,
+            composer_kind: None,
             enter_submits: true,
             enter_error: None,
             leave_scrollback_ghost: false,
@@ -5455,6 +5649,37 @@ mod tests {
             prompt: Duration::ZERO,
             poll: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn dispatch_filters_a_nexus_token_and_unsets_inherited_tokens_before_start() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store
+            .launch
+            .environment
+            .push(("MULTIVERSE_NEXUS_TOKEN".into(), "parent-token".into()));
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let split = &fake.called("pane", "split")[0].argv;
+        assert!(!split
+            .iter()
+            .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
+        let runs = fake.called("pane", "run");
+        assert!(runs[0].argv[4].contains("unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN"));
+        let line = command_launch_line(
+            std::path::Path::new("/"),
+            "sh",
+            &[
+                "-c".into(),
+                "test -z \"${MULTIVERSE_NEXUS_TOKEN+x}\"".into(),
+            ],
+        )
+        .unwrap();
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-c", &line])
+            .env("MULTIVERSE_NEXUS_TOKEN", "parent-token")
+            .status()
+            .unwrap()
+            .success());
     }
 
     #[test]
@@ -5522,6 +5747,8 @@ mod tests {
         assert_eq!(store.released, 0);
         assert!(task.warnings.is_empty());
         assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(fake.called("agent", "get").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
         assert_eq!(
             wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
             (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
@@ -6548,10 +6775,11 @@ mod tests {
             .native_args
             .extend(["-c".to_string(), format!("extra={}", "x".repeat(4096))]);
         fake.command_route = true;
+        fake.composer_kind = Some("codex");
         let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         let cwd = quote(&task.launch.cwd.to_string_lossy());
         let joined = format!(
-            "cd {cwd} && {} {}",
+            "cd {cwd} && unset MULTIVERSE_NEXUS_TOKEN && {} {}",
             quote_command_words("CACHE=1 codex-wrapper").unwrap(),
             task.launch
                 .native_args
@@ -6592,6 +6820,7 @@ mod tests {
         let (_sandbox, mut store, mut fake) = fixture();
         store.launch.command = Some("first-wrapper".into());
         fake.command_route = true;
+        fake.composer_kind = Some("codex");
         let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         let path = task_dir(&task.launch).join("launch.sh");
         let earlier = fs::read_to_string(&path).unwrap();
@@ -6625,6 +6854,7 @@ mod tests {
         let (_sandbox, mut store, mut fake) = fixture();
         store.launch.command = Some("first-wrapper".into());
         fake.command_route = true;
+        fake.composer_kind = Some("codex");
         let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         let path = task_dir(&task.launch).join("launch.sh");
         assert_eq!(
@@ -6700,7 +6930,7 @@ mod tests {
         assert_eq!(
             runs[0].argv[4],
             format!(
-                "cd {} && unset OPENAI_API_KEY",
+                "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN",
                 quote(&task.launch.cwd.to_string_lossy())
             )
         );
@@ -6998,7 +7228,7 @@ mod tests {
         assert_eq!(
             script,
             format!(
-                "cd {} && {}\n",
+                "cd {} && unset MULTIVERSE_NEXUS_TOKEN && {}\n",
                 quote(&task.launch.cwd.to_string_lossy()),
                 r#"WRAPPER='a b' 'tool' '--prompt' 'two words' 'it'"'"'s ready' '--native' 'three words'"#
             )
@@ -7851,6 +8081,142 @@ mod tests {
     /// rather than being short-circuited by the ghost-echo length gate —
     /// which gets its own dedicated regression further down.
     const LONG_NUDGE: &str = "please resume the dispatched task and write its result file";
+
+    fn claude_nudge_fixture() -> (Sandbox, Store, Fake, Dispatched, u64) {
+        let (sandbox, store, fake, mut task, baseline) = nudge_fixture();
+        task.launch.kind = "claude".into();
+        fake.edit(|state| {
+            let agent = state["agents"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|agent| agent["name"] == task.launch.agent_name)
+                .unwrap();
+            agent["agent"] = json!("claude");
+            state["text"][&task.pane] = json!("❯ ");
+        });
+        (sandbox, store, fake, task, baseline)
+    }
+
+    #[test]
+    fn unreadable_submission_new_placeholder_gets_one_enter_then_confirms_clear() {
+        for placeholder in ["❯ [Pasted text #1]", "❯ [Pasted text #1 +12 lines]"] {
+            let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+            fake.stuck_pastes = 1;
+            fake.stuck_composer_text = Some(placeholder);
+            deliver_prompt_to(
+                &mut fake,
+                &task.launch.agent_name,
+                &task.pane,
+                LONG_NUDGE,
+                "claude",
+                baseline,
+                &timing(),
+            )
+            .expect("the one Enter must clear the collapsed paste");
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert_eq!(fake.called("agent", "send-keys").len(), 1);
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_idle_without_a_marker_refuses_without_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("The prompt was typed but the input box is off screen");
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .expect_err("moved sequence without a readable composer is not submission");
+        assert!(
+            error.to_string().contains("prompt not submitted"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("input box could not be read"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn unreadable_submission_placeholder_that_stays_refuses_after_one_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("❯ [Pasted text #1 +12 lines]");
+        fake.enter_submits = false;
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .expect_err("a placeholder still present after Enter is not submitted");
+        assert!(
+            error.to_string().contains("prompt not submitted"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(fake.called("agent", "send-keys").len(), 1);
+    }
+
+    #[test]
+    fn unreadable_submission_preexisting_placeholder_refuses_without_enter() {
+        for before in [
+            "❯ [Pasted text #1]",
+            "❯ [Pasted text #1 +12 lines]",
+            "The input box is off screen",
+        ] {
+            let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+            fake.edit(|state| state["text"][&task.pane] = json!(before));
+            fake.stuck_pastes = 1;
+            fake.stuck_composer_text = Some("❯ [Pasted text #1 +12 lines]");
+            let error = deliver_prompt_to(
+                &mut fake,
+                &task.launch.agent_name,
+                &task.pane,
+                LONG_NUDGE,
+                "claude",
+                baseline,
+                &timing(),
+            )
+            .expect_err("a human's existing collapsed draft must never earn Enter");
+            assert!(
+                error.to_string().contains("prompt not submitted"),
+                "{error}"
+            );
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert!(fake.called("agent", "send-keys").is_empty());
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_short_prompt_keeps_no_marker_success() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("The input box is off screen");
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "continue",
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
 
     #[test]
     fn deliver_prompt_to_lands_without_a_stuck_paste_and_never_needs_enter() {
@@ -10659,6 +11025,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             "w1:p1",
             prompt,
             "claude",
+            false,
             0,
             &timing(),
         )
@@ -10698,6 +11065,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             "w1:p1",
             CLAUDE_BRIEF_PROMPT,
             "claude",
+            false,
             0,
             &timing(),
         )
@@ -10729,6 +11097,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             "w1:p1",
             CLAUDE_BRIEF_PROMPT,
             "claude",
+            false,
             0,
             &timing(),
         )
@@ -10806,6 +11175,80 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     }
 
     #[test]
+    fn unreadable_submission_working_confirms_only_at_the_end_of_the_budget() {
+        for text in ["Working on the requested task", ""] {
+            let mut fake = ScriptedComposerFake {
+                composer_text: text.into(),
+                statuses: vec!["working"],
+                gets: 0,
+                enters: 0,
+            };
+            assert!(confirm_submitted(
+                &mut fake,
+                "demo-builder",
+                "w1:p1",
+                CLAUDE_BRIEF_PROMPT,
+                "claude",
+                false,
+                1,
+                &short_wait(),
+            )
+            .unwrap());
+            assert!(fake.gets > 1, "unknown must keep polling before confirming");
+            assert_eq!(fake.enters, 0);
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_working_then_idle_does_not_confirm() {
+        let mut fake = ScriptedComposerFake {
+            composer_text: "The input box is off screen".into(),
+            statuses: vec!["working", "idle"],
+            gets: 0,
+            enters: 0,
+        };
+        assert!(!confirm_submitted(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &short_wait(),
+        )
+        .unwrap());
+        assert!(fake.gets > 1);
+        assert_eq!(fake.enters, 0);
+    }
+
+    #[test]
+    fn unreadable_submission_nudge_working_unknown_never_gets_enter() {
+        for statuses in [vec!["working"], vec!["working", "idle"]] {
+            let stays_working = statuses.len() == 1;
+            let mut fake = ScriptedComposerFake {
+                composer_text: "The input box is off screen".into(),
+                statuses,
+                gets: 0,
+                enters: 0,
+            };
+            let result = nudge_stuck_composer(
+                &mut fake,
+                "demo-builder",
+                "w1:p1",
+                CLAUDE_BRIEF_PROMPT,
+                "claude",
+                false,
+                0,
+                &short_wait(),
+            );
+            assert_eq!(result.is_ok(), stays_working, "{result:?}");
+            assert!(fake.gets > 1);
+            assert_eq!(fake.enters, 0);
+        }
+    }
+
+    #[test]
     fn nudge_stuck_composer_fails_when_a_working_agent_never_clears_its_composer() {
         let mut fake = ScriptedComposerFake {
             composer_text: boxed_composer(CLAUDE_BRIEF_PROMPT, "claude", 60),
@@ -10819,6 +11262,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             "w1:p1",
             CLAUDE_BRIEF_PROMPT,
             "claude",
+            false,
             0,
             &short_wait(),
         )
@@ -10843,6 +11287,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             "w1:p1",
             CLAUDE_BRIEF_PROMPT,
             "claude",
+            false,
             0,
             &short_wait(),
         )
@@ -10866,6 +11311,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             "w1:p1",
             CLAUDE_BRIEF_PROMPT,
             "claude",
+            false,
             0,
             &short_wait(),
         )
@@ -10944,7 +11390,10 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     fn prompt_still_in_composer_requires_the_marker_after_the_prompt() {
         let prompt = "Read `brief.md` and execute it.";
         let in_composer = format!("some earlier output\n\n› {prompt}");
-        assert!(prompt_still_in_composer(&in_composer, prompt, "codex"));
+        assert_eq!(
+            prompt_still_in_composer(&in_composer, prompt, "codex", false),
+            ComposerState::HoldsPrompt
+        );
     }
 
     #[test]
@@ -10960,15 +11409,21 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         // The brief sits above the pane's last marker, in scrollback; the
         // composer itself has moved on to unrelated ghost text.
         let scrolled_past = format!("› {prompt}\n\nTask completed.\n\n› some ghost suggestion");
-        assert!(!prompt_still_in_composer(&scrolled_past, prompt, "codex"));
+        assert_eq!(
+            prompt_still_in_composer(&scrolled_past, prompt, "codex", false),
+            ComposerState::Clear
+        );
     }
 
     #[test]
-    fn prompt_still_in_composer_is_false_with_no_marker_at_all() {
+    fn prompt_still_in_composer_is_unknown_with_no_marker_at_all() {
         let prompt = "Read `brief.md` and execute it.";
         // No `›` anywhere: an unrecognisable screen is never "still
         // unsubmitted" — `deliver_prompt` must not press Enter into it.
-        assert!(!prompt_still_in_composer(prompt, prompt, "codex"));
+        assert_eq!(
+            prompt_still_in_composer(prompt, prompt, "codex", false),
+            ComposerState::Unknown
+        );
     }
 
     #[test]
@@ -10980,7 +11435,10 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         // view; only the tail (still ending in a real file path) remains.
         let tail = distinctive_tail(prompt);
         let wrapped = format!("› …{tail}");
-        assert!(prompt_still_in_composer(&wrapped, prompt, "codex"));
+        assert_eq!(
+            prompt_still_in_composer(&wrapped, prompt, "codex", false),
+            ComposerState::HoldsPrompt
+        );
     }
 
     /// Fixed-width character wrap, oblivious to word boundaries — a
@@ -11022,8 +11480,9 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
                        000000/result.md` and then write `done`, `blocked`, or `failed` to \
                        `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/status`.";
         let boxed = boxed_composer(prompt, "claude", 30);
-        assert!(
-            prompt_still_in_composer(&boxed, prompt, "claude"),
+        assert_eq!(
+            prompt_still_in_composer(&boxed, prompt, "claude", false),
+            ComposerState::HoldsPrompt,
             "the brief is still sitting in claude's own bordered, wrapped \
              composer; the box's own border characters and the wrap's line \
              breaks must not defeat the match:\n{boxed}"

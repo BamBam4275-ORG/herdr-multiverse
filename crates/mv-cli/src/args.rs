@@ -792,6 +792,7 @@ fn activity() -> Command {
         .subcommand(
             Command::new("show")
                 .about("Print one message in full, read-only")
+                .arg(json())
                 .arg(positional("seq", true, "Message sequence or Project#SEQ")),
         )
         .subcommand(
@@ -809,6 +810,7 @@ fn activity() -> Command {
         .subcommand(
             Command::new("inbox")
                 .about("Read the activity inbox")
+                .arg(json())
                 .arg(
                     flag("peek", "Read without advancing the cursor")
                         .conflicts_with("replay-since")
