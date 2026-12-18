@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import process_inspection
 import run_all
 from fake_herdr import argv_matches
 from run_scenario import run_scenario
@@ -182,6 +183,83 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn('regression | rust | 0 | ["check"] | FAIL', output.getvalue())
         self.assertIn('rust: 0/1 passed', output.getvalue())
+
+    def test_run_scenario_skips_without_running_steps(self):
+        self.cli("raise SystemExit('should not run')\n")
+        self.scenario['requires'] = ['process-inspection']
+        with process_inspection.override(False):
+            result = self.replay()
+        self.assertTrue(result.skipped)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.steps, [])
+        self.assertEqual(result.failures, [])
+
+    def test_process_inspection_skip_is_never_pass_and_counts_separately(self):
+        self.cli("print('recorded')\n")
+        self.scenario['id'] = 'needs-ps'
+        self.scenario['requires'] = ['process-inspection']
+        (self.root / 'needs-ps.json').write_text(json.dumps(self.scenario))
+        output = io.StringIO()
+        with process_inspection.override(False), \
+             patch.object(run_all, 'SCENARIOS_DIR', self.root), \
+             patch.object(run_all, 'build_rust_binary', return_value=str(self.binary)), \
+             contextlib.redirect_stdout(output):
+            status = run_all.main([])
+        text = output.getvalue()
+        self.assertEqual(status, 0)
+        self.assertIn('needs-ps [rust]: SKIP (process inspection unavailable)', text)
+        self.assertNotIn('needs-ps [rust]: PASS', text)
+        self.assertIn('rust: 0/1 passed, 1 skipped', text)
+
+    def test_process_inspection_unavailable_does_not_hide_a_failure(self):
+        self.cli("print('drift')\n")
+        failing = copy.deepcopy(self.scenario)
+        failing['id'] = 'drift'
+        needing = copy.deepcopy(self.scenario)
+        needing['id'] = 'needs-ps'
+        needing['requires'] = ['process-inspection']
+        (self.root / 'drift.json').write_text(json.dumps(failing))
+        (self.root / 'needs-ps.json').write_text(json.dumps(needing))
+        output = io.StringIO()
+        with process_inspection.override(False), \
+             patch.object(run_all, 'SCENARIOS_DIR', self.root), \
+             patch.object(run_all, 'build_rust_binary', return_value=str(self.binary)), \
+             contextlib.redirect_stdout(output):
+            status = run_all.main([])
+        text = output.getvalue()
+        self.assertEqual(status, 1)
+        self.assertIn('drift [rust]: FAIL', text)
+        self.assertIn('needs-ps [rust]: SKIP (process inspection unavailable)', text)
+        self.assertIn('rust: 0/2 passed, 1 skipped', text)
+
+    def test_process_inspection_available_runs_required_scenarios(self):
+        self.cli("print('recorded')\n")
+        self.scenario['id'] = 'needs-ps'
+        self.scenario['requires'] = ['process-inspection']
+        (self.root / 'needs-ps.json').write_text(json.dumps(self.scenario))
+        output = io.StringIO()
+        with process_inspection.override(True), \
+             patch.object(run_all, 'SCENARIOS_DIR', self.root), \
+             patch.object(run_all, 'build_rust_binary', return_value=str(self.binary)), \
+             contextlib.redirect_stdout(output):
+            status = run_all.main([])
+        text = output.getvalue()
+        self.assertEqual(status, 0)
+        self.assertIn('needs-ps [rust]: PASS', text)
+        self.assertNotIn('SKIP (process inspection unavailable)', text)
+        self.assertIn('rust: 1/1 passed', text)
+        self.assertNotIn('skipped', text)
+
+    def test_summary_without_skips_stays_impl_passed_over_total(self):
+        self.assertEqual(run_all.format_impl_summary('rust', 188, 0, 0), 'rust: 188/188 passed')
+        self.assertEqual(
+            run_all.format_impl_summary('rust', 188, 0, 5),
+            'rust: 183/188 passed, 5 skipped',
+        )
+        self.assertEqual(
+            run_all.format_impl_summary('rust', 188, 2, 5),
+            'rust: 181/188 passed, 5 skipped',
+        )
 
     def test_relative_binary_override_is_resolved_before_changing_cwd(self):
         self.cli("print('recorded')\n")

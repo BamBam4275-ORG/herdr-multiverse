@@ -39,7 +39,7 @@ use mv_engine::fleet_start::{
     find_orchestrator_agent, nexus_agent_name, nexus_legacy_agent_name, FleetState, LiveAgent,
 };
 use mv_engine::mv_herdr::argv;
-use mv_engine::mv_herdr::envelope::{AgentState, CommandResult};
+use mv_engine::mv_herdr::envelope::CommandResult;
 use mv_engine::nexus_seed::{self, DispatchableRole, SeedContext, SeedRole};
 use mv_engine::runner::{Herdr, ProcessHerdr, Timing};
 use mv_engine::selector;
@@ -1255,31 +1255,8 @@ fn create_hub_home(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether a pane sidebar title carries this Nexus agent name: either the
-/// name alone, or the `{name} · …` form [`orchestrator_pane_label`] writes
-/// before the seat is launched.
-fn pane_label_carries_nexus(label: &str, agent_name: &str) -> bool {
-    !agent_name.is_empty()
-        && (label == agent_name || label.starts_with(&format!("{agent_name} · ")))
-}
-
-/// The live Nexus pane to re-point after a seed rewrite: the named roster
-/// entry first, then a pane in this project's workspace whose title already
-/// carries the Nexus agent name.
-///
-/// A first seed blocked on a folder-trust dialog never reaches
-/// `agent rename`, so [`find_orchestrator_agent`] misses the session even
-/// though `pane rename` already labelled the root pane (card
-/// `20261108-b-e3ca35`). The fallback names that occupant so later
-/// `agent read`/`agent prompt` can address it; a nameless agent cannot be
-/// prompted. Does not replace the `orchestrator_dead` check, which still
-/// uses the roster alone so a labelled-but-unnamed pane still refreshes a
-/// current seed that was never delivered.
-///
-/// `pub(crate)`: `commands::lifecycle`'s `deliver_wrap_prompt` shares this
-/// same two-step lookup (card `20261116-b-457efa`) so `down` finds a Nexus
-/// whose first seed never reached `agent rename` either, instead of
-/// reporting its pane as not found.
+/// Reuse the shared named/claim/label lookup for reseeding and lifecycle
+/// prompts, including a labelled pane that has no listed agent.
 pub(crate) fn find_reseed_target<H: Herdr>(
     herdr: &mut H,
     fleet: &FleetState,
@@ -1288,74 +1265,21 @@ pub(crate) fn find_reseed_target<H: Herdr>(
     seat: &str,
     short: &str,
 ) -> Option<(String, LiveAgent)> {
-    if let Some(found) = find_orchestrator_agent(fleet, project_name, project_root, seat, short) {
-        return Some(found);
+    match mv_engine::fleet_start::find_nexus_target(
+        herdr,
+        fleet,
+        project_name,
+        project_root,
+        seat,
+        short,
+        false,
+    ) {
+        Ok(target) => target.map(|target| (target.agent_name, target.live)),
+        Err(count) => {
+            eprintln!("{project_name}: skipped (no Nexus: {count} unnamed candidates)");
+            None
+        }
     }
-    find_labelled_nexus_pane(herdr, fleet, project_name, project_root, seat, short)
-}
-
-fn find_labelled_nexus_pane<H: Herdr>(
-    herdr: &mut H,
-    fleet: &FleetState,
-    project_name: &str,
-    project_root: &Path,
-    seat: &str,
-    short: &str,
-) -> Option<(String, LiveAgent)> {
-    let current = nexus_agent_name(project_name, seat, short).ok()?;
-    let legacy = nexus_legacy_agent_name(project_name, seat, short).ok();
-    let workspace_id = fleet.workspace_id(project_name, project_root)?;
-    let listed = match herdr.call(&argv::pane_list(Some(&workspace_id)), HERDR_TIMEOUT) {
-        Ok(result) if result.ok() => result,
-        _ => return None,
-    };
-    let panes = listed
-        .payload
-        .as_ref()
-        .and_then(|payload| payload.get("result"))
-        .and_then(|result| result.get("panes"))
-        .and_then(|panes| panes.as_array())?;
-    let pane = panes.iter().find(|pane| {
-        pane.get("workspace_id").and_then(|value| value.as_str()) == Some(workspace_id.as_str())
-            && pane
-                .get("label")
-                .and_then(|value| value.as_str())
-                .is_some_and(|label| {
-                    pane_label_carries_nexus(label, &current)
-                        || legacy
-                            .as_deref()
-                            .is_some_and(|legacy| pane_label_carries_nexus(label, legacy))
-                })
-    })?;
-    let pane_id = pane
-        .get("pane_id")
-        .and_then(|value| value.as_str())?
-        .to_owned();
-    let label = pane.get("label").and_then(|value| value.as_str())?;
-    let agent_name = if pane_label_carries_nexus(label, &current) {
-        current
-    } else {
-        legacy.filter(|legacy| pane_label_carries_nexus(label, legacy))?
-    };
-    // Best-effort: a nameless occupant cannot be prompted or polled.
-    let _ = herdr.call(&argv::agent_rename(&pane_id, &agent_name), HERDR_TIMEOUT);
-    let state = pane
-        .get("agent_status")
-        .and_then(|value| value.as_str())
-        .and_then(|status| status.parse().ok())
-        .unwrap_or(AgentState::Idle);
-    let state_change_seq = pane
-        .get("state_change_seq")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    Some((
-        agent_name,
-        LiveAgent {
-            pane_id,
-            state,
-            state_change_seq,
-        },
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4268,22 +4192,19 @@ mod tests {
             ),
             (
                 "pane list",
-                ok(
-                    json!({"result": {"panes": [{"workspace_id": "w1", "pane_id": pane, "foreground_cwd": sandbox}]}}),
-                ),
+                ok(json!({"result": {"panes": [{
+                    "workspace_id": "w1", "pane_id": pane, "foreground_cwd": sandbox,
+                    "label": "sandbox-nexu-ne · claude-interactive"
+                }]}})),
             ),
-            ("agent list", ok(json!({"result": {"agents": []}}))),
+            (
+                "agent list",
+                ok(json!({"result": {"agents": [{
+                    "pane_id": pane, "cwd": sandbox, "agent_status": "idle", "state_change_seq": 0
+                }]}})),
+            ),
         ]);
         FleetState::fetch(&mut listings, true).unwrap()
-    }
-
-    fn labelled_nexus_pane_list(sandbox: &Path, pane: &str, label: &str) -> CommandResult {
-        ok(json!({"result": {"panes": [{
-            "workspace_id": "w1",
-            "pane_id": pane,
-            "foreground_cwd": sandbox,
-            "label": label,
-        }]}}))
     }
 
     #[test]
@@ -4295,12 +4216,7 @@ mod tests {
         let project = &config.projects["sandbox"];
         let seat = &config.accounts["nexus-seat"];
         let fleet = labelled_nexus_pane_fleet(&sandbox, "w1:p1");
-        let label = "sandbox-nexu-ne · claude-interactive ·  · nexus-seat · nexus sandbox";
         let mut herdr = Scripted::new(vec![
-            (
-                "pane list",
-                labelled_nexus_pane_list(&sandbox, "w1:p1", label),
-            ),
             ("agent rename", readable("")),
             ("pane rename", ok(json!({"result": {}}))),
             ("agent read", readable("ready\n❯ \n")),
@@ -4359,12 +4275,7 @@ mod tests {
         let project = &config.projects["sandbox"];
         let seat = &config.accounts["nexus-seat"];
         let fleet = labelled_nexus_pane_fleet(&sandbox, "w1:p1");
-        let label = "sandbox-nexu-ne · claude-interactive ·  · nexus-seat · nexus sandbox";
         let mut herdr = Scripted::new(vec![
-            (
-                "pane list",
-                labelled_nexus_pane_list(&sandbox, "w1:p1", label),
-            ),
             ("agent rename", readable("")),
             ("pane rename", ok(json!({"result": {}}))),
             ("agent read", readable("Do you trust this folder?")),

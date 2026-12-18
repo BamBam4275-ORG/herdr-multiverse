@@ -5,6 +5,14 @@ Commands a first-run user actually runs, plus the words `board`,
 of this command list is printed at the end of `multiverse onboard`
 (`crates/mv-cli/src/commands/onboard.rs`, `CHEAT_SHEET`).
 
+For project-specific worker variables, set `[projects.<name>] lane_env_file`
+to an absolute private file (`chmod 600`) containing `KEY=VALUE` lines.
+Values allow only letters, digits, and `_./:@%+,=-`, including empty values.
+`multiverse check` shows the path and key count. Dispatch validates the file
+before creating a lane and sources it at startup; values stay out of previews
+and dispatch records. See [project keys](configuration.md) for reserved keys
+and limits.
+
 ## Commands
 
 | Command | What it shows or does | Run it when |
@@ -23,7 +31,7 @@ of this command list is printed at the end of `multiverse onboard`
 | `multiverse backlog retitle <id> <title...>` | Changes an open or asked card's title and records the old title as an annotation (`retitled from: <old>`) | A card's title is stale (for example an open `FOR ...:` card whose decision is already settled) |
 | `multiverse activity inbox` | Unread messages between projects | The MAIL card shows unread messages |
 | `multiverse check [--verbose]` | Read-only readiness report; exit 0 ready, 3 needs config | After any config edit, and when something will not dispatch |
-| `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
+| `multiverse down [P ...]` / `multiverse up [P ...]` | Subset `down` halts only the named projects, wraps their Nexus sessions and closes their workspaces; `up P` clears only P’s down halt after bring-up. Bare `down` or naming every project halts the fleet; bare `up` also clears all project down halts. Operator halt reasons survive `up` | Before leaving the fleet idle, and when coming back |
 | `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), writes `<state_dir>/lifecycle/upgrade-resume.json`, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
 | `multiverse timer install/status/refresh/uninstall` | Host clock for `sweep --tick` after a quota park. `install --status-interval-seconds N` (10–3600) adds a second unit running `status --write --trigger timer --interval-seconds N` every N seconds; without it, `install` writes only the tick. `status` reports both units and the snapshot's last write before `backup tick: needed` or `not needed`, and flags a stale LWCR. `refresh` re-bootstraps installed agents after an upgrade/relink (macOS LWCR) then kickstarts without `-k`. `uninstall` removes both, never an unmarked file. Dispatch refuses a `quota-pending`/`quota-wrapped` project until a backup seat or the reset; `--force` overrides | After a weekly-quota park, so a parked fleet still wakes, or to keep `status.json` fresh |
 | `multiverse status --json` / `--write` | `--json` prints one line of schema v1 fleet status JSON without writing; `--write` atomically writes the same document to `$HERDR_PLUGIN_STATE_DIR/status/status.json` (mode `0600`). Combine both to write and print identical bytes. Plain `status` prints a short text view of each project's seat, queue, and Critic review mode from config and routing logs only | Feeding status widgets or scripts without scraping text tables |
@@ -133,6 +141,24 @@ A `check --verbose` line `multiverse worktree pile check unavailable`
 before the first `start` means that home directory does not exist yet.
 `multiverse start` creates it.
 
+## Sweep tick recovery
+
+`sweep --tick` finds a named Nexus first, then checks the project's
+`.multiverse/nexus.claim` and Nexus pane labels for an unnamed agent in
+its own labelled workspace. The agent's cwd must resolve to the project
+root, including for the hub home. Worker lanes and other projects' panes
+are excluded. Multiple candidates produce
+`skipped (no Nexus: N unnamed candidates)`.
+
+A recovered agent gets its current Nexus name again. The tick outcome adds
+` (renamed)`, or ` (would rename)` with `--dry-run`, which renames nothing.
+If the rename fails, the command reports the failure and uses the pane id;
+the tick outcome adds ` (rename failed)`. A labelled pane with no listed
+agent is still a valid target, with no rename note; a failed rename is
+addressed by pane id.
+Named Nexus outcomes are unchanged. Activity nudges, grant notices,
+reseeding, and lifecycle prompts use the same lookup.
+
 ## `check` wording
 
 Printed by `crates/mv-cli/src/commands/check.rs` `run`:
@@ -200,7 +226,7 @@ classified in memory and immediately discarded, never emitted.
 |---|---|
 | `schema_version`, `kind` | `1` and `multiverse.status`. A consumer refuses a version it does not know and ignores unknown fields |
 | `producer.herdr_ok` | Whether `herdr agent list` answered. When `false`, every Herdr-derived field (`fleet.workers`/`working`/`unrecognized`, `seats[].open`, `projects[].nexus.*`, `projects[].lanes.*`, `blocked`) is `null`, never `0` or `[]` |
-| `fleet.halt` | `halted`, `kind` (`fleet_down` for `down`/`upgrade-prep`, `manual`, `unreadable`, which fails closed as halted), the reason (redacted and cut to 120 characters), and `since` |
+| `fleet.halt` | `halted`, `kind` (`fleet_down` for `down`/`upgrade-prep`, `manual`, `unreadable`, which fails closed as halted), the reason (redacted and cut to 120 characters), and `since`; when projects are halted, `projects[]` adds each `name` and the same halt fields. Omitted when empty |
 | `fleet.heavy_slots` | `pools[]` per configured pool (`local`; `remote` only with `[heavy] build_host`): `capacity`, `held`, `orphaned` (slot held by a process that outlived its `heavy run`), `external` (the `[heavy] host_lock` held outside the queue), `holders[]`, `waiting[]` in FIFO order. No `heavy/` dir reads as idle; an unreadable heavy store is `null`, never `held: 0`; Herdr unreachable does not null it |
 | `fleet.grants` | `reserved` (remaining lanes over active grants) and `entries[]` (unfinished grants in ID order, `state`: `active` or `expired` awaiting sweep). Read lock-free from `<state>/grant-state.json` without creating `dispatch.lock`: absent is `{"reserved": 0, "entries": []}`, unreadable is `null` (never zero), and Herdr unreachable does not null it. Never emits `reason`, `operator`, or notice state |
 | `seats[].usage` | The stored gauge (`<state>/gauge-state.json`) for the seat's pool only, or `null`. The document itself never makes a live vendor read; `--json` alone reads only the store, while `--write` refreshes configured providers into it before reading (`source` is `builtin:<vendor>` or `provider:file`/`provider:command`/`provider:http-json` for a configured `[accounts.<name>.usage]` table; `last_error` is the provider's last fixed error kind — `timeout`, `http_status`, `parse`, `auth_missing`, `spawn` — or `null`). `window` comes from the window length (`5h`, `weekly`); `stale` follows `accounts`' rule |
@@ -304,3 +330,11 @@ prints literal `**Nexus**` markdown
 ## Registered remote suite
 
 When a Codex brief provides an exact absolute `multiverse --config … heavy suite` command, run it unchanged. No arguments or outer `heavy run` wrapper. A missing or stale rule means the suite is owed. Operators re-run the installer after every plugin upgrade. Outside lanes, operators preview with `multiverse --config /absolute/fleet/config.toml heavy suite-rule` and install with `--install --yes` after reviewing [the script isolation contract](configuration.md#registered-remote-suites-for-codex-lanes).
+
+Subset `down` stores project markers in `<state_dir>/halt.projects/` with the
+`fleet down: ` reason prefix. A halted project's dispatch (including
+`--into`, `--force`, queued launches and Council) exits 3; `sweep --tick`
+skips its Nexus ticks and quota resumes. Use `up P` to resume it. Other
+projects and read commands remain available. `halt status`, `status` and
+the board show project halts. `down --dry-run` prints `would halt project: P`
+and writes nothing. See [project halts](configuration.md#project-halts).

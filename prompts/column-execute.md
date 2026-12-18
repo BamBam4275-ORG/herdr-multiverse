@@ -22,9 +22,9 @@ instead of reaching for it.
 You are working the **Execute** stage.
 
 If this stage needs a temporary Docker workload, follow the granted `docker`
-skill: use the task-derived `mvt-<project>-<task6>-<purpose>` name, the
-`multiverse.owner` and `multiverse.temp` labels, `--rm`, and cleanup by the
-owner label before completion.
+skill: use `<project>-<purpose>-temp-<task6>`, `multiverse.owner=<project>`, `multiverse.task`,
+`multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and cleanup by
+BOTH owner and task labels before completion.
 
 ## This stage writes — inside a declared scope, and nowhere else
 

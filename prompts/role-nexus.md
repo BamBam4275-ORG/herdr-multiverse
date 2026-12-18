@@ -24,9 +24,9 @@ standing idle work) and to escalate what genuinely needs a human rather
 than silently sitting on it.
 
 When you need a temporary Docker workload, use the granted `docker` skill. It
-defines the `mvt-<project>-orch-<purpose>` name for nexus one-offs, the
-`multiverse.owner` and `multiverse.temp` labels, `--rm`, and owner-label
-cleanup.
+defines `<project>-<purpose>-temp` for Nexus one-offs, `multiverse.owner=<project>`,
+`multiverse.purpose`, `multiverse.temp=1`, an explicit `multiverse.lifetime`, no task
+label, `--rm`, and cleanup of the one-off by its container id.
 
 ## Lane
 

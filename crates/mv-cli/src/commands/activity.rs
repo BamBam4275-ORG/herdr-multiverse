@@ -10,8 +10,8 @@
 //! `nudge` (card `20261102-b-3b6243`) types `NUDGE_PROMPT` into each
 //! permitted recipient's live orchestrator pane and confirms it landed,
 //! the same way `commands::start`'s `--reseed` re-points one: both go
-//! through `mv_engine::fleet_start::FleetState::orchestrator_agent` to
-//! find the pane by name. Before typing, it `agent read`s and runs
+//! through `mv_engine::fleet_start::find_nexus_target` to find a named
+//! Nexus or safely recover its unnamed claim/label occupant. Before typing, it `agent read`s and runs
 //! `dialog_or_menu_reason` (`cli.py:13734-13818`): a parked dialog is
 //! never sent keystrokes; an already-working agent is prompted once and
 //! reported unverifiable.
@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
 use mv_core::redact::{redact, redact_text};
-use mv_engine::fleet_start::{find_orchestrator_agent, FleetState};
+use mv_engine::fleet_start::{find_nexus_target, FleetState};
 use mv_engine::mv_herdr::argv;
 use mv_engine::runner::{
     deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, RunnerError, Timing,
@@ -383,13 +383,15 @@ fn nudge(args: &ArgMatches) -> Result<(), Failure> {
         let nexus = config.nexus_account(&name);
         let seat = nexus.map(|account| account.short.as_str()).unwrap_or("");
         let kind = nexus.map(|account| account.kind.as_str()).unwrap_or("");
-        match find_orchestrator_agent(&fleet, &name, &root, seat, short) {
-            None => {
+        match find_nexus_target(&mut herdr, &fleet, &name, &root, seat, short, false) {
+            Ok(None) => {
                 let expected = mv_engine::fleet_start::nexus_agent_name(&name, seat, short)
                     .unwrap_or_else(|_| format!("{name}-nexu"));
                 unreached.push((name, format!("no live {expected} pane found")));
             }
-            Some((agent_name, live)) => {
+            Err(count) => unreached.push((name, format!("no Nexus: {count} unnamed candidates"))),
+            Ok(Some(target)) => {
+                let (agent_name, live) = (target.agent_name, target.live);
                 nudge_one(
                     &mut herdr,
                     &name,

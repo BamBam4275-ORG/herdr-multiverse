@@ -941,6 +941,9 @@ impl RealEngine {
             )));
         };
         let project_name = project_name.to_string();
+        if let Some(reason) = mv_state::halt::project_halt_refusal(&config_dir, &project_name) {
+            return Err(EngineError::NeedsConfig(reason));
+        }
 
         let project = &config.projects[&project_name];
         let chain_names = project.chains.get(&Role::Council).cloned().ok_or_else(|| {
@@ -1229,6 +1232,11 @@ impl Engine for RealEngine {
             &timing,
             timeout,
             |council| {
+                if let Some(reason) = mv_state::halt::project_halt_refusal(config_dir, project_name)
+                {
+                    return Err(EngineError::NeedsConfig(reason));
+                }
+
                 let active: Vec<String> = council
                     .councillors
                     .iter()
@@ -1280,6 +1288,9 @@ impl Engine for RealEngine {
             },
         )?;
 
+        if let Some(reason) = mv_state::halt::project_halt_refusal(config_dir, project_name) {
+            return Err(EngineError::NeedsConfig(reason));
+        }
         let answered = seated.answered().count();
         let vendors = seated
             .answered()

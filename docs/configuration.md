@@ -280,7 +280,8 @@ intended fleet-wide schema:
 - `[projects.<name>]` with `path`, `[projects.<name>.chains]` (ordered
   account lists per role), and optional `short` (2–4 char slug matching
   `^[a-z][a-z0-9_-]{1,3}$`, unique across projects), `lane_setup` (shell
-  command run when preparing a worktree), `min_slots`, `max_slots`,
+  command run when preparing a worktree), `lane_env_file` (absolute path to
+  a private worker environment file; details below), `min_slots`, `max_slots`,
   `autostart`, and `previous_names` (list of historical project names written
   by `multiverse projects rename` so append-only logs stay untouched and
   readers attach pre-rename activity/asks to `<name>` while old-name CLI
@@ -316,6 +317,30 @@ intended fleet-wide schema:
   a lane — see [Merge commit, fast-forward, and the merged-tip ref](#merge-commit-fast-forward-and-the-merged-tip-ref) —
   and the top level takes `[seats.<seat>]` tables; see
   [Single-seat projects](#single-seat-projects).
+  `lane_env_file = "/absolute/private/lane.env"` supplies extra environment
+  variables to dispatched worker lanes, including `--into`, seat waits, and
+  queued launches. The path must be absolute with no `..` components; config
+  loading checks the path without opening it. Before dispatch creates a
+  worktree, task files, or pane, it opens the file without following a final
+  symlink and checks that it is regular, owned by the current uid, and has
+  no group/world permissions (`chmod 600` or stricter). A failure exits 3,
+  naming the path, line number, and reason without printing any value.
+  The UTF-8 file may contain blank lines, comments starting with `#`, and up
+  to 64 `KEY=VALUE` entries within 64 KiB. Keys must match
+  `^[A-Z_][A-Z0-9_]*$`; values must match `^[A-Za-z0-9_./:@%+,=-]*$`, with
+  empty values allowed. Spaces, quotes, `$`, backticks, backslashes, tilde,
+  glob characters, and other shell punctuation are refused. `PATH`, `HOME`,
+  `SHELL`, `USER`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
+  `ANTIGRAVITY_HOME`, and keys beginning with `MULTIVERSE_`, `HERDR_`,
+  `DYLD_`, or `LD_` are reserved. The worker shell sources the file with
+  `set -a; . '<path>'; set +a` after changing directory and clearing
+  `MULTIVERSE_NEXUS_TOKEN`, before starting the agent. Keep the file private
+  and unchanged while a lane starts. Only its path enters launch commands,
+  previews, and task files; values are never copied into dispatch logs or
+  activity mail. `multiverse check` shows the path and validated key count,
+  or the validation error. This setting applies only to worker dispatches;
+  Nexus, Council, scratch, board, and heavy broker child environments keep
+  their existing behavior.
 - Optional `[review_policy]`, `[secrets_scan]`, `[activity.pairs]`, and
   `[mail.pairs]`. Like every other section, `[activity]` and `[mail]` warn
   on any key other than `pairs` and suggest the closest match (a typo'd
@@ -1403,6 +1428,40 @@ configured `[docker] context`. Any record missing `"context"` or naming a
 different context is treated as a miss, and `sweep` re-probes with
 `--context <name>`.
 
+### Container names and labels
+
+Fleet container names use `<project>-<purpose>-<prod|test|temp>[-id]`, in
+lowercase. The project is its configured name in lowercase and `id`, when
+present, is the task's six-hex suffix. Lane containers and Compose projects
+use `<project>-<purpose>-temp-<task6>`; Nexus one-offs use
+`<project>-<purpose>-temp` with no task label.
+
+Required labels are `multiverse.owner=<project>` (project only),
+`multiverse.purpose=<short lowercase words>`, and `multiverse.temp=1` for
+test/temp or `0` for prod. Test/temp workloads also require
+`multiverse.lifetime=<int><m|h|d>`, a positive duration covering the longest
+expected run, such as `30m`, `2h`, or `1d`. `multiverse.task=<full task id>` is
+optional and is set for dispatched lanes. Compose services set the same labels.
+
+Start test/temp containers with `--rm`. Whoever starts them removes them after
+success or failure. A lane's cleanup must filter on BOTH
+`label=multiverse.owner=<project>` and `label=multiverse.task=<full task id>`;
+owner alone matches every lane of the project. Nexus one-offs retain their
+container id for cleanup. Never clean up by image, name grep, or broad prune,
+and never touch production or another project's containers. Rename production
+containers only at their next planned deploy. Existing `mvt-*` containers count
+as temp until renamed.
+
+Docker reports accept both these labels and legacy
+`multiverse.owner=<project>/<task>` values. A project-only temp owner is a
+project-level workload, not an unowned or finished lane. Workers/stop warnings
+and sweep advisories report missing or malformed lifetimes, running containers
+`over lifetime`, and missing purpose labels, including Compose workloads and
+legacy `mvt-*` temp containers. Lifetime advice uses Docker's `CreatedAt`
+time as a conservative age because `docker ps` does not provide the last start
+time. No over-lifetime inference is made for stopped containers or unknown
+creation times. Reports never stop or remove containers.
+
 ## `[secrets_scan]`: the merge gate
 
 `multiverse worktrees <path> --merge <task>` refuses to merge a lane whose
@@ -1501,8 +1560,11 @@ things before it lands a lane:
   component or contains a control character, an unknown key in
   `[lane_setup]`, or a non-list value is a load error (exit code 3). For
   any other ignored file, the refusal names the path and shows the
-  `regenerable` entry that would declare it. This list applies only to
-  `--merge`; `--prune` still uses just the built-in list.
+  `regenerable` entry that would declare it. `--prune` uses the same list,
+  discards matching ignored output without rescuing it, and names it as
+  `skipped (regenerable) <path>` after removing a lane. Tracked changes,
+  unmerged work, live occupants and processes, and other ignored files
+  still prevent removal.
 
 ## Merge commit, fast-forward, and the merged-tip ref
 
@@ -2062,3 +2124,33 @@ The resolver (`mv_state::log::mail_dir`) and automatic migration
   minimal path to a working config.
 - [`docs/install.md`](install.md) for plugin config/state directories and
   the wrapper's refusal to guess a config path.
+
+## Project halts
+
+`multiverse down P [Q ...]` halts only the named projects when they are a
+strict subset of configured projects. It writes one JSON marker per project
+at `<state_dir>/halt.projects/<project>`, with the same `reason` and `since`
+fields, atomic replacement and `halt.lock` mutation lock as the fleet marker.
+Names use percent encoding for bytes other than ASCII letters, digits, `-`
+and `_`. The reason keeps the `fleet down: ` prefix. The fleet marker at
+`<state_dir>/halt` is a file and remains untouched by subset down.
+
+A project halt refuses dispatch, including `--into`, `--force`, queued
+launches and Council, with exit 3 and `project P is halted (<reason>, since
+<time>); run multiverse up P`. Sweep skips that project's Nexus ticks and
+quota resumes. Other projects keep running. An unreadable project record
+fails closed for that project. Status, board and other read commands remain
+available. `halt status` and the board list project halts; `status --json`
+adds a `projects` array under `fleet.halt`, with `name`, `halted`, `kind`,
+`reason` and `since` for each halted project. When no project is halted, the
+array is omitted and existing halt fields keep their previous values.
+
+`up P` clears only P's project marker after bring-up succeeds, and only if
+its reason starts with `fleet down: `. Bare `up` clears the fleet down halt
+and all project down halts, including records for dormant or removed
+projects. Operator reasons survive both forms. `halt off` still clears only
+the fleet marker. Bare `down`, or naming every configured project, keeps the
+fleet halt and its existing output. `down --dry-run` writes nothing and
+prints `would halt project: P` for each selected project in a subset.
+The `down --for-upgrade` alias keeps `upgrade-prep`'s existing fleet halt and
+resume-manifest behavior.

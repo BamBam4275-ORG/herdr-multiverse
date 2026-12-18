@@ -51,11 +51,17 @@ and PASS/FAIL. Dependent steps whose capture was not produced are explicitly
 run after earlier failures. Each scenario also has a PASS/FAIL summary that
 includes its final tree assertions, followed by implementation totals.
 A command may pass while its scenario fails a final tree assertion.
+Scenarios that declare `"requires": ["process-inspection"]` report
+`SKIP (process inspection unavailable)` when this process cannot run the
+system `ps` for its own pid; they are never reported as PASS, and the
+implementation total counts them separately (`rust: 183/188 passed, 5 skipped`).
+With no skips the total line stays `rust: N/N passed`. Lanes may see these
+skips; the Nexus full suite is authoritative.
 
-Exit 0 means all selected implementations and the unit tests pass; exit 1
+Exit 0 means every non-skipped scenario and the unit tests pass; exit 1
 means a recorded assertion or a unit test failed; exit 2 means setup/build
 failed. Rust failures always count. There is no expected-failure
-allowlist, skipped Rust side, or `continue-on-error` CI gate.
+allowlist or `continue-on-error` CI gate.
 
 `.github/workflows/conformance.yml` runs harness regression checks and the
 Rust replay on pushes to main, pull requests, and manual dispatch. Every
@@ -71,6 +77,7 @@ One JSON file per behavior under `scenarios/`. Shape:
 {
   "id": "scenario-name",
   "description": "why this scenario exists and what it pins down",
+  "requires": ["process-inspection"],  // optional: skip when system `ps` cannot inspect this pid
   "dirs": {                       // optional: extra directories (e.g. a fake CODEX_HOME)
     "codex-home": {               // mode is decimal (448 == 0o700); omit for default
       "mode": 448,

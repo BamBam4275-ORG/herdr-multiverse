@@ -512,6 +512,165 @@ pub fn format_halt_line(state: &HaltState) -> String {
     }
 }
 
+/// Project halts live beside the fleet marker, which must remain a file.
+/// Names are percent-encoded so even a configured name containing `/` or
+/// `..` remains a single filename. All mutations share the fleet halt lock.
+fn project_halt_path(state_dir: &Path, project: &str) -> PathBuf {
+    let mut name = String::new();
+    for byte in project.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    state_dir.join("halt.projects").join(name)
+}
+
+/// Read only this project's marker. Corrupt or inaccessible records fail
+/// closed for this project; no fleet or other project state is consulted.
+pub fn read_project_halt_state(state_dir: &Path, project: &str) -> HaltState {
+    let path = project_halt_path(state_dir, project);
+    let mut state = match std::fs::read_to_string(&path) {
+        Ok(text) => parse_halt_json(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return HaltState {
+                        halted: false,
+                        reason: None,
+                        at: None,
+                    };
+                }
+                _ => None, // A dangling link is an unreadable record, not absence.
+            }
+        }
+        Err(_) => None,
+    }
+    .unwrap_or_else(|| HaltState {
+        halted: true,
+        reason: Some("halt state is unreadable".into()),
+        at: None,
+    });
+    if state.at.is_none() {
+        let since = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .map(time::OffsetDateTime::from)
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        state.at = since
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok();
+    }
+    state
+}
+
+/// Atomically replace a project marker using the fleet marker's JSON bytes
+/// and mutation lock. This never reads or changes the fleet marker itself.
+pub fn write_project_halt_state(
+    state_dir: &Path,
+    project: &str,
+    state: &HaltState,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    let _lock = lock_halt(state_dir)?;
+    let path = project_halt_path(state_dir, project);
+    std::fs::create_dir_all(path.parent().expect("project halt directory"))?;
+    let body = format!(
+        "{{\"reason\": {}, \"since\": {}}}\n",
+        json_escape(state.reason.as_deref().unwrap_or("")),
+        json_escape(state.at.as_deref().unwrap_or(""))
+    );
+    mv_core::atomic::write_atomic(&path, body.as_bytes())
+}
+
+/// Clear a project halt only when the current, locked reason belongs to
+/// the caller. An operator's replacement reason always survives `up`.
+pub fn clear_project_halt_if_prefix(
+    state_dir: &Path,
+    project: &str,
+    prefix: &str,
+) -> std::io::Result<bool> {
+    if !state_dir.is_dir() {
+        return Ok(false);
+    }
+    let _lock = lock_halt(state_dir)?;
+    let state = read_project_halt_state(state_dir, project);
+    if !state
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with(prefix))
+    {
+        return Ok(false);
+    }
+    let path = project_halt_path(state_dir, project);
+    let removed = remove_if_present(&path)?;
+    if removed {
+        mv_core::atomic::fsync_dir(path.parent().expect("project halt directory"))?;
+    }
+    Ok(removed)
+}
+
+/// Enumerate project records without creating state or taking a lock.
+pub fn read_project_halt_states(
+    state_dir: &Path,
+) -> std::io::Result<std::collections::BTreeMap<String, HaltState>> {
+    let entries = match std::fs::read_dir(state_dir.join("halt.projects")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error),
+    };
+    let mut states = std::collections::BTreeMap::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // Atomic-write scratch files begin with a dot, never an encoded name.
+        if name.starts_with('.') {
+            continue;
+        }
+        let mut decoded = Vec::new();
+        let mut bytes = name.as_bytes().iter().copied();
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' {
+                let hex: String = bytes.by_ref().take(2).map(char::from).collect();
+                let value = u8::from_str_radix(&hex, 16)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                decoded.push(value);
+            } else {
+                decoded.push(byte);
+            }
+        }
+        let project = String::from_utf8(decoded)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let state = read_project_halt_state(state_dir, &project);
+        if state.halted {
+            states.insert(project, state);
+        }
+    }
+    Ok(states)
+}
+
+/// The named refusal shared by dispatch, queued launches and Council.
+pub fn project_halt_refusal(state_dir: &Path, project: &str) -> Option<String> {
+    let state = read_project_halt_state(state_dir, project);
+    state.halted.then(|| {
+        format!(
+            "project {project} is halted ({}, since {}); run multiverse up {project}",
+            state.reason.as_deref().unwrap_or("no reason given"),
+            state.at.as_deref().unwrap_or("unknown")
+        )
+    })
+}
+
+/// Render one project record for the halt status and board views.
+pub fn format_project_halt_line(project: &str, state: &HaltState) -> String {
+    format!(
+        "halted project {project}: {}",
+        state.reason.as_deref().unwrap_or("no reason given")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,6 +708,106 @@ mod tests {
 
     fn temp_dir(label: &str) -> TempDir {
         TempDir::new(label)
+    }
+
+    #[test]
+    fn project_halts_share_marker_bytes_but_never_touch_the_fleet() {
+        let dir = temp_dir("project-roundtrip");
+        let state = HaltState {
+            halted: true,
+            reason: Some("fleet down: café".into()),
+            at: Some("2026-12-01T00:00:00Z".into()),
+        };
+        write_halt_state(&dir, &state).unwrap();
+        let fleet_bytes = std::fs::read(halt_state_path(&dir)).unwrap();
+        for name in ["alpha", "../beta", "a/b", "a%b", "..", "日本語"] {
+            write_project_halt_state(&dir, name, &state).unwrap();
+            assert_eq!(
+                std::fs::read(project_halt_path(&dir, name)).unwrap(),
+                fleet_bytes
+            );
+            assert_eq!(read_project_halt_state(&dir, name).reason, state.reason);
+        }
+        assert_eq!(read_project_halt_states(&dir).unwrap().len(), 6);
+        assert!(clear_project_halt_if_prefix(&dir, "alpha", "fleet down: ").unwrap());
+        assert!(!read_project_halt_state(&dir, "alpha").halted);
+        assert!(read_project_halt_state(&dir, "a/b").halted);
+        assert_eq!(std::fs::read(halt_state_path(&dir)).unwrap(), fleet_bytes);
+    }
+
+    #[test]
+    fn project_reads_create_nothing_and_corrupt_records_fail_closed_locally() {
+        let dir = temp_dir("project-unreadable");
+        assert!(!read_project_halt_state(&dir, "alpha").halted);
+        assert!(read_project_halt_states(&dir).unwrap().is_empty());
+        assert!(!dir.join("halt.lock").exists());
+        assert!(!dir.join("halt.projects").exists());
+        std::fs::create_dir_all(dir.join("halt.projects")).unwrap();
+        std::fs::write(project_halt_path(&dir, "alpha"), "broken").unwrap();
+        assert!(project_halt_refusal(&dir, "alpha")
+            .unwrap()
+            .contains("project alpha is halted (halt state is unreadable"));
+        assert!(!read_project_halt_state(&dir, "beta").halted);
+        assert!(!read_halt_state(&dir).halted);
+        assert!(!clear_project_halt_if_prefix(&dir, "alpha", "fleet down: ").unwrap());
+    }
+
+    #[test]
+    fn project_mutations_wait_for_the_shared_halt_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = temp_dir("project-lock");
+        for clear in [false, true] {
+            let state = HaltState {
+                halted: true,
+                reason: Some("fleet down: maintenance".into()),
+                at: None,
+            };
+            if clear {
+                write_project_halt_state(&dir, "alpha", &state).unwrap();
+            }
+            let lock = lock_halt(&dir).unwrap();
+            let (sender, receiver) = mpsc::channel();
+            let state_dir = dir.as_ref().to_path_buf();
+            let writer = std::thread::spawn(move || {
+                let result = if clear {
+                    clear_project_halt_if_prefix(&state_dir, "alpha", "fleet down: ").map(|_| ())
+                } else {
+                    write_project_halt_state(&state_dir, "alpha", &state)
+                };
+                sender.send(result).unwrap();
+            });
+            crate::worktrees::test_support::wait_for_open_descriptors(&halt_lock_path(&dir), 2);
+            let premature = receiver.recv_timeout(Duration::from_millis(50));
+            let halted_while_locked = read_project_halt_state(&dir, "alpha").halted;
+            drop(lock);
+            let completed = receiver.recv_timeout(Duration::from_secs(10));
+            writer.join().unwrap();
+            assert!(premature.is_err(), "project mutation skipped the halt lock");
+            completed.unwrap().unwrap();
+            assert_eq!(halted_while_locked, clear);
+            assert_eq!(read_project_halt_state(&dir, "alpha").halted, !clear);
+        }
+    }
+
+    #[test]
+    fn project_clear_preserves_operator_reasons() {
+        let dir = temp_dir("project-operator");
+        write_project_halt_state(
+            &dir,
+            "alpha",
+            &HaltState {
+                halted: true,
+                reason: Some("operator pause".into()),
+                at: None,
+            },
+        )
+        .unwrap();
+        assert!(!clear_project_halt_if_prefix(&dir, "alpha", "fleet down: ").unwrap());
+        assert_eq!(
+            read_project_halt_state(&dir, "alpha").reason.as_deref(),
+            Some("operator pause")
+        );
     }
 
     #[test]

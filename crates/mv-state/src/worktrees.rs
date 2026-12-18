@@ -956,7 +956,7 @@ fn utf8_path(path: &Path) -> Result<&str> {
 /// without them counting as unrescued work — build output and caches a
 /// fresh checkout (or the project's `lane_setup`) recreates. A project
 /// adds its own entries with `[lane_setup] regenerable` in its
-/// `.multiverse/roster.toml`, which only [`Worktrees::merge`] reads
+/// `.multiverse/roster.toml`, which merge and prune both read
 /// ([`regenerable_ignored`]).
 fn disposable_ignored(path: &str) -> bool {
     let components: Vec<&str> = path.split('/').collect();
@@ -1212,6 +1212,8 @@ pub enum PruneOutcome {
         branch_refusal: Option<String>,
         retained_state: Option<PathBuf>,
         rescued: Vec<PathBuf>,
+        /// Project-declared ignored output discarded without rescue.
+        skipped_regenerable: Vec<PathBuf>,
         /// Bytes this lane's own cargo build-dir actually freed. `None`
         /// under the same conditions as `WouldRemove`'s own field.
         build_dir_freed: Option<u64>,
@@ -1227,6 +1229,8 @@ pub enum PruneOutcome {
         tip: String,
         retained_state: Option<PathBuf>,
         rescued: Vec<PathBuf>,
+        /// Project-declared ignored output discarded without rescue.
+        skipped_regenerable: Vec<PathBuf>,
         build_dir_freed: Option<u64>,
         build_dir_kept: Option<String>,
         build_dir: Option<PathBuf>,
@@ -3110,8 +3114,14 @@ impl Worktrees {
         Ok(last)
     }
 
-    fn clean(&self, lane: &Lane, allow_state_commits: bool, allow_ignored: bool) -> Result<()> {
-        self.clean_lane(lane, allow_state_commits, allow_ignored, false)
+    fn clean(
+        &self,
+        lane: &Lane,
+        allow_state_commits: bool,
+        allow_ignored: bool,
+        regenerable: &[String],
+    ) -> Result<()> {
+        self.clean_lane(lane, allow_state_commits, allow_ignored, false, regenerable)
     }
 
     /// [`Self::clean`], or with `branchless` the same bar for a lane whose
@@ -3124,6 +3134,7 @@ impl Worktrees {
         allow_state_commits: bool,
         allow_ignored: bool,
         branchless: bool,
+        regenerable: &[String],
     ) -> Result<()> {
         self.registered(lane)?;
         // Card `20261130-b-6666c6`: without its own `.git` file every
@@ -3175,7 +3186,7 @@ impl Worktrees {
             None,
         )?;
         for path in ignored.split('\0').filter(|p| !p.is_empty()) {
-            if !allow_ignored && !disposable_ignored(path) {
+            if !allow_ignored && !regenerable_ignored(path, regenerable) {
                 return Err(WorktreeError::Refused(format!(
                     "unrescued ignored file: {path}"
                 )));
@@ -3463,8 +3474,9 @@ impl Worktrees {
         observer: &mut impl LaneObserver,
         force: bool,
         dry_run: bool,
+        regenerable: &[String],
     ) -> Result<Vec<PruneOutcome>> {
-        self.prune_with_ignored(observer, force, dry_run, false, true)
+        self.prune_with_ignored(observer, force, dry_run, false, true, regenerable)
     }
 
     /// Explicit confirmation permits discarding ignored data. It never bypasses
@@ -3485,6 +3497,7 @@ impl Worktrees {
         dry_run: bool,
         allow_ignored: bool,
         free_caches: bool,
+        regenerable: &[String],
     ) -> Result<Vec<PruneOutcome>> {
         // The one switch every cache free below reads: a real removal
         // never implies permission to delete a build cache on its own.
@@ -3577,7 +3590,7 @@ impl Worktrees {
                 )?;
                 if self.registered(&lane).is_ok() && !self.owner_branch_exists(&lane.branch)? {
                     branchless = true;
-                    self.clean_lane(&lane, true, allow_ignored, true)?;
+                    self.clean_lane(&lane, true, allow_ignored, true, regenerable)?;
                     check_copy(
                         &lane.path.join(".multiverse"),
                         &self.project.join(".multiverse"),
@@ -3600,7 +3613,7 @@ impl Worktrees {
                         "branch is not merged into HEAD and has no archive authority".into(),
                     ));
                 }
-                self.clean(&lane, archiving, allow_ignored)?;
+                self.clean(&lane, archiving, allow_ignored, regenerable)?;
                 check_copy(
                     &lane.path.join(".multiverse"),
                     &self.project.join(".multiverse"),
@@ -3669,6 +3682,11 @@ impl Worktrees {
                     // write in the swap race, and is never itself surfaced
                     // as "rescued" — Python's own CLI reports only its
                     // single `rescue()` call the same way.
+                    let skipped_regenerable = lane_ignored_files(&lane.path, &[])
+                        .into_iter()
+                        .filter(|path| regenerable_ignored(path, regenerable))
+                        .map(PathBuf::from)
+                        .collect();
                     let mut report = self.rescue_state(&lane.path.join(".multiverse"))?;
                     report.copied.sort();
                     let build_dir = build_scope.as_ref().map(|(root, main_dir)| {
@@ -3678,10 +3696,15 @@ impl Worktrees {
                         )
                     });
                     let retained_state =
-                        self.remove_lane(&lane, archiving, allow_ignored, branchless)?;
-                    Ok((report.copied, build_dir, retained_state))
+                        self.remove_lane(&lane, archiving, allow_ignored, branchless, regenerable)?;
+                    Ok((
+                        report.copied,
+                        skipped_regenerable,
+                        build_dir,
+                        retained_state,
+                    ))
                 })();
-                let (rescued, build_dir, retained_state) = match removal {
+                let (rescued, skipped_regenerable, build_dir, retained_state) = match removal {
                     Err(error) => {
                         outcomes.push(kept(lane, pane_clear, error));
                         continue;
@@ -3704,6 +3727,7 @@ impl Worktrees {
                         task: lane.task,
                         retained_state,
                         rescued,
+                        skipped_regenerable,
                         build_dir_freed: build_dir.freed,
                         build_dir_kept: build_dir.kept,
                         build_dir: build_dir.path,
@@ -3723,6 +3747,7 @@ impl Worktrees {
                         branch_refusal,
                         retained_state,
                         rescued,
+                        skipped_regenerable,
                         build_dir_freed: build_dir.freed,
                         build_dir_kept: build_dir.kept,
                         build_dir: build_dir.path,
@@ -3863,8 +3888,15 @@ impl Worktrees {
         allow_state_commits: bool,
         allow_ignored: bool,
         branchless: bool,
+        regenerable: &[String],
     ) -> Result<Option<PathBuf>> {
-        self.clean_lane(lane, allow_state_commits, allow_ignored, branchless)?;
+        self.clean_lane(
+            lane,
+            allow_state_commits,
+            allow_ignored,
+            branchless,
+            regenerable,
+        )?;
         let last = if branchless {
             Some(self.branchless_last_commit(lane)?)
         } else {
@@ -3932,7 +3964,7 @@ impl Worktrees {
             if !allow_ignored
                 && ignored
                     .split('\0')
-                    .any(|p| !p.is_empty() && !disposable_ignored(p))
+                    .any(|p| !p.is_empty() && !regenerable_ignored(p, regenerable))
             {
                 return Err(WorktreeError::Refused(
                     "late ignored write; removal refused".into(),
@@ -4795,14 +4827,14 @@ impl Worktrees {
     /// `Lane.branch` is always the canonical `multiverse/<task>` name here,
     /// unlike Python's own per-lane `symbolic-ref` read) degrades toward
     /// "clean"/"holds nothing" rather than aborting the caller's listing.
-    pub fn lane_summary(&self, lane: &Lane, allow_ignored: bool) -> String {
+    pub fn lane_summary(&self, lane: &Lane, allow_ignored: bool, regenerable: &[String]) -> String {
         let dirty = uncommitted_changes(&lane.path).unwrap_or_default();
         let mut state = if dirty.is_empty() {
             "clean".to_string()
         } else {
             format!("{} uncommitted", dirty.lines().count())
         };
-        let ignored = lane_ignored_files(&lane.path);
+        let ignored = lane_ignored_files(&lane.path, regenerable);
         if !ignored.is_empty() {
             state += &format!(", {} ignored file(s)", ignored.len());
         }
@@ -5183,7 +5215,7 @@ impl Worktrees {
         let lane = self.lane(&owner, false)?;
         self.registered(&lane)?;
         self.newest_outcome_done(&lane)?;
-        self.clean(&lane, false, true)
+        self.clean(&lane, false, true, &[])
             .map_err(|error| name_cwd_holders(&self.project, &lane.path, error))?;
         self.refuse_unrescued_ignored(&lane, regenerable)?;
 
@@ -5502,11 +5534,11 @@ impl Worktrees {
 
 /// Ignored paths in `lane_path` that are not known regenerable scaffolding
 /// — Python's `ignored_changes` (`worktrees.py:2137-2149`), narrowed to
-/// this module's own notion of safe-to-discard ([`disposable_ignored`])
+/// the same built-in and project list prune uses ([`regenerable_ignored`])
 /// rather than porting `_ignored_path_is_safe`'s own-`.gitignore` probe.
 /// A git failure degrades to "no ignored files" rather than propagating,
 /// matching [`Worktrees::lane_summary`]'s own never-gate posture.
-fn lane_ignored_files(lane_path: &Path) -> Vec<String> {
+fn lane_ignored_files(lane_path: &Path, regenerable: &[String]) -> Vec<String> {
     git(
         lane_path,
         &[
@@ -5520,7 +5552,7 @@ fn lane_ignored_files(lane_path: &Path) -> Vec<String> {
     )
     .map(|out| {
         out.split('\0')
-            .filter(|path| !path.is_empty() && !disposable_ignored(path))
+            .filter(|path| !path.is_empty() && !regenerable_ignored(path, regenerable))
             .map(str::to_owned)
             .collect()
     })
@@ -8060,7 +8092,9 @@ pub(crate) mod tests {
                 }
             )
             .is_err());
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Removed { .. }));
         assert!(root.join(".lane-venv-helper").is_dir());
         assert_eq!(
@@ -8131,24 +8165,25 @@ pub(crate) mod tests {
                 },
                 true,
                 false,
+                &[],
             )
             .unwrap();
         assert!(matches!(&result[0], PruneOutcome::Kept { reason, .. } if reason.contains("live")));
         fs::write(lane.path.join("README.md"), "dirty").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("uncommitted"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("uncommitted"))
         );
         git(&lane.path, &["add", "README.md"], None).unwrap();
         git(&lane.path, &["commit", "-m", "unique"], None).unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("not merged"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("not merged"))
         );
         assert!(store.reclaim("owner").is_err());
         git(&repo.0, &["merge", "--ff-only", &lane.branch], None).unwrap();
         fs::create_dir(lane.path.join("ignored")).unwrap();
         fs::write(lane.path.join("ignored/data"), "unrescued").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("ignored"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("ignored"))
         );
         assert!(lane.path.exists());
     }
@@ -8173,7 +8208,9 @@ pub(crate) mod tests {
             fs::write(task_dir.join("status"), "done\n").unwrap();
             let missing = task_dir.join("result.md");
 
-            let kept = store.prune(&mut Observer::idle(), false, false).unwrap();
+            let kept = store
+                .prune(&mut Observer::idle(), false, false, &[])
+                .unwrap();
             let PruneOutcome::Kept { reason, .. } = &kept[0] else {
                 panic!("rescued={rescued}: expected Kept, got {:?}", kept[0]);
             };
@@ -8183,7 +8220,9 @@ pub(crate) mod tests {
             );
             assert!(lane.path.exists());
 
-            let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+            let outcomes = store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap();
             assert!(
                 matches!(&outcomes[0], PruneOutcome::Removed { .. }),
                 "rescued={rescued}: {:?}",
@@ -8214,7 +8253,9 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::WouldRemove { .. }),
             "{:?}",
@@ -8234,14 +8275,18 @@ pub(crate) mod tests {
         fs::create_dir_all(&task_dir).unwrap();
         fs::write(task_dir.join("status"), "done\n").unwrap();
         fs::write(lane.path.join("README.md"), "dirty").unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("uncommitted")),
             "{:?}",
             outcomes[0]
         );
         git(&lane.path, &["commit", "-am", "unique"], None).unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("not merged")),
             "{:?}",
@@ -8291,7 +8336,9 @@ pub(crate) mod tests {
         assert!(target_size > 0);
         fs::write(lane.path.join("README.md"), "dirty").unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Kept {
                 reason,
@@ -8334,6 +8381,7 @@ pub(crate) mod tests {
                 },
                 false,
                 false,
+                &[],
             )
             .unwrap();
         assert!(matches!(
@@ -8374,7 +8422,9 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Kept {
                 reason,
@@ -8406,7 +8456,9 @@ pub(crate) mod tests {
         fs::write(lane.path.join("README.md"), "dirty").unwrap();
         let target_size = deep_prune_size(&target);
 
-        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let preview = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         match &preview[0] {
             PruneOutcome::Kept { target_freed, .. } => {
                 assert_eq!(*target_freed, Some(target_size))
@@ -8420,7 +8472,9 @@ pub(crate) mod tests {
             "dry run must not change target/'s bytes"
         );
 
-        let real = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let real = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         match &real[0] {
             PruneOutcome::Kept { target_freed, .. } => {
                 assert_eq!(*target_freed, Some(target_size))
@@ -8737,7 +8791,7 @@ pub(crate) mod tests {
         );
         let lane_build_size = deep_prune_size(&lane_hash_dir);
 
-        let preview = store.prune(&mut Observer::idle(), true, true).unwrap();
+        let preview = store.prune(&mut Observer::idle(), true, true, &[]).unwrap();
         match &preview[0] {
             PruneOutcome::WouldRemove {
                 build_dir_freed, ..
@@ -8749,7 +8803,9 @@ pub(crate) mod tests {
             "dry run must not delete the build-dir"
         );
 
-        let real = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let real = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         match &real[0] {
             PruneOutcome::Removed {
                 build_dir_freed, ..
@@ -8797,7 +8853,7 @@ pub(crate) mod tests {
         let lane_build_size = deep_prune_size(&lane_hash_dir);
 
         let real = store
-            .prune_with_ignored(&mut Observer::idle(), true, false, false, false)
+            .prune_with_ignored(&mut Observer::idle(), true, false, false, false, &[])
             .unwrap();
         match &real[0] {
             PruneOutcome::Removed {
@@ -8830,7 +8886,7 @@ pub(crate) mod tests {
         fs::write(lane.path.join("README.md"), "dirty").unwrap();
 
         let outcomes = store
-            .prune_with_ignored(&mut Observer::idle(), false, false, false, false)
+            .prune_with_ignored(&mut Observer::idle(), false, false, false, false, &[])
             .unwrap();
         match &outcomes[0] {
             PruneOutcome::Kept { target_freed, .. } => {
@@ -8869,7 +8925,10 @@ pub(crate) mod tests {
         write_build_evidence(&lane_hash_dir, &[&lane.path]);
         let build_size = deep_prune_size(&lane_hash_dir);
 
-        match &store.prune(&mut Observer::idle(), false, false).unwrap()[0] {
+        match &store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap()[0]
+        {
             PruneOutcome::Kept {
                 reason,
                 build_dir_freed,
@@ -8909,7 +8968,9 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Removed {
                 build_dir_freed, ..
@@ -8958,7 +9019,9 @@ pub(crate) mod tests {
         write_build_evidence(&lane_hash_dir, &[&lane.path]);
         let lane_build_size = deep_prune_size(&lane_hash_dir);
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Removed {
                 build_dir_freed, ..
@@ -9004,7 +9067,9 @@ pub(crate) mod tests {
         write_build_evidence(&ambiguous_hash_dir, &[&repo.0, &lane.path]);
         fs::write(ambiguous_hash_dir.join("marker"), b"keep me").unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Removed {
                 build_dir_freed, ..
@@ -9092,8 +9157,10 @@ pub(crate) mod tests {
         write_fake_executable(&bin_dir.join("rustup"), &rustup_invoked);
         let _path = PathEnvGuard::prepend(&bin_dir);
 
-        store.prune(&mut Observer::idle(), true, true).unwrap();
-        store.prune(&mut Observer::idle(), true, false).unwrap();
+        store.prune(&mut Observer::idle(), true, true, &[]).unwrap();
+        store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
 
         assert!(!cargo_invoked.exists(), "prune must never invoke cargo");
         assert!(!rustup_invoked.exists(), "prune must never invoke rustup");
@@ -9135,7 +9202,9 @@ pub(crate) mod tests {
             &[&repo.0.join(".multiverse/worktrees/other-task")],
         );
 
-        store.prune(&mut Observer::idle(), true, false).unwrap();
+        store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
 
         assert!(
             !lane_hash_dir.exists(),
@@ -9188,7 +9257,9 @@ pub(crate) mod tests {
             "a lane named only in legacy debug/ evidence must resolve to no candidate"
         );
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Removed {
                 build_dir_freed, ..
@@ -9233,7 +9304,9 @@ pub(crate) mod tests {
         let main_hash_dir = hash_dir(&shared_root, "2a", "44444444444444");
         write_build_evidence(&main_hash_dir, &[&repo.0]);
 
-        store.prune(&mut Observer::idle(), true, false).unwrap();
+        store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
 
         assert!(
             !lane_hash_dir.exists(),
@@ -9796,7 +9869,9 @@ pub(crate) mod tests {
         let lane_hash_dir = hash_dir(&shared_root, "5a", "2");
         write_build_evidence(&lane_hash_dir, &[&lane.path]);
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Removed { .. }));
         assert!(!lane.path.exists(), "the lane itself must be removed");
 
@@ -9944,7 +10019,9 @@ pub(crate) mod tests {
         write_real_build_dir_layout(&main_hash_dir, &repo.0, &cargo_home.dir);
         let lane_build_size = deep_prune_size(&lane_hash_dir);
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         match &outcomes[0] {
             PruneOutcome::Removed {
                 build_dir_freed,
@@ -10110,7 +10187,7 @@ pub(crate) mod tests {
         write_real_build_dir_layout(&lane_hash_dir, &spelled, &cargo_home.dir);
         fs::remove_file(lane.path.join("prompts/role-builder.md")).unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), true, true).unwrap();
+        let outcomes = store.prune(&mut Observer::idle(), true, true, &[]).unwrap();
         let reported: Vec<PathBuf> = outcomes
             .iter()
             .filter_map(|outcome| match outcome {
@@ -10348,7 +10425,7 @@ pub(crate) mod tests {
         let size = deep_prune_size(&lane_hash_dir);
 
         let outcomes = store
-            .prune_with_ignored(&mut Observer::idle(), true, false, false, false)
+            .prune_with_ignored(&mut Observer::idle(), true, false, false, false, &[])
             .unwrap();
         let reported = match &outcomes[0] {
             PruneOutcome::Removed {
@@ -10407,7 +10484,9 @@ pub(crate) mod tests {
             "2026-11-01T00:00:00+00:00\tevent=result\ttask=recorded\tstatus=done\n",
         )
         .unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Removed { .. }));
         assert!(!lane.path.exists());
 
@@ -10538,7 +10617,9 @@ pub(crate) mod tests {
             "2026-11-01T00:00:00+00:00\tevent=result\ttask=recorded\tstatus=done\n",
         )
         .unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Removed { .. }));
         assert!(!lane.path.exists());
 
@@ -10614,7 +10695,9 @@ pub(crate) mod tests {
             "2026-11-01T00:00:00+00:00\tevent=result\ttask=recorded\tstatus=done\n",
         )
         .unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Removed { .. }));
         assert!(!lane.path.exists());
 
@@ -10878,7 +10961,7 @@ pub(crate) mod tests {
         let shared_root = shared_build_root(&repo.0).expect("shared root resolves");
         fs::create_dir_all(&shared_root).unwrap();
 
-        match &store.prune(&mut Observer::idle(), true, true).unwrap()[0] {
+        match &store.prune(&mut Observer::idle(), true, true, &[]).unwrap()[0] {
             PruneOutcome::WouldRemove {
                 build_dir_freed: None,
                 build_dir_kept: Some(reason),
@@ -10899,7 +10982,7 @@ pub(crate) mod tests {
             format!("{}/src/lib.rs\n", lane.path.display()),
         )
         .unwrap();
-        match &store.prune(&mut Observer::idle(), true, true).unwrap()[0] {
+        match &store.prune(&mut Observer::idle(), true, true, &[]).unwrap()[0] {
             PruneOutcome::WouldRemove {
                 build_dir_freed: None,
                 build_dir_kept: Some(reason),
@@ -10983,17 +11066,21 @@ pub(crate) mod tests {
             "2026-11-01T00:00:00+00:00\tevent=result\ttask=recorded\tstatus=done\n",
         )
         .unwrap();
-        let preview = store.prune(&mut Observer::idle(), true, true).unwrap();
+        let preview = store.prune(&mut Observer::idle(), true, true, &[]).unwrap();
         assert!(matches!(&preview[0], PruneOutcome::WouldRemove { .. }));
         assert!(lane.path.exists());
         assert!(store.branch_exists("recorded").unwrap());
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Removed { .. }));
         assert!(!lane.path.exists());
         assert!(!store.branch_exists("recorded").unwrap());
 
         let unrecorded = store.create("unrecorded", "HEAD").unwrap();
-        store.prune(&mut Observer::idle(), true, false).unwrap();
+        store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(!unrecorded.path.exists());
         assert!(store.branch_exists("unrecorded").unwrap());
 
@@ -11001,7 +11088,9 @@ pub(crate) mod tests {
         fs::write(unique.path.join("README.md"), "unique work\n").unwrap();
         git(&unique.path, &["commit", "-am", "unique"], None).unwrap();
         let tip = store.tip("unique").unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(matches!(&outcomes[0], PruneOutcome::Kept { .. }));
         assert_eq!(store.tip("unique").unwrap(), tip);
         assert!(unique.path.exists());
@@ -11018,7 +11107,7 @@ pub(crate) mod tests {
         git(&lane.path, &["commit", "-am", "unique"], None).unwrap();
         let tip = store.tip("owner").unwrap();
         let outcomes = store
-            .prune_with_ignored(&mut Observer::idle(), true, false, true, true)
+            .prune_with_ignored(&mut Observer::idle(), true, false, true, true, &[])
             .unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("not merged"))
@@ -11036,6 +11125,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
+                &[],
             )
             .unwrap();
         assert!(
@@ -11043,7 +11133,8 @@ pub(crate) mod tests {
         );
         let child = LaneChild::sleep_in(&lane.path);
         hold_lane_cwd(child.id(), &lane.path);
-        let outcomes = store.prune_with_ignored(&mut Observer::idle(), true, false, true, true);
+        let outcomes =
+            store.prune_with_ignored(&mut Observer::idle(), true, false, true, true, &[]);
         assert!(
             matches!(&outcomes.unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("live process"))
         );
@@ -11057,7 +11148,7 @@ pub(crate) mod tests {
         let lane = store.create("owner", "HEAD").unwrap();
         let child = LaneChild::sleep_in(&lane.path);
         hold_lane_cwd(child.id(), &lane.path);
-        let result = store.prune(&mut Observer::idle(), true, false);
+        let result = store.prune(&mut Observer::idle(), true, false, &[]);
         assert!(
             matches!(&result.unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("live process"))
         );
@@ -11620,7 +11711,9 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{task} was not kept: {outcomes:?}"))
         };
 
-        let outcomes = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert!(dead(&outcomes, "finished"), "{outcomes:?}");
         assert!(!dead(&outcomes, "pristine"), "{outcomes:?}");
 
@@ -11628,7 +11721,7 @@ pub(crate) mod tests {
             live: true,
             recorded: 0,
         };
-        let outcomes = store.prune(&mut live, false, true).unwrap();
+        let outcomes = store.prune(&mut live, false, true, &[]).unwrap();
         assert!(!dead(&outcomes, "finished"), "{outcomes:?}");
     }
 
@@ -11675,14 +11768,65 @@ pub(crate) mod tests {
             fs::write(lane.path.join(directory).join("generated"), "regenerable\n").unwrap();
         }
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, true).unwrap()[0],
+            &store.prune(&mut Observer::idle(), true, true, &[]).unwrap()[0],
             PruneOutcome::WouldRemove { .. }
         ));
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, false).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap()[0],
             PruneOutcome::Removed { .. }
         ));
         assert!(!lane.path.exists());
+    }
+
+    #[test]
+    fn prune_honors_project_regenerable_ignored_paths() {
+        let repo = TempRepo::new();
+        fs::write(repo.0.join(".gitignore"), ".multiverse/\nsite/\nprivate/\n").unwrap();
+        git(&repo.0, &["add", ".gitignore"], None).unwrap();
+        git(&repo.0, &["commit", "-m", "ignore generated output"], None).unwrap();
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        fs::create_dir(lane.path.join("site")).unwrap();
+        fs::write(lane.path.join("site/index.html"), "generated\n").unwrap();
+        assert!(matches!(
+            &store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0],
+            PruneOutcome::Kept { reason, .. } if reason.contains("unrescued ignored file")
+        ));
+        fs::write(
+            repo.0.join(".multiverse/roster.toml"),
+            "[lane_setup]\nregenerable = [\"site/\"]\n",
+        )
+        .unwrap();
+        let regenerable = mv_config::roster::lane_setup_regenerable(&repo.0).unwrap();
+        fs::create_dir(lane.path.join("private")).unwrap();
+        fs::write(lane.path.join("private/notes.txt"), "keep\n").unwrap();
+        assert!(matches!(
+            &store.prune(&mut Observer::idle(), true, false, &regenerable).unwrap()[0],
+            PruneOutcome::Kept { reason, .. } if reason.contains("private/notes.txt")
+        ));
+        fs::remove_dir_all(lane.path.join("private")).unwrap();
+        assert_eq!(
+            store.lane_summary(&lane, false, &regenerable),
+            "[clean]  holds nothing"
+        );
+        assert!(crate::tasks::lanes_holding_unrescued_output(&repo.0)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            &store
+                .prune(&mut Observer::idle(), true, true, &regenerable)
+                .unwrap()[0],
+            PruneOutcome::WouldRemove { .. }
+        ));
+        assert!(matches!(
+            &store.prune(&mut Observer::idle(), true, false, &regenerable).unwrap()[0],
+            PruneOutcome::Removed { skipped_regenerable, rescued, .. }
+                if skipped_regenerable == &[PathBuf::from("site/index.html")] && rescued.is_empty()
+        ));
+        assert!(!lane.path.exists());
+        assert!(!repo.0.join("site/index.html").exists());
     }
 
     // card 20261108-b-2416b2: `disposable_ignored` matched only root-level
@@ -11711,7 +11855,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, false).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap()[0],
             PruneOutcome::Removed { .. }
         ));
         assert!(!lane.path.exists());
@@ -11725,7 +11871,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, false).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap()[0],
             PruneOutcome::Removed { .. }
         ));
         assert!(!lane.path.exists());
@@ -11741,7 +11889,7 @@ pub(crate) mod tests {
         fs::create_dir_all(lane.path.join("ignored")).unwrap();
         fs::write(lane.path.join("ignored/secret"), "unrescued").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("unrescued ignored file"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("unrescued ignored file"))
         );
         assert!(lane.path.exists());
     }
@@ -11770,7 +11918,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, false).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap()[0],
             PruneOutcome::Removed { .. }
         ));
         assert!(!lane.path.exists());
@@ -11784,7 +11934,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, false).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap()[0],
             PruneOutcome::Removed { .. }
         ));
         assert!(!lane.path.exists());
@@ -11799,7 +11951,7 @@ pub(crate) mod tests {
         fs::create_dir_all(lane.path.join("ignored")).unwrap();
         fs::write(lane.path.join("ignored/secret"), "unrescued").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("unrescued ignored file"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("unrescued ignored file"))
         );
         assert!(lane.path.exists());
     }
@@ -11818,7 +11970,7 @@ pub(crate) mod tests {
         let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
         let mut observer = Observer::idle();
         assert_eq!(
-            store.prune(&mut observer, false, true).unwrap(),
+            store.prune(&mut observer, false, true, &[]).unwrap(),
             vec![PruneOutcome::WouldRemove {
                 task: "owner".into(),
                 branch_refusal: None,
@@ -11829,7 +11981,7 @@ pub(crate) mod tests {
         );
         assert_eq!(observer.recorded, 0);
         assert!(!repo.0.join(".multiverse/tasks").exists());
-        let result = store.prune(&mut observer, false, false).unwrap();
+        let result = store.prune(&mut observer, false, false, &[]).unwrap();
         let PruneOutcome::Removed {
             retained_state: Some(retained),
             ..
@@ -11880,7 +12032,7 @@ pub(crate) mod tests {
         fs::create_dir_all(repo.0.join(".multiverse/tasks/owner")).unwrap();
         fs::write(repo.0.join(".multiverse/tasks/owner/result.md"), "project").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("conflict"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("conflict"))
         );
         assert!(lane.path.exists());
         fs::remove_file(lane.path.join(".multiverse/tasks/owner/result.md")).unwrap();
@@ -11956,7 +12108,9 @@ pub(crate) mod tests {
         let store = repo.store();
         let (lane, dest_dir) =
             plant_failed_start_pane_rescue_conflict(&store, "20261206-builder-dead02");
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::Removed { .. }),
             "expected Removed, got {:?}",
@@ -12000,14 +12154,16 @@ pub(crate) mod tests {
         let task = "20261206-builder-dead03";
         let lane = plant_lane_state_root_locks(&store, task);
 
-        let preview = store.prune(&mut Observer::idle(), true, true).unwrap();
+        let preview = store.prune(&mut Observer::idle(), true, true, &[]).unwrap();
         assert!(
             matches!(&preview[0], PruneOutcome::WouldRemove { .. }),
             "expected WouldRemove, got {:?}",
             preview[0]
         );
 
-        let outcomes = store.prune(&mut Observer::idle(), true, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::Removed { .. }),
             "expected Removed, got {:?}",
@@ -12107,7 +12263,7 @@ pub(crate) mod tests {
         let lane = store.create("owner", "HEAD").unwrap();
         plant_task_venv_and_egg_info(&lane, "owner");
         store.rescue("owner", false).unwrap();
-        let outcomes = store.prune(&mut Observer::idle(), true, true).unwrap();
+        let outcomes = store.prune(&mut Observer::idle(), true, true, &[]).unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::WouldRemove { .. }),
             "expected WouldRemove after skipping the venv, got {:?}",
@@ -12220,7 +12376,9 @@ pub(crate) mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("status"), "done\n").unwrap();
         fs::write(state.join("result.md"), "result").unwrap();
-        let result = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let result = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let PruneOutcome::Removed {
             retained_state: Some(retained),
             ..
@@ -12309,7 +12467,9 @@ pub(crate) mod tests {
         fs::write(state.join("status"), "done\n").unwrap();
         fs::write(state.join("result.md"), "result").unwrap();
         fs::write(state.join("sub/note.md"), "nested").unwrap();
-        let result = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let result = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let PruneOutcome::Removed {
             retained_state: Some(retained),
             ..
@@ -12583,7 +12743,9 @@ pub(crate) mod tests {
             "rescue --dry-run must not actually copy anything"
         );
 
-        store.prune(&mut Observer::idle(), false, true).unwrap();
+        store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert_eq!(
             fs_snapshot(&project_state),
             before_project,
@@ -12660,7 +12822,9 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let real = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let real = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let assessment_real = real
             .iter()
             .find(|outcome| outcome_task(outcome) == assessment_id)
@@ -12737,7 +12901,9 @@ pub(crate) mod tests {
         // A bare dry-run preview must already show what the same-flags
         // real run below actually does, even though neither lane has been
         // touched yet.
-        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let preview = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         let builder_preview = preview
             .iter()
             .find(|outcome| outcome_task(outcome) == lane.task)
@@ -12748,7 +12914,9 @@ pub(crate) mod tests {
         );
         assert!(lane.path.exists(), "a dry run must not remove anything");
 
-        let real = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let real = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let builder_real = real
             .iter()
             .find(|outcome| outcome_task(outcome) == lane.task)
@@ -12766,7 +12934,7 @@ pub(crate) mod tests {
         let store = repo.store();
         let lane = store.create("owner", "HEAD").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal"))
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal"))
         );
         let local = lane.path.join(".multiverse/tasks/owner");
         fs::create_dir_all(&local).unwrap();
@@ -12778,19 +12946,21 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("adopted"))
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("adopted"))
         );
         let project_task = repo.0.join(".multiverse/tasks/adopted");
         fs::create_dir_all(&project_task).unwrap();
         fs::write(project_task.join("status"), "blocked\n").unwrap();
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), false, true).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), false, true, &[])
+                .unwrap()[0],
             PruneOutcome::WouldRemove { .. }
         ));
         fs::create_dir_all(repo.0.join(".multiverse/tasks/owner")).unwrap();
         fs::write(repo.0.join(".multiverse/tasks/owner/status"), "running\n").unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("invalid terminal"))
+            matches!(&store.prune(&mut Observer::idle(), true, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("invalid terminal"))
         );
     }
 
@@ -12811,7 +12981,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), false, true).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), false, true, &[])
+                .unwrap()[0],
             PruneOutcome::WouldRemove { .. }
         ));
 
@@ -12829,7 +13001,7 @@ pub(crate) mod tests {
         .unwrap();
         drop(log);
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status"))
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status"))
         );
     }
 
@@ -12883,7 +13055,7 @@ pub(crate) mod tests {
         // Fresh: still kept, same as any other never-dispatched lane —
         // the in-flight `create` → `write_brief` window must stay guarded.
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status"))
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status"))
         );
 
         backdate_branch_reflog(
@@ -12892,7 +13064,9 @@ pub(crate) mod tests {
             WORKTREE_STATE_RETENTION + Duration::from_secs(86400),
         );
 
-        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let preview = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert!(
             matches!(
                 &preview[0],
@@ -12904,7 +13078,9 @@ pub(crate) mod tests {
             "{preview:?}"
         );
 
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         assert!(
             matches!(
                 &outcomes[0],
@@ -12950,7 +13126,7 @@ pub(crate) mod tests {
         );
 
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status")),
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status")),
             "a real commit must still require force even once the lane is old"
         );
         assert!(lane.path.exists());
@@ -12983,7 +13159,7 @@ pub(crate) mod tests {
         // case — a brief that landed a second ago could still be about to
         // get its `event=dispatch` appended.
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status"))
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status"))
         );
 
         backdate_branch_reflog(
@@ -12992,7 +13168,9 @@ pub(crate) mod tests {
             WORKTREE_STATE_RETENTION + Duration::from_secs(86400),
         );
 
-        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let preview = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert!(
             matches!(
                 &preview[0],
@@ -13004,7 +13182,9 @@ pub(crate) mod tests {
             "{preview:?}"
         );
 
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         assert!(
             matches!(
                 &outcomes[0],
@@ -13047,7 +13227,7 @@ pub(crate) mod tests {
         );
 
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), false, true).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status")),
+            matches!(&store.prune(&mut Observer::idle(), false, true, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal status")),
             "a genuinely dispatched task must still require force even once its lane is old"
         );
         assert!(lane.path.exists());
@@ -13151,7 +13331,9 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert_eq!(outcomes.len(), 4, "{outcomes:?}");
         let by_task: BTreeMap<&str, &PruneOutcome> = outcomes
             .iter()
@@ -13301,7 +13483,7 @@ pub(crate) mod tests {
         let before = fs::read_to_string(repo.0.join(".multiverse/routing.log")).unwrap();
         let mut observer =
             HerdrLaneObserver::with_herdr_binary(&repo.0, "/nonexistent/fake-herdr-unused");
-        let outcomes = store.prune(&mut observer, true, false).unwrap();
+        let outcomes = store.prune(&mut observer, true, false, &[]).unwrap();
         assert_eq!(outcomes.len(), 2);
         for outcome in &outcomes {
             assert!(
@@ -13374,11 +13556,11 @@ pub(crate) mod tests {
             .retirement_authorized(&lane.task, &"0".repeat(40))
             .unwrap_or(false));
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, true).unwrap()[0],
+            &store.prune(&mut Observer::idle(), true, true, &[]).unwrap()[0],
             PruneOutcome::WouldArchive { .. }
         ));
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Archived { tip: actual, .. } if actual == &tip)
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Archived { tip: actual, .. } if actual == &tip)
         );
         assert!(!lane.path.exists());
         assert_eq!(store.archived().unwrap(), vec![(lane.task, tip)]);
@@ -13448,7 +13630,7 @@ pub(crate) mod tests {
         .unwrap();
         git(&repo.0, &["merge", "--ff-only", &lane.branch], None).unwrap();
         assert!(
-            matches!(&store.prune(&mut Observer::idle(), true, false).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("committed task state"))
+            matches!(&store.prune(&mut Observer::idle(), true, false, &[]).unwrap()[0], PruneOutcome::Kept { reason, .. } if reason.contains("committed task state"))
         );
     }
 
@@ -13462,7 +13644,7 @@ pub(crate) mod tests {
         fs::write(state.join("note"), "before").unwrap();
         let before = snapshot_state(&state).unwrap();
         let retained = store
-            .remove_lane(&lane, false, false, false)
+            .remove_lane(&lane, false, false, false, &[])
             .unwrap()
             .unwrap();
         fs::write(retained.join("note"), "late content").unwrap();
@@ -13660,7 +13842,9 @@ pub(crate) mod tests {
         fs::create_dir_all(repo.0.join(".multiverse/worktrees/foreign")).unwrap();
         assert!(store.adopt("foreign", &mut Observer::idle()).is_err());
         assert!(matches!(
-            &store.prune(&mut Observer::idle(), true, false).unwrap()[0],
+            &store
+                .prune(&mut Observer::idle(), true, false, &[])
+                .unwrap()[0],
             PruneOutcome::Kept { .. }
         ));
         fs::remove_dir_all(repo.0.join(".multiverse/worktrees")).unwrap();
@@ -13752,7 +13936,10 @@ pub(crate) mod tests {
         let repo = TempRepo::new();
         let store = repo.store();
         let lane = store.create("clean", "HEAD").unwrap();
-        assert_eq!(store.lane_summary(&lane, false), "[clean]  holds nothing");
+        assert_eq!(
+            store.lane_summary(&lane, false, &[]),
+            "[clean]  holds nothing"
+        );
     }
 
     #[test]
@@ -13763,7 +13950,7 @@ pub(crate) mod tests {
         fs::write(lane.path.join("one.txt"), "one").unwrap();
         fs::write(lane.path.join("two.txt"), "two").unwrap();
         assert_eq!(
-            store.lane_summary(&lane, false),
+            store.lane_summary(&lane, false, &[]),
             "[2 uncommitted]  holds work"
         );
     }
@@ -13779,11 +13966,11 @@ pub(crate) mod tests {
         fs::create_dir_all(lane.path.join("ignored")).unwrap();
         fs::write(lane.path.join("ignored/secret"), "x").unwrap();
         assert_eq!(
-            store.lane_summary(&lane, false),
+            store.lane_summary(&lane, false, &[]),
             "[clean, 1 ignored file(s)]  holds work"
         );
         assert_eq!(
-            store.lane_summary(&lane, true),
+            store.lane_summary(&lane, true, &[]),
             "[clean, 1 ignored file(s)]  holds nothing"
         );
     }
@@ -13799,7 +13986,7 @@ pub(crate) mod tests {
         fs::write(task.join("result.md"), "result").unwrap();
         fs::write(task.join("status"), "done").unwrap();
         assert_eq!(
-            store.lane_summary(&lane, false),
+            store.lane_summary(&lane, false, &[]),
             "[clean, 3 artifact(s) only here]  holds work"
         );
         let rescued = repo.0.join(".multiverse/tasks/artifacts");
@@ -13807,7 +13994,10 @@ pub(crate) mod tests {
         fs::write(rescued.join("brief.md"), "brief").unwrap();
         fs::write(rescued.join("result.md"), "result").unwrap();
         fs::write(rescued.join("status"), "done").unwrap();
-        assert_eq!(store.lane_summary(&lane, false), "[clean]  holds nothing");
+        assert_eq!(
+            store.lane_summary(&lane, false, &[]),
+            "[clean]  holds nothing"
+        );
     }
 
     #[test]
@@ -13818,7 +14008,7 @@ pub(crate) mod tests {
         fs::write(lane.path.join("new.txt"), "new").unwrap();
         git(&lane.path, &["add", "new.txt"], None).unwrap();
         git(&lane.path, &["commit", "-m", "lane work"], None).unwrap();
-        assert_eq!(store.lane_summary(&lane, false), "[clean]  holds work");
+        assert_eq!(store.lane_summary(&lane, false, &[]), "[clean]  holds work");
     }
 
     #[test]
@@ -13831,7 +14021,10 @@ pub(crate) mod tests {
         let store = repo.store();
         let lane = store.lane("never-registered", true).unwrap();
         fs::create_dir_all(&lane.path).unwrap();
-        assert_eq!(store.lane_summary(&lane, false), "[clean]  holds nothing");
+        assert_eq!(
+            store.lane_summary(&lane, false, &[]),
+            "[clean]  holds nothing"
+        );
     }
 
     // -- `Worktrees::merge` (card `20261114-b-069836`, option (a)) ----------
@@ -15632,12 +15825,16 @@ regex = "unused"
         let reference = format!("refs/multiverse/archive/{task}");
         git(&repo.0, &["update-ref", &reference, &tip], None).unwrap();
 
-        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let preview = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert!(
             matches!(&preview[..], [PruneOutcome::WouldArchive { .. }]),
             "{preview:?}"
         );
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         assert!(
             matches!(&outcomes[..], [PruneOutcome::Archived { tip: archived, .. }] if archived == &tip),
             "{outcomes:?}"
@@ -15663,7 +15860,9 @@ regex = "unused"
         let reference = format!("refs/multiverse/archive/{task}");
         git(&repo.0, &["update-ref", &reference, other], None).unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let [PruneOutcome::Kept { reason, .. }] = &outcomes[..] else {
             panic!("{outcomes:?}");
         };
@@ -15702,12 +15901,16 @@ regex = "unused"
         )
         .unwrap();
 
-        let preview = store.prune(&mut Observer::idle(), false, true).unwrap();
+        let preview = store
+            .prune(&mut Observer::idle(), false, true, &[])
+            .unwrap();
         assert!(
             matches!(&preview[..], [PruneOutcome::WouldRemove { branch_refusal: Some(r), .. }] if r == BRANCH_ALREADY_RETIRED),
             "{preview:?}"
         );
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let [PruneOutcome::Removed {
             branch_refusal: Some(refusal),
             rescued,
@@ -15777,7 +15980,9 @@ regex = "unused"
         )
         .unwrap();
 
-        let outcomes = store.prune(&mut Observer::idle(), false, false).unwrap();
+        let outcomes = store
+            .prune(&mut Observer::idle(), false, false, &[])
+            .unwrap();
         let reason = |task: &str| match outcomes.iter().find(|o| outcome_task(o) == task) {
             Some(PruneOutcome::Kept { reason, .. }) => reason.clone(),
             other => panic!("{task}: {other:?}"),
@@ -15818,7 +16023,14 @@ regex = "unused"
         // failure then aborted the whole pass.
         for (dry_run, allow_ignored) in [(true, false), (true, true), (false, true)] {
             let outcomes = store
-                .prune_with_ignored(&mut Observer::idle(), true, dry_run, allow_ignored, true)
+                .prune_with_ignored(
+                    &mut Observer::idle(),
+                    true,
+                    dry_run,
+                    allow_ignored,
+                    true,
+                    &[],
+                )
                 .unwrap_or_else(|error| panic!("dry_run={dry_run}: {error}"));
             let Some(PruneOutcome::Kept { reason, .. }) =
                 outcomes.iter().find(|o| outcome_task(o) == broken)
@@ -15891,7 +16103,7 @@ regex = "unused"
             lock_path: lock_path.clone(),
             observed_during_prune: Vec::new(),
         };
-        let outcomes = store.prune(&mut observer, true, false).unwrap();
+        let outcomes = store.prune(&mut observer, true, false, &[]).unwrap();
         assert!(
             matches!(&outcomes[..], [PruneOutcome::Removed { .. }]),
             "expected Removed, got {outcomes:?}"

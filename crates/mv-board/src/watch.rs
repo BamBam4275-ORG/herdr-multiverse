@@ -519,6 +519,10 @@ for mode in ('early-error', 'error', 'panic'):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 20, 80, 0, 0))
         before = termios.tcgetattr(slave)
+        # Read modes back via the master: on macOS the session leader's exit
+        # revokes its controlling tty, so the old slave fd fails with ENOTTY,
+        # and reopening the slave resets its modes to defaults, hiding a leak.
+        assert termios.tcgetattr(master) == before, 'master does not mirror slave modes'
         data = bytearray()
         child = None
         def attach():
@@ -540,7 +544,7 @@ for mode in ('early-error', 'error', 'panic'):
             assert child.returncode == (101 if mode == 'panic' else 0), (mode, bytes(data))
             assert b'\x1b[?1049l' in data, (mode, bytes(data))
             assert b'\x1b[?25h' in data, (mode, bytes(data))
-            assert termios.tcgetattr(slave) == before, ('raw mode leaked', mode)
+            assert termios.tcgetattr(master) == before, ('raw mode leaked', mode)
             if mode != 'early-error':
                 assert b'\x1b[?1049h' in data, ('alternate screen never entered', mode)
         finally:

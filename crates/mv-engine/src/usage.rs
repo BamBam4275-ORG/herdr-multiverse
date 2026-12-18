@@ -1790,6 +1790,10 @@ pub fn grok_gauge(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/process_inspection.rs"]
+mod process_inspection;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2341,7 +2345,34 @@ scale = "percent"
     }
 
     #[test]
+    fn process_inspection_skip_prints_reason_when_unavailable() {
+        let mut skip_line = Vec::new();
+        assert!(process_inspection::skip_if_unavailable_into(
+            false,
+            &mut skip_line
+        ));
+        assert_eq!(
+            std::str::from_utf8(&skip_line).unwrap(),
+            "skipping: process inspection unavailable\n"
+        );
+        skip_line.clear();
+        assert!(!process_inspection::skip_if_unavailable_into(
+            true,
+            &mut skip_line
+        ));
+        assert!(skip_line.is_empty());
+        assert_eq!(
+            process_inspection::skip_reason(false),
+            Some(process_inspection::SKIP_REASON)
+        );
+        assert_eq!(process_inspection::skip_reason(true), None);
+    }
+
+    #[test]
     fn usage_provider_http_timeout_kills_child_and_preserves_observation() {
+        if process_inspection::skip_if_unavailable() {
+            return;
+        }
         // Each attempt owns fresh state so provider throttling cannot skip
         // a retry. All budgets remain shorter than the child's ten-second sleep.
         for timeout_ms in [1000, 2000, 4000, 8000] {

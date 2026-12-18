@@ -330,6 +330,8 @@ pub enum EngineError {
     /// Python never reaches once it has already exited on the halt check
     /// (`cli.py:3277-3283`, before `planner.plan` or either warning print).
     FleetHalted(String),
+    /// This project has a lifecycle halt; never bypassed by `--force`.
+    ProjectHalted(String),
     /// The project is quota-parked (`quota-pending`/`quota-wrapped`) and
     /// `--force` was not given. Same short-circuit as [`Self::FleetHalted`]:
     /// skip the commits/critic warnings and exit 1 with the named reason.
@@ -368,6 +370,7 @@ pub enum EngineError {
 fn engine_error_text(error: EngineError) -> String {
     match error {
         EngineError::FleetHalted(text)
+        | EngineError::ProjectHalted(text)
         | EngineError::QuotaParked(text)
         | EngineError::ProjectResolution(text)
         | EngineError::NeedsConfig(text)
@@ -384,7 +387,9 @@ fn to_failure(error: EngineError) -> Failure {
             Failure::Operation(message)
         }
         EngineError::ProjectResolution(message) => Failure::Config(message),
-        EngineError::NeedsConfig(message) => Failure::AccountSelection(message),
+        EngineError::NeedsConfig(message) | EngineError::ProjectHalted(message) => {
+            Failure::AccountSelection(message)
+        }
         EngineError::InvalidPreference(message) => {
             eprintln!("{message}");
             Failure::Reported(2)
@@ -756,7 +761,10 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
     // refusal, so a halted fleet short-circuits here too, with neither
     // warning printed first (conformance seeds 50017/50021/50022/60026
     // caught the warning leaking ahead of the refusal).
-    if let Err(EngineError::FleetHalted(_) | EngineError::QuotaParked(_)) = &planned {
+    if let Err(
+        EngineError::FleetHalted(_) | EngineError::ProjectHalted(_) | EngineError::QuotaParked(_),
+    ) = &planned
+    {
         return Err(to_failure(planned.unwrap_err()));
     }
     if let Some(message) = commits_warning(&request.commits, &request.reviewing) {
@@ -991,6 +999,31 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
     mv_config::migrate::migrate_role_keys(&mut doc);
     load::load_config_str(&doc.to_string(), &path)
         .map_err(|e| EngineError::ProjectResolution(e.message().to_string()))
+}
+
+/// Open the project file without following a final symlink or blocking on a
+/// FIFO. All checks use this descriptor; only validated key names escape.
+pub(super) fn validate_lane_env_file(
+    path: &Path,
+) -> Result<Vec<String>, mv_config::error::ConfigError> {
+    use rustix::fs::{open, Mode, OFlags};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| {
+        mv_config::lane_env::error(
+            path,
+            1,
+            "cannot open regular file without following symlinks",
+        )
+    })?;
+    mv_config::lane_env::validate(
+        path,
+        std::fs::File::from(fd),
+        rustix::process::getuid().as_raw(),
+    )
 }
 
 /// `target`, made absolute against `cwd` and canonicalized (following
@@ -3009,7 +3042,12 @@ fn render_card(
             .join(&resolved.task_id)
             .join("launch.sh");
         let line = format!("{cd} && . {}", shell_quote(&script.to_string_lossy()));
-        match runner::command_launch_line(&cwd, command, &native) {
+        match runner::command_launch_line_with_env(
+            &cwd,
+            command,
+            &native,
+            store.lane_env_file.as_deref(),
+        ) {
             Ok(full) => launcher = Some((commands.len(), script, full)),
             Err(error) => refusal = Some(error.to_string()),
         }
@@ -3018,7 +3056,13 @@ fn render_card(
     } else {
         commands.push(argv::pane_run(
             "<new-pane>",
-            &format!("{cd} && {}", argv::clear_auth_script(AUTH_VARS_TO_CLEAR)),
+            &if let Some(path) = store.lane_env_file.as_deref() {
+                let mut vars = AUTH_VARS_TO_CLEAR.to_vec();
+                vars.push("MULTIVERSE_NEXUS_TOKEN");
+                runner::environment_setup_line(&cd, &vars, Some(path))
+            } else {
+                format!("{cd} && {}", argv::clear_auth_script(AUTH_VARS_TO_CLEAR))
+            },
         ));
         commands.push(argv::agent_start(
             &name,
@@ -3394,6 +3438,9 @@ impl RealEngine {
             )));
         };
         let project_name = project_name.to_string();
+        if let Some(reason) = mv_state::halt::project_halt_refusal(&config_dir, &project_name) {
+            return Err(EngineError::ProjectHalted(reason));
+        }
 
         let from_revise = match &request.from_revise {
             Some(source_task_id) => Some(
@@ -3431,6 +3478,9 @@ impl RealEngine {
             return Err(role_not_implemented(&role_display));
         }
 
+        if let Some(path) = config.lane_env_files.get(&project_name) {
+            validate_lane_env_file(path).map_err(|e| EngineError::NeedsConfig(e.to_string()))?;
+        }
         let project: &Project = &config.projects[&project_name];
         // Card 20261207-b-540d0a: a seat-pinned project resolves every
         // role's chain to its one seat — no configured chain, `--prefer`,
@@ -4261,9 +4311,11 @@ impl Engine for RealEngine {
                 true,
             ) {
                 Ok(next) => next,
-                Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
-                    return Err(halt)
-                }
+                Err(
+                    halt @ (EngineError::FleetHalted(_)
+                    | EngineError::ProjectHalted(_)
+                    | EngineError::QuotaParked(_)),
+                ) => return Err(halt),
                 Err(capped @ EngineError::AtCapacity(_)) => return Err(capped),
                 Err(other) => {
                     return Err(no_seat_admitted(
@@ -4450,6 +4502,14 @@ impl Engine for RealEngine {
             // exit, with the pane named (via `RunnerError`'s own
             // `Display`) so a human knows where to look.
             Err(error) => {
+                if let Some(reason) =
+                    mv_state::halt::project_halt_refusal(&store.config_dir, &store.project_name)
+                {
+                    return Err(EngineError::ProjectHalted(reason));
+                }
+                if let Some(message) = store.lane_env_error {
+                    return Err(EngineError::NeedsConfig(message));
+                }
                 let refusal = EngineError::Refused(format!(
                     "dispatch: {role_display} on {seat_name}: {error}"
                 ));
@@ -4496,9 +4556,11 @@ impl Engine for RealEngine {
             },
         ) {
             Ok(resolved) => resolved,
-            Err(halt @ (EngineError::FleetHalted(_) | EngineError::QuotaParked(_))) => {
-                return Err(halt)
-            }
+            Err(
+                halt @ (EngineError::FleetHalted(_)
+                | EngineError::ProjectHalted(_)
+                | EngineError::QuotaParked(_)),
+            ) => return Err(halt),
             Err(_) => return Ok(None),
         };
         let role_display = resolved.role_display.clone();
@@ -5235,6 +5297,11 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     }
 
     fn probe(&mut self, ticket: &mv_state::queue_store::Ticket) -> mv_engine::queue::Probe {
+        if let Some(reason) = mv_state::halt::project_halt_refusal(&self.state_dir, &ticket.project)
+        {
+            return mv_engine::queue::Probe::Skip(reason);
+        }
+
         if let Some(reason) = self.drop_reason(ticket) {
             return mv_engine::queue::Probe::Drop(reason);
         }
@@ -5513,6 +5580,8 @@ pub(super) struct RealDispatchStore {
     effort: Option<String>,
     skills: Vec<String>,
     lane_setup: Option<String>,
+    lane_env_file: Option<PathBuf>,
+    lane_env_error: Option<String>,
     force: bool,
     outcome: &'static str,
     reason: String,
@@ -5627,6 +5696,11 @@ impl RealDispatchStore {
             ),
             chain_source_note(resolved.locally_overridden)
         );
+        let lane_env_file = resolved
+            .config
+            .lane_env_files
+            .get(&resolved.project_name)
+            .cloned();
         let account = resolved.config.accounts[&resolved.selection.seat.name].clone();
         let title = resolved_title(request.title.as_deref(), &resolved.task_text)
             .ok()
@@ -5655,6 +5729,8 @@ impl RealDispatchStore {
             effort,
             skills,
             lane_setup,
+            lane_env_file,
+            lane_env_error: None,
             force: request.force,
             outcome,
             reason,
@@ -5680,6 +5756,17 @@ impl RealDispatchStore {
             queued_task: None,
             frozen_brief: None,
         }
+    }
+
+    fn validate_lane_env(&mut self) -> Result<(), RunnerError> {
+        if let Some(path) = &self.lane_env_file {
+            if let Err(error) = validate_lane_env_file(path) {
+                let message = error.to_string();
+                self.lane_env_error = Some(message.clone());
+                return Err(RunnerError::Refused(message));
+            }
+        }
+        Ok(())
     }
 
     fn seat_requires_role_bypass(&self) -> bool {
@@ -5756,6 +5843,8 @@ impl RealDispatchStore {
             effort,
             skills,
             lane_setup,
+            lane_env_file: None,
+            lane_env_error: None,
             force: false,
             outcome: if is_fallback {
                 "chain-fallback"
@@ -6987,6 +7076,12 @@ impl DispatchStore for RealDispatchStore {
     /// `cli.py:3502-3525`, which this port's broader reconcile/reclaim pass
     /// below still skips under that flag.
     fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+        if let Some(reason) =
+            mv_state::halt::project_halt_refusal(&self.config_dir, &self.project_name)
+        {
+            return Err(RunnerError::Refused(reason));
+        }
+        self.validate_lane_env()?;
         self.admitted_grant_id = None;
         match &self.into {
             None => {
@@ -7297,10 +7392,15 @@ impl DispatchStore for RealDispatchStore {
         runner::configured_hub_root(&self.config)
     }
 
+    fn lane_env_file(&self) -> Option<&Path> {
+        self.lane_env_file.as_deref()
+    }
+
     /// Allocate/verify the lane (a fresh worktree for a writer, the shared
     /// checkout for a reader), mint the agent name, and render the brief —
     /// everything [`PreparedLaunch`] carries. Runs under both locks.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
+        self.validate_lane_env()?;
         self.isolated = self.write_scope != "none";
         let cwd = if self.isolated {
             let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
@@ -7643,6 +7743,12 @@ impl DispatchStore for RealDispatchStore {
     }
 
     fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
+        if let Some(reason) =
+            mv_state::halt::project_halt_refusal(&self.config_dir, &self.project_name)
+        {
+            return Err(RunnerError::Refused(reason));
+        }
+
         // Python's `DispatchRunner.dispatch` (`runner.py`) never reads the
         // fleet halt at all — both of its halt checks live in `cli.py`'s
         // `dispatch`-specific `cmd_dispatch`/`_run_dispatch`, which
@@ -7992,6 +8098,31 @@ mod tests {
                 None => std::env::remove_var("MULTIVERSE_CONFIG"),
             }
         }
+    }
+
+    #[test]
+    fn lane_env_open_refuses_symlink_directory_fifo_and_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lane.env");
+        let target = dir.path().join("target.env");
+        std::fs::write(&target, "TOKEN=private-test-canary\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for candidate in [&path, dir.path(), &dir.path().join("missing")] {
+            let error = validate_lane_env_file(candidate).unwrap_err().to_string();
+            assert!(error.contains(candidate.to_str().unwrap()));
+            assert!(error.contains("line 1:"));
+            assert!(!error.contains("private-test-canary"));
+        }
+        let fifo = dir.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let error = validate_lane_env_file(&fifo).unwrap_err().to_string();
+        assert!(error.contains(fifo.to_str().unwrap()));
+        assert!(error.contains("line 1:"));
+        assert!(error.contains("regular file"));
     }
 
     #[test]

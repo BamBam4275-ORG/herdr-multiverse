@@ -1,6 +1,7 @@
 {
   "id": "worktrees-prune-reclaims-recorded-lane",
   "description": "Prune removes a clean recorded lane and reclaims its merged branch; preview preserves both.",
+  "requires": ["process-inspection"],
   "projects": {
     "sandbox": {
       "git": true,

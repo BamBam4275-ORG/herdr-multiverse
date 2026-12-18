@@ -51,7 +51,9 @@ use mv_engine::nexus_seed::{
 use mv_engine::runner::{deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, Timing};
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::halt::{
-    clear_halt_state, format_halt_line, read_halt_state, write_halt_state, HaltState,
+    clear_halt_state, clear_project_halt_if_prefix, format_halt_line, format_project_halt_line,
+    read_halt_state, read_project_halt_states, write_halt_state, write_project_halt_state,
+    HaltState,
 };
 use mv_state::lifecycle::{
     self as manifest_store, DispatchQueueEntry, FleetSnapshot, LaneRescueReport, LifecycleManifest,
@@ -403,13 +405,11 @@ fn naming_parts<'a>(project: &'a Project, seat: &'a Account) -> (&'a str, &'a st
     (seat.short.as_str(), project.short.as_deref().unwrap_or(""))
 }
 
-/// Deliver the fixed [`WRAP_PROMPT`] to `project`'s live Nexus, found by
-/// identity the same two-step lookup `start --reseed` uses for its own
-/// re-point target ([`find_reseed_target`]): the named roster entry first,
-/// then the unnamed-pane fallback for a Nexus whose first seed never
-/// reached `agent rename` even though `pane rename` already labelled the
-/// pane (card `20261108-b-e3ca35`, shared with `down` for card
-/// `20261116-b-457efa`). A blocked pane is reported, never typed into.
+/// Deliver the fixed [`WRAP_PROMPT`] using the same named/claim/label
+/// lookup as `start --reseed` ([`find_reseed_target`]). Unnamed recovery
+/// requires an agent rooted at the project root in its own workspace.
+/// A labelled pane with no listed agent is still a valid target. A blocked
+/// pane is reported, never typed into.
 fn deliver_wrap_prompt<H: Herdr>(
     herdr: &mut H,
     fleet: &FleetState,
@@ -595,6 +595,10 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
         .map(|values| values.cloned().collect())
         .unwrap_or_default();
     let selected = hub_last(select_projects(&config, &requested)?);
+    let whole_fleet = config
+        .projects
+        .keys()
+        .all(|name| selected.iter().any(|project| &project.name == name));
     let reason = args
         .get_one::<String>("reason")
         .cloned()
@@ -648,7 +652,13 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
     }
 
     if dry_run {
-        println!("would halt: {HALT_REASON_PREFIX}{reason}");
+        if whole_fleet {
+            println!("would halt: {HALT_REASON_PREFIX}{reason}");
+        } else {
+            for project in &selected {
+                println!("would halt project: {}", project.name);
+            }
+        }
         for (project, _) in &open_targets {
             println!(
                 "  {:<width$}would wrap (wait up to {})",
@@ -665,9 +675,18 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
         reason: Some(format!("{HALT_REASON_PREFIX}{reason}")),
         at: Some(utc_timestamp()),
     };
-    write_halt_state(&state_dir, &halt_state)
-        .map_err(|error| Failure::Operation(format!("could not write halt state: {error}")))?;
-    println!("{}", format_halt_line(&halt_state));
+    if whole_fleet {
+        write_halt_state(&state_dir, &halt_state)
+            .map_err(|error| Failure::Operation(format!("could not write halt state: {error}")))?;
+        println!("{}", format_halt_line(&halt_state));
+    } else {
+        for project in &selected {
+            write_project_halt_state(&state_dir, &project.name, &halt_state).map_err(|error| {
+                Failure::Operation(format!("could not write project halt state: {error}"))
+            })?;
+            println!("{}", format_project_halt_line(&project.name, &halt_state));
+        }
+    }
 
     let timing = Timing::default();
     let mut waiting: Vec<(&Project, &Path)> = Vec::new();
@@ -2012,6 +2031,29 @@ fn run_upgrade_resume(
     Ok(())
 }
 
+fn clear_down_project_halts(
+    state_dir: &Path,
+    requested: &[String],
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let states = read_project_halt_states(state_dir).map_err(|error| {
+        Failure::Operation(format!("could not read project halt states: {error}"))
+    })?;
+    for (name, state) in states {
+        if (!requested.is_empty() && !requested.contains(&name)) || !clears_our_halt(&state) {
+            continue;
+        }
+        if dry_run {
+            println!("would clear project halt: {name}");
+        } else if clear_project_halt_if_prefix(state_dir, &name, HALT_REASON_PREFIX)
+            .map_err(|error| Failure::Operation(format!("could not clear project halt: {error}")))?
+        {
+            println!("project {name} halt cleared.");
+        }
+    }
+    Ok(())
+}
+
 /// `multiverse up`'s command handler: bare `up` first tries the upgrade
 /// manifest's hub-first resume. Otherwise snapshot which selected projects
 /// have a pending PASSDOWN, `start` every selected project in-process,
@@ -2030,14 +2072,9 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
     if requested.is_empty() {
         if let Some(manifest) = load_resume_manifest(&config_path, &config, &state_dir)? {
             if dry_run {
-                return run_upgrade_resume(
-                    &config_path,
-                    &config,
-                    &state_dir,
-                    manifest,
-                    timeout,
-                    true,
-                );
+                run_upgrade_resume(&config_path, &config, &state_dir, manifest, timeout, true)?;
+                clear_down_project_halts(&state_dir, &requested, true)?;
+                return Ok(());
             }
             let _lock = manifest_store::acquire_lock(&state_dir).map_err(|err| {
                 Failure::Operation(format!("could not lock upgrade resume: {err}"))
@@ -2045,16 +2082,12 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
             // Re-read after acquiring the lifecycle lock; a concurrent resume
             // may already have consumed it. Never fall through to start --all.
             if let Some(manifest) = load_resume_manifest(&config_path, &config, &state_dir)? {
-                return run_upgrade_resume(
-                    &config_path,
-                    &config,
-                    &state_dir,
-                    manifest,
-                    timeout,
-                    false,
-                );
+                run_upgrade_resume(&config_path, &config, &state_dir, manifest, timeout, false)?;
+                clear_down_project_halts(&state_dir, &requested, false)?;
+                return Ok(());
             }
             println!("Upgrade manifest already consumed by another lifecycle invocation.");
+            clear_down_project_halts(&state_dir, &requested, false)?;
             return Ok(());
         }
     }
@@ -2096,12 +2129,13 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
             );
         }
         let halt = read_halt_state(&state_dir);
-        if clears_our_halt(&halt) {
+        if requested.is_empty() && clears_our_halt(&halt) {
             println!(
                 "would clear fleet halt ({})",
                 halt.reason.as_deref().unwrap_or("")
             );
         }
+        clear_down_project_halts(&state_dir, &requested, true)?;
         return Ok(());
     }
 
@@ -2145,11 +2179,12 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Reported(ERROR));
     }
     let halt = read_halt_state(&state_dir);
-    if clears_our_halt(&halt) {
+    if requested.is_empty() && clears_our_halt(&halt) {
         clear_halt_state(&state_dir)
             .map_err(|error| Failure::Operation(format!("could not clear halt state: {error}")))?;
         println!("fleet halt cleared.");
     }
+    clear_down_project_halts(&state_dir, &requested, false)?;
     Ok(())
 }
 

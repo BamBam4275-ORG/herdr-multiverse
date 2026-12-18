@@ -1893,6 +1893,22 @@ impl LiveSource {
                     (Some(banner), None) => Some(banner),
                     (None, header) => header,
                 };
+                let project_halts = mv_state::halt::read_project_halt_states(&self.state_dir)
+                    .map_err(|error| {
+                        Failure::Operation(format!("could not read project halt states: {error}"))
+                    })?;
+                let lines: Vec<String> = project_halts
+                    .iter()
+                    .map(|(name, state)| mv_state::halt::format_project_halt_line(name, state))
+                    .collect();
+                let header = if lines.is_empty() {
+                    header
+                } else {
+                    Some(match header {
+                        Some(header) => format!("{}\n{header}", lines.join("\n")),
+                        None => lines.join("\n"),
+                    })
+                };
                 Ok((header, view))
             }
         }

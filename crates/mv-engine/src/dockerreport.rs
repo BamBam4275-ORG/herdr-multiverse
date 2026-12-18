@@ -12,11 +12,13 @@ use mv_herdr::argv::HerdrCommand;
 use mv_herdr::error::HerdrError;
 use serde_json::Value;
 
-/// Docker label holding a workload's `project/task` owner, e.g.
-/// `multiverse.owner=demo/20261102-builder-abcdef`.
+/// Docker label holding a workload's project owner. Legacy `project/task`
+/// values remain accepted for history and existing containers.
 pub const OWNER_LABEL: &str = "multiverse.owner";
-/// Docker label marking a workload as one this module may ever report on
-/// for cleanup purposes; absent or not `"1"` means "not ours to touch".
+/// Docker label holding the optional full task id.
+pub const TASK_LABEL: &str = "multiverse.task";
+/// Docker label marking a temporary workload. Legacy `mvt-*` names also
+/// count as temporary, but never establish ownership.
 pub const TEMP_LABEL: &str = "multiverse.temp";
 /// Reason emitted when `[docker] context` is unset and no `docker` probe is run.
 pub const NOT_CONFIGURED_REASON: &str = "not configured ([docker] context unset)";
@@ -68,7 +70,7 @@ pub enum DockerReportError {
 }
 
 /// One row from `docker ps`, kept only when it carries [`OWNER_LABEL`] or
-/// [`TEMP_LABEL`].
+/// [`TEMP_LABEL`], or has a legacy `mvt-*` name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Container {
     pub id: String,
@@ -76,17 +78,87 @@ pub struct Container {
     pub image: String,
     pub status: String,
     pub owner: Option<String>,
+    pub task: Option<String>,
     pub temporary: bool,
 }
 
 impl Container {
-    /// Full project/task ownership, including Nexus one-offs whose task is
-    /// `orch`. This is attribution, never proof that cleanup is safe.
-    pub fn owner_parts(&self) -> Option<(&str, &str)> {
-        let (project, task) = self.owner.as_deref()?.split_once('/')?;
-        (crate::directives::valid_project_name(project) && mv_core::id::is_valid_identifier(task))
-            .then_some((project, task))
+    /// Valid project ownership with an optional task, accepting both current
+    /// labels and legacy `project/task` owners. Attribution never proves that
+    /// cleanup is safe. A taskless owner is a project-level Nexus one-off.
+    pub fn owner_parts(&self) -> Option<(&str, Option<&str>)> {
+        owner_parts(self.owner.as_deref()?, self.task.as_deref())
     }
+}
+
+fn owner_parts<'a>(owner: &'a str, task: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
+    let (project, legacy_task) = match owner.split_once('/') {
+        Some((project, task)) if mv_core::id::is_valid_identifier(task) => (project, Some(task)),
+        Some(_) => return None,
+        None => (owner, None),
+    };
+    if !crate::directives::valid_project_name(project) {
+        return None;
+    }
+    let task = task.or(legacy_task);
+    if task.is_some_and(|task| !mv_core::id::is_valid_identifier(task)) {
+        return None;
+    }
+    Some((project, task))
+}
+
+fn temporary(name: &str, labels: &BTreeMap<String, String>) -> bool {
+    labels.get(TEMP_LABEL).is_some_and(|value| value == "1") || name.starts_with("mvt-")
+}
+
+fn lifetime_seconds(value: &str) -> Option<i64> {
+    let unit = *value.as_bytes().last()?;
+    let multiplier = match unit {
+        b'm' => 60,
+        b'h' => 3600,
+        b'd' => 86400,
+        _ => return None,
+    };
+    let digits = &value[..value.len() - 1];
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = digits.parse::<i64>().ok()?.checked_mul(multiplier)?;
+    (seconds > 0).then_some(seconds)
+}
+
+/// Docker ps provides creation time, not the last start time. Use it as the
+/// conservative age for lifetime advice; stopped containers cannot be overrun.
+fn standard_advisories(
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    running: bool,
+    created: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if temporary(name, labels) {
+        match labels.get("multiverse.lifetime") {
+            None => lines.push(format!("{name}: temporary workload missing multiverse.lifetime")),
+            Some(value) => match lifetime_seconds(value) {
+                None => lines.push(format!(
+                    "{name}: malformed multiverse.lifetime={value} (expected positive integer and m, h or d)"
+                )),
+                Some(seconds) if running && created.is_some_and(|created| (now - created).whole_seconds() > seconds) => {
+                    lines.push(format!("{name}: over lifetime ({value})"));
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    if (labels.contains_key(OWNER_LABEL) || temporary(name, labels))
+        && labels
+            .get("multiverse.purpose")
+            .is_none_or(|purpose| purpose.trim().is_empty())
+    {
+        lines.push(format!("{name}: workload missing multiverse.purpose"));
+    }
+    lines
 }
 
 /// Labelled Multiverse workloads found by one `docker ps` probe, for
@@ -159,6 +231,10 @@ pub fn collect(docker_context: Option<&str>) -> Result<DockerReport, DockerRepor
 /// Parse `docker ps --all --no-trunc --format '{{json .}}'`. Unknown Docker
 /// fields are ignored. A failed/malformed probe never becomes an empty report.
 pub fn parse_ps(text: &str) -> Result<DockerReport, DockerReportError> {
+    parse_ps_at(text, mv_core::time::now_utc())
+}
+
+fn parse_ps_at(text: &str, now: time::OffsetDateTime) -> Result<DockerReport, DockerReportError> {
     let mut report = DockerReport::default();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -195,7 +271,8 @@ pub fn parse_ps(text: &str) -> Result<DockerReport, DockerReportError> {
             Some(_) => return Err(malformed("Labels must be a string or object".into())),
         };
         let owner = labels.get(OWNER_LABEL).cloned();
-        let temporary = labels.get(TEMP_LABEL).is_some_and(|value| value == "1");
+        let name = row.get("Names").and_then(Value::as_str).unwrap_or("");
+        let temporary = temporary(name, &labels);
         if owner.is_none() && !temporary {
             continue;
         }
@@ -212,6 +289,7 @@ pub fn parse_ps(text: &str) -> Result<DockerReport, DockerReportError> {
             image: field("Image")?,
             status: field("Status")?,
             owner,
+            task: labels.get(TASK_LABEL).cloned(),
             temporary,
         };
         if container.owner_parts().is_none() {
@@ -220,12 +298,22 @@ pub fn parse_ps(text: &str) -> Result<DockerReport, DockerReportError> {
                 clean(&container.name)
             ));
         }
-        if !temporary {
+        if !temporary && labels.get(TEMP_LABEL).is_none_or(|value| value != "0") {
             report.warnings.push(format!(
                 "{}: owned workload has no multiverse.temp=1 label",
                 clean(&container.name)
             ));
         }
+        report.warnings.extend(standard_advisories(
+            &clean(&container.name),
+            &labels,
+            row.get("State").and_then(Value::as_str) == Some("running")
+                || container.status.starts_with("Up"),
+            row.get("CreatedAt")
+                .and_then(Value::as_str)
+                .and_then(docker_timestamp),
+            now,
+        ));
         report.containers.push(container);
     }
     report
@@ -249,7 +337,13 @@ pub fn render(report: &DockerReport) -> String {
     for container in &report.containers {
         text.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\n",
-            clean(container.owner.as_deref().unwrap_or("(unowned)")),
+            clean(&match container.owner_parts() {
+                Some((project, Some(task))) => format!("{project}/{task}"),
+                _ => container
+                    .owner
+                    .clone()
+                    .unwrap_or_else(|| "(unowned)".into()),
+            }),
             clean(&container.name),
             clean(&container.image),
             clean(&container.status),
@@ -269,18 +363,19 @@ mod tests {
     #[test]
     fn labels_not_names_determine_attribution_and_order() {
         let data = concat!(
-            "{\"ID\":\"production\",\"Names\":\"mvt-demo-abcdef-test\",\"Labels\":\"\"}\n",
+            "{\"ID\":\"production\",\"Names\":\"mvt-demo-abcdef-test\",\"Image\":\"test:1\",\"Status\":\"Up\",\"Labels\":\"\"}\n",
             "{\"ID\":\"b\",\"Names\":\"mvt-demo-abcdef-test\",\"Image\":\"test:1\",\"Status\":\"Exited (0)\",\"Labels\":\"multiverse.owner=demo/20261102-builder-abcdef,multiverse.temp=1,extra=a=b\"}\n",
             "{\"ID\":\"a\",\"Names\":\"one-off\",\"Image\":\"test:2\",\"Status\":\"Up 2 minutes\",\"Labels\":{\"multiverse.owner\":\"demo/orch\",\"multiverse.temp\":\"1\"}}\n",
         );
         let report = parse_ps(data).unwrap();
-        assert_eq!(report.containers.len(), 2);
-        assert!(report.warnings.is_empty());
+        assert_eq!(report.containers.len(), 3);
+        assert_eq!(report.warnings.len(), 7);
         assert_eq!(
-            report.containers[0].owner_parts(),
-            Some(("demo", "20261102-builder-abcdef"))
+            report.containers[1].owner_parts(),
+            Some(("demo", Some("20261102-builder-abcdef")))
         );
-        assert!(report.containers.iter().all(|c| c.id != "production"));
+        assert!(report.containers[0].temporary);
+        assert!(report.containers[0].owner_parts().is_none());
         assert!(render(&report).contains("Exited (0)"));
     }
 
@@ -300,7 +395,150 @@ mod tests {
         }
         let report = parse_ps("{\"ID\":\"x\",\"Names\":\"unowned\",\"Image\":\"test:1\",\"Status\":\"Up\",\"Labels\":\"multiverse.temp=1,multiverse.owner=demo/../escape\"}").unwrap();
         assert!(report.containers[0].owner_parts().is_none());
-        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(report.warnings.len(), 3);
+    }
+
+    fn fixed_now() -> time::OffsetDateTime {
+        mv_core::time::parse_flexible("2026-11-06T12:00:00Z").unwrap()
+    }
+
+    fn labelled_row(labels: Value) -> Value {
+        serde_json::json!({
+            "ID": "test", "Names": "demo-test-temp-abcdef", "Image": "test:1",
+            "Status": "Up 2 hours", "State": "running",
+            "CreatedAt": "2026-11-06 10:00:00 +0000 UTC", "Labels": labels,
+        })
+    }
+
+    #[test]
+    fn current_and_legacy_task_owners_render_identically() {
+        let current = labelled_row(serde_json::json!({
+            OWNER_LABEL: "demo", TASK_LABEL: "20261102-builder-abcdef",
+            TEMP_LABEL: "1", "multiverse.purpose": "test", "multiverse.lifetime": "1d",
+        }));
+        let legacy = labelled_row(serde_json::json!({
+            OWNER_LABEL: "demo/20261102-builder-abcdef",
+            TEMP_LABEL: "1", "multiverse.purpose": "test", "multiverse.lifetime": "1d",
+        }));
+        let current = parse_ps_at(&current.to_string(), fixed_now()).unwrap();
+        let legacy = parse_ps_at(&legacy.to_string(), fixed_now()).unwrap();
+        assert_eq!(
+            current.containers[0].owner_parts(),
+            Some(("demo", Some("20261102-builder-abcdef")))
+        );
+        assert!(current.warnings.is_empty());
+        assert_eq!(render(&current), render(&legacy));
+    }
+
+    #[test]
+    fn project_only_temp_is_owned_and_valid_production_needs_no_lifetime() {
+        for temp in ["0", "1"] {
+            let mut labels = serde_json::json!({OWNER_LABEL: "demo", TEMP_LABEL: temp, "multiverse.purpose": "test"});
+            if temp == "1" {
+                labels["multiverse.lifetime"] = "1d".into();
+            }
+            let report = parse_ps_at(&labelled_row(labels).to_string(), fixed_now()).unwrap();
+            assert_eq!(report.containers[0].owner_parts(), Some(("demo", None)));
+            assert_eq!(report.containers[0].temporary, temp == "1");
+            assert!(report.warnings.is_empty(), "{report:?}");
+            assert!(render(&report).contains("demo\tdemo-test-temp-abcdef"));
+            assert!(!render(&report).contains("unowned"));
+        }
+    }
+
+    #[test]
+    fn traversal_owners_and_task_labels_are_rejected() {
+        for owner in ["demo/../x", "../x"] {
+            for task in [None, Some("20261102-builder-abcdef")] {
+                let mut labels = serde_json::json!({OWNER_LABEL: owner, TEMP_LABEL: "1"});
+                if let Some(task) = task {
+                    labels[TASK_LABEL] = task.into();
+                }
+                let report = parse_ps_at(&labelled_row(labels).to_string(), fixed_now()).unwrap();
+                assert!(report.containers[0].owner_parts().is_none());
+                assert!(report
+                    .warnings
+                    .iter()
+                    .any(|line| line.contains("no valid project/task owner")));
+            }
+        }
+        for task in ["../x", "demo/../x", ""] {
+            assert!(owner_parts("demo", Some(task)).is_none());
+        }
+    }
+
+    #[test]
+    fn temporary_lifetime_and_purpose_advisories_are_specific() {
+        for lifetime in [
+            None,
+            Some("90"),
+            Some("1w"),
+            Some("h1"),
+            Some(""),
+            Some("0h"),
+            Some("999999999999999999999d"),
+        ] {
+            let mut labels = serde_json::json!({OWNER_LABEL: "demo", TEMP_LABEL: "1", "multiverse.purpose": "test"});
+            if let Some(lifetime) = lifetime {
+                labels["multiverse.lifetime"] = lifetime.into();
+            }
+            let report = parse_ps_at(&labelled_row(labels).to_string(), fixed_now()).unwrap();
+            assert_eq!(report.warnings.len(), 1);
+            let expected = if lifetime.is_none() {
+                "missing multiverse.lifetime"
+            } else {
+                "malformed multiverse.lifetime"
+            };
+            assert!(report.warnings[0].contains(expected), "{report:?}");
+        }
+        for purpose in [None, Some(""), Some("  ")] {
+            let mut labels = serde_json::json!({OWNER_LABEL: "demo", TEMP_LABEL: "1", "multiverse.lifetime": "1d"});
+            if let Some(purpose) = purpose {
+                labels["multiverse.purpose"] = purpose.into();
+            }
+            let report = parse_ps_at(&labelled_row(labels).to_string(), fixed_now()).unwrap();
+            assert_eq!(
+                report.warnings,
+                ["demo-test-temp-abcdef: workload missing multiverse.purpose"]
+            );
+        }
+        for (text, seconds) in [("30m", 1800), ("2h", 7200), ("1d", 86400)] {
+            assert_eq!(lifetime_seconds(text), Some(seconds));
+        }
+    }
+
+    #[test]
+    fn lifetime_advice_uses_fixed_clock_and_only_running_containers() {
+        for (lifetime, over) in [("1h", true), ("2h", false), ("1d", false)] {
+            let mut row = labelled_row(
+                serde_json::json!({OWNER_LABEL: "demo", TEMP_LABEL: "1", "multiverse.purpose": "test", "multiverse.lifetime": lifetime}),
+            );
+            let report = parse_ps_at(&row.to_string(), fixed_now()).unwrap();
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|line| line.contains("over lifetime")),
+                over
+            );
+            row["State"] = "exited".into();
+            row["Status"] = "Exited (0)".into();
+            assert!(parse_ps_at(&row.to_string(), fixed_now())
+                .unwrap()
+                .warnings
+                .is_empty());
+            row["State"] = "running".into();
+            row["CreatedAt"] = "2026-11-06 13:00:00 +0000 UTC".into();
+            assert!(parse_ps_at(&row.to_string(), fixed_now())
+                .unwrap()
+                .warnings
+                .is_empty());
+            row["CreatedAt"] = "unknown".into();
+            assert!(parse_ps_at(&row.to_string(), fixed_now())
+                .unwrap()
+                .warnings
+                .is_empty());
+        }
     }
 
     #[cfg(unix)]
@@ -518,8 +756,8 @@ pub fn report_with(
 /// Same as [`report_with`], but with an explicit clock and the set of
 /// task owners whose temp containers are still in progress (so
 /// `container_lines` doesn't flag them as stale leftovers). `None` means
-/// "no in-progress context" — every temp container with an owner is then
-/// eligible to be reported stale.
+/// "no in-progress context"; no stale-task inference is then made. Project-only
+/// temp owners never imply a finished task.
 pub fn report_with_context(
     now: time::OffsetDateTime,
     in_progress_owners: Option<&std::collections::BTreeSet<String>>,
@@ -645,7 +883,10 @@ pub fn report_with_context(
                 .unwrap_or_else(|| {
                     labels
                         .get(OWNER_LABEL)
-                        .map(|owner| owner.split('/').next().unwrap_or("").to_owned())
+                        .and_then(|owner| {
+                            owner_parts(owner, labels.get(TASK_LABEL).map(String::as_str))
+                        })
+                        .map(|(project, _)| project.to_owned())
                         .unwrap_or_default()
                 });
             if !project.is_empty() {
@@ -705,6 +946,12 @@ fn host_field(row: &Value, key: &str) -> String {
 }
 
 fn host_labels(row: &Value) -> BTreeMap<String, String> {
+    if let Some(labels) = row.get("Labels").and_then(Value::as_object) {
+        return labels
+            .iter()
+            .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
+            .collect();
+    }
     host_field(row, "Labels")
         .split(',')
         .filter(|part| !part.is_empty())
@@ -739,70 +986,85 @@ fn container_lines(
     // 2=random-named unlabeled, 3=stale temp. Each row lands in at most one
     // group; within a group, rows are sorted by name below.
     let mut groups: [Vec<(String, String)>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut advisories = Vec::new();
     for row in rows {
         let name = host_field(row, "Names");
         let labels = host_labels(row);
+        let created = docker_timestamp(&host_field(row, "CreatedAt"));
+        advisories.extend(standard_advisories(
+            &name,
+            &labels,
+            host_field(row, "State").eq_ignore_ascii_case("running"),
+            created,
+            now,
+        ));
         if labels.contains_key("com.docker.compose.project") {
             continue;
         }
         let owner = labels.get(OWNER_LABEL);
-        let suffix = owner
+        let task_owner = owner
+            .and_then(|owner| owner_parts(owner, labels.get(TASK_LABEL).map(String::as_str)))
+            .and_then(|(project, task)| task.map(|task| format!("{project}/{task}")));
+        let suffix = task_owner
+            .as_deref()
+            .or(owner.map(String::as_str))
             .map(|owner| format!(" owner={owner}"))
             .unwrap_or_else(|| " unlabeled".into());
-        let created = docker_timestamp(&host_field(row, "CreatedAt"));
         let age = created
             .map(|created| mv_state::tasks::format_elapsed(now - created))
             .unwrap_or_else(|| "unknown age".into());
-        let (group, line) = if labels.get(TEMP_LABEL).is_some_and(|s| s == "1")
-            && owner.is_some()
-            && in_progress_owners.is_some()
-        {
-            if in_progress_owners.is_some_and(|owners| owners.contains(owner.unwrap())) {
-                continue;
-            }
-            (
-                3,
-                format!("docker: stale temp container {name} ({age}){suffix}"),
-            )
-        } else {
-            match host_field(row, "State").to_ascii_lowercase().as_str() {
-                "exited" | "created" => (
-                    0,
-                    format!("docker: stopped container {name} ({age}){suffix}"),
-                ),
-                "running" => {
-                    let Some(created) = created else { continue };
-                    let elapsed = now - created;
-                    let random = name.split_once('_').is_some_and(|(a, b)| {
-                        !a.is_empty()
-                            && !b.is_empty()
-                            && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_lowercase())
-                    });
-                    if owner.is_none() && random {
-                        (
-                            2,
-                            format!("docker: random-named container {name} up {age} unlabeled"),
-                        )
-                    } else if elapsed >= time::Duration::hours(1) {
-                        (
-                            1,
-                            format!("docker: loose container {name} up {age}{suffix}"),
-                        )
-                    } else {
-                        continue;
-                    }
+        let (group, line) =
+            if temporary(&name, &labels) && task_owner.is_some() && in_progress_owners.is_some() {
+                if in_progress_owners
+                    .is_some_and(|owners| owners.contains(task_owner.as_ref().unwrap()))
+                {
+                    continue;
                 }
-                _ => continue,
-            }
-        };
+                (
+                    3,
+                    format!("docker: stale temp container {name} ({age}){suffix}"),
+                )
+            } else {
+                match host_field(row, "State").to_ascii_lowercase().as_str() {
+                    "exited" | "created" => (
+                        0,
+                        format!("docker: stopped container {name} ({age}){suffix}"),
+                    ),
+                    "running" => {
+                        let Some(created) = created else { continue };
+                        let elapsed = now - created;
+                        let random = name.split_once('_').is_some_and(|(a, b)| {
+                            !a.is_empty()
+                                && !b.is_empty()
+                                && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_lowercase())
+                        });
+                        if owner.is_none() && random {
+                            (
+                                2,
+                                format!("docker: random-named container {name} up {age} unlabeled"),
+                            )
+                        } else if elapsed >= time::Duration::hours(1) {
+                            (
+                                1,
+                                format!("docker: loose container {name} up {age}{suffix}"),
+                            )
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+            };
         groups[group].push((name, line));
     }
+    advisories.sort();
     groups
         .into_iter()
         .flat_map(|mut group| {
             group.sort_by(|a, b| a.0.cmp(&b.0));
             group.into_iter().map(|(_, line)| line)
         })
+        .chain(advisories.into_iter().map(|line| format!("docker: {line}")))
         .collect()
 }
 
@@ -860,6 +1122,12 @@ mod host_tests {
                 "docker: loose container loose up 2 hr owner=demo/orch",
                 "docker: random-named container happy_otter up 30 sec unlabeled",
                 "docker: stale temp container temp (30 sec) owner=demo/finished",
+                "docker: a-stop: workload missing multiverse.purpose",
+                "docker: live: temporary workload missing multiverse.lifetime",
+                "docker: live: workload missing multiverse.purpose",
+                "docker: loose: workload missing multiverse.purpose",
+                "docker: temp: temporary workload missing multiverse.lifetime",
+                "docker: temp: workload missing multiverse.purpose",
             ]
         );
         assert!(docker_timestamp("bad").is_none());
@@ -891,8 +1159,61 @@ mod host_tests {
                 now(),
                 None
             ),
-            ["docker: stopped container temp (2 hr) owner=demo/live"]
+            [
+                "docker: stopped container temp (2 hr) owner=demo/live",
+                "docker: temp: temporary workload missing multiverse.lifetime",
+                "docker: temp: workload missing multiverse.purpose",
+            ]
         );
+    }
+
+    #[test]
+    fn current_task_labels_and_project_one_offs_keep_host_attribution() {
+        let owners = BTreeSet::from(["demo/live".to_owned()]);
+        let base = "multiverse.owner=demo,multiverse.temp=1,multiverse.purpose=test,multiverse.lifetime=1d";
+        let old = "2026-11-06 10:00:00 +0000 UTC";
+        let rows = [
+            container(
+                "live",
+                "running",
+                &format!("{base},multiverse.task=live"),
+                old,
+            ),
+            container(
+                "finished",
+                "running",
+                &format!("{base},multiverse.task=finished"),
+                old,
+            ),
+            container("one-off", "running", base, old),
+        ];
+        assert_eq!(
+            container_lines(&rows, now(), Some(&owners)),
+            [
+                "docker: loose container one-off up 2 hr owner=demo",
+                "docker: stale temp container finished (2 hr) owner=demo/finished",
+            ]
+        );
+    }
+
+    #[test]
+    fn host_advisories_include_live_tasks_compose_and_legacy_temp_names() {
+        let owners = BTreeSet::from(["demo/live".to_owned()]);
+        let old = "2026-11-06 10:00:00 +0000 UTC";
+        let rows = [
+            container("live", "running", "multiverse.owner=demo,multiverse.task=live,multiverse.temp=1,multiverse.lifetime=1h", old),
+            container("compose", "running", "com.docker.compose.project=demo,multiverse.owner=demo,multiverse.temp=1,multiverse.lifetime=90", old),
+            container("mvt-demo-abcdef-test", "running", "", old),
+        ];
+        assert_eq!(container_lines(&rows, now(), Some(&owners)), [
+            "docker: loose container mvt-demo-abcdef-test up 2 hr unlabeled",
+            "docker: compose: malformed multiverse.lifetime=90 (expected positive integer and m, h or d)",
+            "docker: compose: workload missing multiverse.purpose",
+            "docker: live: over lifetime (1h)",
+            "docker: live: workload missing multiverse.purpose",
+            "docker: mvt-demo-abcdef-test: temporary workload missing multiverse.lifetime",
+            "docker: mvt-demo-abcdef-test: workload missing multiverse.purpose",
+        ]);
     }
 
     #[test]
@@ -939,6 +1260,7 @@ mod host_tests {
             "every docker probe must begin with --context build-host: {calls:?}"
         );
         assert_eq!(report.lines, [
+            "docker: owned: workload missing multiverse.purpose",
             "docker: local keeps 3 images (deployed + previous is the rule)",
             "docker: volume labeled project=label (compose label)",
             "docker: volume orphan unattributed",

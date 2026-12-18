@@ -15,6 +15,7 @@
 
 pub mod edit;
 pub mod error;
+pub mod lane_env;
 pub mod load;
 pub mod migrate;
 pub mod placeholder;

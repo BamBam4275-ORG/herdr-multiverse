@@ -460,7 +460,7 @@ mod tests {
     fn docker_skill_is_a_task_scoped_container_recipe() {
         let body = playbook_from("docker", &Source::Embedded).unwrap();
         assert!(body.contains("MULTIVERSE_TASK_ID"));
-        assert!(body.contains("mvt-<project>-<task6>-<purpose>"));
+        assert!(body.contains("<project>-<purpose>-temp-<task6>"));
         assert!(body.contains("multiverse.owner"));
         assert!(body.contains("multiverse.temp=1"));
         assert!(body.contains("docker compose -p"));
@@ -471,8 +471,20 @@ mod tests {
     #[test]
     fn docker_skill_uses_the_configured_project_key_for_owner_labels() {
         let body = playbook_from("docker", &Source::Embedded).unwrap();
-        assert!(body.contains("multiverse.owner=multiverse/${TASK_ID}"));
-        assert!(!body.contains("multiverse.owner=Multiverse/${TASK_ID}"));
+        assert!(body.contains("multiverse.owner=multiverse"));
+        assert!(!body.contains("multiverse.owner=Multiverse"));
+    }
+
+    #[test]
+    fn docker_cleanup_filters_on_both_project_and_task() {
+        let body = playbook_from("docker", &Source::Embedded).unwrap();
+        let cleanup = body.lines().find(|line| line.starts_with("IDS=")).unwrap();
+        assert!(cleanup.contains("--filter \"label=multiverse.owner=multiverse\""));
+        assert!(cleanup.contains("--filter \"label=multiverse.task=${TASK_ID}\""));
+        assert!(!cleanup.contains("multiverse.owner=multiverse/"));
+        assert!(body.contains("multiverse.purpose=test"));
+        assert!(body.contains("multiverse.lifetime=1h"));
+        assert!(body.contains("multiverse.task=${MULTIVERSE_TASK_ID}"));
     }
 
     #[test]

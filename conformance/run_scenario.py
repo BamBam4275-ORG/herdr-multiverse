@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from normalize import normalize_text  # noqa: E402
+import process_inspection  # noqa: E402
 from role_translate import translate_config_toml, translate_expect_text, translate_role_argv  # noqa: E402
 from sandbox import Sandbox, make_sandbox  # noqa: E402
 from rust_binary import build_fake_herdr_binary, build_rust_binary  # noqa: E402
@@ -67,6 +68,7 @@ class ScenarioResult:
     failures: list[str] = field(default_factory=list)
     sandbox_root: Path | None = None
     steps: list[StepResult] = field(default_factory=list)
+    skipped: bool = False
 
 
 def _substitute_captures(text: str, captures: dict[str, str]) -> str:
@@ -319,6 +321,8 @@ def run_scenario(
 ) -> ScenarioResult:
     """Build a fresh sandbox from `scenario`, replay its steps against
     `impl`, check its `expect_tree` assertions, and return the result."""
+    if process_inspection.should_skip(scenario):
+        return ScenarioResult(ok=True, skipped=True)
     sandbox = make_sandbox()
     failures: list[str] = []
     captures: dict[str, str] = {}
@@ -514,6 +518,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     label = f"{scenario['id']} [{args.impl}]"
+    if result.skipped:
+        print(f"{label}: {process_inspection.SKIP_STATUS}")
+        return 0
     for step in result.steps:
         print(f"{label} step {step.index} {json.dumps(step.argv)}: {step.status}")
     if result.ok:

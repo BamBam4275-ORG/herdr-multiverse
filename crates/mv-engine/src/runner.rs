@@ -107,6 +107,10 @@ pub trait DispatchStore {
     /// held — see the trait-level doc above for everything this must do
     /// before returning.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
+    /// Validated worker-only environment path. Other launchers leave it unset.
+    fn lane_env_file(&self) -> Option<&Path> {
+        None
+    }
     /// Hub root resolved from this dispatch's already loaded configuration.
     /// Stores without a configured hub grant no additional access. Never load
     /// ambient configuration here; the adapter owns the dispatch's inputs.
@@ -700,6 +704,7 @@ fn command_launch_line_with_cd(
     cd: &str,
     command: &str,
     native_args: &[String],
+    lane_env_file: Option<&Path>,
 ) -> Result<String, RunnerError> {
     #[cfg(test)]
     if let Some(hook) = COMMAND_LAUNCH_LINE_HOOK.get() {
@@ -711,9 +716,8 @@ fn command_launch_line_with_cd(
         .map(|s| quote(s))
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(format!(
-        "{cd} && unset MULTIVERSE_NEXUS_TOKEN && {command} {args}"
-    ))
+    let setup = environment_setup_line(cd, &["MULTIVERSE_NEXUS_TOKEN"], lane_env_file);
+    Ok(format!("{setup} && {command} {args}"))
 }
 
 /// The command route's full launch line — `cd`, the shell-quoted
@@ -728,7 +732,32 @@ pub fn command_launch_line(
     native_args: &[String],
 ) -> Result<String, RunnerError> {
     let cd = format!("cd {}", quote(&cwd.to_string_lossy()));
-    command_launch_line_with_cd(&cd, command, native_args)
+    command_launch_line_with_cd(&cd, command, native_args, None)
+}
+
+/// The shared preview/runner launch builder with an optional project file.
+/// Only its quoted path is included; values never enter a Herdr command.
+pub fn command_launch_line_with_env(
+    cwd: &Path,
+    command: &str,
+    native_args: &[String],
+    lane_env_file: Option<&Path>,
+) -> Result<String, RunnerError> {
+    let cd = format!("cd {}", quote(&cwd.to_string_lossy()));
+    command_launch_line_with_cd(&cd, command, native_args, lane_env_file)
+}
+
+/// Shell setup shared by command launches and Herdr's agent-start route.
+/// The group keeps both sourcing and the agent conditional on a successful cd.
+pub fn environment_setup_line(cd: &str, clear: &[&str], lane_env_file: Option<&Path>) -> String {
+    let mut line = format!("{cd} && {}", argv::clear_auth_script(clear));
+    if let Some(path) = lane_env_file {
+        line.push_str(&format!(
+            " && {{ set -a; . {}; set +a; }}",
+            quote(&path.to_string_lossy())
+        ));
+    }
+    line
 }
 
 fn is_shell_identifier(name: &str) -> bool {
@@ -3386,7 +3415,7 @@ fn start_agent_in_pane<S: DispatchStore>(
     if let Some(command) = &launch.command {
         let script = write_launch_script(
             launch,
-            &command_launch_line_with_cd(&cd, command, &launch.native_args)?,
+            &command_launch_line_with_cd(&cd, command, &launch.native_args, store.lane_env_file())?,
         )?;
         let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
         checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
@@ -3411,7 +3440,7 @@ fn start_agent_in_pane<S: DispatchStore>(
         let script = if vars.is_empty() {
             cd
         } else {
-            format!("{cd} && {}", argv::clear_auth_script(&vars))
+            environment_setup_line(&cd, &vars, store.lane_env_file())
         };
         checked(herdr, pane_run_checked(pane, &script)?, COMMAND_TIMEOUT)?;
         let result = herdr.call(
@@ -4198,6 +4227,7 @@ mod tests {
     }
     struct Store {
         launch: PreparedLaunch,
+        lane_env_file: Option<PathBuf>,
         hub_root: Result<Option<PathBuf>, String>,
         locks: Arc<AtomicU8>,
         released: usize,
@@ -4228,6 +4258,9 @@ mod tests {
     }
     impl DispatchStore for Store {
         type Guard = Guard;
+        fn lane_env_file(&self) -> Option<&Path> {
+            self.lane_env_file.as_deref()
+        }
         fn lock_fleet(&mut self) -> Result<Guard, RunnerError> {
             assert_eq!(self.locks.swap(1, Ordering::SeqCst), 0);
             Ok(Guard {
@@ -5574,6 +5607,7 @@ mod tests {
         };
         let store = Store {
             launch,
+            lane_env_file: None,
             hub_root: Ok(None),
             locks: locks.clone(),
             released: 0,
@@ -5649,6 +5683,84 @@ mod tests {
             prompt: Duration::ZERO,
             poll: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn lane_env_accepted_values_reach_the_agent_literally_in_an_empty_environment() {
+        let (_sandbox, store, _fake) = fixture();
+        let values = [
+            "",
+            "=",
+            ":",
+            "/",
+            "%",
+            "+",
+            ",",
+            "@",
+            "-",
+            ".",
+            "_",
+            "abcXYZ019",
+            "https://example.invalid/a:b@c",
+            "a=b:/%+,@-._",
+        ];
+        fs::create_dir_all(task_dir(&store.launch)).unwrap();
+        let env_path = store.launch.project_root.join("lane's environment.env");
+        let contents: String = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| format!("VALUE_{i}={value}\n"))
+            .collect();
+        fs::write(&env_path, &contents).unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = File::open(&env_path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let uid = file.metadata().unwrap().uid();
+        assert_eq!(
+            mv_config::lane_env::validate(&env_path, file, uid)
+                .unwrap()
+                .len(),
+            values.len()
+        );
+        let references = (0..values.len())
+            .map(|i| format!("\"$VALUE_{i}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let native = vec!["-c".into(), format!("printf '%s\\0' {references}")];
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.bytes().chain([0]))
+            .collect();
+        let line =
+            command_launch_line_with_env(&store.launch.cwd, "/bin/sh", &native, Some(&env_path))
+                .unwrap();
+        assert!(!line.contains("https://example.invalid"));
+        let script = write_launch_script(&store.launch, &line).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
+
+        // Herdr's agent-start route first runs this setup in the pane shell.
+        // A child must inherit exactly the same literal values there too.
+        let setup = environment_setup_line(
+            &format!("cd {}", quote(&store.launch.cwd.to_string_lossy())),
+            &["MULTIVERSE_NEXUS_TOKEN"],
+            Some(&env_path),
+        );
+        let fallback = format!("{setup} && /bin/sh -c {}", quote(&native[1]));
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", &fallback])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
     }
 
     #[test]
@@ -7271,6 +7383,32 @@ mod tests {
             refused.to_string().starts_with(&previewed.to_string()),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn lane_env_launch_script_byte_equals_the_shared_launch_builder() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let path = store.launch.project_root.join("lane.env");
+        fs::write(&path, "CANARY=private-canary-456\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        store.lane_env_file = Some(path.clone());
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper --flag 'two words'".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let line = command_launch_line_with_env(
+            &task.launch.cwd,
+            task.launch.command.as_deref().unwrap(),
+            &task.launch.native_args,
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap(),
+            format!("{line}\n")
+        );
+        assert!(!line.contains("private-canary-456"));
+        assert!(line.contains(" && unset MULTIVERSE_NEXUS_TOKEN && { set -a; . "));
     }
 
     /// Card `20261207-b-942d0e`: the pane title names the program after a

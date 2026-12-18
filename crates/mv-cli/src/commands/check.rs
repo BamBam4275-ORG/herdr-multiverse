@@ -378,9 +378,11 @@ fn project_advisories(name: &str, root: &Path) -> Vec<String> {
 fn prunable_count(root: &Path) -> Result<usize, String> {
     use mv_state::worktrees::{BranchOutcome, HerdrLaneObserver, PruneOutcome, Worktrees};
     let worktrees = Worktrees::new(root).map_err(|error| error.to_string())?;
+    let regenerable =
+        mv_config::roster::lane_setup_regenerable(root).map_err(|error| error.to_string())?;
     let mut observer = HerdrLaneObserver::new(root);
     let lanes = worktrees
-        .prune(&mut observer, false, true)
+        .prune(&mut observer, false, true, &regenerable)
         .map_err(|error| error.to_string())?;
     let branches = worktrees
         .prune_orphans(true)
@@ -1714,6 +1716,19 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             project.min_slots,
             hub_project_note(&project.name)
         ));
+        if let Some(path) = config.lane_env_files.get(&project.name) {
+            match super::dispatch::validate_lane_env_file(path) {
+                Ok(keys) => project_lines.push(format!(
+                    "    lane_env_file: {} ({} keys)",
+                    path.display(),
+                    keys.len()
+                )),
+                Err(error) => {
+                    project_lines.push(format!("    {error}"));
+                    unresolved = true;
+                }
+            }
+        }
         if project_path(project).is_none() {
             unresolved = true;
         }

@@ -392,7 +392,7 @@ fn prune_workload_expect(history: &History, lanes: usize, refusal: &str) -> Vec<
         &mut timings,
         "worktree_prune_dry_run_status_scan",
         10.0,
-        || store.prune(&mut IdleObserver, false, true).unwrap(),
+        || store.prune(&mut IdleObserver, false, true, &[]).unwrap(),
     );
     assert_eq!(outcomes.len(), lanes);
     for (outcome, lane) in outcomes.iter().zip(&found) {
@@ -480,7 +480,7 @@ pub fn prune_archive_candidate_workload(history: &History, lanes: usize) -> Vec<
         &mut timings,
         "worktree_prune_dry_run_archive_candidate_scan",
         20.0,
-        || store.prune(&mut IdleObserver, false, true).unwrap(),
+        || store.prune(&mut IdleObserver, false, true, &[]).unwrap(),
     );
     assert_eq!(outcomes.len(), lanes);
     for (outcome, lane) in outcomes.iter().zip(&created) {
@@ -556,7 +556,7 @@ pub fn prune_real_removal_workload(history: &History, lanes: usize) -> Vec<Measu
     // README's own note on budgets being regression ceilings tuned for a
     // quieter host than this shared one, not service guarantees.
     let outcomes = measure(&mut timings, "worktree_prune_real_removal", 60.0, || {
-        store.prune(&mut observer, false, false).unwrap()
+        store.prune(&mut observer, false, false, &[]).unwrap()
     });
     assert_eq!(outcomes.len(), lanes);
     for (outcome, lane) in outcomes.iter().zip(&created) {

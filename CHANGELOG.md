@@ -9,6 +9,45 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.55] - 2026-12-18
+
+### Added
+
+- Dispatch: projects can set `lane_env_file` to a private environment file for
+  worker lanes, including re-dispatch and queued launches. Validation refuses
+  unsafe files before dispatch creates artifacts; launch previews and records
+  contain only the path. `check` reports the path and key count or an error.
+
+### Changed
+
+- Docker recipes now use fleet-standard names, project owner and separate task
+  labels, purpose and lifetime labels, and cleanup filtered by both owner and
+  task. Reports accept current and legacy ownership, retain project-level temp
+  attribution, recognize legacy `mvt-*` temps, and advise on missing purpose,
+  missing or malformed lifetime, and workloads over lifetime without removals.
+- Tests and the conformance harness skip process-inspection cases with an
+  explicit `SKIP` when this process cannot run the system `ps` for its own
+  pid, and count those skips separately. Production process-inspection
+  guards still fail closed. Hosts where `ps` works keep the same harness
+  summary line.
+
+### Fixed
+
+- CLI: `sweep --tick`, activity nudges, grant notices, reseeding, and lifecycle
+  prompts recover an unnamed Nexus from its project claim or pane label,
+  restore its current agent name, and refuse ambiguous or foreign panes.
+  A labelled pane with no listed agent is still addressed by pane id.
+  Sweep reports renames and previews them without writes under `--dry-run`.
+- CLI: `down` on a strict subset of projects now writes project halt records
+  without changing the fleet halt. Dispatch, Council, queued launches and
+  sweep ticks respect those records; `up P` clears only P's down halt.
+  Halt status, status JSON and the board list halted projects.
+- Tests: the `mv-board` watch terminal-cleanup PTY regression now reads the
+  restored terminal modes through the PTY master, so it runs on macOS, where
+  the child session leader's exit revokes the old slave descriptor.
+- `worktrees --prune` now honours the project's `[lane_setup] regenerable` list,
+  matching merge and prune previews while retaining other ignored files.
+
 ## [0.1.54] - 2026-12-17
 
 ### Added

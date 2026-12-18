@@ -154,7 +154,7 @@ use std::time::Duration as StdDuration;
 
 use clap::ArgMatches;
 use mv_config::load::{Account, Config, Project};
-use mv_engine::fleet_start::FleetState;
+use mv_engine::fleet_start::{find_nexus_target, find_orchestrator_agent, FleetState, NexusTarget};
 use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::AgentState;
 use mv_engine::runner::{
@@ -493,11 +493,78 @@ fn stale_only_skip(path: &Path, now: OffsetDateTime) -> Option<String> {
     }
 }
 
+/// Prefer named agents on every eligible seat before recovering an unnamed
+/// pane on the project's home seat. Claim recovery must not rename a backup
+/// seat's already-named Nexus to the home seat's name.
+fn tick_target<'a>(
+    project: &Project,
+    path: &Path,
+    config: &'a Config,
+    herdr: &mut impl Herdr,
+    fleet: &FleetState,
+    dry_run: bool,
+) -> Result<Option<(&'a Account, NexusTarget)>, usize> {
+    let short = project.short.as_deref().unwrap_or("");
+    let seats = nexus_seat_order(config, project);
+    for account in &seats {
+        if find_orchestrator_agent(fleet, &project.name, path, &account.short, short).is_some() {
+            return find_nexus_target(
+                herdr,
+                fleet,
+                &project.name,
+                path,
+                &account.short,
+                short,
+                dry_run,
+            )
+            .map(|target| target.map(|target| (*account, target)));
+        }
+    }
+    let mut candidates: Vec<(&Account, NexusTarget)> = Vec::new();
+    for account in seats {
+        if let Some(target) = find_nexus_target(
+            herdr,
+            fleet,
+            &project.name,
+            path,
+            &account.short,
+            short,
+            true,
+        )? {
+            if !candidates
+                .iter()
+                .any(|(_, found)| found.live.pane_id == target.live.pane_id)
+            {
+                candidates.push((account, target));
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        return Err(candidates.len());
+    }
+    let Some((account, target)) = candidates.pop() else {
+        return Ok(None);
+    };
+    if dry_run {
+        return Ok(Some((account, target)));
+    }
+    find_nexus_target(
+        herdr,
+        fleet,
+        &project.name,
+        path,
+        &account.short,
+        short,
+        false,
+    )
+    .map(|target| target.map(|target| (account, target)))
+}
+
 /// Finding 1 (critic-sweep-board.md), card `20261102-b-4f86db`: one
 /// project's `--tick` outcome, mirroring `_sweep_tick_orchestrator`
 /// (`cli.py:11281-11480`) as closely as this crate's existing primitives
 /// allow. Finds the Nexus orchestrator by identity
-/// ([`FleetState::orchestrator_agent`], the same lookup `start --reseed`
+/// ([`find_nexus_target`], the same lookup `start --reseed`
 /// uses), reports `working`/`blocked`/`unknown` without reading the pane
 /// at all (Herdr's own status is enough to rule those out), and otherwise
 /// sends [`SWEEP_TICK_PROMPT`] through [`deliver_heartbeat`] — which
@@ -526,37 +593,42 @@ fn tick_outcome(
         Ok(fleet) => fleet,
         Err(_) => return "skipped (herdr unreachable)".to_string(),
     };
-    // Card `20261130-b-f39dae` slice 4: a quota resume may seat this
-    // Nexus on a backup account, so look on every seat, its own first.
-    let short = project.short.as_deref().unwrap_or("");
-    let Some((account, agent_name, live)) =
-        nexus_seat_order(config, project)
-            .into_iter()
-            .find_map(|account| {
-                mv_engine::fleet_start::find_orchestrator_agent(
-                    &fleet,
-                    &project.name,
-                    path,
-                    &account.short,
-                    short,
-                )
-                .map(|(agent_name, live)| (account, agent_name, live))
-            })
-    else {
-        return "skipped (no Nexus)".to_string();
+    let (account, target) = match tick_target(project, path, config, herdr, &fleet, dry_run) {
+        Ok(Some(target)) => target,
+        Ok(None) => return "skipped (no Nexus)".to_string(),
+        Err(count) => return format!("skipped (no Nexus: {count} unnamed candidates)"),
     };
+    let outcome = tick_live_outcome(
+        project, config, herdr, account, &target, dry_run, timing, now,
+    );
+    format!("{outcome}{}", target.rename_note)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tick_live_outcome(
+    project: &Project,
+    config: &Config,
+    herdr: &mut impl Herdr,
+    account: &Account,
+    target: &NexusTarget,
+    dry_run: bool,
+    timing: &Timing,
+    now: OffsetDateTime,
+) -> String {
+    let agent_name = &target.agent_name;
+    let live = &target.live;
     if live.is_working() {
         return "skipped (working)".to_string();
     }
     if live.is_blocked() {
-        report_blocked_picker(project, config, &agent_name, herdr, now, !dry_run);
+        report_blocked_picker(project, config, agent_name, herdr, now, !dry_run);
         return "skipped (blocked)".to_string();
     }
     if !live.is_ready_for_input() {
         return "skipped (unknown)".to_string();
     }
     let Ok(read) = herdr.call(
-        &herdr_argv::agent_read(&agent_name, Some("visible"), None),
+        &herdr_argv::agent_read(agent_name, Some("visible"), None),
         StdDuration::from_secs(30),
     ) else {
         return "skipped (unreadable)".to_string();
@@ -578,7 +650,7 @@ fn tick_outcome(
     }
     match deliver_heartbeat(
         herdr,
-        &agent_name,
+        agent_name,
         &live.pane_id,
         SWEEP_TICK_PROMPT,
         kind,
@@ -1103,17 +1175,12 @@ fn tick_gauge(
         return None;
     }
     let fleet = FleetState::fetch(herdr, true).ok()?;
-    let short = project.short.as_deref().unwrap_or("");
-    let (account, agent_name) = seats.into_iter().find_map(|account| {
-        mv_engine::fleet_start::find_orchestrator_agent(
-            &fleet,
-            &project.name,
-            path,
-            &account.short,
-            short,
-        )
-        .map(|(agent_name, _)| (account, agent_name))
-    })?;
+    // Preview recovery here; the heartbeat owns and reports the rename.
+    let (account, target) = tick_target(project, path, config, herdr, &fleet, true).ok()??;
+    if account.usage.is_some() || !mv_engine::limits::has_gauge_reader(&account.kind) {
+        return None;
+    }
+    let agent_name = target.agent_name;
     let gauge = mv_engine::limits::sweep_tick_gauge(herdr, &agent_name, &account.kind)?;
     Some((account.pool.clone(), gauge))
 }
@@ -2808,6 +2875,8 @@ fn run_with(
         // still running — see this task's result.md for why the relative
         // order of these two groups could not be pinned to an exact
         // `converge_stale` line range.
+        let halted =
+            halted || mv_state::halt::read_project_halt_state(&state_dir, &project.name).halted;
         let nudges_apply = !dry_run && !halted;
         // Card `20261118-b-3d717d`: `known_sleep_intervals`'s own durable,
         // multi-pass record is threaded straight through to `sweep_nudges::
@@ -3144,11 +3213,33 @@ fn run_with(
         }
     }
 
+    // The initial roster omits an unnamed Nexus. Preview the shared fallback
+    // before treating a missing name as proof that no Nexus exists.
+    let recovery = if tick
+        && !halted
+        && live.as_deref().is_some_and(|agents| {
+            agents
+                .iter()
+                .any(|agent| agent.name.as_deref().is_none_or(str::is_empty))
+        }) {
+        FleetState::fetch(herdr, true).ok()
+    } else {
+        None
+    };
     let listed: Vec<bool> = projects
         .iter()
         .map(|project| {
             live.as_deref()
                 .is_some_and(|live| orchestrator_listed(project, &config, live))
+                || recovery.as_ref().is_some_and(|fleet| {
+                    project_path(project).is_some_and(|path| {
+                        // Ambiguity must reach tick_outcome so it can report the count.
+                        !matches!(
+                            tick_target(project, path, &config, herdr, fleet, true),
+                            Ok(None)
+                        )
+                    })
+                })
         })
         .collect();
     for (project, &listed) in projects.iter().zip(&listed) {
@@ -3171,7 +3262,11 @@ fn run_with(
         // an earlier one's either way. Every reading lands before any
         // project ticks, so the quota park below decides on the whole
         // pool, not on whichever project happened to be read first.
-        if tick && !halted && listed {
+        if tick
+            && !halted
+            && !mv_state::halt::read_project_halt_state(&state_dir, &project.name).halted
+            && listed
+        {
             if let Some((pool, gauge)) = tick_gauge(project, path, &config, herdr) {
                 if !dry_run {
                     mv_engine::limits::record_gauge(&state_dir, &pool, &gauge, now);
@@ -3183,9 +3278,23 @@ fn run_with(
         }
     }
 
+    let quota_projects: Vec<&Project> = projects
+        .iter()
+        .copied()
+        .filter(|project| {
+            !mv_state::halt::read_project_halt_state(&state_dir, &project.name).halted
+        })
+        .collect();
     let quota = match live.as_deref() {
         Some(live) if quota_tick => quota_pass(
-            &projects, &config, &gauges, live, herdr, dry_run, &timing, now,
+            &quota_projects,
+            &config,
+            &gauges,
+            live,
+            herdr,
+            dry_run,
+            &timing,
+            now,
         ),
         _ => QuotaPass::default(),
     };
@@ -3201,6 +3310,10 @@ fn run_with(
             let fresh_skip = stale_only.then(|| stale_only_skip(path, now)).flatten();
             let outcome = if halted {
                 "skipped (fleet halted)".to_string()
+            } else if let Some(reason) =
+                mv_state::halt::project_halt_refusal(&state_dir, &project.name)
+            {
+                format!("skipped ({reason})")
             } else if live.is_none() {
                 "skipped (herdr unreachable)".to_string()
             } else if let Some(outcome) = quota.outcomes.get(&project.name) {

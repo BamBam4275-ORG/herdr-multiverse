@@ -5,8 +5,8 @@ Also runs the diff_fuzz normalizer unit tests, which need no frozen Python
 reference, and verifies that conformance/history/runner/Cargo.lock pins its
 workspace crates at the workspace version. Rust is built from this checkout
 unless --rust-bin explicitly overrides it.
-Exit status: 0 all selected implementations, unit tests, and lock checks pass,
-1 parity, unit test, or lock check failure, 2 setup error.
+Exit status: 0 all non-skipped selected implementations, unit tests, and lock
+checks pass, 1 parity, unit test, or lock check failure, 2 setup error.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import process_inspection  # noqa: E402
 import run_scenario  # noqa: E402
 import test_diff_fuzz  # noqa: E402
 from rust_binary import build_rust_binary  # noqa: E402
@@ -103,7 +104,7 @@ def run_diff_fuzz_unit_tests() -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI args, build Rust if needed, replay every scenario against
-    each selected implementation, and print a pass/fail summary."""
+    each selected implementation, and print a pass/fail/skip summary."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--impl", choices=["rust", "python", "both"], default="rust")
     parser.add_argument(
@@ -137,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     failed = {impl: 0 for impl in implementations}
+    skipped = {impl: 0 for impl in implementations}
     print("scenario | implementation | step | command | result")
     print("--- | --- | --- | --- | ---")
     for path in scenarios:
@@ -145,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
             result = run_scenario.run_scenario(
                 scenario, impl=impl, python_repo=args.python_repo, rust_bin=args.rust_bin
             )
+            if result.skipped:
+                skipped[impl] += 1
+                print(f"{scenario['id']} [{impl}]: {process_inspection.SKIP_STATUS}")
+                continue
             for step in result.steps:
                 print(f"{scenario['id']} | {impl} | {step.index} | "
                       f"{json.dumps(step.argv)} | {step.status}")
@@ -156,10 +162,18 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  - {failure}")
 
     print("; ".join(
-        f"{impl}: {len(scenarios) - failed[impl]}/{len(scenarios)} passed"
+        format_impl_summary(impl, len(scenarios), failed[impl], skipped[impl])
         for impl in implementations
     ))
     return 1 if any(failed.values()) or not unit_tests_ok or not runner_lock_ok else 0
+
+
+def format_impl_summary(impl: str, total: int, failed: int, skipped: int) -> str:
+    """Implementation total line. With no skips this stays `{impl}: P/T passed`."""
+    passed = total - failed - skipped
+    if skipped:
+        return f"{impl}: {passed}/{total} passed, {skipped} skipped"
+    return f"{impl}: {passed}/{total} passed"
 
 
 if __name__ == "__main__":

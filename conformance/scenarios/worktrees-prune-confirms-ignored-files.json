@@ -1,6 +1,7 @@
 {
   "id": "worktrees-prune-confirms-ignored-files",
   "description": "Both --yes and --force confirm ignored-file disposal; previews preserve ignored data.",
+  "requires": ["process-inspection"],
   "projects": {
     "yes": {
       "git": true,

@@ -633,6 +633,8 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
 }
 
 fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
+    let regenerable = mv_config::roster::lane_setup_regenerable(worktrees.project())
+        .map_err(|error| Failure::Config(error.to_string()))?;
     let force = args.get_flag("force");
     let dry_run = args.get_flag("dry-run");
     let confirm_ignored = force || args.get_flag("yes");
@@ -654,7 +656,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         .map(|lane| {
             (
                 lane.task.clone(),
-                worktrees.lane_summary(lane, confirm_ignored),
+                worktrees.lane_summary(lane, confirm_ignored, &regenerable),
             )
         })
         .collect();
@@ -671,6 +673,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             dry_run,
             confirm_ignored,
             confirm_ignored,
+            &regenerable,
         )
         .map_err(fail)?;
 
@@ -740,9 +743,20 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         // Matches Python's own `rescue(lane)` report: one line per artifact
         // actually copied, printed right after the lane's summary line and
         // before whatever `--prune` decided to do with the lane itself.
-        if let PruneOutcome::Removed { rescued, .. } | PruneOutcome::Archived { rescued, .. } =
-            outcome
+        if let PruneOutcome::Removed {
+            rescued,
+            skipped_regenerable,
+            ..
+        }
+        | PruneOutcome::Archived {
+            rescued,
+            skipped_regenerable,
+            ..
+        } = outcome
         {
+            for path in skipped_regenerable {
+                println!("    skipped (regenerable) {}", path.display());
+            }
             for path in rescued {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let parent = path.parent().unwrap_or(path).display();
@@ -1527,7 +1541,7 @@ mod tests {
         // No routing.log at all: HerdrLaneObserver finds nothing to
         // confirm live and steps aside; `terminal_statuses` is what
         // actually keeps this lane.
-        let outcomes = worktrees.prune(&mut observer, false, true).unwrap();
+        let outcomes = worktrees.prune(&mut observer, false, true, &[]).unwrap();
         assert_eq!(outcomes.len(), 1);
         assert!(
             matches!(&outcomes[0], PruneOutcome::Kept { reason, .. } if reason.contains("missing terminal"))
@@ -1620,7 +1634,7 @@ mod tests {
 
         let _herdr = HerdrEnvGuard::unreachable();
         let mut observer = HerdrLaneObserver::new(&repo.0);
-        let outcomes = worktrees.prune(&mut observer, true, true).unwrap();
+        let outcomes = worktrees.prune(&mut observer, true, true, &[]).unwrap();
         assert!(
             matches!(&outcomes[0], PruneOutcome::WouldRemove { .. }),
             "expected prune --dry-run to list the lane removable after skipping the venv, got {:?}",

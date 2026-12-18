@@ -1369,6 +1369,7 @@ const PROJECT_KEYS: &[&str] = &[
     "chains",
     "short",
     "lane_setup",
+    "lane_env_file",
     "min_slots",
     "max_slots",
     "autostart",
@@ -2764,6 +2765,9 @@ pub struct Config {
     /// than alphabetical — should iterate this `Vec` and index into
     /// `projects`, instead of calling `projects.values()`.
     pub project_order: Vec<String>,
+    /// Optional worker environment paths, parsed apart from `Project` like
+    /// placement settings so existing project construction stays compatible.
+    pub lane_env_files: BTreeMap<String, PathBuf>,
     pub lend_interactive_to_workers: bool,
     pub max_concurrent: u32,
     pub awaiting_lease_minutes: u32,
@@ -2871,6 +2875,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
     }
 
     let mut projects = BTreeMap::new();
+    let mut lane_env_files = BTreeMap::new();
     if let Some(projects_value) = root.get("projects") {
         let projects_table = require_table(projects_value, "projects")
             .map_err(|e| ConfigError::at(path, e.message()))?;
@@ -2889,6 +2894,22 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
                 .flatten();
             let project = parse_project(name, value, &mut warnings, hub_default)
                 .map_err(|e| ConfigError::at(path, e.message()))?;
+            let table = value.as_table().expect("parse_project checked the table");
+            if let Some(raw) = optional_str(table, &format!("projects.{name}"), "lane_env_file")
+                .map_err(|e| ConfigError::at(path, e.message()))?
+            {
+                let env_path = PathBuf::from(raw);
+                if !env_path.is_absolute()
+                    || env_path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return Err(ConfigError::at(path, format!(
+                        "projects.{name}.lane_env_file: must be an absolute path without .. components"
+                    )));
+                }
+                lane_env_files.insert(name.clone(), env_path);
+            }
             projects.insert(name.clone(), project);
         }
     }
@@ -3004,6 +3025,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         roles,
         projects,
         project_order,
+        lane_env_files,
         lend_interactive_to_workers,
         max_concurrent,
         awaiting_lease_minutes,
@@ -3449,6 +3471,27 @@ impl fmt::Display for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_env_file_load_accepts_an_absolute_path_without_opening_it() {
+        let text =
+            "[projects.example]\npath = '/example'\nlane_env_file = '/does-not-exist/lane.env'\n";
+        let config = load_config_str(text, Path::new("/config.toml")).unwrap();
+        assert_eq!(
+            config.lane_env_files["example"],
+            Path::new("/does-not-exist/lane.env")
+        );
+        assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn lane_env_file_load_refuses_relative_parent_and_non_string() {
+        for value in ["'relative.env'", "'/tmp/../lane.env'", "42"] {
+            let text = format!("[projects.example]\npath = '/example'\nlane_env_file = {value}\n");
+            let error = load_config_str(&text, Path::new("/config.toml")).unwrap_err();
+            assert!(error.to_string().contains("lane_env_file"));
+        }
+    }
 
     fn usage_config(text: &str) -> Result<UsageProvider, ConfigError> {
         let table: Table = text.parse().unwrap();

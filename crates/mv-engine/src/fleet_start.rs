@@ -83,6 +83,286 @@ pub fn find_orchestrator_agent(
         .map(|live| (legacy, live))
 }
 
+/// A Nexus target plus the visible result of recovering its missing name.
+/// `agent_name` is the pane id when a rename failed or was only previewed.
+pub struct NexusTarget {
+    pub agent_name: String,
+    pub live: LiveAgent,
+    pub rename_note: &'static str,
+}
+
+/// Find a named Nexus first, then recover an unnamed occupant using the
+/// project's claim or Nexus pane label. Every unnamed-agent fallback must be
+/// in a workspace labelled for this project and have an agent rooted exactly
+/// at its canonical root. A labelled pane with no listed agent is still a
+/// valid last-step target, addressed by pane id. Conflicting claim/label
+/// candidates are refused before any rename. Returns the candidate count on
+/// ambiguity. Dry runs never rename an agent.
+#[allow(clippy::too_many_arguments)]
+pub fn find_nexus_target(
+    herdr: &mut impl Herdr,
+    fleet: &FleetState,
+    project_name: &str,
+    project_root: &Path,
+    seat: &str,
+    short: &str,
+    dry_run: bool,
+) -> Result<Option<NexusTarget>, usize> {
+    if let Some((agent_name, live)) =
+        find_orchestrator_agent(fleet, project_name, project_root, seat, short)
+    {
+        return Ok(Some(NexusTarget {
+            agent_name,
+            live,
+            rename_note: "",
+        }));
+    }
+    let Some(current) = nexus_agent_name(project_name, seat, short).ok() else {
+        return Ok(None);
+    };
+    let legacy = nexus_legacy_agent_name(project_name, seat, short).ok();
+    let Ok(root) = std::fs::canonicalize(project_root) else {
+        return Ok(None);
+    };
+    let claim = mv_state::nexus_claim::read(&root).ok().flatten();
+    // Claim first, then labelled panes. Deduplicate a pane witnessed by both.
+    let mut candidates = Vec::new();
+    for claimed in [true, false] {
+        for pane in &fleet.panes {
+            let Some(pane_id) = pane.get("pane_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(workspace) = pane.get("workspace_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !fleet.workspaces.iter().any(|w| {
+                w.get("workspace_id").and_then(Value::as_str) == Some(workspace)
+                    && w.get("label").and_then(Value::as_str) == Some(project_name)
+            }) {
+                continue;
+            }
+            let matches = if claimed {
+                claim
+                    .as_ref()
+                    .is_some_and(|c| c.pane_id == pane_id && c.workspace_id == workspace)
+            } else {
+                pane.get("label")
+                    .and_then(Value::as_str)
+                    .is_some_and(|label| {
+                        pane_label_carries_nexus(label, &current)
+                            || legacy
+                                .as_deref()
+                                .is_some_and(|name| pane_label_carries_nexus(label, name))
+                    })
+            };
+            if !matches {
+                continue;
+            }
+            for agent in &fleet.agents {
+                if agent.get("pane_id").and_then(Value::as_str) != Some(pane_id)
+                    || agent
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                {
+                    continue;
+                }
+                let cwds: Vec<_> = ["cwd", "foreground_cwd"]
+                    .into_iter()
+                    .filter_map(|key| agent.get(key).and_then(Value::as_str))
+                    .collect();
+                if cwds.is_empty()
+                    || !cwds.iter().all(|cwd| {
+                        Path::new(cwd).is_absolute()
+                            && std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd == root)
+                    })
+                {
+                    continue;
+                }
+                if !candidates.iter().any(|(id, _)| *id == pane_id) {
+                    candidates.push((pane_id, agent));
+                }
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        return Err(candidates.len());
+    }
+    if let Some((pane_id, agent)) = candidates.first() {
+        let live = LiveAgent {
+            pane_id: (*pane_id).to_owned(),
+            state: agent
+                .get("agent_status")
+                .and_then(Value::as_str)
+                .and_then(|status| status.parse().ok())
+                .unwrap_or(AgentState::Unknown),
+            state_change_seq: agent
+                .get("state_change_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+        return Ok(Some(rename_unnamed_occupant(
+            herdr,
+            project_name,
+            pane_id,
+            live,
+            &current,
+            dry_run,
+        )));
+    }
+    labelled_pane_without_agent(
+        herdr,
+        fleet,
+        project_name,
+        project_root,
+        &current,
+        legacy.as_deref(),
+        dry_run,
+    )
+}
+
+fn pane_label_carries_nexus(label: &str, name: &str) -> bool {
+    label == name || label.starts_with(&format!("{name} · "))
+}
+
+fn rename_unnamed_occupant(
+    herdr: &mut impl Herdr,
+    project_name: &str,
+    pane_id: &str,
+    live: LiveAgent,
+    current: &str,
+    dry_run: bool,
+) -> NexusTarget {
+    if dry_run {
+        return NexusTarget {
+            agent_name: pane_id.to_owned(),
+            live,
+            rename_note: " (would rename)",
+        };
+    }
+    let renamed = match herdr.call(&argv::agent_rename(pane_id, current), COMMAND_TIMEOUT) {
+        Ok(result) if result.ok() => true,
+        result => {
+            let detail = match result {
+                Ok(result) => result.message(),
+                Err(error) => error.to_string(),
+            };
+            eprintln!(
+                "{project_name}: could not rename Nexus in {pane_id}: {detail}; using pane id"
+            );
+            false
+        }
+    };
+    NexusTarget {
+        agent_name: if renamed {
+            current.to_owned()
+        } else {
+            pane_id.to_owned()
+        },
+        live,
+        rename_note: if renamed {
+            " (renamed)"
+        } else {
+            " (rename failed)"
+        },
+    }
+}
+
+/// Last step of [`find_nexus_target`]: a pane labelled as this project's
+/// Nexus in its own workspace, even when `agent list` has no occupant.
+/// Labels come from `pane list --workspace`, matching `start --reseed`'s
+/// original labelled-pane lookup. A listed agent in that pane is subject
+/// to the unnamed-agent cwd/root rules already applied above, so this
+/// step never adopts it. A best-effort `agent rename` still runs so a
+/// later prompt can address the occupant; the tick/nudge report carries
+/// no rename note. If the rename does not land, the target is the pane id.
+fn labelled_pane_without_agent(
+    herdr: &mut impl Herdr,
+    fleet: &FleetState,
+    project_name: &str,
+    project_root: &Path,
+    current: &str,
+    legacy: Option<&str>,
+    dry_run: bool,
+) -> Result<Option<NexusTarget>, usize> {
+    let Some(workspace_id) = fleet.workspace_id(project_name, project_root) else {
+        return Ok(None);
+    };
+    let listed = match herdr.call(&argv::pane_list(Some(&workspace_id)), COMMAND_TIMEOUT) {
+        Ok(result) if result.ok() => result,
+        _ => return Ok(None),
+    };
+    let Some(panes) = listed
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("result"))
+        .and_then(|result| result.get("panes"))
+        .and_then(|panes| panes.as_array())
+    else {
+        return Ok(None);
+    };
+    let mut found = Vec::new();
+    for pane in panes {
+        if pane.get("workspace_id").and_then(Value::as_str) != Some(workspace_id.as_str()) {
+            continue;
+        }
+        let Some(label) = pane.get("label").and_then(Value::as_str) else {
+            continue;
+        };
+        if !(pane_label_carries_nexus(label, current)
+            || legacy.is_some_and(|name| pane_label_carries_nexus(label, name)))
+        {
+            continue;
+        }
+        let Some(pane_id) = pane.get("pane_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if fleet
+            .agents
+            .iter()
+            .any(|agent| agent.get("pane_id").and_then(Value::as_str) == Some(pane_id))
+        {
+            continue;
+        }
+        found.push((
+            pane_id.to_owned(),
+            pane.get("agent_status")
+                .and_then(Value::as_str)
+                .and_then(|status| status.parse().ok())
+                .unwrap_or(AgentState::Idle),
+            pane.get("state_change_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ));
+    }
+    if found.len() > 1 {
+        return Err(found.len());
+    }
+    let Some((pane_id, state, state_change_seq)) = found.pop() else {
+        return Ok(None);
+    };
+    // Same best-effort rename the original labelled-pane lookup made. A
+    // successful rename is required for later `agent get` snapshot matching;
+    // the report still carries no rename note. Dry runs never rename.
+    let renamed = !dry_run
+        && herdr
+            .call(&argv::agent_rename(&pane_id, current), COMMAND_TIMEOUT)
+            .is_ok_and(|result| result.ok());
+    Ok(Some(NexusTarget {
+        agent_name: if renamed {
+            current.to_owned()
+        } else {
+            pane_id.clone()
+        },
+        live: LiveAgent {
+            pane_id,
+            state,
+            state_change_seq,
+        },
+        rename_note: "",
+    }))
+}
+
 fn pause(start: Instant, budget: Duration, poll: Duration) -> bool {
     let remaining = budget.saturating_sub(start.elapsed());
     if remaining.is_zero() {
@@ -790,6 +1070,205 @@ mod tests {
             prompt: Duration::from_millis(50),
             poll: Duration::from_millis(1),
         }
+    }
+
+    #[test]
+    fn fallback_rename_failure_keeps_the_pane_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fleet = FleetState {
+            workspaces: vec![json!({"workspace_id": "w1", "label": "demo"})],
+            panes: vec![
+                json!({"workspace_id": "w1", "pane_id": "w1:p1", "cwd": root,
+                "label": "demo-orch-ns · codex"}),
+            ],
+            agents: vec![json!({"pane_id": "w1:p1", "cwd": root,
+                "agent_status": "idle", "state_change_seq": 7})],
+        };
+        let mut herdr = Scripted::new(vec![(
+            "agent rename w1:p1 demo-nexu-ns",
+            CommandResult {
+                argv: Vec::new(),
+                returncode: 1,
+                stdout: String::new(),
+                stderr: "rename refused".into(),
+                payload: None,
+                protocol_error: None,
+            },
+        )]);
+        let target = find_nexus_target(&mut herdr, &fleet, "demo", &root, "ns", "", false)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(target.agent_name, "w1:p1");
+        assert_eq!(target.live.state_change_seq, 7);
+        assert_eq!(target.rename_note, " (rename failed)");
+        assert_eq!(herdr.calls.len(), 1);
+    }
+
+    #[test]
+    fn named_nexus_wins_over_claim_and_label_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut fleet = FleetState {
+            workspaces: vec![json!({"workspace_id": "w1", "label": "demo"})],
+            panes: vec![
+                json!({"workspace_id": "w1", "pane_id": "w1:p1", "cwd": root,
+                "label": "demo-nexu-ns"}),
+            ],
+            agents: vec![json!({"pane_id": "w1:p1", "cwd": root,
+                "agent_status": "idle", "state_change_seq": 1, "name": "demo-nexu-ns"})],
+        };
+        mv_state::nexus_claim::Claim::fresh(&root, "w1", "w1:p2", "demo-nexu-ns")
+            .unwrap()
+            .write()
+            .unwrap();
+        fleet
+            .panes
+            .push(json!({"workspace_id": "w1", "pane_id": "w1:p2", "cwd": root}));
+        fleet
+            .agents
+            .push(json!({"pane_id": "w1:p2", "cwd": root, "agent_status": "idle"}));
+        let mut herdr = Scripted::new(vec![]);
+        let target = find_nexus_target(&mut herdr, &fleet, "demo", &root, "ns", "", false)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(target.agent_name, "demo-nexu-ns");
+        assert_eq!(target.rename_note, "");
+        assert!(herdr.calls.is_empty());
+    }
+
+    fn labelled_listing(root: &Path, panes: Vec<Value>) -> CommandResult {
+        ok(json!({"result": {"panes": panes
+            .into_iter()
+            .map(|mut pane| {
+                let object = pane.as_object_mut().unwrap();
+                object.entry("workspace_id").or_insert(json!("w1"));
+                object
+                    .entry("foreground_cwd")
+                    .or_insert_with(|| json!(root));
+                pane
+            })
+            .collect::<Vec<_>>()}}))
+    }
+
+    #[test]
+    fn labelled_pane_without_an_agent_is_addressed_by_pane_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fleet = FleetState {
+            workspaces: vec![json!({"workspace_id": "w1", "label": "demo"})],
+            panes: vec![json!({"workspace_id": "w1", "pane_id": "w1:p1", "cwd": root})],
+            agents: vec![],
+        };
+        let mut herdr = Scripted::new(vec![
+            (
+                "pane list",
+                labelled_listing(
+                    &root,
+                    vec![json!({"pane_id": "w1:p1", "label": "demo-nexu-ns · codex"})],
+                ),
+            ),
+            ("agent rename", text("")),
+        ]);
+        let target = find_nexus_target(&mut herdr, &fleet, "demo", &root, "ns", "", false)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(target.agent_name, "demo-nexu-ns");
+        assert_eq!(target.live.pane_id, "w1:p1");
+        assert_eq!(target.rename_note, "");
+        assert_eq!(
+            herdr.calls,
+            vec![
+                "pane list --workspace w1".to_string(),
+                "agent rename w1:p1 demo-nexu-ns".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn labelled_pane_without_an_agent_dry_run_does_not_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fleet = FleetState {
+            workspaces: vec![json!({"workspace_id": "w1", "label": "demo"})],
+            panes: vec![json!({"workspace_id": "w1", "pane_id": "w1:p1", "cwd": root})],
+            agents: vec![],
+        };
+        let mut herdr = Scripted::new(vec![(
+            "pane list",
+            labelled_listing(
+                &root,
+                vec![json!({"pane_id": "w1:p1", "label": "demo-orch-ns"})],
+            ),
+        )]);
+        let target = find_nexus_target(&mut herdr, &fleet, "demo", &root, "ns", "", true)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(target.agent_name, "w1:p1");
+        assert_eq!(target.rename_note, "");
+        assert_eq!(herdr.calls, vec!["pane list --workspace w1".to_string()]);
+    }
+
+    #[test]
+    fn two_unoccupied_labelled_panes_are_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fleet = FleetState {
+            workspaces: vec![json!({"workspace_id": "w1", "label": "demo"})],
+            panes: vec![
+                json!({"workspace_id": "w1", "pane_id": "w1:p1", "cwd": root}),
+                json!({"workspace_id": "w1", "pane_id": "w1:p2", "cwd": root}),
+            ],
+            agents: vec![],
+        };
+        let mut herdr = Scripted::new(vec![(
+            "pane list",
+            labelled_listing(
+                &root,
+                vec![
+                    json!({"pane_id": "w1:p1", "label": "demo-nexu-ns · codex"}),
+                    json!({"pane_id": "w1:p2", "label": "demo-nexu-ns"}),
+                ],
+            ),
+        )]);
+        assert_eq!(
+            find_nexus_target(&mut herdr, &fleet, "demo", &root, "ns", "", false).err(),
+            Some(2)
+        );
+        assert_eq!(herdr.calls, vec!["pane list --workspace w1".to_string()]);
+    }
+
+    #[test]
+    fn last_step_does_not_adopt_a_labelled_pane_that_still_has_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let other_root = other.path().canonicalize().unwrap();
+        let fleet = FleetState {
+            workspaces: vec![json!({"workspace_id": "w1", "label": "demo"})],
+            panes: vec![
+                json!({"workspace_id": "w1", "pane_id": "w1:p1", "cwd": root,
+                "label": "demo-nexu-ns · codex"}),
+            ],
+            agents: vec![json!({"pane_id": "w1:p1", "cwd": other_root, "agent_status": "idle"})],
+        };
+        let mut herdr = Scripted::new(vec![(
+            "pane list",
+            labelled_listing(
+                &root,
+                vec![json!({"pane_id": "w1:p1", "label": "demo-nexu-ns · codex"})],
+            ),
+        )]);
+        assert!(
+            find_nexus_target(&mut herdr, &fleet, "demo", &root, "ns", "", false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(herdr.calls, vec!["pane list --workspace w1".to_string()]);
     }
 
     // --- workspace_matches_project ---------------------------------------

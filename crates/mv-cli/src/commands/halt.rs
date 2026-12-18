@@ -50,6 +50,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         }
         "status" => {
             println!("{}", format_halt_line(&read_halt_state(&state_dir)));
+            for (project, state) in
+                mv_state::halt::read_project_halt_states(&state_dir).map_err(|error| {
+                    Failure::Operation(format!("could not read project halt states: {error}"))
+                })?
+            {
+                println!(
+                    "{}",
+                    mv_state::halt::format_project_halt_line(&project, &state)
+                );
+            }
+
             Ok(())
         }
         other => Err(Failure::Operation(format!(

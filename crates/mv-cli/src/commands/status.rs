@@ -269,6 +269,15 @@ struct Halt {
     kind: Option<&'static str>,
     reason: Option<String>,
     since: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<ProjectHalt>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectHalt {
+    name: String,
+    #[serde(flatten)]
+    halt: Halt,
 }
 
 #[derive(Debug, Serialize)]
@@ -400,6 +409,16 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
     if text {
         let state_dir = state_dir_from_config(&path);
         let now = mv_core::time::now_utc();
+        for (name, state) in
+            mv_state::halt::read_project_halt_states(&state_dir).map_err(|error| {
+                Failure::Operation(format!("could not read project halt states: {error}"))
+            })?
+        {
+            println!(
+                "{}",
+                mv_state::halt::format_project_halt_line(&name, &state)
+            );
+        }
         let mut projects = projects(&config, None);
         attach_github(&mut projects, &state_dir);
         print!(
@@ -725,13 +744,27 @@ fn normalized_stamp(value: Option<&str>) -> Option<String> {
 }
 
 fn halt(state_dir: &Path) -> Halt {
-    let state = mv_state::halt::read_halt_state(state_dir);
+    let mut view = halt_view(mv_state::halt::read_halt_state(state_dir));
+    if let Ok(states) = mv_state::halt::read_project_halt_states(state_dir) {
+        view.projects = states
+            .into_iter()
+            .map(|(name, state)| ProjectHalt {
+                name,
+                halt: halt_view(state),
+            })
+            .collect();
+    }
+    view
+}
+
+fn halt_view(state: mv_state::halt::HaltState) -> Halt {
     if !state.halted {
         return Halt {
             halted: false,
             kind: None,
             reason: None,
             since: None,
+            projects: Vec::new(),
         };
     }
     let reason = state.reason.as_deref().unwrap_or("");
@@ -752,6 +785,7 @@ fn halt(state_dir: &Path) -> Halt {
         reason: (!redacted.is_empty())
             .then(|| redacted.chars().take(HALT_REASON_MAX_CHARS).collect()),
         since: normalized_stamp(state.at.as_deref()),
+        projects: Vec::new(),
     }
 }
 

@@ -37,7 +37,7 @@ use std::time::Duration;
 use clap::ArgMatches;
 use mv_board::layout::sanitize_title;
 use mv_config::load::Config;
-use mv_engine::fleet_start::{find_orchestrator_agent, FleetState, LiveAgent};
+use mv_engine::fleet_start::{find_nexus_target, FleetState, LiveAgent};
 use mv_engine::mv_herdr::argv;
 use mv_engine::runner::{
     deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, RunnerError, Timing,
@@ -1028,13 +1028,15 @@ fn nudge_live(config: &Config, project: &str, root: &Path, text: &str) -> NudgeO
         .get(project)
         .and_then(|p| p.short.as_deref())
         .unwrap_or("");
-    match find_orchestrator_agent(&fleet, project, root, seat, short) {
-        None => {
+    match find_nexus_target(&mut herdr, &fleet, project, root, seat, short, false) {
+        Ok(None) => {
             let expected = mv_engine::fleet_start::nexus_agent_name(project, seat, short)
                 .unwrap_or_else(|_| format!("{project}-nexu"));
             NudgeOutcome::NotTyped(format!("no live {expected} pane found"))
         }
-        Some((agent, live)) => {
+        Err(count) => NudgeOutcome::NotTyped(format!("no Nexus: {count} unnamed candidates")),
+        Ok(Some(target)) => {
+            let (agent, live) = (target.agent_name, target.live);
             nudge_nexus(&mut herdr, &agent, &live, kind, text, &Timing::default())
         }
     }

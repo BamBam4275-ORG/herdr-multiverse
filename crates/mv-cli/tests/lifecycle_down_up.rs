@@ -39,6 +39,12 @@ fn halt_file(sandbox: &Sandbox) -> std::path::PathBuf {
     sandbox.root.join("runtime/halt")
 }
 
+/// `down sandbox` names a subset of the fixture's projects, so it halts
+/// only that project (card `20261218-b-5c636a`).
+fn project_halt_file(sandbox: &Sandbox) -> std::path::PathBuf {
+    sandbox.root.join("runtime/halt.projects/sandbox")
+}
+
 fn sidecar(sandbox: &Sandbox) -> std::path::PathBuf {
     sandbox.project.join(".multiverse/passdown.state")
 }
@@ -183,7 +189,11 @@ fn down_halts_writes_pending_sidecar_delivers_one_wrap_prompt_then_times_out() {
     );
     assert!(text.contains("TIMEOUT"), "{text}");
 
-    let halt = fs::read_to_string(halt_file(&sandbox)).unwrap();
+    assert!(
+        !halt_file(&sandbox).exists(),
+        "a subset down must not write the fleet halt"
+    );
+    let halt = fs::read_to_string(project_halt_file(&sandbox)).unwrap();
     assert!(
         halt.contains("fleet down:"),
         "halt reason must carry the fleet down prefix: {halt}"
@@ -468,10 +478,11 @@ fn down_skips_a_project_with_no_open_nexus_and_exits_nonzero() {
         "{}",
         stdout(&output)
     );
-    // The halt is still written fleet-wide even when every project is
-    // skipped — only dispatch is refused; starting one is not this
-    // command's job.
-    assert!(halt_file(&sandbox).exists());
+    // The selected project's halt is still written even when every project
+    // is skipped — only dispatch is refused; starting one is not this
+    // command's job. A subset down never writes the fleet halt.
+    assert!(project_halt_file(&sandbox).exists());
+    assert!(!halt_file(&sandbox).exists());
     sandbox.cli(&["halt", "off"]);
 }
 

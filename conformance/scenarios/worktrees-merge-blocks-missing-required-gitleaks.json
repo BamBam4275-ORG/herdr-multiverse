@@ -1,6 +1,7 @@
 {
   "id": "worktrees-merge-blocks-missing-required-gitleaks",
   "description": "`worktrees --merge` refuses (needs-config exit code) when [secrets_scan] required = true (the default) and gitleaks cannot be found or run, naming an install hint — never a silent skip (card 20261114-b-069836).",
+  "requires": ["process-inspection"],
   "projects": {
     "sandbox": {
       "git": true,

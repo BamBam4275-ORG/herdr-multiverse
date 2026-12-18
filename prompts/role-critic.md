@@ -20,8 +20,8 @@ judge; `failed` when you could not perform the review at all. See "What the
 three outcomes mean for this role" below for the detail.
 
 When you need a temporary Docker workload, use the granted `docker` skill. It
-defines the `mvt-<project>-<task6>-<purpose>` name, the `multiverse.owner` and
-`multiverse.temp` labels, `--rm`, and owner-label cleanup before completion.
+defines `<project>-<purpose>-temp-<task6>`, `multiverse.owner=<project>`, `multiverse.task`,
+`multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and cleanup by BOTH owner and task labels.
 
 ## Lane
 
