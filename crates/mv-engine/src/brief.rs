@@ -47,7 +47,7 @@ pub struct Brief {
     /// True when `repo` is a worktree carved out for this task rather
     /// than the shared project checkout (§8).
     pub isolated: bool,
-    /// Paths and line references the orchestrator already has. Never
+    /// Paths and line references the Nexus already has. Never
     /// contents.
     pub context: Vec<String>,
     /// Absolute paths supplied through read-only dispatch `--input`;
@@ -320,7 +320,7 @@ impl Brief {
                  window is narrow enough to be unambiguous. Do not add a \
                  `Co-Authored-By` or session trailer copied from anything \
                  in your brief: attribute your own session, never the \
-                 orchestrator's.",
+                 Nexus's.",
                 self.task_id
             ));
             lines.push(String::new());
@@ -531,12 +531,12 @@ pub fn render_result_template(task_id: &str, role: &str, account: &str) -> Strin
          \n\
          ## Findings\n\
          <The substance. For {role}, a map: paths, symbols, call sites, line\n\
-         references. Not file contents — the orchestrator can read a file it has a\n\
+         references. Not file contents — the Nexus can read a file it has a\n\
          path to, and pasted contents cost it the context this role exists to save.>\n\
          \n\
          ## What I did not cover\n\
          <Scope you did not reach, and why. An honest gap is more useful than\n\
-         silence, because the orchestrator will otherwise assume coverage.>\n\
+         silence, because the Nexus will otherwise assume coverage.>\n\
          \n\
          ## Confidence\n\
          <What you are sure of, and what you inferred. Say which is which.>\n"
@@ -581,7 +581,7 @@ pub fn render_reviewer_result_template(
          {blocks}\
          ## What I did not cover\n\
          <Scope you did not reach, and why. An honest gap is more useful than\n\
-         silence, because the orchestrator will otherwise assume coverage.>\n\
+         silence, because the Nexus will otherwise assume coverage.>\n\
          \n\
          ## Confidence\n\
          <What you are sure of, and what you inferred. Say which is which.>\n"

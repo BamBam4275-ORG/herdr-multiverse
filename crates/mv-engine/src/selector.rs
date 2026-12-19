@@ -1102,7 +1102,7 @@ fn evaluate_candidate(
                 return Err(Skip {
                     seat: seat.name.clone(),
                     cause: Cause::LowQuota,
-                    reason: format!("below reviewer's quota floor of {floor}%"),
+                    reason: format!("below critic's quota floor of {floor}%"),
                     returns_soon: false,
                     transient: true,
                 });

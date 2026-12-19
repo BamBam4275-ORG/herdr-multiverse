@@ -145,7 +145,21 @@ tags.
   `ubuntu-latest`. One darwin job on `macos-latest` runs `cargo test
   --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p
   mv-state` for crates that contain `cfg(target_os = "macos")` code.
-  A separate **real macOS releases** job runs
+  The `test` and `darwin` jobs also check `tests/platform-gated.txt` with
+  `python3 -B scripts/ci/platform_gated_tests.py --check --platform linux`
+  and `--platform macos`, respectively, and summarize tests excluded on
+  each OS. After deliberately adding, removing, renaming, moving, or
+  changing the platform gate of a test, run
+  `python3 -B scripts/ci/platform_gated_tests.py --update` and review the
+  inventory diff. CI fails on inventory drift; these source exclusions
+  do not count runtime skips. See the [conformance testing notes](../architecture.md#conformance-testing)
+  for the inventory's limits.
+  The separate `release-scale-budgets` job on `ubuntu-latest` runs
+  `MV_STATE_SCALE=1 MV_REQUIRE_SCALE_BUDGETS=1 cargo test --release --locked -p mv-state --test scale_history release_scale_budgets -- --nocapture`.
+  Required mode fails if the scale flag is missing; ordinary tests skip
+  the large workloads by default. See [State history scale budgets](../architecture.md#state-history-scale-budgets)
+  for local execution through the heavy-job queue and timing limits.
+  A separate **real macOS releases** job (`release-tests`) runs
   `python3 -B scripts/tests/test_release.py` with Rust 1.99.1 and both
   Apple targets installed. It builds real archives, checks installation
   bytes for each target, and exercises the source-build fallback. Its

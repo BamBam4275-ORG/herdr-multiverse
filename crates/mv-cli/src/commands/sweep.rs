@@ -3164,7 +3164,7 @@ fn run_with(
         if let Some(named) =
             reviewer_over_timeout_from_tasks(&tasks, review_timeout_minutes, now, agents)
         {
-            notes.push(format!("reviewer over timeout: {named}"));
+            notes.push(format!("critic over timeout: {named}"));
         }
         for note in dirty_done_notes(&tasks, &report.dirty_details, now) {
             notes.push(note);

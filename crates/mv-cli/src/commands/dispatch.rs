@@ -5245,7 +5245,7 @@ fn is_critic_quota_floor(refusal: &str) -> bool {
         .lines()
         .filter_map(|line| line.trim().strip_prefix("- "))
         .collect();
-    let below_floor = |seat: &&str| seat.contains("below reviewer's quota floor");
+    let below_floor = |seat: &&str| seat.contains("below critic's quota floor");
     skipped.iter().any(below_floor)
         && skipped
             .iter()
@@ -6281,7 +6281,7 @@ impl RealDispatchStore {
         if policy.scope == "diff" {
             parts.push("Read ONLY the files each lane's diff below touches, plus any direct caller you name yourself — do not explore the rest of the repo. That is what keeps a cross-vendor review cheap on a scarce seat.".into());
             if !policy.run_tests {
-                parts.push("The orchestrator has already run the mutations and the full suite for the work below — do NOT run tests or the suite yourself; read and reason only.".into());
+                parts.push("The Nexus has already run the mutations and the full suite for the work below — do NOT run tests or the suite yourself; read and reason only.".into());
             }
             if self.project_root.join(".multiverse/codemap.md").is_file() {
                 parts.push("Project codemap: `.multiverse/codemap.md` — read it directly if you need orientation; not inlined here.".into());

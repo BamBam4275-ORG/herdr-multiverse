@@ -307,9 +307,12 @@ where no `rust-toolchain.toml` applies, so those crates get the rustup
 default (usually a newer `stable`). Cargo fingerprints those rlibs as the
 pinned version, so every later build in that build-dir fails with E0514
 ("compiled by an incompatible version of rustc"). The mv-cli test support
-sets `RUSTC` for its nested build to avoid this. To work around a poisoned
-build-dir, point `CARGO_BUILD_BUILD_DIR` at a private directory, or remove
-only that lane's own build-dir. Never remove a shared one.
+and the mv-engine runner and Council test helpers pin `RUSTC` for their
+nested `fake-herdr` builds to the compiler beside `env!("CARGO")`, preserving
+an explicitly set `RUSTC`. The mv-engine helpers share
+`runner::nested_build_rustc`. To work around a poisoned build-dir, point
+`CARGO_BUILD_BUILD_DIR` at a private directory, or remove only that lane's
+own build-dir. Never remove a shared one.
 
 ## Updates, removal, and named sessions
 

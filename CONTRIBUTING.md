@@ -86,6 +86,13 @@ another on a shared host, wrap it in the binary's FIFO slot queue (see
 multiverse heavy run -- cargo test --workspace --all-features --locked --no-fail-fast
 ```
 
+CI also runs `release-scale-budgets`, checks `tests/platform-gated.txt`
+with `python3 -B scripts/ci/platform_gated_tests.py --check`, and runs
+`python3 -B scripts/tests/test_release.py` in the **real macOS releases**
+job. See the [CI verification inventory](docs/release/publishing-checklist.md#3-ci-and-release-workflows)
+for the scale-budget command, deliberate inventory updates, and macOS
+release-test requirements.
+
 See the [Python/Rust parity reference](docs/parity.md) when changing CLI
 behavior, and the install guide's
 [verification reference](docs/install.md#verification-and-troubleshooting)

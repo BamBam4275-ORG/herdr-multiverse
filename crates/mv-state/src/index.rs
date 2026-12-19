@@ -337,7 +337,9 @@ impl Snapshot {
         FULL_LOG_READS.with(|count| count.set(count.get() + 1));
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
-        let mut bytes = Vec::new();
+        // One allocation of the size just `fstat`ed and one copy out of the
+        // page cache. A log that grew since the stat still reads to EOF.
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         file.read_to_end(&mut bytes)?;
         Ok(Self {
             bytes,
@@ -734,11 +736,108 @@ fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_index(log_path: &Path, snapshot: &Snapshot, entries: &[IndexEntry]) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    for entry in entries {
-        write_json_line(&mut bytes, entry)?;
+/// Bytes of the literal parts of one entry line: every key, its quotes,
+/// colon and comma, the braces, the three string values' quotes, and the
+/// newline. Everything else in the line is a number, `null`, a boolean, or
+/// string contents.
+const ENTRY_LINE_FIXED: usize = r#"{"v":,"ordinal":,"offset":,"length":,"high_water_seq":,"event":"","task":"","item":"","seq":,"versioned":,"invalid_utf8":}"#.len() + 1;
+
+/// Decimal digits in `value`, as `u64`'s `Display` and serde_json print it.
+fn decimal_len(value: u64) -> usize {
+    value.checked_ilog10().map_or(1, |log| log as usize + 1)
+}
+
+/// Length of the line `write_entry_line` writes for `entry`: exact unless a
+/// string field needs JSON escaping, in which case it is a lower bound.
+/// Lets `write_index` size its buffer once instead of regrowing it.
+fn entry_line_len(entry: &IndexEntry) -> usize {
+    let flag = |value: bool| -> usize {
+        if value {
+            4
+        } else {
+            5
+        }
+    };
+    ENTRY_LINE_FIXED
+        + decimal_len(u64::from(entry.v))
+        + decimal_len(entry.ordinal)
+        + decimal_len(entry.offset)
+        + decimal_len(entry.length)
+        + decimal_len(entry.high_water_seq)
+        + entry.event.len()
+        + entry.task.len()
+        + entry.item.len()
+        + entry.seq.map_or("null".len(), decimal_len)
+        + flag(entry.versioned)
+        + flag(entry.invalid_utf8)
+}
+
+fn push_u64(out: &mut Vec<u8>, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
     }
+    out.extend_from_slice(&digits[start..]);
+}
+
+fn push_bool(out: &mut Vec<u8>, value: bool) {
+    let text: &[u8] = if value { b"true" } else { b"false" };
+    out.extend_from_slice(text);
+}
+
+/// One [`IndexEntry`] as a compact JSON line onto the end of `out`: the
+/// same bytes `write_json_line` writes through the derived `Serialize`
+/// (field order, `null` for a missing `seq`), without the serializer's
+/// per-field key handling. String values still go through serde_json, so
+/// their escaping is serde_json's own. Rebuild writes one per log line;
+/// the golden index fixture pins the format.
+fn write_entry_line(out: &mut Vec<u8>, entry: &IndexEntry) -> io::Result<()> {
+    out.extend_from_slice(br#"{"v":"#);
+    push_u64(out, u64::from(entry.v));
+    out.extend_from_slice(br#","ordinal":"#);
+    push_u64(out, entry.ordinal);
+    out.extend_from_slice(br#","offset":"#);
+    push_u64(out, entry.offset);
+    out.extend_from_slice(br#","length":"#);
+    push_u64(out, entry.length);
+    out.extend_from_slice(br#","high_water_seq":"#);
+    push_u64(out, entry.high_water_seq);
+    out.extend_from_slice(br#","event":"#);
+    serde_json::to_writer(&mut *out, &entry.event).map_err(io::Error::other)?;
+    out.extend_from_slice(br#","task":"#);
+    serde_json::to_writer(&mut *out, &entry.task).map_err(io::Error::other)?;
+    out.extend_from_slice(br#","item":"#);
+    serde_json::to_writer(&mut *out, &entry.item).map_err(io::Error::other)?;
+    out.extend_from_slice(br#","seq":"#);
+    match entry.seq {
+        Some(seq) => push_u64(out, seq),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(br#","versioned":"#);
+    push_bool(out, entry.versioned);
+    out.extend_from_slice(br#","invalid_utf8":"#);
+    push_bool(out, entry.invalid_utf8);
+    out.extend_from_slice(b"}\n");
+    Ok(())
+}
+
+/// Every entry as index-file bytes, in one buffer sized up front.
+fn index_bytes(entries: &[IndexEntry]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(entries.iter().map(entry_line_len).sum());
+    for entry in entries {
+        write_entry_line(&mut bytes, entry)?;
+    }
+    Ok(bytes)
+}
+
+fn write_index(log_path: &Path, snapshot: &Snapshot, entries: &[IndexEntry]) -> io::Result<()> {
+    let bytes = index_bytes(entries)?;
     // Write the index before the fingerprint: a crash between the two
     // writes leaves a fingerprint that no longer matches the new index, so
     // the next reader safely falls back to a full scan instead of trusting
@@ -849,10 +948,7 @@ pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
     // Fast path: append only the new entries to the index file (opened for
     // append, not rewritten, and never read back), sync durably, then
     // update the fingerprint to cover the whole file.
-    let mut bytes = Vec::new();
-    for entry in &new_entries {
-        write_json_line(&mut bytes, entry)?;
-    }
+    let bytes = index_bytes(&new_entries)?;
     let mut file = crate::log::private_file(&index_path(log_path), true)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
@@ -1595,6 +1691,126 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Every entry the scan derives from the conformance, mixed and edge
+    /// logs, plus hand-made entries at the edges of each field's range and
+    /// with every character serde_json escapes.
+    fn serializer_entries() -> Vec<IndexEntry> {
+        let mut logs = scenario_logs();
+        logs.push(mixed_fixture_log());
+        logs.push(b"\n\n\t\na\t=\r\n\xff\xfe".to_vec());
+        let mut entries: Vec<IndexEntry> = logs.iter().flat_map(|bytes| scan(bytes)).collect();
+        let every_ascii: String = (0u8..=0x7f).map(char::from).collect();
+        let strings = [
+            String::new(),
+            every_ascii,
+            "\"\\/\u{7f}\u{80}\u{2028}\u{2029}\u{fffd}é日本🦀".to_owned(),
+            "plain-task_20261219".to_owned(),
+        ];
+        for (i, text) in strings.iter().enumerate() {
+            for (number, seq) in [
+                (0, None),
+                (9, Some(0)),
+                (10, Some(10)),
+                (u64::MAX, Some(u64::MAX)),
+            ] {
+                entries.push(IndexEntry {
+                    v: if number == u64::MAX { u32::MAX } else { 1 },
+                    ordinal: number,
+                    offset: number / 3,
+                    length: number.saturating_add(1),
+                    high_water_seq: number / 7,
+                    event: text.clone(),
+                    task: strings[(i + 1) % strings.len()].clone(),
+                    item: strings[(i + 2) % strings.len()].clone(),
+                    seq,
+                    versioned: number.is_multiple_of(2),
+                    invalid_utf8: seq.is_none() || number == 10,
+                });
+            }
+        }
+        assert!(entries.iter().any(|entry| entry.invalid_utf8));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.event.contains('\u{1b}') || entry.item.contains('\u{1b}')));
+        entries
+    }
+
+    #[test]
+    fn entry_lines_are_the_bytes_serde_json_writes() {
+        for entry in serializer_entries() {
+            let mut expected = serde_json::to_vec(&entry).unwrap();
+            expected.push(b'\n');
+            let mut line = Vec::new();
+            write_entry_line(&mut line, &entry).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&line),
+                String::from_utf8_lossy(&expected)
+            );
+            assert_eq!(line, expected);
+            let escapes = [&entry.event, &entry.task, &entry.item]
+                .iter()
+                .any(|text| text.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\'));
+            if escapes {
+                assert!(entry_line_len(&entry) < line.len(), "{entry:?}");
+            } else {
+                assert_eq!(entry_line_len(&entry), line.len(), "{entry:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_bytes_match_per_entry_serde_lines_and_fill_their_reservation() {
+        let entries = serializer_entries();
+        let mut expected = Vec::new();
+        for entry in &entries {
+            write_json_line(&mut expected, entry).unwrap();
+        }
+        assert_eq!(index_bytes(&entries).unwrap(), expected);
+        assert!(index_bytes(&[]).unwrap().is_empty());
+
+        // A scale-shaped log with no escaping: one buffer, sized exactly.
+        let mut log = Vec::new();
+        for i in 0..2_000u64 {
+            log.extend_from_slice(
+                format!(
+                    "{WHEN}\tv=1\tseq={}\tevent=dispatch\ttask=t{i}\titem=\n",
+                    i + 1
+                )
+                .as_bytes(),
+            );
+        }
+        let entries = scan(&log);
+        let bytes = index_bytes(&entries).unwrap();
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(decode(&bytes), Some(entries));
+    }
+
+    #[test]
+    fn decimal_len_counts_display_digits() {
+        for value in [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999_999,
+            1_000_000,
+            u64::MAX / 10,
+            u64::MAX,
+        ] {
+            assert_eq!(decimal_len(value), value.to_string().len(), "{value}");
+            let mut out = Vec::new();
+            push_u64(&mut out, value);
+            assert_eq!(out, value.to_string().into_bytes());
+        }
+        for power in 0..20 {
+            let value = 10u64.pow(power);
+            assert_eq!(decimal_len(value), power as usize + 1);
+            assert_eq!(decimal_len(value - 1), (power as usize).max(1));
         }
     }
 

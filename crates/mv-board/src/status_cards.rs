@@ -667,7 +667,7 @@ mod tests {
         let mail = vec![MailEntry {
             project: "sandbox".into(),
             unread: 0,
-            last_look_age: Some("offline (no live orchestrator)".into()),
+            last_look_age: Some("offline (no live Nexus)".into()),
         }];
         let lines =
             render_status_cards(&seats, &[], &mail, &[], &[], &GrantsSnapshot::default(), 80);

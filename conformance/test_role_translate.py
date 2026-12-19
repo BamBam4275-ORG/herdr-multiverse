@@ -162,8 +162,8 @@ class TranslateExpectTextTests(unittest.TestCase):
 class TranslateProseRolesTests(unittest.TestCase):
     """`translate_prose_roles`'s blanket old->new rewrite over live
     prose: case preservation, box-footer width/centering, hyphenated
-    identifiers left alone, and the narrow static-noun exclusion that
-    still lets a genuine nearby role word convert."""
+    identifiers left alone, and the narrow brief-template anchors that
+    capitalise "Nexus" without touching a genuine nearby role word."""
 
     def test_boxed_role_labels_keep_width_and_centering(self):
         from role_translate import ROLE_RENAME, translate_prose_roles
@@ -251,13 +251,15 @@ class TranslateProseRolesTests(unittest.TestCase):
         text = "account=explorer-seat pool=codex:test"
         self.assertEqual(translate_prose_roles(text), text)
 
-    def test_static_orchestrator_noun_boilerplate_is_not_rewritten(self):
-        # Card 20261103-b-71fb3f: these three sentences are generic-noun
-        # boilerplate rendered identically by both implementations; a
-        # translate here would manufacture a diff where none exists.
+    def test_brief_template_orchestrator_sentences_translate_to_capitalised_nexus(self):
+        # Card 20261219-b-d92ef9: the oracle still renders "the
+        # orchestrator" in these three brief/result-template sentences;
+        # Rust's `brief.rs` now renders "the Nexus". The translator must
+        # produce Rust's exact bytes, capital included, so diff_fuzz sees
+        # no divergence here — and must leave Rust's own text unchanged.
         from role_translate import translate_prose_roles
 
-        text = (
+        python = (
             "in your brief: attribute your own session, never the "
             "orchestrator's.\n"
             "references. Not file contents — the orchestrator can read a "
@@ -267,18 +269,50 @@ class TranslateProseRolesTests(unittest.TestCase):
             "silence, because the orchestrator will otherwise assume "
             "coverage.>\n"
         )
-        self.assertEqual(translate_prose_roles(text), text)
+        rust = (
+            "in your brief: attribute your own session, never the "
+            "Nexus's.\n"
+            "references. Not file contents — the Nexus can read a "
+            "file it has a\n"
+            "path to, and pasted contents cost it the context this role "
+            "exists to save.>\n"
+            "silence, because the Nexus will otherwise assume "
+            "coverage.>\n"
+        )
+        self.assertEqual(translate_prose_roles(python), rust)
+        self.assertEqual(translate_prose_roles(rust), rust)
 
-    def test_dynamic_orchestrator_role_word_near_static_noun_text(self):
-        # The exclusion is anchored to the exact static suffixes, not to
-        # "orchestrator" generally — a real role-rename use right next to
-        # one of the static sentences still converts.
+    def test_brief_template_sentences_translate_in_the_full_result_template(self):
+        # The whole oracle-shaped result template, as `brief.rs`'s
+        # `render_result_template` lays it out: no "orchestrator" survives,
+        # and every reader mention becomes the capitalised "Nexus".
+        from role_translate import translate_prose_roles
+
+        python = (
+            "## Findings\n"
+            "<The substance. For Builder, a map: paths, symbols, call sites, line\n"
+            "references. Not file contents — the orchestrator can read a file it has a\n"
+            "path to, and pasted contents cost it the context this role exists to save.>\n"
+            "\n"
+            "## What I did not cover\n"
+            "<Scope you did not reach, and why. An honest gap is more useful than\n"
+            "silence, because the orchestrator will otherwise assume coverage.>\n"
+        )
+        translated = translate_prose_roles(python)
+        self.assertNotIn("orchestrator", translated)
+        self.assertNotIn("nexus", translated)
+        self.assertEqual(translated.count("the Nexus "), 2)
+
+    def test_dynamic_orchestrator_role_word_near_template_text_stays_lowercase(self):
+        # The capitalisation is anchored to the exact template sentences,
+        # not to "orchestrator" generally — a real role-rename use right
+        # next to one of them keeps the blanket rewrite's lowercase.
         from role_translate import translate_prose_roles
 
         text = "escalate to the orchestrator; never the orchestrator's."
         self.assertEqual(
             translate_prose_roles(text),
-            "escalate to the nexus; never the orchestrator's.",
+            "escalate to the nexus; never the Nexus's.",
         )
 
     def test_a_genuine_orchestrators_possessive_not_preceded_by_never_the_still_converts(

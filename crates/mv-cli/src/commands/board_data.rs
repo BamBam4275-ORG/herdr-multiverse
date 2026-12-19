@@ -45,7 +45,7 @@
 //!   `orchestrator-pass`. MAIL is one line per project **in the board's
 //!   view** even at unread 0 (`board.py`'s `_mail_card_lines`); a project
 //!   with no live orchestrator pane is marked `offline (no live
-//!   orchestrator)` rather than stale. LAST CYCLE is scoped to cycling
+//!   Nexus)` rather than stale. LAST CYCLE is scoped to cycling
 //!   projects only (live orchestrator pane + interactive seat), so an
 //!   empty Herdr listing renders `(none)`. `read_inbox` is never called:
 //!   it writes `activity.lastseen`, which `--read-only` must not do.
@@ -1549,7 +1549,7 @@ impl LiveSource {
         // count still prints, but the age is replaced so old mail cannot
         // read as a stale-cycle warning. An `autostart = false` project
         // with no live Nexus shows `dormant (manual start)` instead of
-        // `offline (no live orchestrator)`.
+        // `offline (no live Nexus)`.
         let mut projects: Vec<&Project> = view.iter().collect();
         projects.sort_by(|a, b| a.name.cmp(&b.name));
         projects
@@ -1579,7 +1579,7 @@ impl LiveSource {
                         let last_look_age = if dormant {
                             Some("dormant (manual start)".into())
                         } else if offline {
-                            Some("offline (no live orchestrator)".into())
+                            Some("offline (no live Nexus)".into())
                         } else {
                             match last_mail_look(&root) {
                                 None => None,

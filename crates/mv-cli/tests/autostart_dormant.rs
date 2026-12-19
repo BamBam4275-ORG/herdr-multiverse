@@ -541,7 +541,7 @@ fn board_workers_check_show_dormant_manual_start_and_stay_byte_identical_for_aut
         "board NEXUS LAST PASS card must show dormant (manual start) for recipient:\n{board_text}"
     );
     assert!(
-        board_text.contains("sandbox  0 . offline (no live orchestrator)"),
+        board_text.contains("sandbox  0 . offline (no live Nexus)"),
         "autostart=true sandbox must keep offline label on board:\n{board_text}"
     );
 

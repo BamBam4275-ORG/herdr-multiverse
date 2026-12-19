@@ -617,6 +617,10 @@ Nothing removes them automatically. `multiverse worktrees <path> --prune
 --dry-run` lists what would be reclaimed, archived or removed; run it
 again without `--dry-run` to do it.
 
+When prune records a merged lane's result from its terminal status file,
+it reclaims that lane's branch in the same pass. A separate reconcile or
+second prune pass is not needed to make that newly recorded result count.
+
 <!-- source: crates/mv-cli/src/args.rs (start, board, workers, tasks,
 backlog, activity, check, down, up, stop, worktrees),
 crates/mv-cli/src/commands/check.rs (stale_seed_note, prunable_count) -->
@@ -727,7 +731,7 @@ runs its first passes.
 | `✓` | The project's Nexus read its mail and ran reconcile and backlog passes in the last 30 minutes | Nothing |
 | `⚠ overdue` (`warn` on a narrow board) | One of those passes is more than 30 minutes old, or has never happened | Prompt that project's Nexus, or run `multiverse sweep` |
 | `✗ parked` | The project's Nexus pane is blocked at a prompt | Answer it in that pane |
-| `offline (no live orchestrator)` | The project has no live Nexus pane, so nobody is reading its mail | `multiverse start <project>` |
+| `offline (no live Nexus)` | The project has no live Nexus pane, so nobody is reading its mail | `multiverse start <project>` |
 | `never opened` | The inbox has never been read | `multiverse activity inbox` from that project |
 | `OWED REPLIES (N)` | The card listing unanswered `activity --ask` messages | One reply per line below |
 | `<project> owes <sender> a reply to #N` | An `--ask` message is waiting for a reply (marked ⚠ after 24 hours) | `multiverse activity reply <project>#N "..."`, or `activity close` |

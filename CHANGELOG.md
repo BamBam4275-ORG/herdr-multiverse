@@ -9,6 +9,37 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.58] - 2026-12-19
+
+### Changed
+
+- Docs: cover CI scale budgets, the platform-gated test inventory, and real
+  macOS release verification in the contributor and publishing guides;
+  clarify compiler pinning for nested test builds and branch reclaim in
+  the same prune pass that records a merged lane's result.
+
+### Fixed
+
+- Board: the MAIL card labels a project with no live Nexus pane
+  `offline (no live Nexus)` instead of the retired
+  `offline (no live orchestrator)`. Three more user-visible strings drop
+  retired role names: the `sweep` note `critic over timeout: ...`
+  (was `reviewer over timeout`), the dispatch skip reason
+  `below critic's quota floor of N%` (was `below reviewer's ...`), and
+  the Critic brief's "The nexus has already run the mutations ..." line
+  (was "The orchestrator ...").
+- State: rebuilding the routing-log sidecar index does less work per entry.
+  Entries are written by a fixed-shape JSON writer into one output buffer
+  sized up front, rather than through the serde serializer into a buffer
+  that keeps regrowing, and the log is read into a buffer sized from its
+  `fstat`. Index bytes are unchanged (golden fixture and a serde_json
+  equivalence test pin them), and every fsync and the atomic replace stay.
+- Briefs: every dispatched brief and result template now names its reader
+  "the Nexus" instead of the retired role name "the orchestrator" (the
+  commit-trailer sentence and the Findings / What I did not cover hints).
+  The conformance prose translator now rewrites the oracle's wording in
+  those sentences to the same capitalised "Nexus" instead of exempting them.
+
 ## [0.1.57] - 2026-12-19
 
 ### Added

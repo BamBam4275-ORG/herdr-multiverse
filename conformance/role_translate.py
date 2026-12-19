@@ -167,37 +167,32 @@ def _preserve_case(old: str, new: str) -> str:
     return new[:1].upper() + new[1:].lower()
 
 
-# Card `20261103-b-71fb3f`: these three sentences are verbatim boilerplate
-# that every generated brief/result template carries, byte-for-byte
-# identical in both `crates/mv-engine/src/brief.rs:297-299,511,516,561` and
-# the frozen oracle's `multiverse/brief.py:467,520,525,576`. Each uses
-# "orchestrator" as the plain English noun for whoever reads the result,
-# not the Orchestrator role name, so both implementations already agree
-# and there is nothing to translate. Matching only these three literal,
-# multi-word anchors — not a context-free "is this a static noun"
-# heuristic — keeps the blanket rewrite below intact everywhere else,
-# the same way `translate_expect_text`'s anchors stay narrow.
-#
-# Card `20261103-fixer-2faef1` finding 5: the first anchor used to be the
-# bare suffix `'s\.` with no anchor on what comes *before* "orchestrator",
-# so it suppressed the rewrite for *any* sentence ending "orchestrator's." —
-# including a genuine role-name mention — not only this template's own
-# "never the orchestrator's." A fixed-width lookbehind pins it to that
-# exact lead-in; `test_dynamic_orchestrator_role_word_near_static_noun_text`
-# already covers the one real case this template co-occurs with ("escalate
-# to the orchestrator; never the orchestrator's."), and still passes.
-_STATIC_ORCHESTRATOR_NOUN_ANCHORS = (
+# Card `20261219-b-d92ef9`: three sentences of boilerplate that every
+# generated brief/result template carries (`crates/mv-engine/src/brief.rs`'s
+# commit-trailer paragraph, `render_result_template`, and
+# `render_reviewer_result_template`) used to be exempted from the rewrite
+# below (card `20261103-b-71fb3f`), because Rust then still rendered the
+# oracle's "orchestrator" byte-for-byte. Rust now names the reader by its
+# current role, "the Nexus", capitalised as Rust's other user-visible
+# prose names that role. The blanket rewrite turns the oracle's lowercase
+# "orchestrator" into lowercase "nexus" here like anywhere else; these
+# anchors then restore the capital in exactly these three sentences and
+# nowhere else, so other prose keeps the blanket rewrite's case rule.
+# Card `20261103-fixer-2faef1` finding 5 still applies to the first
+# anchor: it is pinned to the template's own "never the " lead-in, so a
+# role-name mention ending in a possessive elsewhere keeps lowercase.
+_TEMPLATE_NEXUS_NOUN_RES: list[re.Pattern[str]] = [
     # Python lookbehind must be fixed-width, so this is a literal single
     # space, not `\s+` — matching the one space the source template's own
     # line-continuation escape leaves between "the" and "orchestrator's."
-    r"(?<=never the )orchestrator's\.",
+    re.compile(r"(?<=never the )nexus(?='s\.)"),
     # Findings section — both source templates hard-wrap this sentence
     # with a literal embedded newline between "a" and "path", so the
     # anchor must match whitespace there, not a literal space.
-    r"orchestrator\s+can\s+read\s+a\s+file\s+it\s+has\s+a\s+path\s+to",
-    r"orchestrator will otherwise assume coverage",  # What I did not cover section
-)
-_STATIC_ORCHESTRATOR_NOUN_LOOKAHEAD = "(?:" + "|".join(_STATIC_ORCHESTRATOR_NOUN_ANCHORS) + ")"
+    re.compile(r"(?<=the )nexus(?=\s+can\s+read\s+a\s+file\s+it\s+has\s+a\s+path\s+to)"),
+    # What I did not cover section
+    re.compile(r"(?<=the )nexus(?= will otherwise assume coverage)"),
+]
 
 # Live Python prose (diff_fuzz stdout/stderr): rewrite every old role word,
 # case-insensitively, preserving the source's own case. Identifier-shaped
@@ -205,8 +200,7 @@ _STATIC_ORCHESTRATOR_NOUN_LOOKAHEAD = "(?:" + "|".join(_STATIC_ORCHESTRATOR_NOUN
 # token, not a word boundary. Not used on recorded `expect` text — a
 # history reader must keep showing the on-disk name.
 _PROSE_ROLE_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?!" + _STATIC_ORCHESTRATOR_NOUN_LOOKAHEAD + r")("
-    + _ALT_OLD_LOWER + r")(?![A-Za-z0-9_-])",
+    r"(?<![A-Za-z0-9_-])(" + _ALT_OLD_LOWER + r")(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 
@@ -245,7 +239,10 @@ def translate_prose_roles(text: str) -> str:
         return corner + "─" * (rails // 2) + translated + "─" * (rails - rails // 2)
 
     text = _BOX_LABEL_RE.sub(box_label, text)
-    return _PROSE_ROLE_RE.sub(repl, text)
+    text = _PROSE_ROLE_RE.sub(repl, text)
+    for pattern in _TEMPLATE_NEXUS_NOUN_RES:
+        text = pattern.sub("Nexus", text)
+    return text
 
 
 def translate_expect_text(text: str) -> str:
