@@ -38,31 +38,29 @@ in the right place.
    `herdr plugin link` skips the `[[build]]` hook, so run `cargo build
    --release` yourself first.
 
-4. Opt in to the repository's git hooks (currently a pre-push secrets and
-   private-names scan, plus optional identity and cutover checks):
+4. Install the GitHub-direct pre-push hook with
+   `sh scripts/github-direct/install.sh <repo> <root-sha> [gate]`, using
+   the cutover root (`git config multiverse.cutoverRoot`) supplied by the
+   operator. The root commit must already exist locally. For example,
+   replace the placeholders and run:
 
    ```sh
-   sh scripts/hooks/install.sh
+   sh scripts/github-direct/install.sh <repo> <root-sha> '<gate-command>'
    ```
 
-   This sets `core.hooksPath` to `scripts/hooks` for this checkout only;
-   nothing runs it automatically. The hook requires `gitleaks` on `PATH` (see
-   `scripts/release/gitleaks-version.sh` for the pinned minimum version,
-   which the `secrets` job in `.github/workflows/ci.yml` also sources) and
-   refuses to push unscanned or flagged commits rather than skip the scan.
-   It also runs `scripts/check-private-names.sh` against `MV_PRIVATE_NAMES`
-   (or `~/.config/multiverse/private-names.txt` when that file exists),
-   printing one skip line when neither is present. With
-   `MV_REQUIRE_GATE=1`, it also refuses any ref without a gate receipt that
-   `scripts/ci/verify-gate.sh` accepts (see [Gate receipts](#gate-receipts)).
-   When local git config `multiverse.requireEmail` is set, the hook refuses
-   any pushed commit whose author or committer email differs from that
-   address (compared case-insensitively). The address is never hard-coded
-   in the repository; set it per clone, for example:
+   The final argument is optional; omitting it preserves any existing gate
+   setting. The installer sets `multiverse.cutoverRoot` and the optional
+   `multiverse.prePushGate`, then copies the hook into the common Git hooks
+   directory or the configured `core.hooksPath`. It refuses a directory with tracked files and refuses
+   to overwrite a different hook unless `--force` is supplied (saving a
+   backup). See [hook installation](scripts/github-direct/README.md) when
+   replacing an older hook setup.
 
-   ```sh
-   git config multiverse.requireEmail ci@example.invalid
-   ```
+   The hook requires gitleaks on `PATH`, checks that every pushed commit
+   descends from the cutover root, scans the pushed range for secrets, and
+   runs `multiverse.prePushGate` when configured. The Nexus uses a local
+   private-names gate over the pushed tree and commit messages, configured
+   outside the repository.
 
 ## Required checks
 
@@ -103,7 +101,7 @@ commands.
 
 `scripts/ci/gate.sh` runs `cargo build --workspace --locked` and the
 required checks above in a fixed order, together with `MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py`,
-`python3 scripts/release/test_export.py`, and
+`python3 scripts/release/test_export.py` (retained legacy export regressions), and
 `scripts/check-private-names.sh`. If every one passes on a clean tree, it
 writes a minisign-signed receipt for `HEAD` under
 `$MV_GATE_RECEIPT_DIR/<commit>/`. It writes no receipt on a dirty or
@@ -112,12 +110,31 @@ key with no group or other permissions), `MV_GATE_RECEIPT_DIR`,
 `MV_GATE_HOST_ROLE`, and a non-empty private-names list; the script's
 header documents every variable. `scripts/ci/verify-gate.sh <commit>
 [public-key]` checks a receipt's signature, schema, check order, artifacts,
-and age. Receipts are optional unless you set `MV_REQUIRE_GATE=1`, which
-the pre-push hook and `scripts/release/sync-public.sh` both honor. Both call
-`verify-gate.sh` without a key argument and inherit `MV_GATE_PUBLIC_KEY`
-(an absolute path to the gate public key). When that is unset, the default
-is `docs/release/keys/gate.pub`; committing that file is an operator step.
-Until it is tracked, set `MV_GATE_PUBLIC_KEY` when using `MV_REQUIRE_GATE=1`.
+and age. Host-held release packaging uses these receipts. The legacy
+`scripts/hooks/pre-push` and retired `scripts/release/sync-public.sh` honor
+`MV_REQUIRE_GATE=1`; the current GitHub-direct hook runs only the optional
+`multiverse.prePushGate` command in addition to ancestry and secrets checks.
+Without a key argument, the verifier uses `MV_GATE_PUBLIC_KEY` (an absolute
+path), falling back to `docs/release/keys/gate.pub` when unset. Committing
+that default key is an operator step.
+
+## Releases
+
+Since the one-time squash cutover on 2026-12-19, GitHub `main` is this
+repository's own `main`. Collect the changelog fragments, bump the versions,
+and commit `release: vX.Y.Z`. Run the required checks, then push `main`
+through the installed hook. After that succeeds, create and push the
+annotated release tag:
+
+```sh
+git push origin main
+git tag -a vX.Y.Z -m vX.Y.Z
+git push origin vX.Y.Z
+```
+
+The tag starts the Release workflow. The separate public-checkout export
+flow is retired. See the [publishing checklist](docs/release/publishing-checklist.md)
+and [release scripts guide](scripts/release/README.md) for the full process.
 
 ## Commit and PR conventions
 

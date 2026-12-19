@@ -249,6 +249,21 @@ entirely, so contributors build with `cargo` directly. See
 [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the exact commands, and
 [`docs/install.md`](install.md) for end-user install steps.
 
+Releases push this repository's own `main` directly to GitHub after the
+one-time squash cutover on 2026-12-19. Install the hook with
+`sh scripts/github-direct/install.sh <repo> <root-sha> [gate]`, using the
+cutover root (`git config multiverse.cutoverRoot`). The hook refuses
+non-descendants, scans the pushed range with gitleaks, and runs the optional
+`multiverse.prePushGate`. The Nexus's private-names gate checks the tree and
+commit messages and is configured outside the repository. See the
+[hook README](../scripts/github-direct/README.md) for installation details.
+
+Collect the changelog, bump versions, commit `release: vX.Y.Z`, and run the
+required checks. Push `main`, then create an annotated `vX.Y.Z` tag and push
+it to start the Release workflow. The separate public-checkout export flow
+is retired; its scripts remain for legacy CI/gate regressions. See the
+[publishing checklist](release/publishing-checklist.md) for release commands.
+
 ## Conformance testing
 
 The Python reference implementation is the frozen specification until

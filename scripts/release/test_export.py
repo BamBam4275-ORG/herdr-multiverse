@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Fast release regressions; build/conformance/scan commands are fixtures."""
+"""RETIRED export-flow regressions, retained for legacy CI and signed gates.
+
+The release flow is now direct-push; see scripts/release/README.md.
+Build/conformance/scan commands below are fixtures.
+"""
 
 import json
 import os
