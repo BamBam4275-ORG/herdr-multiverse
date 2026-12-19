@@ -2357,7 +2357,7 @@ fn lane_porcelain_is_known_clean(
 ) -> bool {
     match super::board_data::cached_lane_porcelain(root, mv_state::tasks::lane_task_id(task), cache)
     {
-        Some(porcelain) => porcelain.is_empty(),
+        Some(porcelain) => mv_state::tasks::without_lane_state(&porcelain).is_empty(),
         None => !root
             .join(".multiverse/worktrees")
             .join(mv_state::tasks::lane_task_id(task))
@@ -12377,6 +12377,53 @@ review_scope = "repo"
         assert_eq!(fleet_working_count(&config, &live), 1);
         assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 0);
         assert_eq!(fleet_working_count(&config, &HashMap::new()), 0);
+    }
+
+    #[test]
+    fn fleet_open_counts_ignores_done_lane_state_but_holds_untracked_work() {
+        let _herdr = HerdrEnvGuard::set(Path::new("/usr/bin/false"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("here");
+        let task = "20261219-builder-aaaaaa";
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&lane).unwrap();
+        git(&lane, &["init", "-q", "-b", "main"]);
+        git(&lane, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        for task_dir in [
+            root.join(".multiverse/tasks").join(task),
+            lane.join(".multiverse/tasks").join(task),
+        ] {
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(task_dir.join("status"), "done").unwrap();
+        }
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=here\trole=builder\taccount=seat\tagent=here-buil-st\tbranch=multiverse/{task}\n"
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n\
+             [projects.here]\npath = \"{}\"\n",
+            dir.path().display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        assert_eq!(
+            super::super::board_data::cached_lane_porcelain(
+                &root,
+                task,
+                &mut super::super::board_data::LaneProbeCache::new(),
+            )
+            .as_deref(),
+            Some("?? .multiverse/\n"),
+        );
+        let live = HashMap::from([("here-buil-st".into(), "done".into())]);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 0);
+
+        std::fs::write(lane.join("untracked.rs"), "// unfinished\n").unwrap();
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
     }
 
     /// Critic 97b294: `cached_lane_porcelain` returning None for an
