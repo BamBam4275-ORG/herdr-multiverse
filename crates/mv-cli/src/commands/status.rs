@@ -1168,8 +1168,9 @@ fn task_lane(
             let role = dispatch.fields.get("role").map_or("", String::as_str);
             let dirty = status == TaskStatus::Done
                 && is_writing_role(role)
-                && cached_lane_porcelain(root, lane_task_id, lane_probe_cache)
-                    .is_some_and(|porcelain| !porcelain.is_empty());
+                && cached_lane_porcelain(root, lane_task_id, lane_probe_cache).is_some_and(
+                    |porcelain| !mv_state::tasks::without_lane_state(&porcelain).is_empty(),
+                );
             Some(if dirty { Lane::Blocked } else { Lane::Running })
         }
         StatusRead::Absent => {
@@ -2074,6 +2075,38 @@ mod tests {
         super::super::board_data::reset_lane_git_probe_count();
         let lanes = project_lane_counts(root, agents);
         (lanes, super::super::board_data::lane_git_probe_count())
+    }
+
+    #[test]
+    fn counts_only_ignores_done_lane_state_but_blocks_untracked_work() {
+        let _herdr =
+            super::super::worktrees::herdr_env::HerdrEnvGuard::set(Path::new("/usr/bin/false"));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = "20261219-builder-aaaaaa";
+        lane_fixture(
+            root,
+            &[LaneTask {
+                agent: Some("w-done"),
+                pane: Some("p:done"),
+                status: Some("done"),
+                lane: Some((id, false)),
+                ..lane_task(id, "builder")
+            }],
+        );
+        let lane = root.join(".multiverse/worktrees").join(id);
+        let task_dir = lane.join(".multiverse/tasks").join(id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        assert_eq!(
+            cached_lane_porcelain(root, id, &mut LaneProbeCache::new()).as_deref(),
+            Some("?? .multiverse/\n"),
+        );
+        let agents = [live("p:done", "w-done", "done")];
+        assert_eq!(counts_only(root, &agents).0.blocked, Some(0));
+
+        std::fs::write(lane.join("untracked.rs"), "// unfinished\n").unwrap();
+        assert_eq!(counts_only(root, &agents).0.blocked, Some(1));
     }
 
     /// Card `20261206-b-725202`: the counts-only path gives the board's
