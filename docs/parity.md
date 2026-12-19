@@ -926,7 +926,7 @@ Default verb is `list`. `--json` is accepted on `queue` and on `queue list`.
 |---|---|---|
 | `--json` | flag | One JSON object (`schema_version`, `waiting[]`, `wait_seconds_by_project`) instead of the text table; never includes brief text |
 
-Text columns: position, task, project, role, wait, eta, skip (if any). Wait uses `format_elapsed` (the workers AGE formatter). ETA is `median(start wait_seconds) * ceil(position / free_slots)` when telemetry has at least three `start` events and Herdr occupancy is known; otherwise `?`. A zero free-slot count uses 1 for the ceil so ETA is never "now". Missing or empty queue: `queue empty` (text) or `waiting: []` (JSON), exit 0, creates nothing.
+Text columns: POSITION, TASK, PROJECT, ROLE, WAIT, ETA, LAST SKIP. LAST SKIP is the most recent telemetry `skip` reason for that ticket, if any. A drain round recorded it, and `queue list` does not re-probe it, so it is the last observation, not necessarily the current blocker. JSON keeps the field name `skip_reason`. Wait uses `format_elapsed` (the workers AGE formatter). ETA is `median(start wait_seconds) * ceil(position / free_slots)` when telemetry has at least three `start` events and Herdr occupancy is known; otherwise `?`. A zero free-slot count uses 1 for the ceil so ETA is never "now". Missing or empty queue: `queue empty` (text) or `waiting: []` (JSON), exit 0, creates nothing.
 
 ### `queue list`
 

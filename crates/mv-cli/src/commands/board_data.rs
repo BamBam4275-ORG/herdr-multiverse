@@ -3021,7 +3021,11 @@ fn describe_dirty(porcelain: &str) -> String {
 /// paper over (critic finding 6: "dirty-done left IN PROGRESS"). `branch`
 /// is the dispatch record's own `branch=` field — the lane a task
 /// dispatched `--into` another one actually owns — falling back to
-/// `task_id` itself when no dispatch record carried it.
+/// `task_id` itself when no dispatch record carried it. The lane's own
+/// `.multiverse` audit state never counts — the same
+/// [`mv_state::tasks::without_lane_state`] rule `tasks --reconcile`'s
+/// gate applies, so the board and the reconcile gate agree (card
+/// `20261219-b-1288cd`).
 fn dirty_lane_detail(
     root: &Path,
     role: &str,
@@ -3035,7 +3039,11 @@ fn dirty_lane_detail(
     let lane_task_id = branch
         .and_then(|b| b.strip_prefix("multiverse/"))
         .unwrap_or(task_id);
-    let porcelain = cached_lane_porcelain(root, lane_task_id, lane_probe_cache)?;
+    let porcelain = mv_state::tasks::without_lane_state(&cached_lane_porcelain(
+        root,
+        lane_task_id,
+        lane_probe_cache,
+    )?);
     if porcelain.is_empty() {
         return None;
     }
@@ -5789,6 +5797,48 @@ cat "$(dirname "$0")/pane-text""#,
         assert_eq!(
             tasks[0].state_note.as_deref(),
             Some("unrecorded, needs --reconcile")
+        );
+    }
+
+    /// Card `20261219-b-1288cd`: the board agrees with `tasks --reconcile`'s
+    /// gate (`mv_state::tasks::without_lane_state`). A lane with no ignore
+    /// rule for `.multiverse/`, holding its own brief/result/status there,
+    /// is not dirty-done; one more untracked `notes.txt` is, and the
+    /// detail names that file, never `.multiverse`.
+    #[test]
+    fn a_lanes_own_multiverse_state_is_not_dirty_done_but_real_work_is() {
+        let root = temp_project("lane-own-state");
+        let task_id = "20261102-builder-5ta7e0";
+        let dir = task_dir(&root, task_id);
+        std::fs::write(dir.join("status"), "done").unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-11-02T00:00:00+00:00\tevent=dispatch\ttask={task_id}\trole=builder\taccount=seat-a\tbranch=multiverse/{task_id}\n"
+            ),
+        )
+        .unwrap();
+        let lane_root = root.join(".multiverse/worktrees").join(task_id);
+        init_git_lane(&lane_root);
+        let state = lane_root.join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("brief.md"), "# Task\n").unwrap();
+        std::fs::write(state.join("result.md"), "# Result\ndone.\n").unwrap();
+        std::fs::write(state.join("status"), "done\n").unwrap();
+
+        let tasks = resolve_tasks(&root, None, now_utc());
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].dirty_done_detail.is_none(), "{:?}", tasks[0]);
+        assert_eq!(
+            tasks[0].state_note.as_deref(),
+            Some("unrecorded, needs --reconcile")
+        );
+
+        std::fs::write(lane_root.join("notes.txt"), "scratch\n").unwrap();
+        let tasks = resolve_tasks(&root, None, now_utc());
+        assert_eq!(
+            tasks[0].dirty_done_detail.as_deref(),
+            Some("0 modified + 1 untracked: notes.txt")
         );
     }
 

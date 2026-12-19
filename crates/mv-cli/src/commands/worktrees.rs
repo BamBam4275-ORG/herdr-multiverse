@@ -737,7 +737,12 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     let (mut removed, mut reclaimed, mut archived, mut kept) = (0u32, 0u32, 0u32, 0u32);
     for outcome in &outcomes {
         let task = outcome_task(outcome);
-        if let Some(summary) = summaries.get(task) {
+        // A contents-only summary can say "holds nothing" even when a live
+        // occupant prevents removal. Lead with that refusal for kept lanes.
+        let is_kept = matches!(outcome, PruneOutcome::Kept { .. });
+        if is_kept {
+            println!("  {task}  {}", action_line(outcome));
+        } else if let Some(summary) = summaries.get(task) {
             println!("  {task}  {summary}");
         }
         // Matches Python's own `rescue(lane)` report: one line per artifact
@@ -763,7 +768,9 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
                 println!("    rescued {name} -> {parent}");
             }
         }
-        println!("    {}", action_line(outcome));
+        if !is_kept {
+            println!("    {}", action_line(outcome));
+        }
         for note in reap_notes.get(task).into_iter().flatten() {
             println!("{note}");
         }

@@ -736,7 +736,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         .is_some_and(|(code, _)| code == 0);
     let version_probe = run_herdr(&binary, &["--version"]);
     match version_probe {
-        Some((0, stdout)) if config_dir_ok => match parse_herdr_version(&stdout) {
+        Some((0, stdout)) => match parse_herdr_version(&stdout) {
             Some(version) if version >= MIN_HERDR_VERSION => {
                 lines.push(format!(
                     "\u{2713} herdr {}.{}.{}, minimum {}.{}.{}",
@@ -777,6 +777,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             );
             issues += 1;
         }
+    }
+
+    if config_dir_ok {
+        lines.push("\u{2713} multiverse plugin config-dir".to_string());
+    } else {
+        lines.push("\u{2717} multiverse plugin config-dir".to_string());
+        lines.push(
+            "  Fix: Register the multiverse plugin with `herdr plugin install` or `herdr plugin link`, then re-run doctor."
+                .to_string(),
+        );
+        issues += 1;
     }
 
     let accounts = config.as_ref().map_or(0, |config| config.accounts.len());

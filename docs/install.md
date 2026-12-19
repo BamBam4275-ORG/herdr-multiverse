@@ -874,6 +874,9 @@ behavior.
   `HERDR_BIN_PATH` to its absolute executable path. Retry
   `herdr plugin action invoke multiverse-doctor --plugin multiverse` with
   that environment; the wrapper preserves `HERDR_BIN_PATH`.
+- **Multiverse plugin config-dir:** if this Doctor check fails, register
+  the plugin with `herdr plugin install` or `herdr plugin link`, then
+  re-run Doctor. A successful version check means Herdr itself is reachable.
 - **No release binary and no Cargo:** install Rust from
   [rustup](https://rustup.rs) or choose a published tag for your platform.
   rustup alone is not sufficient: the source fallback also needs the pinned

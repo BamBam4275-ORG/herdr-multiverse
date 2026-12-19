@@ -30,7 +30,7 @@
       ],
       "expect": {
         "exit": 0,
-        "stdout": "  <PROJECT:sandbox>/.multiverse/worktrees/stray-notes.txt: ignored: not a lane\n  <ID>  [clean]  holds nothing\n    kept — <ID> still has a live agent pane (idle); rerun with --force to remove it anyway.\n\nremoved 0 of 1\n\ndry run: 0 removed, 0 reclaimed, 0 archived, 1 kept (1 lane(s), 0 orphaned branch(es)) — nothing was changed\n"
+        "stdout": "  <PROJECT:sandbox>/.multiverse/worktrees/stray-notes.txt: ignored: not a lane\n  <ID>  kept — <ID> still has a live agent pane (idle); rerun with --force to remove it anyway.\n\nremoved 0 of 1\n\ndry run: 0 removed, 0 reclaimed, 0 archived, 1 kept (1 lane(s), 0 orphaned branch(es)) — nothing was changed\n"
       }
     }
   ]

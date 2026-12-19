@@ -310,7 +310,7 @@ fn sweep_prints_no_halt_banner_when_the_fleet_is_not_halted() {
 
 /// Regression for card `20261102-b-a61e83`: `fake-herdr` now implements
 /// `plugin config-dir <id>` alongside `--version`, so `doctor`'s
-/// herdr-reachable check has a happy path to run against. Before this test,
+/// binary and plugin checks have happy paths to run against. Before this test,
 /// nothing in this suite ever drove `doctor::run`'s success line at all —
 /// a regression there (a broken version parse, a dropped `plugin`
 /// subcommand call) would have shipped unnoticed.
@@ -324,9 +324,65 @@ fn doctor_reports_herdr_reachable_against_the_fake_binary() {
         "doctor did not report the herdr-reachable success line: {output}"
     );
     assert!(
+        output.contains("✓ multiverse plugin config-dir"),
+        "{output}"
+    );
+    assert!(
         !output.contains("herdr reachable"),
         "doctor fell back to the herdr-unreachable line: {output}"
     );
+}
+
+/// Card `20261219-b-bf7dfc`: plugin registration and binary reachability
+/// are independent probes. A failed config-dir must not blame PATH.
+#[test]
+#[cfg(unix)]
+fn doctor_reports_plugin_config_dir_failure_separately_from_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let healthy = sandbox.cli(&["doctor"]);
+    let fake = sandbox
+        .command("true")
+        .get_envs()
+        .find(|(key, _)| *key == "HERDR_BIN_PATH")
+        .and_then(|(_, value)| value.map(PathBuf::from))
+        .expect("sandbox pins HERDR_BIN_PATH to fake-herdr");
+    let wrapper = sandbox.root.join("unregistered-herdr.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = plugin ] && [ \"$2\" = config-dir ]; then\n\
+               exit 1\n\
+             fi\n\
+             exec '{}' \"$@\"\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let doctor = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("HERDR_BIN_PATH", &wrapper)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_code(&doctor, 1);
+    let output = stdout(&doctor);
+    assert!(output.contains("✓ herdr 0.9.3, minimum 0.9.0"), "{output}");
+    assert!(
+        output.contains("✗ multiverse plugin config-dir"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Fix: Register the multiverse plugin"),
+        "{output}"
+    );
+    assert!(!output.contains("✗ herdr reachable"), "{output}");
+    assert!(!output.contains("Fix: Install herdr"), "{output}");
+    let issue_count = |text: &str| text.lines().filter(|line| line.starts_with('✗')).count();
+    assert_eq!(issue_count(&output), issue_count(&stdout(&healthy)) + 1);
 }
 
 /// Was `#[ignore]`d (task `20261102-fixer-d5b3b8`): the real planner used to
@@ -3081,6 +3137,62 @@ fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes()
         assert_code(&removed, 0);
         assert!(!lane.path.exists(), "{}", stdout(&removed));
         assert!(!worktrees.branch_exists(task).unwrap());
+    }
+}
+
+/// Card `20261219-b-10d5f3`: a clean, merged lane can still be kept
+/// because its live occupant has not written a terminal status.
+#[test]
+fn worktrees_prune_leads_with_the_live_occupant_refusal() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
+    worktree_git(&sandbox, &["add", ".gitignore"]);
+    worktree_git(&sandbox, &["commit", "-m", "ignore fixture state"]);
+    let task = "20261219-builder-10d5f3";
+    let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+    let lane = worktrees.create(task, "HEAD").unwrap();
+    assert_eq!(
+        worktrees.lane_summary(&lane, false, &[]),
+        "[clean]  holds nothing"
+    );
+    let split = sandbox.herdr(&[
+        "pane",
+        "split",
+        "--pane",
+        "w52:p1",
+        "--direction",
+        "right",
+        "--cwd",
+        lane.path.to_str().unwrap(),
+        "--no-focus",
+    ]);
+    let reply: serde_json::Value = serde_json::from_slice(&split.stdout).unwrap();
+    let pane = reply["result"]["pane"]["pane_id"].as_str().unwrap();
+    sandbox.herdr(&["pane", "run", pane, "claude --model test-model"]);
+    fs::write(
+        sandbox.project.join(".multiverse/routing.log"),
+        format!(
+            "2026-12-19T00:00:00+00:00\tevent=dispatch\ttask={task}\trole=builder\tbranch=multiverse/{task}\n\
+             2026-12-19T00:00:01+00:00\tevent=started\ttask={task}\tpane={pane}\n"
+        ),
+    )
+    .unwrap();
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let mut args = vec!["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
+        args.extend_from_slice(extra);
+        let output = sandbox.cli(&args);
+        assert_code(&output, 0);
+        let report = stdout(&output);
+        assert!(
+            report.contains(&format!(
+                "  {task}  kept — {task} has no terminal status and still has a live agent pane"
+            )),
+            "{report}"
+        );
+        assert!(!report.contains("holds nothing"), "{report}");
+        assert_eq!(report.matches("kept —").count(), 1, "{report}");
+        assert!(lane.path.exists());
+        assert!(worktrees.branch_exists(task).unwrap());
     }
 }
 

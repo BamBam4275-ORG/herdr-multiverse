@@ -1452,12 +1452,50 @@ pub fn cwd_confirms_lane(cwd: Option<&Path>, lane_root: &Path) -> bool {
 /// mirroring `_dirty_lane_detail`'s own "nothing to show" `None`. A `git`
 /// that fails to run, or reports anything other than a clean exit, is
 /// likewise read as "nothing to show" rather than "dirty" — a failed
-/// read is not evidence either way.
+/// read is not evidence either way. The lane's own `.multiverse` audit
+/// state never counts ([`without_lane_state`], card `20261219-b-1288cd`).
 fn lane_is_dirty(root: &Path, task: &SweepTask, cache: &mut LaneProbeCache) -> bool {
     if task.file_status != Some(TaskStatus::Done) || !is_writing_role(&task.role) {
         return false;
     }
-    cached_lane_porcelain(root, lane_task_id(task), cache).is_some_and(|text| !text.is_empty())
+    cached_lane_porcelain(root, lane_task_id(task), cache)
+        .is_some_and(|text| !without_lane_state(&text).is_empty())
+}
+
+/// `porcelain` (`git status --porcelain`, v1) without the lane's own
+/// `.multiverse` state: a writer's brief, result and status live inside
+/// its worktree under `.multiverse/tasks/<id>/`, and nothing adds
+/// `.multiverse/` to a lane's ignore rules, so a project whose
+/// `.gitignore` lacks it shows `?? .multiverse/` in every done lane (card
+/// `20261219-b-1288cd`). Drops each line whose path is `.multiverse` or
+/// under `.multiverse/` — the same rule the merge gate's
+/// `worktrees::branchless_changes` (`skip_state`) and
+/// `disposable_ignored` apply — including the default untracked mode's
+/// collapsed `?? .multiverse/` entry; `.multiverse` sits at the lane's
+/// root, so that collapse never folds anything else into it. A rename
+/// counts as state only when both of its sides are. Every other line is
+/// kept verbatim, so a modified tracked file or an untracked file outside
+/// `.multiverse/` still reads dirty. `pub` so `board_data`'s own
+/// dirty-lane detail applies the identical rule.
+pub fn without_lane_state(porcelain: &str) -> String {
+    let mut kept = String::new();
+    for line in porcelain.lines() {
+        let state = line
+            .get(3..)
+            .is_some_and(|paths| paths.split(" -> ").all(is_lane_state_path));
+        if !state {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// `.multiverse` itself or anything under it, as a porcelain v1 path —
+/// possibly C-quoted, so a leading `"` is skipped first.
+fn is_lane_state_path(path: &str) -> bool {
+    let path = path.strip_prefix('"').unwrap_or(path);
+    path == ".multiverse" || path.starts_with(".multiverse/")
 }
 
 /// What's dirty in an unrecorded writing-role `done` lane, or `None` when
@@ -1490,7 +1528,7 @@ pub fn dirty_done_detail_cached(
     if task.recorded || !lane_is_dirty(root, task, cache) {
         return None;
     }
-    let porcelain = cached_lane_porcelain(root, lane_task_id(task), cache)?;
+    let porcelain = without_lane_state(&cached_lane_porcelain(root, lane_task_id(task), cache)?);
     if porcelain.is_empty() {
         return None;
     }
@@ -1684,27 +1722,65 @@ fn is_reconcile_candidate(
 /// here, so [`reconcile_project`]'s write leg can record it as
 /// [`DONE_WITHOUT_RESULT`] instead of leaving it permanently unrecorded
 /// with no command able to clear it.
+///
+/// Just [`tasks_reconcile_skip`] answering "no reason to skip", so the
+/// `tasks` listing's note and this gate cannot disagree (card
+/// `20261219-b-c5c71a`).
 fn is_tasks_reconcile_candidate(
     root: &Path,
     task: &SweepTask,
     live: &[LiveAgentStatus],
     cache: &mut LaneProbeCache,
 ) -> bool {
-    if task.recorded || task.file_status.is_none() {
-        return false;
+    tasks_reconcile_skip(root, task, live, cache).is_none()
+}
+
+/// Why `tasks --reconcile` leaves `task` unrecorded — [`tasks_reconcile_skip`]'s
+/// answer, one variant per leg of `tasks --reconcile`'s candidate gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TasksReconcileSkip {
+    /// An `event=result`/`event=supersede` already closed this run.
+    Recorded,
+    /// No current terminal status file (absent, garbled, or older than
+    /// this run's own `started`/`dispatch`).
+    NoStatus,
+    /// The task's *own* recorded pane is live and `Working` — a fix round
+    /// still spending. Keyed by [`SweepTask::pane`], never the lane
+    /// owner's: an `--into` task runs in its own pane.
+    PaneWorking,
+    /// A writing role's `done` lane (named by [`lane_task_id`]) has
+    /// uncommitted changes; the text is [`dirty_done_detail_cached`]'s.
+    DirtyLane(String),
+}
+
+/// The one reason `tasks --reconcile` would skip `task`, or `None` when it
+/// records it. The write leg's own candidate gate is this answering `None`,
+/// and `tasks`' listing note is built from the same answer, so the note
+/// never says "`--reconcile` records it" for a task this skips (card
+/// `20261219-b-c5c71a`). `live` is the listing the reconcile pass itself
+/// uses; an unavailable listing is `&[]`, the same as reconcile's own
+/// `unwrap_or_default`.
+pub fn tasks_reconcile_skip(
+    root: &Path,
+    task: &SweepTask,
+    live: &[LiveAgentStatus],
+    cache: &mut LaneProbeCache,
+) -> Option<TasksReconcileSkip> {
+    if task.recorded {
+        return Some(TasksReconcileSkip::Recorded);
+    }
+    if task.file_status.is_none() {
+        return Some(TasksReconcileSkip::NoStatus);
     }
     if let Some(pane) = task.pane.as_deref() {
         if live
             .iter()
             .any(|agent| agent.pane_id == pane && agent.status == Some(AgentState::Working))
         {
-            return false;
+            return Some(TasksReconcileSkip::PaneWorking);
         }
     }
-    if lane_is_dirty(root, task, cache) {
-        return false;
-    }
-    true
+    dirty_done_detail_cached(root, task, cache).map(TasksReconcileSkip::DirtyLane)
 }
 
 /// Options for [`reconcile_project`] — the shared write path `tasks`
@@ -5659,6 +5735,100 @@ mod tests {
             lane_git_probe_count(),
             1,
             "dirty_done_detail must not re-probe the same lane for the detail text"
+        );
+    }
+
+    /// Card `20261219-b-1288cd`: the merge gate's `.multiverse` rule,
+    /// applied line by line to porcelain v1 — the collapsed directory
+    /// entry, a file under it, and a C-quoted path go; a modified tracked
+    /// file, an untracked file elsewhere, a look-alike sibling directory
+    /// and a rename out of `.multiverse/` stay.
+    #[test]
+    fn without_lane_state_drops_only_the_lanes_own_multiverse_paths() {
+        let porcelain = "?? .multiverse/\n M src/lib.rs\n?? .multiverse/tasks/x/status\n\
+                         ?? notes.txt\n?? \".multiverse/tasks/x/a\\tb\"\n?? .multiverse-old/\n\
+                         R  .multiverse/a -> src/a\n";
+        assert_eq!(
+            without_lane_state(porcelain),
+            " M src/lib.rs\n?? notes.txt\n?? .multiverse-old/\nR  .multiverse/a -> src/a\n"
+        );
+        assert_eq!(without_lane_state("?? .multiverse/\n"), "");
+        assert_eq!(without_lane_state(""), "");
+    }
+
+    /// A done Builder lane in a project that does NOT ignore `.multiverse/`
+    /// (no `.gitignore`, no `info/exclude` entry) — its own brief, result
+    /// and status under `.multiverse/tasks/<id>/` inside the lane.
+    fn done_builder_lane_with_its_own_state(root: &Path, task: &str) -> PathBuf {
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "2026-11-02T00:00:00+00:00\tevent=dispatch\ttask={task}\trole=builder\tbranch=multiverse/{task}\n"
+            ),
+        );
+        write(
+            &root.join(".multiverse/tasks").join(task).join("status"),
+            "done",
+        );
+        write(
+            &root.join(".multiverse/tasks").join(task).join("result.md"),
+            "# Result\ndone.\n",
+        );
+        let lane = root.join(".multiverse/worktrees").join(task);
+        init_git_lane(&lane);
+        let state = lane.join(".multiverse/tasks").join(task);
+        write(&state.join("brief.md"), "# Task\n");
+        write(&state.join("result.md"), "# Result\ndone.\n");
+        write(&state.join("status"), "done\n");
+        lane
+    }
+
+    /// Card `20261219-b-1288cd`: a lane whose only untracked entry is its
+    /// own `.multiverse/` state is clean to reconcile — no dirty detail,
+    /// no skip reason, and `tasks --reconcile` records it.
+    #[test]
+    fn a_done_lane_holding_only_its_own_multiverse_state_is_recorded() {
+        let root = temp_dir("lane-own-state-clean");
+        let task = "20261102-builder-5ta7e0";
+        let lane = done_builder_lane_with_its_own_state(&root, task);
+        let raw = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(&lane)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw.stdout).contains(".multiverse"),
+            "precondition: git must report the lane's own state as untracked"
+        );
+
+        let tasks = sweep_tasks(&root);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(dirty_done_detail(&root, &tasks[0]), None);
+        assert_eq!(
+            tasks_reconcile_skip(&root, &tasks[0], &[], &mut LaneProbeCache::new()),
+            None
+        );
+        let mut agents = FakeAgents::new(&[]);
+        let report = sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+        assert_eq!(report.recorded, 1, "the lane's own state is not user work");
+    }
+
+    /// The same lane plus one untracked `notes.txt` stays dirty, and the
+    /// detail names `notes.txt`, never `.multiverse`.
+    #[test]
+    fn a_done_lane_with_real_work_beside_its_own_state_stays_dirty() {
+        let root = temp_dir("lane-own-state-dirty");
+        let task = "20261102-builder-5ta7e1";
+        let lane = done_builder_lane_with_its_own_state(&root, task);
+        std::fs::write(lane.join("notes.txt"), "scratch\n").unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let detail = dirty_done_detail(&root, &tasks[0]).expect("dirty-done detail");
+        assert_eq!(detail, "0 modified + 1 untracked: notes.txt");
+        assert_eq!(
+            tasks_reconcile_skip(&root, &tasks[0], &[], &mut LaneProbeCache::new()),
+            Some(TasksReconcileSkip::DirtyLane(detail))
         );
     }
 

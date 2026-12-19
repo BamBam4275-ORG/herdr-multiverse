@@ -9,6 +9,46 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.59] - 2026-12-19
+
+### Fixed
+
+- CLI: `worktrees --prune` leads with the kept reason for refused lanes,
+  so a clean lane with a live occupant no longer says it holds nothing.
+- CLI: Doctor checks Herdr version and Multiverse plugin config-dir separately,
+  with a plugin-registration fix when only config-dir fails.
+- CLI: a done Builder or Artisan lane is no longer held unrecorded forever
+  by its own `.multiverse/` audit files (brief, result, status) in a project
+  whose `.gitignore` lacks `.multiverse/`. `tasks --reconcile`, the `tasks`
+  note, sweep's reconcile leg and the board's dirty-lane detail now skip
+  `.multiverse` and everything under it, the same exemption the merge gate
+  already gives it; a modified tracked file or an untracked file elsewhere
+  still blocks and is still named.
+- CLI: `tasks` no longer tells an unrecorded `done` lane whose pane is gone
+  that `--reconcile` "leaves it alone until the pane settles" — a gone pane
+  never settles, and `--reconcile` never waited on it. A clean lane's note
+  now says `--reconcile` records it; a writing-role lane with uncommitted
+  changes names them (counts and up to three paths) and says to commit or
+  remove them first, the one reason `--reconcile` refuses it.
+- CLI: `tasks`' note for an unrecorded task and `tasks --reconcile`'s own
+  gate now come from one function (`mv_state::tasks::tasks_reconcile_skip`),
+  so the note says "`--reconcile` records it" only for a task the write leg
+  will record. A task dispatched `--into` another task's lane is gated on its
+  own status file and pane and its owner's worktree, and is recorded once
+  that lane is clean.
+- CLI: `tasks --reconcile` now prints `degraded: routing append failed; N
+  outcomes not recorded (<ids>); retry pending` when its batched routing-log
+  write fails, in sweep's wording, instead of only warning on stderr.
+- CLI: `multiverse queue` labels its skip column `LAST SKIP`. The reason is
+  the last one a drain round recorded for that ticket, and `queue list` never
+  re-probes it, so after capacity changes the old header presented a stale
+  "workers full" or "fairness" as the current blocker. `--json` keeps its
+  `skip_reason` field unchanged.
+- CLI: a local `heavy run` that times out after its slot was admitted, while
+  only the `[heavy] host_lock` was held, now says "timed out after … waiting
+  for the host lock" instead of blaming the local slot. The exit code is
+  unchanged.
+
 ## [0.1.58] - 2026-12-19
 
 ### Changed

@@ -51,8 +51,9 @@ use mv_engine::runner::naming;
 use mv_state::activity::{self, ProjectLog as ActivityLog};
 use mv_state::index::{records as index_records, Selector};
 use mv_state::tasks::{
-    read_writer_status_verbose, AgentPanes, HerdrAgents, LiveAgentStatus, ReconcileRequest,
-    StatusRead, TaskRef, TaskStatus,
+    read_writer_status_verbose, tasks_reconcile_skip, AgentPanes, HerdrAgents, LaneProbeCache,
+    LiveAgentStatus, ReconcileRequest, StatusRead, SweepTask, TaskRef, TaskStatus,
+    TasksReconcileSkip,
 };
 use time::OffsetDateTime;
 
@@ -278,10 +279,18 @@ fn display_row(row: &Row) -> (String, Option<String>) {
 /// what the live pane reports — card `20261117-b-437eeb`. `--close-stranded`
 /// can record a terminal outcome for it (see `is_garbled_status_candidate`
 /// in `mv_state::tasks`).
+///
+/// `skip` is [`tasks_reconcile_skip`]'s answer for this task — the very
+/// function `tasks --reconcile`'s own write leg gates on — so an
+/// `unrecorded` note names the reason that leg will skip it, and says
+/// "`--reconcile` records it" only when `skip` is `None`. The gate never
+/// waits on a gone pane, only a `Working` one, so "until the pane
+/// settles" was wrong for every gone pane (card `20261219-b-c5c71a`).
 fn classify(
     events: Option<&TaskEvents>,
     file_status: Option<TaskStatus>,
     unrecognized_status: Option<&str>,
+    skip: Option<&TasksReconcileSkip>,
     live: Option<&[LiveAgentStatus]>,
 ) -> (&'static str, String, bool, Option<String>) {
     if let Some(events) = events {
@@ -325,13 +334,31 @@ fn classify(
                     && agent.status == Some(AgentState::Working)
             })
         });
-        let note = if working {
+        let note = if working || skip == Some(&TasksReconcileSkip::PaneWorking) {
             format!("status file says '{status}', but pane is still working: a live fix round, \
                      not a lingering finish — `--reconcile` leaves it alone until the pane settles.")
+        } else if let Some(TasksReconcileSkip::DirtyLane(detail)) = skip {
+            format!(
+                "status file says '{status}', but its lane has uncommitted changes ({detail}) — \
+                 `--reconcile` will not record a '{status}' its tree disagrees with. Commit or \
+                 remove them, then `--reconcile`."
+            )
+        } else if let Some(skip) = skip {
+            // `Recorded`/`NoStatus`: this listing's own fold read the task
+            // as unrecorded with a terminal status, but the write leg's
+            // did not. Say so rather than promise a write it will skip.
+            let why = match skip {
+                TasksReconcileSkip::Recorded => "it already reads an outcome as recorded",
+                _ => "it reads no current status file for this run",
+            };
+            format!(
+                "status file says '{status}', but `--reconcile` skips it: {why}. Needs a human \
+                 look at `routing.log` and the status file."
+            )
         } else if started_pane.is_some() && live.is_some() && !pane_is_live {
             format!(
-                "status file says '{status}', but pane gone, status {status} — `--reconcile` \
-                     leaves it alone until the pane settles."
+                "status file says '{status}' and its pane is gone (pane gone, status {status}) — \
+                 `--reconcile` records it."
             )
         } else {
             format!("finished as '{status}' after its dispatch gave up. `--reconcile` records it.")
@@ -895,6 +922,7 @@ fn inspect_pane(
         events.get(&task.task_id),
         task.file_status,
         task.unrecognized_status.as_deref(),
+        None,
         live.as_deref(),
     );
     let status = task
@@ -1050,14 +1078,23 @@ fn list_configured_projects(
 /// pulled out of `list` itself so the task universe this builds from
 /// (`routing.log`, never a raw directory scan — see its own doc comment)
 /// is directly testable without capturing stdout.
+///
+/// `sweep` is the caller's own [`mv_state::tasks::sweep_tasks`] snapshot
+/// when it already loaded one; otherwise one is loaded only if some row
+/// is unrecorded with a terminal status — the one case whose note needs
+/// [`tasks_reconcile_skip`], `tasks --reconcile`'s own gate (card
+/// `20261219-b-c5c71a`).
 fn build_rows(
     root: &Path,
     args: &ArgMatches,
     live: Option<&[LiveAgentStatus]>,
     task_events: &HashMap<String, TaskEvents>,
     entries: &[String],
+    sweep: Option<&[SweepTask]>,
 ) -> (Vec<Row>, usize) {
     let only_task = args.get_one::<String>("task").map(String::as_str);
+    let mut loaded_sweep: Option<Vec<SweepTask>> = None;
+    let mut lane_probe_cache = LaneProbeCache::new();
 
     // The task universe comes from `routing.log`, mirroring Python's
     // `read_log` — never a raw scan of `.multiverse/tasks`. A directory
@@ -1107,8 +1144,37 @@ fn build_rows(
             StatusRead::Absent => (None, None),
         };
 
-        let (state, suffix, flagged, mut note) =
-            classify(events, file_status, unrecognized_status.as_deref(), live);
+        // Only a row this listing will show `unrecorded` gets a note about
+        // what `--reconcile` does with it, so only that row pays for the
+        // gate's answer (and, for a writing-role `done`, its one
+        // `git status --porcelain`). The gate keys the status file, the
+        // pane and the lane exactly as the write leg does: an `--into`
+        // task's own id and pane, its lane owner's worktree.
+        let skip = if file_status.is_some()
+            && events.is_some_and(|events| events.result_status.is_none())
+        {
+            let tasks = match sweep {
+                Some(tasks) => tasks,
+                None => loaded_sweep
+                    .get_or_insert_with(|| mv_state::tasks::sweep_tasks(root))
+                    .as_slice(),
+            };
+            tasks
+                .iter()
+                .find(|task| task.task_id == *task_id)
+                .and_then(|task| {
+                    tasks_reconcile_skip(root, task, live.unwrap_or(&[]), &mut lane_probe_cache)
+                })
+        } else {
+            None
+        };
+        let (state, suffix, flagged, mut note) = classify(
+            events,
+            file_status,
+            unrecognized_status.as_deref(),
+            skip.as_ref(),
+            live,
+        );
         if state == "running" {
             // A healthy, working agent (or one Herdr can't currently be
             // asked about at all — the `live.is_none()` case `classify`
@@ -1363,7 +1429,14 @@ fn list(
             }
         }
     }
-    let (mut rows, needs_look) = build_rows(root, args, live.as_deref(), &events, &order);
+    let (mut rows, needs_look) = build_rows(
+        root,
+        args,
+        live.as_deref(),
+        &events,
+        &order,
+        sweep_tasks.as_deref(),
+    );
     if rows.iter().any(|row| row.state == "stalled") {
         apply_agy_busy_overrides(&mut rows, live.as_deref(), config, agents, &events);
     }
@@ -1826,25 +1899,46 @@ fn reconcile_and_report(
         now: mv_core::time::now_utc(),
         require_live: false,
     };
-    let print_recorded = |outcome: &mv_state::tasks::ReconcileOutcome| {
-        if !outcome.recorded.is_empty() {
-            println!(
-                "  recorded {} outcome(s) that were finished but unlogged",
-                outcome.recorded.len()
-            );
+    let print_report = |outcome: &mv_state::tasks::ReconcileOutcome| {
+        for line in reconcile_report_lines(outcome) {
+            println!("{line}");
         }
     };
     let current_panes = if let Some(tasks) = sweep.tasks {
         let outcome =
             mv_state::tasks::reconcile_project_with_tasks(root, req, &mut observed, tasks);
-        print_recorded(&outcome);
+        print_report(&outcome);
         mv_state::tasks::current_pane_agents_from(tasks)
     } else {
         let outcome = mv_state::tasks::reconcile_project(root, req, &mut observed);
-        print_recorded(&outcome);
+        print_report(&outcome);
         mv_state::tasks::current_pane_agents(root)
     };
     report_orphan_panes(sweep.project_name, config, live, &current_panes);
+}
+
+/// `--reconcile`'s summary lines for one pass: how many outcomes it
+/// recorded, and — card `20261219-b-ed12f0` — every settled task it owed
+/// an outcome but could not append, in the wording `sweep`'s own
+/// `degraded_notes` uses. Such a task stays unrecorded, so the next
+/// `--reconcile` or sweep pass retries it; before this, the only trace
+/// was a stderr warning while sweep and board both reported it.
+fn reconcile_report_lines(outcome: &mv_state::tasks::ReconcileOutcome) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !outcome.recorded.is_empty() {
+        lines.push(format!(
+            "  recorded {} outcome(s) that were finished but unlogged",
+            outcome.recorded.len()
+        ));
+    }
+    if !outcome.append_failed.is_empty() {
+        lines.push(format!(
+            "  degraded: routing append failed; {} not recorded ({}); retry pending",
+            super::sweep::outcomes(outcome.append_failed.len()),
+            outcome.append_failed.join(", "),
+        ));
+    }
+    lines
 }
 
 /// Current role codes a live agent's dispatch-time name could carry —
@@ -2369,10 +2463,13 @@ mod tests {
             status: None,
         }];
         assert_eq!(
-            classify(Some(&events), None, None, Some(&live)).0,
+            classify(Some(&events), None, None, None, Some(&live)).0,
             "running"
         );
-        assert_eq!(classify(Some(&events), None, None, Some(&[])).0, "awaiting");
+        assert_eq!(
+            classify(Some(&events), None, None, None, Some(&[])).0,
+            "awaiting"
+        );
     }
 
     /// Card `20261118-b-c328a3` M2: a kill between pane creation and
@@ -2395,10 +2492,13 @@ mod tests {
             status: Some(AgentState::Working),
         }];
         assert_eq!(
-            classify(Some(&events), None, None, Some(&live)).0,
+            classify(Some(&events), None, None, None, Some(&live)).0,
             "running"
         );
-        assert_eq!(classify(Some(&events), None, None, Some(&[])).0, "awaiting");
+        assert_eq!(
+            classify(Some(&events), None, None, None, Some(&[])).0,
+            "awaiting"
+        );
     }
 
     #[test]
@@ -2425,7 +2525,8 @@ mod tests {
                 name: None,
                 status: Some(status),
             }];
-            let (state, suffix, flagged, note) = classify(Some(&events), None, None, Some(&live));
+            let (state, suffix, flagged, note) =
+                classify(Some(&events), None, None, None, Some(&live));
             assert_eq!(state, "stalled", "{}", status.as_str());
             assert_eq!(suffix, DASH);
             assert!(flagged);
@@ -2439,7 +2540,7 @@ mod tests {
             status: Some(AgentState::Working),
         }];
         assert_eq!(
-            classify(Some(&events), None, None, Some(&live)),
+            classify(Some(&events), None, None, None, Some(&live)),
             ("running", DASH.into(), true, None)
         );
     }
@@ -2457,7 +2558,7 @@ mod tests {
         live: Option<&[LiveAgentStatus]>,
     ) -> (Vec<Row>, usize) {
         let (events, order) = gather_task_events(root);
-        build_rows(root, args, live, &events, &order)
+        build_rows(root, args, live, &events, &order, None)
     }
 
     fn reset_listing_counters() {
@@ -4188,6 +4289,7 @@ mod tests {
             events.get("20250101-fixer-aaaaaa"),
             Some(TaskStatus::Done),
             None,
+            None,
             Some(&[]),
         );
         assert_eq!(state, "recorded");
@@ -4223,6 +4325,7 @@ mod tests {
             events.get("20260101-fixer-paneonl"),
             None,
             None,
+            None,
             Some(&live),
         );
         assert_eq!(state, "running");
@@ -4248,6 +4351,7 @@ mod tests {
         let (state, suffix, flagged, note) = classify(
             events.get("20250101-fixer-aaaaaa"),
             Some(TaskStatus::Done),
+            None,
             None,
             Some(&[]),
         );
@@ -4480,7 +4584,7 @@ mod tests {
             status: Some(AgentState::Done),
         }];
         let (events, order) = gather_task_events(&root);
-        let (mut rows, _) = build_rows(&root, &args, Some(&live), &events, &order);
+        let (mut rows, _) = build_rows(&root, &args, Some(&live), &events, &order, None);
         let toml = format!(
             "[accounts.seat]\nkind = \"antigravity\"\nshort = \"ag\"\nconfig_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = \"/tmp\"\npool = \"antigravity\"\n\
              [projects.x]\npath = \"{}\"\n",
@@ -4507,8 +4611,13 @@ mod tests {
                 name: None,
                 status: Some(status),
             }];
-            let (_, _, _, note) =
-                classify(Some(&events), Some(TaskStatus::Done), None, Some(&live));
+            let (_, _, _, note) = classify(
+                Some(&events),
+                Some(TaskStatus::Done),
+                None,
+                None,
+                Some(&live),
+            );
             assert_eq!(
                 note.as_deref(),
                 Some("finished as 'done' after its dispatch gave up. `--reconcile` records it.")
@@ -4591,15 +4700,438 @@ mod tests {
             ..Default::default()
         };
         let (state, suffix, flagged, note) =
-            classify(Some(&events), Some(TaskStatus::Done), None, Some(&[]));
+            classify(Some(&events), Some(TaskStatus::Done), None, None, Some(&[]));
         assert_eq!(state, "unrecorded");
         assert_eq!(suffix, "done");
         assert!(flagged);
         assert_eq!(
             note.unwrap(),
-            "status file says 'done', but pane gone, status done — `--reconcile` leaves it \
-             alone until the pane settles."
+            "status file says 'done' and its pane is gone (pane gone, status done) — \
+             `--reconcile` records it."
         );
+    }
+
+    /// Card `20261219-b-c5c71a`: `is_tasks_reconcile_candidate` refuses an
+    /// unrecorded writing-role `done` only for a Working pane or a dirty
+    /// lane, never for a gone pane — so the note must name the dirty lane
+    /// whatever the pane is doing (gone, or live and settled), and never
+    /// blame "until the pane settles". Revert check: drop the
+    /// `DirtyLane` arm in `classify` and the gone-pane case reads
+    /// "`--reconcile` records it", which reconcile then does not do.
+    #[test]
+    fn a_dirty_done_lane_note_names_the_uncommitted_changes_not_the_pane() {
+        let events = TaskEvents {
+            role: "builder".into(),
+            started_pane: Some("w1:p1".into()),
+            ..Default::default()
+        };
+        let detail = TasksReconcileSkip::DirtyLane("0 modified + 1 untracked: notes.txt".into());
+        let settled = [LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: None,
+            status: Some(AgentState::Idle),
+        }];
+        for live in [&[][..], &settled[..]] {
+            let (state, _, flagged, note) = classify(
+                Some(&events),
+                Some(TaskStatus::Done),
+                None,
+                Some(&detail),
+                Some(live),
+            );
+            assert_eq!(state, "unrecorded");
+            assert!(flagged);
+            assert_eq!(
+                note.as_deref(),
+                Some(
+                    "status file says 'done', but its lane has uncommitted changes (0 modified \
+                     + 1 untracked: notes.txt) — `--reconcile` will not record a 'done' its \
+                     tree disagrees with. Commit or remove them, then `--reconcile`."
+                )
+            );
+        }
+        // A pane that really is still working keeps its own note, dirty or
+        // not: that is the one case the gate waits on the pane for.
+        let working = [LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: None,
+            status: Some(AgentState::Working),
+        }];
+        let (_, _, _, note) = classify(
+            Some(&events),
+            Some(TaskStatus::Done),
+            None,
+            Some(&detail),
+            Some(&working),
+        );
+        assert!(
+            note.as_deref()
+                .is_some_and(|note| note.contains("but pane is still working")),
+            "{note:?}"
+        );
+    }
+
+    /// A Builder lane `git status --porcelain` reads at
+    /// `.multiverse/worktrees/<task>` — its own repository, so the main
+    /// checkout's `.multiverse/` (where this test's status and result
+    /// live) never shows up in it — plus a routing log saying the task
+    /// was dispatched to pane `w1:p1` with no outcome recorded yet.
+    fn done_builder_lane_with_a_gone_pane(root: &Path, task: &str) -> PathBuf {
+        mv_state::log::ProjectLog::new(root)
+            .append(&format!(
+                "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask={task}\t\
+                 branch=multiverse/{task}\trole=builder\taccount=seat\tagent=sb-buil-cl"
+            ))
+            .unwrap();
+        mv_state::log::ProjectLog::new(root)
+            .append(&format!(
+                "2026-11-01T00:00:05+00:00\tevent=started\ttask={task}\tpane=w1:p1"
+            ))
+            .unwrap();
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        write(&task_dir.join("status"), "done\n");
+        write(&task_dir.join("result.md"), "# Result\nmerged.\n");
+        init_clean_lane(&root.join(".multiverse/worktrees").join(task))
+    }
+
+    /// Card `20261219-b-c5c71a`, reproduced through the real listing and
+    /// write path: a clean, `done` Builder lane whose pane is gone (Herdr
+    /// lists nothing) is recorded by `tasks --reconcile --yes --task`,
+    /// and its note says so rather than "until the pane settles".
+    #[test]
+    fn reconcile_records_a_clean_done_lane_whose_pane_is_gone() {
+        let root = temp_dir("reconcile-clean-gone-pane");
+        let task = "20261101-builder-c1ea00";
+        done_builder_lane_with_a_gone_pane(&root, task);
+
+        let (rows, _) = listing_rows(&root, &matches(&["tasks", "--no-reconcile"]), Some(&[]));
+        assert_eq!(rows[0].state, "unrecorded");
+        let note = rows[0].note.as_deref().unwrap_or_default();
+        assert!(note.ends_with("`--reconcile` records it."), "{note:?}");
+        assert!(!note.contains("settles"), "{note:?}");
+
+        let args = matches(&["tasks", "--reconcile", "--yes", "--task", task]);
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains(&format!(
+                "event=result\ttask={task}\tstatus=done\tstate=reconciled"
+            )),
+            "a clean done lane with a gone pane must be recorded: {log:?}"
+        );
+    }
+
+    /// The same lane holding one untracked file stays unrecorded — the
+    /// deliberate contradiction guard — and the listing names that file
+    /// as the reason, never the pane.
+    #[test]
+    fn reconcile_leaves_a_dirty_done_lane_unrecorded_and_the_note_names_why() {
+        let root = temp_dir("reconcile-dirty-gone-pane");
+        let task = "20261101-builder-d1e700";
+        let lane = done_builder_lane_with_a_gone_pane(&root, task);
+        std::fs::write(lane.join("notes.txt"), "scratch\n").unwrap();
+
+        let args = matches(&["tasks", "--reconcile", "--yes"]);
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            !log.contains("event=result"),
+            "a dirty done lane must not be silently recorded: {log:?}"
+        );
+
+        let (rows, _) = listing_rows(&root, &matches(&["tasks", "--no-reconcile"]), Some(&[]));
+        assert_eq!(rows[0].state, "unrecorded");
+        let note = rows[0].note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("its lane has uncommitted changes (0 modified + 1 untracked: notes.txt)"),
+            "{note:?}"
+        );
+        assert!(!note.contains("settles"), "{note:?}");
+    }
+
+    /// The lane's own brief, result and status under
+    /// `.multiverse/tasks/<task>/` inside the worktree, with no ignore rule
+    /// for `.multiverse/` anywhere — the production shape of every done
+    /// writer lane in a project whose `.gitignore` lacks it.
+    fn write_lane_own_state(lane: &Path, task: &str) {
+        let state = lane.join(".multiverse/tasks").join(task);
+        write(&state.join("brief.md"), "# Task\n");
+        write(&state.join("result.md"), "# Result\nmerged.\n");
+        write(&state.join("status"), "done\n");
+    }
+
+    /// Card `20261219-b-1288cd`: a done lane whose only untracked entry is
+    /// its own `.multiverse/` state is clean — the note says
+    /// `--reconcile` records it, and it does.
+    #[test]
+    fn reconcile_records_a_done_lane_holding_only_its_own_multiverse_state() {
+        let root = temp_dir("reconcile-lane-own-state");
+        let task = "20261101-builder-5ta7e0";
+        let lane = done_builder_lane_with_a_gone_pane(&root, task);
+        write_lane_own_state(&lane, task);
+
+        let (rows, _) = listing_rows(&root, &matches(&["tasks", "--no-reconcile"]), Some(&[]));
+        let note = rows[0].note.as_deref().unwrap_or_default();
+        assert!(note.ends_with("`--reconcile` records it."), "{note:?}");
+        assert!(!note.contains(".multiverse"), "{note:?}");
+
+        let args = matches(&["tasks", "--reconcile", "--yes", "--task", task]);
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains(&format!(
+                "event=result\ttask={task}\tstatus=done\tstate=reconciled"
+            )),
+            "a lane holding only its own state must be recorded: {log:?}"
+        );
+    }
+
+    /// The same lane plus one untracked `notes.txt` stays unrecorded, and
+    /// the note names `notes.txt` but never `.multiverse`.
+    #[test]
+    fn reconcile_names_only_real_work_beside_the_lanes_own_state() {
+        let root = temp_dir("reconcile-lane-own-state-dirty");
+        let task = "20261101-builder-5ta7e1";
+        let lane = done_builder_lane_with_a_gone_pane(&root, task);
+        write_lane_own_state(&lane, task);
+        std::fs::write(lane.join("notes.txt"), "scratch\n").unwrap();
+
+        let args = matches(&["tasks", "--reconcile", "--yes"]);
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(!log.contains("event=result"), "{log:?}");
+
+        let (rows, _) = listing_rows(&root, &matches(&["tasks", "--no-reconcile"]), Some(&[]));
+        let note = rows[0].note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("its lane has uncommitted changes (0 modified + 1 untracked: notes.txt)"),
+            "{note:?}"
+        );
+        assert!(!note.contains(".multiverse"), "{note:?}");
+    }
+
+    /// Card `20261219-b-c5c71a` round 2, the reporter's real shape: task
+    /// `task` dispatched `--into` lane owner `owner`. `owner` has its own
+    /// lane and pane `w1:p1` and an outcome already recorded. `task`'s
+    /// dispatch names `owner`'s branch (`Worktrees::adopt` returns the
+    /// owner's lane), so `lane_task_id(task)` is `owner`; `task` still runs
+    /// in its own fresh pane `w1:p2` (dispatch's `--into` path closes the
+    /// owner's settled panes through `reclaim_into_lane`, never reuses
+    /// one); and `task`'s status and result live in `owner`'s worktree
+    /// under `.multiverse/tasks/<task>/`. The lane is a real, clean git
+    /// checkout that ignores `.multiverse/`, as a project's lanes do.
+    /// Returns the lane directory.
+    fn done_into_task_in_a_clean_shared_lane(root: &Path, owner: &str, task: &str) -> PathBuf {
+        let log = mv_state::log::ProjectLog::new(root);
+        for line in [
+            format!(
+                "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask={owner}\t\
+                 branch=multiverse/{owner}\trole=builder\taccount=seat\tagent=sb-buil-cl"
+            ),
+            format!("2026-11-01T00:00:05+00:00\tevent=started\ttask={owner}\tpane=w1:p1"),
+            format!(
+                "2026-11-01T00:30:00+00:00\tevent=result\ttask={owner}\tstatus=done\t\
+                 state=done\trevisions=0\tpane=w1:p1"
+            ),
+            format!(
+                "2026-11-01T01:00:00+00:00\tevent=dispatch\ttask={task}\t\
+                 branch=multiverse/{owner}\trole=builder\taccount=seat\tagent=sb-buil-cl-2"
+            ),
+            format!("2026-11-01T01:00:01+00:00\tevent=pane\ttask={task}\tpane=w1:p2"),
+            format!("2026-11-01T01:00:05+00:00\tevent=started\ttask={task}\tpane=w1:p2"),
+        ] {
+            log.append(&line).unwrap();
+        }
+        let lane = init_clean_lane(&root.join(".multiverse/worktrees").join(owner));
+        std::fs::create_dir_all(lane.join(".git/info")).unwrap();
+        std::fs::write(lane.join(".git/info/exclude"), ".multiverse/\n").unwrap();
+        let task_dir = lane.join(".multiverse/tasks").join(task);
+        write(&task_dir.join("status"), "done\n");
+        write(
+            &task_dir.join("result.md"),
+            "# Result\ndone in the shared lane.\n",
+        );
+        lane
+    }
+
+    fn recorded_line(task: &str) -> String {
+        format!("event=result\ttask={task}\tstatus=done\tstate=reconciled")
+    }
+
+    /// The reporter's case: a CLEAN, `done` `--into` task whose own pane is
+    /// gone is recorded by `tasks --reconcile --yes`, with or without
+    /// `--task`, whatever the lane owner's pane is doing — gone, live and
+    /// idle, or live and Working. Only the task's own pane can hold it
+    /// back: `--into` never runs the task in its owner's pane. The
+    /// listing's note agrees beforehand. Revert check: key the status
+    /// read by the lane owner (`lane_task_id`) instead of the task and
+    /// every leg stays unrecorded; key the pane check by the owner and the
+    /// `working` leg does.
+    #[test]
+    fn reconcile_records_a_clean_done_into_task_whatever_its_lane_owners_pane_does() {
+        let owner = "20261101-builder-0ec460";
+        let task = "20261101-builder-346c5b";
+        let owner_panes: [(&str, Option<AgentState>); 3] = [
+            ("gone", None),
+            ("idle", Some(AgentState::Idle)),
+            ("working", Some(AgentState::Working)),
+        ];
+        for (leg, owner_pane) in owner_panes {
+            for narrowed in [false, true] {
+                let root = temp_dir(&format!("reconcile-into-{leg}-{narrowed}"));
+                done_into_task_in_a_clean_shared_lane(&root, owner, task);
+                let fake = || match owner_pane {
+                    Some(status) => FakeAgents::new(&[]).with_status("w1:p1", status),
+                    None => FakeAgents::new(&[]),
+                };
+                let live = fake().list_checked().unwrap();
+
+                let (rows, _) = listing_rows(
+                    &root,
+                    &matches(&["tasks", "--no-reconcile"]),
+                    Some(live.as_slice()),
+                );
+                let row = rows.iter().find(|row| row.task_id == task).unwrap();
+                assert_eq!(row.state, "unrecorded", "{leg}");
+                let note = row.note.as_deref().unwrap_or_default();
+                assert!(
+                    note.ends_with("`--reconcile` records it."),
+                    "{leg}: {note:?}"
+                );
+
+                let mut words = vec!["tasks", "--reconcile", "--yes"];
+                if narrowed {
+                    words.extend(["--task", task]);
+                }
+                assert!(list(&root, None, &matches(&words), &mut fake(), None).is_ok());
+                let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+                assert!(
+                    log.contains(&recorded_line(task)),
+                    "{leg}, --task {narrowed}: a clean done --into task must be recorded: {log:?}"
+                );
+                assert!(
+                    !log.contains(&recorded_line(owner)),
+                    "{leg}: the lane owner was already recorded: {log:?}"
+                );
+            }
+        }
+    }
+
+    /// The two things that may still hold an `--into` task back, each named
+    /// by the listing exactly as the write leg skips it: its *own* pane
+    /// live and Working, or uncommitted changes in its *owner's* lane
+    /// (`lane_task_id`). A dirty check keyed by the task's own id would
+    /// look for a lane that does not exist and record it anyway.
+    #[test]
+    fn an_into_task_waits_only_on_its_own_pane_or_its_owners_dirty_lane() {
+        let owner = "20261101-builder-0ec461";
+        let task = "20261101-builder-b25285";
+
+        let root = temp_dir("reconcile-into-own-pane-working");
+        done_into_task_in_a_clean_shared_lane(&root, owner, task);
+        let fake = || FakeAgents::new(&[]).with_status("w1:p2", AgentState::Working);
+        let live = fake().list_checked().unwrap();
+        let (rows, _) = listing_rows(
+            &root,
+            &matches(&["tasks", "--no-reconcile"]),
+            Some(live.as_slice()),
+        );
+        let row = rows.iter().find(|row| row.task_id == task).unwrap();
+        let note = row.note.as_deref().unwrap_or_default();
+        assert!(note.contains("but pane is still working"), "{note:?}");
+        assert!(list(
+            &root,
+            None,
+            &matches(&["tasks", "--reconcile", "--yes"]),
+            &mut fake(),
+            None
+        )
+        .is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(!log.contains(&recorded_line(task)), "{log:?}");
+
+        let root = temp_dir("reconcile-into-owner-lane-dirty");
+        let lane = done_into_task_in_a_clean_shared_lane(&root, owner, task);
+        std::fs::write(lane.join("shot.png"), "png\n").unwrap();
+        let (rows, _) = listing_rows(&root, &matches(&["tasks", "--no-reconcile"]), Some(&[]));
+        let row = rows.iter().find(|row| row.task_id == task).unwrap();
+        let note = row.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("its lane has uncommitted changes (0 modified + 1 untracked: shot.png)"),
+            "{note:?}"
+        );
+        let args = matches(&["tasks", "--reconcile", "--yes", "--task", task]);
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(!log.contains(&recorded_line(task)), "{log:?}");
+
+        // Committing (here: removing) the stray file is all it takes.
+        std::fs::remove_file(lane.join("shot.png")).unwrap();
+        assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(log.contains(&recorded_line(task)), "{log:?}");
+    }
+
+    /// The note is built from the write leg's own skip reason, so a reason
+    /// the listing's own fold cannot see still stops it promising a write.
+    #[test]
+    fn an_unrecorded_note_never_promises_a_write_the_gate_skips() {
+        let events = TaskEvents {
+            role: "builder".into(),
+            started_pane: Some("w1:p1".into()),
+            ..Default::default()
+        };
+        for skip in [TasksReconcileSkip::Recorded, TasksReconcileSkip::NoStatus] {
+            let (state, _, flagged, note) = classify(
+                Some(&events),
+                Some(TaskStatus::Done),
+                None,
+                Some(&skip),
+                Some(&[]),
+            );
+            assert_eq!(state, "unrecorded");
+            assert!(flagged);
+            let note = note.unwrap();
+            assert!(note.contains("`--reconcile` skips it"), "{skip:?}: {note}");
+            assert!(!note.contains("records it"), "{skip:?}: {note}");
+        }
+        // The gate's `PaneWorking` wins even when this listing's own view
+        // of the pane is unavailable.
+        let (_, _, _, note) = classify(
+            Some(&events),
+            Some(TaskStatus::Done),
+            None,
+            Some(&TasksReconcileSkip::PaneWorking),
+            None,
+        );
+        assert!(note.unwrap().contains("but pane is still working"));
+    }
+
+    /// Card `20261219-b-ed12f0`: a failed batched append is printed in
+    /// sweep's own wording, never left to a stderr warning alone.
+    #[test]
+    fn reconcile_reports_outcomes_it_could_not_append() {
+        let failed = mv_state::tasks::ReconcileOutcome {
+            append_failed: vec!["task-a".to_string(), "task-b".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_report_lines(&failed),
+            vec![
+                "  degraded: routing append failed; 2 outcomes not recorded (task-a, task-b); \
+                 retry pending"
+                    .to_string()
+            ]
+        );
+        let recorded = mv_state::tasks::ReconcileOutcome {
+            recorded: vec!["task-c".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_report_lines(&recorded),
+            vec!["  recorded 1 outcome(s) that were finished but unlogged".to_string()]
+        );
+        assert!(reconcile_report_lines(&mv_state::tasks::ReconcileOutcome::default()).is_empty());
     }
 
     #[test]
@@ -4608,7 +5140,7 @@ mod tests {
             started_pane: Some("w1:p3".into()),
             ..Default::default()
         };
-        let (state, suffix, flagged, note) = classify(Some(&events), None, None, Some(&[]));
+        let (state, suffix, flagged, note) = classify(Some(&events), None, None, None, Some(&[]));
         assert_eq!(state, "awaiting");
         assert_eq!(suffix, DASH);
         assert!(flagged);
@@ -4624,7 +5156,7 @@ mod tests {
             account: "old-seat".into(),
             ..Default::default()
         };
-        let (state, suffix, flagged, note) = classify(Some(&events), None, None, Some(&[]));
+        let (state, suffix, flagged, note) = classify(Some(&events), None, None, None, Some(&[]));
         assert_eq!(state, "awaiting");
         assert_eq!(suffix, DASH);
         assert!(flagged);
@@ -4644,7 +5176,7 @@ mod tests {
             ..Default::default()
         };
         let live = live_ids(&["w1:p1"]);
-        let (state, suffix, flagged, note) = classify(Some(&events), None, None, Some(&live));
+        let (state, suffix, flagged, note) = classify(Some(&events), None, None, None, Some(&live));
         assert_eq!(state, "running");
         assert_eq!(suffix, DASH);
         assert!(flagged);
@@ -4659,7 +5191,7 @@ mod tests {
             started_pane: Some("w1:p1".into()),
             ..Default::default()
         };
-        let (state, suffix, flagged, note) = classify(Some(&events), None, None, None);
+        let (state, suffix, flagged, note) = classify(Some(&events), None, None, None, None);
         assert_eq!(state, "running");
         assert_eq!(suffix, DASH);
         assert!(flagged);

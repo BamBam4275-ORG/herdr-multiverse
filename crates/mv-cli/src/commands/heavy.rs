@@ -459,13 +459,17 @@ fn wait_timeout_message(
     pool: &str,
     position: usize,
     disk: Option<&WaitReason>,
+    host_lock: bool,
 ) -> String {
     let waited = if no_wait {
         "0s (--no-wait)".into()
     } else {
         format!("{}s", wait.as_secs())
     };
-    if let Some(detail) = disk.and_then(|hold| disk_hold_detail(hold, position)) {
+    if host_lock {
+        // The slot was already admitted; only the host lock was held.
+        format!("timed out after {waited} waiting for the host lock")
+    } else if let Some(detail) = disk.and_then(|hold| disk_hold_detail(hold, position)) {
         format!("timed out after {waited} waiting for {detail}")
     } else {
         format!("timed out after {waited} waiting for {pool} slot (position {position})")
@@ -732,6 +736,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                 pool,
                 position,
                 disk_hold.as_ref(),
+                slot.is_some(),
             )));
         }
         let sleep_until = Instant::now() + POLL.min(remaining);
@@ -1975,16 +1980,37 @@ mod tests {
             disk_hold_detail(&hold, 1).as_deref(),
             Some("local free space (1G free, floor 20G, path /measured; position 1)")
         );
-        let message = wait_timeout_message(false, Duration::from_secs(1), "local", 1, Some(&hold));
+        let message = wait_timeout_message(
+            false,
+            Duration::from_secs(1),
+            "local",
+            1,
+            Some(&hold),
+            false,
+        );
         assert!(message.contains("timed out after 1s"), "{message}");
         assert!(message.contains("1G free"), "{message}");
         assert!(message.contains("floor 20G"), "{message}");
         assert!(message.contains("path /measured"), "{message}");
         assert!(message.contains("position 1"), "{message}");
-        let queue = wait_timeout_message(true, Duration::from_secs(30), "local", 2, None);
+        let queue = wait_timeout_message(true, Duration::from_secs(30), "local", 2, None, false);
         assert_eq!(
             queue,
             "timed out after 0s (--no-wait) waiting for local slot (position 2)"
+        );
+    }
+
+    /// Revert: route a held host lock through the slot text and this reads
+    /// "waiting for local slot" although slot admission already succeeded.
+    #[test]
+    fn wait_timeout_names_the_host_lock_when_the_slot_was_admitted() {
+        let message = wait_timeout_message(false, Duration::from_secs(5), "local", 1, None, true);
+        assert_eq!(message, "timed out after 5s waiting for the host lock");
+        assert!(!message.contains("slot"), "{message}");
+        let no_wait = wait_timeout_message(true, Duration::from_secs(30), "local", 1, None, true);
+        assert_eq!(
+            no_wait,
+            "timed out after 0s (--no-wait) waiting for the host lock"
         );
     }
 

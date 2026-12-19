@@ -69,7 +69,18 @@ fn list(args: &ArgMatches, json: bool) -> Result<(), Failure> {
 }
 
 fn print_table(view: &QueueList) {
-    let header = ["POSITION", "TASK", "PROJECT", "ROLE", "WAIT", "ETA", "SKIP"];
+    // The skip column is the last telemetry `skip` for the ticket, recorded
+    // by whichever drain round saw it and never re-probed here, so the
+    // header says it is the last observation, not the current blocker.
+    let header = [
+        "POSITION",
+        "TASK",
+        "PROJECT",
+        "ROLE",
+        "WAIT",
+        "ETA",
+        "LAST SKIP",
+    ];
     let rows: Vec<[String; 7]> = view
         .waiting
         .iter()

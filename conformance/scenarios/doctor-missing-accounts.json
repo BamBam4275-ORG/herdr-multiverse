@@ -26,7 +26,7 @@
       ],
       "expect": {
         "exit": 1,
-        "stdout": "fleet is not halted.\n✓ config file found: <STATE_DIR>/config.toml (resolved via $MULTIVERSE_CONFIG)\nstate directory: <RUNTIME_DIR>\n✓ herdr 0.9.3, minimum 0.9.0\n✗ accounts configured\n  Fix: Add at least one [accounts.<name>] table to the config.\n✓ project sandbox path exists: <PROJECT:sandbox>\n✓ project sandbox git repo\n✓ git user configured\n\nDoctor found 1 issue(s)."
+        "stdout": "fleet is not halted.\n✓ config file found: <STATE_DIR>/config.toml (resolved via $MULTIVERSE_CONFIG)\nstate directory: <RUNTIME_DIR>\n✓ herdr 0.9.3, minimum 0.9.0\n✓ multiverse plugin config-dir\n✗ accounts configured\n  Fix: Add at least one [accounts.<name>] table to the config.\n✓ project sandbox path exists: <PROJECT:sandbox>\n✓ project sandbox git repo\n✓ git user configured\n\nDoctor found 1 issue(s)."
       }
     }
   ],

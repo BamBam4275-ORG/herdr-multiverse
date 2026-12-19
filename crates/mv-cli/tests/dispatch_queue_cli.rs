@@ -155,6 +155,36 @@ fn two_queued_tickets_list_in_fifo_order_with_role_and_project() {
     assert!(pos_a < pos_b, "{text}");
 }
 
+/// Card `20261219-b-d761e7`. Revert the header to `SKIP` and the table
+/// presents a skip recorded by an earlier drain round (never re-probed by
+/// `queue list`) as the ticket's current blocker.
+#[test]
+fn skip_column_is_labelled_as_the_last_observation() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    store(&sandbox)
+        .append_telemetry(&TelemetryEvent {
+            at: "2026-12-09T01:00:00+00:00".into(),
+            task_id: TASK_A.into(),
+            project: "sandbox".into(),
+            event: TelemetryKind::Skip,
+            wait_seconds: 30,
+            reason: Some("workers full".into()),
+        })
+        .unwrap();
+    let output = cli(&sandbox, &["queue"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].ends_with(" ETA LAST SKIP"), "{text}");
+    assert!(lines[1].ends_with("workers full"), "{text}");
+    assert_eq!(
+        lines[0].find("LAST SKIP"),
+        lines[1].find("workers full"),
+        "the last column must stay aligned under its header: {text}"
+    );
+}
+
 /// Revert: include the frozen brief in the JSON object, drop
 /// `schema_version`, or omit `waiting`.
 #[test]

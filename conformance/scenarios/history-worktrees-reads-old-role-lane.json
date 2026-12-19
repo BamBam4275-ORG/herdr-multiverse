@@ -32,9 +32,9 @@
         "exit": 0,
         "stdout_contains": [
           ".DS_Store: ignored: not a lane",
-          "<ID>  [clean]  holds nothing",
-          "<ID> has no terminal status and still has a live agent pane"
-        ]
+          "<ID>  kept — <ID> has no terminal status and still has a live agent pane"
+        ],
+        "stdout_not_contains": ["holds nothing"]
       }
     }
   ]
