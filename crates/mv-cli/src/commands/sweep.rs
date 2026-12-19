@@ -3348,9 +3348,11 @@ fn run_with(
     // still under `sweep.lock` (the drain takes `dispatch.lock`, then
     // `queue.lock`, after it). Bare and `--tick` alike; never a preview.
     // An empty queue is a no-op with no output; a halt, read-only mode, or
-    // an unreachable Herdr starts nothing and keeps every ticket.
+    // an unreachable Herdr starts nothing and keeps every ticket. A sweep
+    // is the fleet's own pass, so its output is unscoped: every ticket's
+    // line, each naming its project.
     if !dry_run {
-        for line in super::dispatch::drain_queue(&config_path) {
+        for line in super::dispatch::drain_queue(&config_path, None) {
             println!("{line}");
         }
     }

@@ -322,6 +322,26 @@ pub struct DrainedStart {
     pub outcome: Result<String, String>,
 }
 
+/// One ticket [`drain`] dropped or left queued, with the project it
+/// belongs to: the drain walks the whole fleet's queue, so a reason such
+/// as a project's own ceiling is only honest next to its project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainedTicket {
+    pub task_id: String,
+    pub project: String,
+    pub reason: String,
+}
+
+impl DrainedTicket {
+    fn new(ticket: &Ticket, reason: String) -> Self {
+        Self {
+            task_id: ticket.task_id.clone(),
+            project: ticket.project.clone(),
+            reason,
+        }
+    }
+}
+
 /// What one [`drain`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainReport {
@@ -330,10 +350,10 @@ pub struct DrainReport {
     /// pre-lock [`DrainHost::blocked`] check).
     pub blocked: Option<String>,
     pub started: Vec<DrainedStart>,
-    /// `(task_id, reason)`, removed without starting.
-    pub dropped: Vec<(String, String)>,
-    /// `(task_id, reason)`, left queued.
-    pub skipped: Vec<(String, String)>,
+    /// Removed without starting.
+    pub dropped: Vec<DrainedTicket>,
+    /// Left queued.
+    pub skipped: Vec<DrainedTicket>,
     /// Telemetry lines that could not be appended. Never a reason to fail.
     pub warnings: Vec<String>,
 }
@@ -468,7 +488,7 @@ fn start_next<H: DrainHost>(
             // and probed afresh next round.
             report
                 .skipped
-                .push((ticket.task_id.clone(), FAIRNESS.to_string()));
+                .push(DrainedTicket::new(ticket, FAIRNESS.to_string()));
             telemetry(store, report, ticket, TelemetryKind::Skip, Some(FAIRNESS));
         }
         let ticket = ready.remove(index);
@@ -534,7 +554,7 @@ fn skip(
 ) {
     settled.insert(ticket.task_id.clone());
     telemetry(store, report, ticket, TelemetryKind::Skip, Some(&reason));
-    report.skipped.push((ticket.task_id.clone(), reason));
+    report.skipped.push(DrainedTicket::new(ticket, reason));
 }
 
 fn remove(
@@ -547,7 +567,7 @@ fn remove(
     settled.insert(ticket.task_id.clone());
     store.cancel(&ticket.task_id)?;
     telemetry(store, report, ticket, TelemetryKind::Drop, Some(&reason));
-    report.dropped.push((ticket.task_id.clone(), reason));
+    report.dropped.push(DrainedTicket::new(ticket, reason));
     Ok(())
 }
 
@@ -1188,8 +1208,8 @@ mod tests {
         assert_eq!(host.started, vec!["20261209-builder-aaaaaa"]);
         assert_eq!(waiting(&store), vec!["20261209-builder-bbbbbb"]);
         assert!(
-            report.skipped.iter().any(|(task, reason)| {
-                task == "20261209-builder-bbbbbb" && reason == WORKERS_FULL
+            report.skipped.iter().any(|skipped| {
+                skipped.task_id == "20261209-builder-bbbbbb" && skipped.reason == WORKERS_FULL
             }),
             "{report:?}"
         );
@@ -1278,16 +1298,20 @@ mod tests {
         let report = drain(&store, settings(), &mut host).unwrap();
         assert_eq!(host.started, vec!["20261209-builder-bbbbbb"]);
         assert_eq!(waiting(&store), vec!["20261209-critic-aaaaaa"]);
-        assert!(report.skipped.contains(&(
-            "20261209-critic-aaaaaa".to_string(),
-            CRITIC_QUOTA_FLOOR.to_string()
-        )));
+        assert!(report.skipped.contains(&DrainedTicket {
+            task_id: "20261209-critic-aaaaaa".to_string(),
+            project: "alpha".to_string(),
+            reason: CRITIC_QUOTA_FLOOR.to_string(),
+        }));
+        // Each dropped or skipped ticket keeps its own project: beta's
+        // drop is never reported under alpha.
         assert_eq!(
             report.dropped,
-            vec![(
-                "20261209-builder-cccccc".to_string(),
-                "card closed".to_string()
-            )]
+            vec![DrainedTicket {
+                task_id: "20261209-builder-cccccc".to_string(),
+                project: "beta".to_string(),
+                reason: "card closed".to_string(),
+            }]
         );
     }
 
@@ -1354,10 +1378,11 @@ mod tests {
         assert!(waiting(&store).is_empty());
         assert_eq!(
             report.dropped,
-            vec![(
-                "20261209-builder-aaaaaa".to_string(),
-                ALREADY_STARTED.to_string()
-            )]
+            vec![DrainedTicket {
+                task_id: "20261209-builder-aaaaaa".to_string(),
+                project: "alpha".to_string(),
+                reason: ALREADY_STARTED.to_string(),
+            }]
         );
         let telemetry =
             std::fs::read_to_string(mv_state::queue_store::telemetry_path(dir.path())).unwrap();

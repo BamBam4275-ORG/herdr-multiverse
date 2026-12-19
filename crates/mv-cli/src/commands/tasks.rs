@@ -706,20 +706,45 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     // starts the next queued dispatch into the room it freed (the drain
     // takes `dispatch.lock`, then `queue.lock`). Never under `--read-only`
     // or `MULTIVERSE_READ_ONLY=1`, and never for a plain listing. An empty
-    // queue is a no-op with no output.
+    // queue is a no-op with no output. The drain is fleet-wide; only its
+    // output is scoped to the projects this run reconciled (card
+    // `20261219-b-fffec3`).
     if args.get_flag("reconcile") && !read_only_mode(args) {
         let override_path = args.get_one::<String>("config").map(PathBuf::from);
         if let Ok(config_path) =
             mv_config::load::resolve_config_path_from_env(override_path.as_deref())
         {
             if config_path.is_file() {
-                for line in super::dispatch::drain_queue(&config_path) {
+                let scope = reconcile_scope(args);
+                for line in super::dispatch::drain_queue(&config_path, scope.as_deref()) {
                     println!("{line}");
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The projects a successful `tasks --reconcile` ran for, which scope the
+/// queue drain's still-queued lines: the named projects, else the project
+/// cwd is inside. `None`, the whole fleet, from inside the hub (which
+/// widens to every project, as [`list_hub_widened`] does) or when neither
+/// resolves.
+fn reconcile_scope(args: &ArgMatches) -> Option<Vec<String>> {
+    let named: Vec<String> = args
+        .get_many::<String>("projects")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
+    if !named.is_empty() {
+        let config = super::load_config(args).ok()?;
+        let cwd = std::env::current_dir().ok();
+        let (resolved, _) = resolve_requested_projects(&config, cwd.as_deref(), &named);
+        return Some(resolved.into_iter().map(|project| project.name).collect());
+    }
+    match super::current_project(args) {
+        Ok((name, _)) if name != mv_state::activity::HUB_PROJECT_NAME => Some(vec![name]),
+        _ => None,
+    }
 }
 
 /// Resolves `tasks`'s requested project tokens the same way `backlog

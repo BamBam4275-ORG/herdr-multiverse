@@ -322,7 +322,7 @@ fn one_free_slot_starts_only_the_oldest_ticket_and_removes_it() {
     assert!(started_pane(&sandbox.project, &second).is_none(), "{text}");
     assert_eq!(waiting(&sandbox), vec![second.clone()]);
     assert!(
-        text.contains(&format!("queue: still queued {second}")),
+        text.contains(&format!("queue: still queued {second} for local")),
         "{text}"
     );
     assert_eq!(telemetry_for(&sandbox, &first, "start").len(), 1);
@@ -378,7 +378,7 @@ fn a_head_with_no_seat_is_skipped_and_the_tail_starts() {
         stderr(&output)
     );
     assert!(
-        text.contains(&format!("queue: still queued {head}")),
+        text.contains(&format!("queue: still queued {head} for local")),
         "{text}"
     );
     assert_eq!(waiting(&sandbox), vec![head.clone()]);
@@ -425,6 +425,45 @@ fn a_project_at_its_limit_yields_the_slot_to_another_project() {
     assert!(telemetry_for(&sandbox, &local, "skip")
         .iter()
         .any(|line| line["reason"] == "fairness"));
+}
+
+/// Card 20261219-b-fffec3: the drain is fleet-wide, so a reconcile run
+/// inside `shared` also walks `local`'s ticket, which yields its slot.
+/// That skip must not print as `shared`'s own: revert the scope fold and
+/// the bare "still queued" line for `local`'s ticket prints here.
+#[test]
+fn a_reconcile_in_one_project_folds_another_projects_still_queued_ticket() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "");
+    running_lane(
+        &sandbox.project,
+        "local",
+        "20261208-scout-eeeee0",
+        "local-scou-eeeee0",
+    );
+    fill_fleet(&sandbox, 1);
+    let local = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let shared = queued_task(&dispatch_in(
+        &sandbox,
+        &sandbox.recipient,
+        &["Inspect the shared project", "--role", "scout", "--yes"],
+    ));
+
+    free_fleet(&sandbox);
+    let output = sandbox.cli_in(&sandbox.recipient, &["tasks", "--reconcile"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {shared} for shared")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(!text.contains(&local), "{text}");
+    assert!(
+        text.contains("queue: 1 ticket for another project still queued (see `multiverse queue`)"),
+        "{text}"
+    );
+    assert_eq!(waiting(&sandbox), vec![local.clone()]);
 }
 
 /// Revert: count an `own:` ticket against fleet room (or skip the
@@ -833,7 +872,9 @@ fn a_ticket_for_a_closed_card_is_dropped_not_started() {
     let output = reconcile(&sandbox);
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("queue: dropped {task} (card {card} is closed)")),
+        text.contains(&format!(
+            "queue: dropped {task} for local (card {card} is closed)"
+        )),
         "{text}\n{}",
         stderr(&output)
     );
@@ -1008,7 +1049,7 @@ fn a_critic_below_the_review_floor_is_skipped_and_a_builder_behind_it_starts() {
     );
     assert!(
         text.contains(&format!(
-            "queue: still queued {critic} (critic-quota-floor)"
+            "queue: still queued {critic} for local (critic-quota-floor)"
         )),
         "{text}"
     );
@@ -1312,7 +1353,9 @@ fn an_unrecorded_start_failure_rolls_back_and_the_retry_keeps_the_ticket_id() {
     let output = reconcile(&sandbox);
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("queue: still queued {task} (could not start:")),
+        text.contains(&format!(
+            "queue: still queued {task} for local (could not start:"
+        )),
         "{text}\n{}",
         stderr(&output)
     );
@@ -1399,7 +1442,9 @@ fi"#,
     let output = reconcile_with_herdr(&sandbox, &herdr);
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("queue: dropped {task} (failed to start:")),
+        text.contains(&format!(
+            "queue: dropped {task} for local (failed to start:"
+        )),
         "{text}\n{}",
         stderr(&output)
     );
@@ -1443,7 +1488,9 @@ fi"#,
     let output = reconcile_with_herdr(&sandbox, &herdr);
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("queue: still queued {task} (placement-unknown)")),
+        text.contains(&format!(
+            "queue: still queued {task} for local (placement-unknown)"
+        )),
         "{text}\n{}",
         stderr(&output)
     );
@@ -1473,7 +1520,9 @@ fn a_ticket_already_recorded_as_started_is_removed_not_started_again() {
     let output = reconcile(&sandbox);
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("queue: dropped {task} (already-started)")),
+        text.contains(&format!(
+            "queue: dropped {task} for local (already-started)"
+        )),
         "{text}\n{}",
         stderr(&output)
     );
@@ -1539,7 +1588,7 @@ fn a_has_commits_error_skips_the_ticket_and_keeps_the_leftover_branch() {
     let text = stdout(&output);
     assert!(
         text.contains(&format!(
-            "queue: still queued {task} (leftovers of an earlier start:"
+            "queue: still queued {task} for local (leftovers of an earlier start:"
         )),
         "{text}\n{}",
         stderr(&output)
