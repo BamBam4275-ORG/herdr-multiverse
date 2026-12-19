@@ -5135,7 +5135,12 @@ fn queued_brief(store: &mut RealDispatchStore, role_display: &str) -> Result<Str
 /// never by a read-only command. An empty queue returns at once: no config
 /// read, no lock, no Herdr call. Returns the stdout lines to print;
 /// warnings go to stderr here.
-pub(super) fn drain_queue(config_path: &Path) -> Vec<String> {
+///
+/// The drain itself is always fleet-wide: a slot freed in one project can
+/// start any project's ticket. `scope` only shapes the output, per
+/// [`drain_lines`]: `None` (sweep, or the hub's widened reconcile) for the
+/// whole fleet, else the projects the triggering command was run for.
+pub(super) fn drain_queue(config_path: &Path, scope: Option<&[String]>) -> Vec<String> {
     let state_dir = state_dir_from_config(config_path);
     let store = mv_state::queue_store::QueueStore::new(&state_dir);
     match store.snapshot() {
@@ -5175,11 +5180,20 @@ pub(super) fn drain_queue(config_path: &Path) -> Vec<String> {
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    drain_lines(&report)
+    drain_lines(&report, scope)
 }
 
-/// One stdout line per started, dropped, or still-queued ticket.
-fn drain_lines(report: &mv_engine::queue::DrainReport) -> Vec<String> {
+/// One stdout line per started, dropped, or still-queued ticket, each
+/// naming its ticket's project: the drain walks the whole fleet's queue,
+/// so a reason such as "project already has 2 agent(s) running" must not
+/// read as being about the project the command ran in.
+///
+/// With a `scope`, still-queued tickets of projects outside it fold into
+/// one count line: the command neither touched them nor was asked about
+/// them, but hiding them outright would leave no trace that the drain saw
+/// work it left waiting. Started and dropped tickets always get their own
+/// line, whatever their project: those are actions this command took.
+fn drain_lines(report: &mv_engine::queue::DrainReport, scope: Option<&[String]>) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(reason) = &report.blocked {
         // A later round's block (a listing that failed after earlier
@@ -5204,26 +5218,47 @@ fn drain_lines(report: &mv_engine::queue::DrainReport) -> Vec<String> {
             ),
         });
     }
-    for (task, reason) in &report.dropped {
-        lines.push(format!("queue: dropped {task} ({reason})"));
+    for dropped in &report.dropped {
+        lines.push(format!(
+            "queue: dropped {} for {} ({})",
+            dropped.task_id, dropped.project, dropped.reason
+        ));
     }
     let started: HashSet<&str> = report
         .started
         .iter()
         .map(|start| start.task_id.as_str())
         .collect();
-    let mut kept: Vec<(String, String)> = Vec::new();
-    for (task, reason) in &report.skipped {
-        if started.contains(task.as_str()) {
+    let mut kept: Vec<&mv_engine::queue::DrainedTicket> = Vec::new();
+    for skipped in &report.skipped {
+        if started.contains(skipped.task_id.as_str()) {
             continue;
         }
-        match kept.iter().position(|(seen, _)| seen == task) {
-            Some(index) => kept[index].1 = reason.clone(),
-            None => kept.push((task.clone(), reason.clone())),
+        match kept.iter().position(|seen| seen.task_id == skipped.task_id) {
+            Some(index) => kept[index] = skipped,
+            None => kept.push(skipped),
         }
     }
-    for (task, reason) in kept {
-        lines.push(format!("queue: still queued {task} ({reason})"));
+    let in_scope = |project: &str| scope.is_none_or(|names| names.iter().any(|n| n == project));
+    let mut elsewhere = 0usize;
+    for skipped in kept {
+        if !in_scope(&skipped.project) {
+            elsewhere += 1;
+            continue;
+        }
+        lines.push(format!(
+            "queue: still queued {} for {} ({})",
+            skipped.task_id, skipped.project, skipped.reason
+        ));
+    }
+    match elsewhere {
+        0 => {}
+        1 => lines.push(
+            "queue: 1 ticket for another project still queued (see `multiverse queue`)".to_string(),
+        ),
+        n => lines.push(format!(
+            "queue: {n} tickets for other projects still queued (see `multiverse queue`)"
+        )),
     }
     lines
 }
@@ -11805,7 +11840,7 @@ review_scope = "repo"
             ..Default::default()
         };
         assert_eq!(
-            drain_lines(&report),
+            drain_lines(&report, None),
             vec!["queue: nothing started (herdr unreachable: non-zero exit)".to_string()]
         );
         report.started.push(mv_engine::queue::DrainedStart {
@@ -11814,11 +11849,83 @@ review_scope = "repo"
             outcome: Ok("Scout on seat-a in pane w1:p1".to_string()),
         });
         assert_eq!(
-            drain_lines(&report),
+            drain_lines(&report, None),
             vec![
                 "queue: stopped (herdr unreachable: non-zero exit)".to_string(),
                 "queue: started 20261210-scout-aaaaaa for demo: Scout on seat-a in pane w1:p1"
                     .to_string(),
+            ]
+        );
+    }
+
+    /// Card 20261219-b-fffec3: a drain run for project `alpha` walked the
+    /// whole fleet's queue, and `beta`'s ceiling skip printed with no
+    /// project, reading as alpha's. Revert the project from the still-queued
+    /// or dropped line (or the scope filter) and the first assertion fails;
+    /// drop the fold and beta's ceiling reason prints in alpha's run.
+    #[test]
+    fn drain_lines_name_each_project_and_fold_other_projects_skips() {
+        let ticket = |task: &str, project: &str, reason: &str| mv_engine::queue::DrainedTicket {
+            task_id: task.to_string(),
+            project: project.to_string(),
+            reason: reason.to_string(),
+        };
+        let ceiling = "project already has 2 agent(s) running and its ceiling is 2; \
+                       nothing was started";
+        let report = mv_engine::queue::DrainReport {
+            started: vec![mv_engine::queue::DrainedStart {
+                task_id: "20261219-scout-cccccc".to_string(),
+                project: "beta".to_string(),
+                outcome: Ok("Scout on seat-a in pane w1:p1".to_string()),
+            }],
+            dropped: vec![ticket("20261219-builder-dddddd", "beta", "card closed")],
+            skipped: vec![
+                ticket("20261219-builder-aaaaaa", "alpha", "fairness"),
+                ticket("20261219-builder-871366", "beta", ceiling),
+                ticket("20261219-critic-eeeeee", "beta", "critic-quota-floor"),
+            ],
+            ..Default::default()
+        };
+        let alpha = ["alpha".to_string()];
+        let scoped = drain_lines(&report, Some(&alpha));
+        assert_eq!(
+            scoped,
+            vec![
+                "queue: started 20261219-scout-cccccc for beta: Scout on seat-a in pane w1:p1"
+                    .to_string(),
+                "queue: dropped 20261219-builder-dddddd for beta (card closed)".to_string(),
+                "queue: still queued 20261219-builder-aaaaaa for alpha (fairness)".to_string(),
+                "queue: 2 tickets for other projects still queued (see `multiverse queue`)"
+                    .to_string(),
+            ]
+        );
+        assert!(
+            !scoped.iter().any(|line| line.contains("ceiling")),
+            "beta's ceiling must not print in alpha's run: {scoped:?}"
+        );
+
+        // The whole fleet (sweep, the hub): every line, each with its project.
+        let fleet = drain_lines(&report, None);
+        assert_eq!(
+            fleet[2..],
+            [
+                "queue: still queued 20261219-builder-aaaaaa for alpha (fairness)".to_string(),
+                format!("queue: still queued 20261219-builder-871366 for beta ({ceiling})"),
+                "queue: still queued 20261219-critic-eeeeee for beta (critic-quota-floor)"
+                    .to_string(),
+            ]
+        );
+
+        // One out-of-scope ticket reads in the singular.
+        let beta_only = mv_engine::queue::DrainReport {
+            skipped: vec![ticket("20261219-builder-871366", "beta", ceiling)],
+            ..Default::default()
+        };
+        assert_eq!(
+            drain_lines(&beta_only, Some(&alpha)),
+            vec![
+                "queue: 1 ticket for another project still queued (see `multiverse queue`)"
+                    .to_string()
             ]
         );
     }
