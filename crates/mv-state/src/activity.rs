@@ -15,8 +15,8 @@
 //! existing mode argument.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1180,9 +1180,12 @@ impl ProjectLog {
         f().map_err(ActivityError::from)
     }
 
-    /// Append `line` + `\n` durably: open append-only, write, fsync file,
-    /// fsync the mail directory on first creation
-    /// (`accounts._append`, `accounts.py:3769-3833`).
+    /// Append `line` + `\n` durably: open append-only, recover a torn tail,
+    /// write, fsync file, fsync the mail directory on first creation
+    /// (`accounts._append`, `accounts.py:3769-3833`). A failed write or
+    /// sync truncates back to the pre-append offset. A torn existing tail
+    /// is copied to a sidecar and truncated; if that sidecar cannot be
+    /// written, the append is refused so the fragment stays in place.
     fn append_line(&self, line: &str) -> io::Result<()> {
         let dir = self.resolved_mail_dir()?;
         let log_path = dir.join(crate::log::ROUTING_LOG_FILENAME);
@@ -1196,30 +1199,13 @@ impl ProjectLog {
         #[cfg(not(unix))]
         fs::create_dir_all(&dir)?;
         let log_existed = log_path.exists();
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&log_path)?
-        };
-        #[cfg(not(unix))]
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        writeln!(file, "{line}")?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        if log_existed {
-            // `.mode(0o600)` above already closes the create-then-chmod
-            // race for a file this `open` creates; this chmod only
-            // tightens one that already existed with a wider mode.
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+        let mut file = crate::log::private_file(&log_path, true)?;
+        crate::log::append_complete_lines(&mut file, &log_path, &[line]).map_err(|error| {
+            match error {
+                crate::log::LogError::Io(error) => error,
+                error => io::Error::other(error),
+            }
+        })?;
         if !dir_existed || !log_existed {
             if let Ok(dir_file) = File::open(&dir) {
                 let _ = dir_file.sync_all();
@@ -2557,6 +2543,8 @@ pub fn find_unlinked_replies_indexed(holder_name: &str, index: &MailIndex) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write;
     use tempfile::tempdir;
 
     fn log_in(dir: &Path, project: &str) -> ProjectLog {
@@ -3236,6 +3224,97 @@ mod tests {
             mode, 0o600,
             "routing.log must be 0600 from the `open` that creates it, not from a later chmod"
         );
+    }
+
+    fn activity_torn_sidecars(log_path: &Path) -> Vec<PathBuf> {
+        let parent = log_path.parent().unwrap();
+        let prefix = format!("{}.torn-", log_path.file_name().unwrap().to_string_lossy());
+        let mut paths: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn append_line_recovers_a_torn_existing_tail_into_a_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = crate::log::take_torn_warnings();
+        let dir = tempdir().unwrap();
+        let log = log_in(dir.path(), "example");
+        log.append_line("first complete line").unwrap();
+        let complete = fs::read(log.log_path()).unwrap();
+        let mut torn = complete.clone();
+        torn.extend_from_slice(b"partial-record-without-newline");
+        fs::write(log.log_path(), &torn).unwrap();
+
+        log.append_line("second complete line").unwrap();
+
+        let sidecars = activity_torn_sidecars(log.log_path());
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(
+            fs::read(&sidecars[0]).unwrap(),
+            b"partial-record-without-newline"
+        );
+        assert_eq!(
+            fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let after = fs::read_to_string(log.log_path()).unwrap();
+        assert_eq!(after, "first complete line\nsecond complete line\n");
+        let warnings = crate::log::take_torn_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(&sidecars[0].display().to_string()),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn append_line_refuses_a_torn_tail_when_the_sidecar_cannot_be_written() {
+        let _ = crate::log::take_torn_warnings();
+        let dir = tempdir().unwrap();
+        let log = log_in(dir.path(), "example");
+        fs::create_dir_all(log.log_path().parent().unwrap()).unwrap();
+        fs::write(log.log_path(), b"torn-line-without-newline").unwrap();
+        let err = crate::log::with_torn_sidecar_write_failure(|| log.append_line("new line"))
+            .unwrap_err();
+        assert!(err.to_string().contains("unterminated tail"), "{err:?}");
+        assert_eq!(
+            fs::read(log.log_path()).unwrap(),
+            b"torn-line-without-newline"
+        );
+        assert!(activity_torn_sidecars(log.log_path()).is_empty());
+        assert!(crate::log::take_torn_warnings().is_empty());
+    }
+
+    #[test]
+    fn append_line_rolls_back_when_the_write_fails() {
+        let dir = tempdir().unwrap();
+        let log = log_in(dir.path(), "example");
+        log.append_line("first complete line").unwrap();
+        let before = fs::read(log.log_path()).unwrap();
+        let err = crate::log::with_append_write_failure(0, || log.append_line("second line"));
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(log.log_path()).unwrap(), before);
+    }
+
+    #[test]
+    fn append_line_rolls_back_when_sync_fails() {
+        let dir = tempdir().unwrap();
+        let log = log_in(dir.path(), "example");
+        log.append_line("first complete line").unwrap();
+        let before = fs::read(log.log_path()).unwrap();
+        let err = crate::log::with_append_sync_failure(|| log.append_line("second line"));
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(log.log_path()).unwrap(), before);
     }
 
     #[test]

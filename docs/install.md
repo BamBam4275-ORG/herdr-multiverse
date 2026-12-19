@@ -781,6 +781,26 @@ Herdr. They do not validate live fleet behavior — see the README's
 [Status](../README.md#status) section for what still carries scope cuts
 short of full Python parity.
 
+CI's **real macOS releases** job in `.github/workflows/ci.yml` separately
+builds, packages, and installs real release binaries on `macos-latest`.
+It requires both Apple Rust targets with toolchain 1.99.1. Linux targets
+are included when their cross compilers are available. The job summary
+lists built targets, omitted targets with reasons, and test results.
+Build errors, failed tests, and skipped tests fail the job.
+
+Before a release, the Nexus may also run this check locally on a Mac with
+Rust installed in its normal rustup home:
+
+```sh
+CARGO_BUILD_JOBS=4 multiverse heavy run --pool local -- python3 -B scripts/tests/test_release.py
+```
+
+The underlying command is `python3 -B scripts/tests/test_release.py`.
+The runner installs missing Rust targets, uses isolated install fixtures,
+and cleans temporary archives and source checkouts when it finishes.
+The fast plugin suite skips its two build-dependent cases because this
+separate job runs them against real artifacts.
+
 Workspace verification (separate from the packaging script) is the crate
 suite and the conformance harness:
 

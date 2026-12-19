@@ -9,6 +9,116 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.56] - 2026-12-19
+
+### Added
+
+- CLI: `[heavy] remote_max_runtime` (same duration grammar as `default_wait`,
+  unset/`off` by default) bounds an admitted remote `heavy run`. Past the
+  bound the wrapper sends TERM to the process group it started, then KILL
+  after a 5s grace, exits 1, and names the bound and elapsed time so a waiter
+  can take the released slot. `[heavy] remote_probe = true` (default false)
+  checks reachability before enqueueing: `ssh -G <alias>` prints SSH config
+  without connecting, then a 3s TCP connect to the resolved host:port.
+  Failure exits 1 with `build_host <alias> unreachable (<host>:<port>:
+  <error>)` and takes no slot. `heavy status` shows each remote holder's age
+  against the bound when it is set, and marks holders over it. Unset
+  settings leave existing remote runs unchanged. The wrapper still does not
+  open an SSH session.
+- CLI: `[heavy] local_min_free` (a size such as `"20G"`, unset/`off` by
+  default) holds local `heavy run` admission while the working directory's
+  volume has less unprivileged free space than the floor, without taking a
+  slot. Waiters keep their FIFO position and start once space returns;
+  wait-timeout names the free space, the floor, and the measured path.
+  Remote runs are unchanged. `heavy status` shows the floor and current
+  free space when the setting is set.
+- CLI: `dispatch` makes cited task results readable in the lane. When the
+  goal names task ids of the same project, each cited task's `result.md`
+  (main checkout first, then lane worktrees) is copied at actual launch to
+  `.multiverse/tasks/<new-id>/cited/<cited-id>.result.md`, mode 0400, and
+  listed in a new `Cited task results (read-only copies)` brief section that
+  also names missing, truncated (over 256 KiB), skipped (past 8 files), and
+  refused (resolving outside the project) ids. `--dry-run` previews the
+  copies without writing them; queued and `--into` launches copy at launch.
+
+### Changed
+
+- Agent guidance: targeted Rust checks now include rustdoc with warnings denied
+  for every touched crate, under the existing build resource caps.
+- Config: document every `[heavy]` option in the commented example table,
+  including free-space admission, remote runtime, and reachability checks.
+- CI now builds and tests real macOS release archives and source fallback
+  installation in a dedicated job, reports target coverage and skipped
+  tests in its summary, and fails if any selected release test is skipped.
+- Tests: `heavy_suite` integration fixtures can run from a private 0700 root
+  named by `MV_HEAVY_SUITE_FIXTURE_ROOT`, so they pass the unchanged
+  production broker location checks instead of silently skipping on shared
+  build trees. `MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1` turns any skip into a
+  failure that names the reason. Each test prints a
+  `heavy-suite integration: ran|skipped` line. CI's Linux test job runs in
+  that required mode.
+- Tests: visibly skip the remaining mv-state process-inspection and non-UTF-8
+  filename tests when their required capability is unavailable. Unexpected
+  filename-probe errors still fail, and probe temporary directories are cleaned up.
+
+### Fixed
+
+- Mail events and dispatch queue telemetry now recover torn tails into private sidecars before appending and roll back failed writes or syncs. Mail event appends take `events.lock` so recovery and rollback cannot truncate another writer’s records.
+- CLI: `sweep --tick` now recovers a labelled Nexus pane with no listed
+  agent, using the shared workspace and ambiguity checks. Recovery shares
+  one scoped pane query per project; named Nexus lookups add no calls,
+  and dry runs never rename or send.
+- Accounts, dispatch, council, check and board account cards share routed worker
+  cap counts, including startup grace and excluding Nexus and hand-started panes.
+  Counts above the cap explicitly report that the cap is below the current count
+  and new dispatch is refused, without inferring an unrecorded cause.
+- CLI: `sweep`, `board` and `status` now label degraded state per project
+  instead of showing an incomplete view as healthy. A sweep without a Herdr
+  listing prints `degraded: herdr listing unavailable; reconcile skipped`.
+  A failed routing-log append prints `degraded: routing append failed; N
+  outcomes not recorded (<ids>); retry pending`, no longer counts those
+  tasks as `recorded`, and writes
+  `$HERDR_PLUGIN_STATE_DIR/routing-retry/<project>.json`. The next clean
+  sweep records them and clears the marker. `board` adds header lines for
+  a pending retry, its own failed reconcile append, and
+  `N damaged routing lines skipped`. `status --json` adds
+  `projects[].degraded` only when one of these applies, and plain `status`
+  prints a matching `degraded:` line. Healthy output and exit codes are
+  unchanged.
+- State: routing-log appends roll back a failed write or sync to the
+  pre-batch offset, and recover an existing torn tail by copying the
+  fragment to `routing.log.torn-<unix-ts>` (mode 0600) before truncating
+  so later appends can continue. If the sidecar cannot be written, the
+  append is still refused and the log is left unchanged.
+- Worker launch now refuses a missing, unreadable, or unsuccessfully sourced
+  `lane_env_file` snapshot and reports an error in the pane before starting
+  the agent. Launch text without a lane environment file is unchanged.
+- Dispatch: a worker launch now sources a private per-launch snapshot of the
+  exact `lane_env_file` bytes it validated, not the live file. The snapshot
+  is 0600, created with `O_EXCL | O_NOFOLLOW` in a 0700 `lane-env/` directory
+  under the fleet state dir. It is removed once the agent has started or the
+  attempt fails, and stale leftovers are swept after an hour. Replacing the
+  file after validation can no longer inject unvalidated content into a
+  lane, including queued and `--into` launches. An unsafe snapshot directory
+  refuses with exit 3 instead of falling back to the live path.
+- Sweep reports failed auto-supersede and lease-expiry routing appends as
+  degraded, names the records that were not written, and leaves a retry marker
+  until a clean sweep records them. Failed writes no longer print superseded
+  or expired success notes.
+- CLI: `heavy suite` honours `[heavy] remote_probe` and `remote_max_runtime`
+  with the same semantics, messages and exit codes as `heavy run --pool
+  remote`. When `remote_probe` is true, the broker probes before enqueueing
+  and refuses an unreachable host with exit 1 without taking a slot. When
+  `remote_max_runtime` is set, an admitted suite past the bound is sent TERM,
+  then KILL after a 5s grace, exits 1 naming the bound, and releases the
+  slot so a waiter can be admitted. `heavy status` shows a suite holder's
+  age against the bound. Unset settings leave existing suite behaviour
+  unchanged.
+- Tests: `heavy_suite` fixtures no longer depend on the host umask. The
+  fixture tempdir and the broker-checked directories it creates (Codex rule
+  directories, extra project, lane and shared-build roots) now get explicit
+  0700 modes, so required mode passes under `umask 002` as well as `022`.
+
 ## [0.1.55] - 2026-12-18
 
 ### Added

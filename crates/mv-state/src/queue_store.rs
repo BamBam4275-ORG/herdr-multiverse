@@ -43,7 +43,7 @@
 //! with [`StoreError::ReadOnly`], and telemetry appends are dropped.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -352,22 +352,31 @@ impl QueueStore {
     }
 
     /// Append one line to `telemetry.jsonl` under `queue.lock`. Dropped
-    /// without error under `MULTIVERSE_READ_ONLY=1`.
+    /// without error under `MULTIVERSE_READ_ONLY=1`. Recovers a torn tail
+    /// to a private sidecar first; failed writes or syncs roll back.
     pub fn append_telemetry(&self, event: &TelemetryEvent) -> Result<(), StoreError> {
         if self.read_only {
             return Ok(());
         }
         validate_telemetry(event)?;
-        let mut line = serde_json::to_vec(event)?;
-        line.push(b'\n');
+        let line = serde_json::to_string(event)?;
         let _lock = self.lock()?;
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .open(telemetry_path(&self.state_dir))?;
-        file.write_all(&line)?;
-        file.sync_data()?;
+        crate::log::append_complete_lines_for(
+            &mut file,
+            &telemetry_path(&self.state_dir),
+            &[&line],
+            crate::log::AppendKind::QueueTelemetry,
+        )
+        .map_err(|error| match error {
+            crate::log::LogError::Io(error) => error,
+            error => io::Error::other(error),
+        })?;
         Ok(())
     }
 
@@ -989,6 +998,127 @@ mod tests {
             "{\n  \"task\": \"t\"\n}\n"
         );
         assert_eq!(store.snapshot().unwrap().waiting[0].ticket, ticket);
+    }
+
+    fn telemetry_event() -> TelemetryEvent {
+        TelemetryEvent {
+            at: "2026-12-09T10:05:00+00:00".into(),
+            task_id: "task-a".into(),
+            project: "alpha".into(),
+            event: TelemetryKind::Enqueue,
+            wait_seconds: 0,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn telemetry_rolls_back_write_and_sync_failures() {
+        for sync_failure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let path = telemetry_path(dir.path());
+            let event = telemetry_event();
+            store.append_telemetry(&event).unwrap();
+            let before = fs::read(&path).unwrap();
+            let append = || store.append_telemetry(&event);
+            let error = if sync_failure {
+                crate::log::with_append_sync_failure(append)
+            } else {
+                crate::log::with_append_write_failure(0, append)
+            }
+            .unwrap_err();
+            assert!(
+                matches!(error, StoreError::Io(ref error)
+                if error.kind() == io::ErrorKind::StorageFull),
+                "{error:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(
+                store.read_telemetry().unwrap(),
+                std::slice::from_ref(&event)
+            );
+            store.append_telemetry(&event).unwrap();
+            assert_eq!(store.read_telemetry().unwrap(), [event.clone(), event]);
+        }
+    }
+
+    #[test]
+    fn telemetry_recovers_torn_tails_once_into_private_sidecars() {
+        for has_complete in [false, true] {
+            let _ = crate::log::take_torn_warnings();
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let event = telemetry_event();
+            store.append_telemetry(&event).unwrap();
+            let path = telemetry_path(dir.path());
+            let complete = if has_complete {
+                fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            let fragment = b"{partial-telemetry-\xff";
+            let mut before = complete.clone();
+            before.extend_from_slice(fragment);
+            fs::write(&path, before).unwrap();
+            // These files belong to no routing log. Recovery must not
+            // remove an unrelated fingerprint, even when it is past EOF.
+            crate::index::rebuild(&path).unwrap();
+            let fingerprint_path = crate::index::fingerprint_path(&path);
+            let fingerprint = fs::read(&fingerprint_path).unwrap();
+            store.append_telemetry(&event).unwrap();
+            store.append_telemetry(&event).unwrap();
+            let sidecars: Vec<_> = fs::read_dir(queue_dir(dir.path()))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("telemetry.jsonl.torn-")
+                })
+                .collect();
+            assert_eq!(sidecars.len(), 1);
+            assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
+            assert_eq!(
+                fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&fingerprint_path).unwrap(), fingerprint);
+            assert!(fs::read(&path).unwrap().starts_with(&complete));
+            assert_eq!(
+                store.read_telemetry().unwrap(),
+                vec![event; if has_complete { 3 } else { 2 }]
+            );
+            let warnings = crate::log::take_torn_warnings();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("queue telemetry"));
+            assert!(warnings[0].contains(&sidecars[0].display().to_string()));
+        }
+    }
+
+    #[test]
+    fn telemetry_refuses_when_torn_sidecar_write_fails() {
+        let _ = crate::log::take_torn_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let event = telemetry_event();
+        store.append_telemetry(&event).unwrap();
+        let path = telemetry_path(dir.path());
+        let mut before = fs::read(&path).unwrap();
+        before.extend_from_slice(b"{partial-telemetry");
+        fs::write(&path, &before).unwrap();
+        let error = crate::log::with_torn_sidecar_write_failure(|| store.append_telemetry(&event))
+            .unwrap_err();
+        assert!(error.to_string().contains("unterminated tail"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(crate::log::take_torn_warnings().is_empty());
+        assert!(fs::read_dir(queue_dir(dir.path())).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("telemetry.jsonl.torn-")
+        }));
     }
 
     // Revert that fails it: write telemetry with extra fields, out of

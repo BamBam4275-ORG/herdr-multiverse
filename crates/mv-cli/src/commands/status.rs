@@ -66,6 +66,15 @@
 //! Herdr being down never nulls it. When `null`, plain `status` still
 //! prints the unreadable line so the wedge is visible.
 //!
+//! `projects[].degraded` (card `20261218-b-79595e`) is likewise a
+//! state-file fact, added only when the project's history is incomplete and
+//! absent otherwise: `unrecorded_outcomes` and `retry_since` from sweep's
+//! `<state>/routing-retry/<project>.json` marker (outcomes a routing-log
+//! append refused, retried by the next sweep), and `damaged_routing_lines`,
+//! the lines every reader skips. Plain `status` prints a `degraded:` line
+//! under the project for each. A Herdr listing the status cycle could not
+//! get is `producer.herdr_ok: false`, as before.
+//!
 //! No-secrets rule (§5): the document carries names, counts, percentages,
 //! enums and UTC timestamps only. No path, URL, host, credential, account
 //! identity, pane/dialog/brief/mail text, `BlockingPrompt.quote`, free-text
@@ -363,6 +372,23 @@ struct ProjectStatus {
     seat_lanes: Option<Vec<ProjectSeatLanes>>,
     /// Cached GitHub freshness, or `null` when no cache file exists.
     github: Option<GithubFreshness>,
+    /// Degraded routing state (card `20261218-b-79595e`); the key is
+    /// absent for a healthy project, so existing documents are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degraded: Option<Degraded>,
+}
+
+/// A project's routing history is incomplete: outcomes a sweep could not
+/// append (its retry marker is pending), damaged lines every reader skips,
+/// or both. Counts and a timestamp only — never task ids or error text.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct Degraded {
+    /// Settled outcomes still owed to the routing log; `0` when none.
+    unrecorded_outcomes: u32,
+    /// When the pending sweep retry began; `null` when none is pending.
+    retry_since: Option<String>,
+    /// Routing lines that failed to parse and were skipped; `0` when none.
+    damaged_routing_lines: u32,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -421,6 +447,7 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
         }
         let mut projects = projects(&config, None);
         attach_github(&mut projects, &state_dir);
+        attach_degraded(&mut projects, &config, &state_dir);
         print!(
             "{}",
             render_text(&projects, queue_text_line(&state_dir, now).as_deref(), now,)
@@ -495,6 +522,23 @@ fn render_text(
                     "    github: {}\n",
                     github_freshness::status_label(entry, now)
                 ));
+            }
+            if let Some(degraded) = &project.degraded {
+                if degraded.unrecorded_outcomes > 0 {
+                    out.push_str(&format!(
+                        "    degraded: {} not recorded (routing append failed); retry pending since {}\n",
+                        super::sweep::outcomes(degraded.unrecorded_outcomes as usize),
+                        degraded.retry_since.as_deref().unwrap_or("unknown"),
+                    ));
+                }
+                if degraded.damaged_routing_lines > 0 {
+                    out.push_str(&format!(
+                        "    degraded: {}\n",
+                        super::board_data::damaged_lines_skipped(
+                            degraded.damaged_routing_lines as usize
+                        ),
+                    ));
+                }
             }
         }
         out
@@ -716,6 +760,7 @@ fn build(
         projects: {
             let mut list = projects(config, agents);
             attach_github(&mut list, state_dir);
+            attach_degraded(&mut list, config, state_dir);
             list
         },
         blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane)),
@@ -1236,6 +1281,32 @@ fn attach_github(projects: &mut [ProjectStatus], state_dir: &Path) {
     }
 }
 
+/// Card `20261218-b-79595e`: fill `degraded` from sweep's retry marker and
+/// the project's damaged routing-line count; left `None` when both are
+/// clear, so a healthy project's JSON and text are unchanged.
+fn attach_degraded(projects: &mut [ProjectStatus], config: &Config, state_dir: &Path) {
+    for status in projects {
+        let marker = mv_state::tasks::read_routing_retry(state_dir, &status.name);
+        let damaged = config
+            .projects
+            .get(&status.name)
+            .and_then(|project| project.path.value())
+            .map(|raw| mv_state::tasks::damaged_routing_lines(Path::new(raw)))
+            .unwrap_or(0);
+        if marker.is_none() && damaged == 0 {
+            continue;
+        }
+        status.degraded = Some(Degraded {
+            unrecorded_outcomes: marker
+                .as_ref()
+                .map(|marker| marker.tasks.len() as u32)
+                .unwrap_or(0),
+            retry_since: marker.and_then(|marker| normalized_stamp(Some(&marker.since))),
+            damaged_routing_lines: damaged as u32,
+        });
+    }
+}
+
 fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus> {
     let view = projects_in_declaration_order(config);
     let (cycling, parked) = cycling_and_parked(config, &view, agents);
@@ -1402,6 +1473,7 @@ fn project_status(
         borrowed_critics: Vec::new(),
         seat_lanes: None,
         github: None,
+        degraded: None,
     };
     let Some(raw_path) = project.path.value() else {
         return status;
@@ -3255,5 +3327,101 @@ path = "{project}"
         let github = filled.projects[0].github.as_ref().expect("cache");
         assert_eq!(github.kind, github_freshness::GithubKind::Mirror);
         assert_eq!(github.behind, Some(3));
+    }
+
+    /// Card `20261218-b-79595e`: a pending sweep retry marker and damaged
+    /// routing lines both show in `--json` (`projects[].degraded`) and in
+    /// plain text; a healthy project has neither the key nor a line, and
+    /// task ids and error text never leave the marker.
+    #[test]
+    fn degraded_routing_state_is_added_only_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let state = dir.path().join("state");
+        let root = dir.path().join("project-a");
+        let now = time::macros::datetime!(2026-12-18 00:00:00 UTC);
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            "2026-12-17T00:00:00+00:00\tevent=dispatch\ttask=20261217-builder-aaaaaa\tproject=alpha\n",
+        )
+        .unwrap();
+
+        let healthy = build(&config, &state, None, now, |_| panic!("Herdr is down"));
+        let healthy_json = encode(&healthy).unwrap();
+        assert!(!healthy_json.contains("degraded"), "{healthy_json}");
+        let mut listed = projects(&config, None);
+        attach_degraded(&mut listed, &config, &state);
+        assert!(!render_text(&listed, None, now).contains("degraded"));
+
+        let good = mv_state::log::encode_versioned(
+            "2026-12-17T00:01:00Z",
+            1,
+            "update",
+            &[("project", "alpha")],
+        )
+        .unwrap();
+        let bad = good.replace("project=alpha", "project=alphb");
+        let mut text = std::fs::read_to_string(&log).unwrap();
+        text.push_str(&format!("{bad}\n{bad}\n{bad}\n"));
+        std::fs::write(&log, text).unwrap();
+        mv_state::tasks::write_routing_retry(
+            &state,
+            "alpha",
+            &[
+                "20261217-builder-aaaaaa".to_string(),
+                "20261217-builder-bbbbbb".to_string(),
+            ],
+            "No space left on device (os error 28) at /secret/path",
+            time::macros::datetime!(2026-12-17 23:00:00 UTC),
+        )
+        .unwrap();
+
+        let doc = build(&config, &state, None, now, |_| panic!("Herdr is down"));
+        assert_eq!(
+            doc.projects[0].degraded,
+            Some(Degraded {
+                unrecorded_outcomes: 2,
+                retry_since: Some("2026-12-17T23:00:00Z".to_string()),
+                damaged_routing_lines: 3,
+            })
+        );
+        let json = encode(&doc).unwrap();
+        assert!(
+            json.contains(
+                "\"degraded\":{\"unrecorded_outcomes\":2,\"retry_since\":\"2026-12-17T23:00:00Z\",\"damaged_routing_lines\":3}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("bbbbbb"), "task ids stay out: {json}");
+        assert!(!json.contains("secret"), "error text stays out: {json}");
+        assert!(json.contains("\"herdr_ok\":false"), "{json}");
+
+        let mut listed = projects(&config, None);
+        attach_degraded(&mut listed, &config, &state);
+        let rendered = render_text(&listed, None, now);
+        assert!(
+            rendered.contains(
+                "    degraded: 2 outcomes not recorded (routing append failed); \
+                 retry pending since 2026-12-17T23:00:00Z\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("    degraded: 3 damaged routing lines skipped\n"),
+            "{rendered}"
+        );
+
+        mv_state::tasks::clear_routing_retry(&state, "alpha").unwrap();
+        let doc = build(&config, &state, None, now, |_| panic!("Herdr is down"));
+        assert_eq!(
+            doc.projects[0].degraded,
+            Some(Degraded {
+                unrecorded_outcomes: 0,
+                retry_since: None,
+                damaged_routing_lines: 3,
+            })
+        );
     }
 }

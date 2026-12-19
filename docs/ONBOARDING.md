@@ -312,9 +312,14 @@ them automatically.
 A project's `.multiverse/routing.log` (or `.multiverse/mail/routing.log`
 for the `multiverse` hub — see
 [`docs/configuration.md#hub-mail-directory-migration`](configuration.md#hub-mail-directory-migration))
-is append-only. Past 10,000 lines or 2 MB, `check` mentions its size.
-Nothing is wrong, and there is no compaction command. When you want it
-smaller, archive or truncate it by hand.
+is append-only. A write that fails partway (disk full, a crash mid-line)
+truncates the log back to its last complete record before returning the
+error. A torn tail left by an older binary or a kill is copied to
+`routing.log.torn-<unix-ts>` (mode 0600) and then truncated so later
+appends can continue; if that sidecar cannot be written, the append is
+refused so the fragment stays in the log. Past 10,000 lines or 2 MB,
+`check` mentions its size. Nothing is wrong, and there is no compaction
+command. When you want it smaller, archive or truncate it by hand.
 
 #### Outside a Herdr pane
 

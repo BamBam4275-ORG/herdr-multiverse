@@ -19,7 +19,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mv_core::atomic::fsync_dir;
 use mv_core::crc32::crc32_hex;
@@ -819,6 +819,11 @@ thread_local! {
     static APPEND_LINES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_LOCK_TIMEOUT: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+    static APPEND_FAIL_AT_LINE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static APPEND_FAIL_AT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static APPEND_FAIL_SIDECAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TORN_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn lock_acquire_timeout() -> Duration {
@@ -882,6 +887,56 @@ pub(crate) fn reset_append_lines_calls() {
 #[cfg(test)]
 pub(crate) fn append_lines_calls() -> usize {
     APPEND_LINES_CALLS.with(std::cell::Cell::get)
+}
+
+/// Run `f` with the append writer failing after a short write of `line_index`
+/// (0-based) so tests can inject ENOSPC without filling a real disk.
+#[cfg(test)]
+pub(crate) fn with_append_write_failure<T>(line_index: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            APPEND_FAIL_AT_LINE.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = APPEND_FAIL_AT_LINE.with(|slot| slot.replace(Some(line_index)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Run `f` with the sync after a batch write failing, so tests can inject
+/// a post-write durability failure without filling a real disk.
+#[cfg(test)]
+pub(crate) fn with_append_sync_failure<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            APPEND_FAIL_AT_SYNC.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = APPEND_FAIL_AT_SYNC.with(|slot| slot.replace(true));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Run `f` with torn-sidecar creation failing, so tests can cover the
+/// "preserve the evidence" refusal without depending on directory mode.
+#[cfg(test)]
+pub(crate) fn with_torn_sidecar_write_failure<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            APPEND_FAIL_SIDECAR.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = APPEND_FAIL_SIDECAR.with(|slot| slot.replace(true));
+    let _restore = Restore(previous);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn take_torn_warnings() -> Vec<String> {
+    TORN_WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -954,8 +1009,10 @@ impl ProjectLock {
         Ok(parse(&line)?)
     }
 
-    /// Append exactly one record. A torn existing tail is an error rather than
-    /// silently concatenating a new valid record onto damaged evidence.
+    /// Append exactly one record. A torn existing tail is copied to a
+    /// sidecar and truncated to the last newline rather than concatenating
+    /// onto damaged evidence; if that sidecar cannot be written, the
+    /// append is refused so the fragment stays in place.
     pub fn append(&self, line: &str) -> Result<u64, LogError> {
         let line = validate_append_line(line)?;
         let offsets = self.append_validated_lines(&[line])?;
@@ -963,10 +1020,12 @@ impl ProjectLock {
     }
 
     /// Append a batch of pre-encoded records under this held lock: validate
-    /// every line first (rejecting the whole batch before touching disk), check
-    /// the existing tail once, write each complete line with its own
-    /// `write_all`, `sync_all` once (plus `fsync_dir` when creating the file),
-    /// and update the sidecar index once from the first written offset.
+    /// every line first (rejecting the whole batch before touching disk),
+    /// recover a torn existing tail once, write each complete line with its
+    /// own `write_all`, `sync_all` once (plus `fsync_dir` when creating the
+    /// file), and update the sidecar index once from the first written
+    /// offset. A failed write or sync truncates back to the pre-batch
+    /// offset before the original error is returned.
     ///
     /// Returns the byte offset of each appended line, or an empty `Vec`
     /// without touching disk when `lines` is empty.
@@ -989,38 +1048,257 @@ impl ProjectLock {
         // file's directory entry is already durable.
         let existed = self.path.exists();
         let mut file = private_file(&self.path, true)?;
-        let first_offset = file.metadata()?.len();
-        if first_offset > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut tail = [0];
-            file.read_exact(&mut tail)?;
-            if tail != *b"\n" {
-                return Err(DamagedRecord {
-                    reason: "existing log has an unterminated tail".into(),
-                    seq: None,
-                }
-                .into());
-            }
-        }
-        let mut offsets = Vec::with_capacity(lines.len());
-        let mut offset = first_offset;
-        for line in lines {
-            let mut bytes = Vec::with_capacity(line.len() + 1);
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.push(b'\n');
-            file.write_all(&bytes)?;
-            offsets.push(offset);
-            offset += bytes.len() as u64;
-        }
-        file.sync_all()?;
+        let offsets = append_complete_lines(&mut file, &self.path, lines)?;
         if !existed {
             fsync_dir(self.path.parent().expect("log parent"))?;
         }
         // The ledger is committed. Cache failures must never turn a successful
         // write into a retry that could duplicate the authoritative record.
+        let first_offset = offsets.first().copied().unwrap_or(0);
         let _ = index::append(&self.path, first_offset);
         Ok(offsets)
     }
+}
+
+/// Write `lines` (without trailing newlines) as complete records. Recovers
+/// an unterminated tail first; on any write or sync failure, truncates back
+/// to the pre-batch offset so a torn fragment from this call is never
+/// published. Caller must already hold the routing-log lock.
+pub(crate) fn append_complete_lines(
+    file: &mut File,
+    path: &Path,
+    lines: &[&str],
+) -> Result<Vec<u64>, LogError> {
+    append_complete_lines_for(file, path, lines, AppendKind::Routing)
+}
+
+/// Select the writer's durability policy, warning label and index ownership.
+#[derive(Clone, Copy)]
+pub(crate) enum AppendKind {
+    Routing,
+    MailEvents,
+    QueueTelemetry,
+}
+
+impl AppendKind {
+    fn sync(self, file: &File) -> io::Result<()> {
+        match self {
+            Self::QueueTelemetry => file.sync_data(),
+            Self::Routing | Self::MailEvents => file.sync_all(),
+        }
+    }
+
+    fn invalidate_index(self, path: &Path) {
+        if matches!(self, Self::Routing) {
+            let _ = index::invalidate_if_past_eof(path);
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Routing => "routing log",
+            Self::MailEvents => "mail events",
+            Self::QueueTelemetry => "queue telemetry",
+        }
+    }
+}
+
+/// The shared append transaction. The caller holds the file's writer lock
+/// and supplies validated lines without their terminating newlines.
+pub(crate) fn append_complete_lines_for(
+    file: &mut File,
+    path: &Path,
+    lines: &[&str],
+    kind: AppendKind,
+) -> Result<Vec<u64>, LogError> {
+    let first_offset = recover_unterminated_tail(file, path, file.metadata()?.len(), kind)?;
+    match write_batch_lines(file, lines, first_offset, kind) {
+        Ok(offsets) => Ok(offsets),
+        Err(error) => {
+            rollback_failed_batch(file, path, first_offset, kind);
+            Err(error.into())
+        }
+    }
+}
+
+fn write_batch_lines(
+    file: &mut File,
+    lines: &[&str],
+    first_offset: u64,
+    kind: AppendKind,
+) -> io::Result<Vec<u64>> {
+    let mut offsets = Vec::with_capacity(lines.len());
+    let mut offset = first_offset;
+    for (index, line) in lines.iter().enumerate() {
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        write_all_line(file, &bytes, index)?;
+        offsets.push(offset);
+        offset += bytes.len() as u64;
+    }
+    sync_log_file(file, kind)?;
+    Ok(offsets)
+}
+
+fn rollback_failed_batch(file: &File, path: &Path, first_offset: u64, kind: AppendKind) {
+    let _ = file.set_len(first_offset);
+    let _ = kind.sync(file);
+    kind.invalidate_index(path);
+}
+
+fn write_all_line(file: &mut File, bytes: &[u8], line_index: usize) -> io::Result<()> {
+    #[cfg(not(test))]
+    let _ = line_index;
+    #[cfg(test)]
+    if APPEND_FAIL_AT_LINE.with(std::cell::Cell::get) == Some(line_index) {
+        let keep = bytes.len() / 2;
+        if keep > 0 {
+            file.write_all(&bytes[..keep])?;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "injected ENOSPC",
+        ));
+    }
+    file.write_all(bytes)
+}
+
+fn sync_log_file(file: &File, kind: AppendKind) -> io::Result<()> {
+    #[cfg(test)]
+    if APPEND_FAIL_AT_SYNC.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "injected ENOSPC at sync",
+        ));
+    }
+    kind.sync(file)
+}
+
+/// If the log's last byte is not a newline, copy the unterminated fragment
+/// to `<log>.torn-<unix-ts>` (mode 0600, fsynced) and truncate to the last
+/// complete record. Refuses with today's damaged-tail error when the
+/// sidecar cannot be written, so the evidence stays in the log.
+fn recover_unterminated_tail(
+    file: &mut File,
+    path: &Path,
+    len: u64,
+    kind: AppendKind,
+) -> Result<u64, LogError> {
+    if len == 0 {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut tail = [0];
+    file.read_exact(&mut tail)?;
+    if tail == *b"\n" {
+        return Ok(len);
+    }
+    let last_nl = find_last_newline(file, len)?;
+    let keep = last_nl.map_or(0, |offset| offset + 1);
+    let mut fragment = vec![0u8; (len - keep) as usize];
+    file.seek(SeekFrom::Start(keep))?;
+    file.read_exact(&mut fragment)?;
+    let sidecar = match write_torn_sidecar(path, &fragment) {
+        Ok(sidecar) => sidecar,
+        Err(_) => {
+            return Err(DamagedRecord {
+                reason: "existing log has an unterminated tail".into(),
+                seq: None,
+            }
+            .into());
+        }
+    };
+    file.set_len(keep)?;
+    kind.sync(file)?;
+    kind.invalidate_index(path);
+    warn_torn_sidecar(path, &sidecar, kind);
+    Ok(keep)
+}
+
+fn find_last_newline(file: &mut File, len: u64) -> io::Result<Option<u64>> {
+    const CHUNK: usize = 8192;
+    let mut pos = len;
+    while pos > 0 {
+        let start = pos.saturating_sub(CHUNK as u64);
+        let n = (pos - start) as usize;
+        let mut buf = vec![0u8; n];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        if let Some(index) = buf.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(Some(start + index as u64));
+        }
+        pos = start;
+    }
+    Ok(None)
+}
+
+fn torn_sidecar_path(log_path: &Path, stamp: u64, n: u32) -> PathBuf {
+    let mut name = log_path.as_os_str().to_os_string();
+    if n == 0 {
+        name.push(format!(".torn-{stamp}"));
+    } else {
+        name.push(format!(".torn-{stamp}-{n}"));
+    }
+    PathBuf::from(name)
+}
+
+fn write_torn_sidecar(log_path: &Path, fragment: &[u8]) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if APPEND_FAIL_SIDECAR.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "injected sidecar failure",
+        ));
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut last_exists = None;
+    for n in 0..32 {
+        let path = torn_sidecar_path(log_path, stamp, n);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let result = (|| -> io::Result<()> {
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    file.write_all(fragment)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if result.is_err() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                }
+                result?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_exists = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_exists.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "torn sidecar name exhausted")
+    }))
+}
+
+fn warn_torn_sidecar(log_path: &Path, sidecar: &Path, kind: AppendKind) {
+    let message = format!(
+        "warning: {} {} had an unterminated tail; moved the fragment to {}",
+        kind.label(),
+        log_path.display(),
+        sidecar.display()
+    );
+    eprintln!("{message}");
+    #[cfg(test)]
+    TORN_WARNINGS.with(|warnings| warnings.borrow_mut().push(message));
 }
 
 fn validate_append_line(line: &str) -> Result<&str, DamagedRecord> {
@@ -1263,12 +1541,15 @@ pub(crate) mod tests {
                 & 0o777,
             0o700
         );
+        let _ = take_torn_warnings();
         fs::write(log.path(), b"torn").unwrap();
-        assert!(matches!(
-            log.append("legacy\tevent=dispatch"),
-            Err(LogError::Damaged(_))
-        ));
-        assert_eq!(fs::read(log.path()).unwrap(), b"torn");
+        log.append("legacy\tevent=dispatch").unwrap();
+        let sidecars = torn_sidecars(log.path());
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(fs::read(&sidecars[0]).unwrap(), b"torn");
+        let after = fs::read_to_string(log.path()).unwrap();
+        assert!(after.starts_with("legacy\tevent=dispatch\n"));
+        assert_eq!(take_torn_warnings().len(), 1);
     }
 
     fn sample_lock_timeout() -> LogError {
@@ -1562,25 +1843,167 @@ pub(crate) mod tests {
         }
     }
 
+    fn result_line(task: &str) -> String {
+        format!(
+            "{WHEN}\tevent=result\ttask={task}\tstatus=done\tstate=reconciled\trevisions=0\tpane="
+        )
+    }
+
+    fn torn_sidecars(log_path: &Path) -> Vec<PathBuf> {
+        let Some(parent) = log_path.parent() else {
+            return Vec::new();
+        };
+        let prefix = format!("{}.torn-", log_path.file_name().unwrap().to_string_lossy());
+        let mut paths: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    struct DirModeRestore<'a> {
+        path: &'a Path,
+        original: fs::Permissions,
+    }
+
+    impl<'a> DirModeRestore<'a> {
+        fn new(path: &'a Path, mode: u32) -> Self {
+            let original = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self { path, original }
+        }
+    }
+
+    impl Drop for DirModeRestore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.path, self.original.clone());
+        }
+    }
+
     #[test]
-    fn append_lines_refuses_a_torn_existing_tail() {
+    fn append_lines_recovers_a_torn_existing_tail_into_a_sidecar() {
+        let _ = take_torn_warnings();
+        let project = TempProject::new();
+        let log = project.log();
+        let first = format!("{WHEN}\tevent=dispatch\ttask=t1\tbranch=main\trole=builder");
+        log.append(&first).unwrap();
+        let complete = fs::read(log.path()).unwrap();
+        let mut torn = complete.clone();
+        torn.extend_from_slice(b"partial-record-without-newline");
+        fs::write(log.path(), &torn).unwrap();
+
+        let guard = log.lock().unwrap();
+        let batch = vec![result_line("t1"), result_line("t2")];
+        guard.append_lines(&batch).unwrap();
+        drop(guard);
+
+        let sidecars = torn_sidecars(log.path());
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(
+            fs::read(&sidecars[0]).unwrap(),
+            b"partial-record-without-newline"
+        );
+        assert_eq!(
+            fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let after = fs::read(log.path()).unwrap();
+        assert!(after.starts_with(&complete));
+        assert!(after.ends_with(b"\n"));
+        let records = index::records(log.path(), Selector::All).unwrap();
+        assert_eq!(records.len(), 3);
+        for record in &records {
+            assert!(record.parse().is_ok(), "{:?}", record.bytes);
+            assert!(record.bytes.ends_with(b"\n"));
+            assert!(record.entry.offset + record.entry.length <= after.len() as u64);
+        }
+        let indexed = index::read_index(log.path())
+            .unwrap()
+            .expect("index is trusted after recovered append");
+        assert_eq!(indexed.len(), 3);
+        assert!(indexed
+            .iter()
+            .all(|entry| entry.offset + entry.length <= after.len() as u64));
+        let warnings = take_torn_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(&sidecars[0].display().to_string()),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn append_refuses_a_torn_tail_when_the_sidecar_cannot_be_written() {
+        let _ = take_torn_warnings();
         let project = TempProject::new();
         let log = project.log();
         let guard = log.lock().unwrap();
         fs::write(log.path(), b"torn-line-without-newline").unwrap();
-        let batch = vec![
-            format!(
-                "{WHEN}\tevent=result\ttask=t1\tstatus=done\tstate=reconciled\trevisions=0\tpane="
-            ),
-            format!(
-                "{WHEN}\tevent=result\ttask=t2\tstatus=done\tstate=reconciled\trevisions=0\tpane="
-            ),
-        ];
-        assert!(matches!(
-            guard.append_lines(&batch),
-            Err(LogError::Damaged(_))
-        ));
+        let dir = log.path().parent().unwrap().to_path_buf();
+        let _restore = DirModeRestore::new(&dir, 0o555);
+        let err = guard.append_lines(&[result_line("t1")]);
+        drop(_restore);
+        assert!(matches!(err, Err(LogError::Damaged(_))), "{err:?}");
         assert_eq!(fs::read(log.path()).unwrap(), b"torn-line-without-newline");
+        assert!(torn_sidecars(log.path()).is_empty());
+        assert!(take_torn_warnings().is_empty());
+    }
+
+    #[test]
+    fn append_lines_rolls_back_when_the_second_line_write_fails() {
+        let project = TempProject::new();
+        let log = project.log();
+        log.append(&format!(
+            "{WHEN}\tevent=dispatch\ttask=t1\tbranch=main\trole=builder"
+        ))
+        .unwrap();
+        let before = fs::read(log.path()).unwrap();
+        let guard = log.lock().unwrap();
+        let err = with_append_write_failure(1, || {
+            guard.append_lines(&[result_line("t1"), result_line("t2")])
+        });
+        match &err {
+            Err(LogError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{err:?}")
+            }
+            other => panic!("expected StorageFull, got {other:?}"),
+        }
+        assert_eq!(fs::read(log.path()).unwrap(), before);
+        let indexed = index::read_index(log.path())
+            .unwrap()
+            .expect("pre-batch index stays trusted");
+        assert_eq!(indexed.len(), 1);
+        assert!(indexed[0].offset + indexed[0].length <= before.len() as u64);
+    }
+
+    #[test]
+    fn append_lines_rolls_back_when_sync_fails() {
+        let project = TempProject::new();
+        let log = project.log();
+        log.append(&format!(
+            "{WHEN}\tevent=dispatch\ttask=t1\tbranch=main\trole=builder"
+        ))
+        .unwrap();
+        let before = fs::read(log.path()).unwrap();
+        let guard = log.lock().unwrap();
+        let err = with_append_sync_failure(|| {
+            guard.append_lines(&[result_line("t1"), result_line("t2")])
+        });
+        match &err {
+            Err(LogError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{err:?}")
+            }
+            other => panic!("expected StorageFull, got {other:?}"),
+        }
+        assert_eq!(fs::read(log.path()).unwrap(), before);
     }
 
     #[test]

@@ -1,5 +1,10 @@
 //! Broker fixtures use private target-directory trees and fake suites/Herdr.
 //! No SSH, model session or operator config is exercised.
+//!
+//! `MV_HEAVY_SUITE_FIXTURE_ROOT` relocates fixtures to a private 0700 root
+//! when the Cargo target tree fails the production broker checks, and
+//! `MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1` fails instead of skipping. See
+//! `docs/configuration.md`, "Running the heavy_suite integration tests".
 use std::fs;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -21,29 +26,115 @@ fn private_directory(path: &Path) {
         .unwrap();
 }
 
+/// Operator-supplied private directory for fixtures on hosts whose Cargo
+/// target tree cannot pass the production broker location checks.
+const FIXTURE_ROOT_ENV: &str = "MV_HEAVY_SUITE_FIXTURE_ROOT";
+/// Turns every "integration unavailable" skip into a failing test.
+const REQUIRE_ENV: &str = "MV_REQUIRE_HEAVY_SUITE_INTEGRATION";
+
+/// An unsafe override fails loudly instead of skipping: the operator asked
+/// for this location, so a silent fallback would hide the misconfiguration.
+fn override_root() -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os(FIXTURE_ROOT_ENV)?);
+    assert!(
+        root.is_absolute(),
+        "{FIXTURE_ROOT_ENV}={} must be an absolute path",
+        root.display()
+    );
+    let meta = fs::symlink_metadata(&root).unwrap_or_else(|error| {
+        panic!(
+            "{FIXTURE_ROOT_ENV}={} must be an existing directory: {error}",
+            root.display()
+        )
+    });
+    use std::os::unix::fs::MetadataExt;
+    assert!(
+        meta.is_dir(),
+        "{FIXTURE_ROOT_ENV}={} must be a directory, not a symlink or file",
+        root.display()
+    );
+    assert_eq!(
+        meta.uid(),
+        rustix::process::geteuid().as_raw(),
+        "{FIXTURE_ROOT_ENV}={} must be owned by the user running the tests",
+        root.display()
+    );
+    assert_eq!(
+        meta.mode() & 0o777,
+        0o700,
+        "{FIXTURE_ROOT_ENV}={} must have mode 0700 (found {:o})",
+        root.display(),
+        meta.mode() & 0o777
+    );
+    Some(root)
+}
+
 fn target_temp() -> TempDir {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    private_directory(root);
+    let root = override_root().unwrap_or_else(|| {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        private_directory(&root);
+        root
+    });
+    // tempfile defaults directories to 0777 & !umask, so a 0002 umask would
+    // leave this broker-checked ancestor group-writable. Ask for 0700.
     tempfile::Builder::new()
         .prefix("heavy-suite-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)
         .unwrap()
+}
+
+fn integration_required() -> bool {
+    std::env::var_os(REQUIRE_ENV).is_some_and(|value| value == "1")
+}
+
+thread_local! {
+    // libtest runs each test on its own named thread; report it once.
+    static REPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One visible outcome line per test. Written to the raw stderr handle so
+/// libtest's output capture cannot hide a skip in an ordinary run.
+fn report_integration(outcome: &str) {
+    if REPORTED.with(|reported| reported.replace(true)) {
+        return;
+    }
+    use std::io::Write;
+    let thread = std::thread::current();
+    let _ = writeln!(
+        std::io::stderr(),
+        "heavy-suite integration: {outcome} {}",
+        thread.name().unwrap_or("<unnamed>")
+    );
+}
+
+fn integration_unavailable(reason: String) -> bool {
+    assert!(
+        !integration_required(),
+        "heavy-suite integration unavailable with {REQUIRE_ENV}=1: {reason}"
+    );
+    report_integration(&format!("skipped ({reason})"));
+    false
 }
 
 fn binding_available(executable: &Path, config_path: &Path) -> bool {
     let config = mv_config::load::load_config(config_path).unwrap();
     if let Err(error) = mv_engine::codex_execpolicy::validate_broker_paths(executable, config_path)
     {
-        eprintln!("heavy-suite integration unavailable: {error}; private CARGO_TARGET_TMPDIR ancestors are required");
-        return false;
+        return integration_unavailable(format!(
+            "{error}; private fixture-root ancestors are required; set {FIXTURE_ROOT_ENV}"
+        ));
     }
     match mv_engine::codex_execpolicy::validate_broker_locations(executable, config_path, &config) {
-        Ok(()) => true,
+        Ok(()) => {
+            report_integration("ran");
+            true
+        }
         Err(error) => {
             // Some shared build hosts cannot provide private target ancestors.
-            // Do not bypass the production check or change those ancestors.
-            eprintln!("heavy-suite integration unavailable: {error}; private CARGO_TARGET_TMPDIR ancestors outside forbidden roots are required");
-            false
+            // Do not bypass the production check or change those ancestors;
+            // point FIXTURE_ROOT_ENV at a private directory instead.
+            integration_unavailable(format!("{error}; a private fixture root outside forbidden roots is required; set {FIXTURE_ROOT_ENV}"))
         }
     }
 }
@@ -399,6 +490,43 @@ fn ticket() -> TicketMeta {
     }
 }
 
+fn stub_ssh_g(fixture: &Fixture, host: &str, port: u16) -> PathBuf {
+    let stub_bin = fixture.path("stub-bin");
+    private_directory(&stub_bin);
+    let ssh = stub_bin.join("ssh");
+    executable(
+        &ssh,
+        &format!(
+            "if [ \"$1\" = \"-G\" ]; then\n  printf '%s\\n' \"hostname {host}\" \"port {port}\"\n  exit 0\nfi\necho 'ssh session attempted' >&2\nexit 97"
+        ),
+    );
+    stub_bin
+}
+
+fn path_with_stub(stub_bin: &Path) -> String {
+    format!("{stub}:/usr/bin:/bin", stub = stub_bin.display())
+}
+
+fn remote_pool_held(fixture: &Fixture) -> usize {
+    fixture
+        .snapshot()
+        .pools
+        .iter()
+        .find(|pool| pool.pool == "remote")
+        .map(|pool| pool.holders.len())
+        .unwrap_or(0)
+}
+
+fn remote_pool_waiting(fixture: &Fixture) -> usize {
+    fixture
+        .snapshot()
+        .pools
+        .iter()
+        .find(|pool| pool.pool == "remote")
+        .map(|pool| pool.waiting.len())
+        .unwrap_or(0)
+}
+
 #[test]
 fn raw_argv_refuses_suffixes_reordering_repeated_config_and_alias_paths() {
     let Some(fixture) = Fixture::new() else {
@@ -708,6 +836,145 @@ fn forwards_both_signals_and_releases_remote_slot() {
 }
 
 #[test]
+fn remote_max_runtime_kills_the_suite_releases_the_slot_and_names_the_bound() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config(
+        "remote_max_runtime = '1s'\ndefault_wait = '15s'\nper_project_waiting = 2\n",
+        "suite.sh",
+    );
+    fixture.script(
+        r#"
+if [ -f "$MULTIVERSE_HEAVY_MAIN_ROOT/admit-next" ]; then
+  printf 'admitted\n' > "$MULTIVERSE_HEAVY_MAIN_ROOT/admitted"
+  exit 0
+fi
+trap '' TERM
+printf 'ready\n' > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
+exec /bin/sleep 30
+"#,
+    );
+    let mut holder = fixture.spawn();
+    until(|| fixture.path("main/ready").exists());
+    assert_eq!(remote_pool_held(&fixture), 1);
+    let status = fixture
+        .command(&["heavy", "status", "--json"])
+        .output()
+        .unwrap();
+    code(&status, 0);
+    let snapshot: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let remote = snapshot["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pool| pool["pool"] == "remote")
+        .expect("remote pool");
+    let holder_json = &remote["holders"][0];
+    assert_eq!(holder_json["remote_max_runtime_s"], 1);
+    assert!(holder_json["over_bound"].as_bool().is_some());
+    let text = fixture.command(&["heavy", "status"]).output().unwrap();
+    code(&text, 0);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("/ 1s"), "{text}");
+    fs::write(fixture.path("main/admit-next"), "").unwrap();
+    let mut waiter = fixture.spawn();
+    until(|| remote_pool_waiting(&fixture) == 1);
+    until(|| {
+        fixture
+            .command(&["heavy", "status", "--json"])
+            .output()
+            .ok()
+            .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+            .and_then(|snapshot| {
+                snapshot["pools"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|pool| pool["pool"] == "remote")
+            })
+            .and_then(|pool| pool["holders"][0]["over_bound"].as_bool())
+            == Some(true)
+    });
+    let over_text = fixture.command(&["heavy", "status"]).output().unwrap();
+    code(&over_text, 0);
+    let over_text = String::from_utf8(over_text.stdout).unwrap();
+    assert!(over_text.contains("over bound"), "{over_text}");
+    let holder_output = holder.wait();
+    code(&holder_output, 1);
+    let stderr = String::from_utf8_lossy(&holder_output.stderr);
+    assert!(
+        stderr.contains("remote run exceeded remote_max_runtime 1s after") && stderr.contains("s"),
+        "{stderr}"
+    );
+    code(&waiter.wait(), 0);
+    assert_eq!(
+        fs::read_to_string(fixture.path("main/admitted")).unwrap(),
+        "admitted\n"
+    );
+    assert_eq!(remote_pool_held(&fixture), 0);
+    assert_eq!(remote_pool_waiting(&fixture), 0);
+}
+
+#[test]
+fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    fixture.config("remote_probe = true\n", "suite.sh");
+    let stub = stub_ssh_g(&fixture, "127.0.0.1", port);
+    let started = Instant::now();
+    let output = fixture
+        .command(&["heavy", "suite"])
+        .env("PATH", path_with_stub(&stub))
+        .output()
+        .unwrap();
+    let output = broker_output(output);
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "build_host fixture-host unreachable (127.0.0.1:{port}:"
+        )),
+        "{stderr}"
+    );
+    assert!(!fixture.path("main/ran").exists());
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "probe did not refuse fast: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn remote_probe_admits_a_listening_local_port() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fixture.config("remote_probe = true\n", "suite.sh");
+    let stub = stub_ssh_g(&fixture, "127.0.0.1", port);
+    let output = fixture
+        .command(&["heavy", "suite"])
+        .env("PATH", path_with_stub(&stub))
+        .output()
+        .unwrap();
+    code(&broker_output(output), 0);
+    assert_eq!(
+        fs::read_to_string(fixture.path("main/ran")).unwrap(),
+        "main\n"
+    );
+    drop(listener);
+}
+
+#[test]
 fn rule_requires_both_switches_validates_and_refuses_conflicts_and_lanes() {
     let Some(fixture) = Fixture::new() else {
         return;
@@ -777,7 +1044,7 @@ fn dispatch_never_writes_rules_and_brief_only_offers_installed_broker() {
             }
             let rules = sandbox.root.join("codex-home/rules");
             if existing {
-                fs::create_dir(&rules).unwrap();
+                private_directory(&rules);
                 fs::write(rules.join("operator.rules"), "# do not change\n").unwrap();
             }
             let before = sandbox.snapshot();
@@ -824,7 +1091,7 @@ fn dispatch_never_writes_rules_and_brief_only_offers_installed_broker() {
         &sandbox.root.join("codex-home"),
     )
     .unwrap();
-    fs::create_dir(rule.target.parent().unwrap()).unwrap();
+    private_directory(rule.target.parent().unwrap());
     fs::write(&rule.target, &rule.text).unwrap();
     fs::set_permissions(&rule.target, fs::Permissions::from_mode(0o600)).unwrap();
     let output = dispatch(&sandbox, "Inspect installed broker");
@@ -1213,7 +1480,7 @@ fn dispatch_distinguishes_stale_upgrade_from_missing_rule_without_writing() {
         &sandbox.root.join("codex-home"),
     )
     .unwrap();
-    fs::create_dir(rule.target.parent().unwrap()).unwrap();
+    private_directory(rule.target.parent().unwrap());
     fs::write(&rule.target, &rule.text).unwrap();
     fs::set_permissions(&rule.target, fs::Permissions::from_mode(0o600)).unwrap();
     let stale = dispatch(&sandbox, "Stale rule fixture");
@@ -1264,7 +1531,7 @@ fn rule_refuses_both_paths_in_any_project_worktree_or_cargo_shared_build() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    fs::create_dir(fixture.path("other-project")).unwrap();
+    private_directory(&fixture.path("other-project"));
     let config = fixture.path("config/config.toml");
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(&format!(
@@ -1280,7 +1547,7 @@ fn rule_refuses_both_paths_in_any_project_worktree_or_cargo_shared_build() {
     .iter()
     .enumerate()
     {
-        fs::create_dir_all(root).unwrap();
+        private_directory(root);
         fs::copy(fixture.path("multiverse"), root.join("multiverse")).unwrap();
         fs::copy(&config, root.join("config.toml")).unwrap();
         for config_in_root in [false, true] {

@@ -167,7 +167,9 @@ the nexus to finish.
 - **A lane runs TARGETED checks only** for what it touched, as the project's
   `AGENTS.md` (or equivalent guidance) defines them. Examples by stack:
   - Rust: `cargo fmt --all -- --check`, plus clippy and tests for touched
-    crates with `-p <crate>` and `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`.
+    crates with `-p <crate>`, plus
+    `RUSTDOCFLAGS="-D warnings" cargo doc -p <crate> --all-features --no-deps --locked`
+    for each touched crate, all with `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`.
   - Python: `pytest -n 4 <touched-test-files>` with pytest-xdist, never
     `-n auto`.
   - Go: `GOMAXPROCS=4 go test -p=2 <touched-packages>`.

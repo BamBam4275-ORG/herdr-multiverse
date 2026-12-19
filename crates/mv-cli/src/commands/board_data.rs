@@ -15,6 +15,14 @@
 //! A failed Herdr listing also skips reconciliation. Prompt reads never trip
 //! breakers or append limit events. Rendering remains in the pure `mv-board` crate.
 //!
+//! Degraded state is labelled in the header, beside the `herdr unavailable`
+//! banner (card `20261218-b-79595e`): per project, `<name>: degraded: routing
+//! append failed; N outcomes not recorded; next sweep retries` when this
+//! frame's own reconcile append failed, else `<name>: routing retry pending
+//! since <stamp> (N outcomes not recorded)` while sweep's retry marker is
+//! present, and `<name>: N damaged routing lines skipped` when the log holds
+//! lines every fold dropped. A healthy fleet adds no line.
+//!
 //! Remaining resolution details:
 //!
 //! - An UNRECORDED task whose recorded pane is confirmed gone, or whose
@@ -103,8 +111,8 @@ use super::board::{BoardDataSource, BoardScope, BoardView};
 use super::doctor::state_dir_from_config;
 use super::fleet_facts::{
     configured_projects, cycle_stamps, cycling_and_parked, last_mail_look, mail_state_from,
-    owed_asks_from, project_short, projects_in_declaration_order, seat_open_count, worker_counts,
-    DamagedFold, LiveAgent, MailState, ProjectMailFold, WorkerCounts,
+    owed_asks_from, project_short, projects_in_declaration_order, worker_counts, DamagedFold,
+    LiveAgent, MailState, ProjectMailFold, WorkerCounts,
 };
 use super::run_herdr;
 use super::workers::GrantReservations;
@@ -735,6 +743,10 @@ struct ProjectEntry {
     inbox: Result<Vec<MessageRecord>, DamagedFold>,
     closes: Result<Vec<CloseRecord>, DamagedFold>,
     high_water: u64,
+    /// Routing lines every fold above skipped because they failed to
+    /// parse — shown in the board header so an incomplete history is
+    /// labelled as such (card `20261218-b-79595e`).
+    damaged_lines: usize,
 }
 
 /// Per-`LiveSource` cache of [`ProjectEntry`] values. One instance serves
@@ -846,11 +858,11 @@ fn load_project_entry(project: &Project, root: &Path, now: Instant, poll: u64) -
     };
     let task_indexed = snapshot.records(Selector::Tasks);
     let task_records: Vec<LogRecord> = task_indexed.iter().filter_map(|r| r.parse().ok()).collect();
-    let all_records: Vec<LogRecord> = snapshot
-        .records(Selector::All)
-        .iter()
-        .filter_map(|r| r.parse().ok())
-        .collect();
+    let all_indexed = snapshot.records(Selector::All);
+    // Every damaged line is skipped by the folds here, task history
+    // included; count them rather than dropping them silently.
+    let damaged_lines = mv_state::tasks::count_damaged_records(&all_indexed);
+    let all_records: Vec<LogRecord> = all_indexed.iter().filter_map(|r| r.parse().ok()).collect();
     let backlog = backlog::read_items_from(&all_records, false);
     let log = mv_state::activity::ProjectLog::open_with_aliases(
         project.name.clone(),
@@ -879,6 +891,7 @@ fn load_project_entry(project: &Project, root: &Path, now: Instant, poll: u64) -
         inbox,
         closes,
         high_water,
+        damaged_lines,
     }
 }
 
@@ -1096,13 +1109,21 @@ impl LiveSource {
     ) -> AccountSnapshot {
         let gauges = load_gauges(&self.state_dir);
         let mut poll_tokens = HashMap::new();
-        self.account_snapshot_with(account, agents, as_of, now, &gauges, &mut poll_tokens)
+        let counts = agents.map(|list| super::fleet_facts::cap_counts(&self.config, list, now));
+        self.account_snapshot_with(
+            account,
+            counts.as_ref(),
+            as_of,
+            now,
+            &gauges,
+            &mut poll_tokens,
+        )
     }
 
     fn account_snapshot_with(
         &self,
         account: &Account,
-        agents: Option<&[LiveAgent]>,
+        cap_counts: Option<&HashMap<String, u32>>,
         _as_of: &str,
         now: OffsetDateTime,
         gauges: &mv_state::gauge::GaugeMap,
@@ -1110,15 +1131,11 @@ impl LiveSource {
     ) -> AccountSnapshot {
         let status = breaker::pool_status(&self.state_dir, &account.pool);
         // Both cap and lend are seat-state, written by `accounts limit`/
-        // `accounts lend` keyed by the account's own config name
-        // (`commands::accounts::LiveConfig::seat_name` resolves a short or
-        // name argument to `account.name` before calling either
-        // `seatstate::set_cap`/`set_lend`) — not its `short` abbreviation,
-        // which is reserved for Herdr pane-name matching (`seat_open_count`
-        // below). Reading either one back by `short` silently missed every
-        // cap/lend a human actually set (critic finding 6).
+        // `accounts lend` keyed by the account's own config name.
+        // The shared cap snapshot uses account shorts for its count keys;
+        // the state store uses full account names for cap and lend.
         let cap = mv_engine::seatstate::get_cap(&self.state_dir, &account.name);
-        let open = agents.map(|list| seat_open_count(list, &account.short));
+        let open = cap_counts.map(|counts| counts.get(&account.short).copied().unwrap_or(0));
         let lent = mv_engine::seatstate::is_lent(&self.state_dir, &account.name);
         // `account.unavailable_until` is a scheduled return time, not a
         // standing flag — only still-future counts against the seat
@@ -1423,13 +1440,14 @@ impl LiveSource {
         } else {
             load_gauges(&self.state_dir)
         };
+        let cap_counts = agents.map(|list| super::fleet_facts::cap_counts(&self.config, list, now));
         let mut poll_tokens = HashMap::new();
         let accounts = accounts
             .iter()
             .map(|account| {
                 let mut snapshot = self.account_snapshot_with(
                     account,
-                    agents,
+                    cap_counts.as_ref(),
                     &as_of,
                     now,
                     &gauges,
@@ -1802,6 +1820,7 @@ impl LiveSource {
                     )
                 });
                 let agents = fetched.ok();
+                let mut reconcile_failed: HashMap<String, usize> = HashMap::new();
                 {
                     use std::hash::{Hash, Hasher};
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1836,7 +1855,7 @@ impl LiveSource {
                                 binary,
                                 first: Some(agent_statuses(live)),
                             };
-                            mv_state::tasks::reconcile_project(
+                            let outcome = mv_state::tasks::reconcile_project(
                                 root,
                                 ReconcileRequest {
                                     only_task: None,
@@ -1849,6 +1868,10 @@ impl LiveSource {
                                 },
                                 &mut panes,
                             );
+                            if !outcome.append_failed.is_empty() {
+                                reconcile_failed
+                                    .insert(project.name.clone(), outcome.append_failed.len());
+                            }
                             let marker = root.join(".multiverse/orchestrator-pass");
                             let stamp = mv_core::time::format_seconds_utc(now);
                             if let Some(parent) = marker.parent() {
@@ -1888,6 +1911,11 @@ impl LiveSource {
                         fleet_health,
                     })
                 };
+                // Card `20261218-b-79595e`: per-project degraded state joins
+                // the Herdr banner in the header's warning area.
+                let mut warnings: Vec<String> = banner.into_iter().collect();
+                warnings.extend(self.degraded_lines(&projects, &reconcile_failed));
+                let banner = (!warnings.is_empty()).then(|| warnings.join("\n"));
                 let header = match (banner, header) {
                     (Some(banner), Some(header)) => Some(format!("{banner}\n{header}")),
                     (Some(banner), None) => Some(banner),
@@ -1912,6 +1940,60 @@ impl LiveSource {
                 Ok((header, view))
             }
         }
+    }
+}
+
+impl LiveSource {
+    /// Card `20261218-b-79595e`: one header line per degraded condition per
+    /// project in view, in view order — this frame's own reconcile append
+    /// failure (else a pending sweep retry marker), then the count of
+    /// damaged routing lines the folds skipped. Empty for a healthy fleet,
+    /// so its board is byte-identical to before.
+    fn degraded_lines(
+        &self,
+        projects: &[Project],
+        reconcile_failed: &HashMap<String, usize>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        for project in projects {
+            let Some(root) = project.path.value().map(PathBuf::from) else {
+                continue;
+            };
+            if let Some(&count) = reconcile_failed.get(&project.name) {
+                lines.push(format!(
+                    "{}: degraded: routing append failed; {} not recorded; next sweep retries",
+                    project.name,
+                    super::sweep::outcomes(count),
+                ));
+            } else if let Some(marker) =
+                mv_state::tasks::read_routing_retry(&self.state_dir, &project.name)
+            {
+                lines.push(format!(
+                    "{}: routing retry pending since {} ({} not recorded)",
+                    project.name,
+                    marker.since,
+                    super::sweep::outcomes(marker.tasks.len()),
+                ));
+            }
+            let damaged = self.project_fold(project, &root).damaged_lines;
+            if damaged > 0 {
+                lines.push(format!(
+                    "{}: {}",
+                    project.name,
+                    damaged_lines_skipped(damaged)
+                ));
+            }
+        }
+        lines
+    }
+}
+
+/// `"1 damaged routing line skipped"` / `"3 damaged routing lines skipped"`.
+pub(super) fn damaged_lines_skipped(count: usize) -> String {
+    if count == 1 {
+        "1 damaged routing line skipped".to_string()
+    } else {
+        format!("{count} damaged routing lines skipped")
     }
 }
 
@@ -4062,8 +4144,8 @@ mod tests {
                 status: "idle".into(),
             },
         ];
-        assert_eq!(seat_open_count(&agents, "cx"), 1);
-        assert_eq!(seat_open_count(&agents, "cl"), 0);
+        assert_eq!(super::super::fleet_facts::seat_open_count(&agents, "cx"), 1);
+        assert_eq!(super::super::fleet_facts::seat_open_count(&agents, "cl"), 0);
     }
 
     #[test]
@@ -6149,7 +6231,15 @@ short = "cl"
     #[test]
     fn account_snapshot_reads_cap_by_the_accounts_own_name_not_its_short() {
         let dir = tempfile::tempdir().unwrap();
-        let config = one_account_config("");
+        let mut config = one_account_config("");
+        let projects = mv_config::load::load_config_str(
+            &format!("[projects.sandbox]\npath = '{}'\n", dir.path().display()),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        config.projects = projects.projects;
+        std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
+        std::fs::write(dir.path().join(".multiverse/routing.log"), "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-aaaaaa\trole=builder\taccount=anthropic-main\tagent=sandbox-buil-cl\n").unwrap();
         mv_engine::seatstate::set_cap(dir.path(), "anthropic-main", Some(1)).unwrap();
         let source = live_source(config, dir.path());
         let account = source
@@ -7816,7 +7906,11 @@ path = "{}"
             .iter()
             .find(|a| a.name == "claude-1")
             .unwrap();
-        assert_eq!(cl1.seats_open, Some(1));
+        assert_eq!(
+            cl1.seats_open,
+            Some(0),
+            "a hand-started pane does not consume the account cap"
+        );
         assert_eq!(cl1.tokens_24h.as_deref(), Some("1.0K"));
 
         // Add a new transcript and advance past the 300s watch tick:
@@ -8084,6 +8178,90 @@ path = "{}"
             owed.iter()
                 .any(|reply| reply.project == "beta" && reply.sender == "alpha" && reply.seq == 1),
             "damaged close must keep the ask owed, got {owed:?}"
+        );
+    }
+
+    fn board_header(fixture: &FrameCacheFixture) -> String {
+        fixture
+            .source
+            .snapshot_with(&BoardScope::All, fixture.fake.to_str().unwrap())
+            .unwrap()
+            .0
+            .unwrap_or_default()
+    }
+
+    /// Card `20261218-b-79595e`: damaged routing lines and a pending sweep
+    /// retry marker each get one header line per project; a healthy fleet
+    /// gets none.
+    #[test]
+    fn header_labels_damaged_lines_and_a_pending_retry_only_when_present() {
+        let fixture = frame_cache_fixture("degraded-header");
+        let healthy = board_header(&fixture);
+        assert!(!healthy.contains("damaged"), "{healthy}");
+        assert!(!healthy.contains("retry"), "{healthy}");
+        assert!(!healthy.contains("degraded"), "{healthy}");
+
+        let good = mv_state::log::encode_versioned(
+            "2026-12-11T00:00:00+00:00",
+            1,
+            "update",
+            &[("project", "beta")],
+        )
+        .unwrap();
+        let bad = good.replace("project=beta", "project=betb");
+        std::fs::write(
+            fixture.beta.join(".multiverse/routing.log"),
+            format!("{good}\n{bad}\n{bad}\n{bad}\n"),
+        )
+        .unwrap();
+        mv_state::tasks::write_routing_retry(
+            &fixture.source.state_dir,
+            "gamma",
+            &["20261211-builder-gggggg".to_string()],
+            "No space left on device (os error 28)",
+            time::macros::datetime!(2026-12-11 01:00:00 UTC),
+        )
+        .unwrap();
+        let header = board_header(&fixture);
+        assert!(
+            header
+                .lines()
+                .any(|line| line == "beta: 3 damaged routing lines skipped"),
+            "{header}"
+        );
+        assert!(
+            header.lines().any(|line| line
+                == "gamma: routing retry pending since 2026-12-11T01:00:00+00:00 (1 outcome not recorded)"),
+            "{header}"
+        );
+        assert!(!header.contains("alpha:"), "{header}");
+    }
+
+    /// Card `20261218-b-79595e`: a one-shot board whose own reconcile
+    /// append fails says so in the header instead of rendering the task as
+    /// if nothing were owed.
+    #[cfg(unix)]
+    #[test]
+    fn header_names_a_reconcile_append_this_frame_could_not_make() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = frame_cache_fixture("degraded-reconcile");
+        let dir = task_dir(&fixture.alpha, &fixture.alpha_task);
+        std::fs::write(dir.join("status"), "done\n").unwrap();
+        std::fs::write(dir.join("result.md"), "# Result\ndone.\n").unwrap();
+        let log = fixture.alpha.join(".multiverse/routing.log");
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().append(true).open(&log).is_ok() {
+            // Running with privileges that ignore file modes: the append
+            // cannot be made to fail this way, so there is nothing to show.
+            return;
+        }
+        fixture.source.reconcile = true;
+        let header = board_header(&fixture);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            header.lines().any(|line| line
+                == "alpha: degraded: routing append failed; 1 outcome not recorded; next sweep retries"),
+            "{header}"
         );
     }
 }

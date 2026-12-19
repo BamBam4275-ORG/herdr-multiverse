@@ -15,11 +15,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
-use mv_config::load::{heavy_wait_duration, Config};
-use mv_state::heavy_store::{self, HeavySnapshot, TicketMeta};
+use mv_config::load::{format_heavy_size, heavy_wait_duration, Config};
+use mv_state::heavy_store::{
+    self, AdmitAttempt, FreeSpace, HeavySnapshot, LocalDiskGate, ProbeError, ResolvedBuildHost,
+    TicketMeta, WaitReason,
+};
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
-use rustix::process::{kill_process, Pid, Signal};
+use rustix::process::{kill_process, kill_process_group, test_kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
@@ -27,6 +30,7 @@ use crate::exit::Failure;
 
 const POLL: Duration = Duration::from_millis(100);
 const WAIT_STEP: Duration = Duration::from_millis(20);
+const REMOTE_KILL_GRACE: Duration = Duration::from_secs(5);
 
 struct SignalFlags {
     sigint: Arc<AtomicBool>,
@@ -92,16 +96,107 @@ fn forward_signal(child_id: u32, signal: Signal) {
     let _ = kill_process(pid, signal);
 }
 
-fn wait_forwarding(child: &mut Child, signals: &SignalFlags) -> std::io::Result<ExitStatus> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+fn forward_own_group(child: &Child, signal: Signal) {
+    match mv_core::proc::own_group_leader_pid(child.id()) {
+        Ok(pid) => {
+            let _ = kill_process_group(pid, signal);
         }
-        while let Some(signal) = signals.take() {
-            forward_signal(child.id(), signal);
+        Err(_) => forward_signal(child.id(), signal),
+    }
+}
+
+fn terminate_own_group(child: &mut Child, grace: Duration) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let Ok(pid) = mv_core::proc::own_group_leader_pid(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    let _ = kill_process_group(pid, Signal::TERM);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if test_kill_process_group(pid) == Err(Errno::SRCH) {
+            break;
         }
         std::thread::sleep(WAIT_STEP);
     }
+    let _ = kill_process_group(pid, Signal::KILL);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Sleep one poll step, or TERM then KILL the child's group and return the
+/// bound error. Shared by `heavy run` and `heavy suite`.
+fn poll_runtime_bound(
+    child: &mut Child,
+    runtime_bound: Option<(Instant, Duration)>,
+) -> Result<(), Failure> {
+    let Some((started, bound)) = runtime_bound else {
+        std::thread::sleep(WAIT_STEP);
+        return Ok(());
+    };
+    let now = Instant::now();
+    if heavy_store::remote_runtime_exceeded(started, now, bound) {
+        let elapsed = heavy_store::remote_runtime_elapsed(started, now);
+        terminate_own_group(child, REMOTE_KILL_GRACE);
+        return Err(operation(heavy_store::remote_runtime_exceeded_message(
+            bound, elapsed,
+        )));
+    }
+    let remaining = bound.saturating_sub(heavy_store::remote_runtime_elapsed(started, now));
+    std::thread::sleep(WAIT_STEP.min(remaining));
+    Ok(())
+}
+
+fn wait_admitted_child(
+    child: &mut Child,
+    signals: &SignalFlags,
+    runtime_bound: Option<(Instant, Duration)>,
+    grouped: bool,
+) -> Result<ExitStatus, Failure> {
+    loop {
+        if let Some(status) = child.try_wait().map_err(operation)? {
+            return Ok(status);
+        }
+        while let Some(signal) = signals.take() {
+            if grouped {
+                forward_own_group(child, signal);
+            } else {
+                forward_signal(child.id(), signal);
+            }
+        }
+        poll_runtime_bound(child, runtime_bound)?;
+    }
+}
+
+fn resolve_ssh_g(alias: &str) -> Result<ResolvedBuildHost, String> {
+    let output = Command::new("ssh")
+        .args(["-G", alias])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("ssh -G: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            return Err(format!("ssh -G exited {status}", status = output.status));
+        }
+        return Err(stderr.to_string());
+    }
+    heavy_store::parse_ssh_g(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn refuse_unreachable_build_host(alias: &str) -> Result<(), Failure> {
+    heavy_store::probe_build_host(
+        alias,
+        heavy_store::REMOTE_PROBE_TIMEOUT,
+        resolve_ssh_g,
+        heavy_store::tcp_connect,
+    )
+    .map(|_| ())
+    .map_err(|error: ProbeError| operation(error.message()))
 }
 
 fn operation(error: impl std::fmt::Display) -> Failure {
@@ -152,15 +247,26 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
         if filter.is_some_and(|filter| filter != pool.pool) {
             continue;
         }
+        let remote_bound = (pool.pool == "remote")
+            .then_some(config.heavy.remote_max_runtime)
+            .flatten();
         let holders: Vec<Value> = pool
             .holders
             .iter()
             .map(|holder| {
                 let ticket = &holder.ticket;
-                json!({"request_id": ticket.request_id, "project": ticket.project,
+                let age_s = age(&holder.admitted_at);
+                let mut holder_json = json!({"request_id": ticket.request_id, "project": ticket.project,
                 "task": ticket.task_id, "role": ticket.role,
                 "label": mv_core::redact::redact(&ticket.label),
-                "since": holder.admitted_at, "age_s": age(&holder.admitted_at)})
+                "since": holder.admitted_at, "age_s": age_s});
+                if let Some(bound) = remote_bound {
+                    let status =
+                        heavy_store::remote_holder_age(Duration::from_secs(age_s), bound);
+                    holder_json["remote_max_runtime_s"] = json!(bound.as_secs());
+                    holder_json["over_bound"] = json!(status.over_bound);
+                }
+                holder_json
             })
             .collect();
         let waiting: Vec<Value> = pool
@@ -207,7 +313,7 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                 "grant": grant})
             })
             .collect();
-        pools.push(json!({
+        let mut pool_json = json!({
             "pool": pool.pool,
             "capacity": pool.capacity,
             "held": pool.held,
@@ -216,7 +322,15 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
             "holders": holders,
             "waiting": waiting,
             "projects": projects,
-        }));
+        });
+        if pool.pool == "local" {
+            if let Some(reading) = local_min_free_reading(config) {
+                pool_json["local_min_free"] = json!(reading.floor);
+                pool_json["local_free"] = json!(reading.available);
+                pool_json["local_free_path"] = json!(reading.path);
+            }
+        }
+        pools.push(pool_json);
     }
     if args.get_flag("json") {
         println!("{}", json!({"pools": pools}));
@@ -237,6 +351,22 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                 pool["waiting"].as_array().unwrap().len(),
                 note
             );
+            if let (Some(floor), Some(path)) = (
+                pool.get("local_min_free").and_then(Value::as_u64),
+                pool.get("local_free_path").and_then(Value::as_str),
+            ) {
+                match pool.get("local_free").and_then(Value::as_u64) {
+                    Some(available) => println!(
+                        "  local_min_free {}; {} free on {path}",
+                        format_heavy_size(floor),
+                        format_heavy_size(available)
+                    ),
+                    None => println!(
+                        "  local_min_free {}; free space unread on {path}",
+                        format_heavy_size(floor)
+                    ),
+                }
+            }
             for project in pool["projects"].as_array().unwrap() {
                 println!(
                     "  project {} held {}/{}; waiting {}/{}",
@@ -257,10 +387,20 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                 }
             }
             for holder in pool["holders"].as_array().unwrap() {
+                let age_s = holder["age_s"].as_u64().unwrap();
+                let age_text = match holder.get("remote_max_runtime_s").and_then(Value::as_u64) {
+                    Some(bound_s) => {
+                        heavy_store::remote_holder_age_text(heavy_store::remote_holder_age(
+                            Duration::from_secs(age_s),
+                            Duration::from_secs(bound_s),
+                        ))
+                    }
+                    None => format!("{age_s}s"),
+                };
                 println!(
-                    "  holder {} ({}s)",
+                    "  holder {} ({})",
                     holder["label"].as_str().unwrap(),
-                    holder["age_s"]
+                    age_text
                 );
             }
             for waiter in pool["waiting"].as_array().unwrap() {
@@ -273,6 +413,63 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
         }
     }
     Ok(())
+}
+
+struct LocalMinFreeReading {
+    floor: u64,
+    available: Option<u64>,
+    path: String,
+}
+
+fn local_min_free_reading(config: &Config) -> Option<LocalMinFreeReading> {
+    let floor = config.heavy.local_min_free?;
+    let path = std::env::current_dir().ok()?;
+    let path = path.canonicalize().unwrap_or(path);
+    let (available, path) = match heavy_store::free_space(&path) {
+        Ok(FreeSpace { path, available }) => (Some(available), path),
+        Err(_) => (None, path),
+    };
+    Some(LocalMinFreeReading {
+        floor,
+        available,
+        path: path.display().to_string(),
+    })
+}
+
+fn disk_hold_detail(hold: &WaitReason, position: usize) -> Option<String> {
+    let WaitReason::Disk {
+        available,
+        floor,
+        path,
+    } = hold
+    else {
+        return None;
+    };
+    Some(format!(
+        "local free space ({} free, floor {}, path {}; position {position})",
+        format_heavy_size(*available),
+        format_heavy_size(*floor),
+        path.display()
+    ))
+}
+
+fn wait_timeout_message(
+    no_wait: bool,
+    wait: Duration,
+    pool: &str,
+    position: usize,
+    disk: Option<&WaitReason>,
+) -> String {
+    let waited = if no_wait {
+        "0s (--no-wait)".into()
+    } else {
+        format!("{}s", wait.as_secs())
+    };
+    if let Some(detail) = disk.and_then(|hold| disk_hold_detail(hold, position)) {
+        format!("timed out after {waited} waiting for {detail}")
+    } else {
+        format!("timed out after {waited} waiting for {pool} slot (position {position})")
+    }
 }
 
 fn queue_position(snapshot: &HeavySnapshot, pool_name: &str, request: &str) -> (usize, String) {
@@ -362,6 +559,9 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                     "heavy: remote_slots = 0 disables remote builds; no command was run".into(),
                 ));
             }
+            if config.heavy.remote_probe {
+                refuse_unreachable_build_host(alias)?;
+            }
             Some(alias)
         }
         _ => unreachable!("clap validates pool values"),
@@ -395,14 +595,23 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         eprintln!("heavy: --task must be a valid task identifier");
         return Err(Failure::Reported(2));
     }
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| cwd.canonicalize().ok());
+    let cwd_raw = std::env::current_dir().ok();
+    let cwd = cwd_raw
+        .as_ref()
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .or_else(|| cwd_raw.clone());
     let task = explicit_task.or_else(|| cwd.as_deref().and_then(task_id_from_cwd));
     let role = task.as_deref().and_then(role_from_task_id);
     let project = cwd
         .as_deref()
         .and_then(|cwd| super::project_for_path(config, cwd).map(|(name, _)| name.to_owned()));
+    let disk_path = if pool == "local" && config.heavy.local_min_free.is_some() {
+        Some(cwd.clone().ok_or_else(|| {
+            operation("could not determine the working directory to measure free space")
+        })?)
+    } else {
+        None
+    };
     let deadline = mv_core::time::format_seconds_utc(
         time::OffsetDateTime::now_utc() + time::Duration::seconds(limit.as_secs() as i64),
     );
@@ -424,17 +633,45 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     )
     .map_err(|error| store_operation(state, error))?;
     let mut last_position = None;
+    let mut last_disk_notice = None;
     let mut position = 1;
     let mut slot = None;
     let mut host_file = None;
+    let mut disk_hold = None;
     loop {
         if let Some(signal) = signals.take() {
             return Err(Failure::Reported(signal_exit_code(signal)));
         }
         if slot.is_none() {
-            slot = ticket
-                .try_admit(capacity)
-                .map_err(|error| store_operation(state, error))?;
+            let attempt = if let (Some(floor), Some(path)) =
+                (config.heavy.local_min_free, disk_path.as_deref())
+            {
+                ticket
+                    .try_admit_with(
+                        capacity,
+                        Some(LocalDiskGate {
+                            floor,
+                            path,
+                            probe: heavy_store::free_space,
+                        }),
+                    )
+                    .map_err(|error| store_operation(state, error))?
+            } else {
+                match ticket
+                    .try_admit(capacity)
+                    .map_err(|error| store_operation(state, error))?
+                {
+                    Some(guard) => AdmitAttempt::Admitted(guard),
+                    None => AdmitAttempt::Waiting(WaitReason::Queue),
+                }
+            };
+            match attempt {
+                AdmitAttempt::Admitted(guard) => {
+                    slot = Some(guard);
+                    disk_hold = None;
+                }
+                AdmitAttempt::Waiting(reason) => disk_hold = Some(reason),
+            }
         }
         if slot.is_some() {
             if pool == "local" {
@@ -470,7 +707,15 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                 heavy_store::snapshot(state).map_err(|error| store_operation(state, error))?;
             let (current, holder) = queue_position(&snapshot, pool, ticket.request_id());
             position = current;
-            if !no_wait && last_position != Some(current) {
+            if let Some(detail) = disk_hold
+                .as_ref()
+                .and_then(|hold| disk_hold_detail(hold, current))
+            {
+                if !no_wait && last_disk_notice.as_deref() != Some(detail.as_str()) {
+                    eprintln!("heavy: waiting for {detail}");
+                    last_disk_notice = Some(detail);
+                }
+            } else if !no_wait && last_position != Some(current) {
                 eprintln!("heavy: waiting for {pool} slot (position {current}; holder {holder})");
                 last_position = Some(current);
             }
@@ -481,13 +726,12 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         }
         let remaining = limit.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(operation(format!(
-                "timed out after {} waiting for {pool} slot (position {position})",
-                if no_wait {
-                    "0s (--no-wait)".into()
-                } else {
-                    format!("{}s", wait.as_secs())
-                }
+            return Err(operation(wait_timeout_message(
+                no_wait,
+                wait,
+                pool,
+                position,
+                disk_hold.as_ref(),
             )));
         }
         let sleep_until = Instant::now() + POLL.min(remaining);
@@ -509,6 +753,15 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         command.env("MULTIVERSE_HEAVY_HOST", alias);
     } else {
         command.env_remove("MULTIVERSE_HEAVY_HOST");
+    }
+    let remote_bound = (pool == "remote")
+        .then_some(config.heavy.remote_max_runtime)
+        .flatten();
+    if remote_bound.is_some() {
+        // Own the group so remote_max_runtime can TERM then KILL it. Unbounded
+        // runs stay in the wrapper's group to avoid SIGTTIN on interactive
+        // children; the wrapper still never opens an SSH session.
+        command.process_group(0);
     }
     // This production CLI is single-threaded and spawns no other process in
     // this window. The workspace forbids unsafe pre_exec; temporarily clear
@@ -532,11 +785,18 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         .transpose();
     let mut child =
         child.map_err(|error| operation(format!("could not start command: {error}")))?;
-    // Always reap our child before reporting a restoration error. The child
-    // stays in the wrapper's process group (no process_group(0), avoiding
+    // Always reap our child before reporting a restoration error. Unbounded
+    // runs stay in the wrapper's process group (no process_group(0), avoiding
     // SIGTTIN on interactive commands like ssh); SIGINT/SIGTERM received by
-    // the wrapper are forwarded directly to the unreaped child pid.
-    let status = wait_forwarding(&mut child, &signals).map_err(operation)?;
+    // the wrapper are forwarded directly to the unreaped child pid. Bounded
+    // remote runs forward to the group the wrapper started.
+    let spawned = Instant::now();
+    let status = wait_admitted_child(
+        &mut child,
+        &signals,
+        remote_bound.map(|bound| (spawned, bound)),
+        remote_bound.is_some(),
+    )?;
     restored.map_err(operation)?;
     host_restored.map_err(operation)?;
     let code = status
@@ -825,9 +1085,13 @@ impl SuiteChild {
         Ok(guard)
     }
 
-    fn wait_forwarding(&mut self, signals: &SignalFlags) -> std::io::Result<ExitStatus> {
+    fn wait_forwarding(
+        &mut self,
+        signals: &SignalFlags,
+        runtime_bound: Option<(Instant, Duration)>,
+    ) -> Result<ExitStatus, Failure> {
         loop {
-            if let Some(status) = self.child.try_wait()? {
+            if let Some(status) = self.child.try_wait().map_err(operation)? {
                 self.complete = true;
                 return Ok(status);
             }
@@ -836,7 +1100,11 @@ impl SuiteChild {
                     let _ = rustix::process::kill_process_group(pid, signal);
                 }
             }
-            std::thread::sleep(WAIT_STEP);
+            if let Err(error) = poll_runtime_bound(&mut self.child, runtime_bound) {
+                // terminate_own_group already reaped; Drop must not signal that pid.
+                self.complete = true;
+                return Err(error);
+            }
         }
     }
 }
@@ -1176,6 +1444,9 @@ fn run_suite(config_path: &Path) -> Result<(), Failure> {
     })?;
     let caller = calling_codex().ok_or_else(caller_refusal)?;
     let home = operator_home()?;
+    // `ssh -G` is resolved on PATH. Save the caller's PATH so a probe can find
+    // the same `ssh` `heavy run` would, then scrub as before.
+    let caller_path = std::env::var_os("PATH");
     for (key, _) in std::env::vars_os() {
         std::env::remove_var(key);
     }
@@ -1232,6 +1503,14 @@ fn run_suite(config_path: &Path) -> Result<(), Failure> {
     };
     let script = open_suite(root, relative).map_err(|_| unsafe_suite())?;
     let (interpreter, option) = suite_interpreter(&script).map_err(|_| unsafe_suite())?;
+    if config.heavy.remote_probe {
+        if let Some(path) = caller_path {
+            std::env::set_var("PATH", path);
+        }
+        let probed = refuse_unreachable_build_host(host);
+        std::env::set_var("PATH", "/usr/bin:/bin");
+        probed?;
+    }
     let limit = config.heavy.default_wait;
     let meta = TicketMeta {
         project: Some(project.to_owned()),
@@ -1330,7 +1609,21 @@ fn run_suite(config_path: &Path) -> Result<(), Failure> {
         std::thread::spawn(move || suite_output(stdout, std::io::stdout(), &out_host, &out_home));
     let err =
         std::thread::spawn(move || suite_output(stderr, std::io::stderr(), &host_owned, &home));
-    let status = child.wait_forwarding(&signals).map_err(operation)?;
+    let spawned = Instant::now();
+    let status = match child.wait_forwarding(
+        &signals,
+        config
+            .heavy
+            .remote_max_runtime
+            .map(|bound| (spawned, bound)),
+    ) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = out.join();
+            let _ = err.join();
+            return Err(error);
+        }
+    };
     let out_truncated = out.join().unwrap_or(false);
     let err_truncated = err.join().unwrap_or(false);
     if out_truncated || err_truncated {
@@ -1405,9 +1698,15 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::{role_from_task_id, store_operation, task_id_from_cwd};
+    use super::{
+        disk_hold_detail, role_from_task_id, store_operation, task_id_from_cwd,
+        wait_timeout_message,
+    };
     use std::io::{Error, ErrorKind};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use mv_state::heavy_store::WaitReason;
 
     fn suite_test_temp() -> tempfile::TempDir {
         use std::os::unix::fs::DirBuilderExt;
@@ -1663,6 +1962,30 @@ mod tests {
         let message = store_operation(state, other).to_string();
         assert!(message.contains("disk full"), "{message}");
         assert!(!message.contains("heavy-queue grant"), "{message}");
+    }
+
+    #[test]
+    fn wait_timeout_names_free_space_floor_and_path() {
+        let hold = WaitReason::Disk {
+            available: 1 << 30,
+            floor: 20 << 30,
+            path: PathBuf::from("/measured"),
+        };
+        assert_eq!(
+            disk_hold_detail(&hold, 1).as_deref(),
+            Some("local free space (1G free, floor 20G, path /measured; position 1)")
+        );
+        let message = wait_timeout_message(false, Duration::from_secs(1), "local", 1, Some(&hold));
+        assert!(message.contains("timed out after 1s"), "{message}");
+        assert!(message.contains("1G free"), "{message}");
+        assert!(message.contains("floor 20G"), "{message}");
+        assert!(message.contains("path /measured"), "{message}");
+        assert!(message.contains("position 1"), "{message}");
+        let queue = wait_timeout_message(true, Duration::from_secs(30), "local", 2, None);
+        assert_eq!(
+            queue,
+            "timed out after 0s (--no-wait) waiting for local slot (position 2)"
+        );
     }
 
     #[test]

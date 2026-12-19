@@ -596,14 +596,36 @@ pub fn damage_workload() {
         true
     )
     .is_err());
-    assert!(ProjectLog::new(&history.root)
-        .append(&format!("{WHEN}\tevent=dispatch\ttask=next"))
-        .is_err());
     assert!(damaged_bytes.starts_with(&original));
     assert_eq!(fs::read(&history.log).unwrap(), damaged_bytes);
     assert_eq!(
         fs::metadata(&history.log).unwrap().len(),
         records.iter().map(|r| r.entry.length).sum::<u64>()
+    );
+    ProjectLog::new(&history.root)
+        .append(&format!("{WHEN}\tevent=dispatch\ttask=next"))
+        .unwrap();
+    let recovered = fs::read(&history.log).unwrap();
+    assert!(recovered.starts_with(&original));
+    assert_ne!(recovered, damaged_bytes);
+    assert!(recovered.ends_with(b"\n"));
+    let prefix = format!(
+        "{}.torn-",
+        history.log.file_name().unwrap().to_string_lossy()
+    );
+    let sidecars: Vec<_> = fs::read_dir(history.log.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .collect();
+    assert_eq!(sidecars.len(), 1);
+    assert_eq!(
+        fs::read(&sidecars[0]).unwrap(),
+        b"2026-11-02T00:00:00+00:00\tv=1\tseq=999\tevent=message"
     );
 }
 

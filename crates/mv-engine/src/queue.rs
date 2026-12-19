@@ -1042,6 +1042,32 @@ mod tests {
         assert!(!telemetry.contains("# brief"), "{telemetry}");
     }
 
+    #[test]
+    fn enqueue_keeps_the_ticket_and_warns_when_telemetry_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::new(dir.path());
+        // Inject an open failure without depending on permissions or
+        // contacting Herdr. Telemetry errors remain best effort.
+        let path = mv_state::queue_store::telemetry_path(dir.path());
+        std::fs::create_dir_all(&path).unwrap();
+        let queued = enqueue(
+            &store,
+            &ticket("20261208-builder-aaaaaa"),
+            "# brief\n",
+            &request(),
+        )
+        .unwrap();
+        assert_eq!(queued.position, 1);
+        assert!(queued.telemetry_warning.is_some());
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.waiting.len(), 1);
+        assert_eq!(
+            snapshot.waiting[0].ticket.task_id,
+            "20261208-builder-aaaaaa"
+        );
+        assert!(path.is_dir());
+    }
+
     /// A scripted fleet: `ready` probes say start, `skip`/`drop` name a
     /// reason, `room` caps how many starts succeed, `workers` is each
     /// project's running fleet count, and `cap` is the drain-level fleet

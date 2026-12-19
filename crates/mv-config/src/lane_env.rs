@@ -46,6 +46,18 @@ fn reserved(key: &str) -> bool {
 /// The caller must open without following a final symlink and without blocking
 /// on special files. No file contents are included in any error or return value.
 pub fn validate(path: &Path, file: File, current_uid: u32) -> Result<Vec<String>, ConfigError> {
+    read_validated(path, file, current_uid).map(|(keys, _)| keys)
+}
+
+/// [`validate`], also returning the exact bytes that passed validation so a
+/// launch can source those bytes rather than re-reading the live path, which
+/// its owner could replace in between. The bytes are read once, from the
+/// checked descriptor; errors still carry no file contents.
+pub fn read_validated(
+    path: &Path,
+    file: File,
+    current_uid: u32,
+) -> Result<(Vec<String>, Vec<u8>), ConfigError> {
     let fail = |reason| error(path, 1, reason);
     let metadata = file.metadata().map_err(|_| fail("cannot read metadata"))?;
     if !metadata.is_file() {
@@ -105,7 +117,7 @@ pub fn validate(path: &Path, file: File, current_uid: u32) -> Result<Vec<String>
     }
     keys.sort();
     keys.dedup();
-    Ok(keys)
+    Ok((keys, bytes))
 }
 
 #[cfg(test)]
@@ -228,6 +240,19 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn read_validated_returns_exactly_the_checked_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lane.env");
+        let contents = format!("# note\nTOKEN={CANARY}\n\n");
+        fs::write(&path, &contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let uid = fs::metadata(&path).unwrap().uid();
+        let (keys, bytes) = read_validated(&path, File::open(&path).unwrap(), uid).unwrap();
+        assert_eq!(keys, ["TOKEN"]);
+        assert_eq!(bytes, contents.as_bytes());
     }
 
     #[test]

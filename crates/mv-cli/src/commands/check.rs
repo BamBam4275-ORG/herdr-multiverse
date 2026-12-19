@@ -148,22 +148,10 @@ fn any_capped_seat(config: &Config, state_dir: &Path) -> bool {
         .any(|name| mv_engine::seatstate::get_cap(state_dir, name).is_some())
 }
 
-/// Every configured project's resolved path — [`mv_engine::seatstate::
-/// nexus_agent_names`]'s own fleet scope, matching `commands::dispatch`'s
-/// `is_nexus_role` exclusion (card `20261115-b-234610`): a project still on
-/// a `<<PLACEHOLDER: ...>>` path contributes no routing log.
-fn project_roots(config: &Config) -> Vec<PathBuf> {
-    config
-        .projects
-        .values()
-        .filter_map(|project| project_path(project).map(Path::to_path_buf))
-        .collect()
-}
-
 // Calls Herdr's `agent list` once and reduces its JSON payload to the
 // three shapes callers need: per-project open counts (via
 // `project_open_agents`), per-account-short open counts (via
-// `seatstate::seat_open_counts_from_payload`), and the raw set of pane
+// `seatstate::cap_counts_from_payload`), and the raw set of pane
 // ids, all from the same live snapshot so the counts stay consistent
 // with each other.
 fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
@@ -174,12 +162,13 @@ fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
     if !result.ok() {
         return Err(result.message());
     }
-    let empty = Vec::new();
-    let agents = result
+    let payload = result
         .payload
         .as_ref()
-        .and_then(|payload| payload["result"]["agents"].as_array())
-        .unwrap_or(&empty);
+        .ok_or("missing agent listing payload")?;
+    let agents = payload["result"]["agents"]
+        .as_array()
+        .ok_or("missing agents array")?;
     let refs: Vec<LiveAgentRef<'_>> = agents
         .iter()
         .map(|agent| LiveAgentRef {
@@ -190,19 +179,11 @@ fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
                 .or_else(|| agent["cwd"].as_str()),
         })
         .collect();
-    let nexus_agents = mv_engine::seatstate::nexus_agent_names(&project_roots(config));
-    let mut by_short = BTreeMap::new();
-    if let Some(payload) = result.payload.as_ref() {
-        for account in config.accounts.values() {
-            if let Some(counts) = mv_engine::seatstate::seat_open_counts_from_payload(
-                payload,
-                &account.short,
-                &nexus_agents,
-            ) {
-                by_short.insert(account.short.clone(), counts.workers);
-            }
-        }
-    }
+    let by_short =
+        mv_engine::seatstate::cap_counts_from_payload(config, payload, mv_core::time::now_utc())
+            .ok_or("missing agents array")?
+            .into_iter()
+            .collect();
     Ok(OpenSnapshot {
         counts: project_open_agents(config, &refs),
         by_short,

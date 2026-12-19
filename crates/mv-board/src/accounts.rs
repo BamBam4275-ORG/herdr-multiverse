@@ -55,7 +55,8 @@ pub struct AccountSnapshot {
     pub vendor: String,
     pub kind: String,
     pub state: AccountState,
-    /// Live open-agent count. `None` when Herdr could not be asked.
+    /// Routed workers counted against the account cap, including startup grace.
+    /// `None` when Herdr could not be asked.
     pub seats_open: Option<u32>,
     pub seats_free: Option<u32>,
     pub seats_total: Option<u32>,
@@ -144,7 +145,11 @@ fn account_state_line(account: &AccountSnapshot) -> String {
         let cap = account
             .seats_total
             .map_or_else(|| "?".to_string(), |n| n.to_string());
-        format!("{symbol} SEATS FULL {open}/{cap}")
+        if account.over_cap {
+            format!("{symbol} CAP BELOW COUNT {open}/{cap}")
+        } else {
+            format!("{symbol} SEATS FULL {open}/{cap}")
+        }
     } else {
         format!("{symbol} {}", account.state.label())
     }
@@ -169,9 +174,12 @@ fn account_card_lines(account: &AccountSnapshot, width: usize) -> Vec<String> {
                 .map_or_else(|| "?".to_string(), |n| n.to_string());
             let mut seats_text = format!("seats {open}/{total} free {free}");
             if account.over_cap {
-                seats_text.push_str(" ⚠ over cap");
+                seats_text = format!("{open} counted; cap {total} below count");
             }
             lines.push(box_text(&seats_text, width));
+            if account.over_cap {
+                lines.push(box_text("new dispatch refused", width));
+            }
         }
     }
     // Detail, quota-window, and token lines are the next things dropped
@@ -507,16 +515,28 @@ mod tests {
     }
 
     #[test]
-    fn an_over_cap_account_shows_the_warning_suffix_on_its_seats_line() {
+    fn an_over_cap_account_explains_the_cap_is_below_the_count() {
         let mut claude = account("claude");
         claude.over_cap = true;
-        let lines = render_account_cards(&[claude], 80);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("seats 2/4 free 2 ⚠ over cap")),
-            "{lines:?}"
-        );
+        claude.state = AccountState::AtCap;
+        claude.seats_open = Some(5);
+        claude.seats_total = Some(4);
+        claude.seats_free = Some(0);
+        assert!(account_state_line(&claude).contains("CAP BELOW COUNT 5/4"));
+        for state in [AccountState::AtCap, AccountState::Fenced] {
+            claude.state = state;
+            let lines = render_account_cards(std::slice::from_ref(&claude), 80);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("5 counted; cap 4 below count")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("new dispatch refused")),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]

@@ -363,7 +363,13 @@ fn a_seat_at_its_seats_max_lanes_is_not_seated() {
         ALL_THREE,
         "\n[seats.seat-a]\nmax_lanes = 1\n",
     );
-    seed_lanes(&sandbox.recipient, "shared", "seat-a", "vendor-a:1", 1, "f");
+    seed_stale_unrecorded(
+        &sandbox.recipient,
+        "shared",
+        "seat-a",
+        "vendor-a:1",
+        "shared-scou-f0",
+    );
 
     // Control: with the lane not live, `seat-a` has room and is seated.
     let idle = herdr_listing(&sandbox, &[]);
@@ -534,7 +540,13 @@ fn a_seats_max_lanes_limit_filled_after_planning_skips_the_seat_at_convene_time(
         ALL_THREE,
         "\n[seats.seat-a]\nmax_lanes = 1\n",
     );
-    seed_lanes(&sandbox.recipient, "shared", "seat-a", "vendor-a:1", 1, "f");
+    seed_stale_unrecorded(
+        &sandbox.recipient,
+        "shared",
+        "seat-a",
+        "vendor-a:1",
+        "shared-scou-f0",
+    );
 
     // Empty during `plan` (call 1) and `convene`'s initial `resolve` (call 2),
     // then full on the authoritative under-lock `admit` recheck (call 3).
@@ -693,7 +705,13 @@ fn a_two_vendor_council_refuses_below_quorum_at_convene_time_when_one_seat_fills
         TWO,
         "\n[seats.seat-a]\nmax_lanes = 1\n",
     );
-    seed_lanes(&sandbox.recipient, "shared", "seat-a", "vendor-a:1", 1, "f");
+    seed_stale_unrecorded(
+        &sandbox.recipient,
+        "shared",
+        "seat-a",
+        "vendor-a:1",
+        "shared-scou-f0",
+    );
 
     // Both seats are free during planning (calls 1 and 2); `seat-a` fills on
     // the under-lock `admit` recheck (call 3), leaving only `vendor-b`.

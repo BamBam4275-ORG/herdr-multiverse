@@ -1,6 +1,6 @@
 {
   "id": "check-at-cap-chain-unresolved",
-  "description": "A chain whose only eligible seat is at cap (cap=1, one live agent) reports UNRESOLVED: ChainExhaustedError and check exits 3. Python's cmd_check feeds AccountSelector the real get_cap/_open_counts; selector step 5 only applies a cap when it is set.",
+  "description": "Card 20261218-b-68c40a: a chain whose only seat has one routed working worker and cap 1 reports UNRESOLVED: ChainExhaustedError and check exits 3. The routing record is required by the shared cap rule; a hand-started pane does not consume the cap.",
   "dirs": {
     "codex-home": {}
   },
@@ -8,7 +8,8 @@
     "sandbox": {
       "git": true,
       "files": {
-        "README.md": "hi\n"
+        "README.md": "hi\n",
+        ".multiverse/routing.log": "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-scout-aaaaaa\tproject=sandbox\trole=scout\taccount=primary\tpool=codex:primary\tagent=sandbox-scou-pr\tbranch=main\n"
       }
     }
   },
@@ -18,7 +19,12 @@
   "steps": [
     {
       "cwd": "sandbox",
-      "argv": ["accounts", "limit", "primary", "1"],
+      "argv": [
+        "accounts",
+        "limit",
+        "primary",
+        "1"
+      ],
       "transcript": [],
       "expect": {
         "exit": 0
@@ -26,11 +32,18 @@
     },
     {
       "cwd": "sandbox",
-      "argv": ["check"],
-      "env": { "HERDR_PANE_ID": "w1:p1" },
+      "argv": [
+        "check"
+      ],
+      "env": {
+        "HERDR_PANE_ID": "w1:p1"
+      },
       "transcript": [
         {
-          "match_argv": ["agent", "list"],
+          "match_argv": [
+            "agent",
+            "list"
+          ],
           "reply": {
             "exit": 0,
             "stdout": "{\"result\": {\"agents\": [{\"name\": \"sandbox-scou-pr\", \"agent_status\": \"working\", \"pane_id\": \"w1:p1\"}]}}\n"

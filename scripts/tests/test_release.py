@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -81,7 +82,30 @@ def run(command, env, cwd=REPO):
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
-def main():
+def run_tests(summary):
+    """Require every selected real-release test to run without skips."""
+    names = (
+        "test_verified_release_and_existing_binary",
+        "test_each_packaged_target_installs_exact_binary",
+        "test_corrupt_checksum_refuses_install",
+        "test_missing_checksum_refuses_install",
+        "test_missing_release_builds_from_source",
+        "test_missing_release_and_cargo_explains_recovery",
+    )
+    suite = unittest.TestSuite(RealReleaseTests(name) for name in names)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    summary.append(
+        f"Tests: {result.testsRun}/{len(names)} run, {len(result.failures)} failures, "
+        f"{len(result.errors)} errors, {len(result.skipped)} skipped."
+    )
+    for test, reason in result.skipped:
+        summary.append(f"- Skipped test `{test.id()}`: {reason}")
+    return 0 if (
+        result.wasSuccessful() and not result.skipped and result.testsRun == len(names)
+    ) else 1
+
+
+def build_and_test(summary):
     """Build real release archives for every available target (both Apple
     targets, plus Linux targets with a cross compiler on PATH), checksum
     them the same way release.yml does, then run RealReleaseTests against
@@ -112,7 +136,10 @@ def main():
                 targets.append(target)
                 env[f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER"] = compiler
             else:
-                print(f"Skipping {arch} Linux: no existing cross compiler", flush=True)
+                skipped = f"Skipped target `{arch}-unknown-linux-gnu`: no existing cross compiler"
+                print(skipped, flush=True)
+                summary.append(f"- {skipped}")
+        summary.append("Requested targets: " + ", ".join(f"`{target}`" for target in targets))
         built_binaries = {}
         for target in targets:
             run(["rustup", "target", "add", target], env)
@@ -134,6 +161,7 @@ def main():
                         ["shasum", "-a", "256", archive], cwd=dist, env=env,
                         stdout=checksum, check=True,
                     )
+            summary.append(f"- Built and packaged `{target}`")
         with (dist / "SHA256SUMS").open("wb") as checksums:
             for checksum in sorted(dist.glob("*.sha256")):
                 checksums.write(checksum.read_bytes())
@@ -142,16 +170,25 @@ def main():
         RealReleaseTests.release_source = dist
         RealReleaseTests.build_env = env
         RealReleaseTests.built_binaries = built_binaries
-        suite = unittest.TestSuite(RealReleaseTests(name) for name in (
-            "test_verified_release_and_existing_binary",
-            "test_each_packaged_target_installs_exact_binary",
-            "test_corrupt_checksum_refuses_install",
-            "test_missing_checksum_refuses_install",
-            "test_missing_release_builds_from_source",
-            "test_missing_release_and_cargo_explains_recovery",
-        ))
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
-        return 0 if result.wasSuccessful() else 1
+        return run_tests(summary)
+
+
+def main():
+    summary = ["## Real release tests"]
+    started = time.monotonic()
+    exit_code = None
+    try:
+        exit_code = build_and_test(summary)
+        return exit_code
+    finally:
+        status = {0: "passed", 1: "failed", None: "build/test setup did not complete"}[exit_code]
+        summary.append(f"Result: {status}. Skipped tests are failures.")
+        summary.append(f"Wall time: {time.monotonic() - started:.2f} seconds.")
+        report = "\n\n".join(summary) + "\n"
+        print(report, flush=True)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+                output.write(report)
 
 
 if __name__ == "__main__":

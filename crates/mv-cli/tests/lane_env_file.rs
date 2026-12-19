@@ -139,6 +139,35 @@ fn assert_no_values(sandbox: &Sandbox, env_file: &std::path::Path) {
     }
 }
 
+/// Card 20261218-b-ff0aed: `text` sources a per-launch snapshot in the private
+/// fleet-state `lane-env` directory, never the live configured file, and that
+/// snapshot was removed once the launch finished. Returns the sourced path.
+fn assert_sourced_released_snapshot(
+    sandbox: &Sandbox,
+    text: &str,
+    env_file: &std::path::Path,
+) -> String {
+    let dir = sandbox.root.join("runtime/lane-env");
+    assert!(!text.contains(&format!(". '{}'", env_file.display())));
+    let start = text
+        .find(&format!(". '{}/", dir.display()))
+        .expect("launch must source a lane-env snapshot")
+        + 3;
+    let sourced = &text[start..start + text[start..].find('\'').unwrap()];
+    assert!(
+        !std::path::Path::new(sourced).exists(),
+        "snapshot left behind"
+    );
+    assert!(text.contains(&format!(
+        "if [ -r '{sourced}' ] && set -a && . '{sourced}'; then set +a;"
+    )));
+    assert!(text.contains("multiverse: cannot source lane environment snapshot"));
+    let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o700);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    sourced.to_owned()
+}
+
 #[test]
 fn valid_lane_env_preview_and_launch_contain_only_the_path() {
     let sandbox = Sandbox::new();
@@ -160,7 +189,11 @@ fn valid_lane_env_preview_and_launch_contain_only_the_path() {
         .find(|line| line.contains(" && unset MULTIVERSE_NEXUS_TOKEN && "))
         .unwrap()
         .trim_start();
-    assert!(line.contains(&format!("set -a; . '{}'; set +a", env_file.display())));
+    assert!(line.contains(&format!(
+        "if [ -r '{}' ] && set -a && . '{}'; then set +a;",
+        env_file.display(),
+        env_file.display()
+    )));
 
     let real = dispatch(&sandbox, "Inspect the layout", &["--yes", "--no-reconcile"]);
     assert_code(&real, 0);
@@ -169,9 +202,12 @@ fn valid_lane_env_preview_and_launch_contain_only_the_path() {
     let tasks = sandbox.task_dirs();
     assert_eq!(tasks.len(), 1);
     // Runtime provider permission arguments follow the preview's native
-    // arguments. The shared launch setup and command must match exactly.
+    // arguments. The shared launch setup and command must match exactly,
+    // except that the launch sources its private snapshot of the validated
+    // bytes where the preview names the configured path.
     let script = fs::read_to_string(tasks[0].join("launch.sh")).unwrap();
-    assert!(script.starts_with(line));
+    let snapshot = assert_sourced_released_snapshot(&sandbox, &script, &env_file);
+    assert!(script.starts_with(&line.replace(env_file.to_str().unwrap(), &snapshot)));
     assert_no_values(&sandbox, &env_file);
 }
 
@@ -185,8 +221,9 @@ fn default_agent_start_route_sources_the_path_after_clearing_nexus_token() {
     let real = dispatch(&sandbox, "Inspect the layout", &["--yes", "--no-reconcile"]);
     assert_code(&real, 0);
     let state = fs::read_to_string(sandbox.root.join("calls.jsonl")).unwrap();
-    assert!(state.contains("set -a; . "));
+    assert!(state.contains("set -a && . "));
     assert!(!state.contains(SECRET));
+    assert_sourced_released_snapshot(&sandbox, &state, &env_file);
     assert_no_values(&sandbox, &env_file);
 }
 
@@ -277,9 +314,11 @@ fn into_launch_sources_the_project_environment() {
         .filter(|path| path.is_file())
         .collect();
     assert_eq!(scripts.len(), 1);
-    assert!(fs::read_to_string(&scripts[0])
-        .unwrap()
-        .contains(&format!(". '{}'", env_file.display())));
+    assert_sourced_released_snapshot(
+        &sandbox,
+        &fs::read_to_string(&scripts[0]).unwrap(),
+        &env_file,
+    );
     assert_no_values(&sandbox, &env_file);
 }
 
@@ -335,6 +374,7 @@ fn queued_launch_revalidates_the_file_and_keeps_values_out_of_queue_records() {
         stdout(&started)
     );
     let calls = fs::read_to_string(sandbox.root.join("calls.jsonl")).unwrap();
-    assert!(calls.contains("set -a; . "));
+    assert!(calls.contains("set -a && . "));
+    assert_sourced_released_snapshot(&sandbox, &calls, &env_file);
     assert_no_values(&sandbox, &env_file);
 }

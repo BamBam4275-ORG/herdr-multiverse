@@ -145,6 +145,13 @@ tags.
   `ubuntu-latest`. One darwin job on `macos-latest` runs `cargo test
   --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p
   mv-state` for crates that contain `cfg(target_os = "macos")` code.
+  A separate **real macOS releases** job runs
+  `python3 -B scripts/tests/test_release.py` with Rust 1.99.1 and both
+  Apple targets installed. It builds real archives, checks installation
+  bytes for each target, and exercises the source-build fallback. Its
+  summary lists target coverage, optional Linux omissions, and all test
+  skips; skipped tests fail the job. The Nexus may run it locally on a Mac
+  before a release using the [isolated verification instructions](../install.md#verification-and-troubleshooting).
 - **`.github/workflows/conformance.yml`**: `ubuntu-latest`.
   `python3 -B -m unittest discover -s conformance -p 'test_*.py'`
   verifies the conformance harness can itself detect a failure, then

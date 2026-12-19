@@ -1750,6 +1750,12 @@ pub struct ReconcileOutcome {
     /// every other field is then left at its default, since this pass
     /// refused to record anything without a live listing to check against.
     pub herdr_down: bool,
+    /// Settled task ids whose outcome this pass owed but could not append
+    /// (the batched routing-log write failed), sorted. Empty on a healthy
+    /// pass. The tasks stay unrecorded, so the next pass retries them; this
+    /// field is what lets a caller say so instead of rendering as if the
+    /// history were complete (card `20261218-b-79595e`).
+    pub append_failed: Vec<String>,
 }
 
 /// Shared reconcile: record UNRECORDED outcomes, optionally close settled
@@ -1859,6 +1865,7 @@ fn reconcile_project_inner(
     // Phase B (one lock hold): fold the log once for every pending candidate,
     // append all missing lines in one batched write leg, then release the lock
     // before mutating in-memory tasks.
+    let mut append_failed: Vec<String> = Vec::new();
     let written_indices: Vec<usize> = if pending.is_empty() {
         Vec::new()
     } else {
@@ -1897,6 +1904,8 @@ fn reconcile_project_inner(
                 eprintln!("warning: {error}; did not record reconcile outcomes");
                 #[cfg(test)]
                 RECONCILE_WRITE_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+                append_failed = pending.iter().map(|item| item.task_id.clone()).collect();
+                append_failed.sort();
                 Vec::new()
             }
         }
@@ -1960,6 +1969,7 @@ fn reconcile_project_inner(
         expired,
         superseded,
         herdr_down: false,
+        append_failed,
     }
 }
 
@@ -2172,7 +2182,23 @@ fn append_outcome_if_absent(
     state: &str,
     pane: Option<&str>,
 ) -> bool {
-    match with_lock_retry(|| {
+    try_append_outcome_if_absent(root, task_id, status, state, pane).unwrap_or(false)
+}
+
+/// [`append_outcome_if_absent`], keeping a failed write distinct from
+/// "already recorded": `Ok(false)` is a usable result already present,
+/// `Err` is a lock or append failure (still warned about on stderr here)
+/// that left the task unrecorded. Sweep's reconcile leg needs the
+/// difference to report a degraded pass rather than a quiet one (card
+/// `20261218-b-79595e`).
+fn try_append_outcome_if_absent(
+    root: &Path,
+    task_id: &str,
+    status: TaskStatus,
+    state: &str,
+    pane: Option<&str>,
+) -> Result<bool, LogError> {
+    with_lock_retry(|| {
         let log = ProjectLog::new(root);
         let lock = log.lock()?;
         if has_recorded_result(root, task_id) {
@@ -2182,13 +2208,10 @@ fn append_outcome_if_absent(
         let line = format_outcome_line(&when, task_id, status, state, pane);
         lock.append(&line)?;
         Ok(true)
-    }) {
-        Ok(recorded) => recorded,
-        Err(error) => {
-            eprintln!("warning: {error}; did not record outcome for {task_id}");
-            false
-        }
-    }
+    })
+    .inspect_err(|error| {
+        eprintln!("warning: {error}; did not record outcome for {task_id}");
+    })
 }
 
 /// `tasks --reconcile`'s own state for a `done` status with no usable
@@ -2212,8 +2235,13 @@ pub const DONE_WITHOUT_RESULT: &str = "done-without-result";
 /// `record_stranded_closure` below uses — so two reconcilers over the
 /// same project settle on exactly one line per task, mirroring Python's
 /// `tasks.reconcile`.
-fn record_reconciled(root: &Path, task_id: &str, status: TaskStatus, pane: Option<&str>) -> bool {
-    append_outcome_if_absent(root, task_id, status, "reconciled", pane)
+fn record_reconciled(
+    root: &Path,
+    task_id: &str,
+    status: TaskStatus,
+    pane: Option<&str>,
+) -> Result<bool, LogError> {
+    try_append_outcome_if_absent(root, task_id, status, "reconciled", pane)
 }
 
 /// One project's `multiverse sweep` pass.
@@ -2239,13 +2267,8 @@ pub struct SweepReport {
     /// `converge_stale`'s own `superseded` list (card `20261102-b-0d8b17`).
     pub superseded: Vec<SupersedeResult>,
     /// Every [`expire_awaiting`] determination this pass made, named per
-    /// task with its own free-text reason — card `20261105-b-421801`
-    /// gap 2. Mirrors Python's `converged.expired` list verbatim
-    /// (`cli.py:12850-12851`): printed regardless of whether the write
-    /// itself landed, same as Python's unfiltered `for e in
-    /// converged.expired`. `Self::expired`'s own count keeps filtering on
-    /// `recorded` for `in_progress_after` — this field is additive, not a
-    /// replacement.
+    /// task with its own free-text reason. Failed appends stay visible here
+    /// with `append_error` set; callers must not print them as successes.
     pub expired_tasks: Vec<LeaseExpiry>,
     /// Still-AWAITING tasks with no `result.md` on disk — Python's
     /// `awaiting_gone` (`cli.py:12704-12710`), card `20261105-b-421801`
@@ -2269,6 +2292,20 @@ pub struct SweepReport {
     /// spawning `git status --porcelain` twice per lane each pass (card
     /// `20261115-b-1ba758`); it now reads this field instead.
     pub dirty_details: BTreeMap<String, String>,
+    /// Set when this pass had no Herdr listing (`live` was `None`), so
+    /// reconcile, reclaim, supersede and lease expiry were all skipped for
+    /// this project. Lets the summary say the pass was degraded instead of
+    /// printing what reads as a quiet, healthy pass (card
+    /// `20261218-b-79595e`).
+    pub herdr_unavailable: bool,
+    /// Task ids whose reconcile, supersede or lease-expiry append failed
+    /// this pass, sorted. Their prior routing state is preserved, so the
+    /// next pass retries the same convergence leg. Always empty under
+    /// `--dry-run`, which appends nothing.
+    pub append_failed: Vec<String>,
+    /// The first append error's text behind [`Self::append_failed`], for
+    /// the durable retry marker; `None` when nothing failed.
+    pub append_error: Option<String>,
 }
 
 /// One AWAITING task named in [`SweepReport::awaiting_gone`] or
@@ -2451,6 +2488,9 @@ pub fn sweep_project_with_live(
                 awaiting_gone: Vec::new(),
                 awaiting_partial: Vec::new(),
                 dirty_details,
+                herdr_unavailable: true,
+                append_failed: Vec::new(),
+                append_error: None,
             },
             tasks,
         );
@@ -2494,7 +2534,7 @@ pub fn sweep_project_with_live(
         .filter(|(_, task)| is_reconcile_candidate(root, task, &is_working, &mut lane_probe_cache))
         .map(|(i, _)| i)
         .collect();
-    let recorded = stale_indices.len();
+    let mut recorded = stale_indices.len();
 
     // Mirrors Python's `_reconcile_and_reclaim`: `tasklog.reconcile` mutates
     // `found`'s own Task objects in place, so the reclaim pass right below,
@@ -2502,15 +2542,31 @@ pub fn sweep_project_with_live(
     // just recorded as RECORDED rather than waiting a whole extra sweep
     // pass to notice (card `20261106-b-6b0385`) — the same in-place update
     // `auto_supersede` below already performs for its own writes.
+    //
+    // A failed append (card `20261218-b-79595e`) leaves the task unrecorded
+    // for the next pass to retry, is named in `append_failed`, and is not
+    // counted as recorded — so the summary never claims an outcome this
+    // pass did not write.
+    let mut append_failed = Vec::new();
+    let mut append_error = None;
     if !dry_run {
         for i in stale_indices {
             let status = tasks[i].file_status.expect("filtered to Some above");
-            if record_reconciled(root, &tasks[i].task_id, status, tasks[i].pane.as_deref()) {
-                tasks[i].recorded = true;
-                tasks[i].status = Some(status);
-                tasks[i].outcome_state = Some("reconciled".to_string());
+            match record_reconciled(root, &tasks[i].task_id, status, tasks[i].pane.as_deref()) {
+                Ok(true) => {
+                    tasks[i].recorded = true;
+                    tasks[i].status = Some(status);
+                    tasks[i].outcome_state = Some("reconciled".to_string());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    append_failed.push(tasks[i].task_id.clone());
+                    append_error.get_or_insert_with(|| error.to_string());
+                }
             }
         }
+        append_failed.sort();
+        recorded -= append_failed.len();
     }
     // Reuse the first pane listing and one status verdict per distinct
     // lane. A porcelain-clean lane still needs the live occupant guard:
@@ -2605,6 +2661,22 @@ pub fn sweep_project_with_live(
         !dry_run,
         &pane_live_name,
     );
+    for (task_id, error) in superseded
+        .iter()
+        .map(|item| (&item.task_id, &item.append_error))
+        .chain(
+            expiries
+                .iter()
+                .map(|item| (&item.task_id, &item.append_error)),
+        )
+    {
+        if let Some(error) = error {
+            append_failed.push(task_id.clone());
+            append_error.get_or_insert_with(|| error.clone());
+        }
+    }
+    append_failed.sort();
+    append_failed.dedup();
     let expired = if dry_run {
         expiries.len()
     } else {
@@ -2664,7 +2736,7 @@ pub fn sweep_project_with_live(
     } else {
         let superseded_in_progress = superseded
             .iter()
-            .filter(|result| in_progress_ids.contains(&result.task_id))
+            .filter(|result| result.recorded && in_progress_ids.contains(&result.task_id))
             .count();
         in_progress_before - recorded - superseded_in_progress - expired
     };
@@ -2687,6 +2759,9 @@ pub fn sweep_project_with_live(
             awaiting_gone,
             awaiting_partial,
             dirty_details,
+            herdr_unavailable: false,
+            append_failed,
+            append_error,
         },
         tasks,
     )
@@ -2710,6 +2785,117 @@ fn collect_dirty_details(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------
+// Degraded-state signals (card `20261218-b-79595e`): a durable retry marker
+// for a sweep whose routing-log append failed, and a count of damaged
+// routing lines readers skip, so sweep, board and status can label an
+// incomplete view instead of rendering it as healthy.
+// ---------------------------------------------------------------------
+
+/// Directory under the fleet state dir holding one [`RoutingRetryMarker`]
+/// per project whose last sweep could not append owed outcomes.
+pub const ROUTING_RETRY_DIR: &str = "routing-retry";
+
+/// `<state_dir>/routing-retry/<project>.json`.
+pub fn routing_retry_path(state_dir: &Path, project: &str) -> PathBuf {
+    state_dir
+        .join(ROUTING_RETRY_DIR)
+        .join(format!("{project}.json"))
+}
+
+/// The durable retry signal sweep leaves when a routing-log append fails:
+/// which tasks still owe a reconcile, supersede or lease-expiry record,
+/// since when, and why. A failed append preserves the prior routing state:
+/// unrecorded tasks remain reconcile/expiry candidates, and recorded-blocked
+/// tasks remain supersede candidates. Each sweep re-evaluates those gates
+/// without replaying the marker, so task ids suffice for every record kind
+/// and old markers remain valid. The marker keeps that debt visible to
+/// `status` and `board` until a pass appends cleanly and clears it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoutingRetryMarker {
+    /// The project whose routing log refused the append.
+    pub project: String,
+    /// When the first still-unresolved failure was seen (UTC, seconds).
+    pub since: String,
+    /// When the latest failing pass rewrote this marker (UTC, seconds).
+    pub updated_at: String,
+    /// Task ids whose convergence record is still owed, sorted.
+    pub tasks: Vec<String>,
+    /// The latest append error's text, for an operator reading the file.
+    /// Never copied into `status` output (it can carry a path).
+    pub error: String,
+}
+
+/// The project's retry marker, or `None` when there is none or it cannot
+/// be read as one. An unreadable marker reads as absent: it is a signal,
+/// not a record, and the tasks it named are still unrecorded in the log.
+pub fn read_routing_retry(state_dir: &Path, project: &str) -> Option<RoutingRetryMarker> {
+    let bytes = std::fs::read(routing_retry_path(state_dir, project)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Write (or refresh) `project`'s retry marker through the atomic writer,
+/// keeping an existing marker's `since`.
+pub fn write_routing_retry(
+    state_dir: &Path,
+    project: &str,
+    tasks: &[String],
+    error: &str,
+    now: OffsetDateTime,
+) -> std::io::Result<()> {
+    let path = routing_retry_path(state_dir, project);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stamp = format_seconds_utc(now);
+    let since = read_routing_retry(state_dir, project)
+        .map(|marker| marker.since)
+        .unwrap_or_else(|| stamp.clone());
+    let marker = RoutingRetryMarker {
+        project: project.to_string(),
+        since,
+        updated_at: stamp,
+        tasks: tasks.to_vec(),
+        error: error.to_string(),
+    };
+    let mut bytes = serde_json::to_vec(&marker).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    mv_core::atomic::write_atomic(&path, &bytes)
+}
+
+/// Remove `project`'s retry marker after a pass whose appends all landed.
+/// `Ok(true)` when a marker was there and is now gone; `Ok(false)` when
+/// there was none.
+pub fn clear_routing_retry(state_dir: &Path, project: &str) -> std::io::Result<bool> {
+    match std::fs::remove_file(routing_retry_path(state_dir, project)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// How many of `records` fail to parse — the lines every board/status
+/// reader drops with `filter_map(|r| r.parse().ok())`. A legacy line only
+/// fails on invalid UTF-8; a versioned one also on a bad envelope or
+/// checksum. Zero for a healthy log.
+pub fn count_damaged_records(records: &[IndexedRecord]) -> usize {
+    records
+        .iter()
+        .filter(|record| record.parse().is_err())
+        .count()
+}
+
+/// [`count_damaged_records`] over `root`'s whole routing log; `0` when the
+/// log is missing or unreadable (an unreadable log is reported elsewhere).
+pub fn damaged_routing_lines(root: &Path) -> usize {
+    let Ok(log_path) = crate::log::routing_log_path_for_root(root) else {
+        return 0;
+    };
+    index_records(&log_path, Selector::All)
+        .map(|records| count_damaged_records(&records))
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------
@@ -3478,6 +3664,9 @@ pub struct SupersedeResult {
     /// Whether this was actually appended to the routing log, as opposed
     /// to only previewed under a dry run.
     pub recorded: bool,
+    /// The lock or append failure that prevented recording; absent for a
+    /// dry run or an already-present record.
+    pub append_error: Option<String>,
 }
 
 /// `tasks.SUPERSEDED_REDISPATCHED`: a stale record whose lane a later
@@ -3546,11 +3735,10 @@ fn lane_reuse_index(tasks: &[SweepTask]) -> HashMap<String, usize> {
 /// A RECORDED-BLOCKED candidate is corrected via
 /// [`append_supersede_if_absent`] (mandatory evidence, never a rewrite); a
 /// still-AWAITING one has no prior outcome to correct, so it is recorded
-/// for the first time instead, via [`record_stranded_closure`] — the same
-/// unconditional, snapshot-scoped append [`close_stranded`]/
-/// [`expire_awaiting`] already use for their own first-time AWAITING
-/// records (that function's own doc comment: a second call never revisits
-/// the same task because this one already mutated it out of AWAITING).
+/// for the first time through the same idempotent append primitive as
+/// [`record_stranded_closure`], preserving errors for the sweep report.
+/// Failed appends leave the task unchanged and return a determination with
+/// `append_error` set, so the next pass can retry it.
 ///
 /// `apply=false` computes every determination and writes nothing — the
 /// same dry-run shape [`close_stranded`]/[`expire_awaiting`] already
@@ -3608,6 +3796,7 @@ pub fn auto_supersede(
 
         let status = TaskStatus::Done;
         let mut recorded = false;
+        let mut append_error = None;
         if tasks[i].recorded {
             if apply {
                 let Some(supersedes) = tasks[i].outcome_ordinal else {
@@ -3628,17 +3817,20 @@ pub fn auto_supersede(
                     None,
                 ) {
                     Ok(appended) => recorded = appended,
-                    Err(_) => continue,
+                    Err(error) => append_error = Some(error.to_string()),
                 }
             }
         } else if apply {
-            recorded = record_stranded_closure(
+            match try_append_outcome_if_absent(
                 root,
                 &tasks[i].task_id,
                 status,
                 state,
                 tasks[i].pane.as_deref(),
-            );
+            ) {
+                Ok(appended) => recorded = appended,
+                Err(error) => append_error = Some(error.to_string()),
+            }
         }
 
         if recorded {
@@ -3652,6 +3844,7 @@ pub fn auto_supersede(
             state,
             reason,
             recorded,
+            append_error,
         });
     }
     results
@@ -3675,6 +3868,9 @@ pub struct LeaseExpiry {
     /// Whether this was actually recorded `failed` in the routing log, as
     /// opposed to only previewed under a dry run.
     pub recorded: bool,
+    /// The lock or append failure that prevented recording; absent for a
+    /// dry run or an already-present record.
+    pub append_error: Option<String>,
 }
 
 /// `(tip short sha, has_commits_beyond_head)` for `lane_task_id`'s own
@@ -3827,38 +4023,34 @@ pub fn expire_awaiting(
         // failure, even when it does not parse as one of the three
         // terminal tokens (critic-codex-areas.md H2). Re-checked here,
         // together with the append itself, under the project lock when
-        // `apply`: the same reentrant `flock` `append_outcome_if_absent`
-        // (inside `record_stranded_closure` below) re-enters rather than
-        // blocks on, so a status landing in the gap between this check
+        // `apply`: the same reentrant `flock` `try_append_outcome_if_absent`
+        // re-enters rather than blocks on, so a status landing between this check
         // and that append can never race it (critic-codex-areas.md M1).
-        let _lock = apply
-            .then(|| match with_lock_retry(|| ProjectLog::new(root).lock()) {
-                Ok(lock) => Some(lock),
-                Err(error) => {
-                    eprintln!(
-                        "warning: {error}; did not record stranded close for {}",
-                        task.task_id
-                    );
-                    None
-                }
-            })
-            .flatten();
+        let lock = apply.then(|| with_lock_retry(|| ProjectLog::new(root).lock()));
         if has_current_status_file(root, task) {
             continue;
         }
 
-        let recorded = apply
-            && record_stranded_closure(
+        let result = match lock {
+            Some(Ok(_lock)) => try_append_outcome_if_absent(
                 root,
                 &task.task_id,
                 TaskStatus::Failed,
                 &state,
                 task.pane.as_deref(),
-            );
+            ),
+            Some(Err(error)) => Err(error),
+            None => Ok(false),
+        };
+        let (recorded, append_error) = match result {
+            Ok(recorded) => (recorded, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
         expiries.push(LeaseExpiry {
             task_id: task.task_id.clone(),
             state,
             recorded,
+            append_error,
         });
     }
     expiries
@@ -5169,6 +5361,9 @@ mod tests {
                 awaiting_gone: Vec::new(),
                 awaiting_partial: Vec::new(),
                 dirty_details: BTreeMap::new(),
+                herdr_unavailable: false,
+                append_failed: Vec::new(),
+                append_error: None,
             }
         );
         assert_eq!(agents.list_calls, 1);
@@ -5208,6 +5403,9 @@ mod tests {
                 awaiting_gone: Vec::new(),
                 awaiting_partial: Vec::new(),
                 dirty_details: BTreeMap::new(),
+                herdr_unavailable: false,
+                append_failed: Vec::new(),
+                append_error: None,
             }
         );
         assert_eq!(
@@ -5632,6 +5830,9 @@ mod tests {
                 awaiting_gone: Vec::new(),
                 awaiting_partial: Vec::new(),
                 dirty_details: BTreeMap::new(),
+                herdr_unavailable: false,
+                append_failed: Vec::new(),
+                append_error: None,
             }
         );
         assert_eq!(
@@ -5816,6 +6017,9 @@ mod tests {
                 awaiting_gone: Vec::new(),
                 awaiting_partial: Vec::new(),
                 dirty_details: BTreeMap::new(),
+                herdr_unavailable: true,
+                append_failed: Vec::new(),
+                append_error: None,
             }
         );
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
@@ -5824,6 +6028,275 @@ mod tests {
             2,
             "a failed probe must never let reconcile write anything this pass"
         );
+    }
+
+    // -- card 20261218-b-79595e: degraded-state signals -------------------
+
+    fn seed_settled_unrecorded(root: &Path) {
+        write(&root.join(".multiverse/routing.log"), UNRECORDED_LOG);
+        write(
+            &root.join(".multiverse/tasks/20250101-fixer-aaaaaa/status"),
+            "done",
+        );
+        write(
+            &root.join(".multiverse/tasks/20250101-fixer-aaaaaa/result.md"),
+            "# Result\ndone.\n",
+        );
+    }
+
+    #[test]
+    fn a_failed_listing_marks_the_sweep_report_herdr_unavailable() {
+        let root = temp_dir("sweep-degraded-herdr");
+        seed_settled_unrecorded(&root);
+        let mut agents = FakeAgents::new(&[]).fail_next(1);
+        let report = sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+        assert!(report.herdr_unavailable);
+        assert!(report.append_failed.is_empty());
+
+        let mut agents = FakeAgents::new(&[]);
+        let report = sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+        assert!(
+            !report.herdr_unavailable,
+            "a pass with a listing is never degraded"
+        );
+        assert_eq!(report.recorded, 1);
+    }
+
+    #[test]
+    fn an_injected_append_failure_is_named_not_counted_and_retried_next_pass() {
+        let root = temp_dir("sweep-degraded-append");
+        seed_settled_unrecorded(&root);
+        let log_path = root.join(".multiverse/routing.log");
+        let before = std::fs::read_to_string(&log_path).unwrap();
+
+        let report = crate::log::with_append_write_failure(0, || {
+            let mut agents = FakeAgents::new(&[]);
+            sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents)
+        });
+        assert_eq!(
+            report.append_failed,
+            vec!["20250101-fixer-aaaaaa".to_string()]
+        );
+        assert!(report.append_error.is_some());
+        assert_eq!(report.recorded, 0, "a failed append is never counted");
+        assert_eq!(report.in_progress_before, 1);
+        assert_eq!(report.in_progress_after, 1);
+        assert!(!report.herdr_unavailable);
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            before,
+            "the failed append must leave the log as it was"
+        );
+
+        let mut agents = FakeAgents::new(&[]);
+        let report = sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+        assert!(report.append_failed.is_empty());
+        assert!(report.append_error.is_none());
+        assert_eq!(
+            report.recorded, 1,
+            "the next pass records what the failed one owed"
+        );
+        assert_eq!(report.in_progress_after, 0);
+    }
+
+    #[test]
+    fn failed_convergence_appends_preserve_candidates_and_retry_the_correct_record_kind() {
+        let task = "20000101-builder-aaaaaa";
+        let newer = "20000101-builder-bbbbbb";
+        for leg in ["blocked-supersede", "awaiting-supersede", "expiry"] {
+            let root = temp_dir(leg);
+            let branch = format!("multiverse/{task}");
+            let mut log = dispatch_line("2000-01-01T00:00:00Z", task, "builder", &branch);
+            if leg == "blocked-supersede" {
+                log.push_str(&format!(
+                    "2000-01-01T00:01:00Z\tevent=result\ttask={task}\tstatus=blocked\tstate=needs-human\trevisions=0\n"
+                ));
+            }
+            if leg != "expiry" {
+                log.push_str(&dispatch_line(
+                    "2000-01-01T00:02:00Z",
+                    newer,
+                    "builder",
+                    &branch,
+                ));
+                log.push_str(&format!(
+                    "2000-01-01T00:03:00Z\tevent=result\ttask={newer}\tstatus=done\tstate=finished\n"
+                ));
+            }
+            let log_path = root.join(".multiverse/routing.log");
+            write(&log_path, &log);
+            let sweep = |dry_run| {
+                sweep_project(
+                    &root,
+                    dry_run,
+                    60,
+                    &HashMap::new(),
+                    now_utc(),
+                    &mut FakeAgents::new(&[]),
+                )
+            };
+            let preview = crate::log::with_append_write_failure(0, || sweep(true));
+            assert!(preview.append_failed.is_empty(), "{leg}");
+            let report = crate::log::with_append_write_failure(0, || sweep(false));
+            assert_eq!(report.append_failed, vec![task], "{leg}");
+            assert!(report.append_error.is_some(), "{leg}");
+            assert_eq!(std::fs::read_to_string(&log_path).unwrap(), log, "{leg}");
+            assert_eq!(report.expired, 0, "{leg}");
+            assert_eq!(report.in_progress_after, report.in_progress_before, "{leg}");
+            if leg == "expiry" {
+                assert!(!report.expired_tasks[0].recorded);
+                assert!(report.expired_tasks[0].append_error.is_some());
+            } else {
+                assert!(!report.superseded[0].recorded);
+                assert!(report.superseded[0].append_error.is_some());
+                assert!(
+                    report.expired_tasks.is_empty(),
+                    "failed supersedes must not fall through to expiry"
+                );
+            }
+            let recovered = sweep(false);
+            assert!(recovered.append_failed.is_empty(), "{leg}");
+            assert!(recovered.append_error.is_none(), "{leg}");
+            let after = std::fs::read_to_string(&log_path).unwrap();
+            assert_eq!(after.lines().count(), log.lines().count() + 1, "{leg}");
+            let last = after.lines().last().unwrap();
+            if leg == "expiry" {
+                assert_eq!(recovered.expired, 1);
+                assert!(last.contains(&format!("event=result\ttask={task}\tstatus=failed")));
+            } else {
+                assert!(recovered.superseded[0].recorded, "{leg}");
+                let event = if leg == "blocked-supersede" {
+                    "supersede"
+                } else {
+                    "result"
+                };
+                assert!(
+                    last.contains(&format!("event={event}\ttask={task}")),
+                    "{last}"
+                );
+                assert!(last.contains("status=done"), "{last}");
+            }
+            let again = sweep(false);
+            assert!(again.superseded.is_empty(), "{leg}");
+            assert!(again.expired_tasks.is_empty(), "{leg}");
+            assert_eq!(std::fs::read_to_string(&log_path).unwrap(), after, "{leg}");
+        }
+    }
+
+    #[test]
+    fn a_dry_run_never_reports_an_append_failure() {
+        let root = temp_dir("sweep-degraded-dry");
+        seed_settled_unrecorded(&root);
+        let report = crate::log::with_append_write_failure(0, || {
+            let mut agents = FakeAgents::new(&[]);
+            sweep_project(&root, true, 60, &HashMap::new(), now_utc(), &mut agents)
+        });
+        assert!(report.append_failed.is_empty());
+        assert_eq!(report.recorded, 1, "a preview still counts the candidate");
+    }
+
+    #[test]
+    fn reconcile_project_names_the_tasks_a_failed_batch_left_unrecorded() {
+        let root = temp_dir("reconcile-degraded-append");
+        seed_settled_unrecorded(&root);
+        let empty = HashMap::new();
+        let request = || ReconcileRequest {
+            only_task: None,
+            close_panes: false,
+            expire_stale: false,
+            lease_minutes: 60,
+            lease_overrides: &empty,
+            now: now_utc(),
+            require_live: false,
+        };
+        let outcome = crate::log::with_append_write_failure(0, || {
+            reconcile_project(&root, request(), &mut FakeAgents::new(&[]))
+        });
+        let _ = take_reconcile_write_error();
+        assert!(outcome.recorded.is_empty());
+        assert_eq!(
+            outcome.append_failed,
+            vec!["20250101-fixer-aaaaaa".to_string()]
+        );
+
+        let outcome = reconcile_project(&root, request(), &mut FakeAgents::new(&[]));
+        assert!(outcome.append_failed.is_empty());
+        assert_eq!(outcome.recorded, vec!["20250101-fixer-aaaaaa".to_string()]);
+    }
+
+    #[test]
+    fn routing_retry_marker_round_trips_keeps_since_and_clears() {
+        let state = temp_dir("routing-retry-marker");
+        assert_eq!(read_routing_retry(&state, "sandbox"), None);
+        assert!(!clear_routing_retry(&state, "sandbox").unwrap());
+
+        let first = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let later = OffsetDateTime::from_unix_timestamp(1_700_000_600).unwrap();
+        write_routing_retry(
+            &state,
+            "sandbox",
+            &["task-a".to_string()],
+            "disk full",
+            first,
+        )
+        .unwrap();
+        write_routing_retry(
+            &state,
+            "sandbox",
+            &["task-a".to_string(), "task-b".to_string()],
+            "disk still full",
+            later,
+        )
+        .unwrap();
+        let marker = read_routing_retry(&state, "sandbox").unwrap();
+        assert_eq!(marker.project, "sandbox");
+        assert_eq!(
+            marker.since,
+            format_seconds_utc(first),
+            "since survives a rewrite"
+        );
+        assert_eq!(marker.updated_at, format_seconds_utc(later));
+        assert_eq!(marker.tasks, vec!["task-a", "task-b"]);
+        assert_eq!(marker.error, "disk still full");
+        assert!(routing_retry_path(&state, "sandbox").starts_with(state.join(ROUTING_RETRY_DIR)));
+
+        assert!(clear_routing_retry(&state, "sandbox").unwrap());
+        assert_eq!(read_routing_retry(&state, "sandbox"), None);
+        assert!(!routing_retry_path(&state, "sandbox").exists());
+    }
+
+    #[test]
+    fn damaged_routing_lines_counts_only_lines_readers_skip() {
+        let root = temp_dir("damaged-lines");
+        assert_eq!(
+            damaged_routing_lines(&root),
+            0,
+            "a missing log is not damaged"
+        );
+        let good = crate::log::encode_versioned(
+            "2026-01-01T00:00:00Z",
+            1,
+            "update",
+            &[("project", "sandbox")],
+        )
+        .unwrap();
+        let corrupt = good.replace("project=sandbox", "project=sandboz");
+        let mut log = String::from(UNRECORDED_LOG);
+        log.push_str(&format!("{good}\n{corrupt}\n"));
+        write(&root.join(".multiverse/routing.log"), &log);
+        assert_eq!(damaged_routing_lines(&root), 1);
+
+        let mut bytes = log.into_bytes();
+        bytes.extend_from_slice(b"2026-01-01T00:00:00Z\tevent=result\ttask=\xff\n");
+        std::fs::write(root.join(".multiverse/routing.log"), bytes).unwrap();
+        assert_eq!(
+            damaged_routing_lines(&root),
+            2,
+            "invalid UTF-8 is damaged too"
+        );
+
+        write(&root.join(".multiverse/routing.log"), UNRECORDED_LOG);
+        assert_eq!(damaged_routing_lines(&root), 0, "a healthy log counts zero");
     }
 
     // -- finding 4: `expire_awaiting` (lease expiry) ---------------------

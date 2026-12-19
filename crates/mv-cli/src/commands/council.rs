@@ -26,17 +26,9 @@
 //!
 //! `accounts prefer` reorders the council chain through dispatch's shared
 //! helper, preserving each kind's positions. A capped seat's live open-agent
-//! count is read — one `agent list` call
-//! per [`RealEngine::resolve`], folded into [`seat_from_account`] the same
-//! way `commands::dispatch`'s own `seat_from_account` already does, scout2
-//! gap #24 (`council.py:211-276`'s live open-count vs cap, ported without
-//! that sibling's post-start grace-window credit — a council's `plan`/
-//! `convene` is one shot, not dispatch's repeated admission-recheck
-//! cadence, so a seat this lane just started is already visible in the
-//! next `agent list` listing well before a second council could be seated
-//! against it). Counts are keyed by account **name** (Python
-//! `open_agent_counts` / `recheck_seat_caps`), never by a trailing name
-//! segment, and `unknown` is not an open state (`accounts.py:623`).
+//! count uses the shared cap snapshot, including startup grace, just as
+//! dispatch, accounts, check and board do. Counts are keyed by account name
+//! here for council's recheck, and by account short in the shared snapshot.
 //!
 //! Card `20261207-b-25b1e7`: a council seat is limited exactly as a
 //! dispatch's is — `[seats.<seat>] max_lanes` joins the state-file cap and
@@ -439,126 +431,30 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
         .map_err(|e| EngineError::ProjectResolution(e.message().to_string()))
 }
 
-/// Whether a Herdr `agent_status` counts as "open" for a seat cap —
-/// Python's `_OPEN_AGENT_STATES` (`accounts.py:623-624`): only
-/// `working`/`blocked` hold a slot. `unknown` is excluded on purpose
-/// ("not evidence of anything, open or otherwise"), matching
-/// `commands::dispatch`'s own `is_open_agent_status`.
-fn is_open_agent_status(status: &str) -> bool {
-    matches!(status, "working" | "blocked")
-}
-
-/// Every agent `name` Herdr's listing reports, with its raw
-/// `agent_status` — Python's `status_by_name` (`accounts.py:748-752`).
-/// Pane-only history rows look this map up by `task.pane` when
-/// `task.agent` is None (`dispatch::live_status_for_task`).
-fn agent_status_by_name(
-    result: &mv_engine::mv_herdr::envelope::CommandResult,
-) -> HashMap<String, String> {
-    let mut statuses = HashMap::new();
-    let Some(agents) = result
-        .payload
-        .as_ref()
-        .and_then(|p| p["result"]["agents"].as_array())
-    else {
-        return statuses;
-    };
-    for agent in agents {
-        let Some(status) = agent["agent_status"].as_str() else {
-            continue;
-        };
-        if let Some(name) = agent["name"].as_str().filter(|name| !name.is_empty()) {
-            statuses.insert(name.to_string(), status.to_string());
-        }
-        if let Some(pane) = agent["pane_id"].as_str().filter(|pane| !pane.is_empty()) {
-            statuses.insert(pane.to_string(), status.to_string());
-        }
-    }
-    statuses
-}
-
-/// Latest routing-log task per occupancy join key, across every configured
-/// project — Python's `latest` dict (`accounts.py:769-781`). A name is
-/// reissued once its previous occupant is no longer live, so several
-/// records sharing one reissued name collapse to the newest dispatch.
-/// A pane-only row (`task.agent` missing) is keyed by `task.pane`, the
-/// same join [`super::dispatch::live_status_for_task`] uses (card
-/// `20261211-b-9cfbb4`).
+#[cfg(test)]
 fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
-    let mut latest: HashMap<String, mv_state::tasks::SweepTask> = HashMap::new();
-    for project in config.projects.values() {
-        let Some(raw) = project.path.value() else {
-            continue;
-        };
-        let Ok(root) = std::fs::canonicalize(raw) else {
-            continue;
-        };
-        let mut tasks = mv_state::tasks::sweep_tasks(&root);
-        tasks.sort_by_key(|task| task.dispatch_ordinal);
-        for task in tasks {
-            if let Some(key) = super::dispatch::occupancy_join_key(&task) {
-                latest.insert(key.to_string(), task);
-            }
-        }
-    }
-    latest
+    mv_engine::seatstate::latest_cap_tasks(config)
 }
 
-/// Fold one `agent list` reply into open-agent counts, attributed to the
-/// account that actually dispatched each pane — Python's
-/// `open_agent_counts` (`accounts.py:686-708`): "An agent's account is
-/// not read off its own name ... but off the dispatch record that
-/// started it". Keys are **account names**, the same key
-/// [`council::recheck_seat_caps`] looks up (`council.py:508`
-/// `counts.get(councillor.account, 0)`). An agent name not found in any
-/// project's log contributes to no seat's count, rather than guessing
-/// from a trailing name segment. Collision-suffix names
-/// (`{slug}-{role}-{short}-{instance}`) therefore still count against
-/// the recorded account, not against the instance number. A dispatch
-/// whose `account=` is no longer a config key (the seat was renamed)
-/// still counts, recovered from the agent name's trailing short via
-/// [`super::dispatch::resolve_task_account`] — Python's
-/// `account_by_short` (`accounts.py:784-804`). No post-start
-/// grace-window credit (see this file's module doc).
-/// Card `20261115-b-65fe80`: a busy Nexus pane never holds a seat's
-/// open-agent cap hostage here either — see `commands::dispatch`'s own
-/// `live_seat_counts` for the full rationale this mirrors.
-/// Card `20261211-b-9cfbb4`: a pane-only task is joined through
-/// [`super::dispatch::live_status_for_task`] (agent name, else pane) and
-/// attributed from the routing-log `account=`, not from a name suffix.
+#[cfg(test)]
 fn live_seat_counts(
     statuses: &HashMap<String, String>,
     latest: &HashMap<String, mv_state::tasks::SweepTask>,
     config: &Config,
 ) -> HashMap<String, u32> {
-    let mut counts = HashMap::new();
-    for task in latest.values() {
-        let Some(status) = super::dispatch::live_status_for_task(task, statuses) else {
-            continue;
-        };
-        if !is_open_agent_status(status) {
-            continue;
-        }
-        if super::dispatch::is_nexus_role(&task.role) {
-            continue;
-        }
-        let Some(account) = super::dispatch::resolve_task_account(task, config) else {
-            continue;
-        };
-        *counts.entry(account.name.clone()).or_insert(0) += 1;
-    }
-    counts
+    let by_short = mv_engine::seatstate::working_cap_counts(statuses, latest, config);
+    config
+        .accounts
+        .values()
+        .filter_map(|account| {
+            by_short
+                .get(&account.short)
+                .map(|count| (account.name.clone(), *count))
+        })
+        .collect()
 }
 
-/// One live `agent list` call, folded into per-seat open counts keyed by
-/// account name — council's own narrower copy of
-/// `commands::dispatch`'s `live_open_counts` (scout2 gap #24), without
-/// that sibling's post-start grace-window credit (see this file's module
-/// doc for why), and keyed by account **name** rather than short so a
-/// later [`council::recheck_seat_caps`] call can consume the same map
-/// (critic-grok3 row 2 / row 5). `None` when Herdr could not be asked at
-/// all, or answered with an error — the same fail-closed reading
-/// [`seat_from_account`] already gives a capped seat either way.
+/// One listing, folded through the fleet's shared cap snapshot.
 fn live_open_counts(
     config: &Config,
     herdr: &mut impl runner::Herdr,
@@ -569,9 +465,22 @@ fn live_open_counts(
     if !result.ok() {
         return None;
     }
-    let statuses = agent_status_by_name(&result);
-    let latest = latest_tasks_by_agent(config);
-    Some(live_seat_counts(&statuses, &latest, config))
+    let by_short = mv_engine::seatstate::cap_counts_from_payload(
+        config,
+        result.payload.as_ref()?,
+        time::OffsetDateTime::now_utc(),
+    )?;
+    Some(
+        config
+            .accounts
+            .values()
+            .filter_map(|account| {
+                by_short
+                    .get(&account.short)
+                    .map(|count| (account.name.clone(), *count))
+            })
+            .collect(),
+    )
 }
 
 /// One chain entry's config, joined with the live seatstate reads

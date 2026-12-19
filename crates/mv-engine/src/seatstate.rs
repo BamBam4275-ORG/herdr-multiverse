@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use mv_config::load::SeatProvider;
+use mv_config::load::{Account, Config, SeatProvider};
 use mv_config::roles::Role;
 use mv_state::breaker_store::StoreError;
 use mv_state::seatstate_store::{self, SeatEntry};
@@ -93,6 +93,203 @@ pub fn set_prefer(config_dir: &Path, seat: &str, prefer: bool) -> Result<(), Sto
     Ok(())
 }
 
+/// Cap occupancy shared by accounts, dispatch, council, check and board.
+/// Only the newest routed task for each agent (or pane-only key) counts.
+/// Working/blocked workers count; unrecorded workers also count during
+/// their account's startup grace, even before Herdr lists them. Idle/done
+/// workers outside grace, Nexus roles and hand-started panes do not count.
+/// Keys are account shorts; recorded account attribution wins, with a
+/// short-name fallback for renamed accounts. Malformed listings are unknown.
+pub fn cap_counts_from_payload(
+    config: &Config,
+    payload: &serde_json::Value,
+    now: time::OffsetDateTime,
+) -> Option<HashMap<String, u32>> {
+    payload["result"]["agents"].as_array()?;
+    let statuses = agent_status_by_name(payload);
+    let latest = latest_cap_tasks(config);
+    let mut counts = working_cap_counts(&statuses, &latest, config);
+    for (short, count) in startup_cap_counts(config, &statuses, &latest, now) {
+        *counts.entry(short).or_default() += count;
+    }
+    Some(counts)
+}
+
+/// Cap status used by the accounts display and selector refusal text.
+/// A count above the cap does not establish how that state arose.
+pub fn cap_status(open: u32, cap: u32) -> String {
+    if open > cap {
+        format!("{open} counted, cap {cap} (cap is below current count; new dispatch refused)")
+    } else {
+        format!("at cap: {open}/{cap} open agents")
+    }
+}
+
+fn is_open_agent_status(status: &str) -> bool {
+    matches!(status, "working" | "blocked")
+}
+
+fn agent_status_by_name(payload: &serde_json::Value) -> HashMap<String, String> {
+    let mut statuses = HashMap::new();
+    let Some(agents) = payload["result"]["agents"].as_array() else {
+        return statuses;
+    };
+    for agent in agents {
+        let Some(status) = agent["agent_status"].as_str() else {
+            continue;
+        };
+        if let Some(name) = agent["name"].as_str().filter(|name| !name.is_empty()) {
+            statuses.insert(name.to_string(), status.to_string());
+        }
+        // Pane-only history rows look this map up by `task.pane` when
+        // `task.agent` is None (`live_status_for_task`).
+        if let Some(pane) = agent["pane_id"].as_str().filter(|pane| !pane.is_empty()) {
+            statuses.insert(pane.to_string(), status.to_string());
+        }
+    }
+    statuses
+}
+
+/// Newest routing-log task per occupancy key across configured projects.
+pub fn latest_cap_tasks(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
+    let mut latest: HashMap<String, mv_state::tasks::SweepTask> = HashMap::new();
+    for project in config.projects.values() {
+        let Some(raw) = project.path.value() else {
+            continue;
+        };
+        let Ok(root) = std::fs::canonicalize(raw) else {
+            continue;
+        };
+        let mut tasks = mv_state::tasks::sweep_tasks(&root);
+        tasks.sort_by_key(|task| task.dispatch_ordinal);
+        for task in tasks {
+            if let Some(key) = occupancy_join_key(&task) {
+                latest.insert(key.to_string(), task);
+            }
+        }
+    }
+    latest
+}
+
+fn strip_instance_suffix<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
+    if parts.len() > 1
+        && parts
+            .last()
+            .is_some_and(|last| !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
+    {
+        &parts[..parts.len() - 1]
+    } else {
+        parts
+    }
+}
+
+/// Python `accounts.py:784-804`: today's config account for a routing-log
+/// task. Prefer `task.account` when that name still exists; if the seat
+/// was renamed (or the recorded name was removed), recover it from the
+/// agent name's trailing short via `account_by_short`. A name that is not
+/// a configured short, or an agent name too short to parse as
+/// `<slug>-<role>-<seat>`, contributes nothing — the fallback is a lookup,
+/// not a guess from a trailing segment that happens to match.
+pub fn resolve_task_account<'a>(
+    task: &mv_state::tasks::SweepTask,
+    config: &'a Config,
+) -> Option<&'a Account> {
+    if let Some(name) = task.account.as_deref() {
+        if let Some(account) = config.accounts.get(name) {
+            return Some(account);
+        }
+    }
+    let agent = task.agent.as_deref()?;
+    let parts: Vec<&str> = agent.split('-').collect();
+    let parts = strip_instance_suffix(&parts);
+    if parts.len() < 3 {
+        return None;
+    }
+    let short = parts[parts.len() - 1];
+    if short.is_empty() {
+        return None;
+    }
+    config
+        .accounts
+        .values()
+        .find(|account| !account.short.is_empty() && account.short == short)
+}
+
+/// Routed working/blocked workers, excluding startup grace.
+pub fn working_cap_counts(
+    statuses: &HashMap<String, String>,
+    latest: &HashMap<String, mv_state::tasks::SweepTask>,
+    config: &Config,
+) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    for task in latest.values() {
+        let Some(status) = live_status_for_task(task, statuses) else {
+            continue;
+        };
+        if !is_open_agent_status(status) {
+            continue;
+        }
+        if is_nexus_role(&task.role) {
+            continue;
+        }
+        let Some(account) = resolve_task_account(task, config) else {
+            continue;
+        };
+        *counts.entry(account.short.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Additional unrecorded workers protected by startup grace.
+pub fn startup_cap_counts(
+    config: &Config,
+    statuses: &HashMap<String, String>,
+    latest: &HashMap<String, mv_state::tasks::SweepTask>,
+    now: time::OffsetDateTime,
+) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    for task in latest.values() {
+        if task.recorded {
+            continue;
+        }
+        if is_nexus_role(&task.role) {
+            continue;
+        }
+        let Some(account) = resolve_task_account(task, config) else {
+            continue;
+        };
+        let already_open = live_status_for_task(task, statuses).is_some_and(is_open_agent_status);
+        if already_open {
+            continue;
+        }
+        let grace = time::Duration::seconds(account.startup_grace_seconds.unwrap_or(600).into());
+        let started_open = match task.started_at {
+            Some(started_at) => now - started_at <= grace,
+            None => task
+                .dispatched_at
+                .is_some_and(|dispatched_at| now - dispatched_at <= grace),
+        };
+        if started_open {
+            *counts.entry(account.short.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn live_status_for_task<'a>(
+    task: &mv_state::tasks::SweepTask,
+    statuses: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(agent) = task.agent.as_deref().filter(|name| !name.is_empty()) {
+        return statuses.get(agent).map(String::as_str);
+    }
+    task.pane
+        .as_deref()
+        .filter(|pane| !pane.is_empty())
+        .and_then(|pane| statuses.get(pane))
+        .map(String::as_str)
+}
+
 /// Count all open sessions, including idle/done ones. Unknown or malformed
 /// listing data stays unknown rather than becoming a fabricated zero.
 pub fn open_count_from_payload(payload: &serde_json::Value, short: &str) -> Option<u32> {
@@ -156,10 +353,8 @@ fn occupancy_join_key(task: &mv_state::tasks::SweepTask) -> Option<&str> {
 /// dispatch under the same name must never outvote a newer one). A
 /// pane-only Nexus (`task.agent` missing) is keyed by `task.pane` so
 /// [`seat_open_counts_from_payload`] can still exclude it from worker
-/// splits (card `20261211-b-28f68b`). Feeds that split so `check`/
-/// `accounts`/`review_policy`/`seat show` agree with `dispatch`/`council`
-/// about what counts against a seat's own cap (cards `20261115-b-234610`,
-/// `20261115-b-4ded07`).
+/// splits (card `20261211-b-28f68b`). Used by informational pane reports;
+/// worker cap consumers use [`cap_counts_from_payload`].
 pub fn nexus_agent_names(project_roots: &[PathBuf]) -> HashSet<String> {
     let mut latest: HashMap<String, (u64, bool)> = HashMap::new();
     for root in project_roots {
@@ -182,7 +377,8 @@ pub fn nexus_agent_names(project_roots: &[PathBuf]) -> HashSet<String> {
         .collect()
 }
 
-/// A seat's live open count, split into worker vs. Nexus panes.
+/// Informational pane occupancy, including idle/done sessions, split by role.
+/// Cap consumers must use [`cap_counts_from_payload`] instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeatOpenCounts {
     pub workers: u32,
@@ -192,10 +388,9 @@ pub struct SeatOpenCounts {
 /// Role-aware sibling of [`open_count_from_payload`]: same trailing
 /// `-<short>` name match, but a matched name *or pane id* present in
 /// `nexus_agents` ([`nexus_agent_names`]) counts toward `nexus` rather
-/// than `workers` — so a busy Nexus pane never inflates a worker seat's
-/// cap count, including a pane-only Nexus keyed by `pane_id` (card
-/// `20261211-b-28f68b`), and an account's own `nexus_slots` cap can be
-/// read against `nexus` directly (card `20261115-b-234610`).
+/// than `workers`, including a pane-only Nexus keyed by `pane_id`.
+/// These are informational pane counts, including idle/done sessions;
+/// use [`cap_counts_from_payload`] for worker cap occupancy.
 pub fn seat_open_counts_from_payload(
     payload: &serde_json::Value,
     short: &str,
@@ -604,6 +799,70 @@ mod tests {
             ),
             r#"{"auth_env_key": "LOCAL_API_KEY", "base_url": "http://localhost:1234/v1", "cap": 1, "kind": "codex", "model": "model", "open": 0, "provider": "local\"provider", "seat": "local"}"#
         );
+    }
+
+    #[test]
+    fn cap_snapshot_uses_started_grace_then_expires_and_rejects_malformed_listings() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".multiverse")).unwrap();
+        let log = root.path().join(".multiverse/routing.log");
+        std::fs::write(&log, "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-aaaaaa\trole=builder\taccount=seat\tagent=demo-builder-se\n2020-01-01T00:05:00+00:00\tevent=started\ttask=20261218-builder-aaaaaa\tpane=w1:p1\n").unwrap();
+        let config = mv_config::load::load_config_str(&format!(
+            "[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\nstartup_grace_seconds = 60\n[projects.demo]\npath = '{}'\n", root.path().display()
+        ), &root.path().join("config.toml")).unwrap();
+        let payload = serde_json::json!({"result": {"agents": []}});
+        let boundary = time::macros::datetime!(2020-01-01 00:06:00 UTC);
+        let count = |payload: &serde_json::Value, now| {
+            cap_counts_from_payload(&config, payload, now)
+                .map(|map| map.get("se").copied().unwrap_or(0))
+        };
+        assert_eq!(
+            count(&payload, boundary),
+            Some(1),
+            "started timestamp extends dispatch grace"
+        );
+        assert_eq!(
+            count(&payload, boundary + time::Duration::seconds(1)),
+            Some(0)
+        );
+        assert_eq!(count(&serde_json::json!({"result": {}}), boundary), None);
+        let working = serde_json::json!({"result": {"agents": [{"name": "demo-builder-se", "agent_status": "working"}]}});
+        assert_eq!(
+            count(&working, boundary),
+            Some(1),
+            "working plus grace counts once"
+        );
+        // A recorded result ends startup grace, even while its idle pane remains.
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(log).unwrap(),
+            "2020-01-01T00:05:30+00:00\tevent=result\ttask=20261218-builder-aaaaaa\tstatus=done"
+        )
+        .unwrap();
+        assert_eq!(count(&payload, boundary), Some(0));
+    }
+
+    #[test]
+    fn cap_snapshot_uses_only_the_newest_dispatch_for_a_reissued_name() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".multiverse")).unwrap();
+        let config = mv_config::load::load_config_str(&format!(
+            "[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\n[projects.demo]\npath = '{}'\n", root.path().display()
+        ), &root.path().join("config.toml")).unwrap();
+        let payload = serde_json::json!({"result": {"agents": [{"name": "demo-builder-se", "agent_status": "working"}]}});
+        for (older, newer, expected) in [("nexus", "builder", 1), ("builder", "nexus", 0)] {
+            // Reverse task-id order: append order, not id sorting, decides.
+            std::fs::write(root.path().join(".multiverse/routing.log"), format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-bbbbbb\trole={older}\taccount=seat\tagent=demo-builder-se\n2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-aaaaaa\trole={newer}\taccount=seat\tagent=demo-builder-se\n"
+            )).unwrap();
+            let counts = cap_counts_from_payload(
+                &config,
+                &payload,
+                time::macros::datetime!(2020-01-02 00:00:00 UTC),
+            )
+            .unwrap();
+            assert_eq!(counts.get("se").copied().unwrap_or(0), expected);
+        }
     }
 
     #[test]

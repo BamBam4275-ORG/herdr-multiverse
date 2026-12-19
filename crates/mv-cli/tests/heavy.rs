@@ -2,7 +2,7 @@
 //! config, runtime state and a refusing fake Herdr; no live fleet is reachable.
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -231,6 +231,38 @@ fn code(output: &Output, expected: i32) {
 }
 fn local(snapshot: &Value) -> &Value {
     &snapshot["pools"][0]
+}
+
+fn remote_pool(snapshot: &Value) -> &Value {
+    snapshot["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pool| pool["pool"] == "remote")
+        .expect("remote pool")
+}
+
+fn stub_ssh_g(sandbox: &Sandbox, host: &str, port: u16) -> PathBuf {
+    let stub_bin = sandbox.path("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let ssh = stub_bin.join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then\n  printf '%s\\n' \"hostname {host}\" \"port {port}\"\n  exit 0\nfi\necho 'ssh session attempted' >&2\nexit 97\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    stub_bin
+}
+
+fn path_with_stub(stub_bin: &Path) -> String {
+    format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
 }
 
 #[test]
@@ -1224,4 +1256,238 @@ fn unconfigured_working_directory_bypasses_zero_project_caps() {
         .output()
         .unwrap();
     code(&output, 0);
+}
+
+#[test]
+fn local_min_free_holds_without_a_slot_and_times_out_naming_the_floor() {
+    let sandbox = Sandbox::new("[heavy]\nlocal_min_free = '1000T'\n");
+    let mut waiter = sandbox.spawn(&[
+        "heavy",
+        "run",
+        "--wait",
+        "2s",
+        "--label",
+        "disk-wait",
+        "--",
+        "touch",
+        "must-not-exist",
+    ]);
+    sandbox.wait_for_waiters(1);
+    let snapshot = sandbox.status();
+    assert_eq!(local(&snapshot)["held"], 0);
+    assert_eq!(local(&snapshot)["waiting"][0]["label"], "disk-wait");
+    assert_eq!(local(&snapshot)["waiting"][0]["position"], 1);
+    assert_eq!(local(&snapshot)["local_min_free"], 1000u64 << 40);
+    assert!(local(&snapshot)["local_free"].as_u64().is_some());
+    let path = local(&snapshot)["local_free_path"].as_str().unwrap();
+    assert!(!path.is_empty(), "{path}");
+    let text = sandbox.status_text();
+    assert!(text.contains("local_min_free 1000T"), "{text}");
+    assert!(text.contains("free on"), "{text}");
+    let status = waiter.wait();
+    assert_eq!(status.code(), Some(1));
+    let stderr = fs::read_to_string(&waiter.1).unwrap();
+    assert!(
+        stderr.contains("timed out")
+            && stderr.contains("local free space")
+            && stderr.contains("floor 1000T")
+            && stderr.contains("position 1"),
+        "{stderr}"
+    );
+    assert!(!sandbox.path("project/must-not-exist").exists());
+    assert_eq!(local(&sandbox.status())["held"], 0);
+}
+
+#[test]
+fn local_min_free_does_not_affect_remote_runs() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nlocal_min_free = '1000T'\n");
+    code(
+        &sandbox.cli(&[
+            "heavy",
+            "run",
+            "--pool",
+            "remote",
+            "--",
+            "touch",
+            "remote-ok",
+        ]),
+        0,
+    );
+    assert!(sandbox.path("project/remote-ok").exists());
+    let snapshot = sandbox.status();
+    let pools = snapshot["pools"].as_array().unwrap();
+    let local_pool = pools.iter().find(|pool| pool["pool"] == "local").unwrap();
+    let remote_pool = pools.iter().find(|pool| pool["pool"] == "remote").unwrap();
+    assert_eq!(local_pool["local_min_free"], 1000u64 << 40);
+    assert!(remote_pool.get("local_min_free").is_none());
+}
+
+#[test]
+fn malformed_local_min_free_is_a_config_error() {
+    for value in ["'nope'", "20", "true", "'0G'", "''"] {
+        let sandbox = Sandbox::new(&format!("[heavy]\nlocal_min_free = {value}\n"));
+        let output = sandbox.cli(&["heavy", "run", "--", "true"]);
+        code(&output, 3);
+        assert!(!sandbox.path("state").exists());
+    }
+}
+
+#[test]
+fn remote_max_runtime_kills_the_group_releases_the_slot_and_names_the_bound() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_runtime = '1s'\n");
+    let mut holder = sandbox.spawn(&[
+        "heavy", "run", "--pool", "remote", "--label", "slow", "--", "sleep", "30",
+    ]);
+    until(|| remote_pool(&sandbox.status())["held"].as_u64() == Some(1));
+    let mut waiter = sandbox.spawn(&[
+        "heavy", "run", "--pool", "remote", "--label", "next", "--", "touch", "admitted",
+    ]);
+    until(|| {
+        remote_pool(&sandbox.status())["waiting"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    let holder_status = holder.wait();
+    assert_eq!(holder_status.code(), Some(1));
+    let stderr = fs::read_to_string(&holder.1).unwrap();
+    assert!(
+        stderr.contains("remote run exceeded remote_max_runtime 1s after") && stderr.contains("s"),
+        "{stderr}"
+    );
+    assert_eq!(waiter.wait().code(), Some(0));
+    assert!(sandbox.path("project/admitted").exists());
+    assert_eq!(remote_pool(&sandbox.status())["held"], 0);
+}
+
+#[test]
+fn remote_max_runtime_is_ignored_for_local_runs() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_runtime = '1s'\n");
+    let started = Instant::now();
+    code(
+        &sandbox.cli(&["heavy", "run", "--pool", "local", "--", "sleep", "2"]),
+        0,
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "local run was cut short by remote_max_runtime"
+    );
+}
+
+#[test]
+fn heavy_status_shows_remote_holder_age_against_the_bound() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_runtime = '1s'\n");
+    let mut holder = sandbox.spawn(&[
+        "heavy",
+        "run",
+        "--pool",
+        "remote",
+        "--label",
+        "slow",
+        "--",
+        "sh",
+        "-c",
+        "trap '' TERM; sleep 30",
+    ]);
+    until(|| remote_pool(&sandbox.status())["held"].as_u64() == Some(1));
+    let under = sandbox.status();
+    let holder_json = &remote_pool(&under)["holders"][0];
+    assert_eq!(holder_json["remote_max_runtime_s"], 1);
+    assert!(holder_json["over_bound"].as_bool().is_some());
+    let text = sandbox.status_text();
+    assert!(text.contains("/ 1s"), "{text}");
+    until(|| {
+        remote_pool(&sandbox.status())["holders"]
+            .as_array()
+            .and_then(|holders| holders.first())
+            .and_then(|holder| holder["over_bound"].as_bool())
+            == Some(true)
+    });
+    let over_text = sandbox.status_text();
+    assert!(over_text.contains("over bound"), "{over_text}");
+    let holder_status = holder.wait();
+    assert_eq!(holder_status.code(), Some(1));
+}
+
+#[test]
+fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_probe = true\n");
+    let stub = stub_ssh_g(&sandbox, "127.0.0.1", port);
+    let started = Instant::now();
+    let output = sandbox
+        .command(&[
+            "heavy",
+            "run",
+            "--pool",
+            "remote",
+            "--",
+            "touch",
+            "must-not-exist",
+        ])
+        .env("PATH", path_with_stub(&stub))
+        .output()
+        .unwrap();
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "build_host fixture-host unreachable (127.0.0.1:{port}:"
+        )),
+        "{stderr}"
+    );
+    assert!(!sandbox.path("project/must-not-exist").exists());
+    assert!(!sandbox.path("state").exists());
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "probe did not refuse fast: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn remote_probe_admits_a_listening_local_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_probe = true\n");
+    let stub = stub_ssh_g(&sandbox, "127.0.0.1", port);
+    let output = sandbox
+        .command(&[
+            "heavy",
+            "run",
+            "--pool",
+            "remote",
+            "--",
+            "touch",
+            "probed-ok",
+        ])
+        .env("PATH", path_with_stub(&stub))
+        .output()
+        .unwrap();
+    code(&output, 0);
+    assert!(sandbox.path("project/probed-ok").exists());
+    drop(listener);
+}
+
+#[test]
+fn malformed_remote_runtime_and_probe_are_config_errors() {
+    for setting in [
+        "remote_max_runtime = 'nope'",
+        "remote_max_runtime = 60",
+        "remote_max_runtime = true",
+        "remote_max_runtime = '0s'",
+        "remote_probe = 'true'",
+        "remote_probe = 1",
+    ] {
+        let sandbox = Sandbox::new(&format!(
+            "[heavy]\nbuild_host = 'fixture-host'\n{setting}\n"
+        ));
+        let output = sandbox.cli(&["heavy", "run", "--pool", "remote", "--", "true"]);
+        code(&output, 3);
+        assert!(!sandbox.path("state").exists());
+    }
 }

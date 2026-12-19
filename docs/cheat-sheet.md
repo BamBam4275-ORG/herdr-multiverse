@@ -54,6 +54,16 @@ and limits.
 must exist as files. Writer copies remain under
 `.multiverse/inputs/<task-id>/<basename>` and require distinct basenames;
 read-only roles can receive separate paths with the same basename.
+A goal that names task ids of the same project (`YYYYMMDD-<role>-<6hex>`,
+optional `-N`) gets each cited task's `result.md` copied, at actual launch,
+to `.multiverse/tasks/<new-id>/cited/<cited-id>.result.md` (mode 0400,
+gitignored) and listed in a `Cited task results (read-only copies)` brief
+section. Dispatch looks in the main checkout's `.multiverse/tasks/<id>/`
+first, then in each lane worktree's. It copies at most 8 files of up to
+256 KiB each and names truncated, skipped, missing, or refused ids; it
+refuses a `result.md` that resolves outside the project. Backlog card ids
+(`YYYYMMDD-b-<6hex>`) are not citations. `--dry-run` lists the would-be
+copies without writing them; queued and `--into` launches resolve at launch.
 `backlog add` and `backlog ask` sources accept 1–64 ASCII characters,
 starting with a letter or digit, followed by letters, digits, `.`, `_`, `-`
 or `#`. Quote `PROJECT#SEQ` references in shell commands.
@@ -156,8 +166,13 @@ If the rename fails, the command reports the failure and uses the pane id;
 the tick outcome adds ` (rename failed)`. A labelled pane with no listed
 agent is still a valid target, with no rename note; a failed rename is
 addressed by pane id.
-Named Nexus outcomes are unchanged. Activity nudges, grant notices,
-reseeding, and lifecycle prompts use the same lookup.
+When no Nexus is named, sweep also checks for a labelled pane with no
+roster agent before reporting `skipped (no Nexus)`. This last check requires
+a known project workspace and runs at most one `pane list --workspace`
+per project, shared across seat checks, gauge reads, and the tick. Named
+Nexus lookups add no calls. Dry runs preview without renaming or sending.
+Activity nudges, grant notices, reseeding, and lifecycle prompts use the
+same lookup.
 
 ## `check` wording
 
@@ -233,6 +248,7 @@ classified in memory and immediately discarded, never emitted.
 | `seats[].available` | Config `available`, no future `unavailable_until`, and lent. The breaker and cap have their own fields |
 | `fleet.own_queues`, `seats[].max_lanes` / `effective_cap`, `projects[].seat` / `queue` / `max_lanes` / `seat_caps` / `single_vendor_review` / `borrowed_critics` / `seat_lanes` | [Single-seat project](configuration.md#where-to-see-it) placement and lane counts. Own-queue lanes are reported under `fleet.own_queues` and excluded from `fleet.workers` |
 | `projects[].last_cycle_at` | The oldest of the Nexus mail look and the reconcile and backlog stamps, or `null` if any is missing |
+| `projects[].degraded` | Present only when the project's routing history is incomplete, absent otherwise: `unrecorded_outcomes` (outcomes a sweep could not append, still owed; `0` when none), `retry_since` (when that sweep retry began, or `null`), and `damaged_routing_lines` (lines every reader skips; `0` when none). See [Degraded state](#degraded-state) |
 | `blocked[]` | One entry per Herdr-`blocked` agent: `project`, `task` (`null` for a blocked Nexus), `role`, `seat`, `dialog_kind` (`money`, `permission`, `update`, `trust`, `other`), `rule`, `since`, and `age_s`; `null` when Herdr is unreachable |
 
 All timestamps are UTC RFC 3339 ending in `Z`. The feed emits names,
@@ -257,6 +273,29 @@ Who writes `$HERDR_PLUGIN_STATE_DIR/status/status.json`:
   (`producer.trigger = "timer"`, `producer.interval_s = N`)
   with the same environment and never `MULTIVERSE_READ_ONLY`. Without
   `systemd --user` it prints a crontab line, which needs a multiple of 60.
+
+## Degraded state
+
+When part of the fleet's state could not be read or written, sweep, board
+and status say so per project instead of showing an incomplete view as
+healthy. A healthy fleet prints none of these lines, and exit codes do not
+change.
+
+| Condition | `sweep` summary line | `board` header | `status` |
+|---|---|---|---|
+| Herdr `agent list` failed | `degraded: herdr listing unavailable; reconcile skipped` (reconcile, reclaim, supersede and lease expiry all wait for the next pass) | `herdr unavailable — showing recorded state unchanged (...)` | `producer.herdr_ok: false` |
+| A routing-log append failed | `degraded: routing append failed; N outcomes not recorded (<ids>); retry pending`. Those tasks are not counted in `recorded`, and `$HERDR_PLUGIN_STATE_DIR/routing-retry/<project>.json` is written | `<project>: degraded: routing append failed; N outcomes not recorded; next sweep retries` (this board's own reconcile), else `<project>: routing retry pending since <stamp> (N outcomes not recorded)` while the marker exists | `projects[].degraded.unrecorded_outcomes` / `retry_since`; text `degraded: N outcomes not recorded (routing append failed); retry pending since <stamp>` |
+| Damaged routing lines | — | `<project>: N damaged routing lines skipped` | `projects[].degraded.damaged_routing_lines`; text `degraded: N damaged routing lines skipped` |
+
+A failed reconcile, auto-supersede or lease-expiry append preserves the task's
+prior routing state, so the next sweep with a Herdr listing retries the same
+kind of record. Failed supersedes and expiries appear as
+`not recorded: superseded <task>` or `not recorded: expired <task>` under the
+degraded note, without a `superseded:` or `expired:` success fragment. When that
+pass appends cleanly, it deletes the retry marker and prints
+`routing append recovered; retry marker cleared`
+once. A sweep without a listing, or a `--dry-run`, keeps the marker and
+prints `routing retry pending since <stamp> (N outcomes not recorded)`.
 
 ## Board legend
 

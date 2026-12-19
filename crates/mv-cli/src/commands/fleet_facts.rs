@@ -89,11 +89,32 @@ pub(super) fn configured_projects(config: &Config) -> Vec<(&Project, PathBuf)> {
         .collect()
 }
 
-/// Counts all open sessions attributed to `short` by name, including
-/// idle/done ones — the same "ends with `-{short}`, before a numeric
-/// dedup suffix" rule `mv_engine::seatstate::open_count_from_payload`
-/// applies to a `serde_json::Value` payload, re-expressed here over
-/// [`LiveAgent`] so board and status share one copy.
+/// Shared cap snapshot over the board's already-fetched live agents.
+pub(super) fn cap_counts(
+    config: &Config,
+    agents: &[LiveAgent],
+    now: time::OffsetDateTime,
+) -> HashMap<String, u32> {
+    let agents: Vec<_> = agents
+        .iter()
+        .map(|agent| {
+            serde_json::json!({
+                "name": agent.name, "pane_id": agent.pane_id, "agent_status": agent.status,
+            })
+        })
+        .collect();
+    mv_engine::seatstate::cap_counts_from_payload(
+        config,
+        &serde_json::json!({"result": {"agents": agents}}),
+        now,
+    )
+    .expect("constructed a valid agents array")
+}
+
+/// Informational session total for the status feed, never cap admission.
+/// Includes idle/done panes matched by short before a numeric instance suffix,
+/// like `mv_engine::seatstate::open_count_from_payload`. Board cap counts
+/// use [`cap_counts`] instead.
 pub(super) fn seat_open_count(agents: &[LiveAgent], short: &str) -> u32 {
     let suffix = format!("-{short}");
     agents

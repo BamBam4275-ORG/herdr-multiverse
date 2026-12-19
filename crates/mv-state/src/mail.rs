@@ -17,7 +17,7 @@
 //! private, self-contained stand-in for `mv-core` until it lands.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -655,7 +655,8 @@ pub fn create_message(
 
 /// `append_event` (`mail.py:...`): one `<iso>\tevent=<name>\tkey=value..`
 /// line, append-only, capped at [`MAX_EVENT_LINE_BYTES`] so two concurrent
-/// writers' `O_APPEND` writes can't interleave mid-line.
+/// writers' `O_APPEND` writes can't interleave mid-line. `events.lock`
+/// serializes recovery and rollback with other event appends.
 pub fn append_event(
     mail_dir: &Path,
     event: MailEvent,
@@ -674,11 +675,21 @@ pub fn append_event(
         line.push('=');
         line.push_str(value);
     }
-    line.push('\n');
-    if line.len() > MAX_EVENT_LINE_BYTES {
-        return Err(MailError::EventLineTooLarge { actual: line.len() });
+    if line.len() + 1 > MAX_EVENT_LINE_BYTES {
+        return Err(MailError::EventLineTooLarge {
+            actual: line.len() + 1,
+        });
     }
 
+    let lock_path = mail_dir.join("events.lock");
+    // Do not create a missing message directory just to acquire its lock.
+    let _guard = mv_core::lock::acquire_with(
+        &lock_path,
+        "mail-events",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+        || crate::log::private_file(&lock_path, false),
+    )
+    .map_err(lock_err)?;
     let path = mail_dir.join("events");
     let existed = path.exists();
     #[cfg(unix)]
@@ -686,6 +697,7 @@ pub fn append_event(
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .open(&path)?
@@ -693,10 +705,19 @@ pub fn append_event(
     #[cfg(not(unix))]
     let mut file = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)?;
-    file.write_all(line.as_bytes())?;
-    file.sync_all()?;
+    crate::log::append_complete_lines_for(
+        &mut file,
+        &path,
+        &[&line],
+        crate::log::AppendKind::MailEvents,
+    )
+    .map_err(|error| match error {
+        crate::log::LogError::Io(error) => error,
+        error => io::Error::other(error),
+    })?;
     #[cfg(unix)]
     if existed {
         // `.mode(0o600)` above already closes the create-then-chmod race
@@ -1194,6 +1215,106 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, MailError::BodyTooLarge { .. }));
+    }
+
+    #[test]
+    fn append_event_does_not_create_a_missing_message_directory() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(matches!(
+            append_event(&missing, MailEvent::Delivered, &[]),
+            Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn append_event_rolls_back_write_and_sync_failures() {
+        for sync_failure in [false, true] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("events");
+            append_event(dir.path(), MailEvent::Delivered, &[]).unwrap();
+            let before = fs::read(&path).unwrap();
+            let append = || append_event(dir.path(), MailEvent::Acknowledged, &[]);
+            let error = if sync_failure {
+                crate::log::with_append_sync_failure(append)
+            } else {
+                crate::log::with_append_write_failure(0, append)
+            }
+            .unwrap_err();
+            assert!(
+                matches!(error, MailError::Io(ref error)
+                if error.kind() == io::ErrorKind::StorageFull),
+                "{error:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(read_events(dir.path()).len(), 1);
+            append_event(dir.path(), MailEvent::Acknowledged, &[]).unwrap();
+            assert_eq!(read_events(dir.path()).len(), 2);
+        }
+    }
+
+    #[test]
+    fn append_event_recovers_torn_tails_once_into_private_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+        for complete in [b"".as_slice(), b"2026-12-18T00:00:00Z\tevent=delivered\n"] {
+            let _ = crate::log::take_torn_warnings();
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("events");
+            let fragment = b"partial-event-\xff";
+            let mut before = complete.to_vec();
+            before.extend_from_slice(fragment);
+            fs::write(&path, before).unwrap();
+            append_event(dir.path(), MailEvent::Acknowledged, &[]).unwrap();
+            append_event(dir.path(), MailEvent::Delivered, &[]).unwrap();
+            let sidecars: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("events.torn-")
+                })
+                .collect();
+            assert_eq!(sidecars.len(), 1);
+            assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
+            assert_eq!(
+                fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(fs::read(&path).unwrap().starts_with(complete));
+            let events = read_events(dir.path());
+            assert_eq!(events.len(), if complete.is_empty() { 2 } else { 3 });
+            assert_eq!(events[events.len() - 2].name, "acknowledged");
+            let warnings = crate::log::take_torn_warnings();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("mail events"));
+            assert!(warnings[0].contains(&sidecars[0].display().to_string()));
+        }
+    }
+
+    #[test]
+    fn append_event_refuses_when_torn_sidecar_write_fails() {
+        let _ = crate::log::take_torn_warnings();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("events");
+        let before = b"2026-12-18T00:00:00Z\tevent=delivered\npartial-event";
+        fs::write(&path, before).unwrap();
+        let error = crate::log::with_torn_sidecar_write_failure(|| {
+            append_event(dir.path(), MailEvent::Acknowledged, &[])
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unterminated tail"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(crate::log::take_torn_warnings().is_empty());
+        assert!(fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("events.torn-")
+        }));
     }
 
     #[test]

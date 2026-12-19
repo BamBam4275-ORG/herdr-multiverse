@@ -84,7 +84,8 @@ intended fleet-wide schema:
   `multiverse start --dashboard`) to opt into `--watch`. Board colour is off
   by default until the terminal is confirmed — see
   [Board colour](#board-colour).
-- `[heavy]` — slot capacity, default wait, remote build host, and host lock
+- `[heavy]` — slot capacity, default wait, remote build host, host lock,
+  optional remote runtime bound, and optional reachability probe
   for `multiverse heavy run`; see [`[heavy]`: heavy-job slots](#heavy-heavy-job-slots).
 - `[docker]` — Docker context for read-only sweep and host-disk probes; see
   [`[docker]`: read-only Docker probes](#docker-read-only-docker-probes).
@@ -332,13 +333,30 @@ intended fleet-wide schema:
   glob characters, and other shell punctuation are refused. `PATH`, `HOME`,
   `SHELL`, `USER`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
   `ANTIGRAVITY_HOME`, and keys beginning with `MULTIVERSE_`, `HERDR_`,
-  `DYLD_`, or `LD_` are reserved. The worker shell sources the file with
-  `set -a; . '<path>'; set +a` after changing directory and clearing
-  `MULTIVERSE_NEXUS_TOKEN`, before starting the agent. Keep the file private
-  and unchanged while a lane starts. Only its path enters launch commands,
-  previews, and task files; values are never copied into dispatch logs or
-  activity mail. `multiverse check` shows the path and validated key count,
-  or the validation error. This setting applies only to worker dispatches;
+  `DYLD_`, or `LD_` are reserved. At actual launch time, including `--into`
+  and queued launches, dispatch validates the file again and copies exactly
+  the bytes it validated, read once from the checked descriptor, into a fresh
+  per-launch snapshot. The snapshot has mode 0600 and is created with
+  `O_EXCL | O_NOFOLLOW` in `lane-env/`, a 0700 directory under the fleet
+  state dir (`$MULTIVERSE_STATE_DIR`, which the plugin points at
+  `$HERDR_PLUGIN_STATE_DIR`), never in the worktree or `.multiverse/`. The
+  worker shell checks `[ -r '<snapshot>' ]` before sourcing that snapshot,
+  never the live file, with `set -a && . '<snapshot>'`, after changing
+  directory and clearing `MULTIVERSE_NEXUS_TOKEN`. It runs `set +a` and
+  starts the agent only after sourcing succeeds. A missing, unreadable, or
+  unsuccessfully sourced snapshot prevents the agent from starting and
+  reports an error in the pane without printing values. Replacing the live
+  file after validation therefore cannot change what the lane sources. If the
+  snapshot cannot be made safely, for example because `lane-env/` is a
+  symlink or has group or world permissions, dispatch refuses with exit 3. It
+  never falls back to the live path. The snapshot is removed as soon as the
+  agent has started (its shell has already sourced it) or the start attempt
+  fails. A snapshot left by a dispatch process killed before then is swept
+  by the next worker dispatch once it is more than an hour old. Previews,
+  records, status, and task files name only the configured path. A task's
+  `launch.sh` names only the already removed snapshot path. Values are never
+  copied into dispatch logs or activity mail. `multiverse check` shows the
+  path and validated key count, or the validation error. This setting applies only to worker dispatches;
   Nexus, Council, scratch, board, and heavy broker child environments keep
   their existing behavior.
 - Optional `[review_policy]`, `[secrets_scan]`, `[activity.pairs]`, and
@@ -857,6 +875,23 @@ cap, the same way it already does for a seat at its `accounts limit`.
 
 Project lanes are counted from the project's routing log: unrecorded worker
 tasks with no status file yet. A Nexus never takes a lane.
+Account cap counts use the same fleet snapshot in `accounts`, dispatch,
+council, `check`, and board account cards. They count routed workers reported
+`working` or `blocked`, plus unrecorded workers within their account's startup
+grace (600 seconds by default). Only the newest routing-log dispatch for an
+agent name, or pane id when no name was recorded, applies. Attribution uses
+the recorded account, with the agent's short code as a fallback after an
+account rename. Idle/done panes outside startup grace, Nexus panes (including
+pane-only Nexus records), and hand-started panes do not consume the cap.
+The separate Nexus count in `accounts` is informational and labelled as not
+counted. Status feed session totals remain informational pane counts.
+
+If a cap is below the current count, existing panes remain open and new
+dispatch is refused. Accounts and dispatch say `cap is below current count`;
+board cards say `CAP BELOW COUNT`. These observations do not establish whether
+the cap was lowered or how extra panes arose. Board account `seats` counts
+use this cap rule; the fleet SEATS card uses the separate fleet worker limit.
+
 `multiverse accounts limit` writes only `<state dir>/seat-state.json` and
 never edits `config.toml`.
 
@@ -1214,7 +1249,17 @@ environment variables, including `MULTIVERSE_STATE_DIR`,
 before touching any queue. Set it to the same state directory ordinary fleet
 commands use, even when plugin config and state directories are separate. FIFO,
 project held/waiting caps, active grants and `default_wait` use the same heavy
-store as `heavy run`. Queue failure/timeout and spawn/transport failure exit 1;
+store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply with
+the same semantics, messages and exit codes as `heavy run --pool remote`: when
+`remote_probe` is true the broker probes before enqueueing (`ssh -G`, then a 3s
+TCP connect); an unreachable host exits 1 with
+`build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot.
+When `remote_max_runtime` is set, an admitted suite past the bound is sent TERM
+to the process group the broker already starts, then KILL after a 5s grace,
+exits 1 with `remote run exceeded remote_max_runtime <bound>s after <elapsed>s`,
+and releases the slot. `heavy status` shows a suite holder's age against the
+bound. Unset settings leave suite behaviour unchanged.
+Queue failure/timeout and spawn/transport failure exit 1;
 script exits pass through, including `128 + signal`. INT/TERM are forwarded to
 the script's own local process group and the child is reaped before releasing
 the wrapper's slot. An internal error after spawn sends TERM to the local
@@ -1276,8 +1321,11 @@ local_slots = 1                 # 0..=4; 0 disables local heavy runs
 per_project_held = 1            # 0..=4; per project, in each pool
 per_project_waiting = 1         # 0..=4; per project, in each pool
 default_wait = "30m"            # queue wait when --wait is not given
+# local_min_free = "20G"        # hold local admission while cwd's volume is below this
 # build_host = "build-alias"    # SSH alias; enables the remote pool
 # remote_slots = 1              # 0..=4; only used with build_host
+# remote_max_runtime = "2h"     # TERM then KILL an admitted remote run or suite past this; default off
+# remote_probe = true           # refuse remote runs and suites if build_host is unreachable; default false
 # host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
 ```
 
@@ -1291,9 +1339,13 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
 | `default_wait` | duration of whole `s`/`m`/`h`/`d` parts, such as `30m` or `1h30m`; positive, at most `30d` | `30m` | How long `heavy run` queues before giving up when `--wait` is not passed. |
+| `local_min_free` | positive 1024-based size with a `B`/`K`/`M`/`G`/`T` suffix, such as `20G`; `off` disables | unset (off) | Floor of unprivileged free space on the volume of `heavy run`'s working directory. Below the floor a **local** run waits in its FIFO position without taking a slot; remote runs ignore it. |
+| `remote_max_runtime` | same duration grammar as `default_wait`; `off` disables | unset (off) | Wall-clock bound for an **admitted** remote run or registered suite, starting at spawn. When exceeded, the wrapper sends TERM to the process group it started, then KILL after a 5s grace, exits 1, and names the bound and elapsed time. Local runs ignore it. Unset/`off` leaves remote runs unbounded and leaves registered suites in their own process group without a wall-clock bound. |
+| `remote_probe` | boolean | `false` | When true, `heavy run --pool remote` (or `auto` when `build_host` is set) and `heavy suite` check reachability **before enqueueing**. It runs `ssh -G <alias>` locally to print SSH config without connecting, then TCP-connects to the resolved host and port with a 3s timeout. Failure exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot. |
 
 A pool capacity or project cap outside `0`..=`4`, a relative `host_lock`, a
-malformed `build_host` or `default_wait`, or a value of the wrong type is a load-time config error
+malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
+or `remote_probe`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
 keys. With capacity N, the first N eligible waiters in FIFO order hold slots
 concurrently. A waiter whose project has reached its held cap keeps its
@@ -1304,9 +1356,48 @@ queue position while other projects can use available capacity.
 `build_host`; without it the run exits 3 and never falls back to running
 locally. `--pool auto` picks `remote` when `build_host` is set, otherwise
 `local`. A remote run exports `MULTIVERSE_HEAVY_HOST=<build_host>` to the
-wrapped command and never runs `ssh` itself: the command is expected to use
-that alias. A local run removes `MULTIVERSE_HEAVY_HOST` from the child's
-environment. Only the `local` pool takes `host_lock`.
+wrapped command and never opens an SSH session: the command is expected to
+use that alias. When `remote_probe` is true, the wrapper runs `ssh -G
+<alias>` locally (prints config, never connects) and a TCP connect; that is
+the only `ssh` invocation the wrapper makes, and it is not a session. A local
+run removes `MULTIVERSE_HEAVY_HOST` from the child's environment. Only the
+`local` pool takes `host_lock`. Only the `local` pool honours
+`local_min_free`. Only the `remote` pool honours `remote_max_runtime` and
+`remote_probe`.
+
+**Local free space.** When `local_min_free` is set, admission measures
+unprivileged free space (`statvfs` `f_bavail * f_frsize`) on the volume
+that contains the command's working directory. The check runs at the
+moment a waiter would otherwise take a slot, not only at enqueue: a
+run already waiting starts once space returns. Below the floor the
+waiter neither starts nor takes a slot; the wait message names the
+free space, the floor, and the measured path. If `--wait` /
+`default_wait` expires while space is still below the floor, the run
+exits 1 with the usual wait-timeout and that same reason. Unset or
+`off` leaves local admission unchanged.
+
+**Remote runtime bound.** When `remote_max_runtime` is set, an admitted
+remote run is spawned in its own process group. A registered suite always
+owns its process group, bound or not. If the admitted remote job is still
+running when elapsed time since spawn reaches the bound, the wrapper sends
+TERM to that group, waits up to 5 seconds (ending early if the group is gone),
+sends KILL, reaps the child, and exits 1 with
+`remote run exceeded remote_max_runtime <bound>s after <elapsed>s`.
+Queue wait does not count toward the bound. A descendant that daemonizes
+out of the group keeps the slot until it exits and still shows as
+`orphaned`. Unset or `off` leaves remote runs unbounded, including the
+spawn (no new process group for `heavy run`). Registered suites keep their
+own process group when the setting is unset. Local runs ignore the setting.
+
+**Remote probe.** When `remote_probe` is true, a remote run or registered
+suite checks reachability before creating a ticket. `ssh -G <alias>` dumps the
+resolved SSH config without connecting; the wrapper then TCP-connects to
+the printed `hostname` and `port` (port defaults to 22) with a 3-second
+timeout that also covers DNS. If resolve or connect fails, the run or suite
+exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)`, creates
+no queue state, and takes no slot. `ssh -G` is a local config lookup, not
+an SSH session; the wrapped command still owns any session it opens with
+`MULTIVERSE_HEAVY_HOST`. Unset or `false` skips the check.
 
 **Project caps.** Counts apply separately to `local` and `remote`. A project
 holding a local slot can still enqueue a remote run. The working directory
@@ -1354,7 +1445,9 @@ has queued but does not get the slot exits 1, naming its queue position. Usage e
 such as a bad `--wait` value or an invalid `--task` id, exit 2. Once
 admitted, the wrapper passes the child's exit code through, mapping a
 signal death to `128 + n`, and forwards `SIGINT` and `SIGTERM` to the
-child. `heavy run` still joins the FIFO queue under
+child (to the process group when `remote_max_runtime` is set on a remote
+run). An admitted remote run or registered suite that exceeds
+`remote_max_runtime` exits 1 instead of passing the child's status through. `heavy run` still joins the FIFO queue under
 `MULTIVERSE_READ_ONLY=1`; the queue write is allowed, and the wrapped
 command still runs inside the lane's own sandbox.
 
@@ -1363,8 +1456,9 @@ inherits, so the kernel frees it when the job's last process exits. Slot 0
 uses `<state dir>/heavy/<pool>.slot.lock` and `<pool>.holder.json`; slots
 1..N-1 use `<pool>.slot-<k>.lock` and `<pool>.holder-<k>.json`. A descendant
 that daemonizes keeps the slot until it exits. That shows as `orphaned` in
-`heavy status` and in `status --json`'s `fleet.heavy_slots`. There is no
-lease or timeout. The state directory must be on a local filesystem,
+`heavy status` and in `status --json`'s `fleet.heavy_slots`. The store has
+no lease; `remote_max_runtime` is a wrapper-side bound on the process
+group it started. The state directory must be on a local filesystem,
 because `flock` over a network filesystem does not give these guarantees.
 
 Queue access anchors `heavy/` and its subdirectories to open directory
@@ -1387,7 +1481,13 @@ lists each pool's holders, FIFO waiters, and each project's held/waiting
 counts and effective caps. JSON adds a `projects` array to each pool, with
 `project`, `held`, `waiting`, `held_cap`, `waiting_cap`, and `grant` (null
 or the active grant including per-pool extras and `expires_at`). Text also
-shows the grant and expiry. Queue snapshots create no state; expired grant
+shows the grant and expiry. When `local_min_free` is set, the local pool
+also shows the floor and the current free space on the status command's
+working-directory volume (`local_min_free`, `local_free`, and
+`local_free_path` in JSON). When `remote_max_runtime` is set, each remote
+holder (including a registered suite) shows its age against the bound (`<age>s / <bound>s`, and
+`; over bound` when age has reached the bound). JSON adds
+`remote_max_runtime_s` and `over_bound` on those holders. Queue snapshots create no state; expired grant
 cleanup uses the queue mutex and may delete grant files. Inspection still
 works under `MULTIVERSE_READ_ONLY=1` when those paths are accessible. The
 `remote` pool is listed only when `build_host` is set. `--label TEXT` and `--task ID` on
@@ -1396,6 +1496,35 @@ executable plus its first argument when that argument is not a flag, and
 labels are redacted before they are stored. `status --json` reports the
 same queue as `fleet.heavy_slots`, adding `external` for a `host_lock`
 held outside this queue; `build_host` is never emitted.
+
+### Running the heavy_suite integration tests
+
+`crates/mv-cli/tests/heavy_suite.rs` drives the real broker binary, so its
+fixtures must pass the same `heavy suite` path and location checks as a
+production install. A Cargo target tree usually fails those checks: it sits
+in a shared build-dir, inside a project checkout, or under group-writable
+parents. Each affected test then prints
+`heavy-suite integration: skipped (<reason>) <test>` and passes without
+running its body. A test that runs prints `heavy-suite integration: ran
+<test>`. Both lines go to stderr even without `--nocapture`.
+
+The Nexus and CI run the tests from a private fixture root:
+
+```sh
+MV_HEAVY_SUITE_FIXTURE_ROOT=$(mktemp -d ~/hs.XXXX) MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1 cargo test -p mv-cli --test heavy_suite
+```
+
+- `MV_HEAVY_SUITE_FIXTURE_ROOT` must be an absolute, existing directory owned
+  by the user running the tests, with mode `0700`. The fixtures copy the
+  `multiverse` binary and the test binary into it. Its parents must not be
+  group- or world-writable, and it must sit outside the system temp
+  directory (`$TMPDIR`, `/tmp`, `/var/tmp`) and `~/.cargo/shared-build`.
+  `mktemp -d` under your home directory meets these requirements. A root
+  that fails its own owner or mode check fails the test instead of
+  skipping it. Remove the root afterwards.
+- With `MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1`, a fixture that would skip
+  fails instead and names the reason. Without it, tests skip as before, so
+  lanes on shared build hosts stay green.
 
 ## `[docker]`: read-only Docker probes
 
@@ -2025,6 +2154,10 @@ multiverse config migrate [--config PATH] [--dry-run] [--backup]
 
 Ordinary projects keep their routing log directly under
 `<project>/.multiverse/routing.log` alongside its lock and index sidecars.
+A failed append truncates back to the last complete record; a torn tail
+already on disk is moved to `routing.log.torn-<unix-ts>` (mode 0600) so
+later writes can continue, and the index fingerprint is dropped if it
+would point past the new EOF.
 The hub project (`multiverse`, resolved via `mv-config` including its
 pathless default) isolates its mail files in a dedicated subdirectory,
 `<hub>/.multiverse/mail/`, holding `routing.log`, `routing.log.lock`,

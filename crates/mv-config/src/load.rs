@@ -2501,6 +2501,12 @@ pub struct Heavy {
     /// Optional cross-state-directory lock; off by default.
     pub host_lock: Option<PathBuf>,
     pub default_wait: std::time::Duration,
+    /// Optional local-pool free-space floor in bytes. `None` is unset/`off`.
+    pub local_min_free: Option<u64>,
+    /// Optional wall-clock bound for an admitted remote run. `None` is unset/`off`.
+    pub remote_max_runtime: Option<std::time::Duration>,
+    /// When true, probe `build_host` reachability before enqueueing a remote run.
+    pub remote_probe: bool,
     /// Opt-in operator-owned scripts, keyed by registered project name.
     pub suites: BTreeMap<String, PathBuf>,
     /// Fixed fleet queue location for the privileged suite broker.
@@ -2517,6 +2523,9 @@ impl Default for Heavy {
             build_host: None,
             host_lock: None,
             default_wait: std::time::Duration::from_secs(30 * 60),
+            local_min_free: None,
+            remote_max_runtime: None,
+            remote_probe: false,
             suites: BTreeMap::new(),
             suite_state_dir: None,
         }
@@ -2561,6 +2570,54 @@ pub fn heavy_wait_duration(raw: &str) -> Result<std::time::Duration, ConfigError
     Ok(std::time::Duration::from_secs(seconds))
 }
 
+/// Parse a positive `[heavy] local_min_free` size: whole 1024-based
+/// `B`/`K`/`M`/`G`/`T` units, such as `20G`. `"off"` is handled by the caller.
+pub fn heavy_size_bytes(raw: &str) -> Result<u64, ConfigError> {
+    let invalid = || {
+        ConfigError::new(
+            "heavy local_min_free must be a positive size such as 20G, 512M, or 1T (1024-based B/K/M/G/T), or \"off\"",
+        )
+    };
+    let bytes = raw.as_bytes();
+    let (digits, unit) = match bytes.split_last() {
+        Some((unit, digits)) if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
+            (digits, *unit)
+        }
+        _ => return Err(invalid()),
+    };
+    let number = std::str::from_utf8(digits)
+        .ok()
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let shift = match unit {
+        b'B' | b'b' => 0,
+        b'K' | b'k' => 10,
+        b'M' | b'm' => 20,
+        b'G' | b'g' => 30,
+        b'T' | b't' => 40,
+        _ => return Err(invalid()),
+    };
+    let scale = 1u64.checked_shl(shift).ok_or_else(invalid)?;
+    let bytes = number.checked_mul(scale).ok_or_else(invalid)?;
+    if bytes == 0 {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+/// Format a byte count using the same 1024-based units [`heavy_size_bytes`]
+/// accepts, picking the largest unit that divides evenly.
+pub fn format_heavy_size(bytes: u64) -> String {
+    const UNITS: [(u32, char); 5] = [(40, 'T'), (30, 'G'), (20, 'M'), (10, 'K'), (0, 'B')];
+    for (shift, letter) in UNITS {
+        let unit = 1u64 << shift;
+        if bytes >= unit && bytes.is_multiple_of(unit) {
+            return format!("{}{letter}", bytes / unit);
+        }
+    }
+    format!("{bytes}B")
+}
+
 fn parse_heavy(
     root: &Table,
     projects: &BTreeMap<String, Project>,
@@ -2581,6 +2638,9 @@ fn parse_heavy(
             "build_host",
             "host_lock",
             "default_wait",
+            "local_min_free",
+            "remote_max_runtime",
+            "remote_probe",
             "suites",
             "suite_state_dir",
         ],
@@ -2633,6 +2693,17 @@ fn parse_heavy(
         .map(|raw| heavy_wait_duration(&raw))
         .transpose()?
         .unwrap_or_else(|| Heavy::default().default_wait);
+    let local_min_free = match optional_str(table, "heavy", "local_min_free")? {
+        None => None,
+        Some(raw) if raw.eq_ignore_ascii_case("off") => None,
+        Some(raw) => Some(heavy_size_bytes(&raw)?),
+    };
+    let remote_max_runtime = match optional_str(table, "heavy", "remote_max_runtime")? {
+        None => None,
+        Some(raw) if raw.eq_ignore_ascii_case("off") => None,
+        Some(raw) => Some(heavy_wait_duration(&raw)?),
+    };
+    let remote_probe = bool_with_default(table, "heavy", "remote_probe", false)?;
     let mut suites = BTreeMap::new();
     if let Some(value) = table.get("suites") {
         for (name, value) in require_table(value, "heavy.suites")? {
@@ -2664,6 +2735,9 @@ fn parse_heavy(
         build_host,
         host_lock,
         default_wait,
+        local_min_free,
+        remote_max_runtime,
+        remote_probe,
         suites,
         suite_state_dir,
     })
@@ -6067,10 +6141,140 @@ mod heavy_tests {
         assert_eq!(parse("[heavy]\nlocal_slots = 4\n").heavy.local_slots, 4);
         assert_eq!(parse("[heavy]\nremote_slots = 4\n").heavy.remote_slots, 4);
         assert_eq!(parse("[heavy]\nlocal_slots = 2\n").heavy.local_slots, 2);
+        assert_eq!(parse("").heavy.local_min_free, None);
+        assert_eq!(
+            parse("[heavy]\nlocal_min_free = 'off'\n")
+                .heavy
+                .local_min_free,
+            None
+        );
+        assert_eq!(
+            parse("[heavy]\nlocal_min_free = 'OFF'\n")
+                .heavy
+                .local_min_free,
+            None
+        );
+        assert_eq!(
+            parse("[heavy]\nlocal_min_free = '20G'\n")
+                .heavy
+                .local_min_free,
+            Some(20 << 30)
+        );
+        assert_eq!(parse("").heavy.remote_max_runtime, None);
+        assert!(!parse("").heavy.remote_probe);
+        assert_eq!(
+            parse("[heavy]\nremote_max_runtime = 'off'\n")
+                .heavy
+                .remote_max_runtime,
+            None
+        );
+        assert_eq!(
+            parse("[heavy]\nremote_max_runtime = 'OFF'\n")
+                .heavy
+                .remote_max_runtime,
+            None
+        );
+        assert_eq!(
+            parse("[heavy]\nremote_max_runtime = '2h'\n")
+                .heavy
+                .remote_max_runtime,
+            Some(std::time::Duration::from_secs(7200))
+        );
+        assert_eq!(
+            parse("[heavy]\nremote_max_runtime = '1h30m'\n")
+                .heavy
+                .remote_max_runtime,
+            Some(std::time::Duration::from_secs(5400))
+        );
+        assert!(parse("[heavy]\nremote_probe = true\n").heavy.remote_probe);
+        assert!(!parse("[heavy]\nremote_probe = false\n").heavy.remote_probe);
         assert!(parse("[heavy]\nunknown_setting = true\n")
             .warnings
             .iter()
             .any(|w| w.contains("unknown_setting")));
+    }
+
+    #[test]
+    fn heavy_remote_runtime_and_probe_reject_malformed() {
+        for setting in [
+            "remote_max_runtime = '0s'",
+            "remote_max_runtime = '31d'",
+            "remote_max_runtime = 60",
+            "remote_max_runtime = true",
+            "remote_max_runtime = ''",
+            "remote_max_runtime = 'nope'",
+            "remote_probe = 'true'",
+            "remote_probe = 1",
+            "remote_probe = 'off'",
+        ] {
+            let err = load_config_str(&format!("[heavy]\n{setting}\n"), Path::new("config.toml"))
+                .expect_err(setting);
+            let text = err.to_string();
+            assert!(
+                text.contains("remote_max_runtime")
+                    || text.contains("remote_probe")
+                    || text.contains("heavy wait")
+                    || text.contains("boolean")
+                    || text.contains("string"),
+                "{setting}: {text}"
+            );
+        }
+        let off = load_config_str(
+            "[heavy]\nremote_max_runtime = 'off'\nremote_probe = false\n",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(off.heavy.remote_max_runtime, None);
+        assert!(!off.heavy.remote_probe);
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+    }
+
+    #[test]
+    fn heavy_local_min_free_parses_sizes_and_rejects_malformed() {
+        assert_eq!(heavy_size_bytes("1B").unwrap(), 1);
+        assert_eq!(heavy_size_bytes("512M").unwrap(), 512 << 20);
+        assert_eq!(heavy_size_bytes("20g").unwrap(), 20 << 30);
+        assert_eq!(heavy_size_bytes("1T").unwrap(), 1 << 40);
+        assert_eq!(format_heavy_size(20 << 30), "20G");
+        assert_eq!(format_heavy_size(1536), "1536B");
+        for raw in [
+            "",
+            "off",
+            "0G",
+            "0B",
+            "20",
+            "20GiB",
+            "20 G",
+            "-1G",
+            "1.5G",
+            "G",
+            "20X",
+            "18446744073709551615T",
+        ] {
+            assert!(heavy_size_bytes(raw).is_err(), "{raw}");
+        }
+        for setting in [
+            "local_min_free = 'nope'",
+            "local_min_free = 20",
+            "local_min_free = true",
+            "local_min_free = '0G'",
+            "local_min_free = ''",
+        ] {
+            let err = load_config_str(&format!("[heavy]\n{setting}\n"), Path::new("config.toml"))
+                .expect_err(setting);
+            let text = err.to_string();
+            assert!(
+                text.contains("local_min_free") || text.contains("string"),
+                "{setting}: {text}"
+            );
+        }
+        let off = load_config_str(
+            "[heavy]\nlocal_min_free = 'off'\n",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(off.heavy.local_min_free, None);
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
     }
 
     #[test]
@@ -6120,6 +6324,9 @@ mod heavy_tests {
             "host_lock = 'relative'",
             "default_wait = '0s'",
             "default_wait = 60",
+            "remote_max_runtime = '0s'",
+            "remote_max_runtime = 60",
+            "remote_probe = 1",
         ] {
             let err = load_config_str(&format!("[heavy]\n{setting}\n"), Path::new("config.toml"))
                 .expect_err(setting);

@@ -1,6 +1,6 @@
 {
   "id": "sweep-tick-missing-orchestrators",
-  "description": "Sweep reuses its initial roster to skip missing named orchestrators before gauge and tick fleet queries, including with an interactive account and unrelated live specialists. One agent-list call serves both projects; exact output pins summary, host, and tick order. Exercises apply and dry-run paths without a real fleet. Since card 20261208-b-a5d59a (task `20261208-builder-8d5ea4`), `[docker] context` is unset in this scenario's config so Rust reports `docker: not configured ([docker] context unset)` without spawning docker.",
+  "description": "Sweep reports missing orchestrators without inventing one, including with an interactive account and unrelated live specialists. Card 20261218-b-41d927 adds one shared recovery fetch (workspace list, global pane list, agent list) when a named Nexus is missing. Empty workspace/pane replies mean no project-scoped pane query, gauge or heartbeat; both projects still report no Nexus. Apply also retains its final status agent list. Exact output pins summary, host and tick order. Docker context is unset, so no Docker process is spawned.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -36,6 +36,36 @@
             "exit": 0,
             "stdout": "{\"result\": {\"agents\": [{\"name\": \"unrelated-specialist\", \"pane_id\": \"w1:p1\", \"agent_status\": \"working\"}]}}\n"
           }
+        },
+        {
+          "match_argv": [
+            "workspace",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"workspaces\": []}}\n"
+          }
+        },
+        {
+          "match_argv": [
+            "pane",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"panes\": []}}\n"
+          }
+        },
+        {
+          "match_argv": [
+            "agent",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": [{\"name\": \"unrelated-specialist\", \"pane_id\": \"w1:p1\", \"agent_status\": \"working\"}]}}\n"
+          }
         }
       ],
       "env": {
@@ -56,6 +86,36 @@
         "--tick"
       ],
       "transcript": [
+        {
+          "match_argv": [
+            "agent",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": [{\"name\": \"unrelated-specialist\", \"pane_id\": \"w1:p1\", \"agent_status\": \"working\"}]}}\n"
+          }
+        },
+        {
+          "match_argv": [
+            "workspace",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"workspaces\": []}}\n"
+          }
+        },
+        {
+          "match_argv": [
+            "pane",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"panes\": []}}\n"
+          }
+        },
         {
           "match_argv": [
             "agent",

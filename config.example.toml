@@ -797,13 +797,41 @@ scout = ["claude-personal"]
 # example   = ["second-project"]
 # second-project = ["example"]
 
+# ---------------------------------------------------------------------------
+# Heavy-job slots (`multiverse heavy run`)
+# ---------------------------------------------------------------------------
+# Optional; the commented table leaves the effective config unchanged.
+#
+# [heavy]
+# Local pool capacity: 0..=4; default 1 (0 disables local runs).
+# local_slots = 1
+# Remote pool capacity with build_host set: 0..=4; default 1.
+# remote_slots = 1
+# Held slots per project in each pool: 0..=4; default 1.
+# per_project_held = 1
+# Waiting threshold per project in each pool: 0..=4; default 1.
+# per_project_waiting = 1
+# Queue wait: positive whole s/m/h/d parts, at most 30d; default "30m".
+# default_wait = "30m"
+# SSH alias: letters, digits, '.', '_', '-', not starting with '-'; default unset.
+# build_host = "build-alias"
+# Extra local lock: absolute path; default unset (off).
+# host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
+# Fixed fleet state directory: absolute path without '..'; default unset.
+# suite_state_dir = "<<PLACEHOLDER: absolute fleet state directory>>"
+# Free space floor: positive 1024-based size with B/K/M/G/T suffix, or "off"; default unset (off).
+# local_min_free = "off"
+# Remote runtime: positive whole s/m/h/d parts, at most 30d, or "off"; default unset (off).
+# remote_max_runtime = "off"
+# Remote reachability check before enqueueing: boolean; default false.
+# remote_probe = false
+
 # Optional Codex remote-suite broker. Off unless a registered project's name
 # appears here. The script comes from its MAIN checkout, never a lane.
 # The script must isolate hostile lane code remotely without host credentials;
 # registration otherwise defeats the sandbox. See docs/configuration.md.
-# Add suite_state_dir to [heavy] above: an absolute path with no '..', equal
+# Set suite_state_dir in the [heavy] example above: an absolute path with no '..', equal
 # to the fleet state directory ordinary commands use (not the config directory).
-# suite_state_dir = "/absolute/fleet/state"
 # Outside a lane: multiverse heavy suite-rule --install --yes
 # Re-run after every plugin upgrade to replace the generated executable binding.
 # [heavy.suites.example]

@@ -125,7 +125,9 @@ their brief explicitly says so.
 Stack-specific examples of targeted checks:
 
 - Rust: `cargo fmt --all -- --check`, plus clippy and tests for touched
-  crates with `-p <crate>` and `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`.
+  crates with `-p <crate>`, plus
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p <crate> --all-features --no-deps --locked`
+  for each touched crate, all with `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`.
 - Python: `pytest -n 4 <touched-test-files>` with pytest-xdist; never use
   `-n auto`, which previously spawned excessive workers and starved the fleet.
 - Go: `GOMAXPROCS=4 go test -p=2 <touched-packages>`.

@@ -982,9 +982,9 @@ fn availability(
                 return Err(at_capacity(
                     seat,
                     format!(
-                        "at cap: {open}/{cap} open agents \
-                         (`accounts limit {name} <n>` / `accounts limit {name} --off` to change it)"
-                    ),
+                    "{} (`accounts limit {name} <n>` / `accounts limit {name} --off` to change it)",
+                    crate::seatstate::cap_status(open, cap)
+                ),
                 ))
             }
             Some(_) | None => {}

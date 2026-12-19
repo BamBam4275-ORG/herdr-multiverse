@@ -88,10 +88,22 @@ jobs:
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # heavy_suite fixtures must pass the production broker location checks,
+      # which the shared target tree cannot; run them from a private root and
+      # fail rather than skip. See docs/configuration.md.
+      - name: Create private heavy_suite fixture root
+        run: |
+          set -eu
+          root=$(mktemp -d "$HOME/heavy-suite.XXXXXX")
+          echo "MV_HEAVY_SUITE_FIXTURE_ROOT=$root" >> "$GITHUB_ENV"
       - run: cargo test --workspace --all-features --locked --no-fail-fast
+        env:
+          MV_REQUIRE_HEAVY_SUITE_INTEGRATION: "1"
       - name: Clean workspace temp artifacts
         if: always()
-        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+        run: |
+          rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+          if [ -n "${MV_HEAVY_SUITE_FIXTURE_ROOT:-}" ]; then rm -rf -- "$MV_HEAVY_SUITE_FIXTURE_ROOT"; fi
 
   release-build:
     name: release build
@@ -215,6 +227,28 @@ jobs:
       - name: Clean workspace temp artifacts
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  release-tests:
+    name: real macOS releases
+    timeout-minutes: 20
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build, package, and install real releases
+        run: python3 -B scripts/tests/test_release.py
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: |
+          rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+          rm -rf -- scripts/release-test-* scripts/bootstrap-test-*
 
   darwin:
     name: darwin macos crates

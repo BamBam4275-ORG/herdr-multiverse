@@ -849,10 +849,8 @@ impl AccountsSource for LiveConfig {
                 seat_gauges.insert(account.name.clone(), entry);
             }
         }
-        // Card `20261115-b-234610`: a busy Nexus pane must never inflate a
-        // worker seat's open count here, the same exclusion
-        // `commands::dispatch`'s `is_nexus_role` already applies — resolved
-        // once per listing from the routing log, not per account.
+        // Nexus panes are displayed separately as informational occupancy.
+        // Worker caps use the shared routed-task snapshot below.
         let nexus_agents = seatstate::nexus_agent_names(&project_roots(&self.config));
         // Sweep's cap/resume escalation (`breaker::write_evidence`, called
         // from `sweep_nudges.rs`) writes into whichever project it was
@@ -887,12 +885,25 @@ impl AccountsSource for LiveConfig {
             .and_then(|result| result.as_ref().err())
             .copied();
         let live_agent_payload = live_agent_listing.and_then(Result::ok);
+        let cap_counts = live_agent_payload
+            .as_ref()
+            .and_then(|payload| seatstate::cap_counts_from_payload(&self.config, payload, now));
         let live_counts: BTreeMap<&str, Option<seatstate::SeatOpenCounts>> = accounts
             .iter()
             .filter_map(|account| {
                 caps.get(account.name.as_str()).copied().flatten()?;
-                let counts = live_agent_payload.as_ref().and_then(|payload| {
-                    seatstate::seat_open_counts_from_payload(payload, &account.short, &nexus_agents)
+                let counts = cap_counts.as_ref().map(|map| seatstate::SeatOpenCounts {
+                    workers: map.get(&account.short).copied().unwrap_or(0),
+                    nexus: live_agent_payload
+                        .as_ref()
+                        .and_then(|payload| {
+                            seatstate::seat_open_counts_from_payload(
+                                payload,
+                                &account.short,
+                                &nexus_agents,
+                            )
+                        })
+                        .map_or(0, |counts| counts.nexus),
                 });
                 Some((account.name.as_str(), counts))
             })
@@ -965,13 +976,17 @@ impl AccountsSource for LiveConfig {
                         if account.nexus_slots > 0 =>
                     {
                         lines.push(format!(
-                            "{:<18} ⛁ open: workers {workers}/{cap}, nexus {nexus}/{}",
-                            "", account.nexus_slots
+                            "{:<18} ⛁ open: workers {}, nexus {nexus}/{} (not counted)",
+                            "",
+                            cap_count_detail(workers, cap),
+                            account.nexus_slots
                         ));
                     }
-                    Some(seatstate::SeatOpenCounts { workers, .. }) => {
-                        lines.push(format!("{:<18} ⛁ open: {workers}/{cap}", ""))
-                    }
+                    Some(seatstate::SeatOpenCounts { workers, .. }) => lines.push(format!(
+                        "{:<18} ⛁ open: {}",
+                        "",
+                        cap_count_detail(workers, cap)
+                    )),
                     None => lines.push(format!(
                         "{:<18} ⛁ open: unknown (cap: {cap}; {})",
                         "",
@@ -1925,6 +1940,14 @@ fn settings_diff(path: &Path, before: Option<&str>, after: &str) -> Vec<String> 
     lines
 }
 
+fn cap_count_detail(open: u32, cap: u32) -> String {
+    if open > cap {
+        seatstate::cap_status(open, cap)
+    } else {
+        format!("{open}/{cap}")
+    }
+}
+
 /// One seat's STATE column, mirroring `accounts.py`'s `_account_state` in
 /// the same precedence order: a config-level `available = false` is
 /// absolute and checked first, then a still-future `unavailable_until`,
@@ -2037,10 +2060,7 @@ pub(crate) fn account_state_with_gauge(
                 return "open: unknown (Herdr unreachable)".to_owned();
             }
             Some(open) if open >= cap => {
-                // Pinned by conformance (`accounts-open-agent-cap`): the
-                // Python reference prints exactly this, so the fix lever
-                // stays out of the STATE column.
-                return format!("at cap: {open}/{cap} open agents");
+                return seatstate::cap_status(open, cap);
             }
             Some(_) => {}
         }
@@ -5676,6 +5696,25 @@ health_url = "http://192.0.2.1:1234/v1/models"
         assert_eq!(state, "available");
     }
 
+    fn with_routed_agents(
+        mut live: LiveConfig,
+        root: &Path,
+        agents: &[(&str, &str)],
+    ) -> LiveConfig {
+        let config = load::load_config_str(
+            &format!("[projects.fixture]\npath = '{}'\n", root.display()),
+            &root.join("config.toml"),
+        )
+        .unwrap();
+        live.config.projects = config.projects;
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        let log: String = agents.iter().enumerate().map(|(i, (account, agent))| {
+            format!("2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-{i:06x}\trole=builder\taccount={account}\tagent={agent}\n")
+        }).collect();
+        std::fs::write(root.join(".multiverse/routing.log"), log).unwrap();
+        live
+    }
+
     /// Card `20261105-fixer-9d070c`: `LiveConfig::list` resolves a capped
     /// seat's live open count once and threads it into both `account_state`
     /// (the STATE column's own at-cap check) and the adjacent "⛁ open:
@@ -5711,7 +5750,11 @@ health_url = "http://192.0.2.1:1234/v1/models"
         // Two different-vendor seats (`two_seat_live_config`), never each
         // other's "same vendor" sibling — the one capped seat's own live
         // count is resolved exactly once per listing.
-        let live = two_seat_live_config(dir.path());
+        let live = with_routed_agents(
+            two_seat_live_config(dir.path()),
+            dir.path(),
+            &[("scout-1", "mv-fixer-1-sc")],
+        );
         seatstate::set_cap(dir.path(), "scout-1", Some(1)).unwrap();
 
         let lines = live.list().unwrap();
@@ -5789,7 +5832,7 @@ short = "c4"
                    {{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c1\"}},\
                    {{\"pane_id\": \"w1:p2\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c2\"}},\
                    {{\"pane_id\": \"w1:p3\", \"agent_status\": \"working\", \"name\": \"mv-builder-1-c3\"}},\
-                   {{\"pane_id\": \"w1:p4\", \"agent_status\": \"idle\", \"name\": \"mv-scout-2-c3\"}}\
+                   {{\"pane_id\": \"w1:p4\", \"agent_status\": \"blocked\", \"name\": \"mv-scout-2-c3\"}}\
                  ]}}}}'\n",
                 marker.path().display()
             ),
@@ -5799,7 +5842,16 @@ short = "c4"
         let _guard = HerdrEnvGuard::set(&script);
 
         let dir = tempfile::tempdir().unwrap();
-        let live = four_codex_pools_live_config(dir.path());
+        let live = with_routed_agents(
+            four_codex_pools_live_config(dir.path()),
+            dir.path(),
+            &[
+                ("codex-1", "mv-builder-1-c1"),
+                ("codex-2", "mv-builder-1-c2"),
+                ("codex-3", "mv-builder-1-c3"),
+                ("codex-3", "mv-scout-2-c3"),
+            ],
+        );
         seatstate::set_cap(dir.path(), "codex-1", Some(1)).unwrap();
         seatstate::set_cap(dir.path(), "codex-2", Some(2)).unwrap();
         seatstate::set_cap(dir.path(), "codex-3", Some(2)).unwrap();
@@ -6003,7 +6055,11 @@ short = "c4"
             r#"printf '%s' '{"result":{"agents":[{"pane_id":"w1:p1","agent_status":"working","name":"mv-builder-1-ca"}]}}'"#,
         );
         let _guard = HerdrEnvGuard::set(&script);
-        let live = two_codex_pools_live_config(dir.path());
+        let live = with_routed_agents(
+            two_codex_pools_live_config(dir.path()),
+            dir.path(),
+            &[("codex-a", "mv-builder-1-ca")],
+        );
         seatstate::set_cap(dir.path(), "codex-a", Some(2)).unwrap();
 
         let lines = live.list().unwrap();

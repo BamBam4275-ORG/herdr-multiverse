@@ -147,6 +147,16 @@
 //! task past its account's lease is recorded `failed`
 //! ([`mv_state::tasks::expire_awaiting`]) and named in an `expired` summary
 //! fragment only when nonzero.
+//!
+//! Card `20261218-b-79595e`: failing open no longer reads as a quiet pass.
+//! A project swept without a Herdr listing leads its summary fragments with
+//! `degraded: herdr listing unavailable; reconcile skipped`; a reconcile,
+//! supersede or lease-expiry append the routing log refused leads with
+//! `degraded: routing append failed; N outcomes not recorded (<ids>); retry pending`.
+//! Failed writes stay out of the success counts and fragments, and leave
+//! `<state>/routing-retry/<project>.json` (atomic
+//! write) until a later pass with a listing appends cleanly and clears it.
+//! See `degraded_notes`. Exit codes are unchanged.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -156,7 +166,7 @@ use clap::ArgMatches;
 use mv_config::load::{Account, Config, Project};
 use mv_engine::fleet_start::{find_nexus_target, find_orchestrator_agent, FleetState, NexusTarget};
 use mv_engine::mv_herdr::argv as herdr_argv;
-use mv_engine::mv_herdr::envelope::AgentState;
+use mv_engine::mv_herdr::envelope::{AgentState, CommandResult};
 use mv_engine::runner::{
     agent_snapshot, attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason,
     Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing,
@@ -433,6 +443,113 @@ fn dirty_done_notes(
         .collect()
 }
 
+/// `"1 outcome"` / `"2 outcomes"`.
+pub(super) fn outcomes(count: usize) -> String {
+    if count == 1 {
+        "1 outcome".to_string()
+    } else {
+        format!("{count} outcomes")
+    }
+}
+
+/// Card `20261218-b-79595e`: the summary-line notes for a degraded pass,
+/// plus the durable retry marker's lifecycle under `<state>/routing-retry/`.
+///
+/// - No Herdr listing: `degraded: herdr listing unavailable; reconcile
+///   skipped`. A pending marker is kept (nothing was retried) and named.
+/// - A failed reconcile, supersede or expiry append: `degraded: routing
+///   append failed; N outcomes not recorded (<ids>); retry pending`, and the marker is
+///   written through the atomic writer. Prior routing state is preserved,
+///   so the next pass retries the appropriate convergence leg.
+/// - A real pass with a listing and no failed append clears the marker,
+///   saying so once (`routing append recovered; retry marker cleared`).
+///
+/// A dry run never writes or clears the marker; it only names a pending
+/// one. A healthy pass with no marker returns nothing, so its summary line
+/// is byte-identical to before.
+fn degraded_notes(
+    state_dir: &Path,
+    project: &str,
+    report: &mv_state::tasks::SweepReport,
+    dry_run: bool,
+    now: OffsetDateTime,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if report.herdr_unavailable {
+        notes.push("degraded: herdr listing unavailable; reconcile skipped".to_string());
+    }
+    if !report.append_failed.is_empty() {
+        let mut note = format!(
+            "degraded: routing append failed; {} not recorded ({}); retry pending",
+            outcomes(report.append_failed.len()),
+            report.append_failed.join(", "),
+        );
+        if let Err(error) = mv_state::tasks::write_routing_retry(
+            state_dir,
+            project,
+            &report.append_failed,
+            report.append_error.as_deref().unwrap_or("append failed"),
+            now,
+        ) {
+            note.push_str(&format!(" (retry marker not written: {error})"));
+        }
+        notes.push(note);
+        for item in &report.superseded {
+            if item.append_error.is_some() {
+                notes.push(format!("not recorded: superseded {}", item.task_id));
+            }
+        }
+        for item in &report.expired_tasks {
+            if item.append_error.is_some() {
+                notes.push(format!("not recorded: expired {}", item.task_id));
+            }
+        }
+        return notes;
+    }
+    if dry_run || report.herdr_unavailable {
+        if let Some(marker) = mv_state::tasks::read_routing_retry(state_dir, project) {
+            notes.push(format!(
+                "routing retry pending since {} ({} not recorded)",
+                marker.since,
+                outcomes(marker.tasks.len()),
+            ));
+        }
+        return notes;
+    }
+    match mv_state::tasks::clear_routing_retry(state_dir, project) {
+        Ok(true) => notes.push("routing append recovered; retry marker cleared".to_string()),
+        Ok(false) => {}
+        Err(error) => notes.push(format!(
+            "warning: could not clear routing retry marker ({error})"
+        )),
+    }
+    notes
+}
+
+/// Successful convergence records, or determinations previewed by a dry run.
+fn convergence_notes(report: &mv_state::tasks::SweepReport, dry_run: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    let superseded: Vec<String> = report
+        .superseded
+        .iter()
+        .filter(|item| dry_run || item.recorded)
+        .map(|item| format!("{} ({})", item.task_id, item.state))
+        .collect();
+    if !superseded.is_empty() {
+        notes.push(format!("superseded: {}", superseded.join(", ")));
+    }
+    let expired: Vec<String> = report
+        .expired_tasks
+        .iter()
+        .filter(|item| dry_run || item.recorded)
+        .map(|item| format!("{} ({})", item.task_id, item.state))
+        .collect();
+    if !expired.is_empty() {
+        notes.push(format!("expired: {}", expired.join(", ")));
+    }
+    notes
+}
+
 /// The one summary line every project prints, regardless of `--dry-run`,
 /// `--tick`, or halt state — pulled out as a pure function so its exact
 /// shape (pinned by every `sweep-*` conformance scenario) is testable
@@ -490,6 +607,40 @@ fn stale_only_skip(path: &Path, now: OffsetDateTime) -> Option<String> {
         ))
     } else {
         None
+    }
+}
+
+/// Share the last-step pane listing across recovery previews, seats, gauge
+/// reads and the heartbeat. Cache failures too: each known workspace gets at
+/// most one scoped probe per sweep. Agent snapshots and all writes stay fresh.
+struct TickPaneCache<'a, H> {
+    herdr: &'a mut H,
+    panes: HashMap<String, Result<CommandResult, String>>,
+}
+
+impl<H: Herdr> Herdr for TickPaneCache<'_, H> {
+    fn call(
+        &mut self,
+        command: &herdr_argv::HerdrCommand,
+        timeout: StdDuration,
+    ) -> Result<CommandResult, RunnerError> {
+        let workspace = match command.argv.as_slice() {
+            [_, pane, list, flag, workspace]
+                if pane == "pane" && list == "list" && flag == "--workspace" =>
+            {
+                workspace
+            }
+            _ => return self.herdr.call(command, timeout),
+        };
+        self.panes
+            .entry(workspace.clone())
+            .or_insert_with(|| {
+                self.herdr
+                    .call(command, timeout)
+                    .map_err(|error| error.to_string())
+            })
+            .clone()
+            .map_err(RunnerError::Refused)
     }
 }
 
@@ -1278,8 +1429,8 @@ fn close_still_open_unlinked_replies(
     closed
 }
 
-/// Reuse the sweep's initial roster to rule out a missing Nexus before
-/// fetching workspace/pane facts for a tick or gauge. Like Python's
+/// Reuse the sweep's initial roster to recognize a named Nexus before
+/// fetching recovery facts for a tick or gauge. Like Python's
 /// `_orchestrator_agent_of`, a name must match exactly once; accept legacy
 /// `orch` names as well as the current `nexu` names during the cutover.
 fn orchestrator_listed(
@@ -2829,6 +2980,17 @@ fn run_with(
             record_orchestrator_pass(path, now);
         }
         let mut notes = Vec::new();
+        // Card `20261218-b-79595e`: a degraded pass says so first, ahead of
+        // Python's own findings, and leaves (or clears) the durable retry
+        // marker for an append this pass could not make. Silent when the
+        // pass was healthy and no marker was pending.
+        notes.extend(degraded_notes(
+            &state_dir,
+            &project.name,
+            &report,
+            dry_run,
+            now,
+        ));
         // Keep all project findings on the same summary line, in Python's
         // order; host-wide reports and tick outcomes follow separately.
         if !report.awaiting_gone.is_empty() {
@@ -2968,27 +3130,7 @@ fn run_with(
         notes.extend(stall_wake_notes(&nudges, dry_run, halted));
         notes.extend(composer_hold_notes(&nudges, dry_run, halted));
 
-        if !report.superseded.is_empty() {
-            let named: Vec<String> = report
-                .superseded
-                .iter()
-                .map(|s| format!("{} ({})", s.task_id, s.state))
-                .collect();
-            notes.push(format!("superseded: {}", named.join(", ")));
-        }
-
-        // Named per task with its own free-text reason — Python's
-        // `expired: <task> (<reason>)` fragment (`cli.py:12850-12851`),
-        // same upgrade from a bare count [`report.superseded`] already got
-        // (card `20261102-b-0d8b17`).
-        if !report.expired_tasks.is_empty() {
-            let named: Vec<String> = report
-                .expired_tasks
-                .iter()
-                .map(|e| format!("{} ({})", e.task_id, e.state))
-                .collect();
-            notes.push(format!("expired: {}", named.join(", ")));
-        }
+        notes.extend(convergence_notes(&report, dry_run));
 
         // Card `20260929-b-fbd213` (part B): closing a backlog item linked
         // to a task `auto_supersede` just left (or already found) `done`,
@@ -3213,14 +3355,22 @@ fn run_with(
         }
     }
 
-    // The initial roster omits an unnamed Nexus. Preview the shared fallback
-    // before treating a missing name as proof that no Nexus exists.
+    let mut tick_herdr = TickPaneCache {
+        herdr,
+        panes: HashMap::new(),
+    };
+    let herdr = &mut tick_herdr;
+    // A missing name can also mean a labelled pane has no roster agent.
+    // Fetch recovery facts only when a project with a Nexus seat needs them;
+    // the shared lookup scopes its last-step probe to a known workspace.
     let recovery = if tick
         && !halted
         && live.as_deref().is_some_and(|agents| {
-            agents
-                .iter()
-                .any(|agent| agent.name.as_deref().is_none_or(str::is_empty))
+            projects.iter().any(|project| {
+                project_path(project).is_some()
+                    && config.nexus_account(&project.name).is_some()
+                    && !orchestrator_listed(project, &config, agents)
+            })
         }) {
         FleetState::fetch(herdr, true).ok()
     } else {
@@ -3677,6 +3827,145 @@ mod tests {
             (3, "sandbox: in progress 2 -> 2, recorded 0, reclaimed 0; awaiting, pane gone: task-a (2 hr), task-b (1 hr); expired: task-a (lease expired), task-b (lease expired); warning: process-cwd probe unknown"),
         ] {
             assert_eq!(project_summary_line("sandbox", &report, &notes[..count]), expected);
+        }
+    }
+
+    /// Card `20261218-b-79595e`: each degraded condition names itself on
+    /// the summary line, the retry marker is written on a failed append,
+    /// kept while nothing can retry it, and cleared by the next clean pass;
+    /// a healthy pass adds nothing.
+    #[test]
+    fn degraded_notes_name_each_condition_and_drive_the_retry_marker() {
+        use mv_state::tasks::{read_routing_retry, routing_retry_path, SweepReport};
+        let state = tempfile::tempdir().unwrap();
+        let now = mv_core::time::now_utc();
+        let healthy = SweepReport::default();
+        assert!(degraded_notes(state.path(), "sandbox", &healthy, false, now).is_empty());
+        assert!(degraded_notes(state.path(), "sandbox", &healthy, true, now).is_empty());
+        assert!(!routing_retry_path(state.path(), "sandbox").exists());
+
+        let herdr_down = SweepReport {
+            herdr_unavailable: true,
+            ..Default::default()
+        };
+        let notes = degraded_notes(state.path(), "sandbox", &herdr_down, false, now);
+        assert_eq!(
+            notes,
+            vec!["degraded: herdr listing unavailable; reconcile skipped".to_string()]
+        );
+        assert_eq!(
+            project_summary_line("sandbox", &herdr_down, &notes),
+            "sandbox: in progress 0 -> 0, recorded 0, reclaimed 0; \
+             degraded: herdr listing unavailable; reconcile skipped"
+        );
+
+        let failed = SweepReport {
+            in_progress_before: 2,
+            in_progress_after: 2,
+            append_failed: vec!["task-a".to_string(), "task-b".to_string()],
+            append_error: Some("No space left on device (os error 28)".to_string()),
+            ..Default::default()
+        };
+        let notes = degraded_notes(state.path(), "sandbox", &failed, false, now);
+        assert_eq!(
+            project_summary_line("sandbox", &failed, &notes),
+            "sandbox: in progress 2 -> 2, recorded 0, reclaimed 0; \
+             degraded: routing append failed; 2 outcomes not recorded (task-a, task-b); retry pending"
+        );
+        let marker = read_routing_retry(state.path(), "sandbox").expect("retry marker written");
+        assert_eq!(marker.tasks, vec!["task-a", "task-b"]);
+        assert_eq!(marker.error, "No space left on device (os error 28)");
+
+        // Nothing can retry without a listing, and a preview never
+        // touches the marker: both keep it and name it.
+        let since = marker.since.clone();
+        let pending = format!("routing retry pending since {since} (2 outcomes not recorded)");
+        assert_eq!(
+            degraded_notes(state.path(), "sandbox", &herdr_down, false, now),
+            vec![
+                "degraded: herdr listing unavailable; reconcile skipped".to_string(),
+                pending.clone()
+            ]
+        );
+        assert_eq!(
+            degraded_notes(state.path(), "sandbox", &healthy, true, now),
+            vec![pending]
+        );
+        assert!(routing_retry_path(state.path(), "sandbox").exists());
+
+        // The next clean pass with a listing clears it, once.
+        assert_eq!(
+            degraded_notes(state.path(), "sandbox", &healthy, false, now),
+            vec!["routing append recovered; retry marker cleared".to_string()]
+        );
+        assert!(!routing_retry_path(state.path(), "sandbox").exists());
+        assert!(degraded_notes(state.path(), "sandbox", &healthy, false, now).is_empty());
+    }
+
+    #[test]
+    fn failed_convergence_notes_never_claim_success_and_keep_the_retry_marker() {
+        use mv_state::tasks::{LeaseExpiry, SupersedeResult, SweepReport, TaskStatus};
+
+        let state = tempfile::tempdir().unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        for expiry in [false, true] {
+            let mut report = SweepReport {
+                append_failed: vec!["task-a".to_string()],
+                append_error: Some("injected append failure".to_string()),
+                ..Default::default()
+            };
+            if expiry {
+                report.expired_tasks.push(LeaseExpiry {
+                    task_id: "task-a".to_string(),
+                    state: "lease expired".to_string(),
+                    recorded: false,
+                    append_error: report.append_error.clone(),
+                });
+            } else {
+                report.superseded.push(SupersedeResult {
+                    task_id: "task-a".to_string(),
+                    status: TaskStatus::Done,
+                    state: "superseded-merged",
+                    reason: "branch landed".to_string(),
+                    recorded: false,
+                    append_error: report.append_error.clone(),
+                });
+            }
+            let kind = if expiry { "expired" } else { "superseded" };
+            let mut notes = degraded_notes(state.path(), "sandbox", &report, false, now);
+            notes.extend(convergence_notes(&report, false));
+            assert_eq!(notes, vec![
+                "degraded: routing append failed; 1 outcome not recorded (task-a); retry pending".to_string(),
+                format!("not recorded: {kind} task-a"),
+            ]);
+            let marker = mv_state::tasks::read_routing_retry(state.path(), "sandbox").unwrap();
+            assert_eq!(marker.tasks, vec!["task-a"]);
+            assert_eq!(
+                convergence_notes(&report, true).len(),
+                1,
+                "dry-run previews remain visible"
+            );
+            assert!(
+                degraded_notes(state.path(), "sandbox", &SweepReport::default(), true, now)[0]
+                    .starts_with("routing retry pending since")
+            );
+            assert!(mv_state::tasks::routing_retry_path(state.path(), "sandbox").exists());
+
+            report.append_failed.clear();
+            report.append_error = None;
+            if expiry {
+                report.expired_tasks[0].recorded = true;
+                report.expired_tasks[0].append_error = None;
+            } else {
+                report.superseded[0].recorded = true;
+                report.superseded[0].append_error = None;
+            }
+            assert_eq!(
+                degraded_notes(state.path(), "sandbox", &report, false, now),
+                vec!["routing append recovered; retry marker cleared"]
+            );
+            assert!(!mv_state::tasks::routing_retry_path(state.path(), "sandbox").exists());
+            assert!(convergence_notes(&report, false)[0].starts_with(&format!("{kind}: task-a (")));
         }
     }
 
@@ -4397,6 +4686,40 @@ mod tests {
 
     fn sandbox_project_root() -> SandboxDir {
         SandboxDir(std::sync::Arc::new(tempfile::tempdir().unwrap()))
+    }
+
+    #[test]
+    fn tick_pane_cache_does_not_repeat_failed_scoped_probes() {
+        struct Unreachable {
+            calls: usize,
+        }
+        impl Herdr for Unreachable {
+            fn call(
+                &mut self,
+                _command: &HerdrCommand,
+                _timeout: StdDuration,
+            ) -> Result<CommandResult, RunnerError> {
+                self.calls += 1;
+                Err(RunnerError::Refused("unreachable".into()))
+            }
+        }
+        let mut fake = Unreachable { calls: 0 };
+        let mut cache = TickPaneCache {
+            herdr: &mut fake,
+            panes: HashMap::new(),
+        };
+        for workspace in ["w1", "w1", "w2", "w2"] {
+            assert!(cache
+                .call(&herdr_argv::pane_list(Some(workspace)), StdDuration::ZERO)
+                .is_err());
+        }
+        // Roster snapshots must remain fresh even after a scoped probe fails.
+        for _ in 0..2 {
+            assert!(cache
+                .call(&herdr_argv::agent_list(), StdDuration::ZERO)
+                .is_err());
+        }
+        assert_eq!(fake.calls, 4);
     }
 
     #[test]

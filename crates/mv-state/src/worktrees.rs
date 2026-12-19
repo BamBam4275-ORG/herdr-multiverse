@@ -7369,6 +7369,10 @@ pub mod test_support {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/process_inspection.rs"]
+mod process_inspection;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
@@ -14671,6 +14675,15 @@ regex = "unused"
         fs::remove_file(&script).ok();
     }
 
+    #[test]
+    fn merge_refusal_names_each_live_cwd_holder_and_the_reap_verb_skips_when_unavailable() {
+        let mut output = Vec::new();
+        merge_refusal_names_each_live_cwd_holder_and_the_reap_verb_with_probe(|| {
+            process_inspection::skip_if_unavailable_into(false, &mut output)
+        });
+        assert_eq!(output, b"skipping: process inspection unavailable\n");
+    }
+
     /// Card `20261122-b-78bcf9`: a done lane some leftover still uses as
     /// its cwd is refused with that holder's own pid, command and cwd named,
     /// plus the reap verb that ends it — never the bare "live process cwd"
@@ -14678,6 +14691,17 @@ regex = "unused"
     /// `20261124-b-b3678e`); its command is still read from `ps`.
     #[test]
     fn merge_refusal_names_each_live_cwd_holder_and_the_reap_verb() {
+        merge_refusal_names_each_live_cwd_holder_and_the_reap_verb_with_probe(
+            process_inspection::skip_if_unavailable,
+        );
+    }
+
+    fn merge_refusal_names_each_live_cwd_holder_and_the_reap_verb_with_probe(
+        skip: impl FnOnce() -> bool,
+    ) {
+        if skip() {
+            return;
+        }
         let repo = TempRepo::new();
         let store = repo.store();
         let lane = done_lane(&store, "held-task");

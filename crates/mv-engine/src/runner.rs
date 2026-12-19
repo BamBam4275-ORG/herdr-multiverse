@@ -107,10 +107,17 @@ pub trait DispatchStore {
     /// held — see the trait-level doc above for everything this must do
     /// before returning.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
-    /// Validated worker-only environment path. Other launchers leave it unset.
+    /// Worker-only environment path the launch line sources: a private
+    /// snapshot of the bytes [`prepare`](Self::prepare) validated, never the
+    /// live configured path (card `20261218-b-ff0aed`). Other launchers
+    /// leave it unset.
     fn lane_env_file(&self) -> Option<&Path> {
         None
     }
+    /// Remove the [`lane_env_file`](Self::lane_env_file) snapshot. Called
+    /// once per [`start_dispatch_at`], after the agent has started (its pane
+    /// shell has already sourced the line) or the attempt has failed.
+    fn release_lane_env(&mut self) {}
     /// Hub root resolved from this dispatch's already loaded configuration.
     /// Stores without a configured hub grant no additional access. Never load
     /// ambient configuration here; the adapter owns the dispatch's inputs.
@@ -748,13 +755,17 @@ pub fn command_launch_line_with_env(
 }
 
 /// Shell setup shared by command launches and Herdr's agent-start route.
-/// The group keeps both sourcing and the agent conditional on a successful cd.
+/// The group keeps sourcing conditional on a successful cd and refuses the
+/// agent unless the snapshot is readable and sourced successfully.
 pub fn environment_setup_line(cd: &str, clear: &[&str], lane_env_file: Option<&Path>) -> String {
     let mut line = format!("{cd} && {}", argv::clear_auth_script(clear));
     if let Some(path) = lane_env_file {
+        let path = quote(&path.to_string_lossy());
+        // A missing dot operand can exit non-interactive POSIX shells before
+        // an error branch runs. Check readability first for a fixed diagnostic.
         line.push_str(&format!(
-            " && {{ set -a; . {}; set +a; }}",
-            quote(&path.to_string_lossy())
+            " && {{ if [ -r {path} ] && set -a && . {path}; then set +a; \
+             else printf '%s\\n' 'multiverse: cannot source lane environment snapshot' >&2; false; fi; }}"
         ));
     }
     line
@@ -3236,6 +3247,10 @@ pub fn start_dispatch_at(
             workspace: owned_workspace.clone(),
         })
     })();
+    // The agent has started — its pane shell already ran the sourcing line
+    // — or the attempt failed, so the snapshot is no longer needed either
+    // way (card `20261218-b-ff0aed`).
+    store.release_lane_env();
     finalize_dispatch_attempt(
         store,
         herdr,
@@ -4228,6 +4243,8 @@ mod tests {
     struct Store {
         launch: PreparedLaunch,
         lane_env_file: Option<PathBuf>,
+        /// [`DispatchStore::release_lane_env`] calls this store received.
+        lane_env_released: usize,
         hub_root: Result<Option<PathBuf>, String>,
         locks: Arc<AtomicU8>,
         released: usize,
@@ -4260,6 +4277,9 @@ mod tests {
         type Guard = Guard;
         fn lane_env_file(&self) -> Option<&Path> {
             self.lane_env_file.as_deref()
+        }
+        fn release_lane_env(&mut self) {
+            self.lane_env_released += 1;
         }
         fn lock_fleet(&mut self) -> Result<Guard, RunnerError> {
             assert_eq!(self.locks.swap(1, Ordering::SeqCst), 0);
@@ -5608,6 +5628,7 @@ mod tests {
         let store = Store {
             launch,
             lane_env_file: None,
+            lane_env_released: 0,
             hub_root: Ok(None),
             locks: locks.clone(),
             released: 0,
@@ -5761,6 +5782,107 @@ mod tests {
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         assert_eq!(output.stdout, expected);
+    }
+
+    #[test]
+    fn lane_env_launch_requires_a_readable_successfully_sourced_snapshot() {
+        let (_sandbox, store, _fake) = fixture();
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        let path = store.launch.project_root.join("lane's snapshot.env");
+        let marker = store.launch.project_root.join("agent-ran");
+        let agent = format!(
+            "printf '%s' \"$TOKEN\"; : > {}",
+            quote(&marker.to_string_lossy())
+        );
+        let command = command_launch_line_with_env(
+            &store.launch.cwd,
+            "/bin/sh",
+            &["-c".into(), agent.clone()],
+            Some(&path),
+        )
+        .unwrap();
+        let setup = environment_setup_line(
+            &format!("cd {}", quote(&store.launch.cwd.to_string_lossy())),
+            &["MULTIVERSE_NEXUS_TOKEN"],
+            Some(&path),
+        );
+        let agent_start = format!(
+            "{setup} && case $- in *a*) exit 97;; esac && /bin/sh -c {}",
+            quote(&agent)
+        );
+        for shell in ["/bin/sh", "dash"] {
+            for line in [&command, &agent_start] {
+                fs::write(&path, "TOKEN=validated-value\n").unwrap();
+                let output = match std::process::Command::new(shell)
+                    .env_clear()
+                    .args(["-c", line])
+                    .output()
+                {
+                    Err(error)
+                        if shell == "dash" && error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        eprintln!("dash unavailable; /bin/sh is still required");
+                        break;
+                    }
+                    result => result.unwrap(),
+                };
+                assert!(output.status.success(), "{shell}: {output:?}");
+                assert!(output.stderr.is_empty(), "{shell}: {output:?}");
+                assert_eq!(output.stdout, b"validated-value", "{shell}");
+                assert!(marker.exists(), "{shell}: agent did not run");
+                fs::remove_file(&marker).unwrap();
+
+                for failure in ["source error", "missing", "unreadable"] {
+                    match failure {
+                        "missing" => fs::remove_file(&path).unwrap(),
+                        "unreadable" => {
+                            fs::write(&path, "TOKEN=validated-value\n").unwrap();
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                            // Root can still read a mode-000 file.
+                            if File::open(&path).is_ok() {
+                                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                                    .unwrap();
+                                continue;
+                            }
+                        }
+                        _ => fs::write(&path, "TOKEN=validated-value\nfalse\n").unwrap(),
+                    }
+                    let output = std::process::Command::new(shell)
+                        .env_clear()
+                        .args(["-c", line])
+                        .output()
+                        .unwrap();
+                    if path.exists() {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                    assert!(!output.status.success(), "{shell}, {failure}: {output:?}");
+                    assert!(output.stdout.is_empty(), "{shell}, {failure}: {output:?}");
+                    assert!(!marker.exists(), "{shell}, {failure}: agent ran");
+                    assert_eq!(
+                        output.stderr, b"multiverse: cannot source lane environment snapshot\n",
+                        "{shell}, {failure}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_env_absent_keeps_launch_text_byte_identical() {
+        assert_eq!(
+            environment_setup_line("cd '/project'", &["MULTIVERSE_NEXUS_TOKEN"], None),
+            "cd '/project' && unset MULTIVERSE_NEXUS_TOKEN"
+        );
+        assert_eq!(
+            command_launch_line_with_env(
+                Path::new("/project"),
+                "wrapper --flag",
+                &["two words".into()],
+                None,
+            )
+            .unwrap(),
+            "cd '/project' && unset MULTIVERSE_NEXUS_TOKEN && 'wrapper' '--flag' 'two words'"
+        );
     }
 
     #[test]
@@ -7408,7 +7530,34 @@ mod tests {
             format!("{line}\n")
         );
         assert!(!line.contains("private-canary-456"));
-        assert!(line.contains(" && unset MULTIVERSE_NEXUS_TOKEN && { set -a; . "));
+        assert!(line.contains(&format!(
+            " && unset MULTIVERSE_NEXUS_TOKEN && {{ if [ -r {path} ] && set -a && . {path}; then set +a;",
+            path = quote(&path.to_string_lossy())
+        )));
+    }
+
+    /// Card `20261218-b-ff0aed`: the store's snapshot is released exactly
+    /// once per start attempt — after the launch line naming it was written
+    /// and the agent started, and on a failed attempt too.
+    #[test]
+    fn lane_env_snapshot_is_released_once_after_start_and_on_failure() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let path = store.launch.project_root.join("snapshot.env");
+        store.lane_env_file = Some(path.clone());
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.lane_env_released, 1);
+        assert!(fs::read_to_string(task_dir(&task.launch).join("launch.sh"))
+            .unwrap()
+            .contains(&format!(". {};", quote(&path.to_string_lossy()))));
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.lane_env_file = Some(path);
+        store.admission_failed = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.lane_env_released, 1);
     }
 
     /// Card `20261207-b-942d0e`: the pane title names the program after a

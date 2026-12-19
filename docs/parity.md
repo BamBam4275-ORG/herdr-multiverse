@@ -668,6 +668,18 @@ basenames refused. Missing files and directories still fail. `--scope`
 still warns for a reader, and a citation of a nonexistent shared
 `.multiverse/input/<name>` still fails; a pointer does not create that path.
 
+Rust-only (card `20261219-b-888291`): when the goal names task ids of the
+same project, dispatch snapshots each cited task's `result.md` into
+`.multiverse/tasks/<new-id>/cited/<cited-id>.result.md` (mode 0400) and adds
+a `Cited task results (read-only copies)` section after the context section.
+That section lists each copy, plus ids that were not found, truncated past
+256 KiB, skipped past 8 files, or refused because the file resolves outside
+the project or is not a `result.md`. The main checkout is searched before
+lane worktrees. Resolution happens at actual launch, so a queued ticket's
+frozen brief and an `--into` round get it too; `--dry-run` previews the
+copies and the section without writing anything. Frozen Python has no
+equivalent; a brief citing no task id is byte-identical to before.
+
 ### `doctor`
 
 Rust about: Check installation prerequisites (exit 0 pass, 1 fail)
@@ -1035,7 +1047,7 @@ No positionals. Plain `status` with neither `--json` nor `--write` prints a shor
 | `--trigger` | SOURCE {command, event, tick, timer} | Hidden; requires `--write`. Snapshot producer trigger (`producer.trigger`) |
 | `--interval-seconds` | N (≥ 1) | Hidden; requires `--write`. Periodic producer's interval, recorded as `producer.interval_s` |
 
-Emits one line of schema v1 JSON (`schema_version: 1`, `kind: "multiverse.status"`, `generated_at`, `producer`, `fleet` including `fleet.grants`, `fleet.heavy_slots`, and `fleet.own_queues`, `seats`, `projects`, and `blocked[]`) from typed structs (`crates/mv-cli/src/commands/status.rs`; schema in [`docs/proposals/status-feed.md`](proposals/status-feed.md)). `--write` atomically writes the same line to `<state>/status/status.json`; `--json --write` writes and prints identical bytes. Never reconciles, stamps `orchestrator-pass`, spawns `grok`, or touches the Claude token cache. `--json` alone never runs usage providers; `--write` first refreshes configured `[accounts.<name>.usage]` providers and is refused with exit 1 under `MULTIVERSE_READ_ONLY=1`. `blocked[]` makes one visible pane read per Herdr-`blocked` agent, classified in memory and never emitted. When Herdr is unreachable (`producer.herdr_ok: false`), every Herdr-derived field (including `blocked`) is `null`, never `0` or `[]`; `fleet.grants` and `fleet.heavy_slots` stay populated from disk.
+Emits one line of schema v1 JSON (`schema_version: 1`, `kind: "multiverse.status"`, `generated_at`, `producer`, `fleet` including `fleet.grants`, `fleet.heavy_slots`, and `fleet.own_queues`, `seats`, `projects`, and `blocked[]`) from typed structs (`crates/mv-cli/src/commands/status.rs`; schema in [`docs/proposals/status-feed.md`](proposals/status-feed.md)). `--write` atomically writes the same line to `<state>/status/status.json`; `--json --write` writes and prints identical bytes. Never reconciles, stamps `orchestrator-pass`, spawns `grok`, or touches the Claude token cache. `--json` alone never runs usage providers; `--write` first refreshes configured `[accounts.<name>.usage]` providers and is refused with exit 1 under `MULTIVERSE_READ_ONLY=1`. `blocked[]` makes one visible pane read per Herdr-`blocked` agent, classified in memory and never emitted. When Herdr is unreachable (`producer.herdr_ok: false`), every Herdr-derived field (including `blocked`) is `null`, never `0` or `[]`; `fleet.grants` and `fleet.heavy_slots` stay populated from disk. `projects[].degraded` (`unrecorded_outcomes`, `retry_since`, `damaged_routing_lines`) is added only for a project whose routing history is incomplete — a pending sweep retry marker or damaged routing lines — and is absent otherwise; plain `status` prints a matching `degraded:` line (see [Degraded state](cheat-sheet.md#degraded-state)).
 
 ### `stop`
 
@@ -1357,4 +1369,4 @@ fails during cleanup; a killed process cannot execute rollback.
 
 ## Registered heavy suites
 
-Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It runs the configured project’s main-checkout script through the remote queue. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.
+Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It runs the configured project’s main-checkout script through the remote queue. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite` honours `[heavy] remote_probe` and `remote_max_runtime` with the same semantics, messages and exit codes as `heavy run --pool remote`. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.

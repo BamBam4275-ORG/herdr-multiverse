@@ -586,6 +586,31 @@ pub fn rebuild(log_path: &Path) -> io::Result<Vec<IndexEntry>> {
     Ok(entries)
 }
 
+/// Drop the fingerprint when it records a boundary past the log's current
+/// EOF so readers take the existing rebuild/fallback path instead of
+/// trusting a cache that points past the file. No-op when the sidecar is
+/// missing, unreadable, or still inside the file.
+pub(crate) fn invalidate_if_past_eof(log_path: &Path) -> io::Result<()> {
+    let meta = match fs::metadata(log_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let fp_path = fingerprint_path(log_path);
+    let fingerprint: Fingerprint = match fs::read(&fp_path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(fingerprint) => fingerprint,
+            Err(_) => return Ok(()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if fingerprint.boundary > meta.len() {
+        fs::remove_file(&fp_path)?;
+    }
+    Ok(())
+}
+
 /// Update after a durable append, under the same project lock. A missing index,
 /// wrong boundary, rotation, truncation, or changed metadata rebuilds the cache.
 pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
@@ -889,6 +914,31 @@ mod tests {
         append(log.path(), full_len).unwrap();
         let expected = scan(&fs::read(log.path()).unwrap());
         assert_eq!(read_index(log.path()).unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn invalidate_if_past_eof_drops_a_fingerprint_past_the_log() {
+        let project = TempProject::new();
+        let log = project.log();
+        let guard = log.lock().unwrap();
+        guard
+            .append_versioned(WHEN, "update", &[("task", "t0")])
+            .unwrap();
+        guard
+            .append_versioned(WHEN, "update", &[("task", "t1")])
+            .unwrap();
+        drop(guard);
+        let full = fs::read(log.path()).unwrap();
+        let first_end = full.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+        fs::write(log.path(), &full[..first_end]).unwrap();
+        assert!(high_water_seq(log.path()).unwrap().is_none());
+        invalidate_if_past_eof(log.path()).unwrap();
+        assert!(!fingerprint_path(log.path()).exists());
+        assert!(high_water_seq(log.path()).unwrap().is_none());
+        let entries = rebuild(log.path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].length, first_end as u64);
+        assert!(high_water_seq(log.path()).unwrap().is_some());
     }
 
     #[test]

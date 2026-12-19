@@ -1533,7 +1533,7 @@ def load_tests(loader, tests, _pattern):
     )
     reason = (
         "needs a real macOS cargo/rustup toolchain and network access; "
-        "run scripts/tests/test_release.py directly"
+        "covered by CI's real macOS releases job; run scripts/tests/test_release.py directly"
     )
     for name in build_dependent:
         setattr(

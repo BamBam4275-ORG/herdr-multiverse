@@ -3,10 +3,12 @@
 //! A slot is held only while a live process holds an exclusive `flock` on
 //! the pool's slot file, and that descriptor is meant to be *inherited* by
 //! the wrapped child ([`SlotGuard::inheritable_fd`]), so the kernel frees the
-//! slot when the last process of the job exits. There is no lease, TTL, pid
-//! probe, or sweep: a killed holder's slot is released by the kernel, and a
-//! descendant that outlives its wrapper keeps the slot held until it exits
-//! (shown as [`PoolSnapshot::orphaned`]).
+//! slot when the last process of the job exits. There is no store-side lease,
+//! TTL, pid probe, or sweep: a killed holder's slot is released by the kernel,
+//! and a descendant that outlives its wrapper keeps the slot held until it
+//! exits (shown as [`PoolSnapshot::orphaned`]). An optional
+//! `[heavy] remote_max_runtime` is a wrapper-side bound: the CLI signals the
+//! process group it started, then releases the slot when that group exits.
 //!
 //! Layout (the directory is created `0700`, every file `0600`):
 //!
@@ -49,15 +51,17 @@ use std::fs::File;
 #[cfg(test)]
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(test)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mv_config::roles::Role;
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{flock, statvfs, FlockOperation};
 use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -455,6 +459,212 @@ fn enqueue_with_caps(
     })
 }
 
+/// Unprivileged free space on the volume that contains `path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreeSpace {
+    /// Path passed to the probe (the command's working directory).
+    pub path: PathBuf,
+    /// `f_bavail * f_frsize` from `statvfs`.
+    pub available: u64,
+}
+
+/// Local-pool free-space floor checked at the moment a waiter would be admitted.
+pub struct LocalDiskGate<'a, P> {
+    pub floor: u64,
+    pub path: &'a Path,
+    pub probe: P,
+}
+
+/// Why [`Ticket::try_admit_with`] did not take a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitReason {
+    /// FIFO, capacity, or a project held-cap; retry later.
+    Queue,
+    /// Local free space is below `[heavy] local_min_free`.
+    Disk {
+        available: u64,
+        floor: u64,
+        path: PathBuf,
+    },
+}
+
+/// One poll of [`Ticket::try_admit_with`].
+#[derive(Debug)]
+pub enum AdmitAttempt {
+    Admitted(SlotGuard),
+    Waiting(WaitReason),
+}
+
+/// `statvfs` free space available to unprivileged users on `path`'s volume.
+pub fn free_space(path: &Path) -> io::Result<FreeSpace> {
+    let stat = statvfs(path)?;
+    if stat.f_frsize == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "statvfs fragment size is 0",
+        ));
+    }
+    Ok(FreeSpace {
+        path: path.to_path_buf(),
+        available: stat.f_bavail.saturating_mul(stat.f_frsize),
+    })
+}
+
+/// TCP connect timeout used when `[heavy] remote_probe` is true.
+pub const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Host and port resolved from `ssh -G` (config dump; never a session).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBuildHost {
+    pub hostname: String,
+    pub port: u16,
+}
+
+/// Reachability failure before a remote run is enqueued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeError {
+    pub alias: String,
+    pub host: String,
+    pub port: u16,
+    pub error: String,
+}
+
+impl ProbeError {
+    /// `build_host <alias> unreachable (<host>:<port>: <error>)`.
+    pub fn message(&self) -> String {
+        format!(
+            "build_host {} unreachable ({}:{}: {})",
+            self.alias, self.host, self.port, self.error
+        )
+    }
+}
+
+/// Age of a remote holder against `[heavy] remote_max_runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteHolderAge {
+    pub age: Duration,
+    pub bound: Duration,
+    pub over_bound: bool,
+}
+
+/// Elapsed time of an admitted remote run using the caller's clock.
+pub fn remote_runtime_elapsed(started: Instant, now: Instant) -> Duration {
+    now.saturating_duration_since(started)
+}
+
+/// Whether `now` is at or past `started + bound`. Tests inject both instants.
+pub fn remote_runtime_exceeded(started: Instant, now: Instant, bound: Duration) -> bool {
+    remote_runtime_elapsed(started, now) >= bound
+}
+
+/// Compare a holder's age (from the caller's clock) with the configured bound.
+pub fn remote_holder_age(age: Duration, bound: Duration) -> RemoteHolderAge {
+    RemoteHolderAge {
+        age,
+        bound,
+        over_bound: age >= bound,
+    }
+}
+
+/// Exit-1 message naming the bound and the elapsed time.
+pub fn remote_runtime_exceeded_message(bound: Duration, elapsed: Duration) -> String {
+    format!(
+        "remote run exceeded remote_max_runtime {}s after {}s",
+        bound.as_secs(),
+        elapsed.as_secs()
+    )
+}
+
+/// Text for `heavy status` when the remote bound is set.
+pub fn remote_holder_age_text(age: RemoteHolderAge) -> String {
+    let age_s = age.age.as_secs();
+    let bound_s = age.bound.as_secs();
+    if age.over_bound {
+        format!("{age_s}s / {bound_s}s; over bound")
+    } else {
+        format!("{age_s}s / {bound_s}s")
+    }
+}
+
+/// Parse `ssh -G` stdout for `hostname` and `port`. Last occurrence of each wins.
+/// A missing port defaults to 22. A missing hostname is an error.
+pub fn parse_ssh_g(output: &str) -> Result<ResolvedBuildHost, String> {
+    let mut hostname = None;
+    let mut port = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("hostname ") {
+            let value = rest.trim();
+            if !value.is_empty() {
+                hostname = Some(value.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("port ") {
+            if let Ok(parsed) = rest.trim().parse::<u16>() {
+                if parsed != 0 {
+                    port = Some(parsed);
+                }
+            }
+        }
+    }
+    let hostname = hostname.ok_or_else(|| "ssh -G did not print a hostname".to_string())?;
+    Ok(ResolvedBuildHost {
+        hostname,
+        port: port.unwrap_or(22),
+    })
+}
+
+/// Resolve `alias` and TCP-connect with injected functions. Never opens an SSH session.
+pub fn probe_build_host<R, C>(
+    alias: &str,
+    timeout: Duration,
+    mut resolve: R,
+    mut connect: C,
+) -> Result<ResolvedBuildHost, ProbeError>
+where
+    R: FnMut(&str) -> Result<ResolvedBuildHost, String>,
+    C: FnMut(&str, u16, Duration) -> Result<(), String>,
+{
+    let resolved = resolve(alias).map_err(|error| ProbeError {
+        alias: alias.to_owned(),
+        host: alias.to_owned(),
+        port: 22,
+        error,
+    })?;
+    connect(&resolved.hostname, resolved.port, timeout).map_err(|error| ProbeError {
+        alias: alias.to_owned(),
+        host: resolved.hostname.clone(),
+        port: resolved.port,
+        error,
+    })?;
+    Ok(resolved)
+}
+
+/// Default TCP probe: DNS plus `connect_timeout`, capped by `timeout` overall.
+pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
+    let host_owned = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("heavy-remote-probe".into())
+        .spawn(move || {
+            let result = (|| {
+                let addr = (host_owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|error| error.to_string())?
+                    .next()
+                    .ok_or_else(|| "no addresses".to_string())?;
+                TcpStream::connect_timeout(&addr, timeout)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err("timed out".into()),
+    }
+}
+
 impl Ticket {
     pub fn request_id(&self) -> &str {
         &self.record.request_id
@@ -483,6 +693,27 @@ impl Ticket {
     /// position but do not block other projects with available allowance.
     /// The ticket stays queued until dropped.
     pub fn try_admit(&mut self, capacity: u32) -> Result<Option<SlotGuard>, StoreError> {
+        match self.try_admit_with(
+            capacity,
+            None::<LocalDiskGate<'_, fn(&Path) -> io::Result<FreeSpace>>>,
+        )? {
+            AdmitAttempt::Admitted(slot) => Ok(Some(slot)),
+            AdmitAttempt::Waiting(_) => Ok(None),
+        }
+    }
+
+    /// Same as [`Self::try_admit`], with an optional local free-space floor checked
+    /// only after this ticket would otherwise take a slot. Below the floor the
+    /// waiter keeps its FIFO position and does not lock a slot. The probe runs
+    /// only when `disk` is `Some`; tests inject a fake instead of `statvfs`.
+    pub fn try_admit_with<P>(
+        &mut self,
+        capacity: u32,
+        mut disk: Option<LocalDiskGate<'_, P>>,
+    ) -> Result<AdmitAttempt, StoreError>
+    where
+        P: FnMut(&Path) -> io::Result<FreeSpace>,
+    {
         let mut queue = Queue::create(&self.state_dir)?;
         let _lock = queue.lock(&self.state_dir)?;
         let dir = queue
@@ -548,7 +779,17 @@ impl Ticket {
             eligible += 1;
         }
         if !our_turn {
-            return Ok(None);
+            return Ok(AdmitAttempt::Waiting(WaitReason::Queue));
+        }
+        if let Some(gate) = disk.as_mut() {
+            let reading = (gate.probe)(gate.path)?;
+            if reading.available < gate.floor {
+                return Ok(AdmitAttempt::Waiting(WaitReason::Disk {
+                    available: reading.available,
+                    floor: gate.floor,
+                    path: reading.path,
+                }));
+            }
         }
         let locked_indices: BTreeSet<u32> = locked.iter().map(|slot| slot.index).collect();
         for index in 0..capacity {
@@ -575,9 +816,9 @@ impl Ticket {
             // On failure `file` is dropped, its only descriptor, so the slot is
             // released before the error returns.
             queue.root.write(&holder_name(self.pool(), index), &bytes)?;
-            return Ok(Some(SlotGuard { file }));
+            return Ok(AdmitAttempt::Admitted(SlotGuard { file }));
         }
-        Ok(None)
+        Ok(AdmitAttempt::Waiting(WaitReason::Queue))
     }
 
     /// Simulate a waiter that died: close the descriptor without unlinking.
@@ -1238,6 +1479,10 @@ fn invalid(message: &str) -> StoreError {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/non_utf8_names.rs"]
+mod non_utf8_names;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
@@ -1631,21 +1876,35 @@ mod tests {
 
     fn write_non_utf8_root_entry(state: &Path) {
         use std::os::unix::ffi::OsStrExt;
-        match fs::write(
+        fs::write(
             heavy_dir(state).join(std::ffi::OsStr::from_bytes(b"bad-\xff")),
             b"ignored root entry",
-        ) {
-            Ok(()) => {}
-            // APFS can reject this name. Skip only the entry, never the test.
-            Err(error)
-                if cfg!(target_os = "macos")
-                    && error.raw_os_error() == Some(Errno::ILSEQ.raw_os_error()) => {}
-            Err(error) => panic!("could not create non-UTF-8 root entry: {error}"),
-        }
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unrelated_directories_and_dot_pool_names_do_not_block_operations_skips_when_unavailable() {
+        let mut output = Vec::new();
+        unrelated_directories_and_dot_pool_names_do_not_block_operations_with_probe(|| {
+            non_utf8_names::skip_if_unavailable_into(false, &mut output)
+        });
+        assert_eq!(output, b"skipping: non-UTF-8 filenames unavailable\n");
     }
 
     #[test]
     fn unrelated_directories_and_dot_pool_names_do_not_block_operations() {
+        unrelated_directories_and_dot_pool_names_do_not_block_operations_with_probe(
+            non_utf8_names::skip_if_unavailable,
+        );
+    }
+
+    fn unrelated_directories_and_dot_pool_names_do_not_block_operations_with_probe(
+        skip: impl FnOnce() -> bool,
+    ) {
+        if skip() {
+            return;
+        }
         for bad_grants in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let state = temp.path().join("state");
@@ -1674,7 +1933,27 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_skips_dot_pool_names_and_non_utf8_root_names_skips_when_unavailable() {
+        let mut output = Vec::new();
+        snapshot_skips_dot_pool_names_and_non_utf8_root_names_with_probe(|| {
+            non_utf8_names::skip_if_unavailable_into(false, &mut output)
+        });
+        assert_eq!(output, b"skipping: non-UTF-8 filenames unavailable\n");
+    }
+
+    #[test]
     fn snapshot_skips_dot_pool_names_and_non_utf8_root_names() {
+        snapshot_skips_dot_pool_names_and_non_utf8_root_names_with_probe(
+            non_utf8_names::skip_if_unavailable,
+        );
+    }
+
+    fn snapshot_skips_dot_pool_names_and_non_utf8_root_names_with_probe(
+        skip: impl FnOnce() -> bool,
+    ) {
+        if skip() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let ticket = queue(temp.path(), "visible");
         fs::write(
@@ -2780,6 +3059,256 @@ mod tests {
         assert!(
             b.try_admit(2).unwrap().is_some(),
             "killed holder's slot stayed held under capacity 2"
+        );
+    }
+
+    fn disk_gate<'a>(
+        floor: u64,
+        path: &'a Path,
+        available: &'a std::cell::Cell<u64>,
+        calls: &'a std::cell::Cell<u32>,
+    ) -> LocalDiskGate<'a, impl FnMut(&Path) -> io::Result<FreeSpace> + 'a> {
+        LocalDiskGate {
+            floor,
+            path,
+            probe: move |probed: &Path| {
+                calls.set(calls.get() + 1);
+                Ok(FreeSpace {
+                    path: probed.to_path_buf(),
+                    available: available.get(),
+                })
+            },
+        }
+    }
+
+    fn local_snapshot(dir: &Path) -> PoolSnapshot {
+        snapshot(dir)
+            .unwrap()
+            .pools
+            .into_iter()
+            .find(|pool| pool.pool == "local")
+            .expect("local pool")
+    }
+
+    #[test]
+    fn below_the_floor_holds_fifo_position_and_admits_when_space_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut first = queue(path, "first");
+        let mut second = queue(path, "second");
+        let available = std::cell::Cell::new(1u64);
+        let calls = std::cell::Cell::new(0);
+        match first
+            .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Waiting(WaitReason::Disk {
+                available: 1,
+                floor: 20,
+                path: measured,
+            }) => assert_eq!(measured, path),
+            other => panic!("expected disk hold, got {other:?}"),
+        }
+        assert_eq!(calls.get(), 1);
+        let snap = local_snapshot(path);
+        assert_eq!(snap.held, 0);
+        assert_eq!(
+            snap.waiting
+                .iter()
+                .map(|waiter| waiter.ticket.label.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        match second
+            .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Waiting(WaitReason::Queue) => {}
+            other => panic!("second overtook first: {other:?}"),
+        }
+        assert_eq!(calls.get(), 1, "second is not yet eligible, so no probe");
+        available.set(20);
+        let slot = match first
+            .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Admitted(slot) => slot,
+            other => panic!("expected admit after recovery, got {other:?}"),
+        };
+        assert_eq!(calls.get(), 2);
+        match second
+            .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Waiting(WaitReason::Queue) => {}
+            other => panic!("second admitted while first still held: {other:?}"),
+        }
+        drop(slot);
+        drop(first);
+        match second
+            .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Admitted(_) => {}
+            other => panic!("second should admit after first releases: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unset_floor_admits_without_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ticket = queue(dir.path(), "unset");
+        let slot = match ticket
+            .try_admit_with(
+                1,
+                None::<LocalDiskGate<'_, fn(&Path) -> io::Result<FreeSpace>>>,
+            )
+            .unwrap()
+        {
+            AdmitAttempt::Admitted(slot) => slot,
+            other => panic!("unset floor must admit: {other:?}"),
+        };
+        let mut probed = queue(dir.path(), "must-not-probe");
+        let calls = std::cell::Cell::new(0);
+        let available = std::cell::Cell::new(0u64);
+        match probed
+            .try_admit_with(1, Some(disk_gate(1, dir.path(), &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Waiting(WaitReason::Queue) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(calls.get(), 0, "a Queue wait must not call the probe");
+        drop(slot);
+        drop(ticket);
+        assert!(
+            probed.try_admit(1).unwrap().is_some(),
+            "try_admit without a floor is unchanged once a slot is free"
+        );
+    }
+
+    #[test]
+    fn equal_to_the_floor_admits_and_probe_errors_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut ticket = queue(path, "equal");
+        let available = std::cell::Cell::new(20u64);
+        let calls = std::cell::Cell::new(0);
+        match ticket
+            .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
+            .unwrap()
+        {
+            AdmitAttempt::Admitted(_) => {}
+            other => panic!("available == floor must admit: {other:?}"),
+        }
+        drop(ticket);
+        let mut failing = queue(path, "failing");
+        let err = failing
+            .try_admit_with(
+                1,
+                Some(LocalDiskGate {
+                    floor: 1,
+                    path,
+                    probe: |_path: &Path| Err(io::Error::other("injected probe")),
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected probe"), "{err}");
+        assert_eq!(local_snapshot(path).held, 0);
+    }
+
+    #[test]
+    fn free_space_reads_unprivileged_bytes_for_a_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let reading = free_space(dir.path()).unwrap();
+        assert_eq!(reading.path, dir.path());
+    }
+
+    #[test]
+    fn remote_runtime_bound_uses_the_injected_clock() {
+        let started = Instant::now();
+        let bound = Duration::from_secs(2);
+        assert!(!remote_runtime_exceeded(
+            started,
+            started + Duration::from_secs(1),
+            bound
+        ));
+        assert!(remote_runtime_exceeded(
+            started,
+            started + Duration::from_secs(2),
+            bound
+        ));
+        assert_eq!(
+            remote_runtime_elapsed(started, started + Duration::from_millis(1500)),
+            Duration::from_millis(1500)
+        );
+        let under = remote_holder_age(Duration::from_secs(10), Duration::from_secs(30));
+        assert!(!under.over_bound);
+        assert_eq!(remote_holder_age_text(under), "10s / 30s");
+        let over = remote_holder_age(Duration::from_secs(45), Duration::from_secs(30));
+        assert!(over.over_bound);
+        assert_eq!(remote_holder_age_text(over), "45s / 30s; over bound");
+        assert_eq!(
+            remote_runtime_exceeded_message(Duration::from_secs(30), Duration::from_secs(45)),
+            "remote run exceeded remote_max_runtime 30s after 45s"
+        );
+    }
+
+    #[test]
+    fn parse_ssh_g_reads_hostname_and_port_last_wins() {
+        let dump =
+            "user operator\nhostname first.example\nport 22\nhostname 127.0.0.1\nport 2222\n";
+        let resolved = parse_ssh_g(dump).unwrap();
+        assert_eq!(resolved.hostname, "127.0.0.1");
+        assert_eq!(resolved.port, 2222);
+        let default_port = parse_ssh_g("hostname build.internal\n").unwrap();
+        assert_eq!(default_port.hostname, "build.internal");
+        assert_eq!(default_port.port, 22);
+        assert!(parse_ssh_g("port 22\n").unwrap_err().contains("hostname"));
+    }
+
+    #[test]
+    fn probe_build_host_uses_injected_resolve_and_connect() {
+        let resolved = ResolvedBuildHost {
+            hostname: "127.0.0.1".into(),
+            port: 9,
+        };
+        let ok = probe_build_host(
+            "build-alias",
+            Duration::from_secs(1),
+            |_alias| Ok(resolved.clone()),
+            |host, port, timeout| {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 9);
+                assert_eq!(timeout, Duration::from_secs(1));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, resolved);
+
+        let resolve_err = probe_build_host(
+            "missing",
+            Duration::from_secs(1),
+            |_alias| Err("ssh -G: not found".into()),
+            |_host, _port, _timeout| panic!("connect must not run"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            resolve_err.message(),
+            "build_host missing unreachable (missing:22: ssh -G: not found)"
+        );
+
+        let connect_err = probe_build_host(
+            "build-alias",
+            Duration::from_secs(1),
+            |_alias| Ok(resolved.clone()),
+            |_host, _port, _timeout| Err("connection refused".into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            connect_err.message(),
+            "build_host build-alias unreachable (127.0.0.1:9: connection refused)"
         );
     }
 }

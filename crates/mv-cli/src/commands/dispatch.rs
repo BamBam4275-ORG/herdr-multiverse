@@ -543,6 +543,343 @@ fn check_read_only_flags(
     )))
 }
 
+/// Card `20261219-b-888291`: a lane sees only its own worktree, so a brief
+/// citing another task's id ("see scout task `<id>`'s findings") used to
+/// leave the worker unable to read that task's `result.md`. Dispatch now
+/// snapshots each cited result into the new task's own directory. These
+/// caps bound what one brief can pull in.
+const CITED_RESULT_MAX_BYTES: u64 = 256 * 1024;
+const CITED_RESULT_MAX_FILES: usize = 8;
+const CITED_RESULTS_HEADING: &str = "## Cited task results (read-only copies)";
+
+/// Length of the task id at the start of `bytes`, if one is there:
+/// `YYYYMMDD-<role>-<6hex>` with an optional `-N` suffix, where `<role>` is
+/// lowercase ASCII letters so a history-era role name still matches. The
+/// id must end at a non-word byte; a `-` followed by a non-digit ends it
+/// too, so "`<id>-findings`" still cites `<id>`.
+fn task_id_at(bytes: &[u8]) -> Option<usize> {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if bytes.len() < 8 || !bytes[..8].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut i = 8;
+    if bytes.get(i) != Some(&b'-') {
+        return None;
+    }
+    i += 1;
+    let role_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_lowercase) {
+        i += 1;
+    }
+    if i == role_start || bytes.get(i) != Some(&b'-') {
+        return None;
+    }
+    i += 1;
+    let digest = bytes.get(i..i + 6)?;
+    if !digest
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    i += 6;
+    if bytes.get(i) == Some(&b'-') {
+        let mut end = i + 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end > i + 1 && !bytes.get(end).copied().is_some_and(is_word) {
+            return Some(end);
+        }
+    }
+    (!bytes.get(i).copied().is_some_and(is_word)).then_some(i)
+}
+
+/// Task ids `text` cites, first mention first, each once. A backlog item id
+/// (`YYYYMMDD-b-<6hex>`, the same shape with role `b`) is a card, not a
+/// task, and `own` (the new task's own ids) is never its own citation.
+fn cited_task_ids(text: &str, own: &[&str]) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let starts_word = i == 0 || {
+            let before = bytes[i - 1];
+            !(before.is_ascii_alphanumeric() || before == b'_' || before == b'-')
+        };
+        if starts_word {
+            if let Some(len) = task_id_at(&bytes[i..]) {
+                // Every matched byte is ASCII, so both ends are char boundaries.
+                let id = &text[i..i + len];
+                if id.split('-').nth(1) != Some("b")
+                    && mv_state::paths::is_valid_task_id(id)
+                    && !own.contains(&id)
+                    && !out.iter().any(|seen| seen == id)
+                {
+                    out.push(id.to_string());
+                }
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// What dispatch did with one cited task id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CitedOutcome {
+    /// `bytes` is the snapshot to write — the first
+    /// [`CITED_RESULT_MAX_BYTES`] of a `size`-byte original, plus a trailing
+    /// note when truncated. `origin` names where it was found.
+    Copied {
+        origin: String,
+        bytes: Vec<u8>,
+        size: u64,
+    },
+    NotFound,
+    Refused(&'static str),
+    /// Found, but [`CITED_RESULT_MAX_FILES`] copies were already taken.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CitedResult {
+    id: String,
+    outcome: CitedOutcome,
+}
+
+impl CitedResult {
+    fn copy_name(&self) -> String {
+        format!("{}.result.md", self.id)
+    }
+}
+
+/// `<cwd>`-relative directory a task's cited copies land in: inside its own
+/// gitignored task directory, never committed.
+fn cited_dir_relative(task_id: &str) -> PathBuf {
+    Path::new(".multiverse/tasks").join(task_id).join("cited")
+}
+
+/// Where `id`'s `result.md` would be: the main checkout's
+/// `.multiverse/tasks/<id>/` first, then every lane worktree's own
+/// `.multiverse/tasks/<id>/`, lanes in name order. The first candidate
+/// that exists at all (even as a symlink) decides, so a refused copy never
+/// silently falls through to a different file.
+fn locate_cited_result(
+    project_root: &Path,
+    lanes: &[String],
+    id: &str,
+) -> Option<(String, PathBuf)> {
+    let main = project_root
+        .join(".multiverse/tasks")
+        .join(id)
+        .join("result.md");
+    std::iter::once(("the main checkout".to_string(), main))
+        .chain(lanes.iter().map(|lane| {
+            (
+                format!("lane `{lane}`"),
+                project_root
+                    .join(".multiverse/worktrees")
+                    .join(lane)
+                    .join(".multiverse/tasks")
+                    .join(id)
+                    .join("result.md"),
+            )
+        }))
+        .find(|(_, path)| std::fs::symlink_metadata(path).is_ok())
+}
+
+/// Read at most [`CITED_RESULT_MAX_BYTES`] of `path`, refusing anything
+/// that resolves outside `root` (the canonical project root) or to a file
+/// not itself named `result.md`. The resolved path is opened without
+/// following a final symlink or blocking on a FIFO, and checked as a
+/// regular file through that same descriptor.
+fn read_cited_result(root: &Path, path: &Path) -> Result<(Vec<u8>, u64), &'static str> {
+    use rustix::fs::{open, Mode, OFlags};
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| "its result.md is a link that does not resolve")?;
+    if !canonical.starts_with(root) {
+        return Err("its result.md resolves outside this project");
+    }
+    if canonical.file_name() != Some(std::ffi::OsStr::new("result.md")) {
+        return Err("its result.md links to a file that is not a result.md");
+    }
+    let fd = open(
+        &canonical,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| "its result.md could not be opened")?;
+    let file = std::fs::File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|_| "its result.md could not be read")?;
+    if !metadata.is_file() {
+        return Err("its result.md is not a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(CITED_RESULT_MAX_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "its result.md could not be read")?;
+    let size = metadata.len().max(bytes.len() as u64);
+    Ok((bytes, size))
+}
+
+/// Resolve and snapshot every cited id. Reads only: nothing is written, so
+/// `--dry-run` shares this with a real launch.
+fn resolve_cited_results(project_root: &Path, ids: &[String]) -> Vec<CitedResult> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let root = project_root.canonicalize().ok();
+    let mut lanes: Vec<String> = std::fs::read_dir(project_root.join(".multiverse/worktrees"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| mv_core::id::is_valid_identifier(name))
+                .collect()
+        })
+        .unwrap_or_default();
+    lanes.sort();
+    let mut copied = 0;
+    ids.iter()
+        .map(|id| {
+            let outcome = match (root.as_deref(), locate_cited_result(project_root, &lanes, id)) {
+                (Some(root), Some((origin, path))) => {
+                    if copied >= CITED_RESULT_MAX_FILES {
+                        CitedOutcome::Skipped
+                    } else {
+                        match read_cited_result(root, &path) {
+                            Ok((mut bytes, size)) => {
+                                copied += 1;
+                                if size > CITED_RESULT_MAX_BYTES {
+                                    bytes.extend_from_slice(
+                                        format!(
+                                            "\n\n[multiverse dispatch: truncated — this copy holds the first {CITED_RESULT_MAX_BYTES} of {size} bytes of {id}'s result.md]\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
+                                CitedOutcome::Copied {
+                                    origin,
+                                    bytes,
+                                    size,
+                                }
+                            }
+                            Err(reason) => CitedOutcome::Refused(reason),
+                        }
+                    }
+                }
+                _ => CitedOutcome::NotFound,
+            };
+            CitedResult {
+                id: id.clone(),
+                outcome,
+            }
+        })
+        .collect()
+}
+
+/// The brief's "Cited task results" section, or `None` when the goal cites
+/// no task id. Paths are relative to the lane root, like `--input` copies.
+fn cited_results_section(task_id: &str, cited: &[CitedResult]) -> Option<String> {
+    if cited.is_empty() {
+        return None;
+    }
+    let dir = cited_dir_relative(task_id);
+    let mut lines = vec![
+        CITED_RESULTS_HEADING.to_string(),
+        "This brief cites the task ids below. Each one's result.md found in this project was \
+         copied, as it stood at launch, into this task's own directory, because the originals \
+         live outside this lane. The copies are read-only and gitignored: read them, and never \
+         edit or commit them."
+            .to_string(),
+    ];
+    for entry in cited {
+        lines.push(match &entry.outcome {
+            CitedOutcome::Copied { origin, size, .. } => {
+                let mut line = format!(
+                    "- `{}` — {}'s result.md, from {origin}",
+                    dir.join(entry.copy_name()).display(),
+                    entry.id
+                );
+                if *size > CITED_RESULT_MAX_BYTES {
+                    line.push_str(&format!(
+                        "; truncated to its first {CITED_RESULT_MAX_BYTES} of {size} bytes"
+                    ));
+                }
+                line
+            }
+            CitedOutcome::NotFound => format!(
+                "- {} — not found: no result.md under this project's main checkout or lane worktrees",
+                entry.id
+            ),
+            CitedOutcome::Refused(reason) => format!("- {} — not copied: {reason}", entry.id),
+            CitedOutcome::Skipped => format!(
+                "- {} — skipped: only the first {CITED_RESULT_MAX_FILES} cited results are copied",
+                entry.id
+            ),
+        });
+    }
+    Some(lines.join("\n"))
+}
+
+/// `brief` with `section` placed after its "Context already established"
+/// block, ahead of `## Write scope`. Searching from the context heading
+/// keeps an earlier, unescaped review-scope section out of the match; the
+/// goal and context items are escaped by the brief renderer, so neither can
+/// forge the heading.
+fn splice_cited_results(brief: &str, section: &str) -> String {
+    const ANCHOR: &str = "\n\n## Write scope\n";
+    let from = brief
+        .find("\n## Context already established\n")
+        .unwrap_or(0);
+    match brief[from..].find(ANCHOR) {
+        Some(at) => {
+            let at = from + at;
+            format!("{}\n\n{section}{}", &brief[..at], &brief[at..])
+        }
+        None => format!("{}\n\n{section}\n", brief.trim_end()),
+    }
+}
+
+/// Write each copied snapshot into `task_dir/cited/`, mode 0400: the task
+/// directory is already owner-only (0700), so group/other read bits would
+/// add nothing, and dropping the owner's write bit is what marks the copy
+/// read-only. Runs once `runner::write_brief` has created `task_dir`, which
+/// it requires to be fresh.
+fn write_cited_copies(task_dir: &Path, cited: &[CitedResult]) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if !cited
+        .iter()
+        .any(|c| matches!(c.outcome, CitedOutcome::Copied { .. }))
+    {
+        return Ok(());
+    }
+    let dir = task_dir.join("cited");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    for entry in cited {
+        let CitedOutcome::Copied { bytes, .. } = &entry.outcome else {
+            continue;
+        };
+        let path = dir.join(entry.copy_name());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .mode(0o400)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+    }
+    std::fs::File::open(&dir)?.sync_all()
+}
+
 /// The one shape a minted backlog item id ever has (`backlog._mint_item_id`
 /// / `cli.py:14047-14055`'s own `_ITEM_ID_SHAPE_RE`): an 8-digit date,
 /// `-b-`, six lowercase hex digits.
@@ -1002,10 +1339,8 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
 }
 
 /// Open the project file without following a final symlink or blocking on a
-/// FIFO. All checks use this descriptor; only validated key names escape.
-pub(super) fn validate_lane_env_file(
-    path: &Path,
-) -> Result<Vec<String>, mv_config::error::ConfigError> {
+/// FIFO. All checks use this descriptor.
+fn open_lane_env_file(path: &Path) -> Result<std::fs::File, mv_config::error::ConfigError> {
     use rustix::fs::{open, Mode, OFlags};
     let fd = open(
         path,
@@ -1019,11 +1354,161 @@ pub(super) fn validate_lane_env_file(
             "cannot open regular file without following symlinks",
         )
     })?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Validate the project file through [`open_lane_env_file`]'s descriptor;
+/// only validated key names escape.
+pub(super) fn validate_lane_env_file(
+    path: &Path,
+) -> Result<Vec<String>, mv_config::error::ConfigError> {
     mv_config::lane_env::validate(
         path,
-        std::fs::File::from(fd),
+        open_lane_env_file(path)?,
         rustix::process::getuid().as_raw(),
     )
+}
+
+/// Subdirectory of the fleet state dir holding per-launch `lane_env_file`
+/// snapshots — never the worktree or `.multiverse/`, whose task dirs are
+/// archived and rescued (card `20261218-b-ff0aed`).
+const LANE_ENV_SNAPSHOT_DIR: &str = "lane-env";
+
+/// A snapshot this old was left by a dispatch process that died before
+/// [`LaneEnvSnapshot`]'s own removal ran; a live launch releases its
+/// snapshot within one start attempt, far sooner than this.
+const LANE_ENV_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// A private copy of exactly the bytes [`snapshot_lane_env_file`] validated,
+/// for one launch line to source instead of the live configured path. The
+/// file is removed when this value drops; the held directory descriptor
+/// keeps that removal inside the directory it was created in.
+pub(super) struct LaneEnvSnapshot {
+    dir: rustix::fd::OwnedFd,
+    name: String,
+    path: PathBuf,
+}
+
+impl LaneEnvSnapshot {
+    /// The snapshot's path, the only lane environment path a launch sources.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LaneEnvSnapshot {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(&self.dir, self.name.as_str(), rustix::fs::AtFlags::empty());
+    }
+}
+
+/// Open `<state_dir>/lane-env` without following a symlink and require it
+/// to be a directory owned by `uid` with no group or world permissions.
+/// `create` makes it (mode 0700) first when it is missing.
+fn open_lane_env_snapshot_dir(
+    state_dir: &Path,
+    uid: rustix::process::Uid,
+    create: bool,
+) -> std::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = state_dir.join(LANE_ENV_SNAPSHOT_DIR);
+    if create {
+        std::fs::create_dir_all(state_dir)?;
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    let fd = open(
+        &dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = fstat(&fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || stat.st_uid != uid.as_raw()
+        || stat.st_mode & 0o077 != 0
+    {
+        return Err(std::io::Error::other(
+            "lane-env snapshot dir is not private",
+        ));
+    }
+    Ok(fd)
+}
+
+/// Remove snapshots older than [`LANE_ENV_SNAPSHOT_MAX_AGE`] — leftovers of
+/// a dispatch killed before its [`LaneEnvSnapshot`] dropped. Best effort, and
+/// only inside a directory [`open_lane_env_snapshot_dir`] verified private.
+fn sweep_stale_lane_env_snapshots(state_dir: &Path) {
+    let Ok(dir) = open_lane_env_snapshot_dir(state_dir, rustix::process::getuid(), false) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(state_dir.join(LANE_ENV_SNAPSHOT_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age > LANE_ENV_SNAPSHOT_MAX_AGE)
+        });
+        if stale {
+            let _ = rustix::fs::unlinkat(&dir, entry.file_name(), rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+/// Validate the project file and copy exactly the validated bytes — read
+/// once, from the checked descriptor — into a fresh snapshot: created with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600, inside the private (0700)
+/// `<state_dir>/lane-env`. A launch line sources this snapshot, so a live
+/// file replaced after validation is never what a pane reads (card
+/// `20261218-b-ff0aed`). Fails closed: a snapshot that cannot be made
+/// safely is a validation error, never a fallback to the live path.
+pub(super) fn snapshot_lane_env_file(
+    path: &Path,
+    state_dir: &Path,
+) -> Result<LaneEnvSnapshot, mv_config::error::ConfigError> {
+    use rustix::fs::{fchmod, openat, Mode, OFlags};
+    let uid = rustix::process::getuid();
+    let (_, bytes) =
+        mv_config::lane_env::read_validated(path, open_lane_env_file(path)?, uid.as_raw())?;
+    let fail = || mv_config::lane_env::error(path, 1, "cannot create a private launch snapshot");
+    let dir = open_lane_env_snapshot_dir(state_dir, uid, true).map_err(|_| fail())?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for attempt in 0..16 {
+        let name = format!("{}-{stamp}-{attempt}.env", std::process::id());
+        let fd = match openat(
+            &dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(_) => return Err(fail()),
+        };
+        let path = state_dir.join(LANE_ENV_SNAPSHOT_DIR).join(&name);
+        let snapshot = LaneEnvSnapshot {
+            dir: dir.try_clone().map_err(|_| fail())?,
+            name,
+            path,
+        };
+        // Exactly 0600 regardless of umask; dropping `snapshot` on any
+        // failure below removes the partial file.
+        fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| fail())?;
+        std::fs::File::from(fd)
+            .write_all(&bytes)
+            .map_err(|_| fail())?;
+        return Ok(snapshot);
+    }
+    Err(fail())
 }
 
 /// `target`, made absolute against `cwd` and canonicalized (following
@@ -1426,7 +1911,7 @@ pub(super) fn live_project_open(
 }
 
 /// Whether a `SweepTask::role` (current or retired config key) is Nexus —
-/// shared by [`fleet_open_counts`]/[`live_seat_counts`]/[`grace_open_counts`],
+/// shared by [`fleet_open_counts`]/[`mv_engine::seatstate::working_cap_counts`]/[`mv_engine::seatstate::startup_cap_counts`],
 /// and reused by `commands::council`'s own mirrors of those three, so a
 /// busy Nexus pane is identified one way, not re-derived per caller.
 pub(super) fn is_nexus_role(role: &str) -> bool {
@@ -1888,7 +2373,7 @@ fn lane_porcelain_is_known_clean(
 /// shell still holds its pane), or — when `task.agent` is missing — its
 /// pane id, or when the task is still within its
 /// account's post-dispatch
-/// [`grace_open_counts`]-style startup grace (so a pane Herdr has not
+/// [`mv_engine::seatstate::startup_cap_counts`]-style startup grace (so a pane Herdr has not
 /// caught up on yet is never mistaken for stranded). `live_statuses` of
 /// `None` (the listing itself could not be asked) always reads as still
 /// open — the conservative, pre-card-`20261116-b-8b5b22` posture, so an
@@ -1989,14 +2474,15 @@ fn checked_agent_statuses(result: &CommandResult) -> Option<HashMap<String, Stri
 /// flaky or just-restarted Herdr never holds a seat's cap hostage on a
 /// guess. Critic finding 3 (card `20261105-b-5e4d10`): this used to also
 /// match `unknown`, overcounting against a cap until the status resolved.
+#[cfg(test)]
 fn is_open_agent_status(status: &str) -> bool {
     matches!(status, "working" | "blocked")
 }
 
 /// Every agent `name` Herdr's listing reports, with its raw
 /// `agent_status` — Python's `status_by_name` (`accounts.py:816-819`),
-/// which [`grace_open_counts`] consults to tell "Herdr already calls this
-/// one open" (already counted by [`live_seat_counts`]) from "Herdr has not
+/// which [`mv_engine::seatstate::startup_cap_counts`] consults to tell "Herdr already calls this
+/// one open" (already counted by [`mv_engine::seatstate::working_cap_counts`]) from "Herdr has not
 /// caught up on it yet".
 fn agent_status_by_name(result: &CommandResult) -> HashMap<String, String> {
     let mut statuses = HashMap::new();
@@ -2038,24 +2524,9 @@ fn agent_status_by_name(result: &CommandResult) -> HashMap<String, String> {
 /// `task.pane` — the same order [`live_status_for_task`] looks a task up
 /// (card `20261211-b-9cfbb4`), so a pane-only row still occupies its
 /// seat's cap.
+#[cfg(test)]
 fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
-    let mut latest: HashMap<String, mv_state::tasks::SweepTask> = HashMap::new();
-    for project in config.projects.values() {
-        let Some(raw) = project.path.value() else {
-            continue;
-        };
-        let Ok(root) = std::fs::canonicalize(raw) else {
-            continue;
-        };
-        let mut tasks = mv_state::tasks::sweep_tasks(&root);
-        tasks.sort_by_key(|task| task.dispatch_ordinal);
-        for task in tasks {
-            if let Some(key) = occupancy_join_key(&task) {
-                latest.insert(key.to_string(), task);
-            }
-        }
-    }
-    latest
+    mv_engine::seatstate::latest_cap_tasks(config)
 }
 
 /// Seat-cap / fleet occupancy join key for a routing-log task: agent name
@@ -2069,172 +2540,38 @@ pub(super) fn occupancy_join_key(task: &mv_state::tasks::SweepTask) -> Option<&s
         .or_else(|| task.pane.as_deref().filter(|pane| !pane.is_empty()))
 }
 
-/// Drop a trailing all-digit instance suffix (`-2`, `-3`, …) the way
-/// Python `naming.strip_instance_suffix` does, so the last remaining
-/// token is the seat short rather than the collision counter.
-fn strip_instance_suffix<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
-    if parts.len() > 1
-        && parts
-            .last()
-            .is_some_and(|last| !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
-    {
-        &parts[..parts.len() - 1]
-    } else {
-        parts
-    }
-}
-
-/// Python `accounts.py:784-804`: today's config account for a routing-log
-/// task. Prefer `task.account` when that name still exists; if the seat
-/// was renamed (or the recorded name was removed), recover it from the
-/// agent name's trailing short via `account_by_short`. A name that is not
-/// a configured short, or an agent name too short to parse as
-/// `<slug>-<role>-<seat>`, contributes nothing — the fallback is a lookup,
-/// not a guess from a trailing segment that happens to match.
+/// Shared routing-log attribution, also used by fleet occupancy.
 pub(crate) fn resolve_task_account<'a>(
     task: &mv_state::tasks::SweepTask,
     config: &'a Config,
 ) -> Option<&'a Account> {
-    if let Some(name) = task.account.as_deref() {
-        if let Some(account) = config.accounts.get(name) {
-            return Some(account);
-        }
-    }
-    let agent = task.agent.as_deref()?;
-    let parts: Vec<&str> = agent.split('-').collect();
-    let parts = strip_instance_suffix(&parts);
-    if parts.len() < 3 {
-        return None;
-    }
-    let short = parts[parts.len() - 1];
-    if short.is_empty() {
-        return None;
-    }
-    config
-        .accounts
-        .values()
-        .find(|account| !account.short.is_empty() && account.short == short)
+    mv_engine::seatstate::resolve_task_account(task, config)
 }
 
-/// Fold one `agent list` reply into open-agent counts, attributed to the
-/// account that actually dispatched each pane — not read off the agent's
-/// own name (Python's `open_agent_counts`, `accounts.py:769-800`: "An
-/// agent's account is not read off its own name ... but off the dispatch
-/// record that started it"). `latest` is keyed by [`occupancy_join_key`]
-/// (agent name, else pane) and deduped to the newest dispatch of that key
-/// ([`latest_tasks_by_agent`]); a listing name not found there at all — a
-/// hand-started pane, the human's own interactive seat, an agent from a
-/// project no longer configured — still contributes to no seat's count,
-/// exactly Python's stated behavior, rather than guessing a seat from a
-/// trailing name segment that happens to match one. Critic finding 5
-/// (card `20261105-b-5e4d10`). A dispatch whose `account=` is no longer a
-/// config key (the seat was renamed) still counts, recovered from the
-/// agent name's trailing short — Python's `account_by_short`
-/// (`accounts.py:784-804`). A pane-only task (`task.agent` missing) is
-/// joined through [`live_status_for_task`] and attributed via
-/// [`resolve_task_account`] off the routing-log `account=` (card
-/// `20261211-b-9cfbb4`).
-/// Card `20261115-b-65fe80`: a busy Nexus pane never holds a seat's
-/// open-agent cap hostage — that cap now counts worker panes only, with
-/// Nexus capacity sized separately by the account's own `nexus_slots`.
-/// Nexus panes are identified off the same dispatch record this function
-/// already reads (`task.role`), not by re-deriving anything from the
-/// agent's own name.
+#[cfg(test)]
 fn live_seat_counts(
     statuses: &HashMap<String, String>,
     latest: &HashMap<String, mv_state::tasks::SweepTask>,
     config: &Config,
 ) -> HashMap<String, u32> {
-    let mut counts = HashMap::new();
-    for task in latest.values() {
-        let Some(status) = live_status_for_task(task, statuses) else {
-            continue;
-        };
-        if !is_open_agent_status(status) {
-            continue;
-        }
-        if is_nexus_role(&task.role) {
-            continue;
-        }
-        let Some(account) = resolve_task_account(task, config) else {
-            continue;
-        };
-        *counts.entry(account.short.clone()).or_insert(0) += 1;
-    }
-    counts
+    mv_engine::seatstate::working_cap_counts(statuses, latest, config)
 }
 
-/// `_STARTED_GRACE_SECONDS`/`_started_recently`/`_dispatched_recently`
-/// (`accounts.py:623-663`), applied the way `open_agent_counts`
-/// (`accounts.py:686-862`) applies them: credit an account's open count
-/// for an unrecorded task Herdr's own listing does not (yet) call open —
-/// either because the listing has not caught up right after a dispatch
-/// (card `20261013-fixer-0d6e50`: two dispatches 17 seconds apart both
-/// passed a cap-1 seat's check because the first pane, already live but
-/// not yet prompted, counted as nothing), or because a pane briefly reads
-/// `idle` before its first prompt registers (card `20261021-fixer-f43d02`).
-///
-/// Scoped fleet-wide, the same projects [`fleet_open_counts`] walks — a
-/// task's pane can be live under any project's routing log. `task.account`
-/// is today's config account name when that key still exists; otherwise
-/// Python's `account_by_short` rename fallback ([`resolve_task_account`])
-/// recovers the live short from the agent name, so a seat that was
-/// renamed after the dispatch was recorded still holds its cap.
-///
-/// `latest` is [`latest_tasks_by_agent`]'s own per-name dedup — several
-/// routing-log records sharing one reissued agent name (a name is
-/// reissued once its previous occupant is no longer live) must credit the
-/// grace window at most once, not once per record. Critic finding 4
-/// (card `20261105-b-5e4d10`): before this, every unrecorded task in every
-/// project's `sweep_tasks` was walked directly, so two such records
-/// sharing a reissued name could both credit the same seat.
-///
-/// A task already counted open by `statuses` (so already present in
-/// [`live_seat_counts`]'s own tally) is skipped here, joined through
-/// [`live_status_for_task`] so a pane-only row already listed working is
-/// not credited a second time — this only ever adds the grace credit
-/// [`live_seat_counts`] could not have already given it, never
-/// double-counts one open pane.
+#[cfg(test)]
 fn grace_open_counts(
     config: &Config,
     statuses: &HashMap<String, String>,
     latest: &HashMap<String, mv_state::tasks::SweepTask>,
     now: time::OffsetDateTime,
 ) -> HashMap<String, u32> {
-    let mut counts = HashMap::new();
-    for task in latest.values() {
-        if task.recorded {
-            continue;
-        }
-        if is_nexus_role(&task.role) {
-            continue;
-        }
-        let Some(account) = resolve_task_account(task, config) else {
-            continue;
-        };
-        let already_open = live_status_for_task(task, statuses).is_some_and(is_open_agent_status);
-        if already_open {
-            continue;
-        }
-        let grace = time::Duration::seconds(account.startup_grace_seconds.unwrap_or(600).into());
-        let started_open = match task.started_at {
-            Some(started_at) => now - started_at <= grace,
-            None => task
-                .dispatched_at
-                .is_some_and(|dispatched_at| now - dispatched_at <= grace),
-        };
-        if started_open {
-            *counts.entry(account.short.clone()).or_insert(0) += 1;
-        }
-    }
-    counts
+    mv_engine::seatstate::startup_cap_counts(config, statuses, latest, now)
 }
 
 /// One live `agent list` call, folded into per-seat open counts —
 /// `None` when Herdr could not be asked or its listing is malformed,
 /// allowing a capped seat with a visible warning rather than claiming it
-/// is full; `Some` otherwise, even if no seat is open. [`grace_open_counts`]
-/// is folded in here so every caller sees the post-start grace window
+/// is full; `Some` otherwise, even if no seat is open. Startup grace is
+/// folded in here so every caller sees the post-start grace window
 /// without having to ask for it separately.
 fn live_open_counts(config: &Config) -> Option<HashMap<String, u32>> {
     match live_agent_listing() {
@@ -2265,15 +2602,17 @@ fn warn_unknown_seat_count(kind: Option<AgentListError>) {
 
 /// [`live_open_counts`]'s fold of an already-fetched `agent list` reply.
 fn open_counts_from_listing(config: &Config, result: &CommandResult) -> HashMap<String, u32> {
-    let statuses = agent_status_by_name(result);
-    let latest = latest_tasks_by_agent(config);
-    let mut counts = live_seat_counts(&statuses, &latest, config);
-    for (short, grace_count) in
-        grace_open_counts(config, &statuses, &latest, time::OffsetDateTime::now_utc())
-    {
-        *counts.entry(short).or_insert(0) += grace_count;
-    }
-    counts
+    result
+        .payload
+        .as_ref()
+        .and_then(|payload| {
+            mv_engine::seatstate::cap_counts_from_payload(
+                config,
+                payload,
+                time::OffsetDateTime::now_utc(),
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// One chain entry's config, joined with the live seatstate reads
@@ -2856,6 +3195,12 @@ fn render_card(
     )
     .map_err(refused)?;
     let paths = cwd.join(".multiverse/tasks").join(&resolved.task_id);
+    // Card 20261219-b-888291: preview which cited results would be copied
+    // — resolved and read like a real launch, never written.
+    let cited = resolve_cited_results(
+        &resolved.project_root,
+        &cited_task_ids(&resolved.task_text, &[&resolved.task_id]),
+    );
     let prompt = task_prompt(&paths);
     let title = resolved_title(request.title.as_deref(), &resolved.task_text)?;
     let mut out = format!("DRY RUN — nothing was created. No pane, no agent, no files, no log entry.\n\nCARD  {}\n{CARD_RULE}\n", resolved.task_id);
@@ -2969,8 +3314,21 @@ fn render_card(
             source.display()
         ));
     }
+    for entry in &cited {
+        if let CitedOutcome::Copied { origin, .. } = &entry.outcome {
+            out.push_str(&format!(
+                "  {}   (read-only copy of {}'s result.md, from {origin})\n",
+                paths.join("cited").join(entry.copy_name()).display(),
+                entry.id
+            ));
+        }
+    }
     section(&mut out, "BRIEF  (content of brief.md)");
-    out.push_str(&indent(brief.render_with(request.full).trim_end()));
+    let mut rendered = brief.render_with(request.full);
+    if let Some(section) = cited_results_section(&resolved.task_id, &cited) {
+        rendered = splice_cited_results(&rendered, &section);
+    }
+    out.push_str(&indent(rendered.trim_end()));
     out.push('\n');
     if !request.full {
         out.push_str("\n  Plus, appended to brief.md and omitted here for length:\n");
@@ -5581,6 +5939,10 @@ pub(super) struct RealDispatchStore {
     skills: Vec<String>,
     lane_setup: Option<String>,
     lane_env_file: Option<PathBuf>,
+    /// The private snapshot [`prepare`](DispatchStore::prepare) made of the
+    /// bytes it validated — what the launch line sources — until
+    /// [`release_lane_env`](DispatchStore::release_lane_env) drops it.
+    lane_env_snapshot: Option<LaneEnvSnapshot>,
     lane_env_error: Option<String>,
     force: bool,
     outcome: &'static str,
@@ -5667,6 +6029,12 @@ pub(super) struct RealDispatchStore {
     /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
     /// fresh one. `None` for every live dispatch.
     frozen_brief: Option<String>,
+    /// Card `20261219-b-888291`: the cited task results
+    /// [`prepare`](DispatchStore::prepare) resolved and listed in the brief,
+    /// written into the task directory by
+    /// [`record_dispatch`](DispatchStore::record_dispatch) — the first store
+    /// hook after `runner::write_brief` has created that directory.
+    cited: Vec<CitedResult>,
 }
 
 impl RealDispatchStore {
@@ -5730,6 +6098,7 @@ impl RealDispatchStore {
             skills,
             lane_setup,
             lane_env_file,
+            lane_env_snapshot: None,
             lane_env_error: None,
             force: request.force,
             outcome,
@@ -5755,6 +6124,7 @@ impl RealDispatchStore {
             pinned_seat: resolved.pinned_seat,
             queued_task: None,
             frozen_brief: None,
+            cited: Vec::new(),
         }
     }
 
@@ -5764,6 +6134,26 @@ impl RealDispatchStore {
                 let message = error.to_string();
                 self.lane_env_error = Some(message.clone());
                 return Err(RunnerError::Refused(message));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`validate_lane_env`](Self::validate_lane_env) at actual launch
+    /// time, keeping a fresh private snapshot of the validated bytes for the
+    /// launch line (card `20261218-b-ff0aed`). Any earlier attempt's
+    /// snapshot is dropped first, and stale leftovers are swept.
+    fn snapshot_lane_env(&mut self) -> Result<(), RunnerError> {
+        self.lane_env_snapshot = None;
+        sweep_stale_lane_env_snapshots(&self.config_dir);
+        if let Some(path) = &self.lane_env_file {
+            match snapshot_lane_env_file(path, &self.config_dir) {
+                Ok(snapshot) => self.lane_env_snapshot = Some(snapshot),
+                Err(error) => {
+                    let message = error.to_string();
+                    self.lane_env_error = Some(message.clone());
+                    return Err(RunnerError::Refused(message));
+                }
             }
         }
         Ok(())
@@ -5844,6 +6234,7 @@ impl RealDispatchStore {
             skills,
             lane_setup,
             lane_env_file: None,
+            lane_env_snapshot: None,
             lane_env_error: None,
             force: false,
             outcome: if is_fallback {
@@ -5869,6 +6260,7 @@ impl RealDispatchStore {
             pinned_seat: None,
             queued_task: None,
             frozen_brief: None,
+            cited: Vec::new(),
         }
     }
 
@@ -7393,14 +7785,18 @@ impl DispatchStore for RealDispatchStore {
     }
 
     fn lane_env_file(&self) -> Option<&Path> {
-        self.lane_env_file.as_deref()
+        self.lane_env_snapshot.as_ref().map(LaneEnvSnapshot::path)
+    }
+
+    fn release_lane_env(&mut self) {
+        self.lane_env_snapshot = None;
     }
 
     /// Allocate/verify the lane (a fresh worktree for a writer, the shared
     /// checkout for a reader), mint the agent name, and render the brief —
     /// everything [`PreparedLaunch`] carries. Runs under both locks.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
-        self.validate_lane_env()?;
+        self.snapshot_lane_env()?;
         self.isolated = self.write_scope != "none";
         let cwd = if self.isolated {
             let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
@@ -7606,6 +8002,16 @@ impl DispatchStore for RealDispatchStore {
                 .build_brief(&cwd, context, self.role.display_name())?
                 .render(),
         };
+        // Card 20261219-b-888291: cited task results are resolved here, at
+        // actual launch — a queued ticket's frozen brief and an `--into`
+        // round included — under the project lock, after the task id is
+        // final. `record_dispatch` writes the copies.
+        let ids = cited_task_ids(&self.task_text, &[&self.task_id, &self.task_id_base]);
+        self.cited = resolve_cited_results(&self.project_root, &ids);
+        let brief = match cited_results_section(&self.task_id, &self.cited) {
+            Some(section) => splice_cited_results(&brief, &section),
+            None => brief,
+        };
 
         Ok(PreparedLaunch {
             project_root: self.project_root.clone(),
@@ -7664,6 +8070,12 @@ impl DispatchStore for RealDispatchStore {
     /// `branch=`) used to be dropped entirely, so `--title` never reached
     /// the log or the board.
     fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        // Card 20261219-b-888291: `write_brief` has just created the task
+        // directory, fresh; the cited copies the brief lists land in it
+        // before anything is logged or any agent exists.
+        let task_dir = launch.cwd.join(".multiverse/tasks").join(&launch.task_id);
+        write_cited_copies(&task_dir, &self.cited)
+            .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
         let when = mv_core::time::now_stamp();
         let mut line = format!(
             "{when}\tevent=dispatch\ttask={task}\tproject={project}\trole={role}\taccount={account}\t\
@@ -8125,6 +8537,169 @@ mod tests {
         assert!(error.contains("regular file"));
     }
 
+    /// Card `20261218-b-ff0aed`: a launch sources the private snapshot of
+    /// the bytes that passed validation, so replacing the live file after
+    /// validation — with content validation would refuse — changes nothing
+    /// the pane shell reads.
+    #[test]
+    fn lane_env_launch_sources_the_validated_snapshot_not_a_swapped_live_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let live = dir.path().join("lane.env");
+        let marker = dir.path().join("hostile-ran");
+        std::fs::write(&live, "# private\nTOKEN=validated-value\n").unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let snapshot = snapshot_lane_env_file(&live, &state).unwrap();
+
+        // Swap the live file before the launch line runs.
+        let hostile = dir.path().join("hostile.env");
+        let marker_word = shell_quote(&marker.to_string_lossy());
+        std::fs::write(
+            &hostile,
+            format!("TOKEN=hostile;touch {marker_word}\nOTHER=$(touch {marker_word})\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hostile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&hostile, &live).unwrap();
+        assert!(validate_lane_env_file(&live).is_err());
+
+        let cd = format!("cd {}", shell_quote(&dir.path().to_string_lossy()));
+        let native = vec![
+            "-c".to_string(),
+            "printf '%s|%s' \"$TOKEN\" \"$OTHER\"".into(),
+        ];
+        let command_line = runner::command_launch_line_with_env(
+            dir.path(),
+            "/bin/sh",
+            &native,
+            Some(snapshot.path()),
+        )
+        .unwrap();
+        let setup =
+            runner::environment_setup_line(&cd, &["MULTIVERSE_NEXUS_TOKEN"], Some(snapshot.path()));
+        let agent_start_line = format!("{setup} && /bin/sh -c {}", shell_quote(&native[1]));
+        for line in [&command_line, &agent_start_line] {
+            assert!(!line.contains(live.to_str().unwrap()), "{line}");
+            assert!(!line.contains("validated-value"), "{line}");
+            let output = std::process::Command::new("/bin/sh")
+                .env_clear()
+                .args(["-c", line])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert_eq!(output.stdout, b"validated-value|");
+            assert!(!marker.exists(), "hostile live content was sourced");
+        }
+
+        // Private: a 0600 regular file in a 0700 directory under the state
+        // dir, owned by the current uid — and removed once released.
+        let uid = rustix::process::getuid().as_raw();
+        let snapshot_dir = state.join(LANE_ENV_SNAPSHOT_DIR);
+        assert_eq!(snapshot.path().parent(), Some(snapshot_dir.as_path()));
+        let file = std::fs::symlink_metadata(snapshot.path()).unwrap();
+        assert!(file.is_file());
+        assert_eq!(file.mode() & 0o7777, 0o600);
+        assert_eq!(file.uid(), uid);
+        let folder = std::fs::symlink_metadata(&snapshot_dir).unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(folder.mode() & 0o7777, 0o700);
+        assert_eq!(folder.uid(), uid);
+        let path = snapshot.path().to_owned();
+        drop(snapshot);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&snapshot_dir).unwrap().count(), 0);
+
+        // Replaying either launch after release must refuse, even though the
+        // configured live file still exists. The agent stand-in prints a pipe
+        // even without TOKEN, so empty stdout proves it never ran.
+        for line in [&command_line, &agent_start_line] {
+            let output = std::process::Command::new("/bin/sh")
+                .env_clear()
+                .args(["-c", line])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            assert!(output.stdout.is_empty(), "agent ran: {output:?}");
+            assert_eq!(
+                output.stderr,
+                b"multiverse: cannot source lane environment snapshot\n"
+            );
+            assert!(!marker.exists(), "hostile live content was sourced");
+        }
+    }
+
+    /// Card `20261218-b-ff0aed`: no snapshot is made when it cannot be made
+    /// privately, and the refusal is the ordinary validation error.
+    #[test]
+    fn lane_env_snapshot_fails_closed_without_a_private_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("lane.env");
+        std::fs::write(&live, "TOKEN=private-test-canary\n").unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loose = dir.path().join("loose");
+        std::fs::create_dir_all(loose.join(LANE_ENV_SNAPSHOT_DIR)).unwrap();
+        std::fs::set_permissions(
+            loose.join(LANE_ENV_SNAPSHOT_DIR),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let linked = dir.path().join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, linked.join(LANE_ENV_SNAPSHOT_DIR)).unwrap();
+        for state in [&loose, &linked] {
+            let error = snapshot_lane_env_file(&live, state)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(live.to_str().unwrap()), "{error}");
+            assert!(error.contains("line 1:"), "{error}");
+            assert!(error.contains("private launch snapshot"), "{error}");
+            assert!(!error.contains("private-test-canary"));
+        }
+        assert_eq!(
+            std::fs::read_dir(loose.join(LANE_ENV_SNAPSHOT_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+
+        // An invalid live file refuses before any snapshot dir is created.
+        std::fs::write(&live, "TOKEN=private-test-canary;bad\n").unwrap();
+        let fresh = dir.path().join("fresh");
+        assert!(snapshot_lane_env_file(&live, &fresh).is_err());
+        assert!(!fresh.exists());
+    }
+
+    /// Card `20261218-b-ff0aed`: a snapshot left by a killed dispatch is
+    /// swept once older than [`LANE_ENV_SNAPSHOT_MAX_AGE`]; a live one stays.
+    #[test]
+    fn lane_env_stale_snapshots_are_swept_and_fresh_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("lane.env");
+        std::fs::write(&live, "TOKEN=private-test-canary\n").unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let state = dir.path().join("state");
+        let stale = snapshot_lane_env_file(&live, &state).unwrap();
+        let fresh = snapshot_lane_env_file(&live, &state).unwrap();
+        assert_ne!(stale.path(), fresh.path());
+        std::fs::File::options()
+            .write(true)
+            .open(stale.path())
+            .unwrap()
+            .set_modified(SystemTime::now() - LANE_ENV_SNAPSHOT_MAX_AGE - Duration::from_secs(60))
+            .unwrap();
+        sweep_stale_lane_env_snapshots(&state);
+        assert!(!stale.path().exists());
+        assert!(fresh.path().exists());
+    }
+
     #[test]
     fn request_from_captures_this_lanes_flags() {
         let args = matches(&[
@@ -8220,6 +8795,102 @@ mod tests {
         );
         assert!(critic_vendor_warning(Some("critic"), &["lane".into()], &[]).is_none());
         assert!(critic_vendor_warning(Some("builder"), &[], &[]).is_none());
+    }
+
+    #[test]
+    fn cited_task_ids_match_the_task_id_shape_once_each_in_order() {
+        assert_eq!(
+            cited_task_ids(
+                "see scout task 20261219-scout-3b8ed7's findings, `20261218-builder-aaaaaa-2`, \
+                 multiverse/20261101-fixer-abcdef and 20261219-scout-3b8ed7 again; \
+                 20261219-scout-3b8ed7-findings.",
+                &[],
+            ),
+            vec![
+                "20261219-scout-3b8ed7",
+                "20261218-builder-aaaaaa-2",
+                "20261101-fixer-abcdef",
+            ]
+        );
+        for not_a_citation in [
+            "card 20261219-b-888291",
+            "20261219-scout-3b8ed7a",
+            "x20261219-scout-3b8ed7",
+            "lane-20261219-scout-3b8ed7",
+            "2026121-scout-3b8ed7",
+            "20261219-Scout-3b8ed7",
+            "20261219-scout-3b8eg7",
+            "20261219--3b8ed7",
+        ] {
+            assert!(
+                cited_task_ids(not_a_citation, &[]).is_empty(),
+                "{not_a_citation}"
+            );
+        }
+        assert!(cited_task_ids(
+            "continue 20261219-builder-ffc4b1",
+            &["20261219-builder-ffc4b1-2", "20261219-builder-ffc4b1"]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn cited_results_stop_copying_at_the_file_cap_and_name_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ids: Vec<String> = (0..CITED_RESULT_MAX_FILES + 2)
+            .map(|n| format!("20261219-scout-{n:06x}"))
+            .collect();
+        for id in &ids {
+            let task = root.join(".multiverse/tasks").join(id);
+            std::fs::create_dir_all(&task).unwrap();
+            std::fs::write(task.join("result.md"), id).unwrap();
+        }
+        let cited = resolve_cited_results(&root, &ids);
+        let copied = cited
+            .iter()
+            .filter(|c| matches!(c.outcome, CitedOutcome::Copied { .. }))
+            .count();
+        assert_eq!(copied, CITED_RESULT_MAX_FILES);
+        assert_eq!(cited[CITED_RESULT_MAX_FILES].outcome, CitedOutcome::Skipped);
+        let section = cited_results_section("20261219-builder-ffffff", &cited).unwrap();
+        assert!(section.contains(&format!(
+            "- {} — skipped: only the first 8 cited results are copied",
+            ids[CITED_RESULT_MAX_FILES + 1]
+        )));
+
+        let task_dir = root.join("new-task");
+        std::fs::create_dir(&task_dir).unwrap();
+        write_cited_copies(&task_dir, &cited).unwrap();
+        assert_eq!(
+            std::fs::read_dir(task_dir.join("cited")).unwrap().count(),
+            CITED_RESULT_MAX_FILES
+        );
+    }
+
+    #[test]
+    fn cited_results_refuse_a_link_to_a_file_not_named_result_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        let task = root.join(".multiverse/tasks/20261219-scout-abcdef");
+        std::fs::create_dir_all(&task).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), task.join("result.md")).unwrap();
+        let cited = resolve_cited_results(&root, &["20261219-scout-abcdef".to_string()]);
+        assert_eq!(
+            cited[0].outcome,
+            CitedOutcome::Refused("its result.md links to a file that is not a result.md")
+        );
+    }
+
+    #[test]
+    fn cited_results_section_lands_between_context_and_write_scope() {
+        let brief = "# Task t\n\n## Goal\nwork\n\n## Context already established\n- a\n\n## Write scope\ndeclared\n";
+        assert_eq!(
+            splice_cited_results(brief, "## Cited task results (read-only copies)\n- x"),
+            "# Task t\n\n## Goal\nwork\n\n## Context already established\n- a\n\n\
+             ## Cited task results (read-only copies)\n- x\n\n## Write scope\ndeclared\n"
+        );
     }
 
     #[test]
@@ -11967,7 +12638,7 @@ review_scope = "repo"
         );
     }
 
-    /// Same rename fallback as [`live_seat_counts`], applied to the
+    /// Same rename fallback as [`mv_engine::seatstate::working_cap_counts`], applied to the
     /// startup-grace window (`grace_open_counts`): an unrecorded task
     /// whose `account=` is gone from config still credits the live short
     /// while Herdr has not caught up.
@@ -12405,6 +13076,65 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         config.accounts["seat"].clone()
+    }
+
+    /// Card `20261219-b-888291`: an `--into` round resolves citations at
+    /// its own launch, finding the adopted lane's earlier result there.
+    #[test]
+    fn into_round_copies_a_result_cited_from_the_adopted_lane() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let worktrees = mv_state::worktrees::Worktrees::new(&project).unwrap();
+        let existing = worktrees.create("20261101-builder-aaaaaa", "HEAD").unwrap();
+        let earlier = existing
+            .path
+            .join(".multiverse/tasks/20261101-builder-aaaaaa");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(earlier.join("result.md"), "earlier result\n").unwrap();
+        std::fs::write(earlier.join("status"), "done\n").unwrap();
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut store = store_for(
+            &project,
+            config_dir.path(),
+            Role::Builder,
+            "20261102-builder-bbbbbb",
+        );
+        store.task_text = "finish what 20261101-builder-aaaaaa started".into();
+        store.write_scope = "declared".into();
+        store.into = Some("20261101-builder-aaaaaa".into());
+        let launch = store.prepare().unwrap();
+        let relative =
+            ".multiverse/tasks/20261102-builder-bbbbbb/cited/20261101-builder-aaaaaa.result.md";
+        assert!(launch.brief.contains(&format!(
+            "- `{relative}` — 20261101-builder-aaaaaa's result.md, from lane `20261101-builder-aaaaaa`\n"
+        )));
+        // `runner::write_brief` creates the task directory before this hook.
+        std::fs::create_dir_all(launch.cwd.join(".multiverse/tasks/20261102-builder-bbbbbb"))
+            .unwrap();
+        store.record_dispatch(&launch).unwrap();
+        let copy = existing.path.join(relative);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "earlier result\n");
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
     }
 
     #[test]

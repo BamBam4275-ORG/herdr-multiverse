@@ -72,6 +72,7 @@ fn run(sandbox: &Sandbox, args: &[&str]) -> (String, Vec<Vec<String>>) {
     let output = sandbox
         .command(env!("CARGO_BIN_EXE_multiverse"))
         .env("MV_FAKE_HERDR_CALLS", &log)
+        .env("MULTIVERSE_DF_BIN", "/usr/bin/false")
         .args(args)
         .output()
         .unwrap();
@@ -145,6 +146,21 @@ fn named_tick_output_stays_unchanged() {
     edit(&sandbox, |state| {
         state["agents"][0]["name"] = json!("demo-nexu-ns");
     });
+    // Keep this fleet to its named project so no unrelated missing Nexus
+    // legitimately needs the recovery fetch.
+    let config_path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap().replace(
+        &format!(
+            "[projects.recipient]\npath = '{}'\n",
+            sandbox.recipient.display()
+        ),
+        "",
+    );
+    let config = config.replace(
+        "[activity.pairs]\ndemo = [\"recipient\"]\nrecipient = [\"demo\"]\n",
+        "",
+    );
+    fs::write(config_path, config).unwrap();
     let (text, calls) = run(&sandbox, &["sweep", "--tick"]);
     assert_eq!(
         text.lines().find(|line| line.starts_with("demo: ticked")),
@@ -153,11 +169,129 @@ fn named_tick_output_stays_unchanged() {
     assert!(!calls
         .iter()
         .any(|args| args.starts_with(&["agent".into(), "rename".into()])));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|args| args.as_slice() == ["workspace", "list"])
+            .count(),
+        1,
+        "only the existing heartbeat fetch: {calls:?}"
+    );
+    assert_eq!(scoped_pane_lists(&calls), 0);
+}
+
+fn scoped_pane_lists(calls: &[Vec<String>]) -> usize {
+    calls
+        .iter()
+        .filter(|args| args.starts_with(&["pane".into(), "list".into(), "--workspace".into()]))
+        .count()
+}
+
+#[test]
+fn sweep_ticks_a_labelled_pane_without_a_roster_agent() {
+    let (sandbox, pane) = fixture();
+    let config_path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    // A gauge-capable backup makes the gauge lookup run too, even though
+    // the recovered Nexus belongs to the Codex home seat.
+    fs::write(config_path, format!(
+        "{config}\n[accounts.backup]\nkind = 'claude'\nshort = 'bk'\ncommand = 'fake-claude'\nconfig_dir_var = 'CLAUDE_CONFIG_DIR'\nconfig_dir = '{}'\npool = 'claude:backup'\n",
+        sandbox.root.join("home").display()
+    )).unwrap();
+    edit(&sandbox, |state| state["agents"] = json!([]));
+    let (text, calls) = run(&sandbox, &["sweep", "--tick"]);
+    assert!(text.contains("demo: ticked\n"), "{text}");
+    assert_eq!(scoped_pane_lists(&calls), 1, "{calls:?}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|args| args.as_slice() == ["workspace", "list"])
+            .count(),
+        3,
+        "recovery, gauge lookup and heartbeat must share the scoped response: {calls:?}"
+    );
+    assert_eq!(calls.iter().filter(|args| {
+        args.starts_with(&["agent".into(), "prompt".into()])
+            && matches!(args.get(2), Some(target) if target == &pane || target == "demo-nexu-ns")
+    }).count(), 1, "{calls:?}");
+}
+
+#[test]
+fn sweep_previews_a_labelled_pane_without_a_roster_agent() {
+    let (sandbox, pane) = fixture();
+    edit(&sandbox, |state| state["agents"] = json!([]));
+    let (text, calls) = run(&sandbox, &["sweep", "--tick", "--dry-run"]);
+    // The fake refuses agent reads without a roster entry. Recovery must
+    // still reach that existing read gate, addressed by the pane id.
+    assert!(text.contains("demo: skipped (unreadable)"), "{text}");
+    assert!(
+        calls
+            .iter()
+            .any(|args| args.starts_with(&["agent".into(), "read".into(), pane.clone()])),
+        "{calls:?}"
+    );
+    assert_eq!(scoped_pane_lists(&calls), 1, "{calls:?}");
+    assert!(
+        !calls.iter().any(|args| {
+            args.starts_with(&["agent".into(), "rename".into()])
+                || args.starts_with(&["agent".into(), "prompt".into()])
+        }),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn sweep_refuses_two_labelled_panes_without_roster_agents() {
+    let (sandbox, _) = fixture();
+    edit(&sandbox, |state| {
+        state["agents"] = json!([]);
+        let mut pane = state["panes"][0].clone();
+        pane["pane_id"] = json!("duplicate");
+        state["panes"].as_array_mut().unwrap().push(pane);
+    });
+    let (text, calls) = run(&sandbox, &["sweep", "--tick"]);
+    assert!(
+        text.contains("demo: skipped (no Nexus: 2 unnamed candidates)"),
+        "{text}"
+    );
+    assert_eq!(scoped_pane_lists(&calls), 1, "{calls:?}");
+    assert!(
+        !calls.iter().any(|args| {
+            args.starts_with(&["agent".into(), "rename".into()])
+                || args.starts_with(&["agent".into(), "prompt".into()])
+        }),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn sweep_does_not_probe_a_workspace_it_cannot_identify() {
+    let (sandbox, _) = fixture();
+    edit(&sandbox, |state| {
+        state["agents"] = json!([]);
+        state["workspaces"] = json!([]);
+    });
+    let (text, calls) = run(&sandbox, &["sweep", "--tick"]);
+    assert!(text.contains("demo: skipped (no Nexus)"), "{text}");
+    assert_eq!(scoped_pane_lists(&calls), 0, "{calls:?}");
+    assert!(
+        !calls.iter().any(|args| {
+            args.starts_with(&["agent".into(), "rename".into()])
+                || args.starts_with(&["agent".into(), "prompt".into()])
+        }),
+        "{calls:?}"
+    );
 }
 
 #[test]
 fn unsafe_cwds_and_foreign_workspaces_are_never_adopted() {
-    for case in ["worker", "cwd", "workspace", "no-agent", "missing-cwd"] {
+    for case in [
+        "worker",
+        "cwd",
+        "workspace",
+        "unlabelled-no-agent",
+        "missing-cwd",
+    ] {
         let (sandbox, _) = fixture();
         let worker = sandbox.project.join(".multiverse/worktrees/lane");
         fs::create_dir_all(&worker).unwrap();
@@ -171,7 +305,10 @@ fn unsafe_cwds_and_foreign_workspaces_are_never_adopted() {
                 state["agents"][0]["foreground_cwd"] = json!(sandbox.recipient);
             }
             "workspace" => state["workspaces"][0]["label"] = json!("recipient"),
-            "no-agent" => state["agents"] = json!([]),
+            "unlabelled-no-agent" => {
+                state["agents"] = json!([]);
+                state["panes"][0]["label"] = json!("terminal");
+            }
             "missing-cwd" => {
                 state["agents"][0].as_object_mut().unwrap().remove("cwd");
                 state["agents"][0]
