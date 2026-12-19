@@ -1,0 +1,47 @@
+{
+  "id": "add-vendor-family-lead",
+  "description": "Intentional Rust-only difference from the frozen Python oracle (card 20261123-b-4700bb): `add --dry-run` now writes `onboard`'s recommended chain set instead of `cli.py` `_cmd_add_locked`'s vendor-family order, so `--impl python` is expected to fail this scenario. Two vendors; Builder has only chatgpt so its lead is chatgpt, and Critic (recommended chatgpt then grok) leads off Builder's vendor onto grok. Seer's recommended vendors are chatgpt then claude, so it keeps only the chatgpt seat and is no longer moved off Critic's lead (no `# seer:` comment). Chains use current role keys. Writes nothing.",
+  "dirs": {
+    "codex-home": {},
+    "grok-home": {}
+  },
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": { "README.md": "hi\n" }
+    },
+    "newrepo": {
+      "git": true,
+      "files": { "README.md": "new\n" }
+    }
+  },
+  "home": {
+    "config_toml": "[accounts.aa-grok]\nkind = \"grok\"\nshort = \"ag\"\nconfig_dir_var = \"GROK_HOME\"\nconfig_dir = \"{{DIR:grok-home}}\"\npool = \"grok\"\n\n[accounts.zz-chatgpt]\nkind = \"codex\"\nshort = \"zc\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home}}\"\npool = \"chatgpt:work\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[roles.builder]\nwrite_scope = \"none\"\n[roles.builder.models]\ncodex = \"gpt-test\"\n\n[roles.critic]\nwrite_scope = \"none\"\n[roles.critic.models]\ncodex = \"gpt-test\"\ngrok = \"grok-test\"\n\n[roles.seer]\nwrite_scope = \"none\"\n[roles.seer.models]\ncodex = \"gpt-test\"\ngrok = \"grok-test\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["add", "{{PROJECT:newrepo}}", "--dry-run"],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "Would append to <STATE_DIR>/config.toml:",
+          "[projects.newrepo.chains]",
+          "# Recommended set: critic off builder's vendor",
+          "builder = [\"zz-chatgpt\"]",
+          "seer = [\"zz-chatgpt\"]\n",
+          "critic = [\"aa-grok\", \"zz-chatgpt\"]"
+        ],
+        "stdout_not_contains": [
+          "# seer:",
+          "moved off grok"
+        ]
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true },
+    { "root": "newrepo", "unchanged": true }
+  ]
+}

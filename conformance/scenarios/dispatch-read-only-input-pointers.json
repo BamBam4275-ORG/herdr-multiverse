@@ -1,0 +1,53 @@
+{
+  "id": "dispatch-read-only-input-pointers",
+  "description": "Rust accepts read-only --input as absolute read-in-place pointers in the brief. Relative paths resolve from the invocation cwd, duplicate basenames do not collide, and dry-run creates nothing. This intentionally differs from the frozen Python refusal.",
+  "dirs": {
+    "codex-home": {}
+  },
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n",
+        "notes.md": "read-only evidence\n",
+        "other/notes.md": "second evidence\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[accounts.scout-seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home}}\"\npool = \"codex:test\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nscout = [\"scout-seat\"]\n\n[roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\ncodex = \"gpt-test\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "dispatch",
+        "--dry-run",
+        "--role",
+        "scout",
+        "--input",
+        "notes.md",
+        "--input",
+        "other/notes.md",
+        "{{PROJECT:sandbox}}",
+        "map the repo"
+      ],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "## Read these inputs:",
+          "<PROJECT:sandbox>/notes.md",
+          "<PROJECT:sandbox>/other/notes.md"
+        ],
+        "stderr": ""
+      }
+    }
+  ],
+  "expect_tree": [
+    {
+      "root": "sandbox",
+      "unchanged": true
+    }
+  ]
+}

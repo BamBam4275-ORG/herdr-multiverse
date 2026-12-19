@@ -1,0 +1,33 @@
+{
+  "id": "review-policy-lane-merged-new-subject",
+  "description": "`review-policy --lane TASK_ID` still classifies a lane whose branch is already gone after a no-ff merge that used the current `Merge lane <task_id>` subject (card 20261212-b-c08c74). The old-form fixture review-policy-lane-merged.json keeps git's default `Merge branch 'multiverse/<task_id>'` subject so history readers still recover that on-disk form; this scenario is the new-form neighbour. `_merged_lane_tip`/`merged_lane_tip` must recover the lane's last commit from the merge commit's second parent rather than refusing with 'no branch to diff against'. Read-only: no Herdr call.",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": { "README.md": "hi\n" },
+      "lanes": {
+        "20261101-fixer-abcdef": {
+          "files": { "src/auth/login.rs": "changed\n" },
+          "merge": "lane"
+        }
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["review-policy", "--lane", "20261101-fixer-abcdef"],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout": "<ID>: auth"
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true }
+  ]
+}

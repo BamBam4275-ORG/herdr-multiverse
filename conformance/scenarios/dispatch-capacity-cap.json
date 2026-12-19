@@ -1,0 +1,57 @@
+{
+  "id": "dispatch-capacity-cap",
+  "description": "`accounts limit <seat> <cap>` writes seat-state.json persistently. Only a CAPPED seat ever triggers the live `agent list` call `_open_counts` / `live_open_counts` makes (accounts.py: an uncapped seat never reaches it). Both scripted calls below fail (exit 1): Rust retries `agent list` once (card 20261209-b-648fa2 / task 20261210-builder-e51c6d), so the open-agent count stays unreadable after the last attempt. INTENTIONAL DIVERGENCE from the frozen Python oracle (commit 772d42c, task 20261205-builder-3bd922; see conformance/README.md \"Intentional divergences from the frozen oracle\"): Python (and card 20261102-b-15ee38's earlier port) read None as AT-CAPACITY for a capped seat and fell back to seat-b with 'skipped seat-a: at cap: open-agent count unreadable'. Rust now fails open for the per-seat cap: dispatch --dry-run still selects seat-a (outcome chain-primary) and prints a stderr warning that per-seat caps are unchecked while fleet-wide max_concurrent is still enforced, naming the last-attempt kind after 'Herdr unreachable' (`non-zero exit` here). Python makes one `agent list` call; the second transcript entry is Rust-only. Replaying this scenario with `--impl python` now fails step 1 by design.",
+  "dirs": {
+    "codex-home-a": {},
+    "codex-home-b": {}
+  },
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": { "README.md": "hi\n" }
+    }
+  },
+  "home": {
+    "config_toml": "[accounts.seat-a]\nkind = \"codex\"\nshort = \"sa\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home-a}}\"\npool = \"codex:a\"\n\n[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home-b}}\"\npool = \"codex:b\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nexplorer = [\"seat-a\", \"seat-b\"]\n\n[roles.explorer]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.explorer.models]\ncodex = \"gpt-test\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["accounts", "limit", "seat-a", "1"],
+      "transcript": [],
+      "expect": {
+        "exit": 0
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "argv": ["dispatch", "--dry-run", "{{PROJECT:sandbox}}", "map the repo"],
+      "transcript": [
+        {
+          "match_argv": ["agent", "list"],
+          "reply": { "exit": 1, "stderr": "connection refused" }
+        },
+        {
+          "match_argv": ["agent", "list"],
+          "reply": { "exit": 1, "stderr": "connection refused" }
+        }
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "account     seat-a   (pool: codex:a)",
+          "outcome     chain-primary",
+          "selected    seat-a"
+        ],
+        "stdout_not_contains": [
+          "selected    seat-b",
+          "chain-fallback",
+          "skipped     seat-a"
+        ],
+        "stderr_contains": [
+          "warning: open-agent count unreadable (Herdr unreachable: non-zero exit); per-seat caps unchecked, fleet-wide max_concurrent still enforced"
+        ]
+      }
+    }
+  ]
+}

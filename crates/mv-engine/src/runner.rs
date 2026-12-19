@@ -1,0 +1,12175 @@
+//! Runs a planned dispatch: acquires the fleet lock, starts the
+//! Herdr agent, releases before the readiness wait.
+//!
+//! The planner, lock, and worktree modules are separate ownership lanes.
+//! [`DispatchStore`] is their required adapter: it must allocate/rebind the
+//! task under the project lock and create/adopt/verify writer worktrees.
+//! Neither this module nor a Herdr state alone declares a task successful.
+
+use std::collections::HashSet;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use mv_herdr::argv::{self, HerdrCommand};
+use mv_herdr::envelope::{pane_id_from, AgentState, CommandResult, HerdrErrorCode};
+use serde_json::Value;
+use time::OffsetDateTime;
+
+use crate::blocking_prompt;
+use crate::codex_trust;
+use crate::codex_worktree_permissions;
+use crate::grok_trust;
+use crate::limits;
+
+mod agy_trust;
+
+/// Errors produced while preparing, starting, or driving a dispatch.
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    /// A dispatch was refused outright, with a human-readable reason (e.g.
+    /// a failed admission check or an exhausted agent-name budget).
+    #[error("{0}")]
+    Refused(String),
+    /// A lower-level Herdr protocol/transport call failed.
+    #[error("{0}")]
+    Herdr(#[from] mv_herdr::error::HerdrError),
+    /// A filesystem or process I/O call failed.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// The pane is up but showing something (a dialog, a menu) a human must
+    /// resolve before the runner can continue.
+    #[error("agent {agent} in pane {pane} needs attention: {reason}")]
+    NeedsAttention {
+        agent: String,
+        pane: String,
+        reason: String,
+    },
+}
+
+/// Fully bound launch, returned by `DispatchStore::prepare` while both locks
+/// are held. `native_args` starts with native model/effort arguments from
+/// `mv-herdr` and provider permission/deny rules `prepare` already applied;
+/// [`dispatch`] appends the Codex `fleet` profile definition to it (see
+/// `apply_codex_worktree_permissions`) so the `default_permissions="fleet"`
+/// select `native_args` already carried is never an undefined profile.
+#[derive(Debug, Clone)]
+pub struct PreparedLaunch {
+    pub project_root: PathBuf,
+    pub cwd: PathBuf,
+    pub task_id: String,
+    pub agent_name: String,
+    pub role: String,
+    pub kind: String,
+    pub model: String,
+    pub seat: String,
+    pub brief: String,
+    pub native_args: Vec<String>,
+    /// Account environment; `dispatch` binds MULTIVERSE_TASK_ID to this task.
+    pub environment: Vec<(String, String)>,
+    pub clear_auth: Vec<String>,
+    /// Trusted configuration command, including any leading env assignments.
+    pub command: Option<String>,
+}
+
+/// State integration boundary, with no permissive production default.
+/// Guards must own their locks and unlock on drop. All callbacks up through
+/// `record_started` run with the fleet lock held; `prepare` also holds the
+/// project lock. `prepare` must recheck admission/halt/seat limits, preserve
+/// review/exclusion decisions, bind a free task id, verify the lane, copy
+/// inputs, and prepare Codex trust/permissions before returning. Policy and
+/// Git lifecycle stay in their owning modules rather than being guessed here.
+pub trait DispatchStore {
+    /// Lock guard type returned by [`lock_fleet`](Self::lock_fleet) and
+    /// [`lock_project`](Self::lock_project); dropping it releases the lock.
+    type Guard;
+    /// Acquire the fleet-wide lock, held until the returned guard drops.
+    fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError>;
+    /// Acquire the per-project lock, held until the returned guard drops.
+    fn lock_project(&mut self) -> Result<Self::Guard, RunnerError>;
+    /// Re-verify concurrency, project floors/ceilings, and the selected
+    /// seat's own cap against *current* fleet state — a fresh chain walk,
+    /// not the plan-time answer — while the fleet lock is held and before
+    /// the project lock/[`prepare`](Self::prepare) even runs. Python's
+    /// `concurrency_or_raise` + `project_slots_or_raise` +
+    /// `recheck_seat_cap` (`runner.py:2440-2452`). The default is a no-op:
+    /// a store with nothing to recheck yet must not start refusing every
+    /// dispatch; a real adapter overrides this with
+    /// `crate::dispatch::check_fleet_capacity` and a fresh selector chain
+    /// walk.
+    fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+        Ok(())
+    }
+    /// Bind and prepare a launch for a planned dispatch, with both locks
+    /// held — see the trait-level doc above for everything this must do
+    /// before returning.
+    fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
+    /// Worker-only environment path the launch line sources: a private
+    /// snapshot of the bytes [`prepare`](Self::prepare) validated, never the
+    /// live configured path (card `20261218-b-ff0aed`). Other launchers
+    /// leave it unset.
+    fn lane_env_file(&self) -> Option<&Path> {
+        None
+    }
+    /// Remove the [`lane_env_file`](Self::lane_env_file) snapshot. Called
+    /// once per [`start_dispatch_at`], after the agent has started (its pane
+    /// shell has already sourced the line) or the attempt has failed.
+    fn release_lane_env(&mut self) {}
+    /// Hub root resolved from this dispatch's already loaded configuration.
+    /// Stores without a configured hub grant no additional access. Never load
+    /// ambient configuration here; the adapter owns the dispatch's inputs.
+    fn hub_root(&self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+    /// Names of agents with no terminal outcome recorded yet, used as the
+    /// starting "taken" set for [`unique_agent_name`](Self::unique_agent_name)
+    /// so a freshly minted name can't collide with one still running.
+    fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError>;
+    /// Recompute collision names from the original project/role/seat when
+    /// available, including the shorter project budget for each instance.
+    fn unique_agent_name(
+        &self,
+        base: &str,
+        taken: &HashSet<String>,
+    ) -> Result<String, RunnerError> {
+        unique_agent_name(base, taken)
+    }
+    /// Append the `event=dispatch` routing-log line before any pane exists
+    /// — Python's `append_routing_log` (`runner.py:2628-2635`), called
+    /// right after the agent's name is minted so the record names the
+    /// agent that will actually run. Unlike [`record_started`](Self::record_started),
+    /// a failure here is not best-effort in Python: `append_routing_log` is
+    /// called with no exception guard there, so a real adapter should let
+    /// this propagate. The default `Ok(())` only covers a store with no
+    /// routing log wired in yet.
+    fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        let _ = launch;
+        Ok(())
+    }
+    /// Re-read the fleet halt immediately before the pane is created, in
+    /// case the fleet was halted mid-plan. Python's equivalent check runs
+    /// in the CLI just before calling the runner (`cli.py:3708-3726`);
+    /// `crate::dispatch::check_halt_before_pane_creation`'s own doc
+    /// comment places this port's call site here instead — "immediately
+    /// before the runner would create a pane" — since this port's CLI does
+    /// not call the runner yet. The default `Ok(())` only covers a store
+    /// with no halt file wired in yet.
+    fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
+        Ok(())
+    }
+    /// Append the `event=pane` routing-log line the instant the pane
+    /// exists — before it is renamed, before the agent is started, before
+    /// `deliver_prompt` ever runs — so a hard kill anywhere between pane
+    /// creation and [`record_started`](Self::record_started)'s own append
+    /// still leaves this task's pane durably known (Scout 67a619 finding
+    /// 1). Without this, a kill in that span leaves `started_pane` and
+    /// `result_pane` both unset forever, `SweepTask::pane` reads `None`,
+    /// and `is_awaiting`/`close_stranded` (`mv_state::tasks`) treat a
+    /// `None` pane as unconditionally gone — fabricating a terminal
+    /// status onto a pane Herdr still reports live under this task's own
+    /// agent. Best effort like `record_started`, not propagated: the pane
+    /// already exists by the time this runs, so a logging failure here
+    /// must not tear down a pane that is otherwise fine. The default
+    /// `Ok(())` only covers a store with no routing log wired in yet.
+    fn record_pane(&mut self, launch: &PreparedLaunch, pane: &str) -> Result<(), RunnerError> {
+        let _ = (launch, pane);
+        Ok(())
+    }
+    /// Append-only started/routing record; failures become warnings.
+    /// `started_at` is this run's own staleness floor (`Dispatched::started_at`,
+    /// captured before the prompt was ever sent), logged as `event=started`'s
+    /// own timestamp rather than the wall time a store happens to call this
+    /// at. A fast agent's `prompt` can write its status file before this
+    /// append runs; stamping the log with "now" instead of `started_at` can
+    /// then land the logged second *after* that write's own second, and
+    /// every other reader of this line (`read_writer_status`'s `since`
+    /// cutoff, `supersede_collision_predecessor` among them) would misread
+    /// that already-written status as a stale leftover from an earlier
+    /// occupant of this task id and default its outcome away from what
+    /// actually happened.
+    fn record_started(
+        &mut self,
+        launch: &PreparedLaunch,
+        pane: &str,
+        started_at: SystemTime,
+    ) -> Result<(), RunnerError>;
+    /// Record this dispatch as `failed-to-start` once a start or prompt
+    /// never lands, so `tasks.resolve` sees a terminal outcome instead of
+    /// AWAITING forever and the fleet-cap slot it held is released.
+    /// Python's `_record_failed_to_start` (`runner.py:2388-2401`), called
+    /// from every failure point between `event=dispatch` and
+    /// `event=started` — including a blocked/needs-attention pane, which
+    /// Python records the same way since it has no separate case for it.
+    /// `pane` is empty when the failure happened before a pane existed.
+    /// Best effort like `record_started`: a logging failure here must not
+    /// replace the dispatch error that caused it. The default `Ok(())`
+    /// only covers a store with no routing log wired in yet.
+    fn record_failed_to_start(
+        &mut self,
+        launch: &PreparedLaunch,
+        pane: &str,
+    ) -> Result<(), RunnerError> {
+        let _ = (launch, pane);
+        Ok(())
+    }
+    /// Tag a `failed-to-start` record with a short, sanitized reason — a
+    /// human reading routing.log can then filter on
+    /// `reason=not-ready-timeout` directly rather than re-deriving it from
+    /// the diagnostic text ("agent ... did not become readable and ready",
+    /// [`wait_ready`]) that is otherwise only ever printed to the CLI and
+    /// lost the moment that process exits. The default delegates to
+    /// [`record_failed_to_start`](Self::record_failed_to_start) and drops
+    /// `reason`, so a store that has not been updated to log it keeps
+    /// compiling and behaving exactly as before this method existed.
+    fn record_failed_to_start_reason(
+        &mut self,
+        launch: &PreparedLaunch,
+        pane: &str,
+        reason: &str,
+    ) -> Result<(), RunnerError> {
+        let _ = reason;
+        self.record_failed_to_start(launch, pane)
+    }
+    /// Trip the pool backing `launch`'s seat, given a settled/failed pane's
+    /// own vendor-exhaustion [`limits::Verdict`] and the pane text it was
+    /// read from. Python's one production call site for an automatic trip
+    /// — `_maybe_trip_breaker`'s `breaker.trip(...)` (`runner.py:3119-3141`),
+    /// reached from both of `dispatch()`'s own failure paths
+    /// (`runner.py:2908-2920`'s `except Exception`, which is this crate's
+    /// `dispatch`'s own failure branch below). `breaker::trip`'s
+    /// `TripRequest` already derives the cooldown from `verdict.kind`,
+    /// escalates repeated trips of `verdict.rule`, and writes `pane_text` as
+    /// evidence given a project root — a real adapter only has to resolve
+    /// `launch.seat`/`launch.kind` to a pool/vendor and a breaker config
+    /// directory, none of which this crate has a type for. Returns whether a
+    /// trip actually happened (`Ok(true)`), so a caller can log/report it;
+    /// the default `Ok(false)` only covers a store with no breaker wired in
+    /// yet — a verdict was still correctly classified either way, so this is
+    /// never treated as an error on its own.
+    ///
+    /// Tripping the breaker here is this port's whole answer to "fall back
+    /// to the next seat in the chain": Python's `dispatch()` never retries
+    /// itself with a different seat either (confirmed against
+    /// `runner.py:2908-3176` — no reselect call anywhere in
+    /// `_maybe_trip_breaker` or its callers). A tripped pool is simply
+    /// skipped by the *next* chain walk (`selector::select`'s
+    /// `BreakerQuery`, already breaker-aware), the same way Python's own
+    /// `AccountSelector.select` skips it afterward.
+    fn trip_breaker(
+        &mut self,
+        launch: &PreparedLaunch,
+        verdict: &limits::Verdict,
+        pane_text: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, RunnerError> {
+        let _ = (launch, verdict, pane_text, now);
+        Ok(false)
+    }
+    /// Run configured setup outside the locks. The adapter owns its bounded
+    /// subprocess and redacted lane-setup.log. Failure prevents prompting.
+    fn setup_lane(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError>;
+    /// Release any half-open trial on a failed start, exactly once. Storage
+    /// errors must not replace the original dispatch error.
+    fn release_trial(&mut self) -> Result<(), RunnerError>;
+    /// Surface best-effort cleanup failures without masking the launch error.
+    fn warn(&mut self, message: &str);
+    /// Whether a failed dispatch should leave its pane open for a human to
+    /// read — Python's `DispatchRunner.keep_pane_on_failure`, which
+    /// defaults to `True` (`runner.py:2344-2346`): the screen is often the
+    /// only evidence of what went wrong, and closing it is destructive.
+    /// Distinct from `close_pane_when_done`, a success-only flag this crate
+    /// does not own yet.
+    fn keep_pane_on_failure(&self) -> bool {
+        true
+    }
+    /// How long to retry `agent start` against a shell that has not
+    /// finished coming up — Python's `SHELL_READY_RETRY_SECONDS`
+    /// (`runner.py:127`), 5 seconds in production. A store overrides this
+    /// downward only for tests; production has no reason to.
+    fn shell_ready_retry(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+}
+
+/// Seam between this module and the Herdr CLI, so tests can swap in a fake
+/// without spawning a real `herdr` process.
+pub trait Herdr {
+    /// Run one Herdr command and return its parsed result.
+    fn call(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+    ) -> Result<CommandResult, RunnerError>;
+}
+
+/// Production [`Herdr`] impl: shells out to the real `herdr` binary via
+/// [`mv_herdr::run::run`].
+pub struct ProcessHerdr;
+
+impl Herdr for ProcessHerdr {
+    fn call(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+    ) -> Result<CommandResult, RunnerError> {
+        Ok(mv_herdr::run::run(command, Some(timeout))?)
+    }
+}
+
+/// Poll cadence and budgets for the readiness/prompt-confirmation waits
+/// below; production uses [`Default::default`], tests shrink it.
+#[derive(Debug, Clone)]
+pub struct Timing {
+    pub readiness: Duration,
+    pub prompt: Duration,
+    pub poll: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            readiness: Duration::from_secs(120),
+            prompt: Duration::from_secs(120),
+            poll: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Upper bound on [`load_multiplier`]. Default budgets of 120 s
+/// therefore never stretch past 360 s, however loaded the host is.
+pub const LOAD_MULTIPLIER_CAP: f64 = 3.0;
+
+/// How much to stretch the readiness and prompt budgets for a host whose
+/// 1-minute load average per CPU is `load_per_cpu` (card
+/// `20261122-b-b8c4b7`). At or below one runnable process per CPU the
+/// budgets are unchanged (`1.0`). Above that, the multiplier is the load
+/// per CPU itself, capped at [`LOAD_MULTIPLIER_CAP`]. In the field, at load
+/// 150-220, a pane needed well over the fixed 120 s to come up. An unknown
+/// or non-finite load reads as `1.0`.
+pub fn load_multiplier(load_per_cpu: Option<f64>) -> f64 {
+    match load_per_cpu {
+        Some(load) if load.is_finite() && load > 1.0 => load.min(LOAD_MULTIPLIER_CAP),
+        _ => 1.0,
+    }
+}
+
+/// The 1-minute load average from `/proc/loadavg` (`0.52 0.58 0.59 1/389
+/// 12345`) or macOS `sysctl -n vm.loadavg` (`{ 1.88 2.01 2.10 }`): the
+/// first number either way.
+fn parse_loadavg(text: &str) -> Option<f64> {
+    text.trim()
+        .trim_start_matches('{')
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// This host's 1-minute load average divided by its CPU count, or `None`
+/// when either cannot be read. Production only; tests pass a load to
+/// [`Timing::scaled_for_load`] instead and never read the real host.
+pub fn host_load_per_cpu() -> Option<f64> {
+    let text = fs::read_to_string("/proc/loadavg").ok().or_else(|| {
+        let output = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })?;
+    let cpus = thread::available_parallelism().ok()?.get();
+    Some(parse_loadavg(&text)? / cpus as f64)
+}
+
+impl Timing {
+    /// These budgets with `readiness` and `prompt` stretched by
+    /// [`load_multiplier`] for `load_per_cpu`. `poll` is left unchanged,
+    /// so a loaded host keeps polling just as often for longer.
+    pub fn scaled_for_load(&self, load_per_cpu: Option<f64>) -> Self {
+        let multiplier = load_multiplier(load_per_cpu);
+        Self {
+            readiness: self.readiness.mul_f64(multiplier),
+            prompt: self.prompt.mul_f64(multiplier),
+            poll: self.poll,
+        }
+    }
+
+    /// [`Timing::default`] scaled for this host's current load. A
+    /// dispatch or council start uses this.
+    pub fn for_host() -> Self {
+        Self::default().scaled_for_load(host_load_per_cpu())
+    }
+}
+
+/// A started, prompted dispatch, returned once the pane exists and the
+/// prompt has been sent — everything a caller needs to watch it run.
+#[derive(Debug)]
+pub struct Dispatched {
+    pub launch: PreparedLaunch,
+    pub pane: String,
+    pub baseline_seq: u64,
+    pub warnings: Vec<String>,
+    /// Wall-clock time this run's brief was written — [`wait_for_result`]'s
+    /// staleness floor. Mirrors Python's `_status_predates_run`
+    /// (`tasks.py:811-839`): a status file older than this run's own start
+    /// is a leftover from a previous occupant of this task id, never this
+    /// run's own result (`critic-history-compat.md` finding 6).
+    pub started_at: SystemTime,
+}
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn checked(
+    herdr: &mut impl Herdr,
+    command: HerdrCommand,
+    timeout: Duration,
+) -> Result<CommandResult, RunnerError> {
+    let result = herdr.call(&command, timeout)?;
+    if !result.ok() {
+        return Err(RunnerError::Refused(format!(
+            "{}: {}",
+            command.purpose,
+            result.message()
+        )));
+    }
+    if command.expects_json
+        && !result
+            .payload
+            .as_ref()
+            .is_some_and(|p| p["result"].is_object())
+    {
+        return Err(RunnerError::Refused(format!(
+            "{}: missing JSON result",
+            command.purpose
+        )));
+    }
+    Ok(result)
+}
+
+fn validate(launch: &PreparedLaunch) -> Result<(), RunnerError> {
+    if !mv_state::paths::is_valid_task_id(&launch.task_id) || launch.agent_name.trim().is_empty() {
+        return Err(RunnerError::Refused("invalid task id or agent name".into()));
+    }
+    if ![
+        "nexus",
+        "scout",
+        "builder",
+        "archivist",
+        "critic",
+        "seer",
+        "council",
+        "artisan",
+        "watcher",
+    ]
+    .contains(&launch.role.as_str())
+    {
+        return Err(RunnerError::Refused(
+            "launch requires a current role name".into(),
+        ));
+    }
+    if !launch.cwd.is_absolute() || !launch.project_root.is_absolute() {
+        return Err(RunnerError::Refused("launch paths must be absolute".into()));
+    }
+    if launch.kind == "claude"
+        && launch
+            .command
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(RunnerError::Refused(
+            "Claude requires an account command wrapper".into(),
+        ));
+    }
+    if launch.clear_auth.iter().any(|name| {
+        name.is_empty()
+            || name.as_bytes()[0].is_ascii_digit()
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }) {
+        return Err(RunnerError::Refused("invalid auth variable name".into()));
+    }
+    if let Some(command) = &launch.command {
+        command_words(command)?;
+    }
+    Ok(())
+}
+
+fn task_dir(launch: &PreparedLaunch) -> PathBuf {
+    launch.cwd.join(".multiverse/tasks").join(&launch.task_id)
+}
+
+/// Fresh task directories prevent accidental overwrite on redispatch. The
+/// store must rebind collisions while holding its project lock. Fsync the
+/// brief and its directory before any pane or prompt can observe it.
+fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+    let state = launch.cwd.join(".multiverse");
+    let tasks = state.join("tasks");
+    for path in [&state, &tasks] {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(path)?.is_dir() {
+                    return Err(RunnerError::Refused(
+                        "task parent is not a real directory".into(),
+                    ));
+                }
+                // Critic finding 11: Python always `chmod(0o700)`s `tasks/`
+                // and the task dir, even when they already existed — a
+                // pre-existing 0755 `.multiverse`/`tasks` (e.g. the shared
+                // checkout a reader uses) must not stay world-readable just
+                // because this dispatch did not create it.
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let directory = task_dir(launch);
+    DirBuilder::new().mode(0o700).create(&directory)?;
+    let brief = directory.join("brief.md");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&brief)?;
+    file.write_all(launch.brief.as_bytes())?;
+    file.sync_all()?;
+    File::open(&directory)?.sync_all()?;
+    File::open(&tasks)?.sync_all()?;
+    File::open(&state)?.sync_all()?;
+    File::open(&launch.cwd)?.sync_all()?;
+    Ok(brief)
+}
+
+/// Card `20261124-b-258fad`: the command route's full launch line —
+/// `cd`, env-prefix words, the seat command and every native arg, the
+/// Codex fleet permission table included — runs to several KB, past the
+/// 1024-byte line Herdr will type into a canonical-mode terminal. Write it
+/// to `launch.sh` in the task directory instead, byte-for-byte the line
+/// that used to be typed, and source it from a short `pane run` line:
+/// sourcing (not `exec sh`) keeps today's semantics — same interactive
+/// shell, same env and cwd, and a configured shell-function wrapper still
+/// resolves. Holds nothing the typed line did not already carry, in the
+/// same owner-only task directory as `brief.md`. Rewritten (not
+/// `create_new`) so the never-started retry can reuse it — atomically,
+/// and kept at `0700`.
+fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, RunnerError> {
+    let path = task_dir(launch).join("launch.sh");
+    // Replaced by rename with `0700` already set on the temp fd before
+    // fsync and rename, so a pane sourcing `launch.sh` never sees a
+    // truncated script or a non-executable `0600` window.
+    mv_core::atomic::write_atomic_with_mode(&path, format!("{line}\n").as_bytes(), 0o700)?;
+    Ok(path)
+}
+
+/// [`argv::pane_run`], refused with a clear reason instead of handing
+/// Herdr a line its canonical-mode terminal would reject (card
+/// `20261124-b-258fad`).
+fn pane_run_checked(pane: &str, script: &str) -> Result<HerdrCommand, RunnerError> {
+    if !argv::pane_run_fits(script) {
+        return Err(RunnerError::Refused(format!(
+            "launch line for pane {pane} is {} bytes; Herdr refuses a typed line of {} \
+             bytes or more",
+            script.len(),
+            argv::PANE_RUN_LINE_LIMIT
+        )));
+    }
+    Ok(argv::pane_run(pane, script))
+}
+
+#[path = "naming.rs"]
+pub mod naming;
+
+/// Pick `base`, or the first `base-2`, `base-3`, ... not already in `taken`.
+pub fn unique_agent_name(base: &str, taken: &HashSet<String>) -> Result<String, RunnerError> {
+    if !taken.contains(base) {
+        return Ok(base.into());
+    }
+    for instance in 2..100 {
+        let name = format!("{base}-{instance}");
+        if !taken.contains(&name) {
+            return Ok(name);
+        }
+    }
+    Err(RunnerError::Refused(format!(
+        "no free agent name for {base}"
+    )))
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// Shell quote removal and escapes only: expansions, operators and comment
+/// markers remain literal data for `quote_command_words` to quote safely.
+/// Kept local so this runner-only fix needs no manifest or lockfile changes.
+fn command_words(command: &str) -> Result<Vec<String>, RunnerError> {
+    let invalid =
+        |reason| RunnerError::Refused(format!("config error: invalid launch command: {reason}"));
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quoted = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quoted = None,
+            (Some('\''), _) => word.push(c),
+            (Some('"'), '\\') => {
+                if matches!(chars.peek(), Some('"' | '\\' | '$' | '`' | '\n')) {
+                    let escaped = chars.next().expect("peeked escape");
+                    if escaped != '\n' {
+                        word.push(escaped);
+                    }
+                } else {
+                    word.push(c);
+                }
+            }
+            (Some(_), _) => word.push(c),
+            (None, '\'' | '"') => {
+                quoted = Some(c);
+                started = true;
+            }
+            (None, '\\') => {
+                let escaped = chars.next().ok_or_else(|| invalid("trailing escape"))?;
+                if escaped != '\n' {
+                    word.push(escaped);
+                    started = true;
+                }
+            }
+            (None, _) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, _) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    match quoted {
+        Some('\'') => return Err(invalid("unbalanced single quote")),
+        Some(_) => return Err(invalid("unbalanced double quote")),
+        None => {}
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// Quotes a config `command` word by word before it is spliced into a
+/// `pane run` script (Herdr's own argv takes a single script string; there
+/// is no argv seam to hand it instead). A bare `NAME=value` prefix — the
+/// documented env-wrapper syntax, e.g. `CACHE=1 claude-interactive` — must
+/// keep its `NAME=` unquoted for the shell to recognize it as an
+/// assignment at all: quoting the whole word (`'NAME=value'`) makes the
+/// shell look for a program literally named that instead of setting a
+/// variable. Quoting only the value still blocks injection through it.
+/// Every word once the prefix ends, including the binary/function name
+/// itself, is quoted in full, the same way `native_args` already are —
+/// quoting survives function-name lookup (quote removal happens before a
+/// command word is resolved), so a configured shell-function wrapper still
+/// runs. Shell quotes and escapes are removed before re-quoting each word;
+/// malformed quoting is a configuration error, never a whitespace fallback.
+fn quote_command_words(command: &str) -> Result<String, RunnerError> {
+    let mut quoted = Vec::new();
+    let mut in_prefix = true;
+    for word in command_words(command)? {
+        if in_prefix {
+            if let Some((name, value)) = word.split_once('=') {
+                if is_shell_identifier(name) {
+                    quoted.push(format!("{name}={}", quote(value)));
+                    continue;
+                }
+            }
+            in_prefix = false;
+        }
+        quoted.push(quote(&word));
+    }
+    Ok(quoted.join(" "))
+}
+
+#[cfg(test)]
+type CommandLaunchLineHook = fn(&str, &str, &[String]) -> Result<String, RunnerError>;
+
+#[cfg(test)]
+std::thread_local! {
+    static COMMAND_LAUNCH_LINE_HOOK: std::cell::Cell<Option<CommandLaunchLineHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Builds the command route's `launch.sh` line from an already-formatted
+/// `cd <cwd>` prefix so `start_agent_in_pane` builds `cd` once and reuses it
+/// for both `launch.sh` and the `pane run` sourcing line.
+fn command_launch_line_with_cd(
+    cd: &str,
+    command: &str,
+    native_args: &[String],
+    lane_env_file: Option<&Path>,
+) -> Result<String, RunnerError> {
+    #[cfg(test)]
+    if let Some(hook) = COMMAND_LAUNCH_LINE_HOOK.get() {
+        return hook(cd, command, native_args);
+    }
+    let command = quote_command_words(command)?;
+    let args = native_args
+        .iter()
+        .map(|s| quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let setup = environment_setup_line(cd, &["MULTIVERSE_NEXUS_TOKEN"], lane_env_file);
+    Ok(format!("{setup} && {command} {args}"))
+}
+
+/// The command route's full launch line — `cd`, the shell-quoted
+/// `command` words and every quoted native arg — byte-for-byte what
+/// `start_agent_in_pane` writes to the task's `launch.sh` (card
+/// `20261207-b-942d0e`). Public so the dispatch dry-run preview prints this
+/// exact line, and refuses malformed quoting with the same error, instead
+/// of re-deriving it.
+pub fn command_launch_line(
+    cwd: &Path,
+    command: &str,
+    native_args: &[String],
+) -> Result<String, RunnerError> {
+    let cd = format!("cd {}", quote(&cwd.to_string_lossy()));
+    command_launch_line_with_cd(&cd, command, native_args, None)
+}
+
+/// The shared preview/runner launch builder with an optional project file.
+/// Only its quoted path is included; values never enter a Herdr command.
+pub fn command_launch_line_with_env(
+    cwd: &Path,
+    command: &str,
+    native_args: &[String],
+    lane_env_file: Option<&Path>,
+) -> Result<String, RunnerError> {
+    let cd = format!("cd {}", quote(&cwd.to_string_lossy()));
+    command_launch_line_with_cd(&cd, command, native_args, lane_env_file)
+}
+
+/// Shell setup shared by command launches and Herdr's agent-start route.
+/// The group keeps sourcing conditional on a successful cd and refuses the
+/// agent unless the snapshot is readable and sourced successfully.
+pub fn environment_setup_line(cd: &str, clear: &[&str], lane_env_file: Option<&Path>) -> String {
+    let mut line = format!("{cd} && {}", argv::clear_auth_script(clear));
+    if let Some(path) = lane_env_file {
+        let path = quote(&path.to_string_lossy());
+        // A missing dot operand can exit non-interactive POSIX shells before
+        // an error branch runs. Check readability first for a fixed diagnostic.
+        line.push_str(&format!(
+            " && {{ if [ -r {path} ] && set -a && . {path}; then set +a; \
+             else printf '%s\\n' 'multiverse: cannot source lane environment snapshot' >&2; false; fi; }}"
+        ));
+    }
+    line
+}
+
+fn is_shell_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Human-readable pane title: the running program (the first word of
+/// `launch.command` that isn't an env assignment, falling back to `kind`),
+/// alongside the agent/model/seat/role/task identifiers. Words are split by
+/// the same shell-aware `command_words` the launch line uses, so a quoted
+/// assignment value (`ENV='a b' tool`) is never mistaken for the program
+/// (card `20261207-b-942d0e`); an assignment is a word
+/// `quote_command_words` keeps as one, a shell-identifier `NAME=`.
+pub fn pane_label(launch: &PreparedLaunch) -> String {
+    let program = launch
+        .command
+        .as_deref()
+        .and_then(|command| command_words(command).ok())
+        .and_then(|words| {
+            words.into_iter().find(|word| {
+                !word
+                    .split_once('=')
+                    .is_some_and(|(name, _)| is_shell_identifier(name))
+            })
+        })
+        .unwrap_or_else(|| launch.kind.clone());
+    format!(
+        "{} · {} · {} · {} · {} {}",
+        launch.agent_name, program, launch.model, launch.seat, launch.role, launch.task_id
+    )
+}
+
+/// Python's `_start_agent` (`runner.py:3526-3534`): persists Codex's own
+/// directory-trust decision for this launch's worktree and project root
+/// before the process is started, so the launch never parks on Codex's
+/// interactive trust prompt. A no-op for any other `kind`. `launch.
+/// environment` always carries `(account.config_dir_var, account.
+/// config_dir value)` as its first pair (`RealDispatchStore::prepare`),
+/// which for `kind == "codex"` is always `CODEX_HOME` — `mv_config::load`
+/// refuses a codex account whose `config_dir_var` is anything else.
+fn ensure_codex_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
+    if launch.kind != "codex" {
+        return Ok(());
+    }
+    let config_dir = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "CODEX_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .ok_or_else(|| {
+            RunnerError::Refused(format!(
+                "codex launch for {:?} has no CODEX_HOME in its environment",
+                launch.cwd
+            ))
+        })?;
+    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root).map_err(|e| {
+        RunnerError::Refused(format!(
+            "could not ensure Codex trust for {}: {e}",
+            launch.cwd.display()
+        ))
+    })
+}
+
+/// The Grok counterpart of [`ensure_codex_trust`] (card
+/// `20261122-b-1961a6`): pre-writes Grok's folder-trust decision for this
+/// launch's worktree and project root into the seat's own
+/// `GROK_HOME/trusted_folders.toml` ([`grok_trust::ensure_grok_trusted`]),
+/// so a first dispatch into a repo never parks on Grok's "Do you trust the
+/// contents of this directory?" dialog. A no-op for any other `kind`, and
+/// for a grok launch with no `GROK_HOME` in its environment —
+/// `RealDispatchStore::prepare` always puts it there, and falling back to
+/// Grok's own default home would mean writing a real `~/.grok` nobody
+/// named; the dialog itself is still caught as needs-attention
+/// ([`is_trust_dialog`]) if it ever appears.
+fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
+    if launch.kind != "grok" {
+        return Ok(());
+    }
+    let Some(grok_home) = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "GROK_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+    else {
+        return Ok(());
+    };
+    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root).map_err(|e| {
+        RunnerError::Refused(format!(
+            "could not ensure Grok folder trust for {}: {e}",
+            launch.cwd.display()
+        ))
+    })
+}
+
+/// Antigravity shares HOME rather than the account's dummy config-dir variable.
+/// Custom commands can select a different HOME/settings file; leave those to
+/// the normal trust-dialog path. Pre-write failures must never answer a dialog
+/// or stop the existing needs-attention behavior.
+fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
+    if !is_antigravity_kind(&launch.kind) || launch.command.is_some() {
+        return;
+    }
+    let home = launch
+        .environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .or_else(mv_config::load::resolve_home_dir);
+    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        return;
+    };
+    let hub_root = resolve_dispatch_hub_root(store);
+    let hub_root = prepare_dispatch_hub_mail(store, hub_root);
+    if let Err(error) = agy_trust::ensure_trusted_with_warning(
+        &home,
+        &launch.cwd,
+        &launch.project_root,
+        &launch.task_id,
+        hub_root.as_deref(),
+        &mut |warning| store.warn(warning),
+    ) {
+        store.warn(&format!(
+            "could not pre-trust Antigravity lane {}: {error}; leaving any trust dialog for a human",
+            launch.cwd.display()
+        ));
+    }
+}
+
+/// Port of Python's `_launch_commands` applying `herdr.
+/// codex_worktree_permissions` to `agent_args` (`runner.py:3474-3478`): a
+/// no-op for any other `kind`. The filesystem table is `None` only for a
+/// plan-time call (`codex_worktree_permissions`'s own doc comment) or when
+/// canonicalize fails — by this point in [`dispatch`], `launch.cwd` is the
+/// lane (or, for a reader, the project root) `store.prepare()` already
+/// resolved, so the override is computed here rather than at `prepare`
+/// time, when the worktree the override describes may not exist yet.
+/// `launch.task_id` is passed so a reader dispatch can write
+/// `.multiverse/tasks/<task-id>` without a whole-root `write`. The
+/// writable gitdir and branch ref come from the target worktree (`git
+/// rev-parse --git-dir` / `git symbolic-ref HEAD`), not from that id, so
+/// a `dispatch --into` round can still commit (card `20261204-b-50ab0a`).
+/// Appended after whatever `prepare` already put in `native_args`, the
+/// same order Python's `[*agent_args, "-c", permissions]` uses.
+///
+/// Card `20261122-b-4971ad` plus card `20261122-b-a8b112`: `native_args`
+/// always selects `-c default_permissions="fleet"`. Codex refuses an
+/// undefined profile, so this function always defines `fleet` via
+/// [`codex_worktree_permissions::CODEX_FLEET_PROFILE_EXTENDS`] even when
+/// the filesystem table cannot be built. The select and the profile
+/// therefore cannot diverge. A table that cannot be expressed (card
+/// `20261124-b-2498b4`) refuses the launch instead of running without it.
+/// `MULTIVERSE_STATE_DIR` on the launch environment is passed through as
+/// `fleet_state` so every role can write `<state>/heavy`.
+fn apply_codex_worktree_permissions(
+    store: &mut impl DispatchStore,
+    launch: &mut PreparedLaunch,
+) -> Result<(), RunnerError> {
+    if launch.kind != "codex" {
+        return Ok(());
+    }
+    launch.native_args.push("-c".to_string());
+    launch
+        .native_args
+        .push(codex_worktree_permissions::CODEX_FLEET_PROFILE_EXTENDS.to_string());
+    let hub_root = resolve_dispatch_hub_root(store);
+    let hub_root = prepare_dispatch_hub_mail(store, hub_root);
+    let fleet_state = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
+        .map(|(_, value)| PathBuf::from(value));
+    if let Some(permissions) = codex_worktree_permissions::codex_worktree_permissions(
+        &launch.cwd,
+        &launch.project_root,
+        &launch.task_id,
+        hub_root.as_deref(),
+        fleet_state.as_deref(),
+    )
+    .map_err(|e| RunnerError::Refused(e.to_string()))?
+    {
+        launch.native_args.push("-c".to_string());
+        launch.native_args.push(permissions);
+    }
+    Ok(())
+}
+
+/// Resolve mail access from the same loaded config that selected the project.
+/// `mv-config` already supplies the pathless hub's default root.
+///
+/// # Errors
+///
+/// Returns an error if the configured hub is unresolved or cannot be canonicalized.
+pub fn configured_hub_root(config: &mv_config::load::Config) -> Result<Option<PathBuf>, String> {
+    let Some(project) = config.projects.get(mv_state::activity::HUB_PROJECT_NAME) else {
+        return Ok(None);
+    };
+    let root = project
+        .path
+        .value()
+        .ok_or_else(|| "hub project has no usable configured root".to_string())?;
+    Path::new(root)
+        .canonicalize()
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// An absent hub needs no grant or warning. Resolution failures use the same
+/// dispatch warning channel as other launch preparation failures.
+fn resolve_dispatch_hub_root(store: &mut impl DispatchStore) -> Option<PathBuf> {
+    match store.hub_root() {
+        Ok(root) => root,
+        Err(error) => {
+            store.warn(&format!(
+                "could not resolve hub mail root: {error}; granting no extra hub access"
+            ));
+            None
+        }
+    }
+}
+
+/// Prepare the hub's live mail directory before granting sandbox access,
+/// including when the lane belongs to the hub project itself.
+fn prepare_dispatch_hub_mail(
+    store: &mut impl DispatchStore,
+    hub_root: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let hub = hub_root?;
+    let mail = hub.join(".multiverse").join(mv_state::log::HUB_MAIL_SUBDIR);
+    let (reason, tail) = match mv_state::log::prepare_hub_mail_dir(&hub) {
+        Ok(dir) if dir == mail => return Some(hub),
+        Ok(dir) => (
+            format!("the live log remains in {}", dir.display()),
+            format!(
+                "fix permissions on {} or {}",
+                hub.join(".multiverse")
+                    .join(mv_state::log::ROUTING_LOG_LOCK_FILENAME)
+                    .display(),
+                mail.display()
+            ),
+        ),
+        Err(error) if mv_state::log::is_forked_hub_log_error(&error) => (
+            error.to_string(),
+            "stop old binaries and reconcile both logs".to_string(),
+        ),
+        Err(error) => (
+            error.to_string(),
+            "the lane will not be able to mail home until a non-sandboxed caller migrates the hub"
+                .to_string(),
+        ),
+    };
+    store.warn(&format!(
+        "could not prepare hub mail directory {}: {reason}; granting no extra hub access; {tail}",
+        mail.display()
+    ));
+    None
+}
+
+#[derive(Debug, Clone)]
+struct Rectangle {
+    pane: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn rectangles(result: &CommandResult) -> Option<Vec<Rectangle>> {
+    let panes = result.payload.as_ref()?["result"]["layout"]["panes"].as_array()?;
+    panes
+        .iter()
+        .map(|p| {
+            // Card `20261102-b-01b66f`: each pane's geometry is nested under
+            // its own `rect` object (Python's `herdr.pane_layout`/
+            // `_where_to_split`/`_row_panes` all read `pane.get("rect")`,
+            // never a flat `x`/`y`/`width`/`height` on the pane entry
+            // itself) — reading the flat fields silently finds nothing,
+            // which always sent `placement`/`equalize` down their
+            // layout-unavailable fallback: every dispatch split "right" off
+            // the caller's own pane forever, which is exactly the operator's report
+            // of panes piling up in the hub tab instead of stacking in a
+            // column.
+            let rect = &p["rect"];
+            let rectangle = Rectangle {
+                pane: p["pane_id"].as_str()?.into(),
+                x: rect["x"].as_f64()?,
+                y: rect["y"].as_f64()?,
+                width: rect["width"].as_f64()?,
+                height: rect["height"].as_f64()?,
+            };
+            (rectangle.x.is_finite()
+                && rectangle.y.is_finite()
+                && rectangle.width.is_finite()
+                && rectangle.height.is_finite()
+                && rectangle.width > 0.0
+                && rectangle.height > 0.0)
+                .then_some(rectangle)
+        })
+        .collect()
+}
+
+/// A new pane below this many rows leaves Codex start-up failing with "did
+/// not become readable and ready" (card `20261108-b-35a7f8`): five or more
+/// dispatches were lost to a right column that kept splitting its own
+/// most-recently-created (and already smallest) pane, squashing it toward
+/// nothing with every new worker.
+const MIN_PANE_ROWS: f64 = 12.0;
+
+/// A new pane narrower than this many columns is crowded: an agent's
+/// composer and tool output wrap every few words, and a width split halves
+/// the pane it splits. Unlike `MIN_PANE_ROWS`, this floor never stops a
+/// split — a worker always gets a pane in the caller's own tab, never a new
+/// tab (card `20261212-b-f5b6ea`) — it only makes dispatch warn that the
+/// tab is crowded.
+const MIN_PANE_COLS: f64 = 40.0;
+
+/// `placement`'s decision: which pane to split in two, and which way.
+/// There is deliberately no new-tab outcome (card `20261212-b-f5b6ea`):
+/// every worker pane is a split in the caller's own tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Placement {
+    /// `None` pane means "split `--current`", matching Python's own `None`
+    /// return from `_where_to_split` (`runner.py:728-794`) for both of its
+    /// own believe-neither-the-layout-nor-our-id cases: the origin pane
+    /// missing from the layout here mirrors Python's `mine not in rects`.
+    Split(Option<String>, &'static str),
+}
+
+/// Where to put the next pane: always a split in the origin's own tab,
+/// never a new tab (card `20261212-b-f5b6ea`).
+///
+/// Herdr lays a tab out as a binary split tree: a split divides one pane
+/// in two and nothing else. A `"right"` split never makes a full-height
+/// column, only two panes side by side in the split pane's own row band,
+/// and a `"down"` split only stacks two panes in its own column band. So
+/// the target is chosen across every worker pane — every pane right of
+/// the origin — never by column (card `20261212-b-051b18`): picking "the
+/// rightmost column" kept choosing the pane the last right split made,
+/// crowding every later worker into that one row while the other rows
+/// kept their full width.
+///
+/// While any worker pane can be halved without either half dropping
+/// below `MIN_PANE_ROWS`, the one with the largest area gets a down split
+/// — never the smallest or most recently created pane, which is exactly
+/// what squashed a live builder to 4 rows (card `20261108-b-35a7f8`).
+/// Equal areas resolve to the tallest, then the rightmost, then the lowest
+/// pane. Otherwise the widest worker pane gets a right split, whatever
+/// its width (`crowding_warning` reports a split under `MIN_PANE_COLS`);
+/// equal widths resolve to the largest area, then the rightmost, then the
+/// lowest pane. Each order is total over distinct panes, so the choice
+/// never depends on the order Herdr lists panes in. With no worker pane
+/// yet, the first split is a width split of the origin itself, so no
+/// pane's row count is ever at risk.
+fn placement(current: &str, layout: &[Rectangle]) -> Placement {
+    let Some(origin) = layout.iter().find(|r| r.pane == current) else {
+        return Placement::Split(None, "right");
+    };
+    let workers = layout
+        .iter()
+        .filter(|r| r.x >= origin.x + origin.width - 1.0);
+    let area = |r: &&Rectangle| r.width * r.height;
+    if let Some(roomiest) = workers
+        .clone()
+        .filter(|r| r.height >= 2.0 * MIN_PANE_ROWS)
+        .max_by(|a, b| {
+            area(a)
+                .total_cmp(&area(b))
+                .then(a.height.total_cmp(&b.height))
+                .then(a.x.total_cmp(&b.x))
+                .then(a.y.total_cmp(&b.y))
+        })
+    {
+        return Placement::Split(Some(roomiest.pane.clone()), "down");
+    }
+    let widest = workers.max_by(|a, b| {
+        a.width
+            .total_cmp(&b.width)
+            .then(area(a).total_cmp(&area(b)))
+            .then(a.x.total_cmp(&b.x))
+            .then(a.y.total_cmp(&b.y))
+    });
+    match widest {
+        Some(widest) => Placement::Split(Some(widest.pane.clone()), "right"),
+        None => Placement::Split(Some(current.into()), "right"),
+    }
+}
+
+/// The one dispatch warning line for a width split whose halves fall under
+/// `MIN_PANE_COLS`. The split still happens — a worker is never sent to a
+/// new tab (card `20261212-b-f5b6ea`) — but the tab is now crowded, and
+/// the warning names the pane being split and the size of each half.
+/// `None` for a down split, a split of `--current` (nothing to measure),
+/// or halves at or above the floor.
+fn crowding_warning(decision: &Placement, layout: &[Rectangle]) -> Option<String> {
+    let Placement::Split(Some(pane), "right") = decision else {
+        return None;
+    };
+    let rect = layout.iter().find(|r| r.pane == *pane)?;
+    let half = rect.width / 2.0;
+    (half < MIN_PANE_COLS).then(|| {
+        format!(
+            "the Nexus tab is crowded: splitting pane {pane} ({:.0}x{:.0}) right \
+             leaves two {half:.0}x{:.0} panes, under the {MIN_PANE_COLS:.0}-column floor",
+            rect.width, rect.height, rect.height
+        )
+    })
+}
+
+fn equalize(herdr: &mut impl Herdr, pane: &str) {
+    // Cosmetic, bounded, and fail-open: neither an older Herdr without the
+    // layout surface nor a resize refusal should lose a running dispatch.
+    for _ in 0..10 {
+        let Ok(result) = checked(herdr, argv::pane_layout(pane), COMMAND_TIMEOUT) else {
+            return;
+        };
+        let Some(mut layout) = rectangles(&result) else {
+            return;
+        };
+        for _ in 0..4 {
+            let Some(target) = layout.iter().find(|r| r.pane == pane) else {
+                return;
+            };
+            let rows: Vec<_> = layout
+                .iter()
+                .filter(|r| (r.x - target.x).abs() <= 1.0)
+                .collect();
+            if rows.len() < 2 {
+                return;
+            }
+            let total: f64 = rows.iter().map(|r| r.height).sum();
+            let share = total / rows.len() as f64;
+            let Some(row) = rows.iter().max_by(|a, b| {
+                (share - a.height)
+                    .abs()
+                    .total_cmp(&(share - b.height).abs())
+            }) else {
+                return;
+            };
+            let delta = share - row.height;
+            if delta.abs() <= 1.0 {
+                return;
+            }
+            let Ok(resized) = checked(
+                herdr,
+                argv::pane_resize(&row.pane, "down", delta / total),
+                COMMAND_TIMEOUT,
+            ) else {
+                return;
+            };
+            let Some(resize) = resized.payload.as_ref().map(|p| &p["result"]["resize"]) else {
+                return;
+            };
+            if resize["changed"].as_bool() != Some(true) {
+                return;
+            }
+            let synthetic = CommandResult {
+                payload: Some(serde_json::json!({"result": {"layout": resize["layout"]}})),
+                ..resized.clone()
+            };
+            let Some(next) = rectangles(&synthetic) else {
+                break;
+            };
+            layout = next;
+        }
+    }
+}
+
+/// Panes sharing `anchor`'s row, sorted left to right — Python's
+/// `_row_panes` (`runner.py:803-825`). Exact `y` equality, not the
+/// tolerance-based grouping `equalize` above uses for columns: Python reads
+/// the same rects a fresh `pane layout` or resize reply reports, with no
+/// slack of its own. `None` when `anchor` is not in `layout` at all,
+/// mirroring Python's own `anchor_pane not in rects` case.
+fn row_panes(layout: &[Rectangle], anchor: &str) -> Option<Vec<Rectangle>> {
+    let anchor_y = layout.iter().find(|r| r.pane == anchor)?.y;
+    let mut row: Vec<Rectangle> = layout
+        .iter()
+        .filter(|r| r.y == anchor_y)
+        .map(|r| Rectangle {
+            pane: r.pane.clone(),
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        })
+        .collect();
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    Some(row)
+}
+
+/// Evens out the widths of every pane sharing `anchor`'s row — Python's
+/// `equalize_row` (`runner.py:829-920`). Best-effort, same posture as
+/// `equalize` above: a bad reply, a row of one, or herdr itself missing is
+/// a silent no-op, never a reason to fail the dispatch this tidies up
+/// after. Never touches a pane outside `anchor`'s own row.
+///
+/// One `pane layout` read seeds the row; every pass after that reads the
+/// row straight back off each resize's own reply, never re-polling
+/// layout, same as Python. Each pass walks the row left to right one
+/// boundary at a time: the first resize on a boundary uses the whole
+/// row's width as its distance estimate (a deliberate undershoot per
+/// Python's own comment, since a boundary's containing split is narrower
+/// than the full row for every pane but the first), and each resize after
+/// that recalibrates from how far the previous one actually moved the
+/// divider. Stops once every width is within 1 column of an equal share,
+/// a resize comes back `changed: false`, or 10 passes have run.
+fn equalize_row(herdr: &mut impl Herdr, anchor: &str) {
+    equalize_widths(herdr, anchor, |layout| row_panes(layout, anchor));
+}
+
+/// The worker panes crossing `anchor`'s vertical midpoint, sorted left to
+/// right: one pane per worker column at that height, and never `origin`
+/// (the caller's own pane, the Nexus) or anything left of it. `None` when
+/// either pane is missing from `layout`.
+fn worker_row(layout: &[Rectangle], origin: &str, anchor: &str) -> Option<Vec<Rectangle>> {
+    let home = layout.iter().find(|r| r.pane == origin)?;
+    let target = layout.iter().find(|r| r.pane == anchor)?;
+    let edge = home.x + home.width - 1.0;
+    let middle = target.y + target.height / 2.0;
+    let mut row: Vec<Rectangle> = layout
+        .iter()
+        .filter(|r| r.x >= edge && r.y <= middle && middle < r.y + r.height)
+        .cloned()
+        .collect();
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    Some(row)
+}
+
+/// Evens out the widths of the worker columns right of `origin`, measured
+/// across the row `anchor` (the pane just split off) sits in — card
+/// `20261212-b-f5b6ea`'s re-balance after a right split, as `equalize`
+/// evens row heights within a column after a down split. `origin`'s own
+/// width is never touched: the row starts at the first worker column's
+/// left edge, and only dividers between worker panes move. Same bounded,
+/// fail-open loop as `equalize_row`: a resize refusal never loses the
+/// dispatch.
+fn equalize_columns(herdr: &mut impl Herdr, origin: &str, anchor: &str) {
+    equalize_widths(herdr, anchor, |layout| worker_row(layout, origin, anchor));
+}
+
+/// The resize loop behind `equalize_row` and `equalize_columns`: `select`
+/// picks the row to even out of each layout read, and a reply whose row
+/// changes length ends it.
+fn equalize_widths(
+    herdr: &mut impl Herdr,
+    anchor: &str,
+    select: impl Fn(&[Rectangle]) -> Option<Vec<Rectangle>>,
+) {
+    let Ok(result) = checked(herdr, argv::pane_layout(anchor), COMMAND_TIMEOUT) else {
+        return;
+    };
+    let Some(layout) = rectangles(&result) else {
+        return;
+    };
+    let Some(mut row) = select(&layout) else {
+        return;
+    };
+    if row.len() < 2 {
+        return;
+    }
+
+    for _ in 0..10 {
+        let count = row.len();
+        let left_edge = row[0].x;
+        let last = &row[count - 1];
+        let total_width = last.x + last.width - left_edge;
+        let target_share = total_width / count as f64;
+        if row.iter().all(|p| (p.width - target_share).abs() <= 1.0) {
+            return;
+        }
+
+        for i in 0..count - 1 {
+            let target_boundary = (left_edge + (i + 1) as f64 * total_width / count as f64).round();
+            let mut span = total_width;
+            for _ in 0..4 {
+                let delta = target_boundary - row[i + 1].x;
+                if delta.abs() <= 1.0 {
+                    break;
+                }
+                // `--amount` must be positive: `direction` alone says which
+                // way the divider goes. Move it with the pane on the side
+                // it travels toward, whose own edge it is.
+                let (pane, direction) = if delta > 0.0 {
+                    (row[i].pane.clone(), "right")
+                } else {
+                    (row[i + 1].pane.clone(), "left")
+                };
+                let amount = (delta.abs() / span).min(0.5);
+                let before = row[i + 1].x;
+                let Ok(resized) = checked(
+                    herdr,
+                    argv::pane_resize(&pane, direction, amount),
+                    COMMAND_TIMEOUT,
+                ) else {
+                    break;
+                };
+                let Some(resize) = resized.payload.as_ref().map(|p| &p["result"]["resize"]) else {
+                    break;
+                };
+                if resize["changed"].as_bool() == Some(false) {
+                    break;
+                }
+                let synthetic = CommandResult {
+                    payload: Some(serde_json::json!({"result": {"layout": resize["layout"]}})),
+                    ..resized.clone()
+                };
+                let Some(new_layout) = rectangles(&synthetic) else {
+                    break;
+                };
+                let Some(new_row) = select(&new_layout) else {
+                    break;
+                };
+                if new_row.len() != count {
+                    break;
+                }
+                row = new_row;
+                let moved = (row[i + 1].x - before).abs();
+                if moved == 0.0 {
+                    break;
+                }
+                span = moved / amount;
+            }
+        }
+    }
+}
+
+/// Close `pane`, then best-effort tidy whatever row it leaves behind —
+/// Python's `DispatchRunner.teardown` + `equalize_row` (`runner.py:3208-3225`,
+/// `:829-920`), called once a `--wait` dispatch or council turn settles with
+/// a usable `done` result (`self.close_pane_when_done and live.status is
+/// TaskStatus.DONE`). `anchor` is the caller's own long-lived pane
+/// (`HERDR_PANE_ID`); an empty anchor skips the tidy read, the same way
+/// Python's own `if ":" in mine` guard does. The closed pane's own row can
+/// no longer be read by its id once it is gone (`pane layout` takes
+/// `--pane`, and there is no `--tab`), so this equalizes from the
+/// orchestrator's own long-lived pane instead — the same anchor
+/// `_where_to_split` already trusts for the same reason.
+pub fn teardown(herdr: &mut impl Herdr, pane: &str, anchor: &str) {
+    let _ = checked(herdr, argv::pane_close(pane), COMMAND_TIMEOUT);
+    if anchor.is_empty() {
+        return;
+    }
+    equalize_row(herdr, anchor);
+}
+
+/// Python's `_DIALOG_MENU_MARKERS`, verbatim: the fixed vocabulary an open
+/// `AskUserQuestion` picker's own footer shows, however Herdr classifies the
+/// pane's `agent_status` (card `20261102-b-5b1325` — such a pane reads
+/// `done`, not `blocked`, so the trust/approval needles in
+/// [`attention_reason`] never catch it on their own).
+const DIALOG_MENU_MARKERS: &[&str] = &[
+    "enter to select",
+    "esc to cancel",
+    "enter confirm",
+    "esc not now",
+    "↑/↓ choose",
+];
+
+/// Python's `_DIALOG_MENU_TAIL_LINES`: only the pane's last few non-blank
+/// lines are scanned, so a pane that merely scrolled past this vocabulary
+/// earlier is not mistaken for one still parked on it.
+const DIALOG_MENU_TAIL_LINES: usize = 6;
+
+/// Whether `c` is a non-empty Unicode Braille pattern used by Antigravity's
+/// live generating spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷`, etc.).
+fn is_braille_spinner(c: char) -> bool {
+    ('\u{2801}'..='\u{28FF}').contains(&c)
+}
+
+/// Whether `line` is Antigravity's active progress/generating status line
+/// above the composer — e.g. `⣾  Target scope ... 4s` (braille spinner
+/// followed by status text) or a `Generating...` / `Generating…` line.
+fn is_agy_generating_status_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if is_braille_spinner(first) {
+        let rest = chars.as_str();
+        return rest.starts_with(char::is_whitespace) && !rest.trim().is_empty();
+    }
+    let lower = trimmed.to_lowercase();
+    let body = lower
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start();
+    let rest_after_gen = body
+        .strip_prefix("generating...")
+        .or_else(|| body.strip_prefix("generating…"));
+    if let Some(after) = rest_after_gen {
+        let after = after.trim();
+        return after.is_empty()
+            || after
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'm' | 'h' | '(' | ')' | ' '));
+    }
+    false
+}
+
+/// Whether `line` is Antigravity's two-column generating footer row
+/// (`esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000`):
+/// starts with `esc to cancel`, followed by a column gap (at least two
+/// spaces) and right-hand session telemetry (separated by ` · ` or naming
+/// `AI Credits:`), never a `·`-prefixed menu hint like
+/// `Esc to cancel · ↑/↓ to navigate`.
+fn is_agy_generating_footer_row(line: &str) -> bool {
+    let lower = line.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("esc to cancel") else {
+        return false;
+    };
+    if !rest.starts_with("  ") {
+        return false;
+    }
+    let right = rest.trim_start();
+    !right.is_empty()
+        && !right.starts_with('·')
+        && (right.contains(" · ") || right.contains("ai credits:"))
+}
+
+/// Whether an `esc to cancel` line in an Antigravity pane tail is the live
+/// generating footer rather than a real interactive menu/dialog footer
+/// (backlog `20261206-b-5d8b7b`).
+fn is_agy_generating_cancel_line(line: &str, tail: &[&str]) -> bool {
+    if is_agy_generating_footer_row(line) {
+        return true;
+    }
+    let lower = line.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("esc to cancel") else {
+        return false;
+    };
+    let footer_shaped = rest.is_empty() || {
+        let right = rest.trim_start();
+        rest.starts_with("  ")
+            && !right.starts_with('·')
+            && !right.contains("enter")
+            && !right.contains("navigate")
+            && !right.contains("select")
+            && !right.contains("confirm")
+    };
+    footer_shaped
+        && tail
+            .iter()
+            .any(|other| is_agy_generating_status_line(other))
+}
+
+/// Whether `text`'s last few non-blank lines show an open question-menu
+/// footer — Python's `dialog_or_menu_reason` menu-tail scan
+/// (`tasks.py:1884-1893`), vendor-aware for Antigravity (backlog
+/// `20261206-b-5d8b7b`). `text` is already the candidate dialog region
+/// (or a short stub with no turn-end/composer).
+///
+/// Antigravity 1.5.25 shows `esc to cancel` in its footer the whole time it
+/// is generating; when `kind` is Antigravity (`"antigravity"` / `"agy"`),
+/// ignore an `esc to cancel` line that matches Antigravity's generating
+/// footer shape or pairs with a live spinner / `Generating...` line, while
+/// still treating any real menu marker or non-generating `esc to cancel`
+/// menu (and all other vendors' `esc to cancel` menus) as a menu.
+fn menu_reason_for(text: &str, kind: &str) -> bool {
+    let tail: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = tail.len().saturating_sub(DIALOG_MENU_TAIL_LINES);
+    let tail = &tail[start..];
+    if !is_antigravity_kind(kind) {
+        let joined = tail.join("\n").to_lowercase();
+        return DIALOG_MENU_MARKERS
+            .iter()
+            .any(|marker| joined.contains(marker));
+    }
+    tail.iter().any(|line| {
+        let lower = line.to_lowercase();
+        DIALOG_MENU_MARKERS.iter().any(|&marker| {
+            if !lower.contains(marker) {
+                return false;
+            }
+            if marker == "esc to cancel" {
+                !is_agy_generating_cancel_line(line, tail)
+            } else {
+                true
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+fn menu_reason(text: &str) -> bool {
+    menu_reason_for(text, "")
+}
+
+/// [`attention_reason`]'s reason for a folder/workspace trust dialog —
+/// Claude's "Do you trust the files in this folder?", codex's "Trust this
+/// folder?", grok's "Do you trust the contents of this directory? y/n".
+/// [`is_trust_dialog`] keys off it.
+const TRUST_DIALOG: &str = "trust dialog";
+
+/// [`RunnerError::NeedsAttention`] reason when an Antigravity pane never
+/// accepted the dispatch brief after one retry (card `20261204-b-5c4414`).
+/// [`is_brief_not_delivered`] and [`failed_to_start_reason`] key off it.
+const BRIEF_NOT_DELIVERED: &str = "brief-not-delivered";
+
+const TRUST_NEEDLES: &[&str] = &[
+    "do you trust",
+    // Grok Build 1.0.92's first-run dialog (card `20261122-b-1961a6`,
+    // `tests/fixtures/sandbox-dialog/grok-trust-directory.txt`).
+    // "do you trust" above already matches it; named on its own so a
+    // rewording of that lead-in still lands here.
+    "trust the contents of this directory",
+    "trust this folder",
+    "trust this workspace",
+    "trust the files",
+    "trust this directory",
+    "trust project",
+    "workspace trust",
+];
+
+const APPROVAL_NEEDLES: &[&str] = &[
+    "permission required",
+    "approve this",
+    "allow this",
+    "requires approval",
+    "select an option",
+    "choose an option",
+    "would you like to proceed",
+    "would you like to allow",
+    "press enter to continue",
+];
+
+fn line_has_yn(lower: &str) -> bool {
+    lower.contains("y/n") || lower.contains("yes/no")
+}
+
+fn line_is_numbered_option(line: &str) -> bool {
+    let trimmed = line
+        .trim_start()
+        .trim_start_matches(['│', '┃', '›', '>', ' ']);
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let after = &trimmed[digits..];
+    after.starts_with('.') || after.starts_with(')') || after.starts_with(" (")
+}
+
+/// A dialog shape in `region`: a question line matching `needles` (the
+/// stub captures used across this crate are the question line alone), or
+/// a needle line plus a y/n / numbered-option line, never a bare
+/// substring of prose. Grok's `… directory? y/n` is both on one line.
+fn region_has_shaped_dialog(region: &str, needles: &[&str]) -> bool {
+    let mut saw_question = false;
+    let mut saw_needle = false;
+    let mut saw_options = false;
+    for line in region.lines() {
+        let lower = line.to_lowercase();
+        let has_needle = needles.iter().any(|needle| lower.contains(needle));
+        if has_needle {
+            saw_needle = true;
+            if lower.contains('?') || line_has_yn(&lower) {
+                saw_question = true;
+            }
+        }
+        if line_has_yn(&lower) || line_is_numbered_option(line) {
+            saw_options = true;
+        }
+    }
+    saw_question || (saw_needle && saw_options)
+}
+
+/// Scan already-cut dialog-region text. Tests use this on the whole pane
+/// as the revert check for card `20261122-b-8ad25a`.
+fn attention_reason_in(region: &str, kind: &str) -> Option<&'static str> {
+    if region_has_shaped_dialog(region, TRUST_NEEDLES) {
+        Some(TRUST_DIALOG)
+    } else if region_has_shaped_dialog(region, APPROVAL_NEEDLES) {
+        Some("approval dialog or menu")
+    } else if menu_reason_for(region, kind) {
+        Some("menu")
+    } else {
+        None
+    }
+}
+
+/// Vendor-aware [`attention_reason`]: suppresses Antigravity's generating
+/// footer (`esc to cancel` alongside a spinner / `Generating...` line or
+/// session telemetry row) when `kind` is `"antigravity"` or `"agy"`
+/// (backlog `20261206-b-5d8b7b`), while preserving real Antigravity
+/// dialogs/menus and every other vendor's `esc to cancel` menu detection.
+pub fn attention_reason_for(text: &str, kind: &str) -> Option<&'static str> {
+    attention_reason_in(blocking_prompt::dialog_region(text), kind)
+}
+
+/// Return a reason to leave the pane open for a human. Never send keystrokes
+/// to trust/approval dialogs or an interactive menu. Only the
+/// [`blocking_prompt::dialog_region`] is read, and only a dialog shape
+/// matches — a report that merely mentions "Do you trust" above an idle
+/// composer is not a live dialog (card `20261122-b-8ad25a`).
+///
+/// Callers that know the account's vendor `kind` should prefer
+/// [`attention_reason_for`] so Antigravity's generating footer is not
+/// misclassified as an interactive menu.
+pub fn attention_reason(text: &str) -> Option<&'static str> {
+    attention_reason_for(text, "")
+}
+
+/// The vendor-specific half of Python's `tasks.dialog_or_menu_reason`
+/// (`tasks.py:1854-1894`): a billing, model-switch, sandbox-approval, or CLI
+/// update dialog [`attention_reason`]'s own generic trust/approval wording
+/// does not recognise. `kind` is `PreparedLaunch::kind` ("codex"/"claude"/
+/// "grok"); same fail-open contract as [`blocking_prompt::classify_prompt`]
+/// itself — an unrecognised `kind` or no matching shape yields `None`.
+/// The menu-tail scan half of `dialog_or_menu_reason` lives in
+/// [`attention_reason`] (via [`menu_reason`]) so every `visible` caller —
+/// reseed, first prompt, heartbeat, sweep nudge — refuses an open
+/// AskUserQuestion picker. `_codex_trust_prompt` is already covered by
+/// [`attention_reason`]'s own "trust dialog" branch for every `kind`, not
+/// just codex.
+fn vendor_dialog_reason(text: &str, kind: &str) -> Option<String> {
+    blocking_prompt::classify_prompt(text, kind).map(|prompt| format!("dialog ({})", prompt.rule))
+}
+
+/// Python's `tasks.dialog_or_menu_reason` (`tasks.py:1854-1894`): vendor
+/// billing/model-switch/approval shapes first, then the generic
+/// trust/approval/menu scan. A nudge (and any other "about to type into
+/// this pane" caller) uses this *before* `agent prompt`, so a parked
+/// dialog is never sent keystrokes.
+pub fn dialog_or_menu_reason(text: &str, kind: &str) -> Option<String> {
+    if let Some(reason) = vendor_dialog_reason(text, kind) {
+        return Some(reason);
+    }
+    match attention_reason_for(text, kind) {
+        Some("menu") => Some("menu".into()),
+        Some(other) => Some(format!("dialog ({other})")),
+        None => None,
+    }
+}
+
+/// Whether `error` is a pane parked on a folder/workspace trust dialog,
+/// whichever read caught it: [`visible`]'s bare [`TRUST_DIALOG`] or
+/// [`dialog_or_menu_reason`]'s `dialog (trust dialog)`. Card
+/// `20261122-b-1961a6`: such a pane is waiting on one human keypress, not
+/// failed — the agent is alive behind it — so a dispatch waits for it to
+/// clear ([`wait_for_trust_dialog_to_clear`]) and re-delivers its brief,
+/// and [`finalize_dispatch_attempt`] never records it `failed-to-start`
+/// while the dialog is still up.
+fn is_trust_dialog(error: &RunnerError) -> bool {
+    matches!(
+        error,
+        RunnerError::NeedsAttention { reason, .. }
+            if reason == TRUST_DIALOG || reason == &format!("dialog ({TRUST_DIALOG})")
+    )
+}
+
+fn is_brief_not_delivered(error: &RunnerError) -> bool {
+    matches!(
+        error,
+        RunnerError::NeedsAttention { reason, .. } if reason == BRIEF_NOT_DELIVERED
+    )
+}
+
+pub(crate) fn is_antigravity_kind(kind: &str) -> bool {
+    matches!(kind, "antigravity" | "agy")
+}
+
+/// Antigravity shows a lone `>` composer, `> Auto mode` on one line, or
+/// the idle footer's `? for shortcuts` and `Auto mode` lines. Require
+/// markers at the start of their lines, whitespace before the inline mode
+/// label, and whitespace or a colon after it so prose is not readiness
+/// evidence. [`visible`] refuses
+/// dialogs first.
+fn agy_idle_prompt_visible(text: &str) -> bool {
+    let mut shortcuts = false;
+    let mut auto_mode = false;
+    for line in text.lines().map(str::trim) {
+        if line == ">" {
+            return true;
+        }
+        if line.strip_prefix('>').is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace)
+                && rest
+                    .trim_start()
+                    .strip_prefix("Auto mode")
+                    .is_some_and(|hint| {
+                        hint.is_empty()
+                            || hint.starts_with(char::is_whitespace)
+                            || hint.starts_with(':')
+                    })
+        }) {
+            return true;
+        }
+        shortcuts |= line.starts_with("? for shortcuts");
+        let mode_line = line.strip_prefix("> ").unwrap_or(line);
+        auto_mode |= mode_line == "Auto mode"
+            || mode_line.starts_with("Auto mode ")
+            || mode_line.starts_with("Auto mode:");
+    }
+    shortcuts && auto_mode
+}
+
+/// Whether `prompt` actually reached the pane — wrapping and box-drawing
+/// stripped, same as [`prompt_still_in_composer`], but over the whole
+/// screen: an accepted brief may sit in the composer *or* have already
+/// scrolled into the turn.
+fn agy_prompt_accepted(text: &str, prompt: &str) -> bool {
+    let haystack = strip_composer_noise(text);
+    haystack.contains(&strip_composer_noise(prompt))
+        || haystack.contains(&strip_composer_noise(distinctive_tail(prompt)))
+}
+
+fn update_screen(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "update available",
+        "updating codex",
+        "update codex",
+        "new version of codex",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn attention(agent: &str, pane: &str, reason: impl Into<String>) -> RunnerError {
+    RunnerError::NeedsAttention {
+        agent: agent.into(),
+        pane: pane.into(),
+        reason: reason.into(),
+    }
+}
+
+/// `name`'s current `(agent_status, state_change_seq)` in `pane`, read
+/// fresh with `agent get`; `None` when Herdr cannot answer or the agent
+/// that answers is not `name` in `pane`. Card `20261207-b-c5c711`: a
+/// caller about to send a prompt captures this as its pre-send baseline,
+/// so evidence of delivery is a change relative to *now*, never relative
+/// to zero.
+pub fn agent_snapshot(herdr: &mut impl Herdr, name: &str, pane: &str) -> Option<(AgentState, u64)> {
+    let result = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT).ok()?;
+    snapshot(&result.payload.as_ref()?["result"]["agent"], name, pane)
+}
+
+fn snapshot(value: &Value, agent: &str, pane: &str) -> Option<(AgentState, u64)> {
+    if value["name"].as_str() != Some(agent) || value["pane_id"].as_str() != Some(pane) {
+        return None;
+    }
+    Some((
+        value["agent_status"].as_str()?.parse().ok()?,
+        value["state_change_seq"].as_u64()?,
+    ))
+}
+
+fn pause(start: Instant, budget: Duration, poll: Duration) -> bool {
+    let remaining = budget.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    thread::sleep(poll.min(remaining));
+    true
+}
+
+/// `pub(crate)` (card `20261102-b-b4ede0`) so `crate::sweep_nudges` can
+/// reuse this exact dialog-or-unreadable gate — the same read, the same
+/// [`attention_reason_for`] classification — before it ever sends a canned
+/// nudge into a pane, rather than re-deriving a second copy of it.
+pub(crate) fn visible(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    kind: &str,
+) -> Result<String, RunnerError> {
+    let result = checked(
+        herdr,
+        argv::pane_read(pane, Some("visible"), None),
+        COMMAND_TIMEOUT,
+    )?;
+    if let Some(reason) = attention_reason_for(&result.stdout, kind) {
+        return Err(attention(agent, pane, reason));
+    }
+    if result.stdout.trim().is_empty() {
+        return Err(RunnerError::Refused("pane is unreadable".into()));
+    }
+    Ok(result.stdout)
+}
+
+/// Refuse a first prompt until the pane is clear of a billing, model-switch,
+/// or other vendor dialog [`visible`]'s own generic trust/approval check
+/// does not recognise. Python's `_wait_for_prompt_pane` (`runner.py:3607-
+/// 3651`), minus its own retry loop: by the time this runs, [`wait_ready`]
+/// has already retried/waited for a readable pane Herdr itself reports
+/// ready, so this is one more read rather than a second poll loop. Only
+/// called from [`dispatch`]'s own first-prompt path — Python's own call
+/// site is just as singular (`_start_agent`'s caller, never `_prompt_once`'s
+/// own mid-retry dialog check, which has no equivalent here; see
+/// [`deliver_prompt_to`]'s doc comment).
+fn refuse_if_parked_on_dialog(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    kind: &str,
+) -> Result<(), RunnerError> {
+    let text = visible(herdr, agent, pane, kind)?;
+    if let Some(reason) = vendor_dialog_reason(&text, kind) {
+        return Err(attention(agent, pane, reason));
+    }
+    Ok(())
+}
+
+/// A plain, best-effort pane read for breaker classification, mirroring
+/// `_maybe_trip_breaker`'s own `herdr.agent_read` (`runner.py:3061-3071`): a
+/// read failure or empty text is "nothing to classify", not a dispatch
+/// failure in its own right, so this returns `None` rather than propagating
+/// a [`RunnerError`] — the caller already has its own dispatch error to
+/// report and must not have it replaced by a diagnostic read's own failure.
+fn read_for_classification(herdr: &mut impl Herdr, pane: &str) -> Option<String> {
+    let result = checked(
+        herdr,
+        argv::pane_read(pane, Some("visible"), None),
+        COMMAND_TIMEOUT,
+    )
+    .ok()?;
+    (!result.stdout.trim().is_empty()).then_some(result.stdout)
+}
+
+/// Wait until `agent` in `pane` is both detected by Herdr and ready for
+/// input, or until `timing.readiness` runs out. Returns the state-change
+/// sequence Herdr reported at that point, for callers to use as a baseline.
+/// Fails fast on a dialog/menu ([`RunnerError::NeedsAttention`]) rather than
+/// waiting it out.
+///
+/// A timeout is told apart by what the wait ever saw (card
+/// `20261122-b-b8c4b7`). If no `agent list` entry for this agent and pane
+/// ever appeared, or no pane read ever returned any text, the agent never
+/// started, and the error says `never started` (`is_never_started`). An
+/// agent that was detected and readable but never reported ready gets the
+/// generic `did not become readable and ready` error. That one may be a
+/// slow live agent, so it is never retried.
+pub fn wait_ready(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+) -> Result<u64, RunnerError> {
+    wait_ready_for(herdr, agent, pane, "", timing)
+}
+
+fn wait_ready_for(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    kind: &str,
+    timing: &Timing,
+) -> Result<u64, RunnerError> {
+    let start = Instant::now();
+    let mut detected = false;
+    let mut readable = false;
+    loop {
+        // Read even a not-yet-detected agent's pane: startup can be parked at
+        // a trust dialog before Herdr gives it a usable agent state.
+        let screen = visible(herdr, agent, pane, kind);
+        if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
+            return Err(error);
+        }
+        readable |= screen.is_ok();
+        if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
+            if let Some(agents) = result
+                .payload
+                .as_ref()
+                .and_then(|p| p["result"]["agents"].as_array())
+            {
+                if let Some((state, seq)) = agents.iter().find_map(|a| snapshot(a, agent, pane)) {
+                    detected = true;
+                    if state.is_ready_for_input()
+                        && screen.as_ref().is_ok_and(|s| !update_screen(s))
+                    {
+                        return Ok(seq);
+                    }
+                }
+            }
+        }
+        if !pause(start, timing.readiness, timing.poll) {
+            let never = match (detected, readable) {
+                (false, false) => {
+                    Some("no agent list entry ever appeared and no pane read showed any text")
+                }
+                (false, true) => Some("no agent list entry ever appeared"),
+                (true, false) => Some("no pane read ever showed any text"),
+                (true, true) => None,
+            };
+            return Err(RunnerError::Refused(match never {
+                Some(why) => format!("agent {agent} {NEVER_STARTED} in pane {pane}: {why}"),
+                None => format!("agent {agent} in pane {pane} did not become readable and ready"),
+            }));
+        }
+    }
+}
+
+/// The phrase [`wait_ready`] puts in its error for a pane whose agent never
+/// came up. [`is_never_started`] and [`failed_to_start_reason`] look for it.
+const NEVER_STARTED: &str = "never started";
+
+/// The phrase [`wait_detected`] puts in its error when Herdr never lists
+/// an agent in a command-routed pane. [`is_never_started`] treats that
+/// miss as the same class as [`wait_ready`]'s never-started timeout.
+const NEVER_DETECTED: &str = "never detected";
+
+/// Whether `error` is a never-started pane: [`wait_ready`]'s timeout, or
+/// [`wait_detected`]'s command-route miss. That is the one failure class
+/// retried in a fresh pane ([`prompt_dispatch`] and [`start_dispatch`]).
+fn is_never_started(error: &RunnerError) -> bool {
+    matches!(
+        error,
+        RunnerError::Refused(message)
+            if message.contains(NEVER_STARTED) || message.contains(NEVER_DETECTED)
+    )
+}
+
+/// Poll `pane` after a trust dialog was seen until a later read shows the
+/// dialog gone and `name` idle at its own composer again, bounded by
+/// `timing.readiness` (card `20261122-b-1961a6`). Returns the fresh
+/// `state_change_seq` from that read — the dialog's own keypress moved it,
+/// so it, not the pre-dialog sequence, is the baseline a following
+/// [`deliver_prompt_to`] must compare against. Never sends a key: the
+/// dialog is a human's to answer. A blank, unreadable, or failed read
+/// keeps polling (a TUI redraw between the dialog and its composer can
+/// read blank); a *different* dialog or menu is returned as its own
+/// [`RunnerError::NeedsAttention`] at once; a budget that ends with the
+/// dialog still up (or the pane never readable) returns `dialog`, the
+/// error that started the wait, unchanged.
+fn wait_for_trust_dialog_to_clear(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    kind: &str,
+    timing: &Timing,
+    dialog: RunnerError,
+) -> Result<u64, RunnerError> {
+    let start = Instant::now();
+    loop {
+        if !pause(start, timing.readiness, timing.poll) {
+            return Err(dialog);
+        }
+        match visible(herdr, name, pane, kind) {
+            Err(error @ RunnerError::NeedsAttention { .. }) if !is_trust_dialog(&error) => {
+                return Err(error);
+            }
+            Err(_) => continue,
+            Ok(text) if update_screen(&text) => continue,
+            Ok(_) => {}
+        }
+        let fresh = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT)
+            .ok()
+            .and_then(|result| {
+                result
+                    .payload
+                    .as_ref()
+                    .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            });
+        if let Some((state, seq)) = fresh {
+            if state.is_ready_for_input() {
+                return Ok(seq);
+            }
+        }
+    }
+}
+
+/// Wait only for Herdr to notice the pane in `agent list`, in any state —
+/// the weaker condition `agent rename` needs, not the full
+/// `is_ready_for_input` [`wait_ready`] waits for. Python's
+/// `wait_until_ready(..., require_ready=False)` (`runner.py:3328-3366`).
+/// Renaming before this returns can fail with "agent target <pane> not
+/// found" the moment Herdr has not yet classified a freshly run seat
+/// command (A29). A timeout is [`is_never_started`], retried once in a
+/// fresh pane by [`start_dispatch`] (card `20261124-b-976ac1`).
+fn wait_detected(herdr: &mut impl Herdr, pane: &str, timing: &Timing) -> Result<(), RunnerError> {
+    let start = Instant::now();
+    loop {
+        if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
+            if let Some(agents) = result
+                .payload
+                .as_ref()
+                .and_then(|p| p["result"]["agents"].as_array())
+            {
+                if agents.iter().any(|a| a["pane_id"].as_str() == Some(pane)) {
+                    return Ok(());
+                }
+            }
+        }
+        if !pause(start, timing.readiness, timing.poll) {
+            return Err(RunnerError::Refused(format!(
+                "Herdr {NEVER_DETECTED} an agent in pane {pane}"
+            )));
+        }
+    }
+}
+
+/// Codex's own self-update screen clearing, a hardcoded wait independent of
+/// [`Timing`] — Python's `CODEX_UPDATE_WAIT_SECONDS = 120.0`
+/// (`runner.py:132`), not a per-caller tunable there either.
+const CODEX_UPDATE_WAIT: Duration = Duration::from_secs(120);
+
+/// Wait for a Codex self-update screen to clear. Python's
+/// `_wait_for_codex_update` (`runner.py:3422-3429`): fail-open on a
+/// diagnostic read error, since this is a secondary check inside a start
+/// retry, not the dispatch's primary evidence.
+fn wait_for_codex_update(herdr: &mut impl Herdr, agent: &str, pane: &str, timing: &Timing) -> bool {
+    let start = Instant::now();
+    loop {
+        let still_updating =
+            visible(herdr, agent, pane, "codex").is_ok_and(|text| update_screen(&text));
+        if !still_updating {
+            return true;
+        }
+        if !pause(start, CODEX_UPDATE_WAIT, timing.poll) {
+            return false;
+        }
+    }
+}
+
+/// Retry `agent start` against a shell that has not finished coming up yet
+/// — Python's `_start_agent` retry loop (`runner.py:3567-3592`):
+/// "agent target pane ... is not an available shell" can race a shell
+/// that simply has not accepted the pane's own `pane run` line yet. Retries
+/// for `budget` (Python's `SHELL_READY_RETRY_SECONDS`, `store.shell_ready_retry()`
+/// in this port), with a Codex self-update screen getting its own,
+/// separately-bounded wait rather than counting against that budget.
+/// `result` is the already-attempted first call; this only runs again if
+/// that one failed.
+fn retry_agent_start(
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    budget: Duration,
+    mut result: CommandResult,
+) -> Result<CommandResult, RunnerError> {
+    let start = Instant::now();
+    while !result.ok() {
+        let codex_updating = launch.kind == "codex"
+            && matches!(result.error_code(), Some(HerdrErrorCode::AgentNotReady))
+            && visible(herdr, &launch.agent_name, pane, &launch.kind)
+                .is_ok_and(|text| update_screen(&text));
+        if codex_updating {
+            if !wait_for_codex_update(herdr, &launch.agent_name, pane, timing) {
+                return Err(RunnerError::Refused(format!(
+                    "Codex self-update in pane {pane} did not clear within {CODEX_UPDATE_WAIT:?}; \
+                     leaving the pane open for inspection"
+                )));
+            }
+        } else if !pause(start, budget, timing.poll) {
+            break;
+        }
+        result = herdr.call(
+            &argv::agent_start(
+                &launch.agent_name,
+                &launch.kind,
+                pane,
+                Some(60_000),
+                &launch.native_args,
+            ),
+            Duration::from_secs(65),
+        )?;
+    }
+    Ok(result)
+}
+
+/// Sequence movement, rather than a pre-existing idle/done state, is the
+/// completion gate. A blocked sample must hold still for a second poll.
+#[derive(Default)]
+pub struct TurnGate {
+    blocked_seq: Option<u64>,
+}
+
+impl TurnGate {
+    /// Feed one poll's `(state, seq)` sample in; returns whether the turn
+    /// should now be considered complete. A `Blocked` sample only passes on
+    /// its *second* consecutive observation at the same `seq` (it must hold
+    /// still); any other state passes once `seq` has moved past `baseline`
+    /// and is ready for input.
+    pub fn observe(&mut self, baseline: u64, state: AgentState, seq: u64) -> bool {
+        if state == AgentState::Blocked {
+            let settled = self.blocked_seq == Some(seq);
+            self.blocked_seq = Some(seq);
+            settled
+        } else {
+            self.blocked_seq = None;
+            seq > baseline && state.is_ready_for_input()
+        }
+    }
+}
+
+/// The glyph each supported `kind`'s own idle composer opens a line with.
+/// `codex` draws `›`; `claude` and `grok` both draw `❯` — confirmed for
+/// grok against its own bordered composer in
+/// `tests/fixtures/rate-limit/grok-weekly-quota-remaining.txt`, where a
+/// lone `❯` sits inside the input box. Any other/unrecognised `kind`
+/// falls back to the same `❯`, the majority shape — `PreparedLaunch::kind`
+/// only ever carries one of the three above in practice.
+pub(crate) fn composer_marker(kind: &str) -> &'static str {
+    match kind {
+        "codex" => "›",
+        _ => "❯",
+    }
+}
+
+/// The last `COMPOSER_TAIL_CHARS` characters of `prompt`, char-boundary
+/// safe. `prompt` is a single line with no newlines of its own to anchor
+/// a line-based match, so when a composer's finite height has scrolled
+/// its opening line out of view, this distinctive tail — it always ends
+/// in three real, backtick-quoted file paths — is what's left to look
+/// for.
+const COMPOSER_TAIL_CHARS: usize = 48;
+
+fn distinctive_tail(prompt: &str) -> &str {
+    match prompt.char_indices().rev().nth(COMPOSER_TAIL_CHARS - 1) {
+        Some((at, _)) => &prompt[at..],
+        None => prompt,
+    }
+}
+
+/// Below this length, [`nudge_stuck_composer`] never presses the bare
+/// Enter it would otherwise offer a stuck composer — no matter what a
+/// fresh read shows. `distinctive_tail` above leans on a long prompt
+/// always ending in three real, backtick-quoted file paths: nothing else
+/// would coincidentally reproduce that, so a composer-text match is
+/// trustworthy evidence the prompt is still sitting there, unsubmitted.
+/// A short prompt carries no such distinctive content, and Claude Code
+/// can offer a ghost (inline, not-yet-accepted) suggestion at a fresh
+/// idle composer that repeats a just-run short nudge verbatim (card
+/// `20261106-b-e08cef`) — that reads, in the composer's own region,
+/// exactly like the same nudge still sitting there unsubmitted, and pane
+/// text alone cannot tell the two apart. Reusing `COMPOSER_TAIL_CHARS` as
+/// the cutoff ties the two together: the same length below which a
+/// composer match stops being distinctive is where it stops being
+/// trustworthy enough to act on, too. Below it, a genuinely stuck short
+/// paste is left unresolved rather than risk re-submitting a nudge that
+/// already ran.
+const GHOST_ECHO_RISK_CHARS: usize = COMPOSER_TAIL_CHARS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerState {
+    HoldsPrompt,
+    Clear,
+    Unknown,
+}
+
+fn has_paste_placeholder(region: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    region.split("[Pastedtext#").skip(1).any(|tail| {
+        let Some((paste, _)) = tail.split_once(']') else {
+            return false;
+        };
+        match paste.split_once('+') {
+            None => digits(paste),
+            Some((id, lines)) => digits(id) && lines.strip_suffix("lines").is_some_and(digits),
+        }
+    })
+}
+
+fn composer_has_paste_placeholder(text: &str, kind: &str) -> bool {
+    text.rfind(composer_marker(kind))
+        .is_some_and(|start| has_paste_placeholder(&strip_composer_noise(&text[start..])))
+}
+
+fn submitted_composer(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    placeholder_before_send: bool,
+) -> Result<ComposerState, RunnerError> {
+    let text = if prompt.chars().count() < GHOST_ECHO_RISK_CHARS {
+        visible(herdr, name, pane, kind)?
+    } else {
+        // A successful but blank read has no marker either. Keep it unknown
+        // so a Working agent can exhaust the budget without a false failure.
+        checked(
+            herdr,
+            argv::pane_read(pane, Some("visible"), None),
+            COMMAND_TIMEOUT,
+        )?
+        .stdout
+    };
+    if let Some(reason) = dialog_or_menu_reason(&text, kind) {
+        return Err(attention(name, pane, reason));
+    }
+    Ok(prompt_still_in_composer(
+        &text,
+        prompt,
+        kind,
+        placeholder_before_send,
+    ))
+}
+
+/// Composer-specific evidence that `prompt` has not yet been submitted:
+/// not "appears anywhere in the pane" but "appears in the input-box
+/// region" — the pane's own text from the *last* occurrence of `kind`'s
+/// own composer marker onward. Reviewer HOLD `20261106-reviewer-731eab`:
+/// a brief retained in scrollback after a real submission still satisfies
+/// a whole-pane `contains`, so the one bare Enter below it unlocks can
+/// land on whatever the agent's *next* turn shows at its own fresh
+/// prompt — including editor ghost text. Scrollback sits *above* the
+/// pane's last marker, never after it, so it is excluded by construction
+/// once the search starts there instead of at byte 0.
+///
+/// No marker means unknown, not clear. A collapsed paste placeholder is
+/// evidence for a long prompt only when none was present just before this
+/// send. Otherwise it may be a human's draft and also reads as unknown.
+/// Callers without a before-send reading must pass `true` for that guard.
+///
+/// Card `20261109-b-620eeb`: claude's own composer (like grok's, both
+/// drawing the shared `❯` marker — see `composer_marker`) is boxed, not
+/// the bare unbounded line codex's own `›` composer is. A prompt long
+/// enough to wrap — every dispatch brief is, by construction of three
+/// backtick-quoted paths, several of them longer than a realistic box's
+/// own inner width on their own — lands across several of that box's own
+/// rows, each one broken from the last by a real line break *and* a `│`
+/// border character, landing wherever the box's own fixed width falls,
+/// not only at one of the brief's own spaces. A literal `contains` over
+/// that region never matches a wrapped brief at all, so a lane dispatched
+/// to claude could have its prompt accepted as "submitted" while still
+/// sitting, unsubmitted, in its own composer.
+/// [`strip_composer_noise`] drops the border and every wrap-inserted line
+/// break — never replacing either with a space, since a hard wrap lands
+/// wherever the box's own width runs out, including mid-path, not only at
+/// an original space — from both sides before they are compared, so the
+/// match still finds the brief regardless of where the box happened to
+/// break it.
+pub(crate) fn prompt_still_in_composer(
+    text: &str,
+    prompt: &str,
+    kind: &str,
+    placeholder_before_send: bool,
+) -> ComposerState {
+    let Some(start) = text.rfind(composer_marker(kind)) else {
+        return ComposerState::Unknown;
+    };
+    let region = strip_composer_noise(&text[start..]);
+    if prompt.chars().count() >= GHOST_ECHO_RISK_CHARS && has_paste_placeholder(&region) {
+        return if placeholder_before_send {
+            ComposerState::Unknown
+        } else {
+            ComposerState::HoldsPrompt
+        };
+    }
+    if region.contains(&strip_composer_noise(prompt))
+        || region.contains(&strip_composer_noise(distinctive_tail(prompt)))
+    {
+        ComposerState::HoldsPrompt
+    } else {
+        ComposerState::Clear
+    }
+}
+
+/// Drops a composer's own box-drawing border (`│╭╮╰╯─`) and all
+/// whitespace, including every line break a box's own word- or
+/// character-wrap inserts partway through a dispatch prompt (see
+/// [`deliver_prompt`]) — never replacing a dropped break with a space,
+/// since a hard wrap can land mid-path, not only at one of the prompt's
+/// own spaces, and inserting one there would corrupt the very match this
+/// exists to make possible. Dropping real spaces on both sides of a
+/// comparison is harmless: [`prompt_still_in_composer`] applies this to
+/// `prompt`/`distinctive_tail(prompt)` exactly the same way, so whatever
+/// whitespace either side loses, it loses identically. A no-op on codex's
+/// own unbounded, unbordered composer line, which already has neither.
+fn strip_composer_noise(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '│' | '╭' | '╮' | '╰' | '╯' | '─'))
+        .collect()
+}
+
+/// Hand `task`'s brief to the agent Herdr just started, and verify it was
+/// actually submitted — not merely that `agent prompt` returned, and not
+/// merely that `state_change_seq` moved.
+///
+/// Card `20261106-b-19efc6`: a codex pane dispatched by the Python fleet
+/// binary sat idle ~70 minutes with the brief still sitting, unsubmitted,
+/// in its own input box. `agent prompt` had returned success and
+/// `state_change_seq` had already moved — Python's own `_prompt_landed`
+/// doc (`runner.py:3660-3680`) names exactly this shape: a composer can
+/// produce a lifecycle change from the keystrokes alone and never submit.
+/// No status file was ever written, and nothing here would have noticed.
+///
+/// A thin formatter over [`deliver_prompt_to`], which carries every safety
+/// rule this needs — the composer-specific landing check, the fresh-idle
+/// gate before a bare Enter, the vendor-dialog refusal — so a first
+/// dispatch and a later nudge/reprompt (card `20261106-b-f174b0`) share one
+/// implementation instead of two that can drift.
+fn deliver_prompt(
+    herdr: &mut impl Herdr,
+    task: &Dispatched,
+    brief: &Path,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let prompt = format!("Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
+        brief.display(), brief.with_file_name("result.md").display(), brief.with_file_name("status").display());
+    deliver_prompt_to(
+        herdr,
+        &task.launch.agent_name,
+        &task.pane,
+        &prompt,
+        &task.launch.kind,
+        task.baseline_seq,
+        timing,
+    )
+}
+
+/// First-dispatch brief for Antigravity (card `20261204-b-5c4414`): send
+/// via `agent prompt`, confirm the pane left idle for working *or* the
+/// screen shows the brief, and retry that send once if it did not land.
+/// Never presses a key — a trust dialog is reported, not answered. Two
+/// failed sends become [`BRIEF_NOT_DELIVERED`].
+///
+/// Card `20261207-b-c5c711`: takes plain arguments rather than a
+/// [`Dispatched`], so [`deliver_prompt_to`] routes every Antigravity prompt
+/// here — a first dispatch and a later reseed, nudge, grant, or wrap
+/// prompt alike. Before the first send it reads the agent's own pre-send
+/// [`agent_snapshot`]: the confirmation baseline is the later of that
+/// sequence and `baseline_seq`, so a caller's stale or zero baseline can
+/// never turn an old sequence into evidence, and the pre-send state lets
+/// [`confirm_agy_delivered`] refuse a `Working` that was already there.
+fn deliver_agy_brief(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let before = agent_snapshot(herdr, name, pane);
+    let pre_state = before.map(|(state, _)| state);
+    let baseline_seq = before.map_or(baseline_seq, |(_, seq)| seq.max(baseline_seq));
+    for _ in 0..2 {
+        visible(herdr, name, pane, kind)?;
+        match herdr.call(
+            &argv::agent_prompt(name, prompt, false, None),
+            Duration::from_secs(120),
+        ) {
+            Ok(result)
+                if matches!(
+                    result.error_code(),
+                    Some(HerdrErrorCode::AgentBlocked | HerdrErrorCode::AgentNotReady)
+                ) =>
+            {
+                return Err(attention(name, pane, result.message()));
+            }
+            Ok(_) | Err(_) => {}
+        }
+        match confirm_agy_delivered(herdr, name, pane, prompt, pre_state, baseline_seq, timing) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(attention(name, pane, BRIEF_NOT_DELIVERED))
+}
+
+/// Consecutive extra reads [`confirm_agy_delivered`] gives a non-trust
+/// needs-attention screen (a `menu`) before believing it, one `timing.poll`
+/// apart — about 8 s at the default 2 s poll. Card `20261206-b-f80020`:
+/// right after the brief lands, Antigravity's generating footer (`esc to
+/// cancel`) reads as a question menu until Herdr reports the agent
+/// `Working`, so the first such read alone is not grounds for
+/// `failed-to-start`.
+const AGY_ATTENTION_RECHECKS: u32 = 4;
+
+/// Whether the Antigravity pane picked up `prompt`: `Working`, a sequence
+/// move into idle/done, or the brief visible on the screen. `Ok(false)`
+/// means the budget observed no such evidence — retry, do not press Enter.
+///
+/// Card `20261207-b-c5c711`: `Working` counts on its own only as a
+/// transition — `pre_state` read before the send was known and not
+/// `Working`. An agent that was already working, or whose pre-send state
+/// could not be read, needs `state_change_seq` past `baseline_seq` or the
+/// prompt on screen instead.
+///
+/// Card `20261207-b-5484f2`: for that same already-working (or unknown)
+/// agent, a sequence move into idle/done is *not* delivery — it is the
+/// previous turn finishing, not the new prompt starting. Its sequence is
+/// recorded and polling continues; only a later `Working` reading whose
+/// `state_change_seq` is past that recorded idle/done sequence, or the
+/// prompt on screen, confirms delivery, and a budget that sees neither is
+/// `Ok(false)` so the caller retries. When `pre_state` was known and not
+/// `Working`, a move into idle/done still counts (a turn fast enough to
+/// finish between polls).
+///
+/// A trust dialog is returned at once. Any other needs-attention screen is
+/// re-read up to [`AGY_ATTENTION_RECHECKS`] more times, even past
+/// `timing.prompt` (card `20261206-b-f80020`): the brief visible on that
+/// same screen, or Herdr reporting `Working`, still confirms delivery; only
+/// a screen that stays needs-attention throughout is returned as such.
+fn confirm_agy_delivered(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    pre_state: Option<AgentState>,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<bool, RunnerError> {
+    let start = Instant::now();
+    let mut attention_reads = 0;
+    let was_working = pre_state.is_none_or(|state| state == AgentState::Working);
+    // The sequence of the latest idle/done reading past `baseline_seq` while
+    // `was_working` — the previous turn ending, never this prompt's evidence.
+    let mut finished_seq = None;
+    loop {
+        if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
+            if let Some((state, seq)) = result
+                .payload
+                .as_ref()
+                .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            {
+                let moved = seq > finished_seq.unwrap_or(baseline_seq);
+                if state == AgentState::Working && (moved || !was_working) {
+                    return Ok(true);
+                }
+                if moved && matches!(state, AgentState::Idle | AgentState::Done) {
+                    if !was_working {
+                        return Ok(true);
+                    }
+                    finished_seq = Some(seq);
+                }
+            }
+        }
+        let screen = read_for_classification(herdr, pane);
+        let accepted = screen
+            .as_deref()
+            .is_some_and(|text| agy_prompt_accepted(text, prompt));
+        match screen
+            .as_deref()
+            .and_then(|text| attention_reason_for(text, "antigravity"))
+        {
+            Some(TRUST_DIALOG) => return Err(attention(name, pane, TRUST_DIALOG)),
+            _ if accepted => return Ok(true),
+            Some(reason) => {
+                attention_reads += 1;
+                if attention_reads > AGY_ATTENTION_RECHECKS {
+                    return Err(attention(name, pane, reason));
+                }
+                thread::sleep(timing.poll);
+                continue;
+            }
+            None => attention_reads = 0,
+        }
+        if !pause(start, timing.prompt, timing.poll) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Whether `prompt` has actually landed with `name`/`pane`: the agent is
+/// `Working` or `state_change_seq` has moved past `baseline_seq`, and
+/// the composer reads clear. Whole-pane text can retain a prompt after a real
+/// submission (reviewer HOLD `20261106-reviewer-731eab`). A moved sequence
+/// alone is not enough — see [`deliver_prompt_to`]'s own doc comment (cards
+/// `20261106-b-19efc6`, `20261106-b-f174b0`). `kind` lets a vendor-specific
+/// dialog that replaced the prompt (so it no longer reads as landed) be
+/// recognised as exactly that, not mistaken for a landed turn.
+///
+/// `Ok(false)` is a claim that the polling budget actually observed the
+/// agent and saw it not yet landed — never a stand-in for "nothing could be
+/// read." Second Critic HOLD `20261106-reviewer-f7aaf4`: a budget whose
+/// every `agent get` failed has zero successful reads, not negative
+/// evidence, and [`deliver_prompt_to`] treats `Ok(false)` as grounds to go
+/// on and consider a bare Enter — so a budget that never once read the
+/// agent's state returns `Err` instead of silently passing for "not
+/// submitted".
+/// An unknown composer keeps polling. If the last poll still shows Working
+/// with an unknown composer when the budget ends, that activity confirms
+/// submission. Short prompts retain the earlier no-marker behavior.
+#[allow(clippy::too_many_arguments)]
+fn confirm_submitted(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    placeholder_before_send: bool,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<bool, RunnerError> {
+    let start = Instant::now();
+    let mut read_ever_succeeded = false;
+    loop {
+        let mut working_unknown = false;
+        if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
+            if let Some((state, seq)) = result
+                .payload
+                .as_ref()
+                .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            {
+                read_ever_succeeded = true;
+                // A working agent whose composer no longer holds `prompt` is
+                // enough even when Codex freezes seq. Working alone is not
+                // (card `20261122-b-3acaeb`): under load a claude or grok
+                // agent can report Working (startup, hooks, a settle) with
+                // the brief still sitting, unsubmitted, in its own boxed
+                // composer. Keep polling instead; if it never clears,
+                // `nudge_stuck_composer` decides on Enter from its own fresh
+                // read once the budget runs out.
+                if state == AgentState::Working {
+                    match submitted_composer(
+                        herdr,
+                        name,
+                        pane,
+                        prompt,
+                        kind,
+                        placeholder_before_send,
+                    )? {
+                        ComposerState::Clear => return Ok(true),
+                        ComposerState::Unknown => {
+                            if prompt.chars().count() < GHOST_ECHO_RISK_CHARS {
+                                return Ok(true);
+                            }
+                            working_unknown = true;
+                        }
+                        ComposerState::HoldsPrompt => {}
+                    }
+                }
+                if seq > baseline_seq && state.is_terminal_for_turn() {
+                    // Failed reads propagate. Dialogs replacing the brief
+                    // must never pass for a cleared composer either.
+                    let composer = submitted_composer(
+                        herdr,
+                        name,
+                        pane,
+                        prompt,
+                        kind,
+                        placeholder_before_send,
+                    )?;
+                    if composer == ComposerState::Clear
+                        || (composer == ComposerState::Unknown
+                            && prompt.chars().count() < GHOST_ECHO_RISK_CHARS)
+                    {
+                        return Ok(true);
+                    }
+                    // Still sitting there, unsubmitted — the sequence moved
+                    // from the keystrokes alone (card `20261106-b-19efc6`).
+                }
+            }
+        }
+        if !pause(start, timing.prompt / 2, timing.poll) {
+            if !read_ever_succeeded {
+                return Err(RunnerError::Refused(format!(
+                    "prompt not submitted — could not read agent {name:?} state in pane \
+                     {pane:?} at all while confirming submission; nothing further was sent.\n\
+                     The pane is still open; read it to see what the agent is showing."
+                )));
+            }
+            return Ok(working_unknown);
+        }
+    }
+}
+
+/// Deliver `prompt` to the already-running agent `name` in `pane` and
+/// confirm it actually landed — not merely that `agent prompt` returned,
+/// and not merely that `state_change_seq` moved.
+///
+/// The "prompt-landing confirmation primitive usable outside dispatch" card
+/// `20261102-b-a01bbc` found missing — two-attempt retry, `visible`/
+/// `attention` dialog-or-blocked detection before sending — plus the same
+/// composer-specific submission check `deliver_prompt` itself relies on
+/// (`confirm_submitted`, one bare-Enter nudge via `nudge_stuck_composer`
+/// when a send is accepted but never lands). `deliver_prompt` is a formatter
+/// over this function, not a second copy of it (card `20261106-b-f174b0`):
+/// before this function grew `kind` and the same check, a stuck paste on
+/// either of its own call sites — `commands::activity::nudge_one`'s nudge
+/// and `commands::start`'s `--reseed` re-point — could sit unsubmitted
+/// exactly like the codex pane card `20261106-b-19efc6` describes, with
+/// nothing here to notice. `kind` (`PreparedLaunch::kind`/`Account::kind`)
+/// is what makes that verification possible for a shared primitive: it lets
+/// a vendor-specific (billing/model-switch) dialog be refused before ever
+/// pressing Enter, the same way a first dispatch already could.
+///
+/// A trust dialog that opens *after* a send (card `20261122-b-1961a6`: a
+/// grok pane's first-run "Do you trust the contents of this directory?
+/// y/n" swallowed the brief, and once a human pressed `y` the pane came up
+/// at a bare prompt with nothing in it) is never answered either. Instead
+/// this waits for a later read to show it gone and the agent idle
+/// (`wait_for_trust_dialog_to_clear`), re-sends `prompt` against the
+/// fresh sequence that read returned, and continues the normal
+/// `confirm_submitted`/`nudge_stuck_composer` path. Bounded: one such
+/// re-send per call, which does not use up one of the two ordinary
+/// attempts; a dialog that reappears, or never clears within
+/// `timing.readiness`, is returned as needs-attention. A trust dialog
+/// already up *before* anything was sent is refused at once, unchanged, so
+/// a nudge/reseed caller skips a parked pane instead of blocking on it —
+/// [`prompt_dispatch`] does its own wait for that case.
+///
+/// An Antigravity `kind` goes to `deliver_agy_brief` instead (card
+/// `20261207-b-c5c711`): its `>` composer has no `composer_marker` arm,
+/// so the composer check above could never see a stuck prompt and a send
+/// that never landed would come back `Ok`. That path needs positive
+/// evidence — `Working`, a moved sequence, or the prompt on screen — and
+/// reports `BRIEF_NOT_DELIVERED` after two sends without it.
+pub fn deliver_prompt_to(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    if is_antigravity_kind(kind) {
+        return deliver_agy_brief(herdr, name, pane, prompt, kind, baseline_seq, timing);
+    }
+    let mut last_error = "prompt did not land".to_string();
+    let mut baseline_seq = baseline_seq;
+    let mut trust_resend_left = true;
+    let mut attempts = 0;
+    while attempts < 2 {
+        attempts += 1;
+        let before_send = visible(herdr, name, pane, kind)?;
+        // Without a marker, absence of a human's collapsed draft cannot be
+        // established. Only a readable composer without one authorizes a
+        // later placeholder as evidence for this send.
+        let placeholder_before_send = before_send.rfind(composer_marker(kind)).is_none()
+            || composer_has_paste_placeholder(&before_send, kind);
+        let accepted = match herdr.call(
+            &argv::agent_prompt(name, prompt, false, None),
+            Duration::from_secs(120),
+        ) {
+            Ok(result) => {
+                if matches!(
+                    result.error_code(),
+                    Some(HerdrErrorCode::AgentBlocked | HerdrErrorCode::AgentNotReady)
+                ) {
+                    return Err(attention(name, pane, result.message()));
+                }
+                if result.ok() {
+                    true
+                } else {
+                    last_error = result.message();
+                    false
+                }
+            }
+            // A transport timeout can occur after delivery. Observe
+            // activity before retrying, so a landed turn is not submitted
+            // twice.
+            Err(error) => {
+                last_error = error.to_string();
+                false
+            }
+        };
+
+        let outcome = match confirm_submitted(
+            herdr,
+            name,
+            pane,
+            prompt,
+            kind,
+            placeholder_before_send,
+            baseline_seq,
+            timing,
+        ) {
+            Ok(true) => Ok(()),
+            // Herdr never even accepted this send: nothing was typed, so a
+            // second full attempt (if one remains) is the right mitigation.
+            Ok(false) if !accepted => continue,
+            // Herdr accepted the send, yet the agent never left idle and the
+            // composer never emptied within the landing window. Give it one
+            // chance to submit with a bare Enter — never a second full
+            // retype — and return whatever that decides; there is no further
+            // outer retry once a send has actually been accepted.
+            Ok(false) => nudge_stuck_composer(
+                herdr,
+                name,
+                pane,
+                prompt,
+                kind,
+                placeholder_before_send,
+                baseline_seq,
+                timing,
+            ),
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Err(dialog) if trust_resend_left && is_trust_dialog(&dialog) => {
+                // The send landed in a trust dialog, not the composer. Wait
+                // for a human to clear it, then re-send once from the top of
+                // this loop against the post-dialog sequence.
+                trust_resend_left = false;
+                baseline_seq =
+                    wait_for_trust_dialog_to_clear(herdr, name, pane, kind, timing, dialog)?;
+                attempts -= 1;
+            }
+            other => return other,
+        }
+    }
+    Err(RunnerError::Refused(last_error))
+}
+
+/// Give a composer that accepted `prompt`'s keystrokes but never landed one
+/// chance to submit, and decide — never guess — whether it is safe to press
+/// Enter into it. Shared by [`deliver_prompt`] (via [`deliver_prompt_to`])
+/// so both the first dispatch and every later nudge/reprompt enforce the
+/// same rules instead of risking a second, drifting copy (card
+/// `20261106-b-f174b0`).
+///
+/// Reads the pane fresh: a trust/billing/model-switch dialog or an open menu
+/// ([`dialog_or_menu_reason`]) is never answered with a key, and a composer
+/// that no longer shows `prompt` in its own region
+/// ([`prompt_still_in_composer`]) needs nothing further — scrollback can
+/// retain a submitted prompt indefinitely (reviewer HOLD
+/// `20261106-reviewer-731eab`), so only the composer's own region counts.
+///
+/// A composer still showing `prompt` is not, on its own, licence to press
+/// Enter (Second Critic HOLD `20261106-reviewer-f7aaf4`): a *fresh*
+/// `agent get`, taken right here, must show the agent genuinely idle/done
+/// first. `Working` on that fresh read is *not* landed (card
+/// `20261122-b-4530a3`): this point is only reached once the composer has
+/// been seen still holding `prompt`, and [`confirm_submitted`] no longer
+/// trusts Working while it does (card `20261122-b-3acaeb`) — under load a
+/// claude or grok agent can report Working (startup, hooks, a settle) with
+/// the brief still unsubmitted. So a Working read re-polls, within
+/// `timing.prompt / 2`, re-reading the pane each time: a composer that has
+/// moved on needs nothing further, and an idle read with `prompt` still
+/// there earns the one guarded Enter. A budget that ends still Working with
+/// `prompt` in the composer fails plainly — never `Ok(())`. Any other
+/// state, or a read that fails outright, refuses the Enter and fails loudly
+/// instead of gambling a keystroke into whatever the agent is actually
+/// doing.
+///
+/// Nor is a composer match licence to press Enter when `prompt` is short
+/// (card `20261106-b-e08cef`, [`GHOST_ECHO_RISK_CHARS`]): a Claude Code
+/// ghost suggestion that repeats a just-run short nudge verbatim, once its
+/// own turn has already completed, reads in the composer's own region
+/// exactly like that same nudge still sitting there unsubmitted — pane
+/// text alone cannot tell the two apart. Below that length this function
+/// never touches the key at all, no matter what the fresh read shows.
+/// An unknown composer never earns Enter. Idle with unreadable input is a
+/// refusal; Working keeps polling and confirms at the budget's end only
+/// when that last fresh state is still Working and the input still unknown.
+#[allow(clippy::too_many_arguments)]
+fn nudge_stuck_composer(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    placeholder_before_send: bool,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let start = Instant::now();
+    loop {
+        let text = match checked(
+            herdr,
+            argv::pane_read(pane, Some("visible"), None),
+            COMMAND_TIMEOUT,
+        )
+        .ok()
+        .map(|result| result.stdout)
+        .filter(|text| !text.trim().is_empty() || prompt.chars().count() >= GHOST_ECHO_RISK_CHARS)
+        {
+            Some(text) => text,
+            None => {
+                return Err(RunnerError::Refused(format!(
+                    "prompt not submitted — could not read agent {name:?} in pane {pane:?} \
+                     to confirm whether the prompt ever reached its own turn; nothing \
+                     further was sent.\n\
+                     The pane is still open; read it to see what the agent is showing."
+                )));
+            }
+        };
+        if let Some(reason) = dialog_or_menu_reason(&text, kind) {
+            // Never press Enter into a trust/billing/model-switch dialog or an
+            // open menu — only the agent's own unanswered composer, still
+            // showing exactly the prompt it was handed, earns a nudge.
+            return Err(attention(name, pane, reason));
+        }
+        if prompt.chars().count() < GHOST_ECHO_RISK_CHARS {
+            // Too short to trust a composer-text match at all (see
+            // `GHOST_ECHO_RISK_CHARS`): a ghost suggestion echoing a just-run
+            // nudge this size is plausible, and nothing else here can tell
+            // that apart from a genuine stuck paste. Never gamble the
+            // keystroke — nothing further is sent, same as a composer that has
+            // already moved on.
+            return Ok(());
+        }
+        let composer = prompt_still_in_composer(&text, prompt, kind, placeholder_before_send);
+        if composer == ComposerState::Clear {
+            // The composer moved on between the poll above and this read — a
+            // slow settle, or a Working agent that submitted it while this
+            // re-polled, not a stuck paste. Nothing further to send.
+            return Ok(());
+        }
+
+        let fresh_state = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT)
+            .ok()
+            .and_then(|result| {
+                result
+                    .payload
+                    .as_ref()
+                    .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            })
+            .map(|(state, _)| state);
+        match fresh_state {
+            Some(state) if state.is_ready_for_input() => {
+                if composer == ComposerState::Unknown {
+                    let blank = if text.trim().is_empty() {
+                        " to confirm whether the prompt ever reached its own turn"
+                    } else {
+                        ""
+                    };
+                    return Err(RunnerError::Refused(format!(
+                        "prompt not submitted — agent {name:?} in pane {pane:?} is idle but its \
+                         input box could not be read{blank}; Enter was not pressed; \
+                         nothing further was sent.\n\
+                         The pane is still open; read it to see what the agent is showing."
+                    )));
+                }
+                break;
+            }
+            Some(AgentState::Working) => {
+                if !pause(start, timing.prompt / 2, timing.poll) {
+                    if composer == ComposerState::Unknown {
+                        return Ok(());
+                    }
+                    return Err(RunnerError::Refused(format!(
+                        "prompt not submitted — agent {name:?} in pane {pane:?} stayed Working \
+                         with the prompt still sitting in its own input box and never turned \
+                         idle, so Enter was not pressed; nothing further was sent.\n\
+                         The pane is still open; read it to see what the agent is showing."
+                    )));
+                }
+            }
+            Some(state) => {
+                return Err(attention(
+                    name,
+                    pane,
+                    format!(
+                        "agent state is {state}, not idle; refusing to press Enter into its own composer"
+                    ),
+                ));
+            }
+            None => {
+                return Err(RunnerError::Refused(format!(
+                    "prompt not submitted — could not confirm agent {name:?} in pane {pane:?} is \
+                     idle before pressing Enter; nothing further was sent.\n\
+                     The pane is still open; read it to see what the agent is showing."
+                )));
+            }
+        }
+    }
+
+    let sent = herdr.call(
+        &argv::agent_send_keys(name, &["Enter"]),
+        Duration::from_secs(120),
+    )?;
+    // A server error envelope is a refusal even when the process exits zero.
+    let error = serde_json::from_str::<Value>(&sent.stderr)
+        .ok()
+        .filter(|payload| payload.get("error").is_some())
+        .or_else(|| {
+            sent.payload
+                .clone()
+                .filter(|payload| payload.get("error").is_some())
+        });
+    if !sent.ok() || error.is_some() {
+        let message = error
+            .as_ref()
+            .and_then(|payload| payload["error"]["message"].as_str())
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| sent.message());
+        return Err(RunnerError::Refused(format!(
+            "prompt not submitted — Enter retry for agent {name:?} in pane {pane:?} \
+             was refused: {message}; nothing further was sent"
+        )));
+    }
+    if confirm_submitted(
+        herdr,
+        name,
+        pane,
+        prompt,
+        kind,
+        placeholder_before_send,
+        baseline_seq,
+        timing,
+    )? {
+        return Ok(());
+    }
+
+    Err(RunnerError::Refused(format!(
+        "prompt not submitted — agent {name:?} in pane {pane:?} still shows the prompt \
+         sitting in its own input box after the prompt and one Enter; nothing further \
+         was sent.\n\
+         The pane is still open; read it to see what the agent is showing."
+    )))
+}
+
+/// Whether a no-resend heartbeat landed, or only went unconfirmed —
+/// [`deliver_heartbeat`]'s result. Unlike [`deliver_prompt_to`], an
+/// unconfirmed landing is not an error: the send already happened and must
+/// never be repeated, so there is nothing left to retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heartbeat {
+    /// The agent picked up the heartbeat (seen `Working`, or its
+    /// state-change sequence moved past the baseline into a terminal state).
+    Landed,
+    /// The wait ran out before landing was confirmed; the send itself still
+    /// happened and is not retried. Carries the last observed agent state.
+    Unconfirmed { last_status: String },
+}
+
+/// Deliver `prompt` to the already-idle/done agent `name` in `pane` exactly
+/// once, then only watch for it landing — never a second `agent prompt`
+/// call. Card `20261102-b-4f86db` (finding 1): `sweep --tick`'s hub
+/// heartbeat, ported from Python's `_sweep_tick_orchestrator`
+/// (`cli.py:11281-11480`), which sends `SWEEP_TICK_PROMPT` at most once
+/// per project per tick and is explicit that an unconfirmed landing still
+/// "counts as ticked: no re-send, no keys" — a repeating hub-cron heartbeat
+/// is exactly the case where [`deliver_prompt_to`]'s own two-attempt retry
+/// (right for a one-shot dispatch/reseed prompt) would risk typing the tick
+/// text into a live pane twice.
+///
+/// Shares [`deliver_prompt_to`]'s own dialog/menu guard (`visible`, via
+/// [`attention_reason`]) before sending, and its own landing condition
+/// (`Working`, or `state_change_seq` past `baseline_seq` and terminal-for-
+/// turn) while watching — just without the retry loop around either.
+pub fn deliver_heartbeat(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<Heartbeat, RunnerError> {
+    visible(herdr, name, pane, kind)?;
+    let sent = herdr.call(
+        &argv::agent_prompt(name, prompt, false, None),
+        Duration::from_secs(120),
+    )?;
+    if matches!(
+        sent.error_code(),
+        Some(HerdrErrorCode::AgentBlocked | HerdrErrorCode::AgentNotReady)
+    ) {
+        return Err(attention(name, pane, sent.message()));
+    }
+    if !sent.ok() {
+        return Err(RunnerError::Refused(sent.message()));
+    }
+
+    let start = Instant::now();
+    let mut last_status = "unknown".to_string();
+    loop {
+        if let Ok(result) = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT) {
+            if let Some((state, seq)) = result
+                .payload
+                .as_ref()
+                .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            {
+                last_status = state.as_str().to_string();
+                if state == AgentState::Working
+                    || (seq > baseline_seq && state.is_terminal_for_turn())
+                {
+                    return Ok(Heartbeat::Landed);
+                }
+            }
+        }
+        if !pause(start, timing.prompt, timing.poll) {
+            break;
+        }
+    }
+    Ok(Heartbeat::Unconfirmed { last_status })
+}
+
+/// Whether [`start_dispatch`] should take the fleet lock itself.
+///
+/// [`FleetLock::Acquire`] is the ordinary single-dispatch path: take the
+/// lock, recheck admission, start, drop the lock before the prompt.
+/// [`FleetLock::AlreadyHeld`] is Python's `DispatchRunner(config=None)`
+/// (`council.py:591-606`): the caller already holds `_fleet_lock` and has
+/// already run the batch-level cap/capacity checks, so a second acquire
+/// would be thread-local-reentrant (`held: None`) and would *not* drop the
+/// caller's lock before the prompt — the defect critic-grok3 row 4 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetLock {
+    /// Ordinary single-dispatch path: take the fleet lock, recheck
+    /// admission, start, then drop the lock before the prompt.
+    Acquire,
+    /// The caller already holds the fleet lock and has already run the
+    /// batch-level cap/capacity checks; do not acquire or drop it here.
+    AlreadyHeld,
+}
+
+/// Agent started and countable, but not yet prompted — the state Python
+/// has once `_start_agent` returns and `_fleet_lock` has released
+/// (`runner.py:2724-2731`).
+pub struct StartedDispatch {
+    launch: PreparedLaunch,
+    pane: String,
+    brief: PathBuf,
+    started_at: SystemTime,
+    /// Where the dispatch's pane was placed, kept so a never-started
+    /// retry ([`prompt_dispatch`]) can place its fresh pane the same way.
+    placement: PanePlacement,
+    /// The workspace [`PanePlacement::NewWorkspace`] opened for this
+    /// dispatch, if any: still owned by it, so a failed prompt closes it
+    /// with its pane.
+    workspace: Option<String>,
+}
+
+/// Where [`start_dispatch_at`] opens a dispatch's pane.
+///
+/// A live dispatch is always [`PanePlacement::Beside`] the caller's own
+/// pane (`HERDR_PANE_ID`), refused when that is empty. A drained queue
+/// ticket (card `20261208-b-b9ced6`, `mv_engine::queue::drain`) has no
+/// caller pane: it opens beside a live pane of its project, or, when the
+/// project has none, in a fresh workspace of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanePlacement {
+    /// Split a pane in this pane's own tab — never a new tab — then
+    /// re-balance the worker columns there.
+    Beside(String),
+    /// Create a workspace with this label, rooted at the launch's working
+    /// directory, and run the dispatch in its root pane.
+    NewWorkspace { label: String },
+}
+
+/// Start one already-planned dispatch. The caller supplies the current pane
+/// explicitly (normally HERDR_PANE_ID), so tests cannot inherit a live pane.
+pub fn dispatch(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    current_pane: &str,
+    timing: &Timing,
+) -> Result<Dispatched, RunnerError> {
+    let started = start_dispatch(store, herdr, current_pane, timing, FleetLock::Acquire)?;
+    prompt_dispatch(store, herdr, started, timing)
+}
+
+/// Pane creation and agent start, up through the moment the new agent is
+/// countable. Drops a lock this call itself acquired before returning;
+/// does not acquire (and therefore cannot drop) a lock the caller still
+/// holds.
+///
+/// A command-routed seat whose pane Herdr never detects (`wait_detected`)
+/// is retried once in a fresh pane, reusing the fleet lock this call
+/// already holds rather than taking it again. A second miss fails with
+/// `reason=never-started`. Other start errors (a bad command, a spawn
+/// failure) are not retried.
+pub fn start_dispatch(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    current_pane: &str,
+    timing: &Timing,
+    lock: FleetLock,
+) -> Result<StartedDispatch, RunnerError> {
+    start_dispatch_at(
+        store,
+        herdr,
+        &PanePlacement::Beside(current_pane.to_owned()),
+        timing,
+        lock,
+    )
+}
+
+/// [`start_dispatch`], with the pane opened at `placement`. A
+/// [`PanePlacement::Beside`] with an empty pane id is refused exactly as
+/// a live dispatch without `HERDR_PANE_ID` always was; only a drained
+/// queue ticket uses [`PanePlacement::NewWorkspace`].
+pub fn start_dispatch_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    timing: &Timing,
+    lock: FleetLock,
+) -> Result<StartedDispatch, RunnerError> {
+    let mut owned_pane = None;
+    let mut owned_agent = None;
+    // Set the instant a `NewWorkspace` placement creates its workspace, so
+    // a failure before its pane is recorded (no root pane returned) still
+    // closes it (card `20261208-b-b9ced6`).
+    let mut owned_workspace = None;
+    // Set once `record_dispatch` succeeds — the agent now has a name and a
+    // routing-log line naming it, so any later failure in this closure owes
+    // it a matching `failed-to-start` record (finding 4).
+    let mut dispatched: Option<PreparedLaunch> = None;
+    let attempt = (|| {
+        if let PanePlacement::Beside(current_pane) = placement {
+            if current_pane.trim().is_empty() {
+                return Err(RunnerError::Refused(
+                    "dispatch requires HERDR_PANE_ID".into(),
+                ));
+            }
+        }
+        let mut fleet = match lock {
+            FleetLock::Acquire => Some(store.lock_fleet()?),
+            FleetLock::AlreadyHeld => None,
+        };
+        // Fresh admission recheck against *current* fleet state, not the
+        // plan-time answer, while the fleet lock just taken is held and
+        // before the project lock/`prepare` even run (finding 5). Skipped
+        // when the caller already holds the lock and has done the
+        // batch-level checks (Python `DispatchRunner(config=None)`).
+        if matches!(lock, FleetLock::Acquire) {
+            store.recheck_admission()?;
+        }
+        let started_at = SystemTime::now();
+        let (mut launch, brief) = {
+            let _project = store.lock_project()?;
+            let launch = store.prepare()?;
+            validate(&launch)?;
+            let brief = write_brief(&launch)?;
+            (launch, brief)
+        };
+        launch
+            .environment
+            .retain(|(key, _)| key != "MULTIVERSE_TASK_ID");
+        launch
+            .environment
+            .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+        let mut taken = store.unfinished_agent_names()?;
+        if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
+            if let Some(agents) = result
+                .payload
+                .as_ref()
+                .and_then(|p| p["result"]["agents"].as_array())
+            {
+                taken.extend(
+                    agents
+                        .iter()
+                        .filter_map(|a| a["name"].as_str().map(str::to_owned)),
+                );
+            }
+        }
+        launch.agent_name = store.unique_agent_name(&launch.agent_name, &taken)?;
+        // Before the agent exists, so anything that appears afterwards is
+        // its doing (finding 4; Python's `append_routing_log`).
+        store.record_dispatch(&launch)?;
+        dispatched = Some(launch.clone());
+        let mut pane = create_pane(
+            store,
+            herdr,
+            &launch,
+            placement,
+            &mut owned_pane,
+            &mut owned_agent,
+            &mut owned_workspace,
+        )?;
+        ensure_codex_trust(&launch)?;
+        ensure_grok_trust(&launch)?;
+        ensure_agy_trust(store, &launch);
+        apply_codex_worktree_permissions(store, &mut launch)?;
+        match start_agent_in_pane(store, herdr, &launch, &pane, timing, &mut fleet) {
+            Ok(()) => drop(fleet),
+            Err(first) if is_never_started(&first) => {
+                pane = restart_never_started(
+                    store,
+                    herdr,
+                    &launch,
+                    &pane,
+                    placement,
+                    timing,
+                    first,
+                    &mut owned_pane,
+                    &mut owned_workspace,
+                    fleet,
+                    lock,
+                )?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(StartedDispatch {
+            launch,
+            pane,
+            brief,
+            started_at,
+            placement: placement.clone(),
+            workspace: owned_workspace.clone(),
+        })
+    })();
+    // The agent has started — its pane shell already ran the sourcing line
+    // — or the attempt failed, so the snapshot is no longer needed either
+    // way (card `20261218-b-ff0aed`).
+    store.release_lane_env();
+    finalize_dispatch_attempt(
+        store,
+        herdr,
+        owned_pane,
+        owned_agent,
+        owned_workspace,
+        dispatched,
+        attempt,
+    )
+}
+
+/// Open the dispatch's pane — a split in the anchor pane's own tab (never
+/// a new tab, card `20261212-b-f5b6ea`), or a fresh workspace's root pane
+/// ([`PanePlacement`]) — after a last fleet-halt check, record it the
+/// instant it exists, and label it.
+/// `owned_pane`/`owned_agent` are set as soon as the pane exists, and
+/// `owned_workspace` as soon as a [`PanePlacement::NewWorkspace`] exists,
+/// so [`finalize_dispatch_attempt`] knows what to clean up even when a
+/// later step fails. The caller holds the fleet lock.
+fn create_pane<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane_placement: &PanePlacement,
+    owned_pane: &mut Option<String>,
+    owned_agent: &mut Option<String>,
+    owned_workspace: &mut Option<String>,
+) -> Result<String, RunnerError> {
+    let env: Vec<_> = launch
+        .environment
+        .iter()
+        .filter(|(key, _)| key != "MULTIVERSE_NEXUS_TOKEN")
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let current_pane = match pane_placement {
+        PanePlacement::Beside(current_pane) => current_pane.as_str(),
+        PanePlacement::NewWorkspace { label } => {
+            // The fleet could have been halted since planning; this is the
+            // last check before a pane is actually created (finding 5).
+            store.check_halt_before_pane_creation()?;
+            let pane = open_dispatch_workspace(herdr, label, &launch.cwd, &env, owned_workspace)?;
+            return label_created_pane(store, herdr, launch, pane, owned_pane, owned_agent);
+        }
+    };
+    let layout = checked(herdr, argv::pane_layout(current_pane), COMMAND_TIMEOUT)
+        .ok()
+        .and_then(|r| rectangles(&r));
+    let decision = layout
+        .as_ref()
+        .map_or(Placement::Split(None, "right"), |panes| {
+            placement(current_pane, panes)
+        });
+    let crowded = layout
+        .as_deref()
+        .and_then(|panes| crowding_warning(&decision, panes));
+    // The fleet could have been halted since planning; this is the last
+    // check before a pane is actually created (finding 5).
+    store.check_halt_before_pane_creation()?;
+    let Placement::Split(split_pane, direction) = decision;
+    let split = checked(
+        herdr,
+        argv::pane_split(
+            &launch.cwd,
+            &env,
+            split_pane.as_deref(),
+            split_pane.is_none(),
+            Some(direction),
+            false,
+        ),
+        COMMAND_TIMEOUT,
+    )?;
+    let pane = pane_id_from(&split)?;
+    if pane.trim().is_empty()
+        || pane == current_pane
+        || split_pane.as_deref() == Some(pane.as_str())
+        || layout
+            .as_ref()
+            .is_some_and(|panes| panes.iter().any(|p| p.pane == pane))
+    {
+        return Err(RunnerError::Refused(
+            "split did not return a new pane id".into(),
+        ));
+    }
+    if let Some(warning) = crowded {
+        store.warn(&warning);
+    }
+    // Re-balance after every split (card `20261212-b-f5b6ea`), among the
+    // panes the split actually shares a band with (card
+    // `20261212-b-051b18`): row heights within the new pane's column after
+    // a down split, widths across the new pane's row after a right split.
+    if direction == "down" {
+        equalize(herdr, &pane);
+    } else {
+        equalize_columns(herdr, current_pane, &pane);
+    }
+    label_created_pane(store, herdr, launch, pane, owned_pane, owned_agent)
+}
+
+/// [`create_pane`]'s shared tail, for whichever pane it just created.
+fn label_created_pane<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: String,
+    owned_pane: &mut Option<String>,
+    owned_agent: &mut Option<String>,
+) -> Result<String, RunnerError> {
+    *owned_pane = Some(pane.clone());
+    *owned_agent = Some(launch.agent_name.clone());
+    // Durable the instant the pane exists — before rename, start, or
+    // prompt, any of which can be the kill point this is guarding
+    // against (finding 1).
+    if let Err(error) = store.record_pane(launch, &pane) {
+        store.warn(&format!(
+            "could not record pane for task {:?}: {error}",
+            launch.task_id
+        ));
+    }
+    checked(
+        herdr,
+        argv::pane_rename(&pane, &pane_label(launch)),
+        COMMAND_TIMEOUT,
+    )?;
+    Ok(pane)
+}
+
+/// [`PanePlacement::NewWorkspace`]: create a workspace labelled `label`,
+/// rooted at `cwd` and carrying the launch's environment, and return its
+/// root pane. `root_pane` is a sibling of `workspace` in the envelope
+/// (`fleet_start::create_workspace` reads it the same way).
+///
+/// `owned_workspace` is set to the new workspace's id before its root pane
+/// is even read: a reply with no root pane still leaves a workspace behind,
+/// and nothing but this dispatch knows it exists, so the failure path has
+/// to close it (card `20261208-b-b9ced6`).
+fn open_dispatch_workspace(
+    herdr: &mut impl Herdr,
+    label: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    owned_workspace: &mut Option<String>,
+) -> Result<String, RunnerError> {
+    let created = checked(
+        herdr,
+        argv::workspace_create(label, cwd, env, false),
+        COMMAND_TIMEOUT,
+    )?;
+    let result = created.payload.as_ref().map(|payload| &payload["result"]);
+    *owned_workspace = result
+        .and_then(|result| result["workspace"]["workspace_id"].as_str())
+        .filter(|workspace| !workspace.trim().is_empty())
+        .map(str::to_owned);
+    result
+        .and_then(|result| result["root_pane"]["pane_id"].as_str())
+        .filter(|pane| !pane.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RunnerError::Refused("new workspace created, but its root pane was not returned".into())
+        })
+}
+
+/// Run the launch line in `pane` and start (or, on the command route,
+/// detect and rename) the agent there. Takes the fleet lock guard by
+/// mutable reference and drops it before any screen read on a failed start,
+/// and before returning otherwise — except a never-started `wait_detected`
+/// miss, which leaves the lock in place so [`restart_never_started`] can
+/// reuse it rather than take it again.
+fn start_agent_in_pane<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    fleet: &mut Option<S::Guard>,
+) -> Result<(), RunnerError> {
+    let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
+    if let Some(command) = &launch.command {
+        let script = write_launch_script(
+            launch,
+            &command_launch_line_with_cd(&cd, command, &launch.native_args, store.lane_env_file())?,
+        )?;
+        let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
+        checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
+        // Herdr has to *notice* the agent before it can be renamed; that
+        // is not immediate for a command run in a pane's own shell
+        // (finding 2). A never-detected miss leaves `fleet` held so the
+        // one start retry can reuse it (card `20261124-b-976ac1`).
+        if let Err(error) = wait_detected(herdr, pane, timing) {
+            if !is_never_started(&error) {
+                drop(fleet.take());
+            }
+            return Err(error);
+        }
+        checked(
+            herdr,
+            argv::agent_rename(pane, &launch.agent_name),
+            COMMAND_TIMEOUT,
+        )?;
+    } else {
+        let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
+        vars.push("MULTIVERSE_NEXUS_TOKEN");
+        let script = if vars.is_empty() {
+            cd
+        } else {
+            environment_setup_line(&cd, &vars, store.lane_env_file())
+        };
+        checked(herdr, pane_run_checked(pane, &script)?, COMMAND_TIMEOUT)?;
+        let result = herdr.call(
+            &argv::agent_start(
+                &launch.agent_name,
+                &launch.kind,
+                pane,
+                Some(60_000),
+                &launch.native_args,
+            ),
+            Duration::from_secs(65),
+        )?;
+        let result = if result.ok() {
+            result
+        } else {
+            // `agent start` can race a shell that has not finished
+            // coming up yet; retry it for a few seconds before giving up
+            // (finding 9).
+            retry_agent_start(
+                herdr,
+                launch,
+                pane,
+                timing,
+                store.shell_ready_retry(),
+                result,
+            )?
+        };
+        if !result.ok() {
+            // Release before any screen/readiness wait, including startup
+            // errors that may be recoverable trust dialogs.
+            drop(fleet.take());
+            let screen = visible(herdr, &launch.agent_name, pane, &launch.kind);
+            if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
+                return Err(error);
+            }
+            if matches!(
+                result.error_code(),
+                Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
+            ) {
+                return Err(attention(&launch.agent_name, pane, result.message()));
+            }
+            return Err(RunnerError::Refused(result.message()));
+        }
+    }
+    drop(fleet.take());
+    Ok(())
+}
+
+/// [`wait_ready`], then, on a trust dialog at startup (grok's first run in
+/// a repo, card `20261122-b-1961a6`), wait for a later read to show it
+/// cleared. That dialog is one human keypress away from a usable agent.
+/// It is never answered here. If it does not clear in time,
+/// `finalize_dispatch_attempt` keeps the pane and does not record it
+/// failed.
+///
+/// Card `20261204-b-5c4414`: an Antigravity pane is not ready for the
+/// brief just because Herdr lists it idle — its TUI has to show the idle
+/// prompt first. A trust dialog during that wait is still never answered.
+fn wait_ready_or_trust_cleared(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+    kind: &str,
+) -> Result<u64, RunnerError> {
+    let seq = match wait_ready_for(herdr, agent, pane, kind, timing) {
+        Err(dialog) if is_trust_dialog(&dialog) => {
+            wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?
+        }
+        other => other?,
+    };
+    if is_antigravity_kind(kind) {
+        match wait_agy_interactive_ready(herdr, agent, pane, timing) {
+            Err(dialog) if is_trust_dialog(&dialog) => {
+                wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?;
+                wait_agy_interactive_ready(herdr, agent, pane, timing)?;
+            }
+            other => other?,
+        }
+    }
+    Ok(seq)
+}
+
+/// [`wait_agy_interactive_ready`] for a pane outside dispatch — the
+/// project Nexus that `fleet_start::launch_script_and_seed` seeds after a
+/// `pane run` launch (card `20261207-b-c5c711`). Herdr lists that agent
+/// idle before Antigravity's TUI accepts input, too.
+pub(crate) fn wait_agy_ready_for_seed(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    wait_agy_interactive_ready(herdr, agent, pane, timing)
+}
+
+/// Poll until Antigravity's idle prompt is on the pane, bounded by
+/// `timing.readiness`. Herdr can list the agent idle before the TUI is
+/// actually ready to accept a brief (card `20261204-b-5c4414`). A dialog
+/// or menu is returned at once; a blank or failed read keeps polling (a
+/// TUI redraw). Never sends a key.
+fn wait_agy_interactive_ready(
+    herdr: &mut impl Herdr,
+    agent: &str,
+    pane: &str,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let start = Instant::now();
+    loop {
+        match visible(herdr, agent, pane, "antigravity") {
+            Err(error @ RunnerError::NeedsAttention { .. }) => return Err(error),
+            Ok(text) if agy_idle_prompt_visible(&text) => return Ok(()),
+            Ok(_) | Err(_) => {}
+        }
+        if !pause(start, timing.readiness, timing.poll) {
+            return Err(RunnerError::Refused(format!(
+                "agent {agent} in pane {pane} did not become readable and ready"
+            )));
+        }
+    }
+}
+
+/// The one bounded start retry (cards `20261122-b-b8c4b7` and
+/// `20261124-b-976ac1`). It runs on [`wait_ready`]'s never-started timeout
+/// and on [`wait_detected`]'s command-route miss. Every other failure
+/// class is left as it was, including a detected-but-busy agent, a dialog,
+/// a prompt that never submitted, a bad command, and a spawn failure.
+///
+/// The steps, in order:
+/// 1. Save the dead pane's evidence as `<task>-never-started-first-pane.txt`,
+///    so the final failed-to-start capture cannot overwrite it.
+/// 2. Close that pane. This departs from `keep_pane_on_failure`: the
+///    pane is blank or agentless, so it holds nothing a human needs, and
+///    closing it frees the agent name for the restart. If the close
+///    fails, `first` is returned unchanged and nothing is retried. A pane
+///    that is the root of a workspace this dispatch opened
+///    (`owned_workspace`) is closed with that workspace, which holds
+///    nothing else.
+/// 3. Open a fresh pane (which re-checks the fleet halt and appends a
+///    second `event=pane` routing-log line), then start the agent there
+///    and release the lock. When [`prompt_dispatch`] has already dropped
+///    the fleet lock, take it for this restart (`lock` is
+///    [`FleetLock::Acquire`] and `fleet` is `None`). When [`start_dispatch`]
+///    still holds it, reuse `fleet` and do not take the lock again.
+///
+/// [`DispatchStore::recheck_admission`] is deliberately not re-run here.
+/// In the real store it rebinds a task id whose branch already exists,
+/// which here is this dispatch's own, and it would settle this very
+/// dispatch as a collision predecessor. It would also count this
+/// dispatch's own open slot against it. The fresh pane replaces the
+/// closed one one for one, so fleet occupancy does not change.
+#[allow(clippy::too_many_arguments)]
+fn restart_never_started<S: DispatchStore>(
+    store: &mut S,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    dead_pane: &str,
+    placement: &PanePlacement,
+    timing: &Timing,
+    first: RunnerError,
+    owned_pane: &mut Option<String>,
+    owned_workspace: &mut Option<String>,
+    mut fleet: Option<S::Guard>,
+    lock: FleetLock,
+) -> Result<String, RunnerError> {
+    capture_failed_to_start_evidence(
+        store,
+        herdr,
+        launch,
+        dead_pane,
+        "never-started",
+        "never-started-first-pane",
+    );
+    let close = match owned_workspace.as_deref() {
+        Some(workspace) => argv::workspace_close(workspace),
+        None => argv::pane_close(dead_pane),
+    };
+    if let Err(cleanup) = checked(herdr, close, COMMAND_TIMEOUT) {
+        store.warn(&format!(
+            "could not close never-started pane {dead_pane}; not retrying: {cleanup}"
+        ));
+        return Err(first);
+    }
+    *owned_pane = None;
+    *owned_workspace = None;
+    store.warn(&format!(
+        "task {:?}: {first}; closed it and retrying once in a fresh pane",
+        launch.task_id
+    ));
+    if fleet.is_none() && matches!(lock, FleetLock::Acquire) {
+        fleet = Some(store.lock_fleet()?);
+    }
+    let mut owned_agent = None;
+    let pane = create_pane(
+        store,
+        herdr,
+        launch,
+        placement,
+        owned_pane,
+        &mut owned_agent,
+        owned_workspace,
+    )?;
+    start_agent_in_pane(store, herdr, launch, &pane, timing, &mut fleet)?;
+    Ok(pane)
+}
+
+/// Readiness wait, lane setup, and prompt — Python's post-`_fleet_lock`
+/// span (`runner.py:2735-2777`). The fleet lock must already have been
+/// dropped by the caller (or by [`start_dispatch`] when it acquired it).
+/// A pane whose agent never started is retried once in a fresh pane
+/// (`restart_never_started`), which takes the fleet lock this call no
+/// longer holds. If that one never starts either, the dispatch fails
+/// with `reason=never-started`. A command-routed never-detected pane is
+/// retried earlier, in [`start_dispatch`], while that lock is still held.
+pub fn prompt_dispatch(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    started: StartedDispatch,
+    timing: &Timing,
+) -> Result<Dispatched, RunnerError> {
+    let StartedDispatch {
+        launch,
+        pane,
+        brief,
+        started_at,
+        placement,
+        workspace,
+    } = started;
+    let mut owned_pane = Some(pane.clone());
+    let owned_agent = Some(launch.agent_name.clone());
+    let mut owned_workspace = workspace;
+    let dispatched = Some(launch.clone());
+    let attempt = (|| {
+        store.setup_lane(&launch)?;
+        let mut pane = pane;
+        let baseline_seq = match wait_ready_or_trust_cleared(
+            herdr,
+            &launch.agent_name,
+            &pane,
+            timing,
+            &launch.kind,
+        ) {
+            Err(first) if is_never_started(&first) => {
+                pane = restart_never_started(
+                    store,
+                    herdr,
+                    &launch,
+                    &pane,
+                    &placement,
+                    timing,
+                    first,
+                    &mut owned_pane,
+                    &mut owned_workspace,
+                    None,
+                    FleetLock::Acquire,
+                )?;
+                wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing, &launch.kind)?
+            }
+            other => other?,
+        };
+        refuse_if_parked_on_dialog(herdr, &launch.agent_name, &pane, &launch.kind)?;
+        let mut task = Dispatched {
+            launch,
+            pane,
+            baseline_seq,
+            warnings: Vec::new(),
+            started_at,
+        };
+        deliver_prompt(herdr, &task, &brief, timing)?;
+        // The prompt landing is what "started" means (finding 4; Python's
+        // `_append_started_record`, written only after `_prompt_once`
+        // returns without raising).
+        if let Err(error) = store.record_started(&task.launch, &task.pane, task.started_at) {
+            task.warnings.push(error.to_string());
+        }
+        Ok(task)
+    })();
+    finalize_dispatch_attempt(
+        store,
+        herdr,
+        owned_pane,
+        owned_agent,
+        owned_workspace,
+        dispatched,
+        attempt,
+    )
+}
+
+/// Short, sanitized tag for routing.log's own `reason=` field — cheap
+/// enough to recompute from the error already in hand rather than
+/// threading a second value through every failure path that can reach
+/// [`finalize_dispatch_attempt`]. Deliberately coarse: a filter a human can
+/// grep routing.log for, not a copy of the free-text CLI message.
+fn failed_to_start_reason(error: &RunnerError) -> &'static str {
+    match error {
+        // Card `20261122-b-1961a6`: a trust dialog is told apart from every
+        // other needs-attention pane — it is the one shape that is not
+        // recorded `failed-to-start` while it is still up.
+        error if is_trust_dialog(error) => "needs-attention:trust-dialog",
+        // Card `20261204-b-5c4414`: the brief was sent twice and never
+        // landed in an Antigravity pane.
+        error if is_brief_not_delivered(error) => "needs-attention:brief-not-delivered",
+        RunnerError::NeedsAttention { .. } => "needs-attention",
+        // Cards `20261122-b-b8c4b7` / `20261124-b-976ac1`: no agent entry
+        // or no pane text in the whole readiness budget, or a command-route
+        // pane Herdr never detected, after the one fresh-pane retry.
+        error if is_never_started(error) => "never-started",
+        RunnerError::Refused(message) if message.contains("did not become readable and ready") => {
+            "not-ready-timeout"
+        }
+        RunnerError::Refused(message) if message.contains("pane is unreadable") => {
+            "unreadable-pane"
+        }
+        // `nudge_stuck_composer`'s own blank post-prompt read (card
+        // `20261122-b-3acaeb`): the pane `wait_ready` accepted went blank
+        // after the brief was typed — the closest match to the field
+        // "could not confirm the prompt reached" report, tagged apart from
+        // a generic start error so the next occurrence can be found.
+        RunnerError::Refused(message)
+            if message.contains("to confirm whether the prompt ever reached its own turn") =>
+        {
+            "blank-after-prompt"
+        }
+        _ => "start-error",
+    }
+}
+
+/// Save what Herdr can still say about a pane whose dispatch failed to
+/// start — whatever the reason (card `20261122-b-3acaeb`: a field
+/// `reason=start-error` left nothing behind) — so the next occurrence is
+/// diagnosable without having caught it live: the last `agent list` entry
+/// naming this agent/pane, and a visible plus a recent-scrollback pane
+/// read. Best effort, like the
+/// other cleanup in [`finalize_dispatch_attempt`] — a failed capture must
+/// not replace the dispatch error that triggered it, so failures only ever
+/// reach `store.warn`. Named for every failed-to-start reason, not only a
+/// not-ready timeout (Scout finding 8 on card `20261122-b-a8b112`). Written
+/// to `.multiverse/evidence/<task>-<name>.txt`: `name` is `failed-to-start`
+/// for the final failure, and something else for a pane captured before a
+/// retry replaces it.
+fn capture_failed_to_start_evidence(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    reason: &str,
+    name: &str,
+) {
+    let mut report = format!("reason: {reason}\n");
+    match checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
+        Ok(result) => {
+            let entry = result
+                .payload
+                .as_ref()
+                .and_then(|p| p["result"]["agents"].as_array())
+                .and_then(|agents| {
+                    agents.iter().find(|a| {
+                        a["name"].as_str() == Some(&launch.agent_name)
+                            && a["pane_id"].as_str() == Some(pane)
+                    })
+                });
+            report.push_str("agent list entry:\n");
+            report.push_str(&match entry {
+                Some(value) => {
+                    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+                }
+                None => "<no matching agent list entry>".to_string(),
+            });
+            report.push('\n');
+        }
+        Err(error) => {
+            report.push_str(&format!("agent list entry: <unavailable: {error}>\n"));
+        }
+    }
+    for source in ["visible", "recent"] {
+        report.push_str(&format!("\npane read ({source}):\n"));
+        match checked(
+            herdr,
+            argv::pane_read(pane, Some(source), None),
+            COMMAND_TIMEOUT,
+        ) {
+            Ok(result) => report.push_str(&result.stdout),
+            Err(error) => report.push_str(&format!("<unavailable: {error}>")),
+        }
+        report.push('\n');
+    }
+    let state = launch.project_root.join(".multiverse");
+    let directory = state.join("evidence");
+    for path in [&state, &directory] {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => {
+                        store.warn(&format!("{} is not a real directory", path.display()));
+                        return;
+                    }
+                    Err(error) => {
+                        store.warn(&format!("could not stat {}: {error}", path.display()));
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                store.warn(&format!("could not create {}: {error}", path.display()));
+                return;
+            }
+        }
+    }
+    let path = directory.join(format!("{}-{name}.txt", launch.task_id));
+    let report = mv_core::redact::redact_text(&report);
+    if let Err(error) = mv_core::atomic::write_atomic(&path, report.as_bytes()) {
+        store.warn(&format!(
+            "could not write failed-to-start evidence: {error}"
+        ));
+    }
+}
+
+const FAILED_START_PANE_FILE: &str = "failed-start-pane.txt";
+
+/// Save the pane's visible text into `<task_dir>/failed-start-pane.txt`
+/// before failure teardown can close the pane (card `20261204-b-693616`).
+/// Best effort like [`capture_failed_to_start_evidence`]: failures warn via
+/// `store.warn` and never replace the dispatch error. Checks each directory
+/// component with `symlink_metadata`, writes atomically (`0600`), and scrubs
+/// secrets via [`mv_core::redact::redact_text`].
+fn write_failed_start_pane(
+    store: &mut impl DispatchStore,
+    launch: &PreparedLaunch,
+    visible_text: &str,
+) {
+    let state = launch.cwd.join(".multiverse");
+    let tasks = state.join("tasks");
+    let directory = task_dir(launch);
+    for path in [&state, &tasks, &directory] {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => {
+                        store.warn(&format!("{} is not a real directory", path.display()));
+                        return;
+                    }
+                    Err(error) => {
+                        store.warn(&format!("could not stat {}: {error}", path.display()));
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                store.warn(&format!("could not create {}: {error}", path.display()));
+                return;
+            }
+        }
+    }
+    let path = directory.join(FAILED_START_PANE_FILE);
+    let redacted = mv_core::redact::redact_text(visible_text);
+    if let Err(error) = mv_core::atomic::write_atomic(&path, redacted.as_bytes()) {
+        store.warn(&format!(
+            "could not write failed-start pane capture: {error}"
+        ));
+    }
+}
+
+fn finalize_dispatch_attempt<T>(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    owned_pane: Option<String>,
+    owned_agent: Option<String>,
+    owned_workspace: Option<String>,
+    dispatched: Option<PreparedLaunch>,
+    attempt: Result<T, RunnerError>,
+) -> Result<T, RunnerError> {
+    let attempt = match attempt {
+        Err(error) if !matches!(error, RunnerError::NeedsAttention { .. }) => {
+            if let (Some(agent), Some(pane)) = (&owned_agent, &owned_pane) {
+                let kind = dispatched.as_ref().map_or("", |l| l.kind.as_str());
+                if let Err(dialog @ RunnerError::NeedsAttention { .. }) =
+                    visible(herdr, agent, pane, kind)
+                {
+                    Err(dialog)
+                } else {
+                    Err(error)
+                }
+            } else {
+                Err(error)
+            }
+        }
+        other => other,
+    };
+    if let Err(error) = &attempt {
+        let reason = failed_to_start_reason(error);
+        // Classify the newly-created pane for vendor exhaustion on every
+        // failure shape — Python's `_maybe_trip_breaker` runs from the same
+        // `except Exception` branch regardless of which check inside the
+        // `try` raised (`runner.py:2908-2920`), and `limits::classify`
+        // recognises only vendor-exhaustion wording, so running it
+        // unconditionally here is harmless for every other failure (a trust
+        // dialog, a halt, a lock timeout): no verdict, no trip.
+        let mut pane_closed_by_trip = false;
+        let mut breaker_tripped = false;
+        // Card `20261122-b-1961a6`: a pane a fresh read still shows parked
+        // on a trust dialog is alive and one keypress from usable, not
+        // failed — see the `record_failed_to_start_reason` call below.
+        let mut parked_on_trust_dialog = false;
+        if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
+            let visible_read = checked(
+                herdr,
+                argv::pane_read(pane, Some("visible"), None),
+                COMMAND_TIMEOUT,
+            );
+            let visible_text = match &visible_read {
+                Ok(result) if !result.stdout.trim().is_empty() => Some(result.stdout.as_str()),
+                _ => None,
+            };
+            if let Some(text) = visible_text {
+                parked_on_trust_dialog = is_trust_dialog(error)
+                    && attention_reason_for(text, &launch.kind) == Some(TRUST_DIALOG);
+            }
+            // Card `20261204-b-693616`: save the pane's visible text into the
+            // task directory before any failure teardown (including a breaker
+            // trip or `keep_pane_on_failure == false`) can close the pane.
+            if !parked_on_trust_dialog {
+                match &visible_read {
+                    Ok(result) => write_failed_start_pane(store, launch, &result.stdout),
+                    Err(read_error) => store.warn(&format!(
+                        "could not read pane {pane} before close for task {:?}: {read_error}",
+                        launch.task_id
+                    )),
+                }
+            }
+            if let Some(text) = visible_text {
+                let now = OffsetDateTime::now_utc();
+                if let Some(verdict) = limits::classify(text, &launch.kind, Some(now)) {
+                    match store.trip_breaker(launch, &verdict, text, now) {
+                        Ok(tripped) => breaker_tripped = tripped,
+                        Err(cleanup) => store.warn(&format!(
+                            "could not trip breaker for task {:?}: {cleanup}",
+                            launch.task_id
+                        )),
+                    }
+                    // Card `20260911-fixer-d23119`'s dead-seat half
+                    // (`runner.py:3166-3175`): a plain exhaustion banner
+                    // leaves nothing more to happen in this pane, so it is
+                    // torn down the same way a `done` dispatch's pane
+                    // already is — unconditionally, not gated by
+                    // `keep_pane_on_failure` (Python's own call there is a
+                    // second, separate teardown). An *interactive* verdict
+                    // (an unanswered Yes/No) is left exactly as the vendor
+                    // left it instead, the same as a trust/approval dialog
+                    // already is.
+                    if !verdict.interactive {
+                        if let Err(cleanup) =
+                            checked(herdr, argv::pane_close(pane), COMMAND_TIMEOUT)
+                        {
+                            store.warn(&format!("could not close pane {pane}: {cleanup}"));
+                        } else {
+                            pane_closed_by_trip = true;
+                        }
+                    }
+                }
+            }
+        }
+        // No failed-to-start leaves anything else behind to diagnose it:
+        // the pane is about to be torn down (or kept, but the CLI
+        // invocation that will next read it may be long gone), and the
+        // diagnostic text is only ever printed to that CLI's stdout, never
+        // logged. Capture what Herdr can still say about it now, before
+        // that's lost too — for every reason, not only a not-ready timeout
+        // (card `20261122-b-3acaeb`: field `reason=start-error` bc945d left
+        // no evidence file). A tripped breaker has already written its own
+        // redacted pane evidence under the same directory, so it is not
+        // captured twice.
+        if !breaker_tripped {
+            if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
+                capture_failed_to_start_evidence(
+                    store,
+                    herdr,
+                    launch,
+                    pane,
+                    reason,
+                    "failed-to-start",
+                );
+            }
+        }
+        // A start or prompt that never lands must not leave the task
+        // AWAITING forever against `tasks.resolve`, nor hold its fleet-cap
+        // slot open — recorded even for a needs-attention pane, since
+        // Python records `failed-to-start` the same way for one (finding 4).
+        // The one exception is a pane still parked on a trust dialog (card
+        // `20261122-b-1961a6`): the agent is alive behind it and nothing has
+        // failed, so the task stays AWAITING on that live pane — recording
+        // it failed is what let a human clear the dialog onto a lane the
+        // fleet had already written off. The evidence file above still
+        // carries `reason: needs-attention:trust-dialog`.
+        if parked_on_trust_dialog {
+            if let Some(launch) = &dispatched {
+                let pane = owned_pane.as_deref().unwrap_or("");
+                store.warn(&format!(
+                    "task {:?}: pane {pane} worktree {} is waiting on a trust dialog \
+                     (reason={reason}); not recorded failed-to-start and the brief \
+                     was not delivered — answer the dialog in that pane, then \
+                     re-deliver the brief",
+                    launch.task_id,
+                    launch.cwd.display()
+                ));
+            }
+        } else if let Some(launch) = &dispatched {
+            let pane = owned_pane.as_deref().unwrap_or("");
+            if is_brief_not_delivered(error) {
+                store.warn(&format!(
+                    "task {:?}: pane {pane} worktree {} never accepted the brief \
+                     (reason={reason})",
+                    launch.task_id,
+                    launch.cwd.display()
+                ));
+            }
+            if let Err(cleanup) = store.record_failed_to_start_reason(launch, pane, reason) {
+                store.warn(&format!(
+                    "could not record failed-to-start for task {:?}: {cleanup}",
+                    launch.task_id
+                ));
+            }
+        }
+        let close_pane = !pane_closed_by_trip
+            && !matches!(error, RunnerError::NeedsAttention { .. })
+            && !store.keep_pane_on_failure();
+        // A workspace this attempt opened holds nothing but this dispatch's
+        // pane. It closes with that pane, or on its own when no pane was
+        // ever recorded in it (a reply with no root pane): nothing else
+        // knows it exists (card `20261208-b-b9ced6`). A pane kept for a
+        // human keeps its workspace.
+        let pane_kept = owned_pane.is_some() && !pane_closed_by_trip && !close_pane;
+        match owned_workspace.filter(|_| !pane_kept) {
+            Some(workspace) => {
+                if let Err(cleanup) =
+                    checked(herdr, argv::workspace_close(&workspace), COMMAND_TIMEOUT)
+                {
+                    store.warn(&format!("could not close workspace {workspace}: {cleanup}"));
+                }
+            }
+            None if close_pane => {
+                if let Some(pane) = owned_pane {
+                    if let Err(cleanup) = checked(herdr, argv::pane_close(&pane), COMMAND_TIMEOUT) {
+                        store.warn(&format!("could not close pane {pane}: {cleanup}"));
+                    }
+                }
+            }
+            None => {}
+        }
+        if let Err(cleanup) = store.release_trial() {
+            store.warn(&format!("could not release trial: {cleanup}"));
+        }
+    }
+    attempt
+}
+
+/// Wait for a settled turn. A usable status file plus nonempty result is
+/// the success pair; a settled turn missing either still returns the
+/// Herdr `agent_status` so `--wait` can print `settled as {state}`
+/// (`cli.py:3792`) before the missing-status line. A timeout with no
+/// settled snapshot leaves the session open and is not completion.
+///
+/// The pair is Python's `live.status` plus `live.settled.state`
+/// (`runner.py:2828-2856`, `cli.py:3792`): the status file the agent wrote,
+/// and the raw Herdr `agent_status` observed when the turn settled. They
+/// can disagree; neither field is dropped.
+pub fn wait_for_result(
+    herdr: &mut impl Herdr,
+    task: &Dispatched,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<(Option<crate::gateway::TaskStatus>, AgentState), RunnerError> {
+    let start = Instant::now();
+    let mut gate = TurnGate::default();
+    let mut settled: Option<AgentState> = None;
+    loop {
+        if let Ok(result) = checked(
+            herdr,
+            argv::agent_get(&task.launch.agent_name),
+            COMMAND_TIMEOUT,
+        ) {
+            if let Some((state, seq)) = result
+                .payload
+                .as_ref()
+                .and_then(|p| snapshot(&p["result"]["agent"], &task.launch.agent_name, &task.pane))
+            {
+                if gate.observe(task.baseline_seq, state, seq) {
+                    settled = Some(state);
+                    let status = wait_status(task);
+                    if let Some(status) = usable_wait_status(task, status) {
+                        return Ok((Some(status), state));
+                    }
+                    // Python `wait_for_turn` returns `blocked` without a
+                    // status file; a DONE whose result.md is empty is then
+                    // nulled (`runner.py:2835-2841`). Idle/done with no
+                    // status file yet keep polling, matching wait_for_turn's
+                    // requirement that those labels mean READY FOR INPUT.
+                    if state == AgentState::Blocked || status.is_some() {
+                        return Ok((None, state));
+                    }
+                }
+            }
+        }
+        if !pause(start, timeout, poll) {
+            return match settled {
+                Some(state) => Ok((usable_wait_status(task, wait_status(task)), state)),
+                None => Err(RunnerError::Refused(
+                    "no settled turn with usable result before timeout".into(),
+                )),
+            };
+        }
+    }
+}
+
+fn wait_status(task: &Dispatched) -> Option<crate::gateway::TaskStatus> {
+    mv_state::tasks::read_status_since(&task_dir(&task.launch).join("status"), task.started_at)
+}
+
+/// Python `_usable_result` (`tasks.py:744-747`) is applied only to DONE:
+/// a blocked/failed status file stands on its own. DONE also needs a
+/// nonempty result.md, otherwise `live.status` is cleared to None.
+fn usable_wait_status(
+    task: &Dispatched,
+    status: Option<crate::gateway::TaskStatus>,
+) -> Option<crate::gateway::TaskStatus> {
+    let status = status?;
+    if status == crate::gateway::TaskStatus::Done {
+        let text = fs::read_to_string(task_dir(&task.launch).join("result.md")).ok()?;
+        if text.trim().is_empty() {
+            return None;
+        }
+    }
+    Some(status)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/manifest_dir.rs"]
+pub(crate) mod manifest_dir;
+
+/// The `RUSTC` for a test helper's nested `env!("CARGO")` build of
+/// `fake-herdr`, shared by this module's and `council`'s `fake_binary()`.
+///
+/// Card 20261219-b-7609e9 (mirrors card 20261219-b-08bc38's mv-cli fix):
+/// `env!("CARGO")` is the toolchain's own cargo, not the rustup proxy, so
+/// the nested build does not get the `RUSTUP_TOOLCHAIN` that the proxy
+/// exports. When this test binary was not started by a proxied cargo (run
+/// directly, or by a launcher that bypasses the proxy), that variable is
+/// absent. Cargo then calls the `rustc` proxy once per unit, and rustup
+/// resolves the toolchain from that unit's cwd: workspace crates get the
+/// `rust-toolchain.toml` pin, but registry crates compile from their own
+/// package root and get the rustup default. Those foreign-rustc rlibs are
+/// fingerprinted as the pin, so this build and every later one in the same
+/// build-dir fail with E0514. Use the rustc that sits beside this cargo,
+/// which is the compiler that built this test. An explicitly set `RUSTC` is
+/// inherited unchanged, because the outer build used it too.
+#[cfg(test)]
+pub(crate) fn nested_build_rustc() -> Option<PathBuf> {
+    if std::env::var_os("RUSTC").is_some() {
+        return None;
+    }
+    let rustc =
+        Path::new(env!("CARGO")).with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    rustc.is_file().then_some(rustc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mv_herdr::shapes::{pre_rename_agent, Shape};
+    use serde_json::{json, Map};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Sandbox(PathBuf);
+    impl Sandbox {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mv-runner-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Guard {
+        locks: Arc<AtomicU8>,
+        bit: u8,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            assert_ne!(
+                self.locks.fetch_and(!self.bit, Ordering::SeqCst) & self.bit,
+                0
+            );
+        }
+    }
+    struct Store {
+        launch: PreparedLaunch,
+        lane_env_file: Option<PathBuf>,
+        /// [`DispatchStore::release_lane_env`] calls this store received.
+        lane_env_released: usize,
+        hub_root: Result<Option<PathBuf>, String>,
+        locks: Arc<AtomicU8>,
+        released: usize,
+        setup_failed: bool,
+        release_failed: bool,
+        routing_failed: bool,
+        taken: HashSet<String>,
+        warnings: Vec<String>,
+        admission_failed: bool,
+        halt_failed: bool,
+        keep_on_failure: bool,
+        shell_retry: Duration,
+        dispatched: Vec<String>,
+        started: Vec<String>,
+        /// `(agent_name, pane)` for every [`DispatchStore::record_pane`]
+        /// call this store received.
+        panes: Vec<(String, String)>,
+        panes_fails: bool,
+        /// `(agent_name, pane, reason)` for every
+        /// [`DispatchStore::record_failed_to_start_reason`] call this store
+        /// received.
+        failed_to_start: Vec<(String, String, String)>,
+        failed_to_start_fails: bool,
+        /// `(agent_name, verdict.rule, verdict.interactive)` for every
+        /// [`DispatchStore::trip_breaker`] call this store received.
+        trips: Vec<(String, String, bool)>,
+        trip_fails: bool,
+    }
+    impl DispatchStore for Store {
+        type Guard = Guard;
+        fn lane_env_file(&self) -> Option<&Path> {
+            self.lane_env_file.as_deref()
+        }
+        fn release_lane_env(&mut self) {
+            self.lane_env_released += 1;
+        }
+        fn lock_fleet(&mut self) -> Result<Guard, RunnerError> {
+            assert_eq!(self.locks.swap(1, Ordering::SeqCst), 0);
+            Ok(Guard {
+                locks: self.locks.clone(),
+                bit: 1,
+            })
+        }
+        fn lock_project(&mut self) -> Result<Guard, RunnerError> {
+            assert_eq!(self.locks.fetch_or(2, Ordering::SeqCst), 1);
+            Ok(Guard {
+                locks: self.locks.clone(),
+                bit: 2,
+            })
+        }
+        fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 1);
+            if self.admission_failed {
+                return Err(RunnerError::Refused("fleet admission exceeded".into()));
+            }
+            Ok(())
+        }
+        fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 3);
+            // Simulate the missing state adapter's worktree creation step.
+            fs::create_dir_all(&self.launch.cwd)?;
+            Ok(self.launch.clone())
+        }
+        fn hub_root(&self) -> Result<Option<PathBuf>, String> {
+            self.hub_root.clone()
+        }
+        fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
+            Ok(self.taken.clone())
+        }
+        fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 1);
+            self.dispatched.push(launch.agent_name.clone());
+            Ok(())
+        }
+        fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 1);
+            if self.halt_failed {
+                return Err(RunnerError::Refused("fleet halt active".into()));
+            }
+            Ok(())
+        }
+        fn record_pane(&mut self, launch: &PreparedLaunch, pane: &str) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 1);
+            self.panes
+                .push((launch.agent_name.clone(), pane.to_owned()));
+            if self.panes_fails {
+                return Err(RunnerError::Refused("routing unavailable".into()));
+            }
+            Ok(())
+        }
+        fn record_started(
+            &mut self,
+            launch: &PreparedLaunch,
+            _: &str,
+            _: SystemTime,
+        ) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            assert!(task_dir(launch).join("brief.md").is_file());
+            self.started.push(launch.agent_name.clone());
+            if self.routing_failed {
+                return Err(RunnerError::Refused("routing unavailable".into()));
+            }
+            Ok(())
+        }
+        fn record_failed_to_start_reason(
+            &mut self,
+            launch: &PreparedLaunch,
+            pane: &str,
+            reason: &str,
+        ) -> Result<(), RunnerError> {
+            self.failed_to_start.push((
+                launch.agent_name.clone(),
+                pane.to_owned(),
+                reason.to_owned(),
+            ));
+            if self.failed_to_start_fails {
+                return Err(RunnerError::Refused("routing unavailable".into()));
+            }
+            Ok(())
+        }
+        fn trip_breaker(
+            &mut self,
+            launch: &PreparedLaunch,
+            verdict: &limits::Verdict,
+            _pane_text: &str,
+            _now: OffsetDateTime,
+        ) -> Result<bool, RunnerError> {
+            self.trips.push((
+                launch.agent_name.clone(),
+                verdict.rule.clone(),
+                verdict.interactive,
+            ));
+            if self.trip_fails {
+                return Err(RunnerError::Refused("breaker store unavailable".into()));
+            }
+            Ok(true)
+        }
+        fn setup_lane(&mut self, _: &PreparedLaunch) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            if self.setup_failed {
+                return Err(RunnerError::Refused("lane-setup-failed".into()));
+            }
+            Ok(())
+        }
+        fn release_trial(&mut self) -> Result<(), RunnerError> {
+            self.released += 1;
+            if self.release_failed {
+                return Err(RunnerError::Refused("trial storage unavailable".into()));
+            }
+            Ok(())
+        }
+        fn warn(&mut self, message: &str) {
+            self.warnings.push(message.into());
+        }
+        fn keep_pane_on_failure(&self) -> bool {
+            self.keep_on_failure
+        }
+        fn shell_ready_retry(&self) -> Duration {
+            self.shell_retry
+        }
+    }
+
+    fn fake_binary() -> &'static Path {
+        static BINARY: OnceLock<PathBuf> = OnceLock::new();
+        BINARY.get_or_init(|| {
+            // Another package's binary is not refreshed by `cargo test`.
+            // Let Cargo check freshness, then use its artifact path so custom
+            // target directories and profiles do not require path guesses.
+            let mut build = Command::new(env!("CARGO"));
+            if let Some(rustc) = nested_build_rustc() {
+                build.env("RUSTC", rustc);
+            }
+            let output = build
+                .args([
+                    "build",
+                    "-p",
+                    "mv-herdr",
+                    "--bin",
+                    "fake-herdr",
+                    "--locked",
+                    "--message-format=json",
+                ])
+                .current_dir(manifest_dir::resolve(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .output()
+                .expect("build fake-herdr with Cargo");
+            assert!(
+                output.status.success(),
+                "fake-herdr build failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let binary = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find_map(|artifact| {
+                    (artifact["reason"] == "compiler-artifact"
+                        && artifact["target"]["name"] == "fake-herdr")
+                        .then(|| artifact["executable"].as_str().map(PathBuf::from))
+                        .flatten()
+                })
+                .expect("Cargo must report the fake-herdr executable");
+            assert!(
+                binary.is_file(),
+                "fake-herdr must exist; never fall back to Herdr"
+            );
+            binary
+        })
+    }
+
+    /// One-shot override for the *second* `agent get` read following a
+    /// non-empty `agent prompt` send — the fresh idle check `deliver_prompt`
+    /// takes immediately before its own bare-Enter nudge (Second Critic HOLD
+    /// `20261106-reviewer-f7aaf4`). The first such read is confirm_submitted's
+    /// own initial poll; the second is this fresh check, the one this fixture
+    /// targets.
+    #[derive(Clone, Copy)]
+    enum GetOverride {
+        Fail,
+        Working,
+        Blocked,
+    }
+
+    struct Fake {
+        script: PathBuf,
+        state: PathBuf,
+        locks: Arc<AtomicU8>,
+        /// Whether a call this fixture does not itself intercept falls
+        /// through to the real `fake-herdr` subprocess (`script`) or to
+        /// [`fake_in_process_call`]'s in-memory equivalent. `fixture()`
+        /// defaults this to `false`: real-subprocess coverage (argv/env/
+        /// timeout fidelity) is opted into per test by setting this `true`,
+        /// per card `20261117-b-29aedd`.
+        subprocess: bool,
+        calls: Vec<HerdrCommand>,
+        fail: Option<&'static str>,
+        trust: bool,
+        unreadable: bool,
+        fail_reads_after_prompt: bool,
+        prompted: bool,
+        stalled_prompts: usize,
+        start_not_ready: bool,
+        /// Freeze the newly-started agent at `agent_status: "working"`
+        /// instead of the backend's default `"idle"`, so it is detected and
+        /// readable but never reports ready — exercising [`wait_ready`]'s
+        /// own timeout rather than [`wait_detected`]'s or a startup error.
+        never_ready: bool,
+        /// How many leading `agent start` calls fail with a generic,
+        /// uncoded "shell not ready" error before succeeding (finding 9).
+        start_failures: usize,
+        /// How many leading successful `agent start` calls leave their pane
+        /// blank for good — an agent Herdr lists but whose screen never
+        /// shows a byte (card `20261122-b-b8c4b7`).
+        blank_starts: usize,
+        /// How many leading successful `agent start` calls leave no `agent
+        /// list` entry behind — Herdr accepted the start but never shows
+        /// the agent (card `20261122-b-b8c4b7`).
+        entryless_starts: usize,
+        /// Command-route (Claude) fixtures only: once a pane has been
+        /// split and before it has been detected once, synthesize `agent
+        /// list` responses instead of asking the real fake-herdr backend,
+        /// which (unlike real Herdr) never classifies a pane on its own —
+        /// only `agent start`/`rename` ever add an entry for it.
+        /// `claude_detect_delay` polls show the pane as not yet detected
+        /// before the next one shows it (finding 2). Interception stops
+        /// for good once detection succeeds once, so the later readiness
+        /// wait sees the real (by-then-renamed) agent instead of the
+        /// synthetic, permanently-`unknown` stand-in.
+        command_route: bool,
+        claude_detect_delay: usize,
+        split_done: bool,
+        detected_once: bool,
+        /// Pane text to show once the agent starts/renames, overriding the
+        /// default "Ready >", for a vendor-exhaustion/dialog fixture test —
+        /// same injection point `trust`/`unreadable` already use below.
+        banner: Option<&'static str>,
+        /// How many leading non-empty `agent prompt` sends land as a
+        /// composer that accepted the keystrokes (`state_change_seq`
+        /// advances) without ever submitting (`agent_status` stays `idle`,
+        /// the pane still shows the brief verbatim) — card
+        /// `20261106-b-19efc6`'s "pasted but never submitted" codex pane.
+        stuck_pastes: usize,
+        /// Optional screen replacing the literal text of a stuck paste.
+        stuck_composer_text: Option<&'static str>,
+        /// Command-routed Codex fixtures are detected as Claude by the
+        /// backend; their successful screen must still use Codex's marker.
+        composer_kind: Option<&'static str>,
+        /// Whether a follow-up `agent send-keys Enter` (the bare-Enter
+        /// nudge `deliver_prompt` sends when a stuck paste never clears)
+        /// actually submits it. `false` simulates an agent whose composer
+        /// does not respond to Enter either, so the dispatch must fail
+        /// loudly instead of declaring victory.
+        enter_submits: bool,
+        /// A process failure or server error envelope from the Enter retry.
+        enter_error: Option<CommandResult>,
+        /// One-shot: the next non-empty `agent prompt` lands for real, but
+        /// the brief stays visible in scrollback while a *fresh* composer
+        /// (unrelated ghost text) opens underneath it — reviewer HOLD
+        /// `20261106-reviewer-731eab` regression (a). A whole-pane
+        /// `contains` would misread the scrolled-up brief as still
+        /// unsubmitted and press Enter into the ghost text; composer-scoped
+        /// evidence must not.
+        leave_scrollback_ghost: bool,
+        /// One-shot: the next non-empty `agent prompt` lands for real (same
+        /// as `leave_scrollback_ghost`), but the fresh composer underneath
+        /// the scrolled-up brief echoes the *same* text back as a ghost
+        /// suggestion, instead of unrelated tail text — card
+        /// `20261106-b-e08cef`: a Claude Code ghost suggestion that repeats
+        /// a just-run short nudge verbatim reads, in the composer's own
+        /// region, exactly like that nudge still sitting there unsubmitted.
+        /// `prompt_still_in_composer` is (correctly) fooled by this one;
+        /// `nudge_stuck_composer`'s own length gate (`GHOST_ECHO_RISK_CHARS`)
+        /// is what must refuse the bare Enter here, not composer-text
+        /// matching.
+        leave_scrollback_ghost_echo: bool,
+        /// One-shot: the next non-empty `agent prompt` is accepted, then a
+        /// dialog opens before any Enter nudge would be considered —
+        /// reviewer HOLD `20261106-reviewer-731eab` regression (b). Holds
+        /// the dialog's own pane text.
+        dialog_after_paste: Option<&'static str>,
+        /// How many more times `dialog_after_paste` re-arms after firing —
+        /// card `20261122-b-1961a6`'s "the trust dialog came back after
+        /// the one re-send" bound.
+        dialog_after_paste_repeats: usize,
+        /// Card `20261122-b-1961a6`: once a pane shows a trust dialog, how
+        /// many `pane read`s still see it before the next one finds it
+        /// cleared — a human pressed `y` — with the agent back at an idle
+        /// composer (`Ready >`, `agent_status: "idle"`, sequence advanced).
+        /// One-shot; `None` leaves the dialog up for good.
+        trust_clears_after_reads: Option<usize>,
+        /// How many more times `trust_clears_after_reads` re-arms (at
+        /// `Some(1)`) after a clear, so a dialog that comes back can be
+        /// cleared again.
+        trust_clear_repeats: usize,
+        /// Second Critic HOLD `20261106-reviewer-f7aaf4` regressions: applied
+        /// to the second `agent get` read after the next non-empty `agent
+        /// prompt` send — the fresh idle check immediately before
+        /// `deliver_prompt`'s own bare-Enter nudge — then cleared.
+        second_get_override: Option<GetOverride>,
+        /// `agent get` reads observed since the most recent `agent prompt`
+        /// send of either kind, used to find the "second" read
+        /// `second_get_override` targets.
+        gets_since_prompt: usize,
+        /// Card `20261204-b-5c4414`: how many `pane read`s still show a
+        /// starting-up Antigravity screen (no idle `>` prompt) before the
+        /// next one finds the idle composer. `None` leaves the start-time
+        /// banner as-is.
+        agy_ready_after_reads: Option<usize>,
+        /// How many leading `agent prompt` sends return success without
+        /// changing pane text or agent state — the brief never reached
+        /// Antigravity's TUI (card `20261204-b-5c4414`).
+        drop_prompts: usize,
+        /// Card `20261206-b-f80020`: the next `agent prompt` leaves the
+        /// agent `idle` at its old sequence with a real Antigravity menu
+        /// ([`AGY_MENU`]) on screen, and Herdr reports `working` only after
+        /// this many more `pane read`s. `usize::MAX` keeps the menu up for
+        /// good.
+        agy_menu_after_prompt: Option<usize>,
+        /// With `agy_menu_after_prompt`, also echo the brief above that
+        /// footer, wrapped as the observed pane wrapped it.
+        agy_menu_echoes_brief: bool,
+        /// `pane read`s left before an armed `agy_menu_after_prompt`
+        /// reports `working`.
+        agy_menu_reads: Option<usize>,
+        /// Optional path to read at the exact moment `pane close` is called
+        /// (card `20261204-b-693616`), proving a capture exists on disk
+        /// before the pane is closed.
+        observe_on_pane_close: Option<PathBuf>,
+        /// Contents of `observe_on_pane_close` observed on each `pane close`.
+        seen_at_pane_close: Vec<Option<String>>,
+    }
+    impl Fake {
+        fn edit(&self, change: impl FnOnce(&mut Value)) {
+            let mut state: Value = serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
+            change(&mut state);
+            fs::write(&self.state, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        fn panes(&self) -> usize {
+            serde_json::from_slice::<Value>(&fs::read(&self.state).unwrap()).unwrap()["panes"]
+                .as_array()
+                .unwrap()
+                .len()
+        }
+        fn called(&self, group: &str, action: &str) -> Vec<&HerdrCommand> {
+            self.calls
+                .iter()
+                .filter(|c| c.argv[1] == group && c.argv[2] == action)
+                .collect()
+        }
+        fn agent_pane(&self, name: &str) -> String {
+            let state: Value = serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
+            state["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["name"].as_str() == Some(name))
+                .expect("agent must exist")["pane_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+        /// Advance `state_change_seq` from the keystrokes alone, leaving
+        /// `agent_status` at `idle` and the pane showing `text` still
+        /// sitting behind the agent's own composer marker — a stuck paste
+        /// that never reached its own turn, in a shape
+        /// `prompt_still_in_composer` can actually read as
+        /// a composer.
+        fn leave_pasted_and_unsubmitted(&self, name: &str, text: &str) {
+            let pane = self.agent_pane(name);
+            self.edit(|state| {
+                let agent = state["agents"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|a| a["pane_id"] == pane)
+                    .expect("agent must exist");
+                let seq = agent["state_change_seq"].as_u64().unwrap_or(0) + 1;
+                agent["state_change_seq"] = json!(seq);
+                agent["agent_status"] = json!("idle");
+                let kind = agent["agent"].as_str().unwrap_or("codex");
+                let composer = if kind == "codex" {
+                    format!("› {text}")
+                } else {
+                    boxed_composer(text, kind, 60)
+                };
+                state["text"][&pane] = json!(self.stuck_composer_text.unwrap_or(&composer));
+                if state.get("pending_prompts").is_none() {
+                    state["pending_prompts"] = json!({});
+                }
+                state["pending_prompts"][&pane] = json!(text);
+            });
+        }
+        /// Leave `name`'s pane showing `brief` only in scrollback — above a
+        /// *fresh*, empty composer prompt showing `tail` (a ghost-text
+        /// suggestion, say) — simulating a turn that already submitted and
+        /// moved on. `agent_status` is left `idle`/seq-advanced exactly
+        /// like a landed turn, because that is what this models: regression
+        /// (a) for reviewer HOLD `20261106-reviewer-731eab`, where a
+        /// whole-pane `contains` would wrongly read the scrolled-up brief
+        /// as still unsubmitted and press Enter into `tail`.
+        fn leave_submitted_with_scrollback_and_fresh_composer(
+            &self,
+            name: &str,
+            brief: &str,
+            tail: &str,
+        ) {
+            let pane = self.agent_pane(name);
+            self.edit(|state| {
+                let agent = state["agents"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|a| a["pane_id"] == pane)
+                    .expect("agent must exist");
+                let seq = agent["state_change_seq"].as_u64().unwrap_or(0) + 1;
+                agent["state_change_seq"] = json!(seq);
+                agent["agent_status"] = json!("idle");
+                state["text"][&pane] = json!(format!("{brief}\n\nTask completed.\n\n› {tail}"));
+            });
+        }
+        /// Leave `name`'s pane `blocked` on `dialog` right after an
+        /// accepted paste — a trust/approval dialog opening before any
+        /// Enter nudge would be considered. Regression (b) for reviewer
+        /// HOLD `20261106-reviewer-731eab`: `deliver_prompt` must recognise
+        /// it and never answer it with a bare Enter.
+        fn leave_dialog_after_paste(&self, name: &str, dialog: &str) {
+            let pane = self.agent_pane(name);
+            self.edit(|state| {
+                let agent = state["agents"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|a| a["pane_id"] == pane)
+                    .expect("agent must exist");
+                let seq = agent["state_change_seq"].as_u64().unwrap_or(0) + 1;
+                agent["state_change_seq"] = json!(seq);
+                agent["agent_status"] = json!("blocked");
+                state["text"][&pane] = json!(dialog);
+            });
+        }
+    }
+    impl Herdr for Fake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let action = command.argv[2].as_str();
+            if matches!(
+                (command.argv[1].as_str(), action),
+                ("pane", "split") | ("agent", "start")
+            ) {
+                assert_eq!(
+                    self.locks.load(Ordering::SeqCst),
+                    1,
+                    "fleet lock must cover launch"
+                );
+            }
+            // The Codex self-update check inside the shell-retry loop
+            // (finding 9) reads the pane while the fleet lock Python holds
+            // through the whole retry is still held; `get`/`prompt` stay
+            // strictly post-unlock, unchanged from before.
+            if matches!(action, "get" | "prompt" | "send-keys") {
+                assert_eq!(
+                    self.locks.load(Ordering::SeqCst),
+                    0,
+                    "no fleet lock during readiness or prompt"
+                );
+            }
+            self.calls.push(command.clone());
+            if command.argv[1] == "pane" && action == "close" {
+                if let Some(path) = &self.observe_on_pane_close {
+                    self.seen_at_pane_close.push(fs::read_to_string(path).ok());
+                }
+            }
+            if command.argv[1] == "agent"
+                && action == "list"
+                && self.command_route
+                && self.split_done
+                && !self.detected_once
+            {
+                let state: Value = serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
+                let pane = state["panes"].as_array().unwrap().last().unwrap()["pane_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let agents = if self.claude_detect_delay > 0 {
+                    self.claude_detect_delay -= 1;
+                    Vec::new()
+                } else {
+                    self.detected_once = true;
+                    vec![json!({"pane_id": pane, "agent_status": "unknown"})]
+                };
+                return Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(json!({"result": {"agents": agents}})),
+                    protocol_error: None,
+                });
+            }
+            if action == "prompt" && self.stalled_prompts > 0 {
+                self.stalled_prompts -= 1;
+                return Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 1,
+                    stdout: String::new(),
+                    stderr: "injected stalled prompt".into(),
+                    payload: None,
+                    protocol_error: None,
+                });
+            }
+            if action == "get" {
+                self.gets_since_prompt += 1;
+                if self.gets_since_prompt == 2 {
+                    if let Some(override_) = self.second_get_override.take() {
+                        let name = command.argv[3].clone();
+                        return Ok(match override_ {
+                            GetOverride::Fail => CommandResult {
+                                argv: command.argv.clone(),
+                                returncode: 1,
+                                stdout: String::new(),
+                                stderr: "injected get failure".into(),
+                                payload: None,
+                                protocol_error: None,
+                            },
+                            GetOverride::Working | GetOverride::Blocked => {
+                                let pane = self.agent_pane(&name);
+                                let status = if matches!(override_, GetOverride::Working) {
+                                    "working"
+                                } else {
+                                    "blocked"
+                                };
+                                CommandResult {
+                                    argv: command.argv.clone(),
+                                    returncode: 0,
+                                    stdout: String::new(),
+                                    stderr: String::new(),
+                                    payload: Some(json!({"result": {"agent": {
+                                        "name": name,
+                                        "pane_id": pane,
+                                        "agent_status": status,
+                                        "state_change_seq": 0,
+                                    }}})),
+                                    protocol_error: None,
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if action == "send-keys" {
+                if let Some(mut error) = self.enter_error.take() {
+                    error.argv = command.argv.clone();
+                    return Ok(error);
+                }
+            }
+            if action == "send-keys" && !self.enter_submits {
+                return Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                });
+            }
+            // Submission-verification fixtures (card `20261106-b-19efc6`):
+            // Intercept the original paste so the pane can sit stuck;
+            // fake-herdr's send-keys then submits the pending composer.
+            if action == "prompt" {
+                self.prompted = true;
+                // Second Critic HOLD `20261106-reviewer-f7aaf4` fixtures key
+                // `second_get_override` off "the second `get` read after a
+                // prompt send"; start counting fresh from every send.
+                self.gets_since_prompt = 0;
+                if self.drop_prompts > 0 {
+                    self.drop_prompts -= 1;
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
+                if let Some(reads) = self.agy_menu_after_prompt.take() {
+                    self.agy_menu_reads = Some(reads);
+                    let pane = self.agent_pane(&command.argv[3]);
+                    let screen = if self.agy_menu_echoes_brief {
+                        let chars: Vec<char> = command.argv[4].chars().collect();
+                        let wrapped: Vec<String> = chars
+                            .chunks(60)
+                            .map(|row| format!("  {}", row.iter().collect::<String>()))
+                            .collect();
+                        format!("> {}\n\n{AGY_MENU}", wrapped.join("\n").trim_start())
+                    } else {
+                        AGY_MENU.to_owned()
+                    };
+                    self.edit(|state| state["text"][&pane] = json!(screen));
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
+                let name = &command.argv[3];
+                let text = &command.argv[4];
+                if !text.is_empty() && self.stuck_pastes > 0 {
+                    self.stuck_pastes -= 1;
+                    self.leave_pasted_and_unsubmitted(name, text);
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
+                if self.leave_scrollback_ghost {
+                    self.leave_scrollback_ghost = false;
+                    self.leave_submitted_with_scrollback_and_fresh_composer(
+                        name,
+                        text,
+                        "finish the remaining regression tests",
+                    );
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
+                if self.leave_scrollback_ghost_echo {
+                    self.leave_scrollback_ghost_echo = false;
+                    self.leave_submitted_with_scrollback_and_fresh_composer(name, text, text);
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
+                if let Some(dialog) = self.dialog_after_paste.take() {
+                    if self.dialog_after_paste_repeats > 0 {
+                        self.dialog_after_paste_repeats -= 1;
+                        self.dialog_after_paste = Some(dialog);
+                    }
+                    self.leave_dialog_after_paste(name, dialog);
+                    return Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: None,
+                        protocol_error: None,
+                    });
+                }
+            }
+            if command.argv[1] == "pane" && action == "read" {
+                match self.agy_menu_reads {
+                    Some(0) => {
+                        self.agy_menu_reads = None;
+                        let pane = command.argv[3].clone();
+                        self.edit(|state| {
+                            if let Some(agent) = state["agents"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|a| a["pane_id"] == pane)
+                            {
+                                agent["agent_status"] = json!("working");
+                            }
+                        });
+                    }
+                    Some(left) => self.agy_menu_reads = Some(left - 1),
+                    None => {}
+                }
+                if let Some(left) = self.agy_ready_after_reads {
+                    let pane = command.argv[3].clone();
+                    if left > 0 {
+                        self.agy_ready_after_reads = Some(left - 1);
+                    } else {
+                        self.agy_ready_after_reads = None;
+                        self.edit(|state| {
+                            state["text"][&pane] = json!(AGY_IDLE);
+                        });
+                    }
+                }
+                if let Some(left) = self.trust_clears_after_reads {
+                    let pane = command.argv[3].clone();
+                    let state: Value =
+                        serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
+                    let showing = state["text"][&pane]
+                        .as_str()
+                        .is_some_and(|text| attention_reason(text) == Some(TRUST_DIALOG));
+                    if showing && left > 0 {
+                        self.trust_clears_after_reads = Some(left - 1);
+                    } else if showing {
+                        self.trust_clears_after_reads = None;
+                        if self.trust_clear_repeats > 0 {
+                            self.trust_clear_repeats -= 1;
+                            self.trust_clears_after_reads = Some(1);
+                        }
+                        self.edit(|state| {
+                            if let Some(agent) = state["agents"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|a| a["pane_id"] == pane)
+                            {
+                                let seq = agent["state_change_seq"].as_u64().unwrap_or(0) + 1;
+                                agent["state_change_seq"] = json!(seq);
+                                agent["agent_status"] = json!("idle");
+                                let ready = format!(
+                                    "Ready >\n{} \n",
+                                    composer_marker(agent["agent"].as_str().unwrap())
+                                );
+                                state["text"][&pane] = json!(ready);
+                            }
+                        });
+                    }
+                }
+            }
+            if action == "start" && self.start_failures > 0 {
+                self.start_failures -= 1;
+                return Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 1,
+                    stdout: String::new(),
+                    stderr: "pane is not an available shell".into(),
+                    payload: None,
+                    protocol_error: None,
+                });
+            }
+            if self.fail == Some(action)
+                || (action == "read" && self.prompted && self.fail_reads_after_prompt)
+            {
+                return Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 1,
+                    stdout: String::new(),
+                    stderr: "injected failure".into(),
+                    payload: None,
+                    protocol_error: None,
+                });
+            }
+            if action == "prompt" {
+                // `self.prompted` is already set by the interception above;
+                // only the real-delegate assertions remain here. A
+                // `deliver_prompt_to` nudge/reprompt caller sends arbitrary
+                // text with no brief path to check; only `dispatch`'s own
+                // formatted brief-reading prompt names one in backticks.
+                let prompt = &command.argv[4];
+                if let Some(brief) = prompt.split('`').nth(1) {
+                    assert_eq!(fs::read_to_string(brief).unwrap(), "scoped task\n");
+                }
+                assert!(!command.argv.iter().any(|a| a == "--wait"));
+            }
+            let result = if self.subprocess {
+                let mut redirected = command.clone();
+                redirected.argv[0] = self.script.to_string_lossy().into_owned();
+                mv_herdr::run::run(&redirected, Some(timeout))?
+            } else {
+                fake_in_process_call(&self.state, command)
+            };
+            // Command-routed Codex fixtures are detected as Claude by
+            // the backend; use the launched kind's composer for them.
+            if let Some(kind) = self
+                .composer_kind
+                .filter(|_| matches!(action, "prompt" | "send-keys") && result.ok())
+            {
+                let pane = self.agent_pane(&command.argv[3]);
+                self.edit(|state| {
+                    if state["text"][&pane]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Task completed.\n"))
+                    {
+                        let marker = composer_marker(kind);
+                        state["text"][&pane] = json!(format!("Task completed.\n{marker} \n"));
+                    }
+                });
+            }
+            if action == "split" {
+                self.split_done = true;
+            }
+            if action == "start" || (command.argv[1] == "agent" && action == "rename") {
+                let trust = self.trust;
+                let blank = action == "start" && self.blank_starts > 0;
+                self.blank_starts -= usize::from(blank);
+                let entryless = action == "start" && self.entryless_starts > 0;
+                self.entryless_starts -= usize::from(entryless);
+                let unreadable = self.unreadable || blank;
+                let banner = self.banner;
+                let never_ready = self.never_ready;
+                let agy_starting = self.agy_ready_after_reads.is_some();
+                let composer_kind = self.composer_kind;
+                self.edit(|state| {
+                    let agent = state["agents"].as_array_mut().unwrap().last_mut().unwrap();
+                    let pane = agent["pane_id"].as_str().unwrap().to_owned();
+                    if never_ready {
+                        agent["agent_status"] = json!("working");
+                    }
+                    let ready = format!(
+                        "Ready >\n{} \n",
+                        composer_marker(
+                            composer_kind.unwrap_or_else(|| agent["agent"].as_str().unwrap())
+                        )
+                    );
+                    state["text"][pane] = json!(if trust {
+                        "Do you trust the files in this folder?"
+                    } else if unreadable {
+                        ""
+                    } else if agy_starting {
+                        "Starting Antigravity..."
+                    } else {
+                        banner.unwrap_or(&ready)
+                    });
+                    if entryless {
+                        state["agents"].as_array_mut().unwrap().pop();
+                    }
+                });
+            }
+            if action == "start" && self.start_not_ready {
+                return Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 1,
+                    stdout: String::new(),
+                    stderr:
+                        json!({"error": {"code": "agent_not_ready", "message": "startup dialog"}})
+                            .to_string(),
+                    payload: None,
+                    protocol_error: None,
+                });
+            }
+            Ok(result)
+        }
+    }
+
+    // --- Fake's in-process backend (card `20261117-b-29aedd`) --------------
+    //
+    // The command/response shapes `fake-herdr`'s own `State::execute`
+    // produces (crates/mv-herdr/src/bin/fake-herdr.rs), computed directly
+    // against the shared on-disk JSON state instead of spawning that
+    // binary as a subprocess for every call — the dominant cost of this
+    // module's test suite. `pane layout` is never implemented by
+    // `fake-herdr` either (confirmed by reading it: no such arm exists),
+    // so every dispatch through `fixture()`'s `Fake` already takes
+    // `Placement::Split(None, "right")` and never reaches `pane resize`
+    // (dispatch never calls `tab create` at all); only the actions below
+    // are ever exercised here.
+    // `Shape::record`/`Shape::envelope`/`pre_rename_agent` are reused
+    // directly from `mv_herdr::shapes` so record defaults, template
+    // fields, and shape validation stay identical to the real fake.
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().expect("literal object").clone()
+    }
+
+    /// Field-for-field what `fake-herdr`'s own `State::default()` writes
+    /// on its first mutating call.
+    fn default_fake_state() -> Value {
+        json!({
+            "workspaces": Shape::Workspace.records(),
+            "panes": Shape::Pane.records(),
+            "agents": Shape::Agent.records(),
+            "tabs": Shape::Tab.records(),
+            "next_pane": 100,
+            "next_workspace": 100,
+            "sequence": 5000,
+            "text": {},
+            "pending_text": [],
+            "pending_prompts": {},
+        })
+    }
+
+    fn load_fake_state(path: &Path) -> Value {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(default_fake_state)
+    }
+
+    fn save_fake_state(path: &Path, state: &Value) {
+        fs::write(path, serde_json::to_vec(state).unwrap()).unwrap();
+    }
+
+    fn fake_pane_index(state: &Value, id: &str) -> Option<usize> {
+        state["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|p| p["pane_id"] == id)
+    }
+
+    fn fake_agent_index(state: &Value, name: &str) -> Option<usize> {
+        state["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|a| a["name"] == name || a["pane_id"] == name)
+    }
+
+    fn fake_err(argv: &[String], message: impl Into<String>) -> CommandResult {
+        CommandResult {
+            argv: argv.to_vec(),
+            returncode: 1,
+            stdout: String::new(),
+            stderr: json!({"error": {"code": "fake_herdr_error", "message": message.into()}})
+                .to_string(),
+            payload: None,
+            protocol_error: None,
+        }
+    }
+
+    fn fake_ok_json(argv: &[String], group: &str, action: &str, fields: Value) -> CommandResult {
+        let mut result = object(fields);
+        result.insert("type".into(), json!(format!("{group}_{action}")));
+        CommandResult {
+            argv: argv.to_vec(),
+            returncode: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            payload: Some(json!({"id": format!("cli:{group}:{action}"), "result": result})),
+            protocol_error: None,
+        }
+    }
+
+    fn fake_ok_text(argv: &[String], text: impl Into<String>) -> CommandResult {
+        CommandResult {
+            argv: argv.to_vec(),
+            returncode: 0,
+            stdout: text.into(),
+            stderr: String::new(),
+            payload: None,
+            protocol_error: None,
+        }
+    }
+
+    /// Mirrors `fake-herdr`'s `classify_command_route`: a command-routed
+    /// (vendor-CLI wrapper) script gets a nameless, `agent_status:
+    /// "unknown"` stub agent that a later `agent rename` claims; the
+    /// non-command dispatch's own `cd ...`/`cd ... && unset ...` script
+    /// never does.
+    fn fake_classify_command_route(state: &mut Value, pane_index: usize, script: &str) {
+        let status = match script.split_once("&& ") {
+            Some((_, rest)) if !rest.starts_with("unset ") => "unknown",
+            Some(_) => return,
+            None if !script.starts_with("cd ") => "idle",
+            None => return,
+        };
+        let pane = state["panes"][pane_index].clone();
+        let pane_id = pane["pane_id"].as_str().unwrap().to_owned();
+        if fake_agent_index(state, &pane_id).is_some() {
+            return;
+        }
+        let sequence = state["sequence"].as_u64().unwrap() + 1;
+        state["sequence"] = json!(sequence);
+        let agent = pre_rename_agent(object(json!({
+            "pane_id": pane_id, "agent_status": status,
+            "workspace_id": pane["workspace_id"], "tab_id": pane["tab_id"],
+            "cwd": pane["cwd"], "foreground_cwd": pane["foreground_cwd"],
+            "focused": pane["focused"], "terminal_id": pane["terminal_id"],
+            "state_change_seq": sequence,
+        })))
+        .expect("fixture agent override must match the Herdr agent shape");
+        state["agents"].as_array_mut().unwrap().push(agent);
+    }
+
+    /// Mirrors `fake-herdr`'s `brief_path`: the first backtick- or
+    /// whitespace-delimited token naming an existing `brief.md`.
+    fn fake_brief_path(prompt: &str) -> Option<PathBuf> {
+        prompt
+            .split('`')
+            .chain(prompt.split_whitespace())
+            .find_map(|token| {
+                let path = Path::new(token.trim_end_matches(['.', ',']).trim_matches(['"', '\'']));
+                (path.file_name().is_some_and(|name| name == "brief.md") && path.is_file())
+                    .then(|| path.to_owned())
+            })
+    }
+
+    /// Mirrors `fake-herdr`'s `complete_prompt`: settles the agent at
+    /// `done`, advances its sequence, and — only when `prompt` names an
+    /// existing `brief.md` — writes the sibling `result.md`/`status` a
+    /// real dispatch's own prompt text would have the agent write.
+    fn fake_complete_prompt(state: &mut Value, index: usize, prompt: &str) -> Value {
+        if let Some(brief) = fake_brief_path(prompt) {
+            if let Some(parent) = brief.parent() {
+                let _ = fs::write(
+                    parent.join("result.md"),
+                    "# Fake Herdr result\n\nTask completed.\n",
+                );
+                let _ = fs::write(parent.join("status"), "done\n");
+            }
+        }
+        let sequence = state["sequence"].as_u64().unwrap() + 1;
+        state["sequence"] = json!(sequence);
+        state["agents"][index]["agent_status"] = json!("done");
+        state["agents"][index]["state_change_seq"] = json!(sequence);
+        state["agents"][index]["completion_seq"] = json!(sequence);
+        let pane_id = state["agents"][index]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let kind = state["agents"][index]["agent"].as_str().unwrap();
+        state["text"][&pane_id] = json!(format!("Task completed.\n{} \n", composer_marker(kind)));
+        if let Some(pane_index) = fake_pane_index(state, &pane_id) {
+            state["panes"][pane_index]["agent_status"] = json!("done");
+        }
+        state["agents"][index].clone()
+    }
+
+    /// `Fake`'s default [`Herdr::call`] backend: every action it does not
+    /// itself intercept, computed in-process against `state` instead of
+    /// through the real `fake-herdr` subprocess. Assumes (as every
+    /// fixture name, pane id, and prompt text in this module's tests
+    /// does) that no positional value looks like a flag, so each
+    /// command's own argv positions (established by `mv_herdr::argv`'s
+    /// non-flag-name branch) can be read directly rather than reparsed.
+    fn fake_in_process_call(state_path: &Path, command: &HerdrCommand) -> CommandResult {
+        let argv = &command.argv;
+        let group = argv[1].as_str();
+        let action = argv[2].as_str();
+        let mut state = load_fake_state(state_path);
+        let result = match (group, action) {
+            ("pane", "split") => {
+                let mut pane_opt = None;
+                let mut focus = false;
+                let mut cwd = String::new();
+                let mut i = 3;
+                while i < argv.len() {
+                    match argv[i].as_str() {
+                        "--pane" => {
+                            pane_opt = Some(argv[i + 1].clone());
+                            i += 2;
+                        }
+                        "--current" => i += 1,
+                        "--direction" => i += 2,
+                        "--cwd" => {
+                            cwd = argv[i + 1].clone();
+                            i += 2;
+                        }
+                        "--env" => i += 2,
+                        "--focus" => {
+                            focus = true;
+                            i += 1;
+                        }
+                        "--no-focus" => i += 1,
+                        _ => i += 1,
+                    }
+                }
+                let parent_index = match &pane_opt {
+                    Some(id) => fake_pane_index(&state, id),
+                    None => {
+                        let panes = state["panes"].as_array().unwrap();
+                        panes
+                            .iter()
+                            .position(|p| p["focused"] == true)
+                            .or(if panes.is_empty() { None } else { Some(0) })
+                    }
+                };
+                let Some(parent_index) = parent_index else {
+                    return fake_err(argv, "no current pane");
+                };
+                let parent = state["panes"][parent_index].clone();
+                let workspace = parent["workspace_id"].as_str().unwrap().to_owned();
+                let mut next_pane = state["next_pane"].as_u64().unwrap();
+                let mut id;
+                loop {
+                    id = format!("{workspace}:p{next_pane}");
+                    next_pane += 1;
+                    if fake_pane_index(&state, &id).is_none() {
+                        break;
+                    }
+                }
+                state["next_pane"] = json!(next_pane);
+                let pane = Shape::Pane
+                    .record(object(json!({
+                        "pane_id": id, "workspace_id": workspace, "tab_id": parent["tab_id"],
+                        "cwd": cwd, "focused": focus,
+                        "agent_status": "unknown", "revision": 0, "terminal_id": format!("fake-{id}"),
+                    })))
+                    .expect("fixture pane override must match the Herdr pane shape");
+                if focus {
+                    for existing in state["panes"].as_array_mut().unwrap() {
+                        existing["focused"] = json!(false);
+                    }
+                }
+                state["panes"].as_array_mut().unwrap().push(pane.clone());
+                fake_ok_json(argv, "pane", "split", json!({"pane": pane}))
+            }
+            ("pane", "get") => {
+                let id = &argv[3];
+                match fake_pane_index(&state, id) {
+                    Some(i) => {
+                        fake_ok_json(argv, "pane", "get", json!({"pane": state["panes"][i]}))
+                    }
+                    None => fake_err(argv, format!("pane not found: {id}")),
+                }
+            }
+            ("pane", "rename") => {
+                let (id, label) = (&argv[3], &argv[4]);
+                match fake_pane_index(&state, id) {
+                    Some(i) => {
+                        state["panes"][i]["label"] = json!(label);
+                        fake_ok_text(argv, "")
+                    }
+                    None => fake_err(argv, format!("pane not found: {id}")),
+                }
+            }
+            ("pane", "close") => {
+                let id = &argv[3];
+                match fake_pane_index(&state, id) {
+                    Some(i) => {
+                        state["panes"].as_array_mut().unwrap().remove(i);
+                        state["agents"]
+                            .as_array_mut()
+                            .unwrap()
+                            .retain(|a| a["pane_id"] != *id);
+                        state["text"].as_object_mut().unwrap().remove(id);
+                        fake_ok_text(argv, "")
+                    }
+                    None => fake_err(argv, format!("pane not found: {id}")),
+                }
+            }
+            ("pane", "run") => {
+                let (id, script) = (&argv[3], &argv[4]);
+                match fake_pane_index(&state, id) {
+                    Some(i) => {
+                        fake_classify_command_route(&mut state, i, script);
+                        fake_ok_text(argv, "")
+                    }
+                    None => fake_err(argv, format!("pane not found: {id}")),
+                }
+            }
+            ("pane", "read") => {
+                let id = &argv[3];
+                match fake_pane_index(&state, id) {
+                    Some(_) => {
+                        let text = state["text"]
+                            .get(id)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        fake_ok_text(argv, text)
+                    }
+                    None => fake_err(argv, format!("pane not found: {id}")),
+                }
+            }
+            ("agent", "start") => {
+                let name = argv[3].clone();
+                let mut kind = String::new();
+                let mut pane_id = String::new();
+                let mut i = 4;
+                while i < argv.len() {
+                    match argv[i].as_str() {
+                        "--kind" => {
+                            kind = argv[i + 1].clone();
+                            i += 2;
+                        }
+                        "--pane" => {
+                            pane_id = argv[i + 1].clone();
+                            i += 2;
+                        }
+                        "--timeout" => i += 2,
+                        _ => break,
+                    }
+                }
+                if state["agents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["name"] == name || a["pane_id"] == pane_id)
+                {
+                    fake_err(argv, format!("agent name or pane already occupied: {name}"))
+                } else if let Some(pane_index) = fake_pane_index(&state, &pane_id) {
+                    let sequence = state["sequence"].as_u64().unwrap() + 1;
+                    state["sequence"] = json!(sequence);
+                    state["panes"][pane_index]["agent"] = json!(kind);
+                    state["panes"][pane_index]["agent_status"] = json!("idle");
+                    state["text"][&pane_id] =
+                        json!(format!("Ready >\n{} \n", composer_marker(&kind)));
+                    let pane = state["panes"][pane_index].clone();
+                    let agent = Shape::Agent
+                        .record(object(json!({
+                            "name": name, "agent": kind, "agent_status": "idle", "pane_id": pane_id,
+                            "workspace_id": pane["workspace_id"], "tab_id": pane["tab_id"],
+                            "cwd": pane["cwd"], "foreground_cwd": pane["foreground_cwd"],
+                            "focused": pane["focused"], "terminal_id": pane["terminal_id"],
+                            "state_change_seq": sequence,
+                        })))
+                        .expect("fixture agent override must match the Herdr agent shape");
+                    state["agents"].as_array_mut().unwrap().push(agent.clone());
+                    fake_ok_json(argv, "agent", "start", json!({"agent": agent}))
+                } else {
+                    fake_err(argv, format!("pane not found: {pane_id}"))
+                }
+            }
+            ("agent", "rename") => {
+                let (target, name) = (argv[3].clone(), argv[4].clone());
+                if state["agents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["name"] == name)
+                {
+                    fake_err(argv, format!("agent already exists: {name}"))
+                } else if let Some(index) = fake_agent_index(&state, &target) {
+                    state["agents"][index]["name"] = json!(name);
+                    state["agents"][index]["agent_status"] = json!("idle");
+                    let pane_id = state["agents"][index]["pane_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    if let Some(pane_index) = fake_pane_index(&state, &pane_id) {
+                        state["panes"][pane_index]["agent_status"] = json!("idle");
+                    }
+                    let kind = state["agents"][index]["agent"].as_str().unwrap();
+                    state["text"][&pane_id] =
+                        json!(format!("Ready >\n{} \n", composer_marker(kind)));
+                    fake_ok_text(argv, "")
+                } else {
+                    // Command-routed accounts run a wrapper in a pane, then
+                    // rename it: `target` is the pane id `fake-herdr` never
+                    // classified.
+                    let start_argv = vec![
+                        argv[0].clone(),
+                        "agent".into(),
+                        "start".into(),
+                        name,
+                        "--kind".into(),
+                        "claude".into(),
+                        "--pane".into(),
+                        target,
+                    ];
+                    save_fake_state(state_path, &state);
+                    let start = fake_in_process_call(
+                        state_path,
+                        &HerdrCommand {
+                            argv: start_argv,
+                            ..command.clone()
+                        },
+                    );
+                    return if start.ok() {
+                        fake_ok_text(argv, "")
+                    } else {
+                        start
+                    };
+                }
+            }
+            ("agent", "get") => {
+                let name = &argv[3];
+                match fake_agent_index(&state, name) {
+                    Some(i) => {
+                        fake_ok_json(argv, "agent", "get", json!({"agent": state["agents"][i]}))
+                    }
+                    None => fake_err(argv, format!("agent not found: {name}")),
+                }
+            }
+            ("agent", "list") => {
+                let agents = state["agents"].clone();
+                fake_ok_json(argv, "agent", "list", json!({"agents": agents}))
+            }
+            ("agent", "prompt") => {
+                let (name, text) = (argv[3].clone(), argv[4].clone());
+                match fake_agent_index(&state, &name) {
+                    Some(_) if text.is_empty() => fake_err(argv, "agent prompt must not be empty"),
+                    Some(index) => {
+                        let agent = fake_complete_prompt(&mut state, index, &text);
+                        fake_ok_json(argv, "agent", "prompt", json!({"agent": agent}))
+                    }
+                    None => fake_err(argv, format!("agent not found: {name}")),
+                }
+            }
+            ("agent", "send-keys") => {
+                let name = &argv[3];
+                match fake_agent_index(&state, name) {
+                    Some(index) => {
+                        let pane_id = state["agents"][index]["pane_id"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        let pending = state["pending_prompts"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove(&pane_id);
+                        match pending.and_then(|v| v.as_str().map(str::to_owned)) {
+                            Some(prompt) => {
+                                let agent = fake_complete_prompt(&mut state, index, &prompt);
+                                fake_ok_json(argv, "agent", "send-keys", json!({"agent": agent}))
+                            }
+                            None => fake_ok_text(argv, ""),
+                        }
+                    }
+                    None => fake_err(argv, format!("agent not found: {name}")),
+                }
+            }
+            _ => fake_err(argv, format!("unsupported command: {group} {action}")),
+        };
+        save_fake_state(state_path, &state);
+        result
+    }
+
+    fn fixture() -> (Sandbox, Store, Fake) {
+        let sandbox = Sandbox::new();
+        let locks = Arc::new(AtomicU8::new(0));
+        let state = sandbox.0.join("herdr.json");
+        let script = sandbox.0.join("isolated-herdr");
+        let config = sandbox.0.join("config");
+        let runtime = sandbox.0.join("runtime");
+        fs::create_dir(&config).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        // The wrapper exports isolated state/HOME for the real fake executable.
+        // Process-global environment is never changed by parallel unit tests.
+        fs::write(&script, format!("#!/bin/sh\nexport HERDR_BIN_PATH={}\nexport MV_FAKE_HERDR_STATE={}\nexport HOME={}\nexport HERDR_PLUGIN_CONFIG_DIR={}\nexport HERDR_PLUGIN_STATE_DIR={}\nexec {} \"$@\"\n",
+            quote(&fake_binary().to_string_lossy()), quote(&state.to_string_lossy()), quote(&sandbox.0.to_string_lossy()),
+            quote(&config.to_string_lossy()), quote(&runtime.to_string_lossy()), quote(&fake_binary().to_string_lossy()))).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let cwd = sandbox.0.join("writer's lane");
+        let launch = PreparedLaunch {
+            project_root: sandbox.0.clone(),
+            cwd: cwd.clone(),
+            task_id: "20261102-builder-abcdef".into(),
+            agent_name: "example-builder".into(),
+            role: "builder".into(),
+            kind: "codex".into(),
+            model: "test-model".into(),
+            seat: "test-seat".into(),
+            brief: "scoped task\n".into(),
+            native_args: argv::native_args("test-model", "codex", Some("high"), &cwd),
+            environment: vec![("CODEX_HOME".into(), config.to_string_lossy().into_owned())],
+            clear_auth: vec!["OPENAI_API_KEY".into()],
+            command: None,
+        };
+        let store = Store {
+            launch,
+            lane_env_file: None,
+            lane_env_released: 0,
+            hub_root: Ok(None),
+            locks: locks.clone(),
+            released: 0,
+            setup_failed: false,
+            release_failed: false,
+            routing_failed: false,
+            taken: HashSet::new(),
+            warnings: Vec::new(),
+            admission_failed: false,
+            halt_failed: false,
+            keep_on_failure: true,
+            // Zero by default so a persistently-failing `agent start` fails
+            // fast instead of spinning for Python's real 5-second budget;
+            // a test exercising the retry itself overrides this upward.
+            shell_retry: Duration::ZERO,
+            dispatched: Vec::new(),
+            started: Vec::new(),
+            panes: Vec::new(),
+            panes_fails: false,
+            failed_to_start: Vec::new(),
+            failed_to_start_fails: false,
+            trips: Vec::new(),
+            trip_fails: false,
+        };
+        let fake = Fake {
+            script,
+            state,
+            locks,
+            subprocess: false,
+            calls: Vec::new(),
+            fail: None,
+            trust: false,
+            unreadable: false,
+            fail_reads_after_prompt: false,
+            prompted: false,
+            stalled_prompts: 0,
+            start_not_ready: false,
+            never_ready: false,
+            start_failures: 0,
+            blank_starts: 0,
+            entryless_starts: 0,
+            command_route: false,
+            claude_detect_delay: 0,
+            split_done: false,
+            detected_once: false,
+            banner: None,
+            stuck_pastes: 0,
+            stuck_composer_text: None,
+            composer_kind: None,
+            enter_submits: true,
+            enter_error: None,
+            leave_scrollback_ghost: false,
+            leave_scrollback_ghost_echo: false,
+            dialog_after_paste: None,
+            dialog_after_paste_repeats: 0,
+            trust_clears_after_reads: None,
+            trust_clear_repeats: 0,
+            second_get_override: None,
+            gets_since_prompt: 0,
+            agy_ready_after_reads: None,
+            drop_prompts: 0,
+            agy_menu_after_prompt: None,
+            agy_menu_echoes_brief: false,
+            agy_menu_reads: None,
+            observe_on_pane_close: None,
+            seen_at_pane_close: Vec::new(),
+        };
+        (sandbox, store, fake)
+    }
+    fn timing() -> Timing {
+        Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::ZERO,
+            poll: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn lane_env_accepted_values_reach_the_agent_literally_in_an_empty_environment() {
+        let (_sandbox, store, _fake) = fixture();
+        let values = [
+            "",
+            "=",
+            ":",
+            "/",
+            "%",
+            "+",
+            ",",
+            "@",
+            "-",
+            ".",
+            "_",
+            "abcXYZ019",
+            "https://example.invalid/a:b@c",
+            "a=b:/%+,@-._",
+        ];
+        fs::create_dir_all(task_dir(&store.launch)).unwrap();
+        let env_path = store.launch.project_root.join("lane's environment.env");
+        let contents: String = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| format!("VALUE_{i}={value}\n"))
+            .collect();
+        fs::write(&env_path, &contents).unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = File::open(&env_path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let uid = file.metadata().unwrap().uid();
+        assert_eq!(
+            mv_config::lane_env::validate(&env_path, file, uid)
+                .unwrap()
+                .len(),
+            values.len()
+        );
+        let references = (0..values.len())
+            .map(|i| format!("\"$VALUE_{i}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let native = vec!["-c".into(), format!("printf '%s\\0' {references}")];
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.bytes().chain([0]))
+            .collect();
+        let line =
+            command_launch_line_with_env(&store.launch.cwd, "/bin/sh", &native, Some(&env_path))
+                .unwrap();
+        assert!(!line.contains("https://example.invalid"));
+        let script = write_launch_script(&store.launch, &line).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
+
+        // Herdr's agent-start route first runs this setup in the pane shell.
+        // A child must inherit exactly the same literal values there too.
+        let setup = environment_setup_line(
+            &format!("cd {}", quote(&store.launch.cwd.to_string_lossy())),
+            &["MULTIVERSE_NEXUS_TOKEN"],
+            Some(&env_path),
+        );
+        let fallback = format!("{setup} && /bin/sh -c {}", quote(&native[1]));
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", &fallback])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected);
+    }
+
+    #[test]
+    fn lane_env_launch_requires_a_readable_successfully_sourced_snapshot() {
+        let (_sandbox, store, _fake) = fixture();
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        let path = store.launch.project_root.join("lane's snapshot.env");
+        let marker = store.launch.project_root.join("agent-ran");
+        let agent = format!(
+            "printf '%s' \"$TOKEN\"; : > {}",
+            quote(&marker.to_string_lossy())
+        );
+        let command = command_launch_line_with_env(
+            &store.launch.cwd,
+            "/bin/sh",
+            &["-c".into(), agent.clone()],
+            Some(&path),
+        )
+        .unwrap();
+        let setup = environment_setup_line(
+            &format!("cd {}", quote(&store.launch.cwd.to_string_lossy())),
+            &["MULTIVERSE_NEXUS_TOKEN"],
+            Some(&path),
+        );
+        let agent_start = format!(
+            "{setup} && case $- in *a*) exit 97;; esac && /bin/sh -c {}",
+            quote(&agent)
+        );
+        for shell in ["/bin/sh", "dash"] {
+            for line in [&command, &agent_start] {
+                fs::write(&path, "TOKEN=validated-value\n").unwrap();
+                let output = match std::process::Command::new(shell)
+                    .env_clear()
+                    .args(["-c", line])
+                    .output()
+                {
+                    Err(error)
+                        if shell == "dash" && error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        eprintln!("dash unavailable; /bin/sh is still required");
+                        break;
+                    }
+                    result => result.unwrap(),
+                };
+                assert!(output.status.success(), "{shell}: {output:?}");
+                assert!(output.stderr.is_empty(), "{shell}: {output:?}");
+                assert_eq!(output.stdout, b"validated-value", "{shell}");
+                assert!(marker.exists(), "{shell}: agent did not run");
+                fs::remove_file(&marker).unwrap();
+
+                for failure in ["source error", "missing", "unreadable"] {
+                    match failure {
+                        "missing" => fs::remove_file(&path).unwrap(),
+                        "unreadable" => {
+                            fs::write(&path, "TOKEN=validated-value\n").unwrap();
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                            // Root can still read a mode-000 file.
+                            if File::open(&path).is_ok() {
+                                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                                    .unwrap();
+                                continue;
+                            }
+                        }
+                        _ => fs::write(&path, "TOKEN=validated-value\nfalse\n").unwrap(),
+                    }
+                    let output = std::process::Command::new(shell)
+                        .env_clear()
+                        .args(["-c", line])
+                        .output()
+                        .unwrap();
+                    if path.exists() {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                    assert!(!output.status.success(), "{shell}, {failure}: {output:?}");
+                    assert!(output.stdout.is_empty(), "{shell}, {failure}: {output:?}");
+                    assert!(!marker.exists(), "{shell}, {failure}: agent ran");
+                    assert_eq!(
+                        output.stderr, b"multiverse: cannot source lane environment snapshot\n",
+                        "{shell}, {failure}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_env_absent_keeps_launch_text_byte_identical() {
+        assert_eq!(
+            environment_setup_line("cd '/project'", &["MULTIVERSE_NEXUS_TOKEN"], None),
+            "cd '/project' && unset MULTIVERSE_NEXUS_TOKEN"
+        );
+        assert_eq!(
+            command_launch_line_with_env(
+                Path::new("/project"),
+                "wrapper --flag",
+                &["two words".into()],
+                None,
+            )
+            .unwrap(),
+            "cd '/project' && unset MULTIVERSE_NEXUS_TOKEN && 'wrapper' '--flag' 'two words'"
+        );
+    }
+
+    #[test]
+    fn dispatch_filters_a_nexus_token_and_unsets_inherited_tokens_before_start() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store
+            .launch
+            .environment
+            .push(("MULTIVERSE_NEXUS_TOKEN".into(), "parent-token".into()));
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let split = &fake.called("pane", "split")[0].argv;
+        assert!(!split
+            .iter()
+            .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
+        let runs = fake.called("pane", "run");
+        assert!(runs[0].argv[4].contains("unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN"));
+        let line = command_launch_line(
+            std::path::Path::new("/"),
+            "sh",
+            &[
+                "-c".into(),
+                "test -z \"${MULTIVERSE_NEXUS_TOKEN+x}\"".into(),
+            ],
+        )
+        .unwrap();
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-c", &line])
+            .env("MULTIVERSE_NEXUS_TOKEN", "parent-token")
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn dispatch_passes_its_own_task_id_to_the_pane_instead_of_inheriting_one() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store
+            .launch
+            .environment
+            .push(("MULTIVERSE_TASK_ID".into(), "parent-task".into()));
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let split = &fake.called("pane", "split")[0].argv;
+        let task_env: Vec<_> = split
+            .windows(2)
+            .filter(|pair| pair[0] == "--env" && pair[1].starts_with("MULTIVERSE_TASK_ID="))
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            task_env,
+            vec![format!("MULTIVERSE_TASK_ID={}", task.launch.task_id)]
+        );
+    }
+
+    #[test]
+    fn dispatch_records_the_pane_durably_the_instant_it_exists() {
+        // Scout 67a619 finding 1: the routing-log append this proves must
+        // happen before rename/start/prompt, since a host kill anywhere in
+        // that span is exactly the crash window the fix closes — see
+        // `close_stranded_leaves_a_live_pane_alone_when_only_event_pane_was_recorded`
+        // (`mv_state::tasks`) for the read side this write enables.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(
+            store.panes,
+            vec![(task.launch.agent_name.clone(), task.pane.clone())]
+        );
+        assert!(task.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_failed_pane_recording_is_only_a_warning_and_never_aborts_the_dispatch() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.panes_fails = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.panes.len(), 1);
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not record pane")),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    #[test]
+    fn fake_dispatch_writes_brief_before_prompt_and_releases_lock_before_wait() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        // Kept on the real `fake-herdr` subprocess (card `20261117-b-29aedd`):
+        // this is the one test that drives split/start/prompt/wait_for_result
+        // through the actual binary + wrapper script + `mv_herdr::run::run`,
+        // so a drift between that real pipeline and `fake_in_process_call`'s
+        // in-process mirror still has somewhere to show up.
+        fake.subprocess = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.released, 0);
+        assert!(task.warnings.is_empty());
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(fake.called("agent", "get").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
+        );
+        let split = &fake.called("pane", "split")[0].argv;
+        assert!(split.iter().any(|s| s.starts_with("CODEX_HOME=")));
+        assert!(split.iter().any(|s| s == "--no-focus"));
+        let start = &fake.called("agent", "start")[0].argv;
+        let boundary = start.iter().position(|s| s == "--").unwrap();
+        assert_eq!(&start[boundary + 1..], task.launch.native_args.as_slice());
+        assert!(!start.iter().any(|s| s == "--env"));
+        assert_eq!(
+            fs::metadata(task_dir(&task.launch))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(fake.called("pane", "close").len(), 0);
+    }
+
+    /// Critic finding 11: a pre-existing `.multiverse`/`tasks` (the shared
+    /// checkout a reader dispatch runs in, or any lane dispatched into
+    /// before this fix landed) must still end up `0o700`, not just a
+    /// freshly created one — Python always `chmod`s both, whether or not
+    /// it created them.
+    #[test]
+    fn a_pre_existing_state_dir_is_tightened_to_0700() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let state = store.launch.cwd.join(".multiverse");
+        let tasks = state.join("tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&tasks, fs::Permissions::from_mode(0o755)).unwrap();
+
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+
+        for path in [&state, &tasks] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{path:?} must be tightened to 0o700 even though it already existed"
+            );
+        }
+    }
+
+    /// Card `20261102-b-07fc14`: a writer lane's own gitdir is outside
+    /// Codex's automatic workspace allow-list, so `codex_worktree_
+    /// permissions`'s `-c permissions.fleet.filesystem=...` override must
+    /// reach the real `agent start` call, computed only once the worktree
+    /// `prepare` created actually exists.
+    #[test]
+    fn codex_worktree_permissions_native_arg_is_appended_for_a_real_writer_lane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let project_root = store.launch.project_root.clone();
+        let lane = store.launch.cwd.clone();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = mv_state::worktrees::test_support::git()
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&project_root, &["init", "-q"]);
+        git(
+            &project_root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        git(
+            &project_root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "multiverse/example-builder",
+                lane.to_str().unwrap(),
+            ],
+        );
+
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+
+        let start = &fake.called("agent", "start")[0].argv;
+        let boundary = start.iter().position(|s| s == "--").unwrap();
+        let tail = &start[boundary + 1..];
+        assert!(
+            tail.windows(2)
+                .any(|w| w[0] == "-c" && w[1].starts_with("permissions.fleet.filesystem=")),
+            "{tail:?}"
+        );
+        // Card `20261122-b-4971ad`: the profile `default_permissions`
+        // selects must be defined on the same launch, with its read
+        // boundary — `native_args` names it, this override defines it.
+        assert!(
+            tail.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "default_permissions=\"fleet\""),
+            "{tail:?}"
+        );
+        assert!(
+            tail.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "permissions.fleet.extends=\":workspace\""),
+            "{tail:?}"
+        );
+        assert!(
+            !tail.iter().any(|arg| arg == "--sandbox" || arg == "-s"),
+            "{tail:?}"
+        );
+        // The returned `Dispatched::launch` is the same mutated `launch`
+        // `agent start` was actually called with, so it carries the
+        // override too — unlike the earlier `record_dispatch` snapshot,
+        // taken before this override is computed and so never sees it.
+        assert_eq!(tail, task.launch.native_args.as_slice());
+    }
+
+    /// Card `20261204-b-50ab0a`: an `--into` dispatch's new task id is
+    /// not the target lane's worktree or branch. The rendered fleet
+    /// profile still grants that lane's gitdir and checked-out branch
+    /// ref, and denies a sibling lane's gitdir. Fake Herdr only.
+    #[test]
+    fn into_dispatch_codex_profile_grants_the_target_lane_git_paths() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let project_root = store.launch.project_root.clone();
+        let owner = "20261102-builder-owner01";
+        let sibling = "20261102-builder-other01";
+        let worktrees = project_root.join(".multiverse").join("worktrees");
+        let lane = worktrees.join(owner);
+        store.launch.cwd = lane.clone();
+        store.launch.native_args = argv::native_args("test-model", "codex", Some("high"), &lane);
+        assert_ne!(store.launch.task_id, owner);
+
+        let git = |dir: &Path, args: &[&str]| {
+            let output = mv_state::worktrees::test_support::git()
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&project_root, &["init", "-q"]);
+        git(
+            &project_root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        for (name, dest) in [(owner, &lane), (sibling, &worktrees.join(sibling))] {
+            git(
+                &project_root,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("multiverse/{name}"),
+                    dest.to_str().unwrap(),
+                ],
+            );
+        }
+
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+
+        let start = &fake.called("agent", "start")[0].argv;
+        let boundary = start.iter().position(|s| s == "--").unwrap();
+        let tail = &start[boundary + 1..];
+        let table = tail
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("permissions.fleet.filesystem="))
+            .map(|w| w[1].as_str())
+            .unwrap_or_else(|| panic!("missing filesystem table in {tail:?}"));
+
+        let common = project_root.canonicalize().unwrap().join(".git");
+        let own_gitdir = common.join("worktrees").join(owner);
+        let other_gitdir = common.join("worktrees").join(sibling);
+        let own_ref = common.join("refs/heads/multiverse").join(owner);
+        let other_ref = common.join("refs/heads/multiverse").join(sibling);
+        let new_id_ref = common
+            .join("refs/heads/multiverse")
+            .join(&store.launch.task_id);
+        assert!(
+            table.contains(&format!("\"{}\"=\"write\"", own_gitdir.display())),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("\"{}\"=\"write\"", own_ref.display())),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("\"{}\"=\"deny\"", other_gitdir.display())),
+            "{table}"
+        );
+        assert!(
+            !table.contains(&format!("\"{}\"=\"write\"", other_ref.display())),
+            "{table}"
+        );
+        assert!(
+            !table.contains(&format!("\"{}\"=\"write\"", new_id_ref.display())),
+            "{table}"
+        );
+    }
+
+    fn hub_resolution_fixture() -> (Sandbox, Store, PathBuf) {
+        let (sandbox, mut store, _fake) = fixture();
+        let config = sandbox.0.join("hub-config.toml");
+        store.launch.cwd = store
+            .launch
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&store.launch.task_id);
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        store.launch.environment.extend([
+            ("MULTIVERSE_CONFIG".into(), config.to_string_lossy().into()),
+            (
+                "HOME".into(),
+                sandbox.0.join("home").to_string_lossy().into(),
+            ),
+        ]);
+        (sandbox, store, config)
+    }
+
+    // Revert note: restoring ambient config lookup adds the hub warning to
+    // the startup-failure fixture on a host with a populated HOME config.
+    #[test]
+    fn hub_default_fixture_dispatch_has_no_hub_warning() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    // Revert note: reloading launch.environment's MULTIVERSE_CONFIG reads
+    // this conflicting, unresolved hub and breaks the no-warning assertion.
+    #[test]
+    fn hub_resolution_without_a_configured_hub_is_none_without_warnings() {
+        let (sandbox, mut store, config) = hub_resolution_fixture();
+        let loaded = mv_config::load::load_config_str("[projects]\n", &config).unwrap();
+        assert_eq!(configured_hub_root(&loaded).unwrap(), None);
+        fs::write(
+            &config,
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                sandbox.0.join("missing-hub").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        for config_present in [true, false] {
+            if !config_present {
+                store
+                    .launch
+                    .environment
+                    .retain(|(key, _)| key != "MULTIVERSE_CONFIG");
+            }
+            for kind in ["codex", "antigravity", "agy"] {
+                let mut launch = store.launch.clone();
+                launch.kind = kind.into();
+                ensure_agy_trust(&mut store, &launch);
+                apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+                assert!(store.warnings.is_empty(), "{kind}: {:?}", store.warnings);
+            }
+        }
+    }
+
+    // Revert note: ignoring the store's resolution error, reloading the
+    // empty config file, or warning twice fails the exact one-warning check.
+    #[test]
+    fn hub_resolution_of_an_unresolvable_configured_hub_warns_once() {
+        let (sandbox, mut store, config) = hub_resolution_fixture();
+        fs::write(&config, "[projects]\n").unwrap();
+        for content in [
+            format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                sandbox.0.join("missing-hub").to_str().unwrap()
+            ),
+            "[projects.multiverse]\npath = \"<<PLACEHOLDER: hub root>>\"\n".into(),
+        ] {
+            let loaded = mv_config::load::load_config_str(&content, &config).unwrap();
+            store.hub_root = configured_hub_root(&loaded);
+            assert!(store.hub_root.is_err());
+            for kind in ["codex", "antigravity", "agy"] {
+                store.warnings.clear();
+                let mut launch = store.launch.clone();
+                launch.kind = kind.into();
+                ensure_agy_trust(&mut store, &launch);
+                apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+                assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+                assert!(store.warnings[0].starts_with("could not resolve hub mail root: "));
+                assert!(store.warnings[0].ends_with("; granting no extra hub access"));
+            }
+        }
+    }
+
+    // Revert note: ignoring the supplied root (or rereading the conflicting
+    // config on disk) drops the Codex mail grant and Antigravity allow rule.
+    #[test]
+    fn hub_root_from_loaded_dispatch_config_gets_mail_grants() {
+        let (sandbox, mut store, config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        fs::create_dir(&hub).unwrap();
+        let hub = hub.canonicalize().unwrap();
+        let loaded = mv_config::load::load_config_str(
+            &format!(
+                "[projects.multiverse]\npath = {:?}\n",
+                hub.to_str().unwrap()
+            ),
+            &config,
+        )
+        .unwrap();
+        fs::write(&config, "[projects]\n").unwrap();
+        store.hub_root = configured_hub_root(&loaded);
+        assert_eq!(store.hub_root, Ok(Some(hub.clone())));
+        let mail = hub.join(".multiverse/mail");
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        let mut launch = store.launch.clone();
+        apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+        let table = launch
+            .native_args
+            .iter()
+            .find(|arg| arg.starts_with("permissions.fleet.filesystem="))
+            .expect("Codex filesystem table");
+        assert!(
+            table.contains(&format!("\"{}\"=\"write\"", mail.display())),
+            "{table}"
+        );
+        assert!(
+            !table.contains(&format!(
+                "\"{}\"=\"write\"",
+                hub.join(".multiverse").display()
+            )),
+            "{table}"
+        );
+        assert!(
+            mail.is_dir(),
+            "the host must prepare the narrow mail directory"
+        );
+        for kind in ["antigravity", "agy"] {
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            let rule = Value::String(format!("write_file({})", mail.display()));
+            assert!(doc["permissions"]["allow"]
+                .as_array()
+                .unwrap()
+                .contains(&rule));
+        }
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        fs::remove_dir_all(&hub).unwrap();
+        assert!(configured_hub_root(&loaded).is_err());
+    }
+
+    // Revert note: granting mail/ after a permission-denied legacy fallback drops this warning and emits an inactive mail grant.
+    #[test]
+    fn legacy_hub_migration_fallback_warns_once_and_grants_no_mail_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        let state = hub.join(".multiverse");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("routing.log"), b"legacy\n").unwrap();
+        let lock = state.join("routing.log.lock");
+        fs::write(&lock, b"").unwrap();
+        let hub_root = hub.canonicalize().unwrap();
+        store.hub_root = Ok(Some(hub_root.clone()));
+        let expected_mail = hub_root.join(".multiverse").join("mail");
+        let expected_lock = hub_root.join(".multiverse").join("routing.log.lock");
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        for kind in ["codex", "antigravity", "agy"] {
+            fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+            // chmod 0o400 is the production "sandbox cannot open the legacy
+            // lock" path (`is_sandbox_or_readonly_error` → `migrate_hub_mail`
+            // returns Ok(legacy state_dir)). A directory or dangling symlink
+            // at the lock fails open with EISDIR/ELOOP, which is a different
+            // `prepare_dispatch_hub_mail` branch (host-migration tail).
+            if OpenOptions::new().write(true).open(&lock).is_ok() {
+                eprintln!(
+                    "skipping legacy_hub_migration_fallback_warns_once_and_grants_no_mail_access: \
+                     this process can still write routing.log.lock after chmod 0o400 \
+                     (permission bits not enforced, e.g. uid 0)"
+                );
+                let _ = fs::set_permissions(&lock, fs::Permissions::from_mode(0o600));
+                return;
+            }
+            store.warnings.clear();
+            let mut launch = store.launch.clone();
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            let result = apply_codex_worktree_permissions(&mut store, &mut launch);
+            fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+            result.unwrap();
+            assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+            let warning = &store.warnings[0];
+            assert!(
+                warning.starts_with(&format!(
+                    "could not prepare hub mail directory {}",
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("the live log remains in"), "{warning}");
+            assert!(
+                warning.contains("; granting no extra hub access; "),
+                "{warning}"
+            );
+            assert!(
+                warning.contains(&format!(
+                    "fix permissions on {} or {}",
+                    expected_lock.display(),
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(
+                !warning.contains("until a non-sandboxed caller migrates"),
+                "{warning}"
+            );
+            assert!(!state.join("mail").exists());
+            assert!(!launch
+                .native_args
+                .iter()
+                .any(|arg| arg.contains("/mail\"=\"write\"")));
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
+        }
+    }
+
+    // Revert note: bypassing preparation failures at either dispatch caller emits a mail grant or loses the warning.
+    #[test]
+    fn forked_hub_dispatch_warns_once_and_grants_no_mail_access() {
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        let mail = hub.join(".multiverse/mail");
+        fs::create_dir_all(&mail).unwrap();
+        fs::write(mail.join("routing.log"), b"migrated\n").unwrap();
+        fs::write(hub.join(".multiverse/routing.log"), b"fork\n").unwrap();
+        let hub_root = hub.canonicalize().unwrap();
+        store.hub_root = Ok(Some(hub_root.clone()));
+        let expected_mail = hub_root.join(".multiverse").join("mail");
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        for kind in ["codex", "antigravity", "agy"] {
+            store.warnings.clear();
+            let mut launch = store.launch.clone();
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+            assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+            let warning = &store.warnings[0];
+            assert!(
+                warning.starts_with(&format!(
+                    "could not prepare hub mail directory {}",
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("forked hub routing logs"), "{warning}");
+            assert!(
+                warning.contains("; granting no extra hub access; "),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("stop old binaries and reconcile both logs"),
+                "{warning}"
+            );
+            assert!(
+                !warning.contains("until a non-sandboxed caller migrates"),
+                "{warning}"
+            );
+            assert!(!launch
+                .native_args
+                .iter()
+                .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", expected_mail.display()))));
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
+        }
+    }
+
+    // Revert note: using the forked or fallback tail here hides a generic
+    // prepare error behind the wrong remedy.
+    #[test]
+    fn hub_mail_prepare_error_warns_with_host_migration_tail() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        let state = hub.join(".multiverse");
+        fs::create_dir_all(&state).unwrap();
+        let tomb = state.join("routing.log");
+        fs::write(&tomb, b"").unwrap();
+        fs::set_permissions(&tomb, fs::Permissions::from_mode(0o400)).unwrap();
+        let hub_root = hub.canonicalize().unwrap();
+        store.hub_root = Ok(Some(hub_root.clone()));
+        let expected_mail = hub_root.join(".multiverse").join("mail");
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        for kind in ["codex", "antigravity", "agy"] {
+            store.warnings.clear();
+            let mut launch = store.launch.clone();
+            launch.kind = kind.into();
+            ensure_agy_trust(&mut store, &launch);
+            apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+            assert_eq!(store.warnings.len(), 1, "{kind}: {:?}", store.warnings);
+            let warning = &store.warnings[0];
+            assert!(
+                warning.starts_with(&format!(
+                    "could not prepare hub mail directory {}",
+                    expected_mail.display()
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("tombstone"), "{warning}");
+            assert!(
+                warning.contains("; granting no extra hub access; "),
+                "{warning}"
+            );
+            assert!(
+                warning.contains(
+                    "the lane will not be able to mail home until a non-sandboxed caller migrates the hub"
+                ),
+                "{warning}"
+            );
+            assert!(!warning.contains("fix permissions on"), "{warning}");
+            assert!(!launch
+                .native_args
+                .iter()
+                .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", expected_mail.display()))));
+            let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(doc["permissions"], json!({"deny": ["write_file(.env)"]}));
+        }
+    }
+
+    // Revert note: skipping hub == project leaves its legacy log unmigrated and drops mail access for writer/reader Codex and Agy lanes.
+    #[test]
+    fn dispatch_into_hub_project_migrates_before_granting_mail() {
+        for kind in ["codex", "antigravity", "agy"] {
+            for reader in [false, true] {
+                if reader && kind != "codex" {
+                    continue;
+                }
+                let (sandbox, mut store, _config) = hub_resolution_fixture();
+                let root = store.launch.project_root.canonicalize().unwrap();
+                fs::write(root.join(".multiverse/routing.log"), b"legacy\n").unwrap();
+                store.hub_root = Ok(Some(root.clone()));
+                let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+                let mut launch = store.launch.clone();
+                launch.kind = kind.into();
+                if reader {
+                    launch.cwd = root.clone();
+                }
+                ensure_agy_trust(&mut store, &launch);
+                apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+                let mail = root.join(".multiverse/mail");
+                assert_eq!(fs::read(mail.join("routing.log")).unwrap(), b"legacy\n");
+                assert!(fs::read(root.join(".multiverse/routing.log"))
+                    .unwrap()
+                    .is_empty());
+                if kind == "codex" {
+                    assert!(launch
+                        .native_args
+                        .iter()
+                        .any(|arg| arg.contains(&format!("\"{}\"=\"write\"", mail.display()))));
+                } else {
+                    let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+                    assert_eq!(
+                        doc["permissions"]["allow"],
+                        json!([format!("write_file({})", mail.display())])
+                    );
+                }
+                assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+            }
+        }
+    }
+
+    // Revert note: discarding the malformed-policy warning or aborting the trust update breaks the dispatch warning/trust assertions.
+    #[test]
+    fn agy_malformed_hub_policy_warns_through_dispatch_and_keeps_lane_trust() {
+        let (sandbox, mut store, _config) = hub_resolution_fixture();
+        let hub = sandbox.0.join("hub");
+        fs::create_dir(&hub).unwrap();
+        store.hub_root = Ok(Some(hub.canonicalize().unwrap()));
+        let root = store.launch.project_root.canonicalize().unwrap();
+        let (settings, _) = seed_agy_settings(&sandbox, json!([root]));
+        fs::write(
+            &settings,
+            serde_json::to_vec(
+                &json!({"trustedWorkspaces": [root], "permissions": {"allow": false}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut launch = store.launch.clone();
+        launch.kind = "agy".into();
+        ensure_agy_trust(&mut store, &launch);
+        let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert!(doc["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(launch.cwd.canonicalize().unwrap())));
+        assert_eq!(doc["permissions"], json!({"allow": false}));
+        assert_eq!(store.warnings.len(), 1);
+        assert!(store.warnings[0].contains("malformed permissions/allow/ask/deny"));
+    }
+
+    /// Card `20261122-b-a8b112`: `native_args` always selects
+    /// `default_permissions="fleet"`, but the filesystem table is `None`
+    /// when `cwd` does not exist. Codex refuses an undefined profile, so
+    /// apply must still define `fleet` via the extends override. Restoring
+    /// the None branch to a no-op fails this test.
+    #[test]
+    fn a_missing_codex_cwd_still_defines_the_fleet_profile_native_args_selects() {
+        let (sandbox, mut store, _fake) = fixture();
+        let missing = sandbox.0.join("not-created-yet");
+        let mut launch = PreparedLaunch {
+            project_root: sandbox.0.clone(),
+            cwd: missing.clone(),
+            task_id: "20261122-builder-a8b112".into(),
+            agent_name: "example-builder".into(),
+            role: "builder".into(),
+            kind: "codex".into(),
+            model: "test-model".into(),
+            seat: "test-seat".into(),
+            brief: String::new(),
+            native_args: argv::native_args("test-model", "codex", None, &missing),
+            environment: Vec::new(),
+            clear_auth: Vec::new(),
+            command: None,
+        };
+        assert!(
+            !missing.exists(),
+            "this test is the None path: cwd must not exist"
+        );
+        apply_codex_worktree_permissions(&mut store, &mut launch).unwrap();
+
+        let selected = launch
+            .native_args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "default_permissions=\"fleet\"");
+        let defined = launch
+            .native_args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "permissions.fleet.extends=\":workspace\"");
+        assert!(selected, "{:?}", launch.native_args);
+        assert!(defined, "{:?}", launch.native_args);
+        assert!(
+            !launch
+                .native_args
+                .iter()
+                .any(|a| a.starts_with("permissions.fleet.filesystem=")),
+            "a missing cwd cannot describe a filesystem table: {:?}",
+            launch.native_args
+        );
+        assert!(
+            !launch
+                .native_args
+                .iter()
+                .any(|a| a == "--sandbox" || a == "-s"),
+            "{:?}",
+            launch.native_args
+        );
+    }
+
+    /// Card `20261117-b-249af1`: Codex has no flag that restricts what it
+    /// can *read* on macOS, so the only enforceable mitigation is pinning
+    /// its working root with `-C`/`--cd` to the lane `prepare` already
+    /// created, rather than letting it inherit the pane's shell `cd`
+    /// alone. Asserts against the argv `agent start` actually received,
+    /// the same fake-herdr round trip as the permissions-override test
+    /// above — proving the pin without ever invoking real Codex.
+    #[test]
+    fn codex_is_launched_with_its_worktree_pinned_as_the_root() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let lane = store.launch.cwd.clone();
+
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+
+        let start = &fake.called("agent", "start")[0].argv;
+        let boundary = start.iter().position(|s| s == "--").unwrap();
+        let tail = &start[boundary + 1..];
+        let dash_c = tail
+            .iter()
+            .position(|s| s == "-C")
+            .expect("a codex lane must pin its root with -C");
+        assert_eq!(tail[dash_c + 1], lane.to_str().unwrap());
+    }
+
+    #[test]
+    fn a_dispatched_brief_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_sandbox, mut store, mut fake) = fixture();
+
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+
+        let brief = task_dir(&store.launch).join("brief.md");
+        let mode = fs::metadata(&brief).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "brief.md mode was {mode:o}");
+    }
+
+    #[test]
+    fn startup_failure_keeps_the_pane_open_by_default_and_releases_trial_once() {
+        // Finding 3: Python's `keep_pane_on_failure` defaults to `True` —
+        // a failed dispatch's pane is the only evidence of what went
+        // wrong, and closing it by default is destructive. This test used
+        // to assert the pane was closed; that pinned the wrong behavior.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("start");
+        store.release_failed = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("injected failure"));
+        assert!(!error.to_string().contains("trial storage"));
+        assert_eq!(store.released, 1);
+        assert_eq!(store.warnings.len(), 1);
+        assert!(store.warnings[0].contains("trial storage unavailable"));
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(
+            fake.panes(),
+            mv_herdr::shapes::Shape::Pane.records().len() + 1,
+            "the new pane must still be in the layout"
+        );
+        // Finding 4: a start failure must leave a terminal outcome behind
+        // rather than an AWAITING task holding its cap slot forever.
+        assert_eq!(store.dispatched, ["example-builder"]);
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].0, "example-builder");
+        assert_ne!(store.failed_to_start[0].1, "");
+    }
+
+    #[test]
+    fn keep_pane_on_failure_false_still_closes_the_returned_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("start");
+        store.keep_on_failure = false;
+        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        let closed = &fake.called("pane", "close")[0].argv[3];
+        assert_ne!(closed, "w52:p1");
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(fake.panes(), mv_herdr::shapes::Shape::Pane.records().len());
+    }
+
+    #[test]
+    fn split_failure_has_no_pane_to_clean_up() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("split");
+        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        assert_eq!(store.released, 1);
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(fake.called("agent", "start").is_empty());
+    }
+
+    #[test]
+    fn trust_dialog_retains_the_named_pane_and_never_prompts() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.trust = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        match error {
+            RunnerError::NeedsAttention {
+                agent,
+                pane,
+                reason,
+            } => {
+                assert_eq!(agent, "example-builder");
+                assert_ne!(pane, "w52:p1");
+                assert_eq!(reason, "trust dialog");
+            }
+            other => panic!("{other}"),
+        }
+        assert_eq!(store.released, 1);
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(fake.called("pane", "rename").len(), 1);
+    }
+
+    fn evidence(store: &Store, name: &str) -> Option<String> {
+        fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-{name}.txt", store.launch.task_id)),
+        )
+        .ok()
+    }
+
+    /// Card `20261122-b-b8c4b7`: a pane that stays unreadable is retried
+    /// in a fresh pane exactly once, never a third time, and the second
+    /// failure is `never-started`. The dead first pane is closed; the
+    /// last one is kept, per `keep_pane_on_failure`.
+    #[test]
+    fn an_unreadable_pane_is_retried_once_then_never_prompted_and_kept_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.unreadable = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("never started"), "{error}");
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        let closed: Vec<_> = fake
+            .called("pane", "close")
+            .iter()
+            .map(|c| c.argv[3].clone())
+            .collect();
+        assert_eq!(closed, [store.panes[0].1.clone()], "only the first pane");
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.panes.len(), 2);
+        assert_ne!(store.panes[0].1, store.panes[1].1);
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].1, store.panes[1].1);
+        assert_eq!(store.failed_to_start[0].2, "never-started");
+        assert_eq!(store.released, 1);
+        let first = evidence(&store, "never-started-first-pane")
+            .expect("the closed first pane must leave its own evidence");
+        assert!(first.starts_with("reason: never-started\n"), "{first}");
+        let last = evidence(&store, "failed-to-start").expect("final evidence");
+        assert!(last.starts_with("reason: never-started\n"), "{last}");
+    }
+
+    /// Card `20261122-b-b8c4b7`: the first pane comes up blank, the retry
+    /// comes up fine, and the brief is delivered there, once. Both panes
+    /// reach the routing log (`event=pane` via `record_pane`).
+    #[test]
+    fn a_blank_first_pane_is_retried_once_in_a_fresh_pane_and_the_dispatch_starts() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.blank_starts = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        assert_eq!(store.panes.len(), 2, "both attempts are in the routing log");
+        let (first, second) = (store.panes[0].1.clone(), store.panes[1].1.clone());
+        assert_ne!(first, second);
+        let closed: Vec<_> = fake
+            .called("pane", "close")
+            .iter()
+            .map(|c| c.argv[3].clone())
+            .collect();
+        assert_eq!(closed, [first]);
+        assert_eq!(task.pane, second);
+        assert_eq!(fake.agent_pane("example-builder"), second);
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.released, 0);
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(prompts.len(), 1);
+        let start_index = fake
+            .calls
+            .iter()
+            .rposition(|c| c.argv[1] == "agent" && c.argv[2] == "start")
+            .unwrap();
+        let prompt_index = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "agent" && c.argv[2] == "prompt")
+            .unwrap();
+        assert!(prompt_index > start_index, "prompted only after the retry");
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("retrying once in a fresh pane")));
+        assert!(evidence(&store, "never-started-first-pane").is_some());
+        assert!(evidence(&store, "failed-to-start").is_none());
+    }
+
+    /// Card `20261122-b-b8c4b7`: Herdr accepts `agent start` but the agent
+    /// never shows up in `agent list`, on both attempts. That is retried
+    /// once and then fails `never-started`, not `not-ready-timeout`.
+    #[test]
+    fn an_agent_that_never_appears_is_retried_once_then_fails_never_started() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.entryless_starts = 2;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no agent list entry ever appeared"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(store.panes.len(), 2);
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "never-started");
+    }
+
+    /// Card `20261122-b-b8c4b7`: only a never-started pane is retried. A
+    /// trust dialog, a detected-but-busy agent, and a brief that never
+    /// submitted all fail on the one pane they had.
+    #[test]
+    fn a_trust_dialog_a_busy_agent_or_an_unsubmitted_prompt_is_never_retried() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.trust = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(fake.called("agent", "start").len(), 1);
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(fake.called("agent", "start").len(), 1);
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "not-ready-timeout");
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = usize::MAX;
+        fake.enter_submits = false;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            error.to_string().contains("still shows the prompt"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "start").len(), 1);
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.panes.len(), 1);
+    }
+
+    /// Card `20261122-b-b8c4b7`: readiness and prompt budgets stretch with
+    /// an injected load per CPU, never below 1x or above the cap, and the
+    /// poll interval is left alone. The real host load is never read here.
+    #[test]
+    fn readiness_budgets_scale_with_an_injected_host_load() {
+        let base = Timing::default();
+        let idle = base.scaled_for_load(Some(0.4));
+        assert_eq!(idle.readiness, Duration::from_secs(120));
+        assert_eq!(idle.prompt, Duration::from_secs(120));
+        let busy = base.scaled_for_load(Some(2.0));
+        assert_eq!(busy.readiness, Duration::from_secs(240));
+        assert_eq!(busy.prompt, Duration::from_secs(240));
+        assert_eq!(busy.poll, base.poll);
+        let swamped = base.scaled_for_load(Some(18.0));
+        assert_eq!(swamped.readiness, Duration::from_secs(360));
+        assert_eq!(swamped.prompt, Duration::from_secs(360));
+        assert_eq!(load_multiplier(None), 1.0);
+        assert_eq!(load_multiplier(Some(f64::NAN)), 1.0);
+        assert_eq!(load_multiplier(Some(f64::INFINITY)), 1.0);
+        assert_eq!(load_multiplier(Some(1.5)), 1.5);
+        assert_eq!(parse_loadavg("{ 18.40 17.02 15.90 }\n"), Some(18.40));
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 1/389 12345\n"), Some(0.52));
+        assert_eq!(parse_loadavg(""), None);
+    }
+
+    #[test]
+    fn failed_pane_read_cannot_prove_prompt_landed() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail_reads_after_prompt = true;
+        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn setup_failure_does_not_prompt_and_routing_failure_is_only_a_warning() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.setup_failed = true;
+        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing())
+            .unwrap_err()
+            .to_string()
+            .contains("lane-setup-failed"));
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        let (_sandbox2, mut store, mut fake) = fixture();
+        store.routing_failed = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(task.warnings, ["routing unavailable"]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn command_route_uses_pane_run_and_rename_with_native_args() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(fake.called("agent", "rename")[0].argv[3], task.pane);
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert!(
+            script.contains("CACHE='1' 'test-wrapper' '--model' 'test-model' '--effort' 'high'")
+        );
+        assert!(script.contains("'\"'\"'"));
+        assert!(pane_label(&task.launch).contains(" · test-wrapper · "));
+    }
+
+    /// Card `20261124-b-258fad`: a command-routed codex seat carries the
+    /// fleet permission table in its native args, a launch line of several
+    /// KB. Herdr refuses to type any line of 1024 bytes or more, so the
+    /// full line goes to `launch.sh` — byte-for-byte the line that used to
+    /// be typed — and `pane run` only types a short line sourcing it.
+    #[test]
+    fn command_route_sources_a_launch_script_instead_of_typing_a_long_line() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("CACHE=1 codex-wrapper".into());
+        store
+            .launch
+            .native_args
+            .extend(["-c".to_string(), format!("extra={}", "x".repeat(4096))]);
+        fake.command_route = true;
+        fake.composer_kind = Some("codex");
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let cwd = quote(&task.launch.cwd.to_string_lossy());
+        let joined = format!(
+            "cd {cwd} && unset MULTIVERSE_NEXUS_TOKEN && {} {}",
+            quote_command_words("CACHE=1 codex-wrapper").unwrap(),
+            task.launch
+                .native_args
+                .iter()
+                .map(|s| quote(s))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert!(joined.len() > argv::PANE_RUN_LINE_LIMIT, "{}", joined.len());
+        assert!(task
+            .launch
+            .native_args
+            .iter()
+            .any(|arg| arg.starts_with("permissions.fleet")));
+        let path = task_dir(&task.launch).join("launch.sh");
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{joined}\n"));
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "launch.sh mode was {mode:o}");
+        let runs = fake.called("pane", "run");
+        assert_eq!(runs.len(), 1);
+        let line = &runs[0].argv[4];
+        assert_eq!(
+            line,
+            &format!("cd {cwd} && . {}", quote(&path.to_string_lossy()))
+        );
+        assert!(line.len() < argv::PANE_RUN_LINE_LIMIT, "{}", line.len());
+    }
+
+    /// Card `20261206-b-c52281` (c): a retry's rewrite of `launch.sh`
+    /// replaces it by rename and keeps it `0700`. A reader holding the
+    /// earlier script open still reads all of it, never an empty or
+    /// half-written file. Revert check: put back the `truncate(true)` open
+    /// and the held reader sees the rewritten line instead.
+    #[test]
+    fn launch_script_rewrite_is_atomic_and_stays_executable() {
+        use std::io::Read;
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("first-wrapper".into());
+        fake.command_route = true;
+        fake.composer_kind = Some("codex");
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let path = task_dir(&task.launch).join("launch.sh");
+        let earlier = fs::read_to_string(&path).unwrap();
+        assert!(earlier.contains("first-wrapper"), "{earlier}");
+        let mut held = File::open(&path).unwrap();
+
+        assert_eq!(
+            write_launch_script(&task.launch, "second line").unwrap(),
+            path
+        );
+
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, earlier);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second line\n");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "launch.sh mode was {mode:o}");
+    }
+
+    /// Card `20261206-b-c52281`: `launch.sh` must already be `0700` at the
+    /// instant the rename publishes it, with no post-rename `chmod`
+    /// window. Falsifier: change `write_launch_script` to call
+    /// `write_atomic` then `fs::set_permissions(&path, from_mode(0o700))`,
+    /// and the concurrent reader observes `0o600` during the post-rename
+    /// window.
+    #[test]
+    fn launch_script_publishes_already_executable_without_post_rename_chmod() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("first-wrapper".into());
+        fake.command_route = true;
+        fake.composer_kind = Some("codex");
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let path = task_dir(&task.launch).join("launch.sh");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let observations = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let reader_path = path.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_observations = Arc::clone(&observations);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader = std::thread::spawn(move || {
+            let mut wrong_modes = Vec::new();
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                match fs::metadata(&reader_path) {
+                    Ok(meta) => {
+                        let mode = meta.permissions().mode() & 0o777;
+                        reader_observations.fetch_add(1, Ordering::Relaxed);
+                        if mode != 0o700 {
+                            wrong_modes.push(mode);
+                        }
+                    }
+                    Err(e) => panic!("launch.sh disappeared during atomic rewrite: {e}"),
+                }
+            }
+            wrong_modes
+        });
+
+        barrier.wait();
+        for i in 0..25 {
+            write_launch_script(&task.launch, &format!("attempt {i}")).unwrap();
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
+
+        let wrong_modes = reader.join().unwrap();
+        assert!(
+            observations.load(Ordering::Relaxed) > 0,
+            "reader observed no stats during rewrites"
+        );
+        let distinct_wrong: Vec<_> = wrong_modes
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|m| format!("{m:04o}"))
+            .collect();
+        assert!(
+            wrong_modes.is_empty(),
+            "observed {} transient stat(s) with mode other than 0700 on launch.sh: {:?}",
+            wrong_modes.len(),
+            distinct_wrong
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    /// Card `20261124-b-258fad`: the non-command route still types its own
+    /// short `cd ... && unset ...` line and writes no launch script.
+    #[test]
+    fn non_command_route_still_types_its_auth_clear_line() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let runs = fake.called("pane", "run");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].argv[4],
+            format!(
+                "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN",
+                quote(&task.launch.cwd.to_string_lossy())
+            )
+        );
+        assert!(!task_dir(&task.launch).join("launch.sh").exists());
+        assert_eq!(fake.called("agent", "start").len(), 1);
+    }
+
+    #[test]
+    fn pane_run_checked_refuses_a_line_herdr_would_not_type() {
+        let long = "x".repeat(argv::PANE_RUN_LINE_LIMIT);
+        let error = pane_run_checked("w1:p1", &long).unwrap_err().to_string();
+        assert!(error.contains("1024 bytes"), "{error}");
+        assert!(!error.contains("retry"), "{error}");
+        assert!(pane_run_checked("w1:p1", "cd '/x' && unset A").is_ok());
+    }
+
+    #[test]
+    fn command_route_waits_for_detection_before_renaming() {
+        // Finding 2: Herdr has to notice a seat-command pane before
+        // `agent rename` can target it. A fake-herdr backend never
+        // classifies a pane on its own, so this fixture's `Fake` wrapper
+        // synthesizes the detection poll itself; `claude_detect_delay`
+        // makes the first poll miss, forcing a real retry.
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        fake.claude_detect_delay = 1;
+        let patient = Timing {
+            readiness: Duration::from_millis(200),
+            prompt: Duration::ZERO,
+            poll: Duration::from_millis(1),
+        };
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &patient).unwrap();
+        let split_index = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "pane" && c.argv[2] == "split")
+            .unwrap();
+        let rename_index = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "agent" && c.argv[2] == "rename")
+            .unwrap();
+        let list_calls_between = fake.calls[split_index..rename_index]
+            .iter()
+            .filter(|c| c.argv[1] == "agent" && c.argv[2] == "list")
+            .count();
+        assert_eq!(
+            list_calls_between, 2,
+            "must poll twice (miss, then detect) before renaming"
+        );
+        assert_eq!(fake.called("agent", "rename")[0].argv[3], task.pane);
+    }
+
+    /// Card `20261124-b-976ac1`: a command-routed pane Herdr never
+    /// detects is retried once in a fresh pane, and the brief is delivered
+    /// there. Both panes reach the routing log (`event=pane` via
+    /// `record_pane`).
+    #[test]
+    fn a_command_route_never_detected_first_pane_is_retried_once_and_the_dispatch_starts() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        // One intercepted miss exhausts `timing()`'s zero readiness budget;
+        // the retry's `wait_detected` then sees the fresh pane.
+        fake.claude_detect_delay = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(fake.called("agent", "rename").len(), 1);
+        assert_eq!(store.panes.len(), 2, "both attempts are in the routing log");
+        let (first, second) = (store.panes[0].1.clone(), store.panes[1].1.clone());
+        assert_ne!(first, second);
+        let closed: Vec<_> = fake
+            .called("pane", "close")
+            .iter()
+            .map(|c| c.argv[3].clone())
+            .collect();
+        assert_eq!(closed, [first]);
+        assert_eq!(task.pane, second);
+        assert_eq!(fake.called("agent", "rename")[0].argv[3], second);
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("retrying once in a fresh pane")));
+        assert!(evidence(&store, "never-started-first-pane").is_some());
+        assert!(evidence(&store, "failed-to-start").is_none());
+    }
+
+    /// Card `20261124-b-976ac1`: both command-routed panes go undetected.
+    /// That is retried once and then fails `never-started`, not `start-error`.
+    #[test]
+    fn a_command_route_never_detected_pane_is_retried_once_then_fails_never_started() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        fake.claude_detect_delay = usize::MAX;
+        let impatient = Timing {
+            readiness: Duration::from_millis(5),
+            prompt: Duration::ZERO,
+            poll: Duration::from_millis(1),
+        };
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &impatient).unwrap_err();
+        assert!(error.to_string().contains("never detected"), "{error}");
+        assert!(fake.called("agent", "rename").is_empty());
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(store.panes.len(), 2);
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "never-started");
+        let first = evidence(&store, "never-started-first-pane")
+            .expect("the closed first pane must leave its own evidence");
+        assert!(first.starts_with("reason: never-started\n"), "{first}");
+        let last = evidence(&store, "failed-to-start").expect("final evidence");
+        assert!(last.starts_with("reason: never-started\n"), "{last}");
+    }
+
+    /// Card `20261124-b-976ac1`: only a never-detected miss is retried on
+    /// the command route. A pane-run spawn failure is `start-error` on the
+    /// one pane it had.
+    #[test]
+    fn a_command_route_start_error_is_not_retried() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        fake.fail = Some("run");
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(fake.called("agent", "rename").is_empty());
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.panes.len(), 1);
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "start-error");
+        assert!(store
+            .warnings
+            .iter()
+            .all(|w| !w.contains("retrying once in a fresh pane")));
+    }
+
+    #[test]
+    fn quote_command_words_keeps_assignment_prefixes_unquoted_but_quotes_their_values() {
+        assert_eq!(
+            quote_command_words("CACHE=1 claude-interactive").unwrap(),
+            "CACHE='1' 'claude-interactive'"
+        );
+        assert_eq!(
+            quote_command_words("A=1 B=two claude-interactive").unwrap(),
+            "A='1' B='two' 'claude-interactive'"
+        );
+    }
+
+    #[test]
+    fn quote_command_words_preserves_quoted_spaces_and_embedded_single_quotes() {
+        assert_eq!(
+            quote_command_words(r#"WRAPPER='a b' tool --prompt 'two words'"#).unwrap(),
+            "WRAPPER='a b' 'tool' '--prompt' 'two words'"
+        );
+        assert_eq!(
+            quote_command_words(r#"wrapper 'it'"'"'s ready' "it's ready" it\'s"#).unwrap(),
+            r#"'wrapper' 'it'"'"'s ready' 'it'"'"'s ready' 'it'"'"'s'"#
+        );
+        assert_eq!(
+            quote_command_words(r#"A='one two' B="it's ready" wrapper C='three four'"#).unwrap(),
+            r#"A='one two' B='it'"'"'s ready' 'wrapper' 'C=three four'"#
+        );
+    }
+
+    #[test]
+    fn quote_command_words_keeps_plain_commands_byte_identical() {
+        assert_eq!(
+            quote_command_words(" \tA=1 B=two wrapper --prompt two words\n").unwrap(),
+            "A='1' B='two' 'wrapper' '--prompt' 'two' 'words'"
+        );
+        assert_eq!(
+            quote_command_words("A= _B2=x wrapper C=three").unwrap(),
+            "A='' _B2='x' 'wrapper' 'C=three'"
+        );
+        assert_eq!(quote_command_words(" \t\n").unwrap(), "");
+    }
+
+    #[test]
+    fn command_words_handles_empty_words_adjacent_quotes_and_shell_escapes() {
+        for (command, expected) in [
+            (
+                r#"wrapper '' "" pre'two words'post"#,
+                vec!["wrapper", "", "", "pretwo wordspost"],
+            ),
+            (
+                r#"wrapper two\ words 'a\b' "a\qb" "a\"b" "a\\b""#,
+                vec!["wrapper", "two words", "a\\b", "a\\qb", "a\"b", "a\\b"],
+            ),
+            (
+                r#"wrapper "\$value" "\`value\`""#,
+                vec!["wrapper", "$value", "`value`"],
+            ),
+            (
+                "wrapper one\\\ntwo \\\n \"three\\\nfour\"",
+                vec!["wrapper", "onetwo", "threefour"],
+            ),
+        ] {
+            assert_eq!(command_words(command).unwrap(), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn quote_command_words_round_trips_values_through_an_isolated_shell() {
+        let (sandbox, _store, fake) = fixture();
+        let command = quote_command_words(
+            r#"WRAPPER='a b' OTHER="it's ready" wrapper --prompt 'two words' '' "a\qb" "\$literal" '$(ignored)' '; ignored' '# literal'"#,
+        ).unwrap();
+        let script =
+            format!("wrapper() {{ printf '%s\\n' \"$WRAPPER\" \"$OTHER\" \"$@\"; }}; {command}");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("HERDR_BIN_PATH", &fake.script)
+            .env("HOME", &sandbox.0)
+            .env("HERDR_PLUGIN_CONFIG_DIR", sandbox.0.join("config"))
+            .env("HERDR_PLUGIN_STATE_DIR", sandbox.0.join("runtime"))
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "a b\nit's ready\n--prompt\ntwo words\n\na\\qb\n$literal\n$(ignored)\n; ignored\n# literal\n"
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn quote_command_words_rejects_unbalanced_quotes_and_trailing_escapes() {
+        for (command, reason) in [
+            ("wrapper 'two words", "unbalanced single quote"),
+            ("A=\"two words", "unbalanced double quote"),
+            ("wrapper two\\", "trailing escape"),
+        ] {
+            let error = quote_command_words(command).unwrap_err();
+            assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!("config error: invalid launch command: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_launch_command_is_rejected_before_brief_or_herdr_calls() {
+        for command in ["wrapper 'two words", "A=\"two words", "wrapper two\\"] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.launch.command = Some(command.into());
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("config error: invalid launch command:"),
+                "{error}"
+            );
+            assert!(fake.calls.is_empty());
+            assert!(!task_dir(&store.launch).exists());
+            assert!(store.dispatched.is_empty());
+            assert_eq!(store.locks.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn command_route_writes_shell_quoted_wrapper_arguments() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command =
+            Some(r#"WRAPPER='a b' tool --prompt 'two words' "it's ready""#.into());
+        store.launch.native_args = vec!["--native".into(), "three words".into()];
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert_eq!(
+            script,
+            format!(
+                "cd {} && unset MULTIVERSE_NEXUS_TOKEN && {}\n",
+                quote(&task.launch.cwd.to_string_lossy()),
+                r#"WRAPPER='a b' 'tool' '--prompt' 'two words' 'it'"'"'s ready' '--native' 'three words'"#
+            )
+        );
+        assert_eq!(fake.called("pane", "run").len(), 1);
+        assert!(fake.called("agent", "start").is_empty());
+    }
+
+    /// Card `20261207-b-942d0e`: the public helper the dispatch preview
+    /// prints is byte-for-byte the line the runner writes to `launch.sh`
+    /// for a quoted wrapper, and refuses malformed quoting with the same
+    /// error the runner's dispatch does.
+    #[test]
+    fn command_launch_line_is_the_launch_script_line_byte_for_byte() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let command = "WRAPPER='a b' tool --flag 'x y'";
+        store.launch.kind = "claude".into();
+        store.launch.command = Some(command.into());
+        store.launch.native_args = vec!["--native".into(), "three words".into()];
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        let line =
+            command_launch_line(&task.launch.cwd, command, &task.launch.native_args).unwrap();
+        assert_eq!(script, format!("{line}\n"));
+        assert!(
+            line.ends_with(" && WRAPPER='a b' 'tool' '--flag' 'x y' '--native' 'three words'"),
+            "{line}"
+        );
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.command = Some("wrapper 'two words".into());
+        let refused = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        let previewed =
+            command_launch_line(&store.launch.cwd, "wrapper 'two words", &[]).unwrap_err();
+        assert_eq!(
+            previewed.to_string(),
+            "config error: invalid launch command: unbalanced single quote"
+        );
+        assert!(
+            refused.to_string().starts_with(&previewed.to_string()),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn lane_env_launch_script_byte_equals_the_shared_launch_builder() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let path = store.launch.project_root.join("lane.env");
+        fs::write(&path, "CANARY=private-canary-456\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        store.lane_env_file = Some(path.clone());
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper --flag 'two words'".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let line = command_launch_line_with_env(
+            &task.launch.cwd,
+            task.launch.command.as_deref().unwrap(),
+            &task.launch.native_args,
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap(),
+            format!("{line}\n")
+        );
+        assert!(!line.contains("private-canary-456"));
+        assert!(line.contains(&format!(
+            " && unset MULTIVERSE_NEXUS_TOKEN && {{ if [ -r {path} ] && set -a && . {path}; then set +a;",
+            path = quote(&path.to_string_lossy())
+        )));
+    }
+
+    /// Card `20261218-b-ff0aed`: the store's snapshot is released exactly
+    /// once per start attempt — after the launch line naming it was written
+    /// and the agent started, and on a failed attempt too.
+    #[test]
+    fn lane_env_snapshot_is_released_once_after_start_and_on_failure() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let path = store.launch.project_root.join("snapshot.env");
+        store.lane_env_file = Some(path.clone());
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.lane_env_released, 1);
+        assert!(fs::read_to_string(task_dir(&task.launch).join("launch.sh"))
+            .unwrap()
+            .contains(&format!(". {};", quote(&path.to_string_lossy()))));
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.lane_env_file = Some(path);
+        store.admission_failed = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.lane_env_released, 1);
+    }
+
+    /// Card `20261207-b-942d0e`: the pane title names the program after a
+    /// quoted assignment, not a fragment of the assignment's value, and a
+    /// malformed command falls back to `kind`.
+    #[test]
+    fn pane_label_names_the_program_after_a_quoted_assignment() {
+        let (_sandbox, mut store, _fake) = fixture();
+        store.launch.kind = "claude".into();
+        for command in ["ENV='a b' tool", "A=1 B=\"x y\" tool --k=v", "tool"] {
+            store.launch.command = Some(command.into());
+            let label = pane_label(&store.launch);
+            assert!(label.contains(" · tool · "), "{command:?} -> {label}");
+        }
+        store.launch.command = Some("ENV='a b tool".into());
+        assert!(pane_label(&store.launch).contains(" · claude · "));
+    }
+
+    /// Card `20261207-b-942d0e`: proves `start_agent_in_pane` and
+    /// `command_launch_line` share one launch-line builder rather than
+    /// duplicating quoting logic that merely happens to agree.
+    // Revert-mutation: inline quote_command_words + native_args in start_agent_in_pane (or duplicate it in command_launch_line) and launch.sh misses the distinctive sentinel returned by command_launch_line.
+    #[test]
+    fn start_agent_in_pane_routes_launch_sh_through_command_launch_line() {
+        struct HookGuard(Option<CommandLaunchLineHook>);
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                COMMAND_LAUNCH_LINE_HOOK.set(self.0);
+            }
+        }
+        fn distinctive_line(
+            cd: &str,
+            command: &str,
+            native_args: &[String],
+        ) -> Result<String, RunnerError> {
+            Ok(format!(
+                "{cd} && SENTINEL_SINGLE_SOURCE {command} [{}]",
+                native_args.join("|")
+            ))
+        }
+
+        let _guard = HookGuard(
+            COMMAND_LAUNCH_LINE_HOOK.replace(Some(distinctive_line as CommandLaunchLineHook)),
+        );
+        let (_sandbox, mut store, mut fake) = fixture();
+        let command = "WRAPPER='a b' tool --flag 'x y'";
+        store.launch.kind = "claude".into();
+        store.launch.command = Some(command.into());
+        store.launch.native_args = vec!["--native".into(), "three words".into()];
+        fake.command_route = true;
+
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let expected =
+            command_launch_line(&task.launch.cwd, command, &task.launch.native_args).unwrap();
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert!(expected.contains("SENTINEL_SINGLE_SOURCE"), "{expected}");
+        assert_eq!(script, format!("{expected}\n"));
+    }
+
+    /// Card `20261207-b-942d0e`: a quoted program path containing spaces
+    /// renders as the unquoted path in the pane title, not a whitespace split.
+    // Revert-mutation: revert pane_label from command_words to split_whitespace and "'/opt/my tool/bin' --x" labels as "'/opt/my" instead of "/opt/my tool/bin".
+    #[test]
+    fn pane_label_unquotes_a_quoted_program_path() {
+        let (_sandbox, mut store, _fake) = fixture();
+        store.launch.kind = "claude".into();
+        for command in [
+            "'/opt/my tool/bin' --x",
+            "ENV='a b' '/opt/my tool/bin' --x",
+            "\"/opt/my tool/bin\" --x",
+        ] {
+            store.launch.command = Some(command.into());
+            let label = pane_label(&store.launch);
+            assert!(
+                label.contains(" · /opt/my tool/bin · "),
+                "{command:?} -> {label}"
+            );
+        }
+    }
+
+    /// Card `20261207-b-942d0e`: empty or whitespace-only commands (and
+    /// assignment-only commands with no program word) fall back to `kind`.
+    // Revert-mutation: drop the launch.kind fallback in pane_label (e.g. default to "") and empty/whitespace-only commands no longer label as "claude".
+    #[test]
+    fn pane_label_falls_back_to_kind_for_empty_or_whitespace_only_commands() {
+        let (_sandbox, mut store, _fake) = fixture();
+        store.launch.kind = "claude".into();
+        for command in ["", "   ", "\t\n  ", "ENV='a b'"] {
+            store.launch.command = Some(command.into());
+            let label = pane_label(&store.launch);
+            assert!(label.contains(" · claude · "), "{command:?} -> {label}");
+        }
+    }
+
+    #[test]
+    fn quote_command_words_neutralizes_shell_metacharacters_after_the_prefix() {
+        // A config value is "trusted", but every word after the leading
+        // `NAME=value` assignments is still quoted rather than spliced
+        // raw into the pane's shell string — an injected `;`, `$(...)`,
+        // or backtick becomes an inert literal argument, not executable
+        // shell syntax, once it is inside single quotes.
+        let script = quote_command_words("CACHE=1 wrapper; rm -rf /tmp/pwned").unwrap();
+        assert_eq!(script, "CACHE='1' 'wrapper;' 'rm' '-rf' '/tmp/pwned'");
+
+        let script = quote_command_words("$(touch /tmp/pwned)").unwrap();
+        assert_eq!(script, "'$(touch' '/tmp/pwned)'");
+    }
+
+    #[test]
+    fn quote_command_words_treats_a_non_identifier_equals_word_as_the_program() {
+        // "2=weird" cannot be a shell assignment (names cannot start with
+        // a digit), so it is quoted whole like any other word, and every
+        // following word is treated as past the prefix too.
+        assert_eq!(
+            quote_command_words("2=weird CACHE=1 wrapper").unwrap(),
+            "'2=weird' 'CACHE=1' 'wrapper'"
+        );
+    }
+
+    #[test]
+    fn re_dispatch_never_overwrites_a_brief_and_respects_reserved_names() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.taken.insert("example-builder".into());
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(task.launch.agent_name, "example-builder-2");
+        let brief = task_dir(&task.launch).join("brief.md");
+        fs::write(&brief, "first attempt").unwrap();
+        let before = fake.called("pane", "split").len();
+        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        assert_eq!(fs::read_to_string(brief).unwrap(), "first attempt");
+        assert_eq!(fake.called("pane", "split").len(), before);
+    }
+
+    #[test]
+    fn a_status_file_older_than_this_run_s_start_is_not_mistaken_for_this_run_s_result() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let status_path = task_dir(&task.launch).join("status");
+        let result_path = task_dir(&task.launch).join("result.md");
+        // The fake agent's own prompt handler already wrote a fresh "done" +
+        // result.md during dispatch (see fake-herdr's prompt handling); this
+        // simulates a stale pair left over from a previous occupant of the
+        // same task id by backdating the status file's mtime to before the
+        // run even started — same-id redispatch must not inherit it.
+        fs::write(&status_path, "done\n").unwrap();
+        fs::write(&result_path, "stale result from a previous run\n").unwrap();
+        let before_start = task.started_at - Duration::from_secs(10);
+        File::options()
+            .write(true)
+            .open(&status_path)
+            .unwrap()
+            .set_modified(before_start)
+            .unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (None, AgentState::Done),
+            "a status file older than this run's start is not this run's Done; Herdr's settled state is still kept"
+        );
+
+        // A status file written at or after the run's own start is this
+        // run's own result and must be honored.
+        File::options()
+            .write(true)
+            .open(&status_path)
+            .unwrap()
+            .set_modified(task.started_at)
+            .unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
+        );
+    }
+
+    #[test]
+    fn a_done_agent_without_status_or_nonempty_result_is_not_success() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        for status in ["running", "done"] {
+            fs::write(task_dir(&task.launch).join("status"), status).unwrap();
+            fs::write(task_dir(&task.launch).join("result.md"), " \n").unwrap();
+            assert_eq!(
+                wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+                (None, AgentState::Done),
+                "Python's --wait report keeps live.settled.state when the status/result pair is unusable"
+            );
+        }
+        fs::remove_file(task_dir(&task.launch).join("status")).unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (None, AgentState::Done),
+            "a settled turn with no status file must still return Herdr agent_status"
+        );
+        assert!(fake.called("pane", "close").is_empty());
+    }
+
+    #[test]
+    fn turn_gate_requires_movement_and_stable_blocked_samples() {
+        let mut gate = TurnGate::default();
+        assert!(!gate.observe(4, AgentState::Done, 4));
+        assert!(!gate.observe(4, AgentState::Working, 5));
+        assert!(!gate.observe(4, AgentState::Unknown, 6));
+        assert!(gate.observe(4, AgentState::Idle, 7));
+        assert!(gate.observe(4, AgentState::Done, 7));
+        assert!(!gate.observe(4, AgentState::Blocked, 8));
+        assert!(!gate.observe(4, AgentState::Blocked, 9));
+        assert!(gate.observe(4, AgentState::Blocked, 9));
+        assert!(!gate.observe(4, AgentState::Working, 10));
+        assert!(!gate.observe(4, AgentState::Blocked, 9));
+    }
+
+    #[test]
+    fn missing_wrapper_and_unsafe_ids_or_roles_refuse_before_pane_creation() {
+        for (field, value) in [
+            ("kind", "claude"),
+            ("task", "../escape"),
+            ("role", "fixer"),
+            ("auth", "TOKEN;exit"),
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            match field {
+                "kind" => store.launch.kind = value.into(),
+                "task" => store.launch.task_id = value.into(),
+                "role" => store.launch.role = value.into(),
+                "auth" => store.launch.clear_auth = vec![value.into()],
+                _ => unreachable!(),
+            }
+            assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+            assert!(fake.called("pane", "split").is_empty());
+        }
+    }
+
+    #[test]
+    fn admission_recheck_refuses_under_the_fleet_lock_before_any_pane_work() {
+        // Finding 5: concurrency/project/seat-cap admission is re-verified
+        // against *current* fleet state right after the fleet lock is
+        // taken, not trusted from plan time — before `prepare` (worktree
+        // creation, brief writing) ever runs.
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.admission_failed = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("admission"));
+        assert!(fake.called("pane", "split").is_empty());
+        assert!(!store.launch.cwd.exists(), "prepare must never have run");
+        assert!(store.dispatched.is_empty());
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.released, 1);
+    }
+
+    #[test]
+    fn halt_recheck_refuses_immediately_before_pane_creation() {
+        // Finding 5: the fleet could have been halted after planning
+        // finished; this is the last check before a pane actually exists,
+        // run after naming (so the dispatch is still on record) but before
+        // `pane split`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.halt_failed = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("halt"));
+        assert!(fake.called("pane", "split").is_empty());
+        assert_eq!(store.dispatched, ["example-builder"]);
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    #[test]
+    fn agent_start_retries_a_not_yet_ready_shell_then_succeeds() {
+        // Finding 9: `agent target pane ... is not an available shell` can
+        // race a shell that has not finished coming up; retry rather than
+        // fail the dispatch on the first miss.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.start_failures = 1;
+        store.shell_retry = Duration::from_millis(200);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "start").len(), 2);
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(task.launch.agent_name, "example-builder");
+    }
+
+    #[test]
+    fn failed_to_start_logging_failure_does_not_mask_the_dispatch_error() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("start");
+        store.failed_to_start_fails = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("injected failure"));
+        assert!(store.warnings.iter().any(|w| w.contains("failed-to-start")));
+    }
+
+    #[test]
+    fn agent_start_retry_exhausted_still_fails_the_dispatch() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.start_failures = usize::MAX;
+        store.shell_retry = Duration::from_millis(5);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("not an available shell"));
+        assert!(fake.called("agent", "start").len() >= 2);
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    // --- Card `20261114-b-1a0c6b`: two blank codex `failed-to-start`
+    // results both turned out to be `wait_ready`'s own timeout, but
+    // routing.log's `event=result state=failed-to-start` line named only a
+    // pane; the diagnostic text ("did not become readable and ready") was
+    // printed to the CLI that ran the dispatch and lost the moment it
+    // exited. `failed_to_start_reason` tags the record with a short reason
+    // instead, and a not-ready timeout specifically also leaves behind an
+    // evidence file so the next occurrence is diagnosable. ---
+
+    #[test]
+    fn not_ready_timeout_tags_the_reason_and_captures_evidence() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("did not become readable and ready"));
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].0, "example-builder");
+        assert_eq!(store.failed_to_start[0].2, "not-ready-timeout");
+        let evidence = fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-failed-to-start.txt", store.launch.task_id)),
+        )
+        .expect("not-ready timeout must leave an evidence file behind");
+        assert!(evidence.contains("agent list entry"));
+        assert!(evidence.contains("\"agent_status\": \"working\""));
+        assert!(evidence.contains("pane read (visible):"));
+        assert!(evidence.contains("pane read (recent):"));
+        assert!(evidence.contains("Ready >"));
+    }
+
+    // --- Security review part 2, finding 1 (card `20261116-b-57998b`): a
+    // pre-planted symlink at the evidence path, or at its parent directory,
+    // must not let a not-ready-timeout capture write through it to
+    // somewhere outside the project, and the evidence file itself must be
+    // `0600`. ---
+
+    #[test]
+    fn not_ready_timeout_evidence_does_not_follow_a_planted_symlink() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let outside = Sandbox::new();
+        let sentinel = outside.0.join("sentinel.txt");
+        fs::write(&sentinel, "untouched").unwrap();
+
+        let state = store.launch.project_root.join(".multiverse");
+        fs::create_dir(&state).unwrap();
+        let directory = state.join("evidence");
+        fs::create_dir(&directory).unwrap();
+        let evidence_path = directory.join(format!("{}-failed-to-start.txt", store.launch.task_id));
+        std::os::unix::fs::symlink(&sentinel, &evidence_path).unwrap();
+
+        fake.never_ready = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("did not become readable and ready"));
+
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "untouched",
+            "a planted symlink's target must not be written through"
+        );
+        assert!(
+            !fs::symlink_metadata(&evidence_path).unwrap().is_symlink(),
+            "the evidence write must replace the symlink, not follow it"
+        );
+        let mode = fs::symlink_metadata(&evidence_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "evidence file must be 0600");
+        let evidence = fs::read_to_string(&evidence_path).unwrap();
+        assert!(evidence.contains("agent list entry"));
+    }
+
+    #[test]
+    fn not_ready_timeout_refuses_a_symlinked_evidence_directory() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let outside = Sandbox::new();
+
+        let state = store.launch.project_root.join(".multiverse");
+        fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&outside.0, state.join("evidence")).unwrap();
+
+        fake.never_ready = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("did not become readable and ready"));
+
+        assert!(
+            fs::read_dir(&outside.0).unwrap().next().is_none(),
+            "nothing may be written through a symlinked evidence directory"
+        );
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("not a real directory")));
+    }
+
+    #[test]
+    fn needs_attention_and_start_error_get_their_own_reason_tags() {
+        // A non-trust needs-attention pane (an approval prompt) is still
+        // recorded `failed-to-start`; a trust dialog no longer is while it
+        // is up (card `20261122-b-1961a6`, pinned by its own tests below).
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some("Permission required: allow this tool call?");
+        assert!(matches!(
+            dispatch(&mut store, &mut fake, "w52:p1", &timing()),
+            Err(RunnerError::NeedsAttention { .. })
+        ));
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "needs-attention");
+        // Card `20261122-b-3acaeb`: every failed-to-start reason leaves its
+        // evidence file behind, not only a not-ready timeout.
+        let evidence = fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-failed-to-start.txt", store.launch.task_id)),
+        )
+        .expect("a needs-attention failed-to-start must leave an evidence file behind");
+        assert!(evidence.contains("pane read (visible):"), "{evidence}");
+        assert!(
+            evidence.starts_with("reason: needs-attention\n"),
+            "{evidence}"
+        );
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.start_failures = usize::MAX;
+        store.shell_retry = Duration::from_millis(5);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("not an available shell"));
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "start-error");
+    }
+
+    #[test]
+    fn a_start_error_failed_to_start_captures_evidence() {
+        // Card `20261122-b-3acaeb`: field bc945d recorded
+        // `reason=start-error` ~65 s after its pane opened and left no
+        // `<task>-failed-to-start.txt`, because capture ran only for a
+        // not-ready timeout.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.start_failures = usize::MAX;
+        store.shell_retry = Duration::from_millis(5);
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "start-error");
+        let evidence = fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-failed-to-start.txt", store.launch.task_id)),
+        )
+        .expect("a start-error failed-to-start must leave an evidence file behind");
+        assert!(evidence.contains("agent list entry:"), "{evidence}");
+        assert!(evidence.contains("pane read (visible):"), "{evidence}");
+        assert!(evidence.contains("pane read (recent):"), "{evidence}");
+    }
+
+    #[test]
+    fn blocked_startup_keeps_the_named_pane_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.trust = true;
+        fake.start_not_ready = true;
+        assert!(matches!(
+            dispatch(&mut store, &mut fake, "w52:p1", &timing()),
+            Err(RunnerError::NeedsAttention { .. })
+        ));
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.released, 1);
+    }
+
+    #[test]
+    fn stalled_prompt_is_retried_at_most_twice() {
+        for stalled in [1, 2] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            fake.stalled_prompts = stalled;
+            let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+            assert_eq!(result.is_ok(), stalled == 1);
+            assert_eq!(fake.called("agent", "prompt").len(), 2);
+            assert_eq!(store.released, usize::from(stalled == 2));
+        }
+    }
+
+    // --- Submission verification (card `20261106-b-19efc6`): a codex pane
+    // dispatched by the Python fleet binary sat idle ~70 minutes with the
+    // brief still sitting, unsubmitted, in its own input box — `agent
+    // prompt` had returned success and `state_change_seq` had already
+    // moved from the keystrokes alone. `deliver_prompt` must not accept
+    // that as landed; it must require the composer to actually clear, try
+    // one bare Enter if it does not, and fail the dispatch loudly rather
+    // than leave a silent idle lane. ---
+
+    #[test]
+    fn prompt_lands_without_a_stuck_paste_and_never_needs_enter() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(prompts.len(), 1, "no stuck paste, no Enter ever sent");
+        assert!(!prompts[0].argv[4].is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn a_stuck_paste_is_submitted_with_one_bare_enter() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the original paste, then exactly one Enter — never a second full retype"
+        );
+        assert!(
+            prompts[0].argv[4].contains("brief.md"),
+            "first send carries the real brief: {:?}",
+            prompts[0].argv[4]
+        );
+        assert_eq!(
+            fake.called("agent", "send-keys")[0].argv[4],
+            "Enter",
+            "the nudge must be a bare Enter, not the brief retyped"
+        );
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert_eq!(fake.called("agent", "send-keys").len(), 1);
+    }
+
+    #[test]
+    fn a_claude_dropped_enter_is_submitted_via_send_keys() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        fake.stuck_pastes = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        let keys = fake.called("agent", "send-keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            &keys[0].argv[3..],
+            [task.launch.agent_name.clone(), "Enter".into()]
+        );
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_enter_error_refuses_without_polling_or_retyping() {
+        for (returncode, stderr_error) in [(0, false), (0, true), (1, false)] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            fake.stuck_pastes = 1;
+            let envelope = json!({"error": {
+                "code": "send_keys_refused", "message": "injected Enter refusal"
+            }});
+            fake.enter_error = Some(CommandResult {
+                argv: Vec::new(),
+                returncode,
+                stdout: String::new(),
+                stderr: if stderr_error {
+                    envelope.to_string()
+                } else {
+                    String::new()
+                },
+                payload: if stderr_error { None } else { Some(envelope) },
+                protocol_error: None,
+            });
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+            assert!(error.to_string().contains("Enter retry"), "{error}");
+            assert!(
+                error.to_string().contains("injected Enter refusal"),
+                "{error}"
+            );
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert_eq!(fake.called("agent", "send-keys").len(), 1);
+            let retry = fake
+                .calls
+                .iter()
+                .position(|call| call.argv[2] == "send-keys")
+                .unwrap();
+            // Dispatch may read the pane to classify its failure, but must
+            // never resume confirm_submitted's agent-state polling.
+            assert!(!fake.calls[retry + 1..]
+                .iter()
+                .any(|call| call.argv[1] == "agent" && call.argv[2] == "get"));
+            assert!(store.started.is_empty());
+            assert_eq!(store.failed_to_start.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_paste_that_not_even_enter_submits_fails_the_dispatch_loudly() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = usize::MAX;
+        fake.enter_submits = false;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the original paste, then exactly one Enter — no silent idle lane, \
+             and no third attempt that would retype the brief into a composer \
+             that has already shown it will not submit"
+        );
+        let keys = fake.called("agent", "send-keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].argv[4], "Enter");
+        assert!(
+            error.to_string().contains("still shows the prompt"),
+            "{error}"
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    // --- Reviewer HOLD `20261106-reviewer-731eab`: a whole-pane
+    // `text.contains(&prompt)` reads a brief retained in scrollback after
+    // real submission as "still unsubmitted", so the one bare Enter above
+    // can land on whatever the agent's fresh prompt shows next — including
+    // editor ghost text. `deliver_prompt`/`confirm_submitted` must look
+    // only at the pane's own composer region (`prompt_still_in_composer`),
+    // never the whole pane. ---
+
+    #[test]
+    fn a_brief_retained_in_scrollback_never_draws_a_phantom_enter_into_ghost_text() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.leave_scrollback_ghost = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the brief landed and scrolled into history; its own composer \
+             now holds unrelated ghost text, which a whole-pane match would \
+             wrongly read as the brief still sitting there and answer with \
+             an Enter — composer-scoped evidence must not"
+        );
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn a_dialog_between_paste_and_enter_is_never_answered_with_enter() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.dialog_after_paste = Some("Do you trust the files in this folder?");
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            matches!(error, RunnerError::NeedsAttention { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the original paste only — a dialog opening before any landing \
+             confirmation must never be answered with a bare Enter"
+        );
+        assert!(store.started.is_empty());
+        // Card `20261122-b-1961a6`: still parked on that trust dialog, so
+        // not recorded `failed-to-start`.
+        assert!(store.failed_to_start.is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    // --- Second Critic HOLD `20261106-reviewer-f7aaf4`: a composer still
+    // holding the brief is not, on its own, licence for `deliver_prompt` to
+    // press its own bare Enter. A *fresh* `agent get` read, taken right
+    // before that key, must show the agent genuinely idle — a failed,
+    // unknown, or non-idle (`Working`/`Blocked`) read must refuse the Enter
+    // and fail the dispatch loudly instead. Separately, `confirm_submitted`
+    // must not let a polling budget whose every `agent get` failed pass as
+    // "not submitted" — that is zero evidence, not negative evidence. ---
+
+    #[test]
+    fn a_failed_fresh_read_before_the_key_refuses_the_enter() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = 1;
+        fake.second_get_override = Some(GetOverride::Fail);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the original paste only — a fresh read that failed right before \
+             the key must never be treated as licence to press Enter anyway"
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn a_working_agent_still_holding_the_brief_on_the_fresh_read_refuses_the_enter() {
+        // Card `20261122-b-4530a3`: the fresh read is taken only after the
+        // composer was seen still holding the brief, so Working there is
+        // not "landed late". With no budget left to wait for idle, the
+        // dispatch fails plainly instead of recording `started`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = 1;
+        fake.second_get_override = Some(GetOverride::Working);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("stayed Working"), "{error}");
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the original paste only — never a retype"
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn a_blocked_agent_on_the_fresh_read_before_the_key_refuses_the_enter() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = 1;
+        fake.second_get_override = Some(GetOverride::Blocked);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            matches!(error, RunnerError::NeedsAttention { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the composer still shows the brief, but the fresh read says the \
+             agent is Blocked on a dialog this text scan did not recognise — \
+             never press Enter into that"
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn a_polling_budget_with_zero_successful_reads_is_not_evidence_of_anything() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("get");
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "every `agent get` failed outright; `confirm_submitted` must \
+             refuse to treat that as 'not submitted, go on and consider \
+             Enter' — it must fail loudly instead, never reaching a bare \
+             Enter: {:?}",
+            fake.called("agent", "prompt")
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    // --- `deliver_prompt_to` extension (card `20261106-b-f174b0`): the same
+    // stuck-paste submission check above — composer-specific evidence only,
+    // one bare Enter gated on a fresh idle/done read, never a key into a
+    // dialog or ghost text — now lives in `deliver_prompt_to` itself, which
+    // `deliver_prompt` merely formats a prompt for. These regressions call
+    // `deliver_prompt_to` directly, against the pane an ordinary dispatch
+    // already landed into, the same way `commands::activity::nudge_one`
+    // (nudge) and `commands::start`'s `--reseed` re-point do: a second
+    // prompt sent to an already-running agent, not a first dispatch. ---
+
+    /// Land an ordinary first prompt via `dispatch`, then hand back the
+    /// agent/pane a nudge or reseed call site would already have found live,
+    /// plus `fake`'s own current `state_change_seq` as the baseline the next
+    /// `deliver_prompt_to` call should use — mirroring how a real caller
+    /// reads `LiveAgent::state_change_seq` from a fresh listing rather than
+    /// reusing the baseline `dispatch` itself used.
+    fn nudge_fixture() -> (Sandbox, Store, Fake, Dispatched, u64) {
+        let (sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let baseline = checked(
+            &mut fake,
+            argv::agent_get(&task.launch.agent_name),
+            COMMAND_TIMEOUT,
+        )
+        .ok()
+        .and_then(|result| {
+            result
+                .payload
+                .as_ref()
+                .and_then(|p| snapshot(&p["result"]["agent"], &task.launch.agent_name, &task.pane))
+        })
+        .expect("dispatch must leave a readable agent behind")
+        .1;
+        fake.calls.clear();
+        (sandbox, store, fake, task, baseline)
+    }
+
+    /// Long enough to clear `GHOST_ECHO_RISK_CHARS`, so the regressions
+    /// below that actually press the bare Enter exercise that path itself
+    /// rather than being short-circuited by the ghost-echo length gate —
+    /// which gets its own dedicated regression further down.
+    const LONG_NUDGE: &str = "please resume the dispatched task and write its result file";
+
+    fn claude_nudge_fixture() -> (Sandbox, Store, Fake, Dispatched, u64) {
+        let (sandbox, store, fake, mut task, baseline) = nudge_fixture();
+        task.launch.kind = "claude".into();
+        fake.edit(|state| {
+            let agent = state["agents"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|agent| agent["name"] == task.launch.agent_name)
+                .unwrap();
+            agent["agent"] = json!("claude");
+            state["text"][&task.pane] = json!("❯ ");
+        });
+        (sandbox, store, fake, task, baseline)
+    }
+
+    #[test]
+    fn unreadable_submission_new_placeholder_gets_one_enter_then_confirms_clear() {
+        for placeholder in ["❯ [Pasted text #1]", "❯ [Pasted text #1 +12 lines]"] {
+            let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+            fake.stuck_pastes = 1;
+            fake.stuck_composer_text = Some(placeholder);
+            deliver_prompt_to(
+                &mut fake,
+                &task.launch.agent_name,
+                &task.pane,
+                LONG_NUDGE,
+                "claude",
+                baseline,
+                &timing(),
+            )
+            .expect("the one Enter must clear the collapsed paste");
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert_eq!(fake.called("agent", "send-keys").len(), 1);
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_idle_without_a_marker_refuses_without_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("The prompt was typed but the input box is off screen");
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .expect_err("moved sequence without a readable composer is not submission");
+        assert!(
+            error.to_string().contains("prompt not submitted"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("input box could not be read"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn unreadable_submission_placeholder_that_stays_refuses_after_one_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("❯ [Pasted text #1 +12 lines]");
+        fake.enter_submits = false;
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .expect_err("a placeholder still present after Enter is not submitted");
+        assert!(
+            error.to_string().contains("prompt not submitted"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(fake.called("agent", "send-keys").len(), 1);
+    }
+
+    #[test]
+    fn unreadable_submission_preexisting_placeholder_refuses_without_enter() {
+        for before in [
+            "❯ [Pasted text #1]",
+            "❯ [Pasted text #1 +12 lines]",
+            "The input box is off screen",
+        ] {
+            let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+            fake.edit(|state| state["text"][&task.pane] = json!(before));
+            fake.stuck_pastes = 1;
+            fake.stuck_composer_text = Some("❯ [Pasted text #1 +12 lines]");
+            let error = deliver_prompt_to(
+                &mut fake,
+                &task.launch.agent_name,
+                &task.pane,
+                LONG_NUDGE,
+                "claude",
+                baseline,
+                &timing(),
+            )
+            .expect_err("a human's existing collapsed draft must never earn Enter");
+            assert!(
+                error.to_string().contains("prompt not submitted"),
+                "{error}"
+            );
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert!(fake.called("agent", "send-keys").is_empty());
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_short_prompt_keeps_no_marker_success() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("The input box is off screen");
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "continue",
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_lands_without_a_stuck_paste_and_never_needs_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "nudge text",
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "no stuck paste, no Enter ever sent"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_submits_a_stuck_paste_with_one_bare_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.stuck_pastes = 1;
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the original nudge, then exactly one Enter — never a second full retype"
+        );
+        assert_eq!(prompts[0].argv[4], LONG_NUDGE);
+        let keys = fake.called("agent", "send-keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].argv[4], "Enter");
+    }
+
+    #[test]
+    fn deliver_prompt_to_fails_loudly_when_not_even_enter_submits() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.stuck_pastes = usize::MAX;
+        fake.enter_submits = false;
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the original nudge, then exactly one Enter — no silent unconfirmed \
+             nudge, and no third attempt that would retype it into a composer \
+             that has already shown it will not submit"
+        );
+        assert!(
+            error.to_string().contains("still shows the prompt"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "send-keys").len(), 1);
+    }
+
+    #[test]
+    fn deliver_prompt_to_never_answers_a_dialog_opened_after_the_nudge_with_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.dialog_after_paste = Some("Do you trust the files in this folder?");
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "nudge text",
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, RunnerError::NeedsAttention { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the original nudge only — a dialog opening before any landing \
+             confirmation must never be answered with a bare Enter"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    // --- Card `20261122-b-1961a6`: grok's first-run folder-trust dialog
+    // ("Do you trust the contents of this directory? y/n") is
+    // needs-attention, never failed while it is up, and the brief is
+    // (re-)delivered once a later read shows it cleared. ---
+
+    const GROK_TRUST: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/grok-trust-directory.txt");
+
+    /// A readiness budget long enough for the trust-clear wait to take its
+    /// second read; every other budget stays zero, as in [`timing`].
+    fn trust_clear_timing() -> Timing {
+        Timing {
+            readiness: Duration::from_secs(5),
+            prompt: Duration::ZERO,
+            poll: Duration::ZERO,
+        }
+    }
+
+    /// Whether an `agent get` (a [`confirm_submitted`] poll) was issued
+    /// after the last `agent prompt` this fake saw.
+    fn confirmed_after_last_prompt(fake: &Fake) -> bool {
+        let last_prompt = fake
+            .calls
+            .iter()
+            .rposition(|c| c.argv[1] == "agent" && c.argv[2] == "prompt")
+            .expect("a prompt was sent");
+        fake.calls[last_prompt..]
+            .iter()
+            .any(|c| c.argv[1] == "agent" && c.argv[2] == "get")
+    }
+
+    fn grok_fixture() -> (Sandbox, Store, Fake) {
+        let (sandbox, mut store, fake) = fixture();
+        store.launch.kind = "grok".into();
+        (sandbox, store, fake)
+    }
+
+    #[test]
+    fn the_grok_trust_dialog_is_classified_as_a_trust_dialog() {
+        assert_eq!(attention_reason(GROK_TRUST), Some(TRUST_DIALOG));
+        assert_eq!(
+            dialog_or_menu_reason(GROK_TRUST, "grok").as_deref(),
+            Some("dialog (trust dialog)")
+        );
+        // The question line alone, without the reconstructed frame.
+        assert_eq!(
+            attention_reason("Do you trust the contents of this directory? y/n"),
+            Some(TRUST_DIALOG)
+        );
+    }
+
+    #[test]
+    fn a_grok_trust_dialog_at_startup_is_needs_attention_and_never_recorded_failed() {
+        let (_sandbox, mut store, mut fake) = grok_fixture();
+        fake.banner = Some(GROK_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert_eq!(
+            failed_to_start_reason(&error),
+            "needs-attention:trust-dialog"
+        );
+        assert!(
+            store.failed_to_start.is_empty(),
+            "a pane alive at a trust dialog must never be recorded failed-to-start: {:?}",
+            store.failed_to_start
+        );
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.released, 1);
+        let evidence = fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-failed-to-start.txt", store.launch.task_id)),
+        )
+        .expect("a trust-dialog pane must still leave its evidence file behind");
+        assert!(
+            evidence.starts_with("reason: needs-attention:trust-dialog\n"),
+            "{evidence}"
+        );
+        assert!(evidence.contains("Do you trust the contents of this directory?"));
+        let worktree = store.launch.cwd.display().to_string();
+        assert!(
+            store.warnings.iter().any(|w| {
+                w.contains("trust dialog")
+                    && w.contains("not recorded failed-to-start")
+                    && w.contains(&worktree)
+            }),
+            "trust-dialog warning must name the worktree {worktree:?}: {:?}",
+            store.warnings
+        );
+    }
+
+    #[test]
+    fn a_trust_dialog_gone_by_finalize_is_recorded_failed_as_before() {
+        // "While the pane is alive at that dialog": the dialog swallowed the
+        // brief and the (zero) wait budget ran out, but by the time
+        // `finalize_dispatch_attempt` reads the pane it has cleared — the
+        // brief was never delivered there, so the ordinary record applies.
+        let (_sandbox, mut store, mut fake) = grok_fixture();
+        fake.dialog_after_paste = Some(GROK_TRUST);
+        fake.trust_clears_after_reads = Some(1);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "needs-attention:trust-dialog");
+    }
+
+    #[test]
+    fn a_grok_trust_dialog_at_startup_delivers_the_brief_once_it_clears() {
+        let (_sandbox, mut store, mut fake) = grok_fixture();
+        fake.banner = Some(GROK_TRUST);
+        fake.trust_clears_after_reads = Some(1);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &trust_clear_timing()).unwrap();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the brief is delivered exactly once, after the dialog clears"
+        );
+        assert!(confirmed_after_last_prompt(&fake));
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn a_trust_dialog_that_swallows_the_brief_re_sends_it_once_after_it_clears() {
+        let (_sandbox, mut store, mut fake) = grok_fixture();
+        fake.dialog_after_paste = Some(GROK_TRUST);
+        fake.trust_clears_after_reads = Some(1);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &trust_clear_timing()).unwrap();
+        let prompts = fake.called("agent", "prompt");
+        assert_eq!(
+            prompts.len(),
+            2,
+            "the swallowed send plus exactly one re-send of the same brief"
+        );
+        assert_eq!(prompts[0].argv[4], prompts[1].argv[4]);
+        assert!(confirmed_after_last_prompt(&fake));
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_re_sends_at_most_once_when_the_trust_dialog_returns() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.dialog_after_paste = Some(GROK_TRUST);
+        fake.dialog_after_paste_repeats = 1;
+        // The second dialog would clear too: an unbounded re-send would
+        // then send a third time and land.
+        fake.trust_clears_after_reads = Some(1);
+        fake.trust_clear_repeats = 1;
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "grok",
+            baseline,
+            &trust_clear_timing(),
+        )
+        .unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert_eq!(fake.called("agent", "prompt").len(), 2);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_still_refuses_a_trust_dialog_already_up_before_sending() {
+        // A nudge/reseed caller skips a parked pane at once; only a send
+        // the dialog swallowed earns the wait-and-re-send.
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.edit(|state| state["text"][&task.pane] = json!(GROK_TRUST));
+        // Would clear on the second read — a waiting caller would then send.
+        fake.trust_clears_after_reads = Some(1);
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "grok",
+            baseline,
+            &trust_clear_timing(),
+        )
+        .unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert!(fake.called("agent", "prompt").is_empty());
+    }
+
+    #[test]
+    fn a_grok_dispatch_pre_trusts_the_project_root_and_lane_in_its_own_grok_home() {
+        let (sandbox, mut store, mut fake) = grok_fixture();
+        let grok_home = sandbox.0.join("grok-home");
+        store.launch.environment = vec![("GROK_HOME".into(), grok_home.to_string_lossy().into())];
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let rendered = fs::read_to_string(grok_home.join("trusted_folders.toml")).unwrap();
+        let doc: toml_edit::DocumentMut = rendered.parse().unwrap();
+        for path in [&store.launch.project_root, &store.launch.cwd] {
+            let key = fs::canonicalize(path)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                doc["folders"][key.as_str()]["trusted"].as_bool(),
+                Some(true),
+                "{key} not pre-trusted in {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_codex_dispatch_writes_no_grok_trust_store() {
+        let (sandbox, mut store, mut fake) = fixture();
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert!(!sandbox.0.join("config/trusted_folders.toml").exists());
+    }
+
+    // --- Card `20261204-b-5c4414`: wait for Antigravity's idle prompt
+    // before the first brief, verify delivery, retry once, and never
+    // answer a trust dialog. Codex/claude/grok argv is unchanged. ---
+
+    const AGY_IDLE: &str =
+        include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+
+    // Observed startup footer excerpt reported in card `20261204-b-693616`
+    // and this task's brief; unlike AGY_IDLE, it has no lone `>` line.
+    const AGY_STARTUP_FOOTER: &str = "  ? for shortcuts\n  Auto mode\n";
+
+    // Antigravity 1.5.24's single-line composer, without a shortcuts footer.
+    const AGY_INLINE_AUTO_MODE: &str = "Antigravity CLI\n\n  > Auto mode\n";
+
+    // Sanitized Antigravity 1.5.25 idle screen from card `20261205-b-bcbb27`.
+    const AGY_1_5_25_IDLE: &str = r"      ▄▀▀▄        Antigravity CLI 1.5.25
+     ▀▀▀▀▀▀       user@example.com (Plan)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
+   ▄▀▀    ▀▀▄     ~/Code/example
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini 4 Neon · high · AI Credits: 2000
+";
+
+    const AGY_TRUST: &str = "Do you trust the contents of this project?\n\n\
+         > Yes, I trust this folder\n  No, I don't trust this folder\n";
+
+    // Sanitized Antigravity 1.5.25 screen a few seconds after it accepted
+    // a brief (card `20261206-b-f80020`, task f420d2's pane capture): its
+    // generating footer contains `esc to cancel` alongside session telemetry
+    // and a live braille spinner above the composer.
+    const AGY_GENERATING: &str = "● Explored 1 file (brief.md) (ctrl+o to expand)
+
+  I've read the task brief and will now inspect the layout.
+
+● Ran (git status && ls -la) (ctrl+o to expand)
+⣾  Target scope strictly restricts modifications to documentation files... 4s
+─────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────
+esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000
+";
+
+    const AGY_MENU: &str = "? Select a mode\n\
+         > Auto mode\n  Review mode\n\n\
+         Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+
+    const AGY_MENU_ESC_ONLY: &str = "? Search commands\n\
+         > /model\n  /help\n\n\
+         Esc to cancel\n";
+
+    fn agy_fixture() -> (Sandbox, Store, Fake) {
+        let (sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "antigravity".into();
+        store.launch.environment = vec![(
+            "HOME".into(),
+            sandbox.0.join("home").to_string_lossy().into(),
+        )];
+        store.launch.cwd = store
+            .launch
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&store.launch.task_id);
+        store.launch.native_args =
+            argv::native_args("test-model", "antigravity", Some("high"), &store.launch.cwd);
+        fake.banner = Some(AGY_IDLE);
+        (sandbox, store, fake)
+    }
+
+    fn seed_agy_settings(sandbox: &Sandbox, folders: Value) -> (PathBuf, Vec<u8>) {
+        let path = sandbox.0.join("home/.gemini/antigravity-cli/settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "trustedWorkspaces": folders, "model": "preserve-me",
+            "permissions": {"deny": ["write_file(.env)"]}
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn an_agy_dispatch_pre_trusts_only_its_task_lane_in_the_launch_home() {
+        for kind in ["antigravity", "agy"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let root = fs::canonicalize(&store.launch.project_root).unwrap();
+            let (path, before) = seed_agy_settings(&sandbox, json!([root, "/existing/project"]));
+            dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            let after: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let mut expected: Value = serde_json::from_slice(&before).unwrap();
+            expected["trustedWorkspaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(fs::canonicalize(&store.launch.cwd).unwrap()));
+            assert_eq!(after, expected);
+            assert_eq!(fake.called("agent", "start").len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_untrusted_agy_project_keeps_its_settings_and_trust_dialog_behavior() {
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        let (path, before) = seed_agy_settings(&sandbox, json!(["/another/project"]));
+        fake.banner = Some(AGY_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(
+            failed_to_start_reason(&error),
+            "needs-attention:trust-dialog"
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_settings_error_warns_and_still_leaves_the_dialog_unanswered() {
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        let (path, _) = seed_agy_settings(&sandbox, json!([]));
+        fs::write(&path, b"{broken json").unwrap();
+        fake.banner = Some(AGY_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error));
+        assert_eq!(fs::read(path).unwrap(), b"{broken json");
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not pre-trust Antigravity")));
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn agy_pre_trust_skips_custom_commands_other_kinds_and_outside_paths() {
+        for variant in ["custom", "codex", "outside"] {
+            let (sandbox, mut store, _fake) = agy_fixture();
+            let root = fs::canonicalize(&store.launch.project_root).unwrap();
+            let (path, before) = seed_agy_settings(&sandbox, json!([root]));
+            match variant {
+                "custom" => store.launch.command = Some("wrapped-agy".into()),
+                "codex" => store.launch.kind = "codex".into(),
+                "outside" => store.launch.cwd = sandbox.0.join("outside"),
+                _ => unreachable!(),
+            }
+            fs::create_dir_all(&store.launch.cwd).unwrap();
+            let launch = store.launch.clone();
+            ensure_agy_trust(&mut store, &launch);
+            assert_eq!(fs::read(path).unwrap(), before);
+        }
+    }
+
+    fn start_native_args(fake: &Fake) -> Vec<String> {
+        let start = fake.called("agent", "start")[0];
+        let boundary = start.argv.iter().position(|s| s == "--").unwrap();
+        start.argv[boundary + 1..].to_vec()
+    }
+
+    #[test]
+    fn agy_idle_prompt_is_a_lone_gt_and_not_a_trust_option_line() {
+        assert!(agy_idle_prompt_visible(AGY_IDLE));
+        assert!(!agy_idle_prompt_visible("Starting Antigravity..."));
+        assert!(!agy_idle_prompt_visible(AGY_TRUST));
+        assert!(!agy_idle_prompt_visible("Ready >"));
+        assert_eq!(attention_reason(AGY_TRUST), Some(TRUST_DIALOG));
+    }
+
+    #[test]
+    fn agy_startup_footer_is_ready_without_a_lone_gt() {
+        assert!(agy_idle_prompt_visible(AGY_STARTUP_FOOTER));
+        assert!(agy_idle_prompt_visible(
+            "  ? for shortcuts\n  Auto mode (shift+tab to cycle)\n"
+        ));
+        assert!(!agy_idle_prompt_visible("? for shortcuts\n"));
+        assert!(!agy_idle_prompt_visible("Auto mode\n"));
+        assert!(!agy_idle_prompt_visible(
+            "? for shortcuts\nAuto models are available\n"
+        ));
+        assert!(!agy_idle_prompt_visible(
+            "The footer says ? for shortcuts and Auto mode.\n"
+        ));
+    }
+
+    #[test]
+    fn agy_1_5_25_idle_screen_is_ready() {
+        assert!(agy_idle_prompt_visible(AGY_1_5_25_IDLE));
+    }
+
+    #[test]
+    fn agy_inline_auto_mode_is_ready_without_shortcuts() {
+        assert!(agy_idle_prompt_visible(AGY_INLINE_AUTO_MODE));
+        for screen in [
+            "  > Auto mode (shift+tab to cycle)  \n",
+            "\t>\tAuto mode\n",
+            ">  Auto mode\t(shift+tab to cycle)\n",
+            "> Auto mode:\n",
+            "\t>\tAuto mode: edits & safe commands auto-approved\n",
+        ] {
+            assert!(agy_idle_prompt_visible(screen), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn agy_inline_auto_mode_rejects_prose_and_other_quoted_lines() {
+        for screen in [
+            "The composer says > Auto mode.\n",
+            "Auto mode appears after > in the composer.\n",
+            "> This quote mentions Auto mode\n",
+            "> > Auto mode\n",
+            "> Auto models are available\n",
+            "> Auto model\n",
+            "> Auto modes\n",
+            "> Auto modeish\n",
+            ">Auto mode\n",
+            ">Auto mode: edits & safe commands auto-approved\n",
+            "> Auto mode.\n",
+            "? for shortcuts\n> Auto modes: edits auto-approved\n",
+        ] {
+            assert!(!agy_idle_prompt_visible(screen), "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn agy_inline_auto_mode_does_not_bypass_trust_or_permission_dialogs() {
+        for (screen, expected_reason) in [
+            (
+                "Do you trust the contents of this project?\n\n\
+                 > Yes, I trust this folder\n  No, I don't trust this folder\n\n\
+                 > Auto mode\n",
+                TRUST_DIALOG,
+            ),
+            (
+                "Would you like to allow this command?\n\n\
+                 1. Yes\n  2. No\n\n> Auto mode\n",
+                "approval dialog or menu",
+            ),
+            (
+                "Do you trust the contents of this project?\n\n\
+                 > Yes, I trust this folder\n  No, I don't trust this folder\n\n\
+                 > Auto mode: edits & safe commands auto-approved\n",
+                TRUST_DIALOG,
+            ),
+            (
+                "Would you like to allow this command?\n\n\
+                 1. Yes\n  2. No\n\n> Auto mode: edits & safe commands auto-approved\n",
+                "approval dialog or menu",
+            ),
+        ] {
+            let (_sandbox, mut store, mut fake) = agy_fixture();
+            fake.banner = Some(screen);
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                matches!(&error, RunnerError::NeedsAttention { reason, .. } if reason == expected_reason),
+                "{error}"
+            );
+            assert!(fake.called("agent", "prompt").is_empty());
+            assert!(fake.called("agent", "send-keys").is_empty());
+            assert!(store.started.is_empty());
+        }
+    }
+
+    #[test]
+    fn agy_idle_screens_dispatch_delivers_and_retries_only_once() {
+        for screen in [AGY_STARTUP_FOOTER, AGY_INLINE_AUTO_MODE, AGY_1_5_25_IDLE] {
+            for dropped in [0, 1, usize::MAX] {
+                let (_sandbox, mut store, mut fake) = agy_fixture();
+                fake.banner = Some(screen);
+                fake.drop_prompts = dropped;
+                let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+                if dropped == usize::MAX {
+                    assert!(is_brief_not_delivered(&result.unwrap_err()));
+                    assert!(store.started.is_empty());
+                    assert_eq!(store.failed_to_start.len(), 1);
+                } else {
+                    let task = result.unwrap();
+                    assert_eq!(store.started, [task.launch.agent_name]);
+                    assert!(store.failed_to_start.is_empty());
+                }
+                let prompts = fake.called("agent", "prompt");
+                assert_eq!(prompts.len(), if dropped == 0 { 1 } else { 2 });
+                if prompts.len() == 2 {
+                    assert_eq!(prompts[0].argv, prompts[1].argv);
+                }
+                assert!(fake.called("agent", "send-keys").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn agy_startup_footer_does_not_bypass_a_trust_dialog() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.banner = Some(
+            "Do you trust the contents of this project?\n\n\
+             > Yes, I trust this folder\n  No, I don't trust this folder\n\n\
+             ? for shortcuts\nAuto mode\n",
+        );
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.started.is_empty());
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_brief_is_delivered_on_the_first_try() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+        let start = &fake.called("agent", "start")[0].argv;
+        assert_eq!(
+            start[start.iter().position(|s| s == "--kind").unwrap() + 1],
+            "agy"
+        );
+        assert_eq!(start_native_args(&fake), task.launch.native_args);
+    }
+
+    #[test]
+    fn an_agy_brief_is_delivered_on_the_retry() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.drop_prompts = 1;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            2,
+            "the dropped send plus exactly one retry"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_brief_that_never_lands_is_needs_attention_and_is_not_sent_a_third_time() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.drop_prompts = usize::MAX;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_brief_not_delivered(&error), "{error}");
+        assert_eq!(
+            failed_to_start_reason(&error),
+            "needs-attention:brief-not-delivered"
+        );
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            2,
+            "one retry, never a third send"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(
+            store.failed_to_start[0].2,
+            "needs-attention:brief-not-delivered"
+        );
+        let worktree = store.launch.cwd.display().to_string();
+        assert!(
+            store.warnings.iter().any(|w| {
+                w.contains("never accepted the brief")
+                    && w.contains("brief-not-delivered")
+                    && w.contains(&worktree)
+            }),
+            "brief-not-delivered warning must name the worktree {worktree:?}: {:?}",
+            store.warnings
+        );
+        let evidence = fs::read_to_string(
+            store
+                .launch
+                .project_root
+                .join(".multiverse/evidence")
+                .join(format!("{}-failed-to-start.txt", store.launch.task_id)),
+        )
+        .expect("brief-not-delivered must leave an evidence file behind");
+        assert!(
+            evidence.starts_with("reason: needs-attention:brief-not-delivered\n"),
+            "{evidence}"
+        );
+    }
+
+    #[test]
+    fn an_agy_trust_dialog_sends_no_keys_and_does_not_deliver() {
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        let root = fs::canonicalize(&store.launch.project_root).unwrap();
+        seed_agy_settings(&sandbox, json!([root]));
+        fake.banner = Some(AGY_TRUST);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(is_trust_dialog(&error), "{error}");
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert!(store.started.is_empty());
+        assert!(store.failed_to_start.is_empty());
+        let worktree = store.launch.cwd.display().to_string();
+        assert!(
+            store.warnings.iter().any(|w| {
+                w.contains("trust dialog")
+                    && w.contains("not recorded failed-to-start")
+                    && w.contains(&worktree)
+            }),
+            "trust-dialog warning must name the worktree {worktree:?}: {:?}",
+            store.warnings
+        );
+    }
+
+    // --- Card `20261206-b-f80020`: a `menu` read right after an
+    // Antigravity brief is re-checked before it becomes failed-to-start. ---
+
+    // --- Backlog `20261206-b-5d8b7b`: Antigravity's generating footer
+    // (`esc to cancel` with spinner/`Generating...` or session telemetry)
+    // is not a menu for Antigravity, while real Antigravity menus/dialogs
+    // and other vendors' `esc to cancel` menus remain menus. ---
+
+    #[test]
+    fn agy_generating_screen_has_no_attention_reason_for_antigravity() {
+        let narrow_generating = "Generating...\n\
+             ────────────────────────────────────────\n\
+             >\n\
+             ────────────────────────────────────────\n\
+             esc to cancel\n";
+        let narrow_spinner = "⠋ Thinking about the diff... 2s\n\
+             ────────────────────────────────────────\n\
+             >\n\
+             ────────────────────────────────────────\n\
+             esc to cancel\n";
+        let footer_only = "─────────────────────────────────────────────────────────────────────────────\n\
+             >\n\
+             ─────────────────────────────────────────────────────────────────────────────\n\
+             esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000\n";
+
+        for screen in [
+            AGY_GENERATING,
+            narrow_generating,
+            narrow_spinner,
+            footer_only,
+        ] {
+            for kind in ["antigravity", "agy"] {
+                assert_eq!(
+                    attention_reason_for(screen, kind),
+                    None,
+                    "generating agy screen must not classify as attention for kind={kind}: {screen:?}"
+                );
+                assert_eq!(
+                    dialog_or_menu_reason(screen, kind),
+                    None,
+                    "generating agy screen must not classify as dialog/menu for kind={kind}: {screen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_agy_menu_and_dialog_screens_still_classify_as_attention() {
+        let confirm_or_cancel_after_spinner = "⣾  Running command... 2s\n\
+             Run this shell command?\n\
+             > 1. Yes\n  2. No\n\
+             Press enter to confirm or esc to cancel\n";
+        let nav_hint_after_spinner = "⠋ Working... 1s\n\
+             ? Pick a file\n\
+             > a.rs\n  b.rs\n\
+             Esc to cancel · ↑/↓ to navigate\n";
+        let menu_above_generating_footer = "? Pick one\n\
+             > Option A\n  Option B\n\
+             Enter to select\n\
+             esc to cancel                                  auto · Gemini 4 Neon · high · AI Credits: 2000\n";
+
+        for screen in [
+            AGY_MENU,
+            AGY_MENU_ESC_ONLY,
+            confirm_or_cancel_after_spinner,
+            nav_hint_after_spinner,
+            menu_above_generating_footer,
+        ] {
+            for kind in ["antigravity", "agy"] {
+                assert_eq!(
+                    attention_reason_for(screen, kind),
+                    Some("menu"),
+                    "real agy menu must classify as menu for kind={kind}: {screen:?}"
+                );
+                assert_eq!(
+                    dialog_or_menu_reason(screen, kind).as_deref(),
+                    Some("menu"),
+                    "real agy menu must classify as menu for kind={kind}: {screen:?}"
+                );
+            }
+        }
+        for kind in ["antigravity", "agy"] {
+            assert_eq!(attention_reason_for(AGY_TRUST, kind), Some(TRUST_DIALOG));
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_esc_to_cancel_menus_are_unchanged() {
+        let claude_menu = "? Which approach?\n\
+             > Option A\n  Option B\n\
+             Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+        let codex_cancel_only = "Select an action\n\
+             › 1. Continue\n  2. Abort\n\
+             Press enter to confirm or esc to cancel\n";
+        let codex_fixture = include_str!(
+            "../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+        );
+
+        assert_eq!(attention_reason_for(claude_menu, "claude"), Some("menu"));
+        assert_eq!(
+            dialog_or_menu_reason(claude_menu, "claude").as_deref(),
+            Some("menu")
+        );
+        assert_eq!(
+            attention_reason_for(codex_cancel_only, "codex"),
+            Some("menu")
+        );
+        assert_eq!(
+            dialog_or_menu_reason(codex_cancel_only, "codex").as_deref(),
+            Some("menu")
+        );
+        assert_eq!(attention_reason_for(codex_fixture, "codex"), Some("menu"));
+        assert!(
+            dialog_or_menu_reason(codex_fixture, "codex").is_some(),
+            "codex loopback approval fixture must still classify as dialog/menu"
+        );
+        // Non-Antigravity kinds keep matching `esc to cancel` unconditionally,
+        // even on the Antigravity footer shape.
+        for kind in ["claude", "codex", "grok", ""] {
+            assert_eq!(
+                attention_reason_for(AGY_GENERATING, kind),
+                Some("menu"),
+                "non-agy kind={kind:?} must keep esc-to-cancel menu detection"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agy_menu_read_then_working_is_started_not_needs_attention() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_menu_after_prompt = Some(2);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1, "never re-sent");
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_menu_screen_showing_the_accepted_brief_is_started() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_menu_after_prompt = Some(usize::MAX);
+        fake.agy_menu_echoes_brief = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("agent", "prompt").len(), 1, "never re-sent");
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+    }
+
+    #[test]
+    fn an_agy_menu_that_persists_is_still_needs_attention() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_menu_after_prompt = Some(usize::MAX);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            matches!(&error, RunnerError::NeedsAttention { reason, .. } if reason == "menu"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1, "never re-sent");
+        assert!(fake.called("agent", "send-keys").is_empty());
+        let reads_after_prompt = fake
+            .calls
+            .iter()
+            .skip_while(|c| c.argv[1..3] != ["agent", "prompt"])
+            .filter(|c| c.argv[1..3] == ["pane", "read"])
+            .count();
+        assert!(
+            reads_after_prompt > AGY_ATTENTION_RECHECKS as usize,
+            "the menu must be re-read before it is believed: {reads_after_prompt} reads"
+        );
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "needs-attention");
+    }
+
+    #[test]
+    fn not_ready_timeout_saves_visible_pane_text_to_task_dir_before_close_for_every_vendor() {
+        // Card `20261204-b-693616`: on any failed-to-start (not-ready-timeout),
+        // the pane's visible text is written to `<task_dir>/failed-start-pane.txt`
+        // BEFORE `pane close`, for every vendor — including the Antigravity
+        // shared-checkout read-only (Seer) case where `wait_agy_interactive_ready`
+        // times out on an unrecognized startup screen.
+        let secret_banner = "Starting workspace...\nAuthorization: Bearer sk-1234567890abcdef1234567890abcdef\nstill loading\n";
+        for vendor in ["codex", "claude", "grok", "antigravity"] {
+            let (_sandbox, mut store, mut fake) = match vendor {
+                "grok" => grok_fixture(),
+                "antigravity" => {
+                    let (sandbox, mut store, fake) = agy_fixture();
+                    // Read-only Seer runs in the shared project checkout, not a lane worktree.
+                    store.launch.role = "seer".into();
+                    store.launch.cwd = store.launch.project_root.clone();
+                    (sandbox, store, fake)
+                }
+                _ => fixture(),
+            };
+            if vendor == "claude" {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("CACHE=1 test-wrapper".into());
+                store.launch.native_args =
+                    argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+                fake.command_route = true;
+            }
+            store.keep_on_failure = false;
+            fake.banner = Some(secret_banner);
+            if vendor != "antigravity" {
+                // Non-agy kinds time out in `wait_ready` when Herdr stays `working`.
+                fake.never_ready = true;
+            }
+            // For `antigravity`, leave Herdr `idle` so `wait_ready` passes and
+            // `wait_agy_interactive_ready` times out on the unrecognized screen.
+            let capture_path = task_dir(&store.launch).join(FAILED_START_PANE_FILE);
+            fake.observe_on_pane_close = Some(capture_path.clone());
+
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("did not become readable and ready"),
+                "{vendor}: {error}"
+            );
+            assert_eq!(store.failed_to_start.len(), 1, "{vendor}");
+            assert_eq!(store.failed_to_start[0].2, "not-ready-timeout", "{vendor}");
+            assert_eq!(fake.called("pane", "close").len(), 1, "{vendor}");
+            assert_eq!(
+                fake.panes(),
+                mv_herdr::shapes::Shape::Pane.records().len(),
+                "{vendor}: pane must be closed after capture"
+            );
+            assert_eq!(
+                fake.seen_at_pane_close.len(),
+                1,
+                "{vendor}: must observe capture file at pane close"
+            );
+            let seen_before_close = fake.seen_at_pane_close[0]
+                .as_deref()
+                .unwrap_or_else(|| panic!("{vendor}: failed-start-pane.txt missing before close"));
+            assert!(
+                seen_before_close.contains("Starting workspace..."),
+                "{vendor}: {seen_before_close}"
+            );
+            assert!(
+                seen_before_close.contains("still loading"),
+                "{vendor}: {seen_before_close}"
+            );
+            assert!(
+                !seen_before_close.contains("sk-1234567890abcdef1234567890abcdef"),
+                "{vendor}: secrets must be redacted before writing to disk"
+            );
+
+            let mode = fs::symlink_metadata(&capture_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{vendor}: failed-start-pane.txt must be 0600");
+            assert_eq!(
+                fs::read_to_string(&capture_path).unwrap(),
+                seen_before_close,
+                "{vendor}: on-disk capture must match what existed before close"
+            );
+        }
+    }
+
+    #[test]
+    fn not_ready_timeout_saves_failed_start_pane_before_breaker_closes_pane() {
+        // Even when a non-interactive exhaustion verdict trips the breaker and
+        // closes the pane unconditionally (`keep_on_failure == true`), the task
+        // dir capture must be written before `pane close`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        fake.banner = Some(CODEX_ROLLING);
+        let capture_path = task_dir(&store.launch).join(FAILED_START_PANE_FILE);
+        fake.observe_on_pane_close = Some(capture_path.clone());
+
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("did not become readable and ready"));
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        let seen = fake.seen_at_pane_close[0]
+            .as_deref()
+            .expect("failed-start-pane.txt must exist before breaker closes the pane");
+        assert!(
+            seen.contains("429") || seen.contains("Too Many Requests"),
+            "{seen}"
+        );
+    }
+
+    #[test]
+    fn failed_start_pane_does_not_follow_symlinks() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let outside = Sandbox::new();
+        let sentinel = outside.0.join("sentinel.txt");
+        fs::write(&sentinel, "untouched").unwrap();
+
+        let dir = task_dir(&store.launch);
+        fs::create_dir_all(&dir).unwrap();
+        let capture_path = dir.join(FAILED_START_PANE_FILE);
+        std::os::unix::fs::symlink(&sentinel, &capture_path).unwrap();
+
+        let launch = store.launch.clone();
+        write_failed_start_pane(&mut store, &launch, "pane output\n");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert!(!fs::symlink_metadata(&capture_path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&capture_path).unwrap(), "pane output\n");
+        let mode = fs::symlink_metadata(&capture_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // A symlinked task directory is refused with a warning and nothing written outside.
+        let (_sandbox2, mut store2, _fake2) = fixture();
+        let outside2 = Sandbox::new();
+        let tasks = store2.launch.cwd.join(".multiverse/tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        std::os::unix::fs::symlink(&outside2.0, tasks.join(&store2.launch.task_id)).unwrap();
+        let launch2 = store2.launch.clone();
+        write_failed_start_pane(&mut store2, &launch2, "pane output\n");
+        assert!(fs::read_dir(&outside2.0).unwrap().next().is_none());
+        assert!(store2
+            .warnings
+            .iter()
+            .any(|w| w.contains("not a real directory")));
+        let _ = &mut fake;
+    }
+
+    #[test]
+    fn an_agy_shared_checkout_seer_dispatch_passes_readiness_without_modifying_settings() {
+        // Shared-checkout read-only role (Seer) on Antigravity: the readiness
+        // probe has no lane-worktree-only marker and passes against `AGY_IDLE`,
+        // while `ensure_agy_trust` obeys the own-lane-only pre-trust rule and
+        // leaves `settings.json` untouched.
+        let (sandbox, mut store, mut fake) = agy_fixture();
+        store.launch.role = "seer".into();
+        store.launch.cwd = store.launch.project_root.clone();
+        let root = fs::canonicalize(&store.launch.project_root).unwrap();
+        let (path, before) = seed_agy_settings(&sandbox, json!([root]));
+
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, [task.launch.agent_name]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn an_agy_dispatch_waits_for_the_idle_prompt_before_the_first_brief() {
+        let (_sandbox, mut store, mut fake) = agy_fixture();
+        fake.agy_ready_after_reads = Some(1);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &trust_clear_timing()).unwrap();
+        let prompt_at = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "agent" && c.argv[2] == "prompt")
+            .expect("the brief is delivered once the idle prompt appears");
+        let reads_before = fake.calls[..prompt_at]
+            .iter()
+            .filter(|c| c.argv[1] == "pane" && c.argv[2] == "read")
+            .count();
+        assert!(
+            reads_before >= 2,
+            "must poll past the starting-up screen before sending: {reads_before} reads"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+        assert_eq!(store.started, [task.launch.agent_name]);
+    }
+
+    #[test]
+    fn codex_claude_and_grok_dispatch_argv_logs_are_unchanged() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let start = &fake.called("agent", "start")[0].argv;
+        assert_eq!(
+            start[start.iter().position(|s| s == "--kind").unwrap() + 1],
+            "codex"
+        );
+        assert_eq!(start_native_args(&fake), task.launch.native_args);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert!(fake.called("agent", "start").is_empty());
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert!(
+            script.contains("CACHE='1' 'test-wrapper' '--model' 'test-model' '--effort' 'high'")
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+
+        let (_sandbox, mut store, mut fake) = grok_fixture();
+        store.launch.native_args =
+            argv::native_args("test-model", "grok", Some("low"), &store.launch.cwd);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let start = &fake.called("agent", "start")[0].argv;
+        assert_eq!(
+            start[start.iter().position(|s| s == "--kind").unwrap() + 1],
+            "grok"
+        );
+        assert_eq!(start_native_args(&fake), task.launch.native_args);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_never_draws_a_phantom_enter_into_scrollback_ghost_text() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.leave_scrollback_ghost = true;
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "nudge text",
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the nudge landed and scrolled into history; composer-scoped \
+             evidence must not mistake its own fresh ghost text for the \
+             nudge still sitting unsubmitted"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_never_presses_enter_into_a_ghost_echo_of_a_completed_short_nudge() {
+        // Card `20261106-b-e08cef`: unlike the scrollback-ghost regression
+        // above, the fresh composer here echoes back the *same* short text
+        // that was just run to completion — so `prompt_still_in_composer`
+        // is (correctly, on text alone) fooled into reading it as still
+        // unsubmitted. Only the length gate can save this one.
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.leave_scrollback_ghost_echo = true;
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "nudge text",
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the nudge already ran to completion; a ghost suggestion that \
+             happens to repeat it verbatim must never draw a second, \
+             phantom Enter"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_refuses_the_enter_on_a_failed_fresh_read() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.second_get_override = Some(GetOverride::Fail);
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "a fresh read that failed right before the key must never be \
+             treated as licence to press Enter anyway"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_does_not_treat_a_working_fresh_read_as_landed() {
+        // Card `20261122-b-4530a3`: the composer still shows the nudge, so a
+        // Working fresh read is not proof it reached the agent's own turn.
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.second_get_override = Some(GetOverride::Working);
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stayed Working"), "{error}");
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_refuses_the_enter_on_a_blocked_fresh_read() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.stuck_pastes = 1;
+        fake.second_get_override = Some(GetOverride::Blocked);
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, RunnerError::NeedsAttention { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "the composer still shows the nudge, but the fresh read says the \
+             agent is Blocked on a dialog this text scan did not recognise — \
+             never press Enter into that"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_refuses_when_no_agent_get_ever_succeeds() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.fail = Some("get");
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "nudge text",
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "every `agent get` failed outright; this must fail loudly \
+             instead of reaching a bare Enter"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    #[test]
+    fn deliver_prompt_to_refuses_a_vendor_dialog_that_opens_after_the_nudge() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.dialog_after_paste = Some(CODEX_MODEL_SWITCH_FOR_NUDGE);
+        let error = deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            "nudge text",
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap_err();
+        match error {
+            RunnerError::NeedsAttention { reason, .. } => {
+                assert_eq!(reason, "dialog (codex_model_switch_offer)");
+            }
+            other => panic!("{other}"),
+        }
+        assert_eq!(
+            fake.called("agent", "prompt").len(),
+            1,
+            "a vendor-specific (billing/model-switch) dialog that opens after \
+             the nudge must be recognised and refused the same way the \
+             generic trust/approval scan already is, not mistaken for an \
+             ordinary stuck composer"
+        );
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    const CODEX_MODEL_SWITCH_FOR_NUDGE: &str =
+        include_str!("../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt");
+
+    // --- Vendor exhaustion/dialog wiring (card `20261103-b-566e90`'s
+    // runner half): `limits::classify`/`blocking_prompt::classify_prompt`
+    // reused from the readiness/first-prompt path
+    // (`refuse_if_parked_on_dialog`) and the dispatch-failure path (the
+    // `trip_breaker` call in `dispatch`'s own `if let Err(error) = &attempt`
+    // block), against the same captured fixtures `health.rs` and
+    // `blocking_prompt.rs`/`limits.rs` already pin. One fixture per vendor. ---
+
+    const CODEX_EXHAUSTED: &str =
+        include_str!("../../../tests/fixtures/rate-limit/codex-out-of-credits.txt");
+    const CODEX_ROLLING: &str =
+        include_str!("../../../tests/fixtures/rate-limit/codex-rolling-429.txt");
+    const CODEX_MODEL_SWITCH: &str =
+        include_str!("../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt");
+    const CLAUDE_ROLLING: &str =
+        include_str!("../../../tests/fixtures/rate-limit/claude-rolling-429.txt");
+    const GROK_EXHAUSTED: &str =
+        include_str!("../../../tests/fixtures/rate-limit/grok-weekly-limit-reached.txt");
+
+    #[test]
+    fn codex_model_switch_offer_refuses_the_first_prompt_without_tripping() {
+        // A model-switch offer is `PromptAudience::DoNotAnswer`, not a
+        // `limits::classify` exhaustion verdict (Python's own
+        // `_classify_and_record_limit` never recognises it either) — it
+        // blocks the blind prompt but never trips a breaker.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(CODEX_MODEL_SWITCH);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        match error {
+            RunnerError::NeedsAttention {
+                agent,
+                pane,
+                reason,
+            } => {
+                assert_eq!(agent, "example-builder");
+                assert_ne!(pane, "w52:p1");
+                assert_eq!(reason, "dialog (codex_model_switch_offer)");
+            }
+            other => panic!("{other}"),
+        }
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(store.trips.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    #[test]
+    fn codex_out_of_credits_dialog_trips_the_breaker_and_leaves_the_pane_open() {
+        // An *interactive* billing dialog: trip (so the next chain walk
+        // skips this pool), but never type into it or close it — a human
+        // still has to answer "Request increase?".
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(CODEX_EXHAUSTED);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        match error {
+            RunnerError::NeedsAttention { reason, .. } => {
+                assert_eq!(reason, "dialog (codex_usage_limit_reached)");
+            }
+            other => panic!("{other}"),
+        }
+        assert_eq!(
+            store.trips,
+            vec![(
+                "example-builder".to_string(),
+                "codex_usage_limit_reached".to_string(),
+                true
+            )]
+        );
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    #[test]
+    fn grok_weekly_limit_dialog_trips_the_breaker_and_leaves_the_pane_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "grok".into();
+        fake.banner = Some(GROK_EXHAUSTED);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        match error {
+            RunnerError::NeedsAttention { reason, .. } => {
+                assert_eq!(reason, "dialog (grok_weekly_limit_reached)");
+            }
+            other => panic!("{other}"),
+        }
+        assert_eq!(
+            store.trips,
+            vec![(
+                "example-builder".to_string(),
+                "grok_weekly_limit_reached".to_string(),
+                true
+            )]
+        );
+        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    #[test]
+    fn codex_rolling_429_banner_trips_the_breaker_and_closes_the_dead_pane() {
+        // A plain, non-interactive 429 banner never blocks the first prompt
+        // (`classify_prompt` has no shape for it — `codex_dialog_re` never
+        // matches, same as Python's `_wait_for_prompt_pane`), so the prompt
+        // is attempted and this test forces its own, unrelated failure
+        // (stalled prompts) to reach the dispatch-failure classification —
+        // which then trips on the banner that was visible the whole time and
+        // tears the dead pane down, exactly like a `done` dispatch's pane
+        // (card `20260911-fixer-d23119`), unconditionally of
+        // `keep_pane_on_failure`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(CODEX_ROLLING);
+        fake.stalled_prompts = 2;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Refused(_)));
+        assert_eq!(
+            store.trips,
+            vec![(
+                "example-builder".to_string(),
+                "codex_retry_limit_exceeded".to_string(),
+                false
+            )]
+        );
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    #[test]
+    fn claude_rolling_429_banner_trips_the_breaker_and_closes_the_dead_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("CACHE=1 test-wrapper".into());
+        store.launch.native_args =
+            argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
+        fake.command_route = true;
+        fake.banner = Some(CLAUDE_ROLLING);
+        fake.stalled_prompts = 2;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Refused(_)));
+        assert_eq!(
+            store.trips,
+            vec![(
+                "example-builder".to_string(),
+                "claude_rate_limit_error".to_string(),
+                false
+            )]
+        );
+        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    #[test]
+    fn trip_breaker_failure_is_only_a_warning_and_never_masks_the_dispatch_error() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(CODEX_ROLLING);
+        fake.stalled_prompts = 2;
+        store.trip_fails = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains("injected stalled prompt"));
+        assert!(store.warnings.iter().any(|w| w.contains("breaker")));
+        assert_eq!(store.trips.len(), 1);
+        // The trip call failed, but the pane close that follows a
+        // non-interactive verdict does not depend on it succeeding.
+        assert_eq!(fake.called("pane", "close").len(), 1);
+    }
+
+    /// `placement` returns the `Placement` enum (card `20261108-b-35a7f8`)
+    /// rather than a bare tuple. `top` and `bottom` are equal in area and
+    /// height, and the tie resolves to the lower pane, same as the old
+    /// bottom-of-column pick. Card `20261212-b-051b18` widened the search
+    /// to every worker pane, so `far` (the largest worker pane) takes the
+    /// next pane once it exists.
+    #[test]
+    fn split_placement_stacks_in_the_largest_worker_pane() {
+        let rectangle = |pane: &str, x, y, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width: 100.0,
+            height,
+        };
+        let column = [
+            rectangle("caller", 0.0, 0.0, 100.0),
+            rectangle("top", 100.0, 0.0, 50.0),
+            rectangle("bottom", 100.0, 50.0, 50.0),
+        ];
+        assert_eq!(
+            placement("caller", &column),
+            Placement::Split(Some("bottom".into()), "down")
+        );
+        let layout = [
+            rectangle("caller", 0.0, 0.0, 100.0),
+            rectangle("top", 100.0, 0.0, 50.0),
+            rectangle("bottom", 100.0, 50.0, 50.0),
+            rectangle("far", 200.0, 0.0, 100.0),
+        ];
+        assert_eq!(
+            placement("caller", &layout),
+            Placement::Split(Some("far".into()), "down")
+        );
+        assert_eq!(
+            placement("far", &layout),
+            Placement::Split(Some("far".into()), "right")
+        );
+        // Origin pane missing from the layout: `None` means "split
+        // `--current`" (the fallback matching Python's own `_where_to_split`
+        // `mine not in rects` case), not an explicit (wrong) pane id.
+        assert_eq!(
+            placement("missing", &layout),
+            Placement::Split(None, "right")
+        );
+    }
+
+    /// Card `20261108-b-35a7f8`, done-when (1): a right column of a
+    /// 40-row and a 4-row pane must split the 40-row one, not the 4-row
+    /// pane a most-recently-created pick would choose — and the computed
+    /// 50/50 ratio a plain split applies keeps both resulting halves at or
+    /// above `MIN_PANE_ROWS` (40.0 / 2.0 == 20.0 >= 12.0).
+    #[test]
+    fn split_placement_splits_the_tallest_pane_in_the_column_not_the_smallest() {
+        let rectangle = |pane: &str, x, y, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width: 100.0,
+            height,
+        };
+        let layout = [
+            rectangle("caller", 0.0, 0.0, 44.0),
+            rectangle("short", 100.0, 0.0, 4.0),
+            rectangle("tall", 100.0, 4.0, 40.0),
+        ];
+        assert_eq!(
+            placement("caller", &layout),
+            Placement::Split(Some("tall".into()), "down")
+        );
+        let tallest = layout.iter().find(|r| r.pane == "tall").unwrap();
+        assert!(
+            tallest.height / 2.0 >= MIN_PANE_ROWS,
+            "the computed ratio must keep both halves usable: {}",
+            tallest.height
+        );
+    }
+
+    /// Card `20261212-b-f5b6ea` (replacing card `20261108-b-35a7f8`'s
+    /// new-tab fallback): when every worker pane is too short to halve
+    /// without a side dropping below `MIN_PANE_ROWS` (12 and 10 rows here;
+    /// both < 2.0 * 12.0), placement splits a pane by width — never a new
+    /// tab. Among equally wide panes the larger area wins (card
+    /// `20261212-b-051b18`), and among equal areas the lowest one.
+    #[test]
+    fn split_placement_splits_right_when_no_pane_can_be_split_within_the_minimum() {
+        let rectangle = |pane: &str, x, y, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width: 100.0,
+            height,
+        };
+        let uneven = [
+            rectangle("caller", 0.0, 0.0, 22.0),
+            rectangle("a", 100.0, 0.0, 12.0),
+            rectangle("b", 100.0, 12.0, 10.0),
+        ];
+        assert_eq!(
+            placement("caller", &uneven),
+            Placement::Split(Some("a".into()), "right")
+        );
+        let even = [
+            rectangle("caller", 0.0, 0.0, 20.0),
+            rectangle("a", 100.0, 0.0, 10.0),
+            rectangle("b", 100.0, 10.0, 10.0),
+        ];
+        assert_eq!(
+            placement("caller", &even),
+            Placement::Split(Some("b".into()), "right")
+        );
+    }
+
+    /// Card `20261212-b-051b18` (replacing card `20261212-b-f5b6ea`'s
+    /// rightmost-column-first walk): the down split goes to the largest
+    /// worker pane in any column — `near`, though `r1` sits in the
+    /// rightmost column and has room too — and once no pane can be halved
+    /// above `MIN_PANE_ROWS`, the widest pane splits right, here the
+    /// rightmost and then lowest of six equal panes.
+    #[test]
+    fn split_placement_splits_the_largest_worker_pane_down_in_any_column() {
+        let rectangle = |pane: &str, x, y, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width: 50.0,
+            height,
+        };
+        let roomy = [
+            rectangle("caller", 0.0, 0.0, 48.0),
+            rectangle("near", 50.0, 0.0, 48.0),
+            rectangle("r1", 100.0, 0.0, 30.0),
+            rectangle("r2", 100.0, 30.0, 18.0),
+        ];
+        assert_eq!(
+            placement("caller", &roomy),
+            Placement::Split(Some("near".into()), "down")
+        );
+        let rightmost_full = [
+            rectangle("caller", 0.0, 0.0, 48.0),
+            rectangle("near", 50.0, 0.0, 48.0),
+            rectangle("r1", 100.0, 0.0, 16.0),
+            rectangle("r2", 100.0, 16.0, 16.0),
+            rectangle("r3", 100.0, 32.0, 16.0),
+        ];
+        assert_eq!(
+            placement("caller", &rightmost_full),
+            Placement::Split(Some("near".into()), "down")
+        );
+        let both_full = [
+            rectangle("caller", 0.0, 0.0, 48.0),
+            rectangle("n1", 50.0, 0.0, 16.0),
+            rectangle("n2", 50.0, 16.0, 16.0),
+            rectangle("n3", 50.0, 32.0, 16.0),
+            rectangle("r1", 100.0, 0.0, 16.0),
+            rectangle("r2", 100.0, 16.0, 16.0),
+            rectangle("r3", 100.0, 32.0, 16.0),
+        ];
+        assert_eq!(
+            placement("caller", &both_full),
+            Placement::Split(Some("r3".into()), "right")
+        );
+    }
+
+    /// Card `20261212-b-051b18`: after several overflows, one row is
+    /// already split right twice (`m1`, `m2`, `m3` at 90, 45 and 45
+    /// columns) while the rows above and below it keep their full 180.
+    /// The next right split goes to a full-width pane in another row —
+    /// the lower of the two — never back into the crowded row, though
+    /// `m3` is the rightmost pane in the tab and the old
+    /// rightmost-column walk picked it.
+    #[test]
+    fn split_placement_sends_a_right_split_to_a_full_width_row_not_the_crowded_one() {
+        let rectangle = |pane: &str, x, y, width| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width,
+            height: 16.0,
+        };
+        let layout = [
+            Rectangle {
+                pane: "caller".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 60.0,
+                height: 48.0,
+            },
+            rectangle("top", 60.0, 0.0, 180.0),
+            rectangle("m1", 60.0, 16.0, 90.0),
+            rectangle("m2", 150.0, 16.0, 45.0),
+            rectangle("m3", 195.0, 16.0, 45.0),
+            rectangle("bottom", 60.0, 32.0, 180.0),
+        ];
+        assert_eq!(
+            placement("caller", &layout),
+            Placement::Split(Some("bottom".into()), "right")
+        );
+        let crowding = crowding_warning(&placement("caller", &layout), &layout);
+        assert_eq!(crowding, None, "90-column halves are not crowded");
+    }
+
+    /// Card `20261212-b-051b18`: a down split wins while any worker pane is
+    /// at least `2.0 * MIN_PANE_ROWS` (24) rows tall — even a narrow pane
+    /// under half the area of a wide, short one — and a pane one row
+    /// shorter than that leaves the wide pane to split right.
+    #[test]
+    fn split_placement_prefers_a_down_split_while_any_pane_is_24_rows_tall() {
+        let rectangle = |pane: &str, x, y, width, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let tall = [
+            rectangle("caller", 0.0, 0.0, 40.0, 40.0),
+            rectangle("wide", 40.0, 0.0, 200.0, 16.0),
+            rectangle("narrow", 40.0, 16.0, 50.0, 24.0),
+        ];
+        assert_eq!(
+            placement("caller", &tall),
+            Placement::Split(Some("narrow".into()), "down")
+        );
+        let short = [
+            rectangle("caller", 0.0, 0.0, 40.0, 39.0),
+            rectangle("wide", 40.0, 0.0, 200.0, 16.0),
+            rectangle("narrow", 40.0, 16.0, 50.0, 23.0),
+        ];
+        assert_eq!(
+            placement("caller", &short),
+            Placement::Split(Some("wide".into()), "right")
+        );
+    }
+
+    /// Every ordering of `panes`, for the listing-order checks below.
+    fn orderings(panes: &[Rectangle]) -> Vec<Vec<Rectangle>> {
+        if panes.len() <= 1 {
+            return vec![panes.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..panes.len() {
+            let mut rest = panes.to_vec();
+            let first = rest.remove(i);
+            for mut tail in orderings(&rest) {
+                tail.insert(0, first.clone());
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    /// Card `20261212-b-051b18`: each tie-break step picks the same pane
+    /// in every one of the layout's listing orders. Down splits: equal
+    /// areas go to the tallest, then equal heights to the rightmost, then
+    /// equal columns to the lowest. Right splits: equal widths go to the
+    /// largest area, then the rightmost, then the lowest.
+    #[test]
+    fn split_placement_tie_breaks_ignore_the_layout_listing_order() {
+        let rectangle = |pane: &str, x, y, width, height| Rectangle {
+            pane: pane.into(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let cases = [
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 48.0),
+                    rectangle("tallest", 50.0, 0.0, 50.0, 48.0),
+                    rectangle("upper", 100.0, 0.0, 100.0, 24.0),
+                    rectangle("lower", 100.0, 24.0, 100.0, 24.0),
+                ],
+                Placement::Split(Some("tallest".into()), "down"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 48.0),
+                    rectangle("left", 50.0, 0.0, 50.0, 48.0),
+                    rectangle("right", 100.0, 0.0, 50.0, 48.0),
+                    rectangle("short", 150.0, 0.0, 50.0, 20.0),
+                ],
+                Placement::Split(Some("right".into()), "down"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 48.0),
+                    rectangle("upper", 50.0, 0.0, 100.0, 24.0),
+                    rectangle("lower", 50.0, 24.0, 100.0, 24.0),
+                    rectangle("short", 150.0, 0.0, 50.0, 20.0),
+                ],
+                Placement::Split(Some("lower".into()), "down"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 30.0),
+                    rectangle("larger", 50.0, 0.0, 100.0, 16.0),
+                    rectangle("smaller", 50.0, 16.0, 100.0, 14.0),
+                    rectangle("narrow", 150.0, 0.0, 60.0, 20.0),
+                ],
+                Placement::Split(Some("larger".into()), "right"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 32.0),
+                    rectangle("left", 50.0, 0.0, 60.0, 16.0),
+                    rectangle("right", 110.0, 0.0, 60.0, 16.0),
+                    rectangle("below", 50.0, 16.0, 40.0, 16.0),
+                ],
+                Placement::Split(Some("right".into()), "right"),
+            ),
+            (
+                [
+                    rectangle("caller", 0.0, 0.0, 50.0, 32.0),
+                    rectangle("upper", 50.0, 0.0, 60.0, 16.0),
+                    rectangle("lower", 50.0, 16.0, 60.0, 16.0),
+                    rectangle("beside", 110.0, 0.0, 40.0, 16.0),
+                ],
+                Placement::Split(Some("lower".into()), "right"),
+            ),
+        ];
+        for (layout, expected) in cases {
+            for ordering in orderings(&layout) {
+                let listed: Vec<&str> = ordering.iter().map(|r| r.pane.as_str()).collect();
+                assert_eq!(
+                    placement("caller", &ordering),
+                    expected,
+                    "listing order {listed:?}"
+                );
+            }
+        }
+    }
+
+    /// Card `20261212-b-f5b6ea`: only a width split whose halves fall under
+    /// `MIN_PANE_COLS` warns, and the warning names the pane and both sizes.
+    #[test]
+    fn crowding_warning_names_the_pane_sizes_only_under_the_column_floor() {
+        let rectangle = |pane: &str, width| Rectangle {
+            pane: pane.into(),
+            x: 100.0,
+            y: 0.0,
+            width,
+            height: 18.0,
+        };
+        let layout = [rectangle("narrow", 60.0), rectangle("wide", 80.0)];
+        let warning = crowding_warning(&Placement::Split(Some("narrow".into()), "right"), &layout)
+            .expect("30-column halves are under the 40-column floor");
+        assert!(warning.contains("Nexus tab is crowded"), "{warning}");
+        assert!(warning.contains("narrow (60x18)"), "{warning}");
+        assert!(warning.contains("two 30x18 panes"), "{warning}");
+        assert_eq!(
+            crowding_warning(&Placement::Split(Some("wide".into()), "right"), &layout),
+            None,
+            "40-column halves sit exactly on the floor, not under it"
+        );
+        assert_eq!(
+            crowding_warning(&Placement::Split(Some("narrow".into()), "down"), &layout),
+            None
+        );
+        assert_eq!(
+            crowding_warning(&Placement::Split(None, "right"), &layout),
+            None
+        );
+    }
+
+    /// Card `20261102-b-01b66f`: `rectangles()` must read each pane's
+    /// geometry from a nested `rect` object, the shape Python's own
+    /// `herdr.pane_layout` caller (`runner.py`'s `_where_to_split`/
+    /// `_row_panes`, both reading `pane.get("rect")`) has always assumed.
+    /// A flat `x`/`y`/`width`/`height` on the pane entry itself parses as
+    /// present but always `None` here, so this is the one schema shape a
+    /// synthetic `Vec<Rectangle>` built by hand (as every other test in
+    /// this file does) can never catch — only a real `pane layout`-shaped
+    /// envelope exercises the field lookup at all.
+    #[test]
+    fn rectangles_reads_the_nested_rect_object() {
+        let result = CommandResult {
+            argv: vec![],
+            returncode: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            payload: Some(json!({"result": {"layout": {"panes": [
+                {"pane_id": "caller", "rect": {"x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0}},
+                {"pane_id": "right", "rect": {"x": 100.0, "y": 0.0, "width": 50.0, "height": 100.0}},
+            ]}}})),
+            protocol_error: None,
+        };
+        let layout = rectangles(&result).expect("a well-formed layout must parse");
+        assert_eq!(layout.len(), 2);
+        assert_eq!(
+            placement("caller", &layout),
+            Placement::Split(Some("right".into()), "down"),
+            "a right-hand column already exists and must be reused, not grown rightward again"
+        );
+    }
+
+    // --- create_pane in the Nexus tab (card 20261212-b-f5b6ea) -------------
+
+    /// One tab's binary split tree, as `fake-herdr` models it: `"right"` is
+    /// side by side, `"down"` is stacked, and the ratio is the first
+    /// child's share of the split.
+    enum SplitTree {
+        Leaf(String),
+        Split(&'static str, f64, Box<SplitTree>, Box<SplitTree>),
+    }
+
+    fn leaf(pane: &str) -> Box<SplitTree> {
+        Box::new(SplitTree::Leaf(pane.into()))
+    }
+
+    fn side_by_side(ratio: f64, first: Box<SplitTree>, second: Box<SplitTree>) -> Box<SplitTree> {
+        Box::new(SplitTree::Split("right", ratio, first, second))
+    }
+
+    fn stacked(ratio: f64, first: Box<SplitTree>, second: Box<SplitTree>) -> Box<SplitTree> {
+        Box::new(SplitTree::Split("down", ratio, first, second))
+    }
+
+    impl SplitTree {
+        fn contains(&self, pane: &str) -> bool {
+            match self {
+                SplitTree::Leaf(id) => id == pane,
+                SplitTree::Split(_, _, first, second) => {
+                    first.contains(pane) || second.contains(pane)
+                }
+            }
+        }
+
+        fn rects(&self, x: f64, y: f64, width: f64, height: f64, out: &mut Vec<Value>) {
+            match self {
+                SplitTree::Leaf(id) => out.push(json!({
+                    "pane_id": id,
+                    "rect": {"x": x, "y": y, "width": width, "height": height},
+                })),
+                SplitTree::Split("right", ratio, first, second) => {
+                    let left = width * ratio;
+                    first.rects(x, y, left, height, out);
+                    second.rects(x + left, y, width - left, height, out);
+                }
+                SplitTree::Split(_, ratio, first, second) => {
+                    let top = height * ratio;
+                    first.rects(x, y, width, top, out);
+                    second.rects(x, y + top, width, height - top, out);
+                }
+            }
+        }
+
+        /// `pane split`: replace leaf `pane` with an even split of it and
+        /// `new`, `new` second (right of or below it).
+        fn split_leaf(&mut self, pane: &str, direction: &'static str, new: &str) -> bool {
+            if matches!(self, SplitTree::Leaf(id) if *id == pane) {
+                let old = std::mem::replace(self, SplitTree::Leaf(String::new()));
+                *self = SplitTree::Split(direction, 0.5, Box::new(old), leaf(new));
+                return true;
+            }
+            match self {
+                SplitTree::Leaf(_) => false,
+                SplitTree::Split(_, _, first, second) => {
+                    first.split_leaf(pane, direction, new)
+                        || second.split_leaf(pane, direction, new)
+                }
+            }
+        }
+
+        /// `pane resize`, as `equalize` and `equalize_widths` read it:
+        /// `down`/`up` grow/shrink `pane` by `amount` of its innermost
+        /// stacked split; `right` moves `pane`'s own right edge right and
+        /// `left` its own left edge left, by `amount` of the side-by-side
+        /// split that edge divides.
+        fn resize(&mut self, pane: &str, direction: &str, amount: f64) -> bool {
+            let SplitTree::Split(split, ratio, first, second) = self else {
+                return false;
+            };
+            let in_first = first.contains(pane);
+            if !in_first && !second.contains(pane) {
+                return false;
+            }
+            let child = if in_first { first } else { second };
+            if child.resize(pane, direction, amount) {
+                return true;
+            }
+            let change = match (*split, direction, in_first) {
+                ("down", "down", true) | ("down", "up", false) => amount,
+                ("down", "down", false) | ("down", "up", true) => -amount,
+                ("right", "right", true) => amount,
+                ("right", "left", false) => -amount,
+                _ => return false,
+            };
+            let next = (*ratio + change).clamp(0.05, 0.95);
+            if (next - *ratio).abs() < 1e-12 {
+                return false;
+            }
+            *ratio = next;
+            true
+        }
+    }
+
+    /// A minimal in-process [`Herdr`] for `create_pane`'s placement and
+    /// re-balance alone: one tab, `width` x `height`, laid out by `tree`.
+    /// Handles `pane layout`/`split`/`resize`/`rename` and panics on
+    /// anything else — a `tab create` above all — so a call dispatch was
+    /// not supposed to make fails loudly.
+    struct TabFake {
+        tree: Box<SplitTree>,
+        width: f64,
+        height: f64,
+        splits: usize,
+        /// Every call's argv after the binary.
+        calls: Vec<Vec<String>>,
+    }
+
+    impl TabFake {
+        fn new(width: f64, height: f64, tree: Box<SplitTree>) -> Self {
+            Self {
+                tree,
+                width,
+                height,
+                splits: 0,
+                calls: Vec::new(),
+            }
+        }
+
+        fn layout(&self) -> Value {
+            let mut panes = Vec::new();
+            self.tree
+                .rects(0.0, 0.0, self.width, self.height, &mut panes);
+            json!({"panes": panes})
+        }
+
+        fn panes(&self) -> Vec<Rectangle> {
+            let result = CommandResult {
+                argv: vec![],
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                payload: Some(json!({"result": {"layout": self.layout()}})),
+                protocol_error: None,
+            };
+            rectangles(&result).expect("the fake's own layout must parse")
+        }
+
+        fn rect(&self, pane: &str) -> Rectangle {
+            self.panes()
+                .into_iter()
+                .find(|r| r.pane == pane)
+                .unwrap_or_else(|| panic!("pane {pane} is not in the layout"))
+        }
+
+        fn calls_to(&self, action: &str) -> Vec<&Vec<String>> {
+            self.calls
+                .iter()
+                .filter(|c| c[0] == "pane" && c[1] == action)
+                .collect()
+        }
+
+        /// `(pane, direction)` for every `pane resize`, in order.
+        fn resizes(&self) -> Vec<(String, String)> {
+            self.calls_to("resize")
+                .into_iter()
+                .map(|c| {
+                    (
+                        flag_value(c, "--pane").unwrap().to_owned(),
+                        flag_value(c, "--direction").unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    fn flag_value<'a>(call: &'a [String], name: &str) -> Option<&'a str> {
+        let at = call.iter().position(|a| a == name)?;
+        call.get(at + 1).map(String::as_str)
+    }
+
+    impl Herdr for TabFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let argv = &command.argv;
+            self.calls.push(argv[1..].to_vec());
+            let ok = |payload: Value| CommandResult {
+                argv: argv.clone(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                payload: Some(payload),
+                protocol_error: None,
+            };
+            let flag = |name: &str| flag_value(&argv[1..], name).map(str::to_owned);
+            match (argv[1].as_str(), argv[2].as_str()) {
+                ("pane", "layout") => Ok(ok(json!({"result": {"layout": self.layout()}}))),
+                ("pane", "split") => {
+                    let target = flag("--pane").expect("dispatch must name the pane it splits");
+                    let direction = match flag("--direction").as_deref() {
+                        Some("down") => "down",
+                        _ => "right",
+                    };
+                    self.splits += 1;
+                    let new = format!("new{}", self.splits);
+                    assert!(
+                        self.tree.split_leaf(&target, direction, &new),
+                        "split of a pane not in the tab: {target}"
+                    );
+                    Ok(ok(json!({"result": {"pane": {"pane_id": new}}})))
+                }
+                ("pane", "resize") => {
+                    let pane = flag("--pane").unwrap();
+                    let direction = flag("--direction").unwrap();
+                    let amount: f64 = flag("--amount").unwrap().parse().unwrap();
+                    let changed = self.tree.resize(&pane, &direction, amount);
+                    Ok(ok(json!({"result": {"resize": {
+                        "changed": changed,
+                        "layout": self.layout(),
+                    }}})))
+                }
+                ("pane", "rename") => Ok(ok(json!({"result": {}}))),
+                _ => panic!("unexpected herdr call in TabFake: {argv:?}"),
+            }
+        }
+    }
+
+    /// Run `create_pane` beside `caller` against `tab`, under the fleet
+    /// lock the real caller holds, and return the store for its warnings.
+    fn place_in_tab(tab: &mut TabFake) -> (Sandbox, Store, String) {
+        let (sandbox, mut store, _fake) = fixture();
+        let launch = store.launch.clone();
+        let fleet = store.lock_fleet().unwrap();
+        let (mut owned_pane, mut owned_agent, mut owned_workspace) = (None, None, None);
+        let pane = create_pane(
+            &mut store,
+            tab,
+            &launch,
+            &PanePlacement::Beside("caller".into()),
+            &mut owned_pane,
+            &mut owned_agent,
+            &mut owned_workspace,
+        )
+        .expect("a split in the caller's own tab must succeed");
+        drop(fleet);
+        assert_eq!(owned_pane.as_deref(), Some(pane.as_str()));
+        assert!(
+            !tab.calls.iter().any(|c| c[0] == "tab"),
+            "dispatch must never call `tab create`: {:?}",
+            tab.calls
+        );
+        assert!(
+            !tab.calls_to("resize")
+                .iter()
+                .any(|c| flag_value(c, "--pane") == Some("caller")),
+            "the caller's own pane must never be resized: {:?}",
+            tab.calls
+        );
+        (sandbox, store, pane)
+    }
+
+    fn assert_near(actual: f64, expected: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= 1.0,
+            "{what}: {actual} is not within 1 of {expected}"
+        );
+    }
+
+    /// Card `20261212-b-f5b6ea`: a full worker column (18, 15 and 15 rows,
+    /// none halvable above `MIN_PANE_ROWS`) gets a new column to its right
+    /// — a width split of its tallest pane — in the same tab, never a new
+    /// tab. The halves are 90 columns, so nothing is crowded and nothing
+    /// needs evening out.
+    #[test]
+    fn dispatch_splits_a_full_worker_column_to_the_right_without_a_tab() {
+        let mut tab = TabFake::new(
+            240.0,
+            48.0,
+            side_by_side(
+                0.25,
+                leaf("caller"),
+                stacked(0.375, leaf("a"), stacked(0.5, leaf("b"), leaf("c"))),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("a"));
+        assert_eq!(flag_value(split, "--direction"), Some("right"));
+        let new = tab.rect("new1");
+        assert_eq!(
+            (new.x, new.y, new.width, new.height),
+            (150.0, 0.0, 90.0, 18.0)
+        );
+        assert!(tab.resizes().is_empty(), "{:?}", tab.resizes());
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-f5b6ea`: a right split is followed by evening out
+    /// the worker widths across the split pane's row. `a` (100 columns,
+    /// the widest worker pane; every other row is already 90 + 90) splits
+    /// into two 50s beside `d`'s 80, and those three are then evened out
+    /// to 60 each by moving only the dividers between them (card
+    /// `20261212-b-051b18`: never a row height, never another row, never
+    /// the caller's own edge).
+    #[test]
+    fn dispatch_equalizes_worker_column_widths_after_a_right_split() {
+        let mut tab = TabFake::new(
+            240.0,
+            48.0,
+            side_by_side(
+                0.25,
+                leaf("caller"),
+                stacked(
+                    0.375,
+                    side_by_side(5.0 / 9.0, leaf("a"), leaf("d")),
+                    stacked(
+                        0.5,
+                        side_by_side(0.5, leaf("b"), leaf("e")),
+                        side_by_side(0.5, leaf("c"), leaf("f")),
+                    ),
+                ),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("a"));
+        assert_eq!(flag_value(split, "--direction"), Some("right"));
+        let resizes = tab.resizes();
+        assert!(!resizes.is_empty(), "the 50/50/80 row must be evened out");
+        assert!(
+            resizes
+                .iter()
+                .all(|(_, direction)| direction == "left" || direction == "right"),
+            "a right split evens widths only: {resizes:?}"
+        );
+        for worker in ["a", "new1", "d"] {
+            assert_near(tab.rect(worker).width, 60.0, worker);
+            assert_eq!(tab.rect(worker).height, 18.0, "{worker}");
+        }
+        for untouched in ["b", "e", "c", "f"] {
+            assert_eq!(tab.rect(untouched).width, 90.0, "{untouched}");
+            assert_eq!(tab.rect(untouched).height, 15.0, "{untouched}");
+        }
+        let caller = tab.rect("caller");
+        assert_eq!(
+            (caller.x, caller.y, caller.width, caller.height),
+            (0.0, 0.0, 60.0, 48.0)
+        );
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-f5b6ea`: a down split is followed by evening out
+    /// the row heights within the split pane's column. `tall` (90x36, the
+    /// largest worker pane) halves to 18 + 18 above `short`'s 12, and the
+    /// three are then evened to 16 each; the other worker column (`o1`,
+    /// `o2`) and every width stay as they were (card `20261212-b-051b18`:
+    /// a down split evens heights only), and the caller keeps its 60
+    /// columns.
+    #[test]
+    fn dispatch_equalizes_rows_after_a_down_split() {
+        let mut tab = TabFake::new(
+            240.0,
+            48.0,
+            side_by_side(
+                0.25,
+                leaf("caller"),
+                side_by_side(
+                    0.5,
+                    stacked(0.75, leaf("tall"), leaf("short")),
+                    stacked(0.5, leaf("o1"), leaf("o2")),
+                ),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("tall"));
+        assert_eq!(flag_value(split, "--direction"), Some("down"));
+        assert_eq!(tab.resizes(), [("short".to_owned(), "down".to_owned())]);
+        for row in ["tall", "new1", "short"] {
+            assert_near(tab.rect(row).height, 16.0, row);
+            assert_eq!(tab.rect(row).width, 90.0, "{row}");
+        }
+        for other in ["o1", "o2"] {
+            let rect = tab.rect(other);
+            assert_eq!((rect.width, rect.height), (90.0, 24.0), "{other}");
+        }
+        let caller = tab.rect("caller");
+        assert_eq!(
+            (caller.x, caller.y, caller.width, caller.height),
+            (0.0, 0.0, 60.0, 48.0)
+        );
+        assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+    }
+
+    /// Card `20261212-b-051b18`: ten dispatches in a row into a 240x48 tab
+    /// whose caller keeps 60 columns. Down splits come first while a pane
+    /// is 24 rows tall (three rows of 16), then right splits spread across
+    /// all three rows instead of piling into one. Every dispatch before
+    /// the tab is genuinely full — no worker pane 24 rows tall or 80
+    /// columns wide — leaves every worker pane at least 40x12 with no
+    /// warning; the crowding warning fires exactly on the dispatches made
+    /// into a full tab, and only from the ninth worker on (nine 60x16
+    /// panes is the first full layout).
+    #[test]
+    fn sequential_dispatches_spread_across_the_nexus_tab_until_it_is_full() {
+        let mut tab = TabFake::new(240.0, 48.0, side_by_side(0.25, leaf("caller"), leaf("w0")));
+        let workers = |tab: &TabFake| -> Vec<Rectangle> {
+            tab.panes()
+                .into_iter()
+                .filter(|r| r.pane != "caller")
+                .collect()
+        };
+        let mut quiet = 0;
+        for dispatch in 1..=10 {
+            let before = workers(&tab);
+            let full = before
+                .iter()
+                .all(|r| r.height < 2.0 * MIN_PANE_ROWS && r.width < 2.0 * MIN_PANE_COLS);
+            let (_sandbox, store, _pane) = place_in_tab(&mut tab);
+            let after = workers(&tab);
+            assert_eq!(after.len(), dispatch + 1, "dispatch {dispatch}");
+            if full {
+                assert_eq!(
+                    store.warnings.len(),
+                    1,
+                    "dispatch {dispatch} into a full tab: {:?}",
+                    store.warnings
+                );
+                assert!(store.warnings[0].contains("Nexus tab is crowded"));
+            } else {
+                quiet += 1;
+                assert!(
+                    store.warnings.is_empty(),
+                    "dispatch {dispatch} warned before the tab was full: {:?}",
+                    store.warnings
+                );
+                for pane in &after {
+                    assert!(
+                        pane.width >= MIN_PANE_COLS && pane.height >= MIN_PANE_ROWS,
+                        "dispatch {dispatch} left {} at {}x{}: {after:?}",
+                        pane.pane,
+                        pane.width,
+                        pane.height
+                    );
+                }
+            }
+            let caller = tab.rect("caller");
+            assert_eq!(
+                (caller.x, caller.y, caller.width, caller.height),
+                (0.0, 0.0, 60.0, 48.0),
+                "dispatch {dispatch}"
+            );
+        }
+        assert_eq!(quiet, 8, "eight workers fit before the tab is full");
+    }
+
+    /// Card `20261212-b-f5b6ea`: a full worker column only 60 columns wide
+    /// still splits right — 30-column halves, under `MIN_PANE_COLS` — rather
+    /// than opening a tab, and dispatch prints exactly one warning naming
+    /// the crowded tab and the pane sizes.
+    #[test]
+    fn a_crowded_nexus_tab_still_splits_right_and_warns_once() {
+        let mut tab = TabFake::new(
+            160.0,
+            48.0,
+            side_by_side(
+                0.625,
+                leaf("caller"),
+                stacked(0.375, leaf("a"), stacked(0.5, leaf("b"), leaf("c"))),
+            ),
+        );
+        let (_sandbox, store, pane) = place_in_tab(&mut tab);
+        assert_eq!(pane, "new1");
+        let split = tab.calls_to("split")[0];
+        assert_eq!(flag_value(split, "--pane"), Some("a"));
+        assert_eq!(flag_value(split, "--direction"), Some("right"));
+        assert_eq!(store.warnings.len(), 1, "{:?}", store.warnings);
+        let warning = &store.warnings[0];
+        assert!(warning.contains("Nexus tab is crowded"), "{warning}");
+        assert!(warning.contains("a (60x18)"), "{warning}");
+        assert!(warning.contains("two 30x18 panes"), "{warning}");
+        let new = tab.rect("new1");
+        assert_eq!((new.x, new.width), (130.0, 30.0));
+    }
+
+    // --- teardown's equalize_row (card 20261106-b-724e9c) -----------------
+
+    /// A minimal in-process [`Herdr`] for [`teardown`]'s row-equalize path
+    /// alone: `row` is the surviving row `anchor` sits in — by the time
+    /// `teardown` reads it, the just-closed pane is already gone from
+    /// Herdr's own layout, so these fixtures start from the row as it
+    /// looks post-close, never modelling the close itself removing an
+    /// entry. `other` sits on a different row entirely, to prove a resize
+    /// never reaches outside `anchor`'s own row. `pane resize` rescales
+    /// the "remainder" (every row pane right of the one being grown or
+    /// shrunk) in proportion to its members' own widths — the nested,
+    /// rightward-split topology `equalize_row`'s own doc comment assumes
+    /// every dispatch-built row has.
+    struct RowFake {
+        row: Vec<(String, f64)>,
+        other: (String, f64),
+        closed: Vec<String>,
+        resizes: Vec<(String, String, f64)>,
+    }
+
+    impl RowFake {
+        fn layout(&self) -> Value {
+            let mut x = 0.0;
+            let mut panes = Vec::new();
+            for (pane, width) in &self.row {
+                panes.push(json!({
+                    "pane_id": pane,
+                    "rect": {"x": x, "y": 0.0, "width": width, "height": 50.0},
+                }));
+                x += width;
+            }
+            panes.push(json!({
+                "pane_id": self.other.0,
+                "rect": {"x": 0.0, "y": 100.0, "width": self.other.1, "height": 50.0},
+            }));
+            json!({"panes": panes})
+        }
+
+        fn resize(&mut self, pane: &str, direction: &str, amount: f64) -> bool {
+            let Some(idx) = self.row.iter().position(|(p, _)| p == pane) else {
+                return false;
+            };
+            let i = match (direction, idx.checked_sub(1)) {
+                ("right", _) => idx,
+                ("left", Some(i)) => i,
+                _ => return false,
+            };
+            if i + 1 >= self.row.len() {
+                return false;
+            }
+            let remainder_before: f64 = self.row[i + 1..].iter().map(|(_, w)| *w).sum();
+            let span = self.row[i].1 + remainder_before;
+            let delta = amount * span;
+            let signed = if direction == "right" { delta } else { -delta };
+            let remainder_after = remainder_before - signed;
+            if remainder_after <= 0.0 || self.row[i].1 + signed <= 0.0 {
+                return false;
+            }
+            let scale = remainder_after / remainder_before;
+            self.row[i].1 += signed;
+            for (_, w) in self.row[i + 1..].iter_mut() {
+                *w *= scale;
+            }
+            true
+        }
+    }
+
+    impl Herdr for RowFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let ok = |payload: Option<Value>| CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                payload,
+                protocol_error: None,
+            };
+            let flag = |name: &str| -> String {
+                command
+                    .argv
+                    .iter()
+                    .position(|a| a == name)
+                    .and_then(|i| command.argv.get(i + 1))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("pane", "close") => {
+                    self.closed.push(command.argv[3].clone());
+                    Ok(ok(None))
+                }
+                ("pane", "layout") => Ok(ok(Some(json!({"result": {"layout": self.layout()}})))),
+                ("pane", "resize") => {
+                    let pane = flag("--pane");
+                    let direction = flag("--direction");
+                    let amount: f64 = flag("--amount").parse().unwrap_or(0.0);
+                    self.resizes.push((pane.clone(), direction.clone(), amount));
+                    let changed = self.resize(&pane, &direction, amount);
+                    Ok(ok(Some(json!({"result": {"resize": {
+                        "changed": changed,
+                        "layout": self.layout(),
+                    }}}))))
+                }
+                _ => panic!("unexpected herdr call in RowFake: {:?}", command.argv),
+            }
+        }
+    }
+
+    /// A row already within `equalize_row`'s own 1-column tolerance must
+    /// come back untouched: the closed pane's row gets exactly one
+    /// `pane layout` read and no `pane resize` at all.
+    #[test]
+    fn teardown_leaves_an_already_even_row_unresized() {
+        let mut fake = RowFake {
+            row: vec![
+                ("left".into(), 100.0),
+                ("mid".into(), 100.0),
+                ("right".into(), 100.0),
+            ],
+            other: ("elsewhere".into(), 80.0),
+            closed: Vec::new(),
+            resizes: Vec::new(),
+        };
+        teardown(&mut fake, "closed-pane", "left");
+        assert_eq!(fake.closed, vec!["closed-pane".to_string()]);
+        assert!(
+            fake.resizes.is_empty(),
+            "a row already within tolerance must not be resized: {:?}",
+            fake.resizes
+        );
+    }
+
+    /// A three-pane row left uneven by a close converges toward an equal
+    /// share, and a pane sharing no row with the anchor is never touched —
+    /// the gap `teardown`'s own doc comment used to name (card
+    /// `20261106-b-724e9c`).
+    #[test]
+    fn teardown_equalizes_an_uneven_three_pane_row() {
+        let mut fake = RowFake {
+            row: vec![
+                ("left".into(), 60.0),
+                ("mid".into(), 100.0),
+                ("right".into(), 140.0),
+            ],
+            other: ("elsewhere".into(), 777.0),
+            closed: Vec::new(),
+            resizes: Vec::new(),
+        };
+        teardown(&mut fake, "closed-pane", "left");
+        assert_eq!(fake.closed, vec!["closed-pane".to_string()]);
+        assert!(
+            !fake.resizes.is_empty(),
+            "an uneven row must be resized toward an equal share"
+        );
+        assert!(
+            fake.resizes.iter().all(|(pane, _, _)| pane != "elsewhere"),
+            "never resize a pane outside the closed pane's own row: {:?}",
+            fake.resizes
+        );
+        assert_eq!(
+            fake.other.1, 777.0,
+            "a pane on another row must be untouched"
+        );
+        let widths: Vec<f64> = fake.row.iter().map(|(_, w)| *w).collect();
+        let total: f64 = widths.iter().sum();
+        assert!(
+            (total - 300.0).abs() <= 1e-6,
+            "resizing must not change the row's total width: {widths:?}"
+        );
+        let min = widths.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = widths.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max - min <= 2.0,
+            "every pane in the row should end up within an equal share: {widths:?}"
+        );
+    }
+
+    // --- deliver_heartbeat (card 20261102-b-4f86db, finding 1) ------------
+
+    /// A minimal in-process [`Herdr`] for [`deliver_heartbeat`] alone — no
+    /// dispatch, no lock, no subprocess: just the three calls a heartbeat
+    /// ever makes (`pane read`, `agent prompt`, `agent get`).
+    struct HeartbeatFake {
+        text: &'static str,
+        prompt_error_code: Option<&'static str>,
+        prompt_ok: bool,
+        state: AgentState,
+        seq: u64,
+        prompt_calls: u32,
+    }
+
+    impl Herdr for HeartbeatFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("pane", "read") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: self.text.to_string(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                }),
+                ("agent", "prompt") => {
+                    self.prompt_calls += 1;
+                    if let Some(code) = self.prompt_error_code {
+                        return Ok(CommandResult {
+                            argv: command.argv.clone(),
+                            returncode: 1,
+                            stdout: String::new(),
+                            stderr: json!({"error": {"code": code, "message": "blocked"}})
+                                .to_string(),
+                            payload: None,
+                            protocol_error: None,
+                        });
+                    }
+                    Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: i32::from(!self.prompt_ok),
+                        stdout: String::new(),
+                        stderr: if self.prompt_ok {
+                            String::new()
+                        } else {
+                            "injected failure".into()
+                        },
+                        payload: None,
+                        protocol_error: None,
+                    })
+                }
+                ("agent", "get") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(json!({"result": {"agent": {
+                        "name": "demo-nexus",
+                        "pane_id": "w1:p1",
+                        "agent_status": self.state.as_str(),
+                        "state_change_seq": self.seq,
+                    }}})),
+                    protocol_error: None,
+                }),
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn deliver_heartbeat_sends_once_and_confirms_landing() {
+        let mut fake = HeartbeatFake {
+            text: "Ready >",
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Working,
+            seq: 5,
+            prompt_calls: 0,
+        };
+        let outcome = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            1,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(outcome, Heartbeat::Landed);
+        assert_eq!(fake.prompt_calls, 1);
+    }
+
+    #[test]
+    fn deliver_heartbeat_never_resends_when_landing_is_unconfirmed() {
+        // Still idle at the same sequence number the whole poll budget
+        // (`timing()`'s own zero prompt/poll durations end the wait after
+        // one observation): a landing that never confirms must still count
+        // as sent, and must never trigger a second `agent prompt`.
+        let mut fake = HeartbeatFake {
+            text: "Ready >",
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Idle,
+            seq: 1,
+            prompt_calls: 0,
+        };
+        let outcome = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            1,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Heartbeat::Unconfirmed {
+                last_status: "idle".to_string()
+            }
+        );
+        assert_eq!(fake.prompt_calls, 1);
+    }
+
+    #[test]
+    fn deliver_heartbeat_refuses_to_type_into_a_dialog() {
+        let mut fake = HeartbeatFake {
+            text: "Do you trust the files in this folder?",
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Idle,
+            seq: 1,
+            prompt_calls: 0,
+        };
+        let error = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, RunnerError::NeedsAttention { .. }));
+        assert_eq!(
+            fake.prompt_calls, 0,
+            "a dialog must never receive the tick text"
+        );
+    }
+
+    #[test]
+    fn deliver_heartbeat_reports_a_blocked_pane_without_resending() {
+        let mut fake = HeartbeatFake {
+            text: "Ready >",
+            prompt_error_code: Some("agent_blocked"),
+            prompt_ok: true,
+            state: AgentState::Idle,
+            seq: 1,
+            prompt_calls: 0,
+        };
+        let error = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "codex",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, RunnerError::NeedsAttention { .. }));
+        assert_eq!(fake.prompt_calls, 1);
+    }
+
+    // --- `confirm_submitted` (card `20261109-b-620eeb`): a claude dispatch
+    // reported "submitted" with the brief still sitting, unsubmitted, in the
+    // pane's own bordered composer. ---
+
+    /// A minimal in-process [`Herdr`] for [`confirm_submitted`] alone: one
+    /// `agent get` (`status`/`seq`; idle with the sequence already past
+    /// baseline is the keystrokes-alone shape of card `20261106-b-19efc6`)
+    /// and one `pane read`, returning `composer_text` verbatim, the same
+    /// shape `HeartbeatFake` uses for [`deliver_heartbeat`].
+    struct ConfirmFake {
+        composer_text: String,
+        status: &'static str,
+        seq: u64,
+    }
+    impl Herdr for ConfirmFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("agent", "get") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    payload: Some(json!({"result": {"agent": {
+                        "name": "demo-builder",
+                        "pane_id": "w1:p1",
+                        "agent_status": self.status,
+                        "state_change_seq": self.seq,
+                    }}})),
+                    protocol_error: None,
+                }),
+                ("pane", "read") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: self.composer_text.clone(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                }),
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_submitted_refuses_a_claude_brief_still_wrapped_in_its_own_composer() {
+        let prompt = "Read `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/\
+                       brief.md` and execute it. Follow its write scope exactly. Write your \
+                       findings to `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-\
+                       000000/result.md` and then write `done`, `blocked`, or `failed` to \
+                       `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/status`.";
+        let mut fake = ConfirmFake {
+            composer_text: boxed_composer(prompt, "claude", 60),
+            status: "idle",
+            seq: 1,
+        };
+        let landed = confirm_submitted(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            prompt,
+            "claude",
+            false,
+            0,
+            &timing(),
+        )
+        .expect("a readable idle agent must never error here");
+        assert!(
+            !landed,
+            "the brief is still visibly wrapped across claude's own bordered \
+             composer rows; confirm_submitted must not report it submitted \
+             just because the keystrokes alone moved state_change_seq"
+        );
+    }
+
+    /// The wrapped claude dispatch brief card `20261109-b-620eeb`'s own
+    /// fixture uses, shared by the card `20261122-b-3acaeb` tests below.
+    const CLAUDE_BRIEF_PROMPT: &str =
+        "Read `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/\
+         brief.md` and execute it. Follow its write scope exactly. Write your \
+         findings to `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-\
+         000000/result.md` and then write `done`, `blocked`, or `failed` to \
+         `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/status`.";
+
+    #[test]
+    fn confirm_submitted_refuses_a_working_claude_whose_composer_still_holds_the_brief() {
+        // Card `20261122-b-3acaeb`: under load a claude agent reported
+        // Working while the brief still sat, unsubmitted, in its own boxed
+        // composer; the Working fast-path declared it landed and Enter was
+        // never retried. Seq is frozen at baseline, so only the composer
+        // check can tell this apart from a real turn.
+        let mut fake = ConfirmFake {
+            composer_text: boxed_composer(CLAUDE_BRIEF_PROMPT, "claude", 60),
+            status: "working",
+            seq: 0,
+        };
+        let landed = confirm_submitted(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &timing(),
+        )
+        .expect("a readable working agent must never error here");
+        assert!(
+            !landed,
+            "Working alone is not landed while claude's own composer still \
+             shows the brief; the stuck-composer path must get its chance"
+        );
+    }
+
+    #[test]
+    fn confirm_submitted_still_lands_a_working_agent_with_a_frozen_seq_and_a_cleared_composer() {
+        // The Codex accommodation the Working fast-path exists for: seq never
+        // moves past baseline, but the agent is Working and its composer has
+        // moved on — the brief survives only in scrollback above it.
+        let mut fake = ConfirmFake {
+            composer_text: format!(
+                "{}\n\nWorking...\n\n{}",
+                boxed_composer(CLAUDE_BRIEF_PROMPT, "claude", 60),
+                boxed_composer("", "claude", 60),
+            ),
+            status: "working",
+            seq: 0,
+        };
+        let landed = confirm_submitted(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &timing(),
+        )
+        .expect("a readable working agent must never error here");
+        assert!(
+            landed,
+            "a Working agent whose own composer no longer holds the brief has \
+             landed it, even with state_change_seq frozen at baseline"
+        );
+    }
+
+    // --- `nudge_stuck_composer` (card `20261122-b-4530a3`): a Working
+    // fresh read while the composer still holds the prompt is not landed. ---
+
+    /// A scripted [`Herdr`] for [`nudge_stuck_composer`] alone: each `agent
+    /// get` pops the next of `statuses` (the last one repeats), every `pane
+    /// read` returns `composer_text`, and a bare Enter submits — the
+    /// composer clears and the agent reports Working from then on.
+    struct ScriptedComposerFake {
+        composer_text: String,
+        statuses: Vec<&'static str>,
+        gets: usize,
+        enters: usize,
+    }
+    impl Herdr for ScriptedComposerFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let reply = |stdout: String, payload: Option<Value>| CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout,
+                stderr: String::new(),
+                payload,
+                protocol_error: None,
+            };
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("agent", "get") => {
+                    let status = if self.enters > 0 {
+                        "working"
+                    } else {
+                        let index = self.gets.min(self.statuses.len() - 1);
+                        self.statuses[index]
+                    };
+                    self.gets += 1;
+                    Ok(reply(
+                        String::new(),
+                        Some(json!({"result": {"agent": {
+                            "name": "demo-builder",
+                            "pane_id": "w1:p1",
+                            "agent_status": status,
+                            "state_change_seq": 1,
+                        }}})),
+                    ))
+                }
+                ("pane", "read") => Ok(reply(self.composer_text.clone(), None)),
+                ("agent", "send-keys") => {
+                    self.enters += 1;
+                    self.composer_text = boxed_composer("", "claude", 60);
+                    Ok(reply(String::new(), None))
+                }
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+    }
+
+    fn short_wait() -> Timing {
+        Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::from_millis(60),
+            poll: Duration::from_millis(5),
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_working_confirms_only_at_the_end_of_the_budget() {
+        for text in ["Working on the requested task", ""] {
+            let mut fake = ScriptedComposerFake {
+                composer_text: text.into(),
+                statuses: vec!["working"],
+                gets: 0,
+                enters: 0,
+            };
+            assert!(confirm_submitted(
+                &mut fake,
+                "demo-builder",
+                "w1:p1",
+                CLAUDE_BRIEF_PROMPT,
+                "claude",
+                false,
+                1,
+                &short_wait(),
+            )
+            .unwrap());
+            assert!(fake.gets > 1, "unknown must keep polling before confirming");
+            assert_eq!(fake.enters, 0);
+        }
+    }
+
+    #[test]
+    fn unreadable_submission_working_then_idle_does_not_confirm() {
+        let mut fake = ScriptedComposerFake {
+            composer_text: "The input box is off screen".into(),
+            statuses: vec!["working", "idle"],
+            gets: 0,
+            enters: 0,
+        };
+        assert!(!confirm_submitted(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &short_wait(),
+        )
+        .unwrap());
+        assert!(fake.gets > 1);
+        assert_eq!(fake.enters, 0);
+    }
+
+    #[test]
+    fn unreadable_submission_nudge_working_unknown_never_gets_enter() {
+        for statuses in [vec!["working"], vec!["working", "idle"]] {
+            let stays_working = statuses.len() == 1;
+            let mut fake = ScriptedComposerFake {
+                composer_text: "The input box is off screen".into(),
+                statuses,
+                gets: 0,
+                enters: 0,
+            };
+            let result = nudge_stuck_composer(
+                &mut fake,
+                "demo-builder",
+                "w1:p1",
+                CLAUDE_BRIEF_PROMPT,
+                "claude",
+                false,
+                0,
+                &short_wait(),
+            );
+            assert_eq!(result.is_ok(), stays_working, "{result:?}");
+            assert!(fake.gets > 1);
+            assert_eq!(fake.enters, 0);
+        }
+    }
+
+    #[test]
+    fn nudge_stuck_composer_fails_when_a_working_agent_never_clears_its_composer() {
+        let mut fake = ScriptedComposerFake {
+            composer_text: boxed_composer(CLAUDE_BRIEF_PROMPT, "claude", 60),
+            statuses: vec!["working"],
+            gets: 0,
+            enters: 0,
+        };
+        let error = nudge_stuck_composer(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &short_wait(),
+        )
+        .expect_err("Working with the brief still in the composer is not landed");
+        assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+        assert!(error.to_string().contains("stayed Working"), "{error}");
+        assert_eq!(fake.enters, 0, "never Enter into a Working agent");
+        assert!(fake.gets > 1, "the budget must re-poll, got {}", fake.gets);
+    }
+
+    #[test]
+    fn nudge_stuck_composer_presses_one_enter_once_a_working_agent_turns_idle() {
+        let mut fake = ScriptedComposerFake {
+            composer_text: boxed_composer(CLAUDE_BRIEF_PROMPT, "claude", 60),
+            statuses: vec!["working", "idle"],
+            gets: 0,
+            enters: 0,
+        };
+        nudge_stuck_composer(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &short_wait(),
+        )
+        .expect("an idle read with the brief still there earns the Enter, which lands it");
+        assert_eq!(fake.enters, 1, "exactly one guarded Enter");
+    }
+
+    #[test]
+    fn a_blank_pane_after_the_prompt_gets_its_own_reason_tag() {
+        // Card `20261122-b-3acaeb`: the post-prompt blank read used to fall
+        // through to the generic `start-error` tag.
+        let mut fake = ScriptedComposerFake {
+            composer_text: String::new(),
+            statuses: vec!["idle"],
+            gets: 0,
+            enters: 0,
+        };
+        let error = nudge_stuck_composer(
+            &mut fake,
+            "demo-builder",
+            "w1:p1",
+            CLAUDE_BRIEF_PROMPT,
+            "claude",
+            false,
+            0,
+            &short_wait(),
+        )
+        .unwrap_err();
+        assert_eq!(failed_to_start_reason(&error), "blank-after-prompt");
+        assert_eq!(fake.enters, 0);
+    }
+
+    #[test]
+    fn menu_reason_only_matches_an_open_menu_in_the_pane_tail() {
+        let menu = "earlier scrollback\n\n? Pick one\n> option a\n  option b\n\n\
+                    Enter to select · Esc to cancel";
+        assert!(menu_reason(menu));
+        assert_eq!(attention_reason(menu), Some("menu"));
+        assert!(!menu_reason("just some ordinary working output"));
+        assert_eq!(attention_reason("just some ordinary working output"), None);
+    }
+
+    #[test]
+    fn dialog_or_menu_reason_names_a_trust_dialog_before_any_prompt() {
+        let text = "Trust this folder?\n› 1. Trust and continue\n2. Cancel\n";
+        let reason = dialog_or_menu_reason(text, "codex").expect("trust dialog");
+        assert!(
+            reason.starts_with("dialog ("),
+            "python prints 'parked on a dialog (…); nothing was sent', got {reason:?}"
+        );
+        assert!(dialog_or_menu_reason("Ready >", "codex").is_none());
+    }
+
+    #[test]
+    fn menu_reason_ignores_markers_scrolled_out_of_the_tail() {
+        let scrolled = "Enter to select · Esc to cancel\n\
+                        line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
+        assert!(!menu_reason(scrolled));
+        assert_eq!(attention_reason(scrolled), None);
+    }
+
+    const CLAUDE_IDLE_TRUST_PROSE: &str = include_str!(
+        "../../../tests/fixtures/sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt"
+    );
+
+    #[test]
+    fn trust_prose_in_scrollback_classifies_idle_for_nudge() {
+        assert_eq!(attention_reason(CLAUDE_IDLE_TRUST_PROSE), None);
+        assert!(dialog_or_menu_reason(CLAUDE_IDLE_TRUST_PROSE, "claude").is_none());
+        assert!(dialog_or_menu_reason(CLAUDE_IDLE_TRUST_PROSE, "grok").is_none());
+        assert!(dialog_or_menu_reason(CLAUDE_IDLE_TRUST_PROSE, "codex").is_none());
+        // Revert check: whole-pane shape scan still fires, so restoring
+        // whole-pane search in attention_reason fails the None asserts.
+        assert_eq!(
+            attention_reason_in(CLAUDE_IDLE_TRUST_PROSE, ""),
+            Some(TRUST_DIALOG)
+        );
+        let lower = CLAUDE_IDLE_TRUST_PROSE.to_lowercase();
+        assert!(lower.contains("do you trust"));
+        assert!(lower.contains("trust dialog"));
+        assert!(lower.contains("update available"));
+    }
+
+    #[test]
+    fn a_bare_trust_substring_without_dialog_shape_is_not_attention() {
+        assert_eq!(
+            attention_reason("Grok trust-dialog card CLOSED after the report"),
+            None
+        );
+        assert_eq!(
+            attention_reason("the report mentioned Do you trust prompts in passing"),
+            None
+        );
+    }
+
+    // --- `prompt_still_in_composer` (reviewer HOLD `20261106-reviewer-
+    // 731eab`): composer-region-only evidence, never a whole-pane scan. ---
+
+    #[test]
+    fn prompt_still_in_composer_requires_the_marker_after_the_prompt() {
+        let prompt = "Read `brief.md` and execute it.";
+        let in_composer = format!("some earlier output\n\n› {prompt}");
+        assert_eq!(
+            prompt_still_in_composer(&in_composer, prompt, "codex", false),
+            ComposerState::HoldsPrompt
+        );
+    }
+
+    #[test]
+    fn composer_marker_is_vendor_specific_for_codex_and_shared_for_claude_and_grok() {
+        assert_eq!(composer_marker("codex"), "›");
+        assert_eq!(composer_marker("claude"), "❯");
+        assert_eq!(composer_marker("grok"), "❯");
+    }
+
+    #[test]
+    fn prompt_still_in_composer_ignores_a_copy_left_in_scrollback() {
+        let prompt = "Read `brief.md` and execute it.";
+        // The brief sits above the pane's last marker, in scrollback; the
+        // composer itself has moved on to unrelated ghost text.
+        let scrolled_past = format!("› {prompt}\n\nTask completed.\n\n› some ghost suggestion");
+        assert_eq!(
+            prompt_still_in_composer(&scrolled_past, prompt, "codex", false),
+            ComposerState::Clear
+        );
+    }
+
+    #[test]
+    fn prompt_still_in_composer_is_unknown_with_no_marker_at_all() {
+        let prompt = "Read `brief.md` and execute it.";
+        // No `›` anywhere: an unrecognisable screen is never "still
+        // unsubmitted" — `deliver_prompt` must not press Enter into it.
+        assert_eq!(
+            prompt_still_in_composer(prompt, prompt, "codex", false),
+            ComposerState::Unknown
+        );
+    }
+
+    #[test]
+    fn prompt_still_in_composer_accepts_a_wrapped_composer_via_its_tail() {
+        let prompt = "Read `/very/long/path/to/brief.md` and execute it. Follow its write \
+                       scope exactly. Write your findings to `/very/long/path/to/result.md` \
+                       and then write `done`, `blocked`, or `failed` to `/very/long/path/to/status`.";
+        // The composer's finite height has scrolled the opening line out of
+        // view; only the tail (still ending in a real file path) remains.
+        let tail = distinctive_tail(prompt);
+        let wrapped = format!("› …{tail}");
+        assert_eq!(
+            prompt_still_in_composer(&wrapped, prompt, "codex", false),
+            ComposerState::HoldsPrompt
+        );
+    }
+
+    /// Fixed-width character wrap, oblivious to word boundaries — a
+    /// composer box reflows whatever is typed at its own fixed inner
+    /// width, including straight through the middle of one of the brief's
+    /// three un-spaced, backtick-quoted paths, which routinely run longer
+    /// than `width` on their own. Every row is bordered like grok's own
+    /// boxed composer (`tests/fixtures/rate-limit/grok-weekly-quota-
+    /// remaining.txt`), which claude shares (`composer_marker`); the first
+    /// row opens with `kind`'s own marker.
+    fn boxed_composer(prompt: &str, kind: &str, width: usize) -> String {
+        let marked: Vec<char> = format!("{} {prompt}", composer_marker(kind))
+            .chars()
+            .collect();
+        let border = "─".repeat(width + 2);
+        let mut out = format!("╭{border}╮\n");
+        let mut i = 0;
+        while i < marked.len() {
+            let end = (i + width).min(marked.len());
+            let row: String = marked[i..end].iter().collect();
+            out.push_str(&format!("│ {row:<width$} │\n"));
+            i = end;
+        }
+        out.push_str(&format!("╰{border}╯"));
+        out
+    }
+
+    #[test]
+    fn prompt_still_in_composer_recognises_a_wrapped_bordered_claude_composer() {
+        // Card `20261109-b-620eeb`: dispatch reported success with exactly
+        // this brief shape still sitting, unsubmitted, in the claude pane's
+        // own composer. `width` is deliberately narrower than
+        // `COMPOSER_TAIL_CHARS`, so the wrap cuts through the *middle* of
+        // `distinctive_tail`'s own fallback window too — the fix must not
+        // merely rely on that fallback landing on one unbroken row by luck.
+        let prompt = "Read `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/\
+                       brief.md` and execute it. Follow its write scope exactly. Write your \
+                       findings to `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-\
+                       000000/result.md` and then write `done`, `blocked`, or `failed` to \
+                       `/worktrees/demo-builder-000000/.multiverse/tasks/demo-builder-000000/status`.";
+        let boxed = boxed_composer(prompt, "claude", 30);
+        assert_eq!(
+            prompt_still_in_composer(&boxed, prompt, "claude", false),
+            ComposerState::HoldsPrompt,
+            "the brief is still sitting in claude's own bordered, wrapped \
+             composer; the box's own border characters and the wrap's line \
+             breaks must not defeat the match:\n{boxed}"
+        );
+    }
+
+    #[test]
+    fn deliver_heartbeat_refuses_to_type_into_an_ask_user_question_menu() {
+        let mut fake = HeartbeatFake {
+            text: "? Which should I do\n> a\n  b\nEnter to select · Esc to cancel",
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Idle,
+            seq: 1,
+            prompt_calls: 0,
+        };
+        let error = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "claude",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
+        match error {
+            RunnerError::NeedsAttention { reason, .. } => assert_eq!(reason, "menu"),
+            other => panic!("{other}"),
+        }
+        assert_eq!(
+            fake.prompt_calls, 0,
+            "an open AskUserQuestion picker must never receive the tick text"
+        );
+    }
+
+    #[test]
+    fn deliver_heartbeat_and_prompt_do_not_misclassify_agy_generating_as_menu() {
+        let mut fake = HeartbeatFake {
+            text: AGY_GENERATING,
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Working,
+            seq: 5,
+            prompt_calls: 0,
+        };
+        let outcome = deliver_heartbeat(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "antigravity",
+            1,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(outcome, Heartbeat::Landed);
+        assert_eq!(fake.prompt_calls, 1);
+
+        // Real Antigravity menu is still refused by deliver_heartbeat.
+        let mut menu_fake = HeartbeatFake {
+            text: AGY_MENU_ESC_ONLY,
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Idle,
+            seq: 1,
+            prompt_calls: 0,
+        };
+        let err = deliver_heartbeat(
+            &mut menu_fake,
+            "demo-nexus",
+            "w1:p1",
+            "tick",
+            "antigravity",
+            0,
+            &timing(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, RunnerError::NeedsAttention { reason, .. } if reason == "menu"),
+            "{err}"
+        );
+        assert_eq!(menu_fake.prompt_calls, 0);
+
+        // `deliver_prompt_to` also passes `kind` through `visible`: an
+        // Antigravity generating screen is not refused as `menu`. Advance
+        // the sequence on send so delivery has evidence beyond `Working`.
+        struct AdvancingPromptFake(HeartbeatFake);
+
+        impl Herdr for AdvancingPromptFake {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                if command.argv[1] == "agent" && command.argv[2] == "prompt" {
+                    self.0.seq += 1;
+                }
+                self.0.call(command, timeout)
+            }
+        }
+
+        let mut prompt_fake = AdvancingPromptFake(HeartbeatFake {
+            text: AGY_GENERATING,
+            prompt_error_code: None,
+            prompt_ok: true,
+            state: AgentState::Working,
+            seq: 5,
+            prompt_calls: 0,
+        });
+        deliver_prompt_to(
+            &mut prompt_fake,
+            "demo-nexus",
+            "w1:p1",
+            "Read brief.md and execute it.",
+            "antigravity",
+            1,
+            &timing(),
+        )
+        .unwrap();
+        assert_eq!(prompt_fake.0.prompt_calls, 1);
+        assert_eq!(prompt_fake.0.seq, 6);
+    }
+
+    /// Card `20261207-b-c5c711`: a reseed, nudge, grant, or wrap prompt to
+    /// an Antigravity pane that never lands — the sequence never moves and
+    /// the screen shows the idle prompt without the text — is reported as
+    /// `brief-not-delivered` after one retry. Before the agy branch in
+    /// `deliver_prompt_to`, the composer check could not see agy's `>`
+    /// composer and this returned `Ok(())`.
+    #[test]
+    fn deliver_prompt_to_an_agy_pane_that_never_lands_is_brief_not_delivered() {
+        for kind in ["antigravity", "agy"] {
+            let mut fake = HeartbeatFake {
+                text: AGY_1_5_25_IDLE,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Idle,
+                seq: 5,
+                prompt_calls: 0,
+            };
+            let error = deliver_prompt_to(
+                &mut fake,
+                "demo-nexus",
+                "w1:p1",
+                "Re-read your seed and continue.",
+                kind,
+                5,
+                &timing(),
+            )
+            .unwrap_err();
+            assert!(is_brief_not_delivered(&error), "{kind}: {error}");
+            assert_eq!(
+                fake.prompt_calls, 2,
+                "{kind}: one retry, never a third send"
+            );
+        }
+    }
+
+    /// Critic `20261207-critic-3ebe2d` (a): the sweep trust-redelivery
+    /// caller used to pass a zero baseline. An idle Antigravity agent whose
+    /// sequence was already past zero, and whose prompt never lands, must
+    /// still be `brief-not-delivered` — its old sequence is not evidence.
+    #[test]
+    fn an_idle_agy_pane_with_an_old_sequence_and_a_zero_baseline_is_brief_not_delivered() {
+        for kind in ["antigravity", "agy"] {
+            let mut fake = HeartbeatFake {
+                text: AGY_1_5_25_IDLE,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Idle,
+                seq: 7,
+                prompt_calls: 0,
+            };
+            let error = deliver_prompt_to(
+                &mut fake,
+                "demo-nexus",
+                "w1:p1",
+                "Re-read your brief and execute it.",
+                kind,
+                0,
+                &timing(),
+            )
+            .unwrap_err();
+            assert!(is_brief_not_delivered(&error), "{kind}: {error}");
+            assert_eq!(
+                fake.prompt_calls, 2,
+                "{kind}: one retry, never a third send"
+            );
+        }
+    }
+
+    /// Critic `20261207-critic-3ebe2d` (b): an Antigravity agent that was
+    /// already `Working` before the send, whose sequence never moves and
+    /// whose screen never shows the prompt, has given no evidence the
+    /// prompt landed. `Working` alone used to confirm it.
+    #[test]
+    fn an_already_working_agy_pane_with_no_new_evidence_is_brief_not_delivered() {
+        for kind in ["antigravity", "agy"] {
+            let mut fake = HeartbeatFake {
+                text: AGY_1_5_25_IDLE,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Working,
+                seq: 4,
+                prompt_calls: 0,
+            };
+            let error = deliver_prompt_to(
+                &mut fake,
+                "demo-nexus",
+                "w1:p1",
+                "Wrap up your current task now.",
+                kind,
+                4,
+                &timing(),
+            )
+            .unwrap_err();
+            assert!(is_brief_not_delivered(&error), "{kind}: {error}");
+            assert_eq!(
+                fake.prompt_calls, 2,
+                "{kind}: one retry, never a third send"
+            );
+        }
+    }
+
+    // --- `confirm_agy_delivered` (card `20261207-b-5484f2`): an agent that
+    // was already working finishing its previous turn is not the new prompt
+    // delivered. ---
+
+    /// A [`Herdr`] for [`confirm_agy_delivered`] alone: each `agent get`
+    /// answers the next `(state, seq)` reading in turn and then repeats the
+    /// last; every `pane read` answers `text`.
+    struct AgyReadingsFake {
+        readings: Vec<(AgentState, u64)>,
+        next: usize,
+        text: &'static str,
+    }
+
+    impl Herdr for AgyReadingsFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                ("agent", "get") => {
+                    let (state, seq) = self.readings[self.next.min(self.readings.len() - 1)];
+                    self.next += 1;
+                    Ok(CommandResult {
+                        argv: command.argv.clone(),
+                        returncode: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        payload: Some(json!({"result": {"agent": {
+                            "name": "demo-nexus",
+                            "pane_id": "w1:p1",
+                            "agent_status": state.as_str(),
+                            "state_change_seq": seq,
+                        }}})),
+                        protocol_error: None,
+                    })
+                }
+                ("pane", "read") => Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: self.text.to_string(),
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                }),
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+    }
+
+    /// A short real budget, so a scripted run of readings is polled through.
+    fn agy_confirm_timing() -> Timing {
+        Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::from_millis(100),
+            poll: Duration::from_millis(1),
+        }
+    }
+
+    fn confirm_agy_readings(
+        pre_state: Option<AgentState>,
+        readings: Vec<(AgentState, u64)>,
+    ) -> (Result<bool, RunnerError>, usize) {
+        let mut fake = AgyReadingsFake {
+            readings,
+            next: 0,
+            text: AGY_1_5_25_IDLE,
+        };
+        let outcome = confirm_agy_delivered(
+            &mut fake,
+            "demo-nexus",
+            "w1:p1",
+            "Wrap up your current task now.",
+            pre_state,
+            4,
+            &agy_confirm_timing(),
+        );
+        (outcome, fake.next)
+    }
+
+    /// Done-means (a) and (d): a pane already `Working` (or of unknown
+    /// state) before the send whose sequence then moves into idle/done,
+    /// with the prompt nowhere on screen, has only finished its previous
+    /// turn — `Ok(false)`, so the caller retries.
+    #[test]
+    fn an_already_working_agy_pane_moving_into_idle_is_not_delivery() {
+        for pre_state in [Some(AgentState::Working), None] {
+            for finished in [AgentState::Idle, AgentState::Done] {
+                let (outcome, reads) =
+                    confirm_agy_readings(pre_state, vec![(AgentState::Working, 4), (finished, 5)]);
+                assert!(
+                    !outcome.expect("a readable agent must not error"),
+                    "{pre_state:?} -> {finished:?}: the previous turn ending is not delivery"
+                );
+                assert!(
+                    reads > 2,
+                    "{pre_state:?}: must keep polling past the idle reading"
+                );
+            }
+        }
+    }
+
+    /// Done-means (b) and (d): after that idle/done reading, a later
+    /// `Working` whose sequence is past it is the new prompt starting.
+    #[test]
+    fn an_already_working_agy_pane_working_again_after_idle_is_delivery() {
+        for pre_state in [Some(AgentState::Working), None] {
+            let (outcome, _) = confirm_agy_readings(
+                pre_state,
+                vec![
+                    (AgentState::Working, 4),
+                    (AgentState::Idle, 5),
+                    (AgentState::Working, 6),
+                ],
+            );
+            assert!(
+                outcome.expect("a readable agent must not error"),
+                "{pre_state:?}: Working past the recorded idle sequence confirms delivery"
+            );
+        }
+    }
+
+    /// A `Working` reading past `baseline_seq` but not past the recorded
+    /// idle sequence is still the previous turn — comparing it against the
+    /// baseline instead of the idle sequence would accept it.
+    #[test]
+    fn an_already_working_agy_pane_working_at_the_idle_sequence_is_not_delivery() {
+        let (outcome, _) = confirm_agy_readings(
+            Some(AgentState::Working),
+            vec![(AgentState::Idle, 5), (AgentState::Working, 5)],
+        );
+        assert!(
+            !outcome.expect("a readable agent must not error"),
+            "Working must move past the recorded idle sequence, not just the baseline"
+        );
+    }
+
+    /// Done-means (c): a pane known idle before the send that moves into
+    /// done ran a turn fast enough to finish between polls — still
+    /// delivery, exactly as before.
+    #[test]
+    fn an_idle_agy_pane_moving_into_done_is_still_a_fast_turn() {
+        let (outcome, reads) =
+            confirm_agy_readings(Some(AgentState::Idle), vec![(AgentState::Done, 5)]);
+        assert!(outcome.expect("a readable agent must not error"));
+        assert_eq!(reads, 1, "the first moved reading confirms at once");
+    }
+}

@@ -1,0 +1,181 @@
+#!/bin/sh
+# Install the GitHub-direct pre-push hook into a repository and set
+# multiverse.cutoverRoot (and optionally multiverse.prePushGate).
+#
+# Usage:
+#   install.sh [--force] <repo-path> <root-sha> [gate-command]
+#
+# POSIX sh only. Neutral names only.
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+SRC="$SCRIPT_DIR/pre-push"
+
+usage() {
+    echo "usage: install.sh [--force] <repo-path> <root-sha> [gate-command]" >&2
+}
+
+die() {
+    echo "github-direct-install: $1" >&2
+    exit "${2:-1}"
+}
+
+force=0
+repo_arg=
+root_arg=
+gate_arg=
+seen_pos=0
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --force)
+            force=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage
+            die "unknown option: $1" 2
+            ;;
+        *)
+            seen_pos=$((seen_pos + 1))
+            case $seen_pos in
+                1) repo_arg=$1 ;;
+                2) root_arg=$1 ;;
+                3) gate_arg=$1 ;;
+                *)
+                    usage
+                    die "unexpected argument: $1" 2
+                    ;;
+            esac
+            shift
+            ;;
+    esac
+done
+
+while [ $# -gt 0 ]; do
+    seen_pos=$((seen_pos + 1))
+    case $seen_pos in
+        1) repo_arg=$1 ;;
+        2) root_arg=$1 ;;
+        3) gate_arg=$1 ;;
+        *)
+            usage
+            die "unexpected argument: $1" 2
+            ;;
+    esac
+    shift
+done
+
+if [ -z "$repo_arg" ] || [ -z "$root_arg" ]; then
+    usage
+    exit 2
+fi
+
+if [ ! -f "$SRC" ]; then
+    die "hook source is missing: $SRC"
+fi
+
+if [ ! -d "$repo_arg" ]; then
+    die "not a directory: $repo_arg"
+fi
+
+repo=$(CDPATH='' cd -- "$repo_arg" && pwd) || die "cannot cd to $repo_arg"
+
+if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+    die "not a git repository: $repo"
+fi
+
+root_full=$(git -C "$repo" rev-parse --verify "${root_arg}^{commit}" 2>/dev/null) || \
+    die "root sha is not a commit in this repository: $root_arg"
+
+git -C "$repo" config -- multiverse.cutoverRoot "$root_full"
+if [ -n "${gate_arg:-}" ]; then
+    git -C "$repo" config -- multiverse.prePushGate "$gate_arg"
+fi
+
+hooks_path=$(git -C "$repo" config --get core.hooksPath) || hooks_path=
+
+if [ -n "$hooks_path" ]; then
+    dest_dir=$(git -C "$repo" rev-parse --git-path hooks)
+    case $dest_dir in
+        /*) ;;
+        *) dest_dir="$repo/$dest_dir" ;;
+    esac
+
+    toplevel=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || toplevel=
+    rel=$hooks_path
+    case $hooks_path in
+        /*)
+            if [ -n "$toplevel" ]; then
+                case $hooks_path in
+                    "$toplevel"/*) rel=${hooks_path#"$toplevel"/} ;;
+                    "$toplevel") rel=. ;;
+                    *) rel= ;;
+                esac
+            fi
+            ;;
+    esac
+    tracked=
+    if [ -n "$rel" ]; then
+        tracked=$(git -C "$repo" ls-files -- "$rel")
+    fi
+    if [ -n "$tracked" ]; then
+        echo "github-direct-install: core.hooksPath is $hooks_path, which is tracked in this repository." >&2
+        echo "github-direct-install: copy $SRC into that directory yourself, or merge the cutover-root check into the existing tracked hook, rather than overwriting tracked files." >&2
+        echo "github-direct-install: multiverse.cutoverRoot is set to $root_full." >&2
+        if [ -n "${gate_arg:-}" ]; then
+            echo "github-direct-install: multiverse.prePushGate is set." >&2
+        fi
+        exit 2
+    fi
+else
+    common=$(git -C "$repo" rev-parse --git-common-dir)
+    case $common in
+        /*) ;;
+        *) common="$repo/$common" ;;
+    esac
+    dest_dir="$common/hooks"
+fi
+
+dest="$dest_dir/pre-push"
+backup=
+
+mkdir -p "$dest_dir"
+
+if [ -e "$dest" ]; then
+    if cmp -s "$SRC" "$dest"; then
+        chmod 0755 "$dest"
+    else
+        if [ "$force" -ne 1 ]; then
+            die "existing pre-push hook at $dest differs; pass --force to replace it (a backup will be saved)"
+        fi
+        epoch=$(date +%s)
+        backup="$dest.bak-$epoch"
+        cp "$dest" "$backup"
+        cp "$SRC" "$dest"
+        chmod 0755 "$dest"
+    fi
+else
+    cp "$SRC" "$dest"
+    chmod 0755 "$dest"
+fi
+
+echo "github-direct-install: repo $repo"
+echo "github-direct-install: multiverse.cutoverRoot $root_full"
+if [ -n "${gate_arg:-}" ]; then
+    echo "github-direct-install: multiverse.prePushGate $gate_arg"
+else
+    echo "github-direct-install: multiverse.prePushGate (unset)"
+fi
+echo "github-direct-install: hook $dest"
+if [ -n "$backup" ]; then
+    echo "github-direct-install: backup $backup"
+fi

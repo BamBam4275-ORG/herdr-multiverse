@@ -1,0 +1,84 @@
+{
+  "id": "backlog-configured-prefix",
+  "description": "All cwd-scoped backlog verbs select the longest configured root, including from a nested lane directory with its own .multiverse directory. The configured root is the parent of the sandbox git repo (`{{PROJECT:sandbox}}/..`), so neither the git toplevel nor the nearest `.multiverse` ancestor of `src/deep` is the right answer: `show` and `add` run from `src/deep` must read and append the configured root's routing log, and nothing may land in the repo's or the lane's own `.multiverse`. The tree checks reach the configured root through `../` because it is not itself a declared project.",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n",
+        "src/deep/.keep": "",
+        "src/deep/.multiverse/.keep": ""
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}/..\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "backlog",
+        "add",
+        "root work"
+      ],
+      "transcript": [],
+      "capture": {
+        "item": "added (\\S+) to sandbox"
+      },
+      "expect": {
+        "exit": 0,
+        "stdout": "added <ID> to sandbox.",
+        "stderr": ""
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "cwd_subdir": "src/deep",
+      "argv": [
+        "backlog",
+        "show",
+        "{{capture:item}}"
+      ],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "  title: root work\n"
+        ],
+        "stderr": ""
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "cwd_subdir": "src/deep",
+      "argv": [
+        "backlog",
+        "add",
+        "deep work"
+      ],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout": "added <ID> to sandbox.",
+        "stderr": ""
+      }
+    }
+  ],
+  "expect_tree": [
+    {
+      "root": "sandbox",
+      "files": {
+        "../.multiverse/routing.log": {
+          "regex": "\\A<TIMESTAMP>\\tv=1\\tseq=1\\tevent=backlog\\titem=<ID>\\tstate=open\\tpriority=P2\\ttitle=\"root work\"\\t[^\\n]*\\n<TIMESTAMP>\\tv=1\\tseq=2\\tevent=backlog\\titem=<ID>\\tstate=open\\tpriority=P2\\ttitle=\"deep work\"\\t[^\\n]*\\Z"
+        },
+        ".multiverse/routing.log": {
+          "absent": true
+        },
+        "src/deep/.multiverse/routing.log": {
+          "absent": true
+        }
+      }
+    }
+  ]
+}

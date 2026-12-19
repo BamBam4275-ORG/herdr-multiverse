@@ -1,0 +1,307 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  fmt:
+    name: fmt
+    timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  clippy:
+    name: clippy
+    timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  rustdoc:
+    name: rustdoc
+    timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  test:
+    name: test
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    env:
+      RUST_TEST_THREADS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and summarize platform-gated tests
+        run: python3 -B scripts/ci/platform_gated_tests.py --check --platform linux --summary "$GITHUB_STEP_SUMMARY"
+      - name: Test platform-gated test parser
+        run: python3 -B scripts/ci/test_platform_gated_tests.py
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # heavy_suite fixtures must pass the production broker location checks,
+      # which the shared target tree cannot; run them from a private root and
+      # fail rather than skip. See docs/configuration.md.
+      - name: Create private heavy_suite fixture root
+        run: |
+          set -eu
+          root=$(mktemp -d "$HOME/heavy-suite.XXXXXX")
+          echo "MV_HEAVY_SUITE_FIXTURE_ROOT=$root" >> "$GITHUB_ENV"
+      # Capability probes (ps, non-UTF-8 names) fail instead of skipping
+      # here. See docs/configuration.md, "Requiring test capabilities".
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
+        env:
+          MV_REQUIRE_HEAVY_SUITE_INTEGRATION: "1"
+          MV_REQUIRE_CAPABILITIES: all
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: |
+          rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+          if [ -n "${MV_HEAVY_SUITE_FIXTURE_ROOT:-}" ]; then rm -rf -- "$MV_HEAVY_SUITE_FIXTURE_ROOT"; fi
+
+  release-scale-budgets:
+    name: release scale budgets
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    env:
+      RUST_TEST_THREADS: 4
+      MV_STATE_SCALE: "1"
+      MV_REQUIRE_SCALE_BUDGETS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run required scale budgets and print measurements
+        run: cargo test --release --locked -p mv-state --test scale_history release_scale_budgets -- --nocapture
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  release-build:
+    name: release build
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/build.sh
+      - name: Verify plugin and fresh-export boundaries
+        env:
+          MV_TEST_PLUGIN_REQUIRE_CLI: "1"
+          MULTIVERSE_TEST_BIN: target/release/multiverse
+        run: |
+          python3 -B scripts/test_plugin.py
+          python3 -B scripts/release/test_export.py
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  msrv:
+    name: MSRV
+    timeout-minutes: 10
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build on workspace rust-version
+        env:
+          # rust-toolchain.toml pins 1.99.1; force the Cargo.toml rust-version.
+          RUSTUP_TOOLCHAIN: "1.99.0"
+        run: cargo build --workspace --locked
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  deny:
+    name: cargo-deny
+    timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - name: Install cargo-deny
+        run: |
+          set -eu
+          if cargo deny --version 2>/dev/null | grep -qx 'cargo-deny 0.20.2'; then
+            echo "cargo-deny 0.20.2 already present"
+          else
+            cargo install --locked --force --root "$RUNNER_TEMP/deny" cargo-deny@0.20.2
+            echo "$RUNNER_TEMP/deny/bin" >> "$GITHUB_PATH"
+          fi
+      - run: cargo deny check
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  private-names:
+    name: private names
+    timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-private-names.sh
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  secrets:
+    name: secrets scan
+    timeout-minutes: 5
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Load pinned gitleaks version
+        run: |
+          set -eu
+          . scripts/release/gitleaks-version.sh
+          echo "GITLEAKS_VERSION=$GITLEAKS_VERSION" >> "$GITHUB_ENV"
+          echo "GITLEAKS_LINUX_X64_SHA256=$GITLEAKS_LINUX_X64_SHA256" >> "$GITHUB_ENV"
+      - name: Install pinned gitleaks
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${asset}"
+          curl -sSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          # Verify against the literal sha256 pinned in this repo (not fetched
+          # from the same release as the tarball) and against the release's
+          # own checksums file -- both must agree, so a tampered release that
+          # ships a consistent tarball+checksums pair still fails the first.
+          echo "${GITLEAKS_LINUX_X64_SHA256}  ${asset}" | sha256sum -c -
+          grep " ${asset}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$asset" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: gitleaks git --redact --config .gitleaks.toml
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  release-tests:
+    name: real macOS releases
+    timeout-minutes: 20
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build, package, and install real releases
+        run: python3 -B scripts/tests/test_release.py
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: |
+          rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+          rm -rf -- scripts/release-test-* scripts/bootstrap-test-*
+
+  darwin:
+    name: darwin macos crates
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: macos-latest
+    env:
+      RUST_TEST_THREADS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and summarize platform-gated tests
+        run: python3 -B scripts/ci/platform_gated_tests.py --check --platform macos --summary "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test crates with macOS-only cfg
+        # macOS filesystems reject non-UTF-8 names, so only ps is required.
+        env:
+          MV_REQUIRE_CAPABILITIES: process-inspection
+        run: cargo test --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p mv-state
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256

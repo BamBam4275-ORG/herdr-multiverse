@@ -1,0 +1,30 @@
+{
+  "id": "dispatch-queue-empty",
+  "description": "Rust-only (`multiverse queue` has no Python oracle leaf). `multiverse queue` on a missing dispatch-queue directory prints `queue empty`, exits 0, and creates nothing: snapshot is lock-free and a missing directory is an empty queue, so the transcript is empty and the project tree is unchanged. Current role names are not involved.",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["queue"],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout": "queue empty",
+        "stderr": ""
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true }
+  ]
+}

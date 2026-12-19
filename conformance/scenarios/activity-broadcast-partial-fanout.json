@@ -1,0 +1,36 @@
+{
+  "id": "activity-broadcast-partial-fanout",
+  "description": "`activity broadcast` (hub-only — HUB_PROJECT_NAME is the literal string 'multiverse', not configurable) leaves one message in every project [activity.pairs] permits. Decided change 2 (`20261108-b-81cb2b`): a configured `multiverse` project is now implicitly activity-paired with every other project in both directions, so the `multiverse = [\"project-a\"]` grant below no longer leaves project-b unreachable — both leaves are 'sent' and the fan-out is no longer partial. The scenario id and its original 'partial fan-out' framing predate that change and are kept rather than renamed, so the id stays a historical label, not a description of today's behavior. Pure file I/O — no herdr call anywhere on this path.",
+  "projects": {
+    "multiverse": {
+      "git": true,
+      "files": { "README.md": "hub\n" }
+    },
+    "project-a": {
+      "git": true,
+      "files": { "README.md": "a\n" }
+    },
+    "project-b": {
+      "git": true,
+      "files": { "README.md": "b\n" }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.multiverse]\npath = \"{{PROJECT:multiverse}}\"\n\n[projects.project-a]\npath = \"{{PROJECT:project-a}}\"\n\n[projects.project-b]\npath = \"{{PROJECT:project-b}}\"\n\n[activity.pairs]\nmultiverse = [\"project-a\"]\n"
+  },
+  "steps": [
+    {
+      "cwd": "multiverse",
+      "argv": ["activity", "broadcast", "hello all", "--id", "fixed-broadcast-1"],
+      "transcript": [],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "sent      project-a",
+          "sent      project-b",
+          "2 sent, 0 skipped."
+        ]
+      }
+    }
+  ]
+}

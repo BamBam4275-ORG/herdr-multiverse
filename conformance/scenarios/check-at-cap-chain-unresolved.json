@@ -1,0 +1,61 @@
+{
+  "id": "check-at-cap-chain-unresolved",
+  "description": "Card 20261218-b-68c40a: a chain whose only seat has one routed working worker and cap 1 reports UNRESOLVED: ChainExhaustedError and check exits 3. The routing record is required by the shared cap rule; a hand-started pane does not consume the cap.",
+  "dirs": {
+    "codex-home": {}
+  },
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n",
+        ".multiverse/routing.log": "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-scout-aaaaaa\tproject=sandbox\trole=scout\taccount=primary\tpool=codex:primary\tagent=sandbox-scou-pr\tbranch=main\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[accounts.primary]\nkind = \"codex\"\nshort = \"pr\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{{DIR:codex-home}}\"\npool = \"codex:primary\"\n\n[roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\ncodex = \"m\"\n\n[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n\n[projects.sandbox.chains]\nscout = [\"primary\"]\n\n[queue]\nenabled = false\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "accounts",
+        "limit",
+        "primary",
+        "1"
+      ],
+      "transcript": [],
+      "expect": {
+        "exit": 0
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "check"
+      ],
+      "env": {
+        "HERDR_PANE_ID": "w1:p1"
+      },
+      "transcript": [
+        {
+          "match_argv": [
+            "agent",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\": {\"agents\": [{\"name\": \"sandbox-scou-pr\", \"agent_status\": \"working\", \"pane_id\": \"w1:p1\"}]}}\n"
+          }
+        }
+      ],
+      "expect": {
+        "exit": 3,
+        "stdout_contains": [
+          "UNRESOLVED: ChainExhaustedError"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+I'll wait for the suite to finish.
+
+  ● [04:22:15] cargo test --workspace --all-features --locked --no-fail-fast running
+
+>
+────────────────────────────────────────────────────────────────────────────────
+1 task(s) · /tasks

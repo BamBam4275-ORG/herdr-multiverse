@@ -1,0 +1,1554 @@
+#!/usr/bin/env python3
+"""Plugin boundary regressions, run with python3 scripts/test_plugin.py."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import tomllib
+import unittest
+from unittest import mock
+import zlib
+
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _resolve_path(raw, repo):
+    path = Path(raw)
+    if not path.is_absolute():
+        path = repo / path
+    return Path(os.path.abspath(path))
+
+
+def _cli_required(env=None):
+    env = os.environ if env is None else env
+    if env.get("MV_TEST_PLUGIN_REQUIRE_CLI") == "1":
+        return True
+    ci = env.get("CI", "").strip().lower()
+    return bool(ci) and ci not in ("0", "false")
+
+
+def resolve_multiverse_bin(env=None, repo=REPO):
+    """Locate the multiverse CLI binary for real-CLI plugin tests.
+
+    Precedence:
+      1. MULTIVERSE_TEST_BIN, if set and non-empty (no fallback when set).
+      2. ${CARGO_TARGET_DIR:-REPO/target}/debug/multiverse
+      3. ${CARGO_TARGET_DIR:-REPO/target}/release/multiverse
+      4. REPO/bin/multiverse
+
+    Returns (path_or_none, searched_paths).
+    """
+    env = os.environ if env is None else env
+    override = env.get("MULTIVERSE_TEST_BIN", "").strip()
+    if override:
+        candidates = [_resolve_path(override, repo)]
+    else:
+        target_raw = env.get("CARGO_TARGET_DIR", "").strip()
+        target_dir = _resolve_path(target_raw, repo) if target_raw else repo / "target"
+        candidates = [
+            target_dir / "debug/multiverse",
+            target_dir / "release/multiverse",
+            repo / "bin/multiverse",
+        ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate, candidates
+    return None, candidates
+
+
+class PluginTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="plugin-test-", dir=REPO / "scripts")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "plugin checkout's files"
+        (self.root / "scripts").mkdir(parents=True)
+        (self.root / "bin").mkdir()
+        shutil.copy2(REPO / "scripts/plugin-action.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/open-dashboard.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/dashboard-pane.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/inspect-task.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/reclaim-preview.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/reconcile-event.sh", self.root / "scripts")
+        self.manifest = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
+        self.config = Path(self.temp.name) / "plugin config"
+        self.state = Path(self.temp.name) / "plugin state"
+        self.config.mkdir()
+        self.state.mkdir()
+        (self.config / "config.toml").write_text("# isolated config\n")
+        fake_herdr = Path(self.temp.name) / "fake-herdr"
+        fake_herdr.write_text("#!/bin/sh\nexit 99\n")
+        fake_herdr.chmod(0o755)
+        self.env = {
+            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
+            "HOME": self.temp.name,
+            "SHELL": "/bin/true",
+            "HERDR_BIN_PATH": str(fake_herdr),
+            "HERDR_PLUGIN_CONFIG_DIR": str(self.config),
+            "HERDR_PLUGIN_STATE_DIR": str(self.state),
+            "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"focused_pane_id": "w1:p1"}),
+            # Stale ambient overrides must not retarget managed actions.
+            "MULTIVERSE_CONFIG": "/unrelated/config.toml",
+            "MULTIVERSE_STATE_DIR": "/unrelated/state",
+            "MULTIVERSE_INVOCATION": "unrelated-command",
+            "MULTIVERSE_READ_ONLY": "1",
+        }
+        self.binary = self.root / "bin/multiverse"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ)}))\n"
+            "sys.exit(int(os.environ.get('FIXTURE_EXIT', '0')))\n"
+        )
+        self.binary.chmod(0o755)
+        bootstrap = self.root / "scripts/bootstrap-plugin.sh"
+        bootstrap.write_text("#!/bin/sh\necho 'unexpected bootstrap' >&2\nexit 97\n")
+        bootstrap.chmod(0o755)
+
+    def run_entry(self, entry, env=None):
+        return subprocess.run(
+            entry["command"], cwd=self.root, env=self.env if env is None else env,
+            text=True, capture_output=True, check=False,
+        )
+
+    def test_all_manifest_commands_without_plugin_root(self):
+        expected = {
+            "multiverse-doctor": ["doctor"],
+            "multiverse-check": ["check", "--read-only"],
+            "multiverse-accounts": ["accounts"],
+            "multiverse-tasks": ["tasks", "--read-only"],
+            "multiverse-board": ["board", "--all", "--read-only"],
+            "multiverse-start": ["start", "multiverse"],
+            "multiverse-workers": ["workers"],
+            "multiverse-import-python": ["import-python"],
+            "multiverse-inspect-task": ["tasks", "--read-only", "--for-pane", "w1:p1"],
+            "dashboard": ["board", "--all", "--read-only"],
+        }
+        entries = self.manifest["actions"] + self.manifest["panes"]
+        self.assertEqual(
+            {entry["id"] for entry in entries},
+            set(expected) | {"multiverse-dashboard", "multiverse-reclaim-preview"},
+        )
+        dashboard = next(
+            entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-dashboard"
+        )
+        self.assertEqual(dashboard["command"], ["scripts/open-dashboard.sh"])
+        self.assertEqual(dashboard["title"], "Multiverse: Open board")
+        self.assertEqual(dashboard["contexts"], ["global"])
+        for entry in entries:
+            if entry["id"] in ("multiverse-dashboard", "multiverse-reclaim-preview"):
+                continue
+            with self.subTest(entry=entry["id"]):
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = json.loads(result.stdout)
+                self.assertEqual(output["argv"], expected[entry["id"]])
+                env = output["env"]
+                self.assertEqual(env["MULTIVERSE_CONFIG"], str(self.config / "config.toml"))
+                self.assertEqual(env["MULTIVERSE_STATE_DIR"], str(self.state))
+                self.assertEqual(env["HERDR_BIN_PATH"], self.env["HERDR_BIN_PATH"])
+                self.assertEqual(shlex.split(env["MULTIVERSE_INVOCATION"]), [str(self.binary)])
+                if entry["id"] in ("multiverse-start", "multiverse-import-python"):
+                    self.assertNotIn("MULTIVERSE_READ_ONLY", env)
+                else:
+                    self.assertEqual(env["MULTIVERSE_READ_ONLY"], "1")
+
+    def test_dashboard_prints_once_then_hands_over_to_clean_interactive_shell(self):
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "dashboard")
+        self.assertEqual(entry["command"], ["scripts/dashboard-pane.sh"])
+        shell = self.root / "fixture-shell"
+        shell.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "print(json.dumps({'shell': sys.argv[1:], 'env': dict(os.environ)}))\n"
+        )
+        shell.chmod(0o755)
+        for code in (0, 7):
+            with self.subTest(board_exit=code):
+                env = dict(self.env, SHELL=str(shell), FIXTURE_EXIT=str(code))
+                for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                    env.pop(key)
+                result = self.run_entry(entry, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                board, prompt = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(board["argv"], ["board", "--all", "--read-only"])
+                self.assertEqual(board["env"]["MULTIVERSE_READ_ONLY"], "1")
+                self.assertEqual(prompt["shell"], ["-i"])
+                for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                    self.assertNotIn(key, prompt["env"])
+
+    def test_dashboard_shell_fallback_and_config_failure_still_leave_prompt(self):
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "dashboard")
+        (self.config / "config.toml").unlink()
+        for shell in (None, "/no-such-shell", str(self.config)):
+            env = dict(self.env)
+            env.pop("SHELL", None)
+            if shell is not None:
+                env["SHELL"] = shell
+            result = subprocess.run(
+                entry["command"], cwd=self.root, env=env, input="echo shell-ready\nexit 0\n",
+                text=True, capture_output=True, timeout=5, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("config.toml", result.stderr)
+            self.assertEqual(result.stdout, "shell-ready\n")
+
+    def test_missing_config_refuses_global_fallback_before_bootstrap(self):
+        (self.config / "config.toml").unlink()
+        self.binary.unlink()
+        # `import-python`'s whole job is creating this file; it has its own
+        # exemption, checked separately below.
+        # Dashboard talks only to herdr (open-dashboard.sh) and never
+        # reaches plugin-action.sh, so a missing config.toml is not its
+        # error path — covered by the dashboard tests below.
+        entries = [
+            entry
+            for entry in self.manifest["actions"] + self.manifest["panes"]
+            if entry["id"] not in ("multiverse-import-python", "multiverse-dashboard", "dashboard")
+        ]
+        for entry in entries:
+            with self.subTest(entry=entry["id"]):
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("config.toml", result.stderr)
+                self.assertNotIn("unexpected bootstrap", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_import_python_runs_without_an_existing_config(self):
+        (self.config / "config.toml").unlink()
+        entry = next(
+            entry
+            for entry in self.manifest["actions"]
+            if entry["id"] == "multiverse-import-python"
+        )
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["argv"], ["import-python"])
+        env = output["env"]
+        self.assertEqual(env["MULTIVERSE_CONFIG"], str(self.config / "config.toml"))
+        self.assertEqual(env["MULTIVERSE_STATE_DIR"], str(self.state))
+        self.assertNotIn("MULTIVERSE_READ_ONLY", env)
+
+    def test_missing_or_relative_plugin_dirs_are_configuration_errors(self):
+        for key in ("HERDR_PLUGIN_CONFIG_DIR", "HERDR_PLUGIN_STATE_DIR"):
+            for value in (None, "", "relative/path"):
+                with self.subTest(key=key, value=value):
+                    env = self.env.copy()
+                    if value is None:
+                        env.pop(key)
+                    else:
+                        env[key] = value
+                    result = self.run_entry(self.manifest["actions"][0], env)
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    self.assertIn(key, result.stderr)
+
+    def test_invocation_survives_another_working_directory(self):
+        result = self.run_entry(self.manifest["actions"][5])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = json.loads(result.stdout)["env"]
+        invocation = subprocess.run(
+            ["sh", "-c", env["MULTIVERSE_INVOCATION"] + " --version"],
+            cwd=self.temp.name, env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(invocation.returncode, 0, invocation.stderr)
+        self.assertEqual(json.loads(invocation.stdout)["argv"], ["--version"])
+
+    def test_binary_exit_status_is_preserved(self):
+        self.env["FIXTURE_EXIT"] = "7"
+        result = self.run_entry(self.manifest["actions"][0])
+        self.assertEqual(result.returncode, 7, result.stderr)
+
+    def test_missing_binary_uses_last_mile_bootstrap(self):
+        self.binary.unlink()
+        result = self.run_entry(self.manifest["actions"][0])
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertIn("unexpected bootstrap", result.stderr)
+
+    def test_manifest_commands_are_executable_in_the_checkout(self):
+        # Herdr execs these paths directly, with no `sh` prefix (plugin-action.sh's
+        # own header: "Herdr runs these from the plugin directory"). A script that
+        # loses its +x bit — a hand-edit without re-chmod, an editor or transfer
+        # that resets permissions, a `git update-index --chmod=-x` typo — would
+        # fail every fresh `herdr plugin install`/action invoke with "Permission
+        # denied", not just in this checkout: the git-tracked mode is what a new
+        # clone gets.
+        commands = {self.manifest["build"][0]["command"][0]}
+        commands.update(
+            entry["command"][0]
+            for entry in self.manifest["actions"]
+            + self.manifest["panes"]
+            + self.manifest.get("events", [])
+        )
+        for relative in sorted(commands):
+            path = REPO / relative
+            with self.subTest(command=relative):
+                self.assertTrue(path.is_file(), f"{relative} is missing")
+                self.assertTrue(os.access(path, os.X_OK), f"{relative} is not executable")
+
+    def test_start_description_matches_one_shot_board_tab(self):
+        # Hub `start` defaults to an unfocused `board` tab and pane running
+        # one-shot `board --all --read-only`; `--watch` is opt-in via
+        # `--dashboard` or `[board].dashboard_tab` (card 20261204-b-cf3d98).
+        start = next(
+            entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-start"
+        )
+        self.assertIn("unfocused `board` tab and pane", start["description"])
+        self.assertIn("board --all --read-only", start["description"])
+        self.assertIn("--dashboard", start["description"])
+        self.assertIn("[board].dashboard_tab", start["description"])
+        self.assertNotIn("live `dashboard` pane", start["description"])
+        self.assertNotIn("board --all --watch --read-only", start["description"])
+
+    def test_manifest_contract_and_license(self):
+        workspace = tomllib.loads((REPO / "Cargo.toml").read_text())
+        self.assertEqual(self.manifest["version"], workspace["workspace"]["package"]["version"])
+        self.assertEqual(workspace["workspace"]["package"]["license"], "MIT OR Apache-2.0")
+        self.assertTrue((REPO / "LICENSE-MIT").is_file())
+        self.assertTrue((REPO / "LICENSE-APACHE").is_file())
+        self.assertFalse((REPO / "LICENSE").exists())
+        self.assertEqual(self.manifest["platforms"], ["linux", "macos"])
+        self.assertEqual(self.manifest["panes"][0]["placement"], "tab")
+        for key in ("startup", "link_handlers"):
+            self.assertNotIn(key, self.manifest)
+        self.assertEqual(
+            self.manifest.get("events"),
+            [
+                {"on": "pane.agent_status_changed", "command": ["scripts/reconcile-event.sh"]},
+                {"on": "pane.exited", "command": ["scripts/reconcile-event.sh"]},
+            ],
+        )
+        for action in self.manifest["actions"]:
+            expected_context = "pane" if action["id"] == "multiverse-inspect-task" else "global"
+            self.assertEqual(action["contexts"], [expected_context])
+            self.assertNotIn(action["id"], ("multiverse-dispatch", "multiverse-council"))
+
+    def _action(self, action_id):
+        return next(entry for entry in self.manifest["actions"] if entry["id"] == action_id)
+
+    def _event(self, event_name):
+        matches = [
+            entry for entry in self.manifest.get("events", []) if entry.get("on") == event_name
+        ]
+        self.assertEqual(len(matches), 1, f"expected one [[events]] hook for {event_name!r}")
+        return matches[0]
+
+    def test_inspect_context_prefers_focused_pane_and_falls_back_to_agent(self):
+        entry = self._action("multiverse-inspect-task")
+        for context, selector in (
+            ({"focused_pane_id": "w2:p7", "agent_name": "mv-builder-other"}, "w2:p7"),
+            ({"pane_id": "w3:p9"}, "w3:p9"),
+            ({"agent_name": "mv-builder-target"}, "mv-builder-target"),
+        ):
+            with self.subTest(context=context):
+                self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps(context, indent=2)
+                self.env["HERDR_PANE_ID"] = "w99:p99"
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["argv"],
+                                 ["tasks", "--read-only", "--for-pane", selector])
+        for context in ("", "{}", '{"focused_pane_id":"$(touch surprise)"}'):
+            self.env["HERDR_PLUGIN_CONTEXT_JSON"] = context
+            result = self.run_entry(entry)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_reclaim_preview_enumerates_projects_and_never_applies(self):
+        log = self.state / "argv.jsonl"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "assert os.environ['MULTIVERSE_READ_ONLY'] == '1'\n"
+            f"with Path({str(log)!r}).open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:] == ['projects', '--names']: print('first\\nsecond project')\n"
+            "else: print('preview ' + sys.argv[-1])\n"
+        )
+        result = self.run_entry(self._action("multiverse-reclaim-preview"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(calls, [
+            ["projects", "--names"],
+            ["tasks", "--read-only", "--reclaimable", "--", "first"],
+            ["tasks", "--read-only", "--reclaimable", "--", "second project"],
+        ])
+        self.assertTrue(all("--yes" not in call for call in calls))
+        self.assertIn("preview first", result.stdout)
+        self.assertIn("preview second project", result.stdout)
+        for script in ("inspect-task.sh", "reclaim-preview.sh"):
+            self.assertNotIn("--yes", (REPO / "scripts" / script).read_text())
+
+    def _require_multiverse_bin(self, purpose, env=None, repo=REPO):
+        cli, searched = resolve_multiverse_bin(env=env, repo=repo)
+        if cli is not None:
+            return cli
+        checked = ", ".join(str(p) for p in searched)
+        message = f"multiverse CLI not found to {purpose}; checked: {checked}"
+        if _cli_required(env=env):
+            self.fail(
+                f"{message} (required because CI or MV_TEST_PLUGIN_REQUIRE_CLI=1 is set)"
+            )
+        self.skipTest(message)
+
+    def test_task_actions_with_real_reader_and_isolated_herdr(self):
+        reader = self._require_multiverse_bin("check the real task reader")
+        project = Path(self.temp.name) / "project"
+        history = project / ".multiverse"
+        history.mkdir(parents=True)
+        (self.config / "config.toml").write_text(
+            f"[projects.sandbox]\npath = {json.dumps(str(project))}\n"
+        )
+        task = "20261204-critic-aaaaaa"
+        other = "20261204-critic-bbbbbb"
+        lines = []
+        for task_id, pane, name in ((task, "w1:p7", "mv-critic-target"),
+                                    (other, "w1:p8", "mv-critic-other")):
+            lines.extend([
+                f"2026-12-04T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=critic\tagent={name}",
+                f"2026-12-04T00:01:00Z\tevent=started\ttask={task_id}\tpane={pane}",
+            ])
+            task_dir = history / "tasks" / task_id
+            task_dir.mkdir(parents=True)
+            (task_dir / "status").write_text("done")
+        lines.append(f"2026-12-04T00:02:00Z\tevent=result\ttask={task}\tstatus=done\tstate=done\tpane=w1:p7")
+        lines.extend([
+            '2026-12-04T00:00:00Z\tv=1\tseq=6\tevent=backlog\titem=20261204-b-aaaaaa\ttitle="Inspect me"\tpriority=P2\tstate=open',
+            f"2026-12-04T00:03:00Z\tv=1\tseq=7\tevent=backlog\titem=20261204-b-aaaaaa\ttask={task}",
+        ])
+        lines[-2:] = [f"{line}\tcrc32={zlib.crc32(line.encode()):08x}" for line in lines[-2:]]
+        (history / "routing.log").write_text("\n".join(lines) + "\n")
+        argv_log = Path(self.temp.name) / "reader-argv.jsonl"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(argv_log)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"os.execv({str(reader)!r}, [{str(reader)!r}] + sys.argv[1:])\n"
+        )
+        herdr_log = Path(self.temp.name) / "herdr-argv.jsonl"
+        fake = Path(self.env["HERDR_BIN_PATH"])
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(herdr_log)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if os.environ.get('FAIL_HERDR'): sys.exit(99)\n"
+            f"agents = [{{'agent': 'codex', 'agent_status': 'idle', 'name': 'mv-critic-target', 'pane_id': 'w1:p7', 'cwd': {str(project)!r}}},"
+            f"{{'agent': 'codex', 'agent_status': 'idle', 'name': 'mv-critic-other', 'pane_id': 'w1:p8', 'cwd': {str(project)!r}}}]\n"
+            "if sys.argv[1:] == ['agent', 'list']: result = {'agents': agents}\n"
+            f"elif sys.argv[1:] == ['pane', 'get', 'w1:p7']: result = {{'pane': {{'pane_id': 'w1:p7', 'label': {task!r}}}}}\n"
+            "else: sys.exit(98)\n"
+            "print(json.dumps({'result': result}))\n"
+        )
+        def snapshot(path):
+            return {str(p.relative_to(path)): p.read_bytes()
+                    for p in path.rglob("*") if p.is_file()}
+
+        before_project, before_state = snapshot(project), snapshot(self.state)
+        entry = self._action("multiverse-inspect-task")
+        for context in ({"focused_pane_id": "w1:p7"}, {"agent_name": "mv-critic-target"}):
+            self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps(context)
+            result = self.run_entry(entry)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for text in (f"task: {task}", "role: critic", "status: done (recorded)",
+                         "card: 20261204-b-aaaaaa", f"worktree: {project}", f"would close {task}"):
+                self.assertIn(text, result.stdout)
+            self.assertNotIn(other, result.stdout)
+        self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps({"focused_pane_id": "w1:p8"})
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status: done (unrecorded)", result.stdout)
+        self.assertIn("reclaimable: no", result.stdout)
+        self.env["FAIL_HERDR"] = "1"
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reclaimable: unknown", result.stdout)
+        self.env.pop("FAIL_HERDR")
+        self.env["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps({"focused_pane_id": "w9:p99"})
+        result = self.run_entry(entry)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("found 0", result.stderr)
+        result = self.run_entry(self._action("multiverse-reclaim-preview"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"would close {task}", result.stdout)
+        self.assertEqual(snapshot(project), before_project)
+        self.assertEqual(snapshot(self.state), before_state)
+        calls = [json.loads(line) for line in argv_log.read_text().splitlines()]
+        self.assertTrue(all("--yes" not in call for call in calls))
+        self.assertIn(["tasks", "--read-only", "--reclaimable", "--", "sandbox"], calls)
+        herdr_calls = [json.loads(line) for line in herdr_log.read_text().splitlines()]
+        self.assertTrue(herdr_calls)
+        self.assertTrue(all(call[:2] in (["agent", "list"], ["pane", "get"])
+                            for call in herdr_calls), herdr_calls)
+
+    def _dashboard_entry(self):
+        return next(
+            entry
+            for entry in self.manifest["actions"]
+            if entry["id"] == "multiverse-dashboard"
+        )
+
+    def _pane(self, pane_id, workspace_id, label=None):
+        # Field order and nested scroll/agent_session match the 0.9.5
+        # `pane list` capture in fixtures/herdr/pane-list-0.9.5.json so
+        # the script's awk walker is exercised against the live shape.
+        pane = {
+            "agent_status": "unknown",
+            "cwd": "/tmp",
+            "focused": False,
+            "foreground_cwd": "/tmp",
+        }
+        if label is not None:
+            pane["label"] = label
+        pane["pane_id"] = pane_id
+        pane["revision"] = 0
+        pane["scroll"] = {
+            "max_offset_from_bottom": 0,
+            "offset_from_bottom": 0,
+            "viewport_rows": 40,
+        }
+        pane["tab_id"] = f"{workspace_id}:t1"
+        pane["terminal_id"] = "term_1"
+        pane["workspace_id"] = workspace_id
+        return pane
+
+    def _install_dashboard_herdr(self, panes, pretty=False, raw=None):
+        if raw is None:
+            payload = {
+                "id": "cli:pane:list",
+                "result": {"panes": panes, "type": "pane_list"},
+            }
+            text = (
+                json.dumps(payload, indent=2)
+                if pretty
+                else json.dumps(payload, separators=(",", ":"))
+            )
+        else:
+            text = raw
+        json_path = Path(self.temp.name) / "pane-list.json"
+        json_path.write_text(text)
+        log = Path(self.temp.name) / "fake-herdr.log"
+        if log.exists():
+            log.unlink()
+        fake = Path(self.temp.name) / "fake-herdr"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"log={shlex.quote(str(log))}\n"
+            f"json={shlex.quote(str(json_path))}\n"
+            "printf '%s\\n' \"$*\" >> \"$log\"\n"
+            'if [ "${1:-}" = "pane" ] && [ "${2:-}" = "list" ]; then\n'
+            '    cat "$json"\n'
+            "    exit 0\n"
+            "fi\n"
+            'if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "pane" ]; then\n'
+            '    if [ "${3:-}" = "focus" ] || [ "${3:-}" = "open" ]; then\n'
+            "        exit 0\n"
+            "    fi\n"
+            "fi\n"
+            'echo "fake-herdr: unexpected argv: $*" >&2\n'
+            "exit 98\n"
+        )
+        fake.chmod(0o755)
+        self.env["HERDR_BIN_PATH"] = str(fake)
+        self._herdr_log = log
+        return log
+
+    def _herdr_argv_log(self):
+        if not getattr(self, "_herdr_log", Path("/nonexistent")).exists():
+            return []
+        return self._herdr_log.read_text().splitlines()
+
+    def _assert_no_close_or_kill(self, lines):
+        joined = "\n".join(lines)
+        for needle in ("close", "kill", "pkill", "killall"):
+            self.assertNotIn(needle, joined)
+
+    def _run_dashboard(self, env=None):
+        return self.run_entry(self._dashboard_entry(), env)
+
+    def test_dashboard_opens_when_no_labeled_pane(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w51:p1", "w51"),
+                self._pane("w52:p2", "w52", label="some other tab"),
+            ]
+        )
+        trap_dir = Path(self.temp.name) / "path-trap"
+        trap_dir.mkdir()
+        trap_log = Path(self.temp.name) / "path-trap.log"
+        trap = trap_dir / "herdr"
+        trap.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(trap_log))}\n"
+            "echo 'path-trap herdr must not run' >&2\n"
+            "exit 96\n"
+        )
+        trap.chmod(0o755)
+        self.env["PATH"] = str(trap_dir) + os.pathsep + self.env["PATH"]
+        self.binary.unlink()
+        (self.config / "config.toml").unlink()
+        result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("opening multiverse dashboard", result.stdout)
+        lines = self._herdr_argv_log()
+        self.assertEqual(lines[0], "pane list")
+        self.assertEqual(
+            lines[1],
+            "plugin pane open --plugin multiverse --entrypoint dashboard",
+        )
+        self.assertEqual(len(lines), 2)
+        self._assert_no_close_or_kill(lines)
+        self.assertFalse(trap_log.exists(), trap_log.read_text() if trap_log.exists() else "")
+
+    def test_dashboard_focuses_existing_labeled_pane(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w51:p1", "w51"),
+                self._pane(
+                    "w52:p99",
+                    "w52",
+                    label="Multiverse Board",
+                ),
+            ]
+        )
+        result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w52:p99", result.stdout)
+        lines = self._herdr_argv_log()
+        self.assertEqual(lines, ["pane list", "plugin pane focus w52:p99"])
+        self._assert_no_close_or_kill(lines)
+
+    def test_dashboard_prefers_current_workspace(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w52:p99", "w52", label="Multiverse Board"),
+                self._pane("w99:p1", "w99", label="Multiverse Board"),
+            ]
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w99"
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w99:p1", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w99:p1"],
+        )
+
+    def test_dashboard_focuses_session_pane_when_workspace_has_none(self):
+        self._install_dashboard_herdr(
+            [self._pane("w52:p99", "w52", label="Multiverse Board")]
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w1"
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w52:p99", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w52:p99"],
+        )
+
+    def test_dashboard_parses_pretty_json_and_real_0_9_5_capture(self):
+        self._install_dashboard_herdr(
+            [self._pane("w7:p3", "w7", label="Multiverse Board")],
+            pretty=True,
+        )
+        result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w7:p3"],
+        )
+
+        capture = json.loads((REPO / "fixtures/herdr/pane-list-0.9.5.json").read_text())
+        capture["result"]["panes"].append(
+            self._pane("w99:p1", "w99", label="Multiverse Board")
+        )
+        self._install_dashboard_herdr(
+            None, raw=json.dumps(capture, separators=(",", ":"))
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w99"
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w99:p1"],
+        )
+
+    def test_dashboard_falls_back_to_path_herdr_without_bin_path(self):
+        self._install_dashboard_herdr([])
+        bindir = Path(self.temp.name) / "path-herdr"
+        bindir.mkdir()
+        shutil.copy2(Path(self.env["HERDR_BIN_PATH"]), bindir / "herdr")
+        env = self.env.copy()
+        env.pop("HERDR_BIN_PATH")
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        result = self._run_dashboard(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("opening multiverse dashboard", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            [
+                "pane list",
+                "plugin pane open --plugin multiverse --entrypoint dashboard",
+            ],
+        )
+
+    def test_reconcile_events_wake_status_file_gated_reconcile(self):
+        log = self.state / "event-argv.jsonl"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"log = Path({str(log)!r})\n"
+            "with log.open('a') as out:\n"
+            "    out.write(json.dumps({'argv': sys.argv[1:], 'env': {\n"
+            "        'MULTIVERSE_CONFIG': os.environ.get('MULTIVERSE_CONFIG'),\n"
+            "        'MULTIVERSE_STATE_DIR': os.environ.get('MULTIVERSE_STATE_DIR'),\n"
+            "        'MULTIVERSE_READ_ONLY': os.environ.get('MULTIVERSE_READ_ONLY'),\n"
+            "        'HERDR_BIN_PATH': os.environ.get('HERDR_BIN_PATH'),\n"
+            "    }}) + '\\n')\n"
+            "if sys.argv[1:4] == ['tasks', '--read-only', '--for-pane']:\n"
+            "    pane = sys.argv[4]\n"
+            "    fixtures = {\n"
+            "        'w1:p7': ('20261204-critic-aaaaaa', 'sandbox', 'done (unrecorded)'),\n"
+            "        'w1:p8': ('20261204-builder-bbbbbb', 'second project', 'done (unrecorded)'),\n"
+            "        'w1:p9': ('20261204-scout-cccccc', 'sandbox', 'stalled (stalled)'),\n"
+            "        'w1:p10': ('20261204-scout-dddddd', 'sandbox', 'done (recorded)'),\n"
+            "        'w1:p11': ('20261204-builder-eeeeee', 'sandbox', 'done (unrecorded)'),\n"
+            "    }\n"
+            "    if pane not in fixtures:\n"
+            "        sys.stderr.write(f'expected one task for pane {pane!r}; found 0\\n')\n"
+            "        sys.exit(3)\n"
+            "    task_id, project, status = fixtures[pane]\n"
+            "    print(f'task: {task_id}')\n"
+            "    print(f'project: {project}')\n"
+            "    print(f'status: {status}')\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1:4] == ['tasks', '--reconcile', '--']:\n"
+            "    assert 'MULTIVERSE_READ_ONLY' not in os.environ\n"
+            "    print('reconciled ' + sys.argv[4])\n"
+            "    sys.exit(int(os.environ.get('FIXTURE_RECONCILE_EXIT', '0')))\n"
+            "if sys.argv[1:] == ['status', '--write', '--trigger', 'event']:\n"
+            "    assert 'MULTIVERSE_READ_ONLY' not in os.environ\n"
+            "    sys.exit(int(os.environ.get('FIXTURE_SNAPSHOT_EXIT', '0')))\n"
+            "sys.exit(95)\n"
+        )
+        self.binary.chmod(0o755)
+
+        def read_calls():
+            if not log.exists():
+                return []
+            return [json.loads(line) for line in log.read_text().splitlines()]
+
+        def clear_calls():
+            if log.exists():
+                log.unlink()
+
+        def fire(event_name, payload, extra_env=None):
+            env = self.env.copy()
+            env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+            env["HERDR_PLUGIN_EVENT"] = event_name
+            env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
+            if extra_env:
+                env.update(extra_env)
+            return self.run_entry(self._event(event_name), env)
+
+        # 1. Both registered events wake reconcile for an unrecorded task's project.
+        for event_name, payload, expected_pane, expected_project in (
+            (
+                "pane.agent_status_changed",
+                {
+                    "event": "pane.agent_status_changed",
+                    "data": {"pane_id": "w1:p7", "agent_status": "idle"},
+                },
+                "w1:p7",
+                "sandbox",
+            ),
+            (
+                "pane.exited",
+                {"event": "pane.exited", "data": {"pane_id": "w1:p8"}},
+                "w1:p8",
+                "second project",
+            ),
+        ):
+            with self.subTest(event=event_name):
+                clear_calls()
+                result = fire(event_name, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = read_calls()
+                self.assertEqual(
+                    [c["argv"] for c in calls],
+                    [
+                        ["tasks", "--read-only", "--for-pane", expected_pane],
+                        ["tasks", "--reconcile", "--", expected_project],
+                        ["status", "--write", "--trigger", "event"],
+                    ],
+                )
+                self.assertEqual(calls[0]["env"]["MULTIVERSE_READ_ONLY"], "1")
+                self.assertIsNone(calls[1]["env"]["MULTIVERSE_READ_ONLY"])
+                self.assertIsNone(calls[2]["env"]["MULTIVERSE_READ_ONLY"])
+                for call in calls:
+                    self.assertEqual(
+                        call["env"]["MULTIVERSE_CONFIG"], str(self.config / "config.toml")
+                    )
+                    self.assertEqual(call["env"]["MULTIVERSE_STATE_DIR"], str(self.state))
+                    self.assertEqual(call["env"]["HERDR_BIN_PATH"], self.env["HERDR_BIN_PATH"])
+
+        # 2. Status-file gate: Herdr `done` label or pane exit without an
+        #    unrecorded status file must never trigger reconcile.
+        for event_name, payload in (
+            (
+                "pane.agent_status_changed",
+                {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p9", "agent_status": "done"}},
+            ),
+            ("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p9"}}),
+            (
+                "pane.agent_status_changed",
+                {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p10", "agent_status": "done"}},
+            ),
+            ("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w99:p99"}}),
+        ):
+            with self.subTest(gated=event_name, pane=payload["data"]["pane_id"]):
+                clear_calls()
+                result = fire(event_name, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = read_calls()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["argv"][:3], ["tasks", "--read-only", "--for-pane"])
+
+        # 3. Cheap short-circuits: `working` status change and unsafe pane_id
+        #    never even spawn the binary.
+        for event_name, payload in (
+            (
+                "pane.agent_status_changed",
+                {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p7", "agent_status": "working"}},
+            ),
+            (
+                "pane.exited",
+                {"event": "pane.exited", "data": {"pane_id": "$(touch surprise)"}},
+            ),
+        ):
+            with self.subTest(short_circuit=payload["data"]):
+                clear_calls()
+                result = fire(event_name, payload)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(read_calls(), [])
+
+        # 4. Debounce suppresses rapid repeat reconciles for the same task,
+        #    while setting MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS=0 allows immediate re-run.
+        clear_calls()
+        r1 = fire(
+            "pane.agent_status_changed",
+            {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p11", "agent_status": "idle"}},
+        )
+        r2 = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p11"}})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        reconcile_calls = [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]]
+        self.assertEqual(reconcile_calls, [["tasks", "--reconcile", "--", "sandbox"]])
+        self.assertEqual(
+            [c["argv"] for c in read_calls() if "--write" in c["argv"]],
+            [["status", "--write", "--trigger", "event"]],
+        )
+
+        clear_calls()
+        r3 = fire(
+            "pane.exited",
+            {"event": "pane.exited", "data": {"pane_id": "w1:p11"}},
+            extra_env={"MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0"},
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(
+            [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+            [["tasks", "--reconcile", "--", "sandbox"]],
+        )
+
+        # A failed reconcile still refreshes the snapshot and keeps its exit
+        # status; a snapshot failure is visible when reconciliation succeeded.
+        for reconcile_exit, snapshot_exit, expected in ((3, 0, 3), (3, 1, 3), (0, 1, 1)):
+            with self.subTest(reconcile_exit=reconcile_exit, snapshot_exit=snapshot_exit):
+                clear_calls()
+                result = fire(
+                    "pane.exited", {"pane_id": "w1:p11"},
+                    extra_env={
+                        "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0",
+                        "FIXTURE_RECONCILE_EXIT": str(reconcile_exit),
+                        "FIXTURE_SNAPSHOT_EXIT": str(snapshot_exit),
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(read_calls()[-1]["argv"], ["status", "--write", "--trigger", "event"])
+
+        # 4b. Fallback selectors: HERDR_PANE_ID and HERDR_PLUGIN_CONTEXT_JSON
+        #     work when HERDR_PLUGIN_EVENT_JSON has no pane_id.
+        for label, extra in (
+            ("HERDR_PANE_ID", {"HERDR_PANE_ID": "w1:p7", "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0"}),
+            (
+                "HERDR_PLUGIN_CONTEXT_JSON",
+                {
+                    "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"pane_id": "w1:p8"}),
+                    "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "0",
+                },
+            ),
+        ):
+            with self.subTest(fallback=label):
+                clear_calls()
+                result = fire("pane.exited", {}, extra_env=extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    len([c for c in read_calls() if "--reconcile" in c["argv"]]),
+                    1,
+                )
+
+        # 5. Missing config/binary is a quiet no-op (never bootstraps);
+        #    invalid plugin dir env exits 3; script never passes --yes.
+        self.assertNotIn("--yes", (REPO / "scripts/reconcile-event.sh").read_text())
+        for key in ("HERDR_PLUGIN_CONFIG_DIR", "HERDR_PLUGIN_STATE_DIR"):
+            env = self.env.copy()
+            env[key] = "relative/path"
+            result = self.run_entry(self._event("pane.exited"), env)
+            self.assertEqual(result.returncode, 3, result.stderr)
+        (self.config / "config.toml").unlink()
+        self.binary.unlink()
+        result = fire("pane.exited", {"pane_id": "w1:p7"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("unexpected bootstrap", result.stderr)
+
+    def test_reconcile_events_with_real_cli_and_isolated_herdr(self):
+        cli = self._require_multiverse_bin("check real event reconcile")
+        project = Path(self.temp.name) / "project"
+        history = project / ".multiverse"
+        history.mkdir(parents=True)
+        (self.config / "config.toml").write_text(
+            f"[projects.sandbox]\npath = {json.dumps(str(project))}\n"
+        )
+        ambient = Path(self.temp.name) / "ambient"
+        ambient.mkdir()
+        self.env["MULTIVERSE_STATE_DIR"] = str(ambient)
+        self.env["MULTIVERSE_CONFIG"] = str(ambient / "config.toml")
+        snapshot = self.state / "status/status.json"
+
+        def assert_snapshot():
+            self.assertTrue(snapshot.is_file(), "event must refresh plugin-state snapshot")
+            doc = json.loads(snapshot.read_text())
+            self.assertEqual(doc["producer"]["trigger"], "event")
+            self.assertEqual(doc["kind"], "multiverse.status")
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+            # The reconcile writes project history; its status writer must not
+            # write to config, ambient state, HOME, cwd, or project history.
+            self.assertEqual(list(ambient.iterdir()), [])
+            self.assertEqual(list(self.config.iterdir()), [self.config / "config.toml"])
+            self.assertEqual(
+                list(Path(self.temp.name).rglob("status.json")), [snapshot]
+            )
+
+        task_status_evt = "20261204-critic-111111"
+        task_no_status = "20261204-critic-333333"
+        lines = []
+        for task_id, pane, name, write_status in (
+            (task_status_evt, "w1:p7", "mv-critic-one", True),
+            (task_no_status, "w1:p9", "mv-critic-three", False),
+        ):
+            lines.extend([
+                f"2026-12-04T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=critic\tagent={name}",
+                f"2026-12-04T00:01:00Z\tevent=started\ttask={task_id}\tpane={pane}",
+            ])
+            task_dir = history / "tasks" / task_id
+            task_dir.mkdir(parents=True)
+            if write_status:
+                (task_dir / "result.md").write_text("# Result\nAll good.\n")
+                (task_dir / "status").write_text("done\n")
+        routing_log = history / "routing.log"
+        routing_log.write_text("\n".join(lines) + "\n")
+
+        self.binary.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"os.execv({str(cli)!r}, [{str(cli)!r}] + sys.argv[1:])\n"
+        )
+        self.binary.chmod(0o755)
+        fake = Path(self.env["HERDR_BIN_PATH"])
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"agents = [{{'agent': 'codex', 'agent_status': 'idle', 'name': 'mv-critic-one', 'pane_id': 'w1:p7', 'cwd': {str(project)!r}}},"
+            f"{{'agent': 'codex', 'agent_status': 'done', 'name': 'mv-critic-three', 'pane_id': 'w1:p9', 'cwd': {str(project)!r}}}]\n"
+            "if sys.argv[1:] == ['agent', 'list']: print(json.dumps({'result': {'agents': agents}}))\n"
+            "elif sys.argv[1:3] == ['pane', 'get']: print(json.dumps({'result': {'pane': {'pane_id': sys.argv[3], 'label': 'other'}}}))\n"
+            "elif sys.argv[1:3] == ['pane', 'close']: print(json.dumps({'result': {'closed': True}}))\n"
+            "else: sys.exit(98)\n"
+        )
+        fake.chmod(0o755)
+
+        def fire(event_name, payload):
+            env = self.env.copy()
+            env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+            env["HERDR_PLUGIN_EVENT"] = event_name
+            env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
+            return self.run_entry(self._event(event_name), env)
+
+        # Task with no status file must NOT be reconciled even when Herdr reports done or pane exits.
+        r_no_status = fire(
+            "pane.agent_status_changed",
+            {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p9", "agent_status": "done"}},
+        )
+        self.assertEqual(r_no_status.returncode, 0, r_no_status.stderr)
+        r_no_status_exit = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p9"}})
+        self.assertEqual(r_no_status_exit.returncode, 0, r_no_status_exit.stderr)
+        self.assertNotIn("event=result", routing_log.read_text())
+        self.assertFalse(snapshot.exists())
+
+        # Firing pane.agent_status_changed reconciles task_status_evt (and any other ready task in project).
+        r_status = fire(
+            "pane.agent_status_changed",
+            {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p7", "agent_status": "idle"}},
+        )
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        log_text = routing_log.read_text()
+        self.assertIn(f"event=result\ttask={task_status_evt}\tstatus=done\tstate=reconciled", log_text)
+        self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
+        assert_snapshot()
+        snapshot.write_text("stale snapshot sentinel\n")
+
+        # Add a fresh unrecorded task and prove pane.exited reconciles it too.
+        task_exit_only = "20261204-critic-444444"
+        with routing_log.open("a") as out:
+            out.write(
+                f"2026-12-04T00:05:00Z\tevent=dispatch\ttask={task_exit_only}\trole=critic\tagent=mv-critic-four\n"
+                f"2026-12-04T00:06:00Z\tevent=started\ttask={task_exit_only}\tpane=w1:p12\n"
+            )
+        tdir = history / "tasks" / task_exit_only
+        tdir.mkdir(parents=True)
+        (tdir / "result.md").write_text("# Result\nDone on exit.\n")
+        (tdir / "status").write_text("done\n")
+        r_exit = fire("pane.exited", {"event": "pane.exited", "data": {"pane_id": "w1:p12"}})
+        self.assertEqual(r_exit.returncode, 0, r_exit.stderr)
+        log_text = routing_log.read_text()
+        self.assertIn(f"event=result\ttask={task_exit_only}\tstatus=done\tstate=reconciled", log_text)
+        self.assertNotIn(f"event=result\ttask={task_no_status}", log_text)
+        assert_snapshot()
+
+    def test_hub_start_board_tab_defaults_watch_opt_in_and_stale_reopen(self):
+        cli = self._require_multiverse_bin("check hub start board tab")
+        state_file = Path(self.temp.name) / "fake-herdr-hub-state.json"
+        calls_file = Path(self.temp.name) / "fake-herdr-hub-calls.jsonl"
+        state_file.write_text(json.dumps({
+            "workspaces": [], "tabs": [], "panes": [], "next_id": 1,
+        }))
+        fake = Path(self.temp.name) / "fake-herdr-hub"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"state_path = Path({str(state_file)!r})\n"
+            f"calls_path = Path({str(calls_file)!r})\n"
+            "argv = sys.argv[1:]\n"
+            "with calls_path.open('a') as out: out.write(json.dumps(argv) + '\\n')\n"
+            "state = json.loads(state_path.read_text())\n"
+            "def save(): state_path.write_text(json.dumps(state))\n"
+            "def opt(name):\n"
+            "    if name in argv: return argv[argv.index(name) + 1]\n"
+            "    return None\n"
+            "if argv[:2] == ['workspace', 'list']:\n"
+            "    print(json.dumps({'result': {'workspaces': state['workspaces']}}))\n"
+            "elif argv[:2] == ['pane', 'list']:\n"
+            "    ws = opt('--workspace')\n"
+            "    panes = [p for p in state['panes'] if ws is None or p.get('workspace_id') == ws]\n"
+            "    print(json.dumps({'result': {'panes': panes}}))\n"
+            "elif argv[:2] == ['tab', 'list']:\n"
+            "    ws = opt('--workspace')\n"
+            "    tabs = [t for t in state['tabs'] if ws is None or t.get('workspace_id') == ws]\n"
+            "    print(json.dumps({'result': {'tabs': tabs}}))\n"
+            "elif argv[:2] == ['workspace', 'create']:\n"
+            "    n = state['next_id']; state['next_id'] += 1\n"
+            "    ws_id = f'w{n}'; tab_id = f'{ws_id}:t1'; pane_id = f'{ws_id}:p1'\n"
+            "    ws = {'workspace_id': ws_id, 'label': opt('--label')}\n"
+            "    tab = {'tab_id': tab_id, 'workspace_id': ws_id, 'label': '1', 'pane_count': 1}\n"
+            "    pane = {'pane_id': pane_id, 'tab_id': tab_id, 'workspace_id': ws_id, 'foreground_cwd': opt('--cwd')}\n"
+            "    state['workspaces'].append(ws); state['tabs'].append(tab); state['panes'].append(pane); save()\n"
+            "    print(json.dumps({'result': {'workspace': ws, 'root_pane': pane}}))\n"
+            "elif argv[:2] == ['tab', 'create']:\n"
+            "    n = state['next_id']; state['next_id'] += 1\n"
+            "    ws_id = opt('--workspace'); tab_id = f'{ws_id}:t{n}'; pane_id = f'{ws_id}:p{n}'\n"
+            "    tab = {'tab_id': tab_id, 'workspace_id': ws_id, 'label': opt('--label'), 'pane_count': 1}\n"
+            "    pane = {'pane_id': pane_id, 'tab_id': tab_id, 'workspace_id': ws_id, 'foreground_cwd': opt('--cwd')}\n"
+            "    state['tabs'].append(tab); state['panes'].append(pane); save()\n"
+            "    print(json.dumps({'result': {'tab': tab, 'root_pane': pane}}))\n"
+            "elif argv[:2] == ['pane', 'rename']:\n"
+            "    rest = [a for a in argv[2:] if a != '--']\n"
+            "    for p in state['panes']:\n"
+            "        if p['pane_id'] == rest[0]: p['label'] = rest[1]\n"
+            "    save(); print(json.dumps({'result': {}}))\n"
+            "elif argv[:2] == ['pane', 'run']:\n"
+            "    print(json.dumps({'result': {}}))\n"
+            "else:\n"
+            "    sys.stderr.write(f'unexpected herdr argv: {argv}\\n'); sys.exit(98)\n"
+        )
+        fake.chmod(0o755)
+        self.binary.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            f"os.execv({str(cli)!r}, [{str(cli)!r}] + sys.argv[1:])\n"
+        )
+        self.binary.chmod(0o755)
+
+        config_path = self.config / "config.toml"
+        config_path.write_text("[projects.multiverse]\nshort = \"mv\"\n")
+
+        def run_cli(*args):
+            env = self.env.copy()
+            env["HERDR_BIN_PATH"] = str(fake)
+            env["MULTIVERSE_ALLOW_TEMP_PROJECTS"] = "1"
+            env["MULTIVERSE_CONFIG"] = str(config_path)
+            env["MULTIVERSE_STATE_DIR"] = str(self.state)
+            env.pop("MULTIVERSE_READ_ONLY", None)
+            return subprocess.run(
+                [str(cli), *args],
+                cwd=self.temp.name,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        def read_calls():
+            if not calls_file.exists():
+                return []
+            return [json.loads(line) for line in calls_file.read_text().splitlines()]
+
+        # 1. Default hub start creates a 'board' tab & 'board' pane running board once (no --watch).
+        r1 = run_cli("start", "multiverse")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn("board tab running", r1.stdout)
+        calls1 = read_calls()
+        self.assertTrue(all(c[:2] != ["plugin", "pane"] for c in calls1), calls1)
+        tab_creates = [c for c in calls1 if c[:2] == ["tab", "create"]]
+        self.assertEqual(len(tab_creates), 1, calls1)
+        self.assertIn("board", tab_creates[0])
+        pane_renames = [c for c in calls1 if c[:2] == ["pane", "rename"]]
+        self.assertEqual(len(pane_renames), 1, calls1)
+        self.assertEqual(pane_renames[0][-1], "board")
+        pane_runs = [c for c in calls1 if c[:2] == ["pane", "run"]]
+        self.assertEqual(len(pane_runs), 1, calls1)
+        self.assertIn("board --all --read-only", pane_runs[0][-1])
+        self.assertNotIn("--watch", pane_runs[0][-1])
+        state = json.loads(state_file.read_text())
+        board_panes = [p for p in state["panes"] if p.get("label") == "board"]
+        self.assertEqual(len(board_panes), 1, state)
+
+        # 2. Second start with live board pane leaves it alone.
+        calls_file.unlink()
+        r2 = run_cli("start", "multiverse")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("board tab already open", r2.stdout)
+        self.assertEqual([c for c in read_calls() if c[:2] == ["tab", "create"]], [])
+
+        # 3. Stale record (pane gone, tab record still present) -> start --dashboard reopens with --watch.
+        state = json.loads(state_file.read_text())
+        state["panes"] = [p for p in state["panes"] if p.get("label") != "board"]
+        state_file.write_text(json.dumps(state))
+        calls_file.unlink()
+        r3 = run_cli("start", "multiverse", "--dashboard")
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertIn("board tab running", r3.stdout)
+        calls3 = read_calls()
+        pane_runs3 = [c for c in calls3 if c[:2] == ["pane", "run"]]
+        self.assertEqual(len(pane_runs3), 1, calls3)
+        self.assertIn("board --all --watch --read-only", pane_runs3[0][-1])
+        pane_renames3 = [c for c in calls3 if c[:2] == ["pane", "rename"]]
+        self.assertEqual(pane_renames3[-1][-1], "board")
+
+        # 4. Config `[board].dashboard_tab = ["multiverse"]` adds --watch without the flag.
+        state = json.loads(state_file.read_text())
+        state["panes"] = [p for p in state["panes"] if p.get("label") != "board"]
+        state_file.write_text(json.dumps(state))
+        config_path.write_text(
+            '[board]\ndashboard_tab = ["multiverse"]\n\n[projects.multiverse]\nshort = "mv"\n'
+        )
+        calls_file.unlink()
+        r4 = run_cli("start", "multiverse")
+        self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+        self.assertIn("board tab running", r4.stdout)
+        pane_runs4 = [c for c in read_calls() if c[:2] == ["pane", "run"]]
+        self.assertEqual(len(pane_runs4), 1)
+        self.assertIn("board --all --watch --read-only", pane_runs4[0][-1])
+
+    def test_one_shot_board_clears_screen_and_fits_real_tty_height(self):
+        cli = self._require_multiverse_bin("check real tty board height/clear")
+        project = Path(self.temp.name) / "board-proj"
+        history = project / ".multiverse"
+        history.mkdir(parents=True)
+        config_path = self.config / "config.toml"
+        config_path.write_text(f"[projects.sandbox]\npath = {json.dumps(str(project))}\n")
+        seed_env = self.env.copy()
+        seed_env["MULTIVERSE_CONFIG"] = str(config_path)
+        seed_env["MULTIVERSE_STATE_DIR"] = str(self.state)
+        seed_env.pop("MULTIVERSE_READ_ONLY", None)
+        for idx in range(1, 16):
+            added = subprocess.run(
+                [str(cli), "backlog", "add", f"Backlog card {idx:02d}", "--why", "pty height test"],
+                cwd=str(project),
+                env=seed_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(added.returncode, 0, added.stderr)
+
+        fake = Path(self.temp.name) / "fake-herdr-board"
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['agent', 'list']: print(json.dumps({'result': {'agents': []}}))\n"
+            "else: sys.exit(98)\n"
+        )
+        fake.chmod(0o755)
+
+        def run_in_pty(rows, cols, stale_lines):
+            master, slave = pty.openpty()
+            try:
+                fcntl.ioctl(
+                    slave,
+                    termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0),
+                )
+                env = self.env.copy()
+                env["HERDR_BIN_PATH"] = str(fake)
+                env["MULTIVERSE_CONFIG"] = str(config_path)
+                env["MULTIVERSE_STATE_DIR"] = str(self.state)
+                env["TERM"] = "xterm-256color"
+                env["LINES"] = str(stale_lines)
+                env["COLUMNS"] = "180"
+                def attach_tty():
+                    os.setsid()
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+                with subprocess.Popen(
+                    [str(cli), "board", "--all", "--read-only", "--no-reconcile", "--no-color"],
+                    cwd=str(project),
+                    env=env,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=subprocess.PIPE,
+                    preexec_fn=attach_tty,
+                    close_fds=True,
+                ) as proc:
+                    os.close(slave)
+                    slave = -1
+                    chunks = []
+                    while True:
+                        ready, _, _ = select.select([master], [], [], 5.0)
+                        if not ready:
+                            break
+                        try:
+                            data = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                    stderr = proc.stderr.read().decode("utf-8", "replace")
+                    rc = proc.wait(timeout=10)
+                    self.assertEqual(rc, 0, stderr)
+                    return b"".join(chunks).decode("utf-8", "replace")
+            finally:
+                if slave >= 0:
+                    os.close(slave)
+                os.close(master)
+
+        clear_seq = "\x1b[2J\x1b[H"
+        small_out = run_in_pty(rows=26, cols=100, stale_lines=99)
+        self.assertTrue(
+            small_out.startswith(clear_seq),
+            f"expected clear sequence at start, got {small_out[:40]!r}",
+        )
+        small_lines = small_out[len(clear_seq):].replace("\r\n", "\n").splitlines()
+        self.assertLessEqual(len(small_lines) + 1, 26, f"overflowed 26 rows: {len(small_lines)}")
+        self.assertIn("more", small_out, "26-row window should truncate 15 cards")
+
+        large_out = run_in_pty(rows=54, cols=100, stale_lines=20)
+        self.assertTrue(
+            large_out.startswith(clear_seq),
+            f"expected clear sequence at start, got {large_out[:40]!r}",
+        )
+        large_lines = large_out[len(clear_seq):].replace("\r\n", "\n").splitlines()
+        self.assertLessEqual(len(large_lines) + 1, 54, f"overflowed 54 rows: {len(large_lines)}")
+        self.assertGreater(
+            len(large_lines),
+            len(small_lines),
+            f"expected larger window to show more rows ({len(large_lines)} vs {len(small_lines)})",
+        )
+
+        # Piped (non-tty) output stays free of the clear sequence.
+        env = self.env.copy()
+        env["HERDR_BIN_PATH"] = str(fake)
+        env["MULTIVERSE_CONFIG"] = str(config_path)
+        env["MULTIVERSE_STATE_DIR"] = str(self.state)
+        env["TERM"] = "xterm-256color"
+        piped = subprocess.run(
+            [str(cli), "board", "--all", "--read-only", "--no-reconcile", "--no-color"],
+            cwd=str(project),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(piped.returncode, 0, piped.stderr)
+        self.assertFalse(piped.stdout.startswith(clear_seq))
+
+
+class CliResolverTests(unittest.TestCase):
+    REAL_CLI_TESTS = (
+        "test_task_actions_with_real_reader_and_isolated_herdr",
+        "test_reconcile_events_with_real_cli_and_isolated_herdr",
+        "test_hub_start_board_tab_defaults_watch_opt_in_and_stale_reopen",
+        "test_one_shot_board_clears_screen_and_fits_real_tty_height",
+    )
+
+    def _make_executable(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        return path
+
+    def test_resolver_precedence(self):
+        with tempfile.TemporaryDirectory(prefix="cli-resolver-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            custom_target = root / "custom-target"
+            override_abs = self._make_executable(root / "pinned/multiverse")
+            override_rel = self._make_executable(repo / "rel-bin/multiverse")
+            custom_debug = self._make_executable(custom_target / "debug/multiverse")
+            custom_release = self._make_executable(custom_target / "release/multiverse")
+            repo_debug = self._make_executable(repo / "target/debug/multiverse")
+            repo_release = self._make_executable(repo / "target/release/multiverse")
+            repo_bin = self._make_executable(repo / "bin/multiverse")
+
+            # 1. MULTIVERSE_TEST_BIN wins over everything else (absolute and relative).
+            found, searched = resolve_multiverse_bin(
+                env={
+                    "MULTIVERSE_TEST_BIN": str(override_abs),
+                    "CARGO_TARGET_DIR": str(custom_target),
+                },
+                repo=repo,
+            )
+            self.assertEqual(found, override_abs)
+            self.assertEqual(searched, [override_abs])
+
+            found, searched = resolve_multiverse_bin(
+                env={
+                    "MULTIVERSE_TEST_BIN": "rel-bin/multiverse",
+                    "CARGO_TARGET_DIR": str(custom_target),
+                },
+                repo=repo,
+            )
+            self.assertEqual(found, override_rel)
+            self.assertEqual(searched, [override_rel])
+
+            # Nonexistent MULTIVERSE_TEST_BIN does not silently fall back.
+            missing = root / "does-not-exist/multiverse"
+            found, searched = resolve_multiverse_bin(
+                env={
+                    "MULTIVERSE_TEST_BIN": str(missing),
+                    "CARGO_TARGET_DIR": str(custom_target),
+                },
+                repo=repo,
+            )
+            self.assertIsNone(found)
+            self.assertEqual(searched, [missing])
+
+            # 2. CARGO_TARGET_DIR/debug beats CARGO_TARGET_DIR/release, REPO/target, and REPO/bin.
+            found, _ = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": str(custom_target)},
+                repo=repo,
+            )
+            self.assertEqual(found, custom_debug)
+
+            # Relative CARGO_TARGET_DIR resolves against repo.
+            rel_target = self._make_executable(repo / "alt-target/release/multiverse")
+            found, _ = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": "alt-target"},
+                repo=repo,
+            )
+            self.assertEqual(found, rel_target)
+
+            # 3. CARGO_TARGET_DIR/release beats REPO/target/debug and REPO/bin when debug is absent.
+            custom_debug.unlink()
+            found, _ = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": str(custom_target)},
+                repo=repo,
+            )
+            self.assertEqual(found, custom_release)
+
+            # 4. Empty CARGO_TARGET_DIR falls back to REPO/bin/multiverse (not REPO/target).
+            custom_release.unlink()
+            found, searched = resolve_multiverse_bin(
+                env={"CARGO_TARGET_DIR": str(custom_target)},
+                repo=repo,
+            )
+            self.assertEqual(found, repo_bin)
+            self.assertEqual(
+                searched,
+                [custom_debug, custom_release, repo_bin],
+            )
+
+            # 5. Without CARGO_TARGET_DIR: REPO/target/debug -> /release -> REPO/bin/multiverse.
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_debug)
+
+            # Non-executable debug file is skipped in favor of executable release binary.
+            repo_debug.chmod(0o644)
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_release)
+            repo_debug.unlink()
+
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_release)
+
+            repo_release.unlink()
+            found, _ = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertEqual(found, repo_bin)
+
+            repo_bin.unlink()
+            found, searched = resolve_multiverse_bin(env={}, repo=repo)
+            self.assertIsNone(found)
+            self.assertEqual(searched, [repo_debug, repo_release, repo_bin])
+
+    def test_require_mode_fails_with_nonexistent_multiverse_test_bin(self):
+        with tempfile.TemporaryDirectory(prefix="cli-require-") as tmp:
+            missing = Path(tmp) / "no-such-multiverse"
+
+            def run_real_cli_tests(env_overrides):
+                env = os.environ.copy()
+                env.pop("CI", None)
+                env.pop("MV_TEST_PLUGIN_REQUIRE_CLI", None)
+                env.pop("CARGO_TARGET_DIR", None)
+                env["MULTIVERSE_TEST_BIN"] = str(missing)
+                env.update(env_overrides)
+                result = unittest.TestResult()
+                with mock.patch.dict(os.environ, env, clear=True):
+                    for name in self.REAL_CLI_TESTS:
+                        PluginTests(name).run(result)
+                return result
+
+            for label, overrides in (
+                ("MV_TEST_PLUGIN_REQUIRE_CLI=1", {"MV_TEST_PLUGIN_REQUIRE_CLI": "1"}),
+                ("CI=true", {"CI": "true"}),
+            ):
+                with self.subTest(require=label):
+                    result = run_real_cli_tests(overrides)
+                    self.assertEqual(result.errors, [], result.errors)
+                    self.assertEqual(result.skipped, [], result.skipped)
+                    self.assertEqual(len(result.failures), len(self.REAL_CLI_TESTS))
+                    for _, trace in result.failures:
+                        self.assertIn(str(missing), trace)
+                        self.assertIn("MV_TEST_PLUGIN_REQUIRE_CLI=1", trace)
+
+            for label, overrides in (
+                ("unset", {}),
+                ("CI=false", {"CI": "false", "MV_TEST_PLUGIN_REQUIRE_CLI": "0"}),
+            ):
+                with self.subTest(optional=label):
+                    result = run_real_cli_tests(overrides)
+                    self.assertEqual(result.errors, [], result.errors)
+                    self.assertEqual(result.failures, [], result.failures)
+                    self.assertEqual(len(result.skipped), len(self.REAL_CLI_TESTS))
+                    for _, reason in result.skipped:
+                        self.assertIn(str(missing), reason)
+
+
+def load_tests(loader, tests, _pattern):
+    # Pass top_level_dir on every discover: Python 3.12 keeps the first
+    # call's top-level directory, so a later start dir outside it fails
+    # with "Start directory is not importable".
+    tests_dir = REPO / "scripts/tests"
+    # Keep bootstrap lifecycle regressions in the plugin boundary check.
+    tests.addTests(loader.discover(str(tests_dir), pattern="test_bootstrap.py", top_level_dir=str(tests_dir)))
+    # Keep signed-release bootstrap regressions (local mirror, gh absent) there too.
+    tests.addTests(loader.discover(str(tests_dir), pattern="test_bootstrap_signed.py", top_level_dir=str(tests_dir)))
+    # Keep private-name regressions (git-grep ERE validity) in the plugin boundary check.
+    tests.addTests(loader.discover(str(tests_dir), pattern="test_private_names.py", top_level_dir=str(tests_dir)))
+    # Keep changelog-fragment-collector regressions in the plugin boundary check.
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/release"),
+            pattern="test_collect_changelog.py",
+            top_level_dir=str(REPO / "scripts/release"),
+        )
+    )
+    # Keep local signed-gate regressions in the required plugin boundary check.
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/ci"),
+            pattern="test_gate.py",
+            top_level_dir=str(REPO / "scripts/ci"),
+        )
+    )
+    # Keep self-hosted host-role coordinator regressions in the required plugin
+    # boundary check (python3 only; fake ssh, no cargo).
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/ci"),
+            pattern="test_orchestrate.py",
+            top_level_dir=str(REPO / "scripts/ci"),
+        )
+    )
+    # Keep GitHub Actions self-hosted hygiene in the required plugin boundary
+    # check (python3 stdlib only; line-based workflow text, no cargo).
+    tests.addTests(
+        loader.discover(
+            str(REPO / "scripts/ci"),
+            pattern="test_workflows.py",
+            top_level_dir=str(REPO / "scripts/ci"),
+        )
+    )
+    # test_release.py imports BootstrapTests into its own module namespace, so
+    # a plain loader.discover(pattern="test_release.py") would also re-collect
+    # and re-run every test_bootstrap.py test added above, under the same
+    # class, for no extra coverage. Load RealReleaseTests directly instead.
+    sys.path.insert(0, str(tests_dir))
+    try:
+        import test_release
+    finally:
+        sys.path.remove(str(tests_dir))
+    # RealReleaseTests' two build-dependent tests only work after `python3
+    # scripts/tests/test_release.py` itself has built real macOS release
+    # archives and recorded them on the class (build_env/built_binaries); run
+    # here, without that setup, they would reach for a real cargo/rustup
+    # toolchain (or crash on the missing attributes). Skip exactly those two
+    # with a clear reason instead of wiring a real build into this fast,
+    # required check — everything else RealReleaseTests inherits uses the
+    # same fake-release fixture as test_bootstrap.py and runs normally here.
+    build_dependent = (
+        "test_missing_release_builds_from_source",
+        "test_each_packaged_target_installs_exact_binary",
+    )
+    reason = (
+        "needs a real macOS cargo/rustup toolchain and network access; "
+        "covered by CI's real macOS releases job; run scripts/tests/test_release.py directly"
+    )
+    for name in build_dependent:
+        setattr(
+            test_release.RealReleaseTests,
+            name,
+            unittest.skip(reason)(getattr(test_release.RealReleaseTests, name)),
+        )
+    tests.addTests(loader.loadTestsFromTestCase(test_release.RealReleaseTests))
+    return tests
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    program = unittest.main(exit=False)
+    skipped = len(program.result.skipped)
+    if skipped:
+        sys.stderr.write(f"SKIP: {skipped} test(s) skipped\n")
+    sys.exit(0 if program.result.wasSuccessful() else 1)

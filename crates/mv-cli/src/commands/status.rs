@@ -1,0 +1,3427 @@
+//! `multiverse status`: the versioned fleet status feed and snapshot writer,
+//! schema v1 (`docs/proposals/status-feed.md` §4, slices 1–3 of §6; card
+//! `20261204-b-b04f14`).
+//!
+//! One line of JSON built from the typed structs below, so only declared
+//! fields can ever appear: `fleet` (with `halt`), `seats`, `projects`, and
+//! `blocked`.
+//!
+//! Plain `status` (neither `--json` nor `--write`) prints a short text view
+//! instead: each project's queue, seat pin, single-vendor-review flag, and
+//! borrowed Critics, read from config and routing logs only. When the
+//! dispatch queue has waiting tickets it adds one line,
+//! `queue: N waiting (oldest 12m)`; an empty or missing queue prints
+//! nothing extra. An unreadable store prints `queue: unreadable
+//! (corrupt ticket <file>); multiverse queue cancel <id>` instead of
+//! looking like an empty queue. It never asks Herdr and never writes.
+//!
+//! `--json` reads only; `--write` refreshes configured `[accounts.<name>.usage]`
+//! providers (throttled by `min_interval_s`), re-probes stale GitHub
+//! freshness entries, and atomically replaces
+//! `<state>/status/status.json` at mode 0600, using the same serialized
+//! document. `--json` alone never probes GitHub. Concurrent writers take a monotonic collection-start generation
+//! from `<state>/status/status.generation` and sample `generated_at` while
+//! holding `<state>/status/status.lock` before collecting. They reacquire
+//! that lock for compare-and-replace, advancing the published generation
+//! sidecar before replacing the snapshot. A crash between those writes
+//! leaves the sidecar ahead, so older writers still skip with exit 0.
+//! The lock is never held across collection.
+//! `--write` is refused under `MULTIVERSE_READ_ONLY=1` before any
+//! provider runs or anything is written; a periodic writer passes the
+//! hidden `--interval-seconds N`, recorded as `producer.interval_s`.
+//! Neither mode reconciles, stamps `orchestrator-pass`, spawns `grok`, or
+//! touches the Claude token cache. `--json` alone never runs a
+//! seat-usage provider or writes `gauge-state.json`. Seat usage comes from
+//! the stored gauge (`<state>/gauge-state.json`) only. Herdr is asked `agent list`, plus
+//! exactly one visible pane read per agent Herdr reports `blocked` (never
+//! for non-blocked panes); each read is classified through the shared
+//! vendor-aware classifiers (`blocking_prompt::classify_prompt`, then
+//! `runner::attention_reason_for`) and the pane text and quote are
+//! discarded in memory, never emitted. When `agent list` fails,
+//! `producer.herdr_ok` is `false` and every Herdr-derived field
+//! (`fleet.workers`, `fleet.working`, `fleet.unrecognized`, `seats[].open`,
+//! `projects[].nexus.*`, `projects[].lanes.*`, `blocked`) is `null`, never
+//! `0` or `[]`.
+//!
+//! `fleet.heavy_slots` (§4b, D4) is likewise a state-file fact, read from
+//! `heavy_store::snapshot` without taking `heavy.lock` or creating anything
+//! under `<state>/heavy/`. Each configured pool (`local` always, `remote` only
+//! with `[heavy] build_host`) reports capacity, held, holders and waiters;
+//! no `heavy/` directory reads as an idle pool, while an unreadable or
+//! corrupt heavy store is `null`, never an idle pool. An external holder of
+//! the configured `[heavy] host_lock` is `external`, not `orphaned`.
+//!
+//! `fleet.grants` (§4a) is a state-file fact, so Herdr being down never
+//! nulls it. Grants are read from an atomic snapshot without taking or
+//! creating `dispatch.lock`, even while dispatch holds it. A missing
+//! `grant-state.json` is an empty object; corrupt or unsupported state or
+//! an I/O error is `null`, never zero reservations. Grant `reason`,
+//! `operator` and notice state are never emitted.
+//!
+//! `fleet.dispatch_queue` is likewise a state-file fact, read from the
+//! lock-free dispatch-queue snapshot plus `telemetry.jsonl`. `null` only
+//! when the store is unreadable (the existing unknown-store convention,
+//! same as `fleet.grants` / `fleet.heavy_slots`); a missing or empty
+//! queue is `{ waiting: 0, by_project: [] }`. `schema_version` stays 1.
+//! Herdr being down never nulls it. When `null`, plain `status` still
+//! prints the unreadable line so the wedge is visible.
+//!
+//! `projects[].degraded` (card `20261218-b-79595e`) is likewise a
+//! state-file fact, added only when the project's history is incomplete and
+//! absent otherwise: `unrecorded_outcomes` and `retry_since` from sweep's
+//! `<state>/routing-retry/<project>.json` marker (outcomes a routing-log
+//! append refused, retried by the next sweep), and `damaged_routing_lines`,
+//! the lines every reader skips. Plain `status` prints a `degraded:` line
+//! under the project for each. A Herdr listing the status cycle could not
+//! get is `producer.herdr_ok: false`, as before.
+//!
+//! No-secrets rule (§5): the document carries names, counts, percentages,
+//! enums and UTC timestamps only. No path, URL, host, credential, account
+//! identity, pane/dialog/brief/mail text, `BlockingPrompt.quote`, free-text
+//! config field, breaker `evidence_path`, or gauge label is ever copied in.
+//! A halt reason is redacted with [`mv_core::redact::redact`] and cut to
+//! 120 characters. Stored timestamps are re-parsed and re-emitted as RFC
+//! 3339 UTC with `Z`; an unparsable one becomes `null` rather than being
+//! echoed.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use clap::ArgMatches;
+use serde::{Deserialize, Serialize, Serializer};
+use time::OffsetDateTime;
+
+#[cfg(test)]
+use mv_board::card::{DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome};
+use mv_config::load::{Account, Config, Project};
+use mv_config::roles::Role;
+use mv_engine::breaker;
+use mv_engine::queue::{status_view, wait_seconds_since, QueueStatusView};
+use mv_state::gauge::{GaugeEntry, GaugeMap};
+use mv_state::github_freshness::{self, GithubFreshness};
+use mv_state::grant_store;
+use mv_state::heavy_store;
+use mv_state::index::{records as index_records, Selector};
+use mv_state::log::LogRecord;
+use mv_state::pane_watch_store::PaneMap;
+use mv_state::paths::is_valid_task_id;
+use mv_state::queue_store;
+use mv_state::tasks::{StatusRead, SweepTask, TaskRef, TaskStatus};
+
+use super::board_data::{
+    cached_lane_porcelain, fetch_live_agents, herdr_binary, index_task_events, is_writing_role,
+    LaneProbeCache, TaskEvents,
+};
+use super::doctor::state_dir_from_config;
+use super::fleet_facts::{
+    configured_projects, cycle_stamps, cycling_and_parked, mail_state, owed_asks, project_short,
+    projects_in_declaration_order, seat_open_count, worker_counts, LiveAgent, MailState,
+    WorkerCounts,
+};
+use super::workers::GrantReservations;
+use crate::exit::Failure;
+
+/// Bumped only on a removal, rename, or change of meaning (§4 Versioning).
+const SCHEMA_VERSION: u32 = 1;
+const KIND: &str = "multiverse.status";
+const STATUS_SNAPSHOT_FILENAME: &str = "status.json";
+const STATUS_GENERATION_FILENAME: &str = "status.generation";
+const STATUS_LOCK_FILENAME: &str = "status.lock";
+/// `read_halt_state`'s own fail-closed placeholder reason.
+const UNREADABLE_HALT_REASON: &str = "halt state is unreadable";
+/// The reason prefixes `down` and `upgrade-prep` write (`lifecycle.rs`).
+const FLEET_DOWN_PREFIXES: &[&str] = &["fleet down: ", "fleet upgrade-prep: "];
+const HALT_REASON_MAX_CHARS: usize = 120;
+const PASSDOWN_VALUES: &[&str] = &["up", "pending", "wrapped", "quota-pending", "quota-wrapped"];
+/// Reason string [`mv_engine::runner::attention_reason_for`] returns for a
+/// folder/workspace trust dialog (`runner.rs` `TRUST_DIALOG`).
+const TRUST_DIALOG_REASON: &str = "trust dialog";
+/// Normalized rule identifier emitted in `blocked[].rule` when the shared
+/// trust-dialog detector matches.
+const TRUST_DIALOG_RULE: &str = "trust_dialog";
+
+#[derive(Debug, Serialize)]
+struct StatusDoc {
+    schema_version: u32,
+    kind: &'static str,
+    generated_at: String,
+    producer: Producer,
+    fleet: Fleet,
+    seats: Vec<Seat>,
+    projects: Vec<ProjectStatus>,
+    blocked: Option<Vec<BlockedEntry>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct BlockedEntry {
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    seat: Option<String>,
+    dialog_kind: &'static str,
+    rule: Option<String>,
+    since: Option<String>,
+    age_s: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct Producer {
+    version: &'static str,
+    trigger: &'static str,
+    /// `null` for an on-demand `command` run; a periodic writer sets it.
+    interval_s: Option<u32>,
+    herdr_ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Fleet {
+    max_concurrent: u32,
+    workers: Option<u32>,
+    working: Option<u32>,
+    unrecognized: Option<u32>,
+    halt: Halt,
+    /// `null` when the heavy-slot state is unknown (§4b), never idle.
+    heavy_slots: Option<HeavySlots>,
+    /// `null` when the grant state is unknown (§4a), never zero.
+    grants: Option<Grants>,
+    /// Own-queue projects' lanes against their own `max_lanes` (§4c); these
+    /// lanes never count toward `max_concurrent`.
+    own_queues: Vec<OwnQueue>,
+    /// Live dispatch-queue tickets; `null` only when the store is
+    /// unreadable, never an empty object. An empty queue is
+    /// `{ waiting: 0, by_project: [] }`.
+    dispatch_queue: Option<QueueStatusView>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct OwnQueue {
+    project: String,
+    used: u32,
+    max_lanes: u32,
+    seat: Option<String>,
+}
+
+/// One seat's lanes in one project against that project's own cap (§4c).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ProjectSeatLanes {
+    seat: String,
+    used: u32,
+    /// `seat_caps[seat]`; `null` when the project sets no cap on it.
+    cap: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Grants {
+    reserved: u64,
+    entries: Vec<GrantEntry>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct GrantEntry {
+    id: String,
+    project: String,
+    seat: Option<String>,
+    role: Option<String>,
+    lanes: u32,
+    used: u32,
+    remaining: u32,
+    created_at: Option<String>,
+    expires_at: Option<String>,
+    state: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavySlots {
+    pools: Vec<HeavyPool>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyPool {
+    pool: &'static str,
+    capacity: u32,
+    held: u32,
+    /// At least one slot is held with no live admitted ticket: a descendant
+    /// that outlived its wrapper.
+    orphaned: bool,
+    /// The configured `[heavy] host_lock` is held by something outside this
+    /// fleet's queue while every slot is free.
+    external: bool,
+    holders: Vec<HeavyHolder>,
+    waiting: Vec<HeavyWaiter>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyHolder {
+    request_id: String,
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    label: String,
+    since: Option<String>,
+    age_s: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyWaiter {
+    request_id: String,
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    label: String,
+    queued_at: Option<String>,
+    position: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct Halt {
+    halted: bool,
+    kind: Option<&'static str>,
+    reason: Option<String>,
+    since: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    projects: Vec<ProjectHalt>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectHalt {
+    name: String,
+    #[serde(flatten)]
+    halt: Halt,
+}
+
+#[derive(Debug, Serialize)]
+struct Seat {
+    name: String,
+    vendor: String,
+    pool: String,
+    usage: Option<Usage>,
+    open: Option<u32>,
+    cap: Option<u32>,
+    preferred: bool,
+    available: bool,
+    breaker: Breaker,
+    /// `[seats.<seat>] max_lanes`, the operator ceiling (§4c).
+    max_lanes: Option<u32>,
+    /// The cap dispatch enforces across every project: the lower of `cap`
+    /// and `max_lanes`; `null` when neither is set.
+    effective_cap: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct Usage {
+    source: String,
+    #[serde(serialize_with = "serialize_percent")]
+    pct_left: Option<f64>,
+    window: Option<String>,
+    window_minutes: Option<u32>,
+    resets_at: Option<String>,
+    observed_at: Option<String>,
+    stale: bool,
+    /// Fixed error kind from a configured usage provider's last failed refresh.
+    last_error: Option<&'static str>,
+    secondary: Option<SecondaryUsage>,
+}
+
+#[derive(Debug, Serialize)]
+struct SecondaryUsage {
+    #[serde(serialize_with = "serialize_percent")]
+    pct_left: Option<f64>,
+    window: Option<String>,
+    resets_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Breaker {
+    state: &'static str,
+    kind: Option<String>,
+    rule: Option<String>,
+    reset_at: Option<String>,
+    manual: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BorrowedCritic {
+    task: String,
+    borrowed_critic: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectStatus {
+    name: String,
+    short: String,
+    nexus: Nexus,
+    passdown_state: Option<&'static str>,
+    lanes: Lanes,
+    owed_replies: Option<u32>,
+    unread_mail: Option<u32>,
+    p1_open: Option<u32>,
+    last_cycle_at: Option<String>,
+    /// The project's `seat` pin (§4c).
+    seat: Option<String>,
+    /// `"own"` or `"fleet"`.
+    queue: &'static str,
+    /// Own-queue lane ceiling; `null` on the fleet queue.
+    max_lanes: Option<u32>,
+    seat_caps: BTreeMap<String, u32>,
+    /// A pinned project whose Critic reviews on the pinned seat's vendor.
+    single_vendor_review: bool,
+    /// Dispatch records that used the explicit cross-vendor Critic exception.
+    borrowed_critics: Vec<BorrowedCritic>,
+    /// This project's lanes per capped or pinned seat; `null` when the
+    /// project's history cannot be read (placeholder path).
+    seat_lanes: Option<Vec<ProjectSeatLanes>>,
+    /// Cached GitHub freshness, or `null` when no cache file exists.
+    github: Option<GithubFreshness>,
+    /// Degraded routing state (card `20261218-b-79595e`); the key is
+    /// absent for a healthy project, so existing documents are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degraded: Option<Degraded>,
+}
+
+/// A project's routing history is incomplete: outcomes a sweep could not
+/// append (its retry marker is pending), damaged lines every reader skips,
+/// or both. Counts and a timestamp only — never task ids or error text.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct Degraded {
+    /// Settled outcomes still owed to the routing log; `0` when none.
+    unrecorded_outcomes: u32,
+    /// When the pending sweep retry began; `null` when none is pending.
+    retry_since: Option<String>,
+    /// Routing lines that failed to parse and were skipped; `0` when none.
+    damaged_routing_lines: u32,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Nexus {
+    alive: Option<bool>,
+    parked: Option<bool>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct Lanes {
+    running: Option<u32>,
+    blocked: Option<u32>,
+    awaiting: Option<u32>,
+}
+
+/// A whole percent serializes as an integer (`62`, not `62.0`), the same
+/// shape `gauge-state.json` stores; a non-finite value is `null`.
+fn serialize_percent<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) if v.is_finite() && v.fract() == 0.0 => serializer.serialize_i64(*v as i64),
+        Some(v) if v.is_finite() => serializer.serialize_f64(*v),
+        _ => serializer.serialize_none(),
+    }
+}
+
+pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
+    let write = args.get_flag("write");
+    let text = !args.get_flag("json") && !write;
+    // Refused before any config read, provider refresh, or write: a
+    // read-only shell may still read the feed with `--json` alone.
+    if write && std::env::var("MULTIVERSE_READ_ONLY").is_ok_and(|value| value == "1") {
+        return Err(Failure::Operation(
+            "status --write refreshes usage providers and writes the status snapshot; \
+             refused under MULTIVERSE_READ_ONLY=1 (use --json to read)"
+                .to_owned(),
+        ));
+    }
+    let path = mv_config::load::resolve_config_path_from_env(
+        args.get_one::<String>("config").map(Path::new),
+    )
+    .map_err(|error| Failure::Config(format!("could not resolve the config path: {error}")))?;
+    let config =
+        mv_config::load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
+    if text {
+        let state_dir = state_dir_from_config(&path);
+        let now = mv_core::time::now_utc();
+        for (name, state) in
+            mv_state::halt::read_project_halt_states(&state_dir).map_err(|error| {
+                Failure::Operation(format!("could not read project halt states: {error}"))
+            })?
+        {
+            println!(
+                "{}",
+                mv_state::halt::format_project_halt_line(&name, &state)
+            );
+        }
+        let mut projects = projects(&config, None);
+        attach_github(&mut projects, &state_dir);
+        attach_degraded(&mut projects, &config, &state_dir);
+        print!(
+            "{}",
+            render_text(&projects, queue_text_line(&state_dir, now).as_deref(), now,)
+        );
+        return Ok(());
+    }
+    let state_dir = state_dir_from_config(&path);
+    let (generation, now) = if write {
+        mv_engine::usage::refresh_configured_usage_providers(
+            config.accounts.values(),
+            &state_dir,
+            mv_core::time::now_utc(),
+        );
+        let (generation, now) = next_generation(&state_dir)?;
+        github_freshness::refresh_if_stale(&config, &state_dir, now, github_freshness::DEFAULT_TTL);
+        (Some(generation), now)
+    } else {
+        (None, mv_core::time::now_utc())
+    };
+    let mut doc = collect(&config, &state_dir, now);
+    doc.producer.trigger = match args.get_one::<String>("trigger").map(String::as_str) {
+        Some("event") => "event",
+        Some("tick") => "tick",
+        Some("timer") => "timer",
+        _ => "command",
+    };
+    doc.producer.interval_s = args.get_one::<u32>("interval-seconds").copied();
+    let line = encode(&doc)?;
+    if let Some(generation) = generation {
+        write_snapshot(&state_dir, generation, &line)?;
+    }
+    if args.get_flag("json") {
+        print!("{line}");
+    }
+    Ok(())
+}
+
+/// Plain `status`: each configured project's placement, its Critic-review
+/// policy, and any borrowed Critics, in declaration order. Config and
+/// routing logs only — Herdr is never asked, and nothing is written; the
+/// full feed stays `--json`. `queue_line` is appended when the dispatch
+/// queue has waiting tickets or is unreadable.
+fn render_text(
+    projects: &[ProjectStatus],
+    queue_line: Option<&str>,
+    now: OffsetDateTime,
+) -> String {
+    let mut out = if projects.is_empty() {
+        String::from("projects: (none)\n")
+    } else {
+        let mut out = String::from("projects:\n");
+        for project in projects {
+            let mut parts = Vec::new();
+            if let Some(seat) = &project.seat {
+                parts.push(format!("seat {seat}"));
+            }
+            parts.push(match project.max_lanes {
+                Some(max) => format!("{} queue (max {max} lanes)", project.queue),
+                None => format!("{} queue", project.queue),
+            });
+            if project.single_vendor_review {
+                parts.push("single-vendor review".to_owned());
+            } else if project.seat.is_some() {
+                parts.push("critic may borrow".to_owned());
+            }
+            out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
+            for borrowed in &project.borrowed_critics {
+                out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
+            }
+            if let Some(entry) = &project.github {
+                out.push_str(&format!(
+                    "    github: {}\n",
+                    github_freshness::status_label(entry, now)
+                ));
+            }
+            if let Some(degraded) = &project.degraded {
+                if degraded.unrecorded_outcomes > 0 {
+                    out.push_str(&format!(
+                        "    degraded: {} not recorded (routing append failed); retry pending since {}\n",
+                        super::sweep::outcomes(degraded.unrecorded_outcomes as usize),
+                        degraded.retry_since.as_deref().unwrap_or("unknown"),
+                    ));
+                }
+                if degraded.damaged_routing_lines > 0 {
+                    out.push_str(&format!(
+                        "    degraded: {}\n",
+                        super::board_data::damaged_lines_skipped(
+                            degraded.damaged_routing_lines as usize
+                        ),
+                    ));
+                }
+            }
+        }
+        out
+    };
+    if let Some(line) = queue_line {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// One text line when the dispatch queue has live tickets or is
+/// unreadable; `None` when it is empty or missing, so today's empty
+/// output is unchanged.
+fn queue_text_line(state_dir: &Path, now: OffsetDateTime) -> Option<String> {
+    match queue_store::QueueStore::new(state_dir).snapshot() {
+        Ok(snapshot) => {
+            let waiting = snapshot.waiting.len();
+            if waiting == 0 {
+                return None;
+            }
+            let oldest = snapshot
+                .waiting
+                .iter()
+                .map(|entry| wait_seconds_since(&entry.ticket.enqueued_at, now))
+                .max()
+                .unwrap_or(0);
+            Some(format!(
+                "queue: {waiting} waiting (oldest {})",
+                compact_wait(oldest)
+            ))
+        }
+        Err(error) => Some(super::queue::unreadable_queue_line(&error)),
+    }
+}
+
+fn compact_wait(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}h", seconds / 3_600)
+    }
+}
+
+fn collect(config: &Config, state_dir: &Path, now: OffsetDateTime) -> StatusDoc {
+    let binary = herdr_binary();
+    let agents = fetch_live_agents(&binary).ok();
+    build(config, state_dir, agents.as_deref(), now, |agent| {
+        read_blocked_pane(&binary, agent)
+    })
+}
+
+fn encode(doc: &StatusDoc) -> Result<String, Failure> {
+    serde_json::to_string(doc)
+        .map(|line| line + "\n")
+        .map_err(|error| Failure::Operation(format!("could not encode status: {error}")))
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct GenerationSidecar {
+    allocated: u64,
+    published: u64,
+}
+
+/// Refresh the status snapshot after sweep's writes (including configured
+/// usage-provider refreshes), including during a halt.
+pub(super) fn write_tick(config: &Config, state_dir: &Path) -> Result<(), Failure> {
+    let (generation, now) = next_generation(state_dir)?;
+    github_freshness::refresh_if_stale(config, state_dir, now, github_freshness::DEFAULT_TTL);
+    let mut doc = collect(config, state_dir, now);
+    doc.producer.trigger = "tick";
+    write_snapshot(state_dir, generation, &encode(&doc)?)
+}
+
+fn ensure_status_dir(state_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = state_dir.join("status");
+    std::fs::create_dir_all(state_dir)?;
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    // Do not follow a pre-existing status-directory symlink outside state.
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "status snapshot directory must be a real directory",
+        ));
+    }
+    Ok(dir)
+}
+
+fn acquire_status_lock(dir: &Path) -> std::io::Result<mv_core::lock::LockGuard> {
+    mv_core::lock::acquire_default(&dir.join(STATUS_LOCK_FILENAME), "status").map_err(|error| {
+        match error {
+            mv_core::lock::LockError::Timeout(timeout) => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, timeout.to_string())
+            }
+            mv_core::lock::LockError::Io(io_err) => io_err,
+        }
+    })
+}
+
+fn read_generation_sidecar(path: &Path) -> std::io::Result<GenerationSidecar> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GenerationSidecar::default());
+        }
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "status generation sidecar must be a regular file",
+        ));
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Ok(GenerationSidecar::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_generation_sidecar(path: &Path, state: GenerationSidecar) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(&state)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    bytes.push(b'\n');
+    mv_core::atomic::write_atomic(path, &bytes)
+}
+
+/// Allocate a strictly monotonic collection-start generation and sample its
+/// timestamp under the same lock, so concurrent writers order their publishes
+/// without holding the status-writer lock across collection.
+fn next_generation(state_dir: &Path) -> Result<(u64, OffsetDateTime), Failure> {
+    let allocate = || -> std::io::Result<(u64, OffsetDateTime)> {
+        let dir = ensure_status_dir(state_dir)?;
+        let _lock = acquire_status_lock(&dir)?;
+        let sidecar_path = dir.join(STATUS_GENERATION_FILENAME);
+        let mut state = read_generation_sidecar(&sidecar_path)?;
+        let generation = state
+            .allocated
+            .max(state.published)
+            .checked_add(1)
+            .ok_or_else(|| {
+                std::io::Error::other("status snapshot generation counter overflowed")
+            })?;
+        state.allocated = generation;
+        write_generation_sidecar(&sidecar_path, state)?;
+        let now = mv_core::time::now_utc();
+        Ok((generation, now))
+    };
+    // Same CLI contract as `write_snapshot`: allocation is part of writing.
+    allocate()
+        .map_err(|error| Failure::Operation(format!("could not write status snapshot: {error}")))
+}
+
+fn write_snapshot(state_dir: &Path, generation: u64, line: &str) -> Result<(), Failure> {
+    let write = || -> std::io::Result<()> {
+        let dir = ensure_status_dir(state_dir)?;
+        let _lock = acquire_status_lock(&dir)?;
+        let sidecar_path = dir.join(STATUS_GENERATION_FILENAME);
+        let mut state = read_generation_sidecar(&sidecar_path)?;
+        if state.published > generation {
+            return Ok(());
+        }
+        state.allocated = state.allocated.max(generation);
+        state.published = generation;
+        // Reserve publication first: a crash or failed snapshot write must
+        // still prevent an older collection from publishing afterward.
+        write_generation_sidecar(&sidecar_path, state)?;
+        mv_core::atomic::write_atomic(&dir.join(STATUS_SNAPSHOT_FILENAME), line.as_bytes())
+    };
+    write().map_err(|error| Failure::Operation(format!("could not write status snapshot: {error}")))
+}
+
+fn build(
+    config: &Config,
+    state_dir: &Path,
+    agents: Option<&[LiveAgent]>,
+    now: OffsetDateTime,
+    read_pane: impl FnMut(&LiveAgent) -> Option<String>,
+) -> StatusDoc {
+    let counts = agents.map(|live| worker_counts(config, live));
+    let unrecognized = agents.map(|live| {
+        live.iter()
+            .filter(|agent| {
+                !super::workers::is_dispatched_name(config, &agent.name)
+                    && !super::workers::is_nexus_session_name(config, &agent.name)
+            })
+            .count() as u32
+    });
+    StatusDoc {
+        schema_version: SCHEMA_VERSION,
+        kind: KIND,
+        generated_at: rfc3339_z(now),
+        producer: Producer {
+            version: env!("CARGO_PKG_VERSION"),
+            trigger: "command",
+            interval_s: None,
+            herdr_ok: agents.is_some(),
+        },
+        fleet: Fleet {
+            max_concurrent: config.max_concurrent,
+            workers: counts.map(|WorkerCounts { live, .. }| live),
+            working: counts.map(|WorkerCounts { working, .. }| working),
+            unrecognized,
+            halt: halt(state_dir),
+            heavy_slots: heavy_slots(config, state_dir, now),
+            grants: grants(state_dir, now),
+            own_queues: own_queues(config),
+            dispatch_queue: dispatch_queue(state_dir, now),
+        },
+        seats: seats(config, state_dir, agents, now),
+        projects: {
+            let mut list = projects(config, agents);
+            attach_github(&mut list, state_dir);
+            attach_degraded(&mut list, config, state_dir);
+            list
+        },
+        blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane)),
+    }
+}
+
+fn rfc3339_z(instant: OffsetDateTime) -> String {
+    let utc = instant.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+    )
+}
+
+/// A stored stamp, re-emitted in the feed's one timestamp shape; never
+/// echoed verbatim.
+fn normalized_stamp(value: Option<&str>) -> Option<String> {
+    value
+        .and_then(breaker::parse_stored_timestamp)
+        .map(rfc3339_z)
+}
+
+fn halt(state_dir: &Path) -> Halt {
+    let mut view = halt_view(mv_state::halt::read_halt_state(state_dir));
+    if let Ok(states) = mv_state::halt::read_project_halt_states(state_dir) {
+        view.projects = states
+            .into_iter()
+            .map(|(name, state)| ProjectHalt {
+                name,
+                halt: halt_view(state),
+            })
+            .collect();
+    }
+    view
+}
+
+fn halt_view(state: mv_state::halt::HaltState) -> Halt {
+    if !state.halted {
+        return Halt {
+            halted: false,
+            kind: None,
+            reason: None,
+            since: None,
+            projects: Vec::new(),
+        };
+    }
+    let reason = state.reason.as_deref().unwrap_or("");
+    let kind = if reason == UNREADABLE_HALT_REASON {
+        "unreadable"
+    } else if FLEET_DOWN_PREFIXES
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
+    {
+        "fleet_down"
+    } else {
+        "manual"
+    };
+    let redacted = mv_core::redact::redact(reason);
+    Halt {
+        halted: true,
+        kind: Some(kind),
+        reason: (!redacted.is_empty())
+            .then(|| redacted.chars().take(HALT_REASON_MAX_CHARS).collect()),
+        since: normalized_stamp(state.at.as_deref()),
+        projects: Vec::new(),
+    }
+}
+
+/// D4 `fleet.heavy_slots`: one entry per configured pool, from the
+/// lock-free store snapshot plus a read-only probe of `[heavy] host_lock`.
+/// Any store or probe error is `None`: a broken store must never read as an
+/// idle pool. Labels are redacted and cut like a halt reason; no pid, path,
+/// or build-host alias is emitted.
+fn heavy_slots(config: &Config, state_dir: &Path, now: OffsetDateTime) -> Option<HeavySlots> {
+    let projected = heavy_store::project_pools(state_dir, &config.heavy).ok()?;
+    let label = |raw: &str| {
+        mv_core::redact::redact(raw)
+            .chars()
+            .take(HALT_REASON_MAX_CHARS)
+            .collect::<String>()
+    };
+    let role = |raw: Option<&String>| {
+        raw.and_then(|key| Role::from_any_config_key(key).ok())
+            .map(|role| role.config_key().to_owned())
+    };
+    let pools = projected
+        .into_iter()
+        .map(|pool| {
+            let holders = pool
+                .holders
+                .into_iter()
+                .map(|holder| {
+                    let since = breaker::parse_stored_timestamp(&holder.admitted_at);
+                    HeavyHolder {
+                        request_id: holder.ticket.request_id,
+                        project: holder.ticket.project,
+                        task: holder.ticket.task_id,
+                        role: role(holder.ticket.role.as_ref()),
+                        label: label(&holder.ticket.label),
+                        since: since.map(rfc3339_z),
+                        age_s: since.map(|then| (now - then).whole_seconds().max(0) as u64),
+                    }
+                })
+                .collect();
+            let waiting = pool
+                .waiting
+                .into_iter()
+                .map(|waiter| HeavyWaiter {
+                    request_id: waiter.ticket.request_id,
+                    project: waiter.ticket.project,
+                    task: waiter.ticket.task_id,
+                    role: role(waiter.ticket.role.as_ref()),
+                    label: label(&waiter.ticket.label),
+                    queued_at: normalized_stamp(Some(&waiter.ticket.queued_at)),
+                    position: waiter.position,
+                })
+                .collect();
+            HeavyPool {
+                pool: pool.pool,
+                capacity: pool.capacity,
+                held: pool.held,
+                orphaned: pool.orphaned,
+                external: pool.external,
+                holders,
+                waiting,
+            }
+        })
+        .collect();
+    Some(HeavySlots { pools })
+}
+
+/// §4a `fleet.grants`: every entry still in the store's `active` map, in ID
+/// order, judged at `now`. `reserved` is the workers/accounts projection's
+/// own sum ([`GrantReservations`]), so an entry already past its exclusive
+/// expiry but awaiting sweep shows `expired` and reserves nothing.
+fn grants(state_dir: &Path, now: OffsetDateTime) -> Option<Grants> {
+    let state = grant_store::load_snapshot(state_dir).ok()?;
+    let now = now.unix_timestamp();
+    let stamp = |seconds: i64| {
+        OffsetDateTime::from_unix_timestamp(seconds)
+            .ok()
+            .map(rfc3339_z)
+    };
+    Some(Grants {
+        reserved: GrantReservations::from_state(&state, now).reserved_lanes(),
+        entries: state
+            .active
+            .values()
+            .map(|grant| GrantEntry {
+                id: grant.id.clone(),
+                project: grant.project.clone(),
+                seat: grant.seat.clone(),
+                role: grant.role.clone(),
+                lanes: grant.total_lanes,
+                used: grant.consumed_lanes,
+                remaining: grant.remaining_lanes,
+                created_at: stamp(grant.created_at),
+                expires_at: stamp(grant.expires_at),
+                state: if grant.is_active(now) {
+                    "active"
+                } else {
+                    "expired"
+                },
+            })
+            .collect(),
+    })
+}
+
+/// `5h`, `weekly`, `2d`, `90m` — the window's length, derived from its
+/// minute count rather than the gauge's free-text label.
+fn window_name(minutes: Option<u32>) -> Option<String> {
+    let minutes = minutes.filter(|m| *m > 0)?;
+    Some(if minutes == 7 * 24 * 60 {
+        "weekly".to_owned()
+    } else if minutes % (24 * 60) == 0 {
+        format!("{}d", minutes / (24 * 60))
+    } else if minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{minutes}m")
+    })
+}
+
+fn usage(account: &Account, gauges: &GaugeMap, now: OffsetDateTime) -> Option<Usage> {
+    let entry: &GaugeEntry = gauges.get(&account.pool)?;
+    // The board and `accounts` drop a stale gateway summary left on an
+    // independent Claude subscription; the feed must not show it either.
+    if account.usage.is_none()
+        && (account.kind == "claude" || account.vendor == "claude")
+        && !super::accounts::claude_gauge_matches_account(account, entry)
+    {
+        return None;
+    }
+    let parse = |value: Option<&str>| value.and_then(breaker::parse_stored_timestamp);
+    let resets_at = parse(entry.resets_at.as_deref());
+    let observed_at = parse(entry.observed_at.as_deref());
+    let secondary = (entry.percent_left_secondary.is_some() || entry.resets_at_secondary.is_some())
+        .then(|| SecondaryUsage {
+            pct_left: entry.percent_left_secondary,
+            window: window_name(entry.window_minutes_secondary),
+            resets_at: normalized_stamp(entry.resets_at_secondary.as_deref()),
+        });
+    Some(Usage {
+        source: mv_engine::usage::usage_provider_source(account),
+        pct_left: entry.percent_left,
+        window: window_name(entry.window_minutes),
+        window_minutes: entry.window_minutes,
+        resets_at: resets_at.map(rfc3339_z),
+        observed_at: observed_at.map(rfc3339_z),
+        stale: super::accounts::gauge_is_stale(resets_at, observed_at, entry.window_minutes, now),
+        last_error: mv_engine::usage::usage_provider_last_error(entry),
+        secondary,
+    })
+}
+
+fn breaker_view(status: &breaker::BreakerStatus) -> Breaker {
+    let state = if status.half_open {
+        "half_open"
+    } else if status.open {
+        "open"
+    } else {
+        "closed"
+    };
+    Breaker {
+        state,
+        kind: status.kind.clone(),
+        rule: status.rule.clone(),
+        reset_at: status.reset_at.map(rfc3339_z),
+        manual: status.manual,
+    }
+}
+
+fn seats(
+    config: &Config,
+    state_dir: &Path,
+    agents: Option<&[LiveAgent]>,
+    now: OffsetDateTime,
+) -> Vec<Seat> {
+    let gauges = mv_state::gauge::load(state_dir);
+    let fleet_prefer = mv_engine::selector::load_fleet_prefer(state_dir);
+    let mut accounts: Vec<&Account> = config.accounts.values().collect();
+    accounts.sort_by(|a, b| a.name.cmp(&b.name));
+    accounts
+        .into_iter()
+        .map(|account| {
+            // Same precedence as `accounts`' prefer line: a fleet-wide
+            // ordered preference, when set, replaces the per-seat flag.
+            let preferred = if fleet_prefer.is_empty() {
+                mv_engine::seatstate::is_preferred(state_dir, &account.name)
+            } else {
+                fleet_prefer.contains(&account.name)
+            };
+            // The human-owned gates only (config `available`, a still-future
+            // `unavailable_until`, `accounts lend`); breaker and cap are
+            // reported in their own fields.
+            let unavailable_until_future = account
+                .unavailable_until
+                .as_deref()
+                .and_then(|value| mv_core::time::parse_flexible(value).ok())
+                .is_some_and(|until| until > now);
+            let available = account.available
+                && !unavailable_until_future
+                && mv_engine::seatstate::is_lent(state_dir, &account.name);
+            Seat {
+                name: account.name.clone(),
+                vendor: account.vendor.clone(),
+                pool: account.pool.clone(),
+                usage: usage(account, &gauges, now),
+                open: agents.map(|live| seat_open_count(live, &account.short)),
+                cap: mv_engine::seatstate::get_cap(state_dir, &account.name),
+                preferred,
+                available,
+                breaker: breaker_view(&breaker::pool_status(state_dir, &account.pool)),
+                max_lanes: config.seat_max_lanes(&account.name),
+                effective_cap: mv_engine::dispatch::seat_limit(
+                    mv_engine::seatstate::get_cap(state_dir, &account.name),
+                    config.seat_max_lanes(&account.name),
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Where one dispatched task lands in [`Lanes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Running,
+    Blocked,
+    Awaiting,
+}
+
+/// A project's running/blocked/awaiting lane counts, straight from its
+/// `routing.log` index and status files — the counts `lane_counts` would
+/// give over `board_data::resolve_tasks_with(root, Some(agents), now, None)`,
+/// without building a board snapshot per task: no `brief.md` title read, no
+/// card corner, elapsed text or state note (card `20261206-b-725202`).
+///
+/// The one subprocess left is the dirty-lane `git --no-optional-locks status
+/// --porcelain`, and only where it can change the count: an unrecorded
+/// `done` writing-role lane whose pane is neither still working nor
+/// confirmed gone (a dirty lane counts blocked, a clean one running). A
+/// confirmed-gone pane is blocked either way, so it is checked first and
+/// never probed; the board probes before it checks, since its card also
+/// shows the dirty detail. [`LaneProbeCache`] keeps the probe to one per
+/// distinct lane, so `--into` tasks sharing a worktree ask git once.
+fn project_lane_counts(root: &Path, agents: &[LiveAgent]) -> Lanes {
+    let records: Vec<LogRecord> = mv_state::log::routing_log_path_for_root(root)
+        .ok()
+        .and_then(|log_path| index_records(&log_path, Selector::Tasks).ok())
+        .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
+        .unwrap_or_default();
+    let events = index_task_events(&records);
+    let mut newest_name = HashMap::new();
+    for record in &records {
+        if record.event() == "dispatch" {
+            if let (Some(name), Some(task)) =
+                (record.fields.get("agent"), record.fields.get("task"))
+            {
+                newest_name.insert(name.as_str(), task.as_str());
+            }
+        }
+    }
+    let mut lane_probe_cache: LaneProbeCache = HashMap::new();
+    let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
+    for (task_id, event) in &events {
+        let Some(dispatch) = event.dispatch else {
+            continue;
+        };
+        if !is_valid_task_id(task_id) {
+            continue;
+        }
+        let legacy_owner = dispatch
+            .fields
+            .get("agent")
+            .is_some_and(|name| newest_name.get(name.as_str()) == Some(task_id));
+        match task_lane(
+            task_id,
+            root,
+            dispatch,
+            event,
+            agents,
+            legacy_owner,
+            &mut lane_probe_cache,
+        ) {
+            Some(Lane::Running) => running += 1,
+            Some(Lane::Blocked) => blocked += 1,
+            Some(Lane::Awaiting) => awaiting += 1,
+            None => {}
+        }
+    }
+    Lanes {
+        running: Some(running),
+        blocked: Some(blocked),
+        awaiting: Some(awaiting),
+    }
+}
+
+/// `board_data::resolve_one_task` (with a reachable Herdr listing and no
+/// prompt probe) followed by `lane_counts`, reduced to the branch each
+/// task's count depends on. `None` for a task the board drops: a recorded
+/// outcome other than `blocked`.
+fn task_lane(
+    task_id: &str,
+    root: &Path,
+    dispatch: &LogRecord,
+    event: &TaskEvents<'_>,
+    agents: &[LiveAgent],
+    legacy_owner: bool,
+    lane_probe_cache: &mut LaneProbeCache,
+) -> Option<Lane> {
+    if let Some(recorded) = event.outcome.and_then(|r| r.fields.get("status")) {
+        return (recorded == "blocked").then_some(Lane::Blocked);
+    }
+    let pane = event.effective_pane().filter(|p| !p.is_empty());
+    let matched = pane.and_then(|pane| agents.iter().find(|agent| &agent.pane_id == pane));
+    let branch = dispatch.fields.get("branch").map(String::as_str);
+    let lane_task_id = branch
+        .and_then(|b| b.strip_prefix("multiverse/"))
+        .unwrap_or(task_id);
+    let dispatched_at = mv_core::time::parse_flexible(&dispatch.when).ok();
+    let started_at = event
+        .started
+        .and_then(|r| mv_core::time::parse_flexible(&r.when).ok());
+    match mv_state::tasks::read_writer_status_verbose(
+        root,
+        TaskRef {
+            task_id,
+            lane_task_id,
+        },
+        started_at.or(dispatched_at),
+    ) {
+        StatusRead::Unrecognized(_) => Some(Lane::Blocked),
+        StatusRead::Terminal(status) => {
+            if matched.is_some_and(|agent| agent.status == "working") {
+                return Some(Lane::Running);
+            }
+            if pane.is_some() && matched.is_none() {
+                return Some(Lane::Blocked);
+            }
+            let role = dispatch.fields.get("role").map_or("", String::as_str);
+            let dirty = status == TaskStatus::Done
+                && is_writing_role(role)
+                && cached_lane_porcelain(root, lane_task_id, lane_probe_cache)
+                    .is_some_and(|porcelain| !porcelain.is_empty());
+            Some(if dirty { Lane::Blocked } else { Lane::Running })
+        }
+        StatusRead::Absent => {
+            let recorded_agent = dispatch.fields.get("agent");
+            let legacy_live = pane.is_none()
+                && legacy_owner
+                && recorded_agent.is_some_and(|name| agents.iter().any(|a| &a.name == name));
+            if matched.is_none() && !legacy_live {
+                return Some(Lane::Awaiting);
+            }
+            let herdr_blocked = recorded_agent.is_some_and(|name| {
+                agents
+                    .iter()
+                    .any(|agent| agent.status == "blocked" && &agent.name == name)
+            });
+            Some(if herdr_blocked {
+                Lane::Blocked
+            } else {
+                Lane::Running
+            })
+        }
+    }
+}
+
+/// `split_dispatched`'s BLOCKED/IN PROGRESS rule (`mv_board::card`), with
+/// IN PROGRESS split into awaiting and running. Recorded `done`/`failed`
+/// tasks count nowhere. The board-snapshot reference
+/// [`project_lane_counts`] is tested against.
+#[cfg(test)]
+fn lane_counts(tasks: &[DispatchedTaskSnapshot]) -> Lanes {
+    let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
+    for task in tasks {
+        if task
+            .state_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("queued, position "))
+        {
+            running += 1;
+            continue;
+        }
+        let pane_confirmed_gone = task
+            .state_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("pane gone, status "));
+        if task.dirty_done_detail.is_some() || pane_confirmed_gone {
+            blocked += 1;
+            continue;
+        }
+        match task.outcome {
+            Some(TaskOutcome::Done | TaskOutcome::Failed) => continue,
+            Some(TaskOutcome::Blocked) => {
+                blocked += 1;
+                continue;
+            }
+            None => {}
+        }
+        match task.live_status {
+            Some(
+                LiveAgentStatus::HerdrBlocked
+                | LiveAgentStatus::PromptBlocked
+                | LiveAgentStatus::Garbled,
+            ) => blocked += 1,
+            Some(LiveAgentStatus::Awaiting) => awaiting += 1,
+            _ => running += 1,
+        }
+    }
+    Lanes {
+        running: Some(running),
+        blocked: Some(blocked),
+        awaiting: Some(awaiting),
+    }
+}
+
+/// `.multiverse/passdown.state`, as one of the §4 enum values: `absent`
+/// when there is no sidecar, `unreadable` for an unreadable file or an
+/// unknown value (the sidecar contract fails closed on both).
+fn passdown_state(root: &Path) -> &'static str {
+    match std::fs::read_to_string(root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE)) {
+        Ok(text) => {
+            let value = text.trim();
+            PASSDOWN_VALUES
+                .iter()
+                .find(|known| **known == value)
+                .copied()
+                .unwrap_or("unreadable")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+        Err(_) => "unreadable",
+    }
+}
+
+/// The oldest of the three cycle legs — a cycle is only as fresh as its
+/// stalest leg, the board's LAST CYCLE `overdue` rule — or `null` when any
+/// leg is missing or unparsable.
+fn last_cycle_at(root: &Path) -> Option<String> {
+    let stamps = cycle_stamps(root);
+    [stamps.mail, stamps.reconcile, stamps.backlog]
+        .iter()
+        .map(|stamp| stamp.as_deref().and_then(breaker::parse_stored_timestamp))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()
+        .map(rfc3339_z)
+}
+
+fn attach_github(projects: &mut [ProjectStatus], state_dir: &Path) {
+    for project in projects {
+        project.github = github_freshness::load(state_dir, &project.name);
+    }
+}
+
+/// Card `20261218-b-79595e`: fill `degraded` from sweep's retry marker and
+/// the project's damaged routing-line count; left `None` when both are
+/// clear, so a healthy project's JSON and text are unchanged.
+fn attach_degraded(projects: &mut [ProjectStatus], config: &Config, state_dir: &Path) {
+    for status in projects {
+        let marker = mv_state::tasks::read_routing_retry(state_dir, &status.name);
+        let damaged = config
+            .projects
+            .get(&status.name)
+            .and_then(|project| project.path.value())
+            .map(|raw| mv_state::tasks::damaged_routing_lines(Path::new(raw)))
+            .unwrap_or(0);
+        if marker.is_none() && damaged == 0 {
+            continue;
+        }
+        status.degraded = Some(Degraded {
+            unrecorded_outcomes: marker
+                .as_ref()
+                .map(|marker| marker.tasks.len() as u32)
+                .unwrap_or(0),
+            retry_since: marker.and_then(|marker| normalized_stamp(Some(&marker.since))),
+            damaged_routing_lines: damaged as u32,
+        });
+    }
+}
+
+fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus> {
+    let view = projects_in_declaration_order(config);
+    let (cycling, parked) = cycling_and_parked(config, &view, agents);
+    let mut owed: HashMap<String, u32> = HashMap::new();
+    for ask in owed_asks(config, &view) {
+        *owed.entry(ask.project).or_default() += 1;
+    }
+    view.iter()
+        .map(|project| {
+            let mut status = project_status(project, agents, &cycling, &parked, &owed);
+            fill_placement(config, project, &mut status);
+            status
+        })
+        .collect()
+}
+
+/// A project's routing-log history, or `None` for a placeholder path.
+fn project_tasks(project: &Project) -> Option<Vec<mv_state::tasks::SweepTask>> {
+    project
+        .path
+        .value()
+        .map(|raw| mv_state::tasks::sweep_tasks(Path::new(raw)))
+}
+
+/// §4c: the project's placement keys and its own lanes per capped or
+/// pinned seat, counted the way dispatch enforces `seat_caps`.
+fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus) {
+    let placement = config.placement(&project.name);
+    let mut seats: Vec<String> = placement.seat_caps.keys().cloned().collect();
+    if let Some(pinned) = &placement.seat {
+        if !seats.contains(pinned) {
+            seats.push(pinned.clone());
+        }
+    }
+    seats.sort();
+    status.seat_lanes = if seats.is_empty() {
+        Some(Vec::new())
+    } else {
+        project_tasks(project).map(|tasks| {
+            let lanes = super::dispatch::project_seat_lanes(config, &tasks);
+            seats
+                .iter()
+                .map(|seat| ProjectSeatLanes {
+                    seat: seat.clone(),
+                    used: lanes.get(seat).copied().unwrap_or(0),
+                    cap: placement.seat_caps.get(seat).copied(),
+                })
+                .collect()
+        })
+    };
+    status.borrowed_critics = borrowed_critic_tasks(project)
+        .into_iter()
+        .map(|task| BorrowedCritic {
+            task,
+            borrowed_critic: true,
+        })
+        .collect();
+    status.single_vendor_review = placement.single_vendor_review();
+    status.queue = placement.queue.as_str();
+    status.max_lanes = placement.max_lanes;
+    status.seat = placement.seat;
+    status.seat_caps = placement.seat_caps;
+}
+
+/// Every task `project`'s routing log records as dispatched under the
+/// explicit cross-vendor Critic exception (`borrowed_critic=true`), oldest
+/// first; empty for a placeholder path or an unreadable log. A `task` that
+/// is not a valid task id is dropped, so no free text from the log reaches
+/// the feed or a terminal. Shared with the board's REVIEW card so both
+/// read the same records.
+pub(super) fn borrowed_critic_tasks(project: &Project) -> Vec<String> {
+    let is_hub = project.name == mv_state::activity::HUB_PROJECT_NAME;
+    project
+        .path
+        .value()
+        .and_then(|root| mv_state::log::routing_log_path(Path::new(root), is_hub).ok())
+        .map(|log_path| {
+            index_records(&log_path, Selector::Tasks)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|indexed| {
+                    let record = indexed.parse().ok()?;
+                    if record.event() != "dispatch"
+                        || record
+                            .fields
+                            .get("borrowed_critic")
+                            .is_none_or(|v| v != "true")
+                    {
+                        return None;
+                    }
+                    record
+                        .fields
+                        .get("task")
+                        .filter(|task| is_valid_task_id(task))
+                        .cloned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `fleet.dispatch_queue`: live tickets plus slice 4 wait roll-up.
+/// `None` only when the store is unreadable (`null`, never an empty
+/// `{ waiting: 0 }` object).
+fn dispatch_queue(state_dir: &Path, now: OffsetDateTime) -> Option<QueueStatusView> {
+    let store = queue_store::QueueStore::new(state_dir);
+    let snapshot = store.snapshot().ok()?;
+    let telemetry = store.read_telemetry().unwrap_or_default();
+    Some(status_view(&snapshot, &telemetry, now))
+}
+
+/// §4c `fleet.own_queues`, in declaration order.
+fn own_queues(config: &Config) -> Vec<OwnQueue> {
+    projects_in_declaration_order(config)
+        .iter()
+        .filter_map(|project| {
+            let placement = config.placement(&project.name);
+            let max_lanes = placement.max_lanes?;
+            let used = project_tasks(project)
+                .map(|tasks| super::dispatch::worker_lane_count(&tasks))
+                .unwrap_or(0);
+            Some(OwnQueue {
+                project: project.name.clone(),
+                used,
+                max_lanes,
+                seat: placement.seat,
+            })
+        })
+        .collect()
+}
+
+fn project_status(
+    project: &Project,
+    agents: Option<&[LiveAgent]>,
+    cycling: &[&Project],
+    parked: &std::collections::HashSet<String>,
+    owed: &HashMap<String, u32>,
+) -> ProjectStatus {
+    let nexus = match agents {
+        None => Nexus::default(),
+        Some(_) => {
+            let alive = cycling.iter().any(|p| p.name == project.name);
+            Nexus {
+                alive: Some(alive),
+                parked: Some(alive && parked.contains(&project.name)),
+            }
+        }
+    };
+    let mut status = ProjectStatus {
+        name: project.name.clone(),
+        short: project_short(project),
+        nexus,
+        passdown_state: None,
+        lanes: Lanes::default(),
+        owed_replies: None,
+        unread_mail: None,
+        p1_open: None,
+        last_cycle_at: None,
+        seat: None,
+        queue: "fleet",
+        max_lanes: None,
+        seat_caps: BTreeMap::new(),
+        single_vendor_review: false,
+        borrowed_critics: Vec::new(),
+        seat_lanes: None,
+        github: None,
+        degraded: None,
+    };
+    let Some(raw_path) = project.path.value() else {
+        return status;
+    };
+    let root = Path::new(raw_path);
+    status.passdown_state = Some(passdown_state(root));
+    if let Some(live) = agents {
+        // Counts only, never a pane read; Herdr-`blocked` panes are read
+        // once in `blocked()`.
+        status.lanes = project_lane_counts(root, live);
+    }
+    status.owed_replies = Some(owed.get(&project.name).copied().unwrap_or(0));
+    status.unread_mail = match mail_state(project, root) {
+        MailState::Unread(count) => Some(count),
+        MailState::CursorAhead { .. } | MailState::Unreadable => None,
+    };
+    status.p1_open = Some(
+        mv_state::backlog::read_items(root, true)
+            .iter()
+            .filter(|item| item.priority == "P1")
+            .count() as u32,
+    );
+    status.last_cycle_at = last_cycle_at(root);
+    status
+}
+
+/// One visible pane read for a Herdr-`blocked` agent, through the shared
+/// runner so `ExecutableFileBusy` retries still apply. Prefer `pane read`
+/// by `pane_id` (no server-side name resolution needed), falling back to
+/// `agent read` only if `pane_id` is empty.
+fn read_blocked_pane(binary: &str, agent: &LiveAgent) -> Option<String> {
+    let command = if !agent.pane_id.is_empty() {
+        mv_engine::mv_herdr::argv::pane_read(&agent.pane_id, Some("visible"), None)
+    } else if !agent.name.is_empty() {
+        mv_engine::mv_herdr::argv::agent_read(&agent.name, Some("visible"), None)
+    } else {
+        return None;
+    };
+    let output = super::run_herdr(command, binary).ok()?;
+    output.ok().then_some(output.stdout)
+}
+
+/// Map a matched classifier rule name to the §4 `dialog_kind` enum.
+///
+/// `identity` stays unreachable until a login/identity detector exists
+/// (decision D8).
+fn dialog_kind_for_rule(rule: &str) -> &'static str {
+    if rule.ends_with("_usage_limit_reached")
+        || rule.ends_with("_weekly_limit_reached")
+        || rule == "codex_model_switch_offer"
+    {
+        "money"
+    } else if rule.ends_with("_sandbox_permission_request") {
+        "permission"
+    } else if rule == "codex_cli_update_prompt" {
+        "update"
+    } else if rule == TRUST_DIALOG_RULE {
+        "trust"
+    } else {
+        "other"
+    }
+}
+
+/// Classify one blocked pane's visible text with the shared vendor-aware
+/// classifiers (`blocking_prompt::classify_prompt`, then
+/// `runner::attention_reason_for`), returning `(dialog_kind, rule)`.
+///
+/// Pane text and `BlockingPrompt.quote` are discarded immediately and never
+/// returned or stored.
+fn classify_blocked_pane(text: Option<&str>, kind: &str) -> (&'static str, Option<String>) {
+    let Some(text) = text else {
+        return ("other", None);
+    };
+    if let Some(prompt) = mv_engine::blocking_prompt::classify_prompt(text, kind) {
+        let dialog_kind = dialog_kind_for_rule(&prompt.rule);
+        return (dialog_kind, Some(prompt.rule));
+    }
+    if mv_engine::runner::attention_reason_for(text, kind) == Some(TRUST_DIALOG_REASON) {
+        return (
+            dialog_kind_for_rule(TRUST_DIALOG_RULE),
+            Some(TRUST_DIALOG_RULE.to_owned()),
+        );
+    }
+    ("other", None)
+}
+
+struct BlockedIdentity {
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    seat: Option<String>,
+    kind: String,
+    task_base_at: Option<OffsetDateTime>,
+}
+
+fn resolve_nexus_identity(config: &Config, name: &str) -> Option<BlockedIdentity> {
+    if name.is_empty() {
+        return None;
+    }
+    let view = projects_in_declaration_order(config);
+    // Card `20261207-b-be6aa4`: each project's own Nexus seat — its `seat`
+    // pin, else the interactive account.
+    for project in &view {
+        let short = project.short.as_deref().unwrap_or("");
+        if let Some(account) = config.nexus_account(&project.name) {
+            let matches = [
+                mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
+                mv_engine::fleet_start::nexus_legacy_agent_name(
+                    &project.name,
+                    &account.short,
+                    short,
+                ),
+            ]
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|expected| expected == name);
+            if matches {
+                return Some(BlockedIdentity {
+                    project: Some(project.name.clone()),
+                    task: None,
+                    role: Some(Role::Nexus.config_key().to_owned()),
+                    seat: Some(account.name.clone()),
+                    kind: account.kind.clone(),
+                    task_base_at: None,
+                });
+            }
+        }
+    }
+    let is_orch = name.contains("-orch-") || name.contains("-nexu-");
+    if is_orch {
+        for project in &view {
+            let Some(seat) = config.nexus_account(&project.name) else {
+                continue;
+            };
+            let short = project_short(project);
+            if name.ends_with(&format!("-{}", seat.short))
+                && (name.starts_with(&format!("{short}-"))
+                    || name.starts_with(&format!("{}-", project.name)))
+            {
+                return Some(BlockedIdentity {
+                    project: Some(project.name.clone()),
+                    task: None,
+                    role: Some(Role::Nexus.config_key().to_owned()),
+                    seat: Some(seat.name.clone()),
+                    kind: seat.kind.clone(),
+                    task_base_at: None,
+                });
+            }
+        }
+    }
+    if let Some(project) = config.projects.get(name) {
+        let seat = config.nexus_account(name);
+        return Some(BlockedIdentity {
+            project: Some(project.name.clone()),
+            task: None,
+            role: Some(Role::Nexus.config_key().to_owned()),
+            seat: seat.map(|a| a.name.clone()),
+            kind: seat.map(|a| a.kind.clone()).unwrap_or_default(),
+            task_base_at: None,
+        });
+    }
+    None
+}
+
+fn match_blocked_task<'a>(
+    agent: &LiveAgent,
+    history: &'a [(&'a Project, SweepTask)],
+) -> Option<(&'a Project, &'a SweepTask)> {
+    let rank = |task: &SweepTask| {
+        (
+            !task.recorded,
+            task.started_at.or(task.dispatched_at),
+            task.dispatch_ordinal,
+        )
+    };
+    if !agent.pane_id.is_empty() && !agent.name.is_empty() {
+        if let Some((project, task)) = history
+            .iter()
+            .filter(|(_, task)| {
+                task.pane.as_deref() == Some(agent.pane_id.as_str())
+                    && task.agent.as_deref() == Some(agent.name.as_str())
+            })
+            .max_by_key(|(_, task)| rank(task))
+        {
+            return Some((*project, task));
+        }
+    }
+    if !agent.name.is_empty() {
+        if let Some((project, task)) = history
+            .iter()
+            .filter(|(_, task)| {
+                task.agent.as_deref() == Some(agent.name.as_str())
+                    && (task.pane.is_none() || agent.pane_id.is_empty() || !task.recorded)
+            })
+            .max_by_key(|(_, task)| rank(task))
+        {
+            return Some((*project, task));
+        }
+    }
+    if !agent.pane_id.is_empty() && agent.name.is_empty() {
+        if let Some((project, task)) = history
+            .iter()
+            .filter(|(_, task)| {
+                !task.recorded && task.pane.as_deref() == Some(agent.pane_id.as_str())
+            })
+            .max_by_key(|(_, task)| rank(task))
+        {
+            return Some((*project, task));
+        }
+    }
+    None
+}
+
+fn resolve_blocked_identity(
+    config: &Config,
+    agent: &LiveAgent,
+    history: &[(&Project, SweepTask)],
+) -> BlockedIdentity {
+    if let Some(nexus) = resolve_nexus_identity(config, &agent.name) {
+        return nexus;
+    }
+    let recognized = super::workers::recognize(config, &agent.name);
+    if let Some((project, task)) = match_blocked_task(agent, history) {
+        let role = Role::from_any_config_key(&task.role).map_or_else(
+            |_| (!task.role.is_empty()).then(|| task.role.clone()),
+            |role| Some(role.config_key().to_owned()),
+        );
+        let seat = task
+            .account
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "-")
+            .map(str::to_owned)
+            .or_else(|| recognized.as_ref().map(|(_, r)| r.seat.to_owned()));
+        let kind = seat
+            .as_deref()
+            .and_then(|name| config.accounts.get(name))
+            .map(|account| account.kind.clone())
+            .unwrap_or_default();
+        return BlockedIdentity {
+            project: Some(project.name.clone()),
+            task: Some(task.task_id.clone()),
+            role,
+            seat,
+            kind,
+            task_base_at: task.started_at.or(task.dispatched_at),
+        };
+    }
+    if let Some((project_name, recognized)) = recognized {
+        let kind = config
+            .accounts
+            .get(recognized.seat)
+            .map(|account| account.kind.clone())
+            .unwrap_or_default();
+        return BlockedIdentity {
+            project: Some(project_name.to_owned()),
+            task: None,
+            role: Some(recognized.role.config_key().to_owned()),
+            seat: Some(recognized.seat.to_owned()),
+            kind,
+            task_base_at: None,
+        };
+    }
+    BlockedIdentity {
+        project: None,
+        task: None,
+        role: None,
+        seat: None,
+        kind: String::new(),
+        task_base_at: None,
+    }
+}
+
+fn blocked_since(
+    pane_id: &str,
+    pane_watch: &PaneMap,
+    task_base_at: Option<OffsetDateTime>,
+) -> Option<OffsetDateTime> {
+    let watched = (!pane_id.is_empty())
+        .then(|| pane_watch.get(pane_id))
+        .flatten()
+        .and_then(|obs| breaker::parse_stored_timestamp(&obs.last_changed_at));
+    match (watched, task_base_at) {
+        (Some(w), Some(t)) => Some(w.max(t)),
+        (Some(w), None) => Some(w),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+fn blocked(
+    config: &Config,
+    state_dir: &Path,
+    agents: &[LiveAgent],
+    now: OffsetDateTime,
+    mut read_pane: impl FnMut(&LiveAgent) -> Option<String>,
+) -> Vec<BlockedEntry> {
+    let blocked_agents: Vec<&LiveAgent> = agents
+        .iter()
+        .filter(|agent| agent.status == "blocked")
+        .collect();
+    if blocked_agents.is_empty() {
+        return Vec::new();
+    }
+    let pane_watch = mv_state::pane_watch_store::load(state_dir);
+    let needs_history = blocked_agents
+        .iter()
+        .any(|agent| resolve_nexus_identity(config, &agent.name).is_none());
+    let history: Vec<(&Project, SweepTask)> = if needs_history {
+        configured_projects(config)
+            .into_iter()
+            .flat_map(|(project, root)| {
+                mv_state::tasks::sweep_tasks(&root)
+                    .into_iter()
+                    .map(move |task| (project, task))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut entries: Vec<BlockedEntry> = blocked_agents
+        .into_iter()
+        .map(|agent| {
+            let identity = resolve_blocked_identity(config, agent, &history);
+            // Exactly one pane read per Herdr-`blocked` agent; text is
+            // classified immediately and dropped at the end of this scope.
+            let (dialog_kind, rule) = {
+                let pane_text = read_pane(agent);
+                classify_blocked_pane(pane_text.as_deref(), &identity.kind)
+            };
+            let since_at = blocked_since(&agent.pane_id, &pane_watch, identity.task_base_at);
+            let since = since_at.map(rfc3339_z);
+            let age_s = since_at.map(|at| (now - at).whole_seconds().max(0) as u64);
+            BlockedEntry {
+                project: identity.project,
+                task: identity.task,
+                role: identity.role,
+                seat: identity.seat,
+                dialog_kind,
+                rule,
+                since,
+                age_s,
+            }
+        })
+        .collect();
+
+    entries.sort_by(cmp_blocked_entries);
+    entries
+}
+
+fn cmp_blocked_entries(a: &BlockedEntry, b: &BlockedEntry) -> std::cmp::Ordering {
+    (
+        a.project.is_none(),
+        a.project.as_deref(),
+        a.task.is_none(),
+        a.task.as_deref(),
+        a.role.as_deref(),
+        a.seat.as_deref(),
+        a.dialog_kind,
+        a.rule.as_deref(),
+    )
+        .cmp(&(
+            b.project.is_none(),
+            b.project.as_deref(),
+            b.task.is_none(),
+            b.task.as_deref(),
+            b.role.as_deref(),
+            b.seat.as_deref(),
+            b.dialog_kind,
+            b.rule.as_deref(),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_bytes_differ_from_command_only_in_trigger() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "max_concurrent = 4\n").unwrap();
+        let config = mv_config::load::load_config(&config_path).unwrap();
+        let mut doc = build(
+            &config,
+            temp.path(),
+            None,
+            time::macros::datetime!(2026-12-06 00:00:00 UTC),
+            |_| panic!("Herdr is down"),
+        );
+        let command = encode(&doc).unwrap();
+        for trigger in ["command", "event", "tick", "timer"] {
+            doc.producer.trigger = trigger;
+            let (generation, _) = next_generation(temp.path()).unwrap();
+            write_snapshot(temp.path(), generation, &encode(&doc).unwrap()).unwrap();
+            let snapshot = std::fs::read_to_string(temp.path().join("status/status.json")).unwrap();
+            assert_eq!(
+                snapshot.replace(
+                    &format!("\"trigger\":\"{trigger}\""),
+                    "\"trigger\":\"command\"",
+                ),
+                command,
+            );
+        }
+    }
+
+    fn task(
+        outcome: Option<TaskOutcome>,
+        live_status: Option<LiveAgentStatus>,
+    ) -> DispatchedTaskSnapshot {
+        DispatchedTaskSnapshot {
+            task_id: "20261204-builder-abc123".into(),
+            title: None,
+            role: "builder".into(),
+            account: "seat".into(),
+            elapsed_text: String::new(),
+            elapsed_seconds: None,
+            limited_count: 0,
+            outcome,
+            live_status,
+            state_note: None,
+            stale_pane_note: None,
+            dirty_done_detail: None,
+            acknowledged: false,
+            corner_clock: None,
+            corner_age: None,
+            agent: None,
+        }
+    }
+
+    /// `lane_counts` must agree with the board's own BLOCKED/IN PROGRESS
+    /// split over every outcome and live status, so a lane never reads
+    /// blocked in one surface and running in the other.
+    #[test]
+    fn lane_counts_agree_with_the_boards_split() {
+        let outcomes = [
+            None,
+            Some(TaskOutcome::Done),
+            Some(TaskOutcome::Blocked),
+            Some(TaskOutcome::Failed),
+        ];
+        let statuses = [
+            None,
+            Some(LiveAgentStatus::Running),
+            Some(LiveAgentStatus::Awaiting),
+            Some(LiveAgentStatus::Unrecorded),
+            Some(LiveAgentStatus::Stalled),
+            Some(LiveAgentStatus::HerdrBlocked),
+            Some(LiveAgentStatus::PromptBlocked),
+            Some(LiveAgentStatus::Garbled),
+        ];
+        let mut tasks = Vec::new();
+        for outcome in outcomes {
+            for status in statuses {
+                tasks.push(task(outcome, status));
+            }
+        }
+        let mut dirty = task(Some(TaskOutcome::Done), None);
+        dirty.dirty_done_detail = Some("1 modified".into());
+        tasks.push(dirty);
+        let mut gone = task(None, Some(LiveAgentStatus::Running));
+        gone.state_note = Some("pane gone, status done".into());
+        tasks.push(gone);
+        let mut queued = task(None, None);
+        queued.state_note = Some("queued, position 1".into());
+        tasks.push(queued);
+
+        let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
+        let lanes = lane_counts(&tasks);
+        assert_eq!(lanes.blocked, Some(blocked.len() as u32));
+        assert_eq!(
+            lanes.running.unwrap() + lanes.awaiting.unwrap(),
+            in_progress.len() as u32
+        );
+        // Only the unrecorded row Herdr leaves awaiting counts as awaiting.
+        assert_eq!(lanes.awaiting, Some(1));
+    }
+
+    fn init_git_lane(lane_root: &Path, dirty: bool) {
+        std::fs::create_dir_all(lane_root).unwrap();
+        let git = |args: &[&str]| {
+            assert!(mv_state::worktrees::test_support::git()
+                .arg("-C")
+                .arg(lane_root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(lane_root.join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+        if dirty {
+            std::fs::write(lane_root.join("uncommitted.txt"), "oops\n").unwrap();
+        }
+    }
+
+    /// One dispatched task in a lane-count fixture. `status` is written to
+    /// the task's own status file; `lane` is the worktree (with git state)
+    /// its `branch=` names; `result` is a recorded `event=result` outcome.
+    struct LaneTask {
+        id: &'static str,
+        role: &'static str,
+        agent: Option<&'static str>,
+        pane: Option<&'static str>,
+        status: Option<&'static str>,
+        result: Option<&'static str>,
+        lane: Option<(&'static str, bool)>,
+    }
+
+    fn lane_task(id: &'static str, role: &'static str) -> LaneTask {
+        LaneTask {
+            id,
+            role,
+            agent: None,
+            pane: None,
+            status: None,
+            result: None,
+            lane: None,
+        }
+    }
+
+    fn lane_fixture(root: &Path, tasks: &[LaneTask]) {
+        let mut log = String::new();
+        for task in tasks {
+            let id = task.id;
+            let mut dispatch = format!(
+                "2026-11-02T00:00:00Z\tevent=dispatch\ttask={id}\trole={}\taccount=seat-a",
+                task.role
+            );
+            if let Some(agent) = task.agent {
+                dispatch.push_str(&format!("\tagent={agent}"));
+            }
+            if let Some((lane, dirty)) = task.lane {
+                dispatch.push_str(&format!("\tbranch=multiverse/{lane}"));
+                let lane_root = root.join(".multiverse/worktrees").join(lane);
+                if !lane_root.exists() {
+                    init_git_lane(&lane_root, dirty);
+                }
+            }
+            log.push_str(&dispatch);
+            log.push('\n');
+            if let Some(pane) = task.pane {
+                log.push_str(&format!(
+                    "2026-11-02T00:00:01Z\tevent=started\ttask={id}\tpane={pane}\n"
+                ));
+            }
+            if let Some(result) = task.result {
+                log.push_str(&format!(
+                    "2026-11-02T00:05:00Z\tevent=result\ttask={id}\tstatus={result}\n"
+                ));
+            }
+            let dir = root.join(".multiverse/tasks").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("brief.md"), "# Task\n\n## Goal\nA title\n").unwrap();
+            if let Some(status) = task.status {
+                std::fs::write(dir.join("status"), status).unwrap();
+            }
+        }
+        std::fs::write(root.join(".multiverse/routing.log"), log).unwrap();
+    }
+
+    fn live(pane_id: &str, name: &str, status: &str) -> LiveAgent {
+        LiveAgent {
+            pane_id: pane_id.into(),
+            name: name.into(),
+            status: status.into(),
+        }
+    }
+
+    /// The board path `project_lane_counts` replaced: every task resolved
+    /// into a full board snapshot, then counted. Returns its counts and
+    /// the lane `git` probes it cost.
+    fn board_lane_counts(root: &Path, agents: &[LiveAgent]) -> (Lanes, u32) {
+        super::super::board_data::reset_lane_git_probe_count();
+        let tasks = super::super::board_data::resolve_tasks_with(
+            root,
+            Some(agents),
+            time::macros::datetime!(2026-12-06 00:00:00 UTC),
+            None,
+        );
+        let lanes = lane_counts(&tasks);
+        let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
+        assert_eq!(lanes.blocked, Some(blocked.len() as u32));
+        assert_eq!(
+            lanes.running.unwrap() + lanes.awaiting.unwrap(),
+            in_progress.len() as u32
+        );
+        (lanes, super::super::board_data::lane_git_probe_count())
+    }
+
+    fn counts_only(root: &Path, agents: &[LiveAgent]) -> (Lanes, u32) {
+        super::super::board_data::reset_lane_git_probe_count();
+        let lanes = project_lane_counts(root, agents);
+        (lanes, super::super::board_data::lane_git_probe_count())
+    }
+
+    /// Card `20261206-b-725202`: the counts-only path gives the board's
+    /// counts over every lane shape that decides one, and asks `git` only
+    /// for an unrecorded-done writing lane whose pane is neither working
+    /// nor confirmed gone — once per distinct lane, so the `--into` pair
+    /// sharing a worktree costs one probe. The board path still probes the
+    /// confirmed-gone dirty lane (it shows the dirty detail); this path
+    /// must not. Falsifier: moving the confirmed-gone check after the probe
+    /// makes this path's probe count 4.
+    #[test]
+    fn counts_only_lanes_match_the_board_and_probe_only_irreducible_lanes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let tasks = [
+            // Running: no status file, pane working.
+            LaneTask {
+                agent: Some("w-run"),
+                pane: Some("p:run"),
+                ..lane_task("20261102-builder-run001", "builder")
+            },
+            // Awaiting: no status file, pane absent from the listing.
+            LaneTask {
+                agent: Some("w-await"),
+                pane: Some("p:await"),
+                ..lane_task("20261102-scout-await1", "scout")
+            },
+            // Stalled (idle pane, no status file): counts running.
+            LaneTask {
+                agent: Some("w-idle"),
+                pane: Some("p:idle"),
+                ..lane_task("20261102-scout-stall1", "scout")
+            },
+            // Herdr-blocked recorded agent: blocked.
+            LaneTask {
+                agent: Some("w-hblk"),
+                pane: Some("p:hblk"),
+                ..lane_task("20261102-scout-hblk01", "scout")
+            },
+            // Legacy dispatch with no pane, agent still listed: running.
+            LaneTask {
+                agent: Some("w-legacy"),
+                ..lane_task("20261102-scout-legacy", "scout")
+            },
+            // Recorded blocked: blocked.
+            LaneTask {
+                result: Some("blocked"),
+                ..lane_task("20261102-scout-recblk", "scout")
+            },
+            // Recorded done on a dirty lane: dropped, never probed.
+            LaneTask {
+                result: Some("done"),
+                lane: Some(("20261102-builder-recdon", true)),
+                ..lane_task("20261102-builder-recdon", "builder")
+            },
+            // Garbled status file: blocked.
+            LaneTask {
+                status: Some("donedone"),
+                ..lane_task("20261102-scout-garbl1", "scout")
+            },
+            // Unrecorded done, clean lane, pane listed idle: running, 1 probe.
+            LaneTask {
+                agent: Some("w-clean"),
+                pane: Some("p:clean"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-clean1", false)),
+                ..lane_task("20261102-builder-clean1", "builder")
+            },
+            // Unrecorded done, dirty lane, pane listed idle: blocked, 1 probe.
+            LaneTask {
+                agent: Some("w-dirty"),
+                pane: Some("p:dirty"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-dirty1", true)),
+                ..lane_task("20261102-builder-dirty1", "builder")
+            },
+            // Unrecorded done, dirty lane, pane confirmed gone: blocked, no probe.
+            LaneTask {
+                agent: Some("w-gone"),
+                pane: Some("p:gone"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-gone01", true)),
+                ..lane_task("20261102-builder-gone01", "builder")
+            },
+            // Unrecorded failed, pane confirmed gone: blocked.
+            LaneTask {
+                pane: Some("p:gone2"),
+                status: Some("failed"),
+                ..lane_task("20261102-scout-gone02", "scout")
+            },
+            // Unrecorded done, dirty lane, pane still working: running, no probe.
+            LaneTask {
+                agent: Some("w-work"),
+                pane: Some("p:work"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-work01", true)),
+                ..lane_task("20261102-builder-work01", "builder")
+            },
+            // `--into` pair sharing one dirty lane, panes listed idle:
+            // both blocked, one probe between them.
+            LaneTask {
+                agent: Some("w-into1"),
+                pane: Some("p:into1"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-shared", true)),
+                ..lane_task("20261102-builder-shared", "builder")
+            },
+            LaneTask {
+                agent: Some("w-into2"),
+                pane: Some("p:into2"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-shared", true)),
+                ..lane_task("20261103-builder-into02", "builder")
+            },
+        ];
+        lane_fixture(root, &tasks);
+        let agents = [
+            live("p:run", "w-run", "working"),
+            live("p:idle", "w-idle", "idle"),
+            live("p:hblk", "w-hblk", "blocked"),
+            live("p:legacy", "w-legacy", "working"),
+            live("p:clean", "w-clean", "idle"),
+            live("p:dirty", "w-dirty", "done"),
+            live("p:work", "w-work", "working"),
+            live("p:into1", "w-into1", "idle"),
+            live("p:into2", "w-into2", "idle"),
+        ];
+
+        let (board, board_probes) = board_lane_counts(root, &agents);
+        let (counts, probes) = counts_only(root, &agents);
+        assert_eq!(counts, board);
+        assert_eq!(
+            counts,
+            Lanes {
+                running: Some(5),
+                blocked: Some(8),
+                awaiting: Some(1),
+            }
+        );
+        assert_eq!(board_probes, 4, "the board also probes the gone lane");
+        assert_eq!(
+            probes, 3,
+            "one probe per irreducible lane, none for the gone one"
+        );
+    }
+
+    /// Lanes whose count no `git` answer can change — recorded, confirmed
+    /// gone, still working, non-writing — cost the counts-only path zero
+    /// `git` spawns, even with real, dirty worktrees behind them.
+    #[test]
+    fn counts_only_lanes_probe_nothing_outside_the_irreducible_case() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let tasks = [
+            LaneTask {
+                result: Some("done"),
+                lane: Some(("20261102-builder-recdon", true)),
+                ..lane_task("20261102-builder-recdon", "builder")
+            },
+            LaneTask {
+                result: Some("blocked"),
+                lane: Some(("20261102-builder-recblk", true)),
+                ..lane_task("20261102-builder-recblk", "builder")
+            },
+            LaneTask {
+                pane: Some("p:gone"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-gone01", true)),
+                ..lane_task("20261102-builder-gone01", "builder")
+            },
+            LaneTask {
+                agent: Some("w-work"),
+                pane: Some("p:work"),
+                status: Some("done"),
+                lane: Some(("20261102-builder-work01", true)),
+                ..lane_task("20261102-builder-work01", "builder")
+            },
+            LaneTask {
+                agent: Some("w-scout"),
+                pane: Some("p:scout"),
+                status: Some("done"),
+                lane: Some(("20261102-scout-done01", true)),
+                ..lane_task("20261102-scout-done01", "scout")
+            },
+            LaneTask {
+                agent: Some("w-fail"),
+                pane: Some("p:fail"),
+                status: Some("failed"),
+                lane: Some(("20261102-builder-fail01", true)),
+                ..lane_task("20261102-builder-fail01", "builder")
+            },
+        ];
+        lane_fixture(root, &tasks);
+        let agents = [
+            live("p:work", "w-work", "working"),
+            live("p:scout", "w-scout", "idle"),
+            live("p:fail", "w-fail", "idle"),
+        ];
+
+        let (board, _) = board_lane_counts(root, &agents);
+        let (counts, probes) = counts_only(root, &agents);
+        assert_eq!(counts, board);
+        assert_eq!(probes, 0);
+    }
+
+    /// Dirty worktrees cannot block non-writing roles. Falsifier: removing
+    /// `is_writing_role(role)` from `task_lane` must change both the counts
+    /// and the probe count for each of these unrecorded-done, idle lanes.
+    #[test]
+    fn dirty_non_writing_lanes_are_running_in_status_json_and_board_without_git_probes() {
+        for (id, role) in [
+            ("20261102-critic-dirty1", "critic"),
+            ("20261102-scout-dirty1", "scout"),
+            ("20261102-seer-dirty01", "seer"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            lane_fixture(
+                root,
+                &[LaneTask {
+                    agent: Some("w-idle"),
+                    pane: Some("p:idle"),
+                    status: Some("done"),
+                    lane: Some((id, true)),
+                    ..lane_task(id, role)
+                }],
+            );
+            let lane_root = root.join(".multiverse/worktrees").join(id);
+            let porcelain = mv_state::worktrees::test_support::git()
+                .arg("--no-optional-locks")
+                .arg("-C")
+                .arg(&lane_root)
+                .args(["status", "--porcelain"])
+                .output()
+                .unwrap();
+            assert!(porcelain.status.success(), "role={role}");
+            assert!(
+                !porcelain.stdout.is_empty(),
+                "fixture must be dirty: {role}"
+            );
+            let agents = [live("p:idle", "w-idle", "idle")];
+            let expected = Lanes {
+                running: Some(1),
+                blocked: Some(0),
+                awaiting: Some(0),
+            };
+
+            let (counts, probes) = counts_only(root, &agents);
+            assert_eq!(probes, 0, "status must not probe a {role} lane");
+            assert_eq!(counts, expected, "role={role}");
+
+            let config = mv_config::load::load_config_str(
+                &format!("max_concurrent = 4\n[projects.alpha]\npath = {root:?}\n"),
+                &root.join("config.toml"),
+            )
+            .unwrap();
+            super::super::board_data::reset_lane_git_probe_count();
+            // The same builder and encoder used by `status --json`, with
+            // the live listing injected so no real Herdr can be reached.
+            let doc = build(
+                &config,
+                &root.join("runtime"),
+                Some(&agents),
+                time::macros::datetime!(2026-12-06 00:00:00 UTC),
+                |_| panic!("an idle non-writing lane must not read a pane"),
+            );
+            let json: serde_json::Value = serde_json::from_str(&encode(&doc).unwrap()).unwrap();
+            assert_eq!(
+                super::super::board_data::lane_git_probe_count(),
+                0,
+                "role={role}"
+            );
+            assert_eq!(json["projects"].as_array().unwrap().len(), 1);
+            assert_eq!(json["projects"][0]["name"], "alpha");
+            assert_eq!(
+                json["projects"][0]["lanes"],
+                serde_json::json!({
+                    "running": 1, "blocked": 0, "awaiting": 0,
+                }),
+                "role={role}"
+            );
+
+            let (board, board_probes) = board_lane_counts(root, &agents);
+            assert_eq!(board_probes, 0, "board must not probe a {role} lane");
+            assert_eq!(board, expected, "role={role}");
+        }
+    }
+
+    #[test]
+    fn window_names_come_from_minutes_not_labels() {
+        assert_eq!(window_name(Some(300)).as_deref(), Some("5h"));
+        assert_eq!(window_name(Some(10_080)).as_deref(), Some("weekly"));
+        assert_eq!(window_name(Some(2_880)).as_deref(), Some("2d"));
+        assert_eq!(window_name(Some(90)).as_deref(), Some("90m"));
+        assert_eq!(window_name(Some(0)), None);
+        assert_eq!(window_name(None), None);
+    }
+
+    #[test]
+    fn percents_serialize_as_integers_when_whole() {
+        let usage = SecondaryUsage {
+            pct_left: Some(62.0),
+            window: None,
+            resets_at: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&usage).unwrap(),
+            r#"{"pct_left":62,"window":null,"resets_at":null}"#
+        );
+        let usage = SecondaryUsage {
+            pct_left: Some(62.5),
+            window: None,
+            resets_at: None,
+        };
+        assert!(serde_json::to_string(&usage)
+            .unwrap()
+            .contains(r#""pct_left":62.5"#));
+    }
+
+    #[test]
+    fn halt_kinds_follow_the_reason_written_by_each_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!halt(dir.path()).halted);
+        for (reason, kind) in [
+            ("fleet down: operator requested", "fleet_down"),
+            ("fleet upgrade-prep: host upgrade", "fleet_down"),
+            ("maintenance", "manual"),
+        ] {
+            mv_state::halt::write_halt_state(
+                dir.path(),
+                &mv_state::halt::HaltState {
+                    halted: true,
+                    reason: Some(reason.into()),
+                    at: Some("2026-12-04T18:00:05+00:00".into()),
+                },
+            )
+            .unwrap();
+            let view = halt(dir.path());
+            assert_eq!(view.kind, Some(kind), "{reason}");
+            assert_eq!(view.since.as_deref(), Some("2026-12-04T18:00:05Z"));
+        }
+        std::fs::write(dir.path().join("halt"), "not json").unwrap();
+        let view = halt(dir.path());
+        assert!(view.halted);
+        assert_eq!(view.kind, Some("unreadable"));
+    }
+
+    #[test]
+    fn a_long_halt_reason_is_redacted_and_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let reason = format!(
+            "maintenance token=sk-ant-api03-{} {}",
+            "A".repeat(40),
+            "x".repeat(300)
+        );
+        mv_state::halt::write_halt_state(
+            dir.path(),
+            &mv_state::halt::HaltState {
+                halted: true,
+                reason: Some(reason),
+                at: None,
+            },
+        )
+        .unwrap();
+        let view = halt(dir.path());
+        let text = view.reason.unwrap();
+        assert!(text.chars().count() <= HALT_REASON_MAX_CHARS, "{text}");
+        assert!(!text.contains("sk-ant-api03-AAAA"), "{text}");
+    }
+
+    #[test]
+    fn passdown_state_maps_every_sidecar_value() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(passdown_state(dir.path()), "absent");
+        std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
+        for value in PASSDOWN_VALUES {
+            std::fs::write(
+                dir.path().join(".multiverse/passdown.state"),
+                format!("{value}\n"),
+            )
+            .unwrap();
+            assert_eq!(passdown_state(dir.path()), *value);
+        }
+        std::fs::write(dir.path().join(".multiverse/passdown.state"), "upp\n").unwrap();
+        assert_eq!(passdown_state(dir.path()), "unreadable");
+    }
+
+    const FIXTURE_CODEX_SANDBOX: &str = include_str!(
+        "../../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+    );
+    const FIXTURE_GROK_SANDBOX: &str =
+        include_str!("../../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt");
+    const FIXTURE_CODEX_TRUST: &str =
+        include_str!("../../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt");
+    const FIXTURE_GROK_TRUST: &str =
+        include_str!("../../../../tests/fixtures/sandbox-dialog/grok-trust-directory.txt");
+    const FIXTURE_CLAUDE_IDLE_SCROLLBACK: &str = include_str!(
+        "../../../../tests/fixtures/sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt"
+    );
+    const FIXTURE_CODEX_UPDATE: &str =
+        include_str!("../../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt");
+    const FIXTURE_AGY_BG_RUNNING: &str =
+        include_str!("../../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+    const FIXTURE_AGY_IDLE_NO_TASK: &str =
+        include_str!("../../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt");
+    const FIXTURE_CLAUDE_BG_DONE: &str = include_str!(
+        "../../../../tests/fixtures/stall-cause/claude-background-command-completed-idle.txt"
+    );
+    const FIXTURE_CLAUDE_SHELL_RUNNING: &str =
+        include_str!("../../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+    const FIXTURE_CLAUDE_API_RETRY: &str = include_str!(
+        "../../../../tests/fixtures/stall-cause/claude-waiting-for-api-response-retry.txt"
+    );
+    const FIXTURE_CODEX_OUT_OF_CREDITS: &str =
+        include_str!("../../../../tests/fixtures/rate-limit/codex-out-of-credits.txt");
+    const FIXTURE_GROK_WEEKLY_LIMIT: &str =
+        include_str!("../../../../tests/fixtures/rate-limit/grok-weekly-limit-reached.txt");
+    const FIXTURE_CODEX_MODEL_SWITCH: &str =
+        include_str!("../../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt");
+
+    #[test]
+    fn rule_to_dialog_kind_table_matches_proposal_schema() {
+        for (rule, expected) in [
+            ("codex_usage_limit_reached", "money"),
+            ("claude_usage_limit_reached", "money"),
+            ("grok_weekly_limit_reached", "money"),
+            ("codex_model_switch_offer", "money"),
+            ("codex_sandbox_permission_request", "permission"),
+            ("grok_sandbox_permission_request", "permission"),
+            ("codex_cli_update_prompt", "update"),
+            (TRUST_DIALOG_RULE, "trust"),
+            ("unrecognized_future_rule", "other"),
+        ] {
+            assert_eq!(dialog_kind_for_rule(rule), expected, "rule={rule}");
+        }
+    }
+
+    /// Falsifier: no checked-in fixture dialog with an existing rule may map
+    /// to `other`, and non-dialog/scrollback captures must stay `other`.
+    #[test]
+    fn dialog_fixtures_classify_to_their_expected_dialog_kind() {
+        let dialog_cases = [
+            (
+                "sandbox-dialog/codex-reviewer-loopback-approval.txt",
+                FIXTURE_CODEX_SANDBOX,
+                "codex",
+                "permission",
+                Some("codex_sandbox_permission_request"),
+            ),
+            (
+                "sandbox-dialog/grok-reviewer-tool-approval.txt",
+                FIXTURE_GROK_SANDBOX,
+                "grok",
+                "permission",
+                Some("grok_sandbox_permission_request"),
+            ),
+            (
+                "sandbox-dialog/codex-directory-trust-prompt.txt",
+                FIXTURE_CODEX_TRUST,
+                "codex",
+                "trust",
+                Some(TRUST_DIALOG_RULE),
+            ),
+            (
+                "sandbox-dialog/grok-trust-directory.txt",
+                FIXTURE_GROK_TRUST,
+                "grok",
+                "trust",
+                Some(TRUST_DIALOG_RULE),
+            ),
+            (
+                "stall-cause/codex-cli-update-prompt.txt",
+                FIXTURE_CODEX_UPDATE,
+                "codex",
+                "update",
+                Some("codex_cli_update_prompt"),
+            ),
+            (
+                "rate-limit/codex-out-of-credits.txt",
+                FIXTURE_CODEX_OUT_OF_CREDITS,
+                "codex",
+                "money",
+                Some("codex_usage_limit_reached"),
+            ),
+            (
+                "rate-limit/grok-weekly-limit-reached.txt",
+                FIXTURE_GROK_WEEKLY_LIMIT,
+                "grok",
+                "money",
+                Some("grok_weekly_limit_reached"),
+            ),
+            (
+                "rate-limit/codex-model-switch-offer.txt",
+                FIXTURE_CODEX_MODEL_SWITCH,
+                "codex",
+                "money",
+                Some("codex_model_switch_offer"),
+            ),
+        ];
+        for (label, text, vendor_kind, want_kind, want_rule) in dialog_cases {
+            let (got_kind, got_rule) = classify_blocked_pane(Some(text), vendor_kind);
+            assert_eq!(got_kind, want_kind, "{label}");
+            assert_eq!(got_rule.as_deref(), want_rule, "{label}");
+        }
+
+        // Scrollback prose and non-dialog stall captures must not misfire.
+        let non_dialog_cases = [
+            (
+                "sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt (claude)",
+                FIXTURE_CLAUDE_IDLE_SCROLLBACK,
+                "claude",
+            ),
+            (
+                "sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt (codex)",
+                FIXTURE_CLAUDE_IDLE_SCROLLBACK,
+                "codex",
+            ),
+            (
+                "stall-cause/agy-background-task-running.txt",
+                FIXTURE_AGY_BG_RUNNING,
+                "antigravity",
+            ),
+            (
+                "stall-cause/agy-idle-done-no-task.txt",
+                FIXTURE_AGY_IDLE_NO_TASK,
+                "antigravity",
+            ),
+            (
+                "stall-cause/claude-background-command-completed-idle.txt",
+                FIXTURE_CLAUDE_BG_DONE,
+                "claude",
+            ),
+            (
+                "stall-cause/claude-shell-still-running-idle.txt",
+                FIXTURE_CLAUDE_SHELL_RUNNING,
+                "claude",
+            ),
+            (
+                "stall-cause/claude-waiting-for-api-response-retry.txt",
+                FIXTURE_CLAUDE_API_RETRY,
+                "claude",
+            ),
+        ];
+        for (label, text, vendor_kind) in non_dialog_cases {
+            assert_eq!(
+                classify_blocked_pane(Some(text), vendor_kind),
+                ("other", None),
+                "{label}"
+            );
+        }
+
+        // Unreadable pane fails open to `other` with no rule.
+        assert_eq!(classify_blocked_pane(None, "codex"), ("other", None));
+
+        // Vendor-awareness: vendor-specific rules never fire on the wrong
+        // vendor, and Antigravity's trust dialog matches while its generating
+        // footer does not.
+        assert_eq!(
+            classify_blocked_pane(Some(FIXTURE_CODEX_SANDBOX), "grok"),
+            ("other", None)
+        );
+        assert_eq!(
+            classify_blocked_pane(Some(FIXTURE_GROK_SANDBOX), "codex"),
+            ("other", None)
+        );
+        let agy_generating =
+            "⣾  Running checks ... 4s\nesc to cancel                                  auto · AI Credits: 2000\n";
+        assert_eq!(
+            classify_blocked_pane(Some(agy_generating), "antigravity"),
+            ("other", None)
+        );
+        let agy_trust = "Do you trust the contents of this workspace?\n1. Yes\n2. No\n";
+        assert_eq!(
+            classify_blocked_pane(Some(agy_trust), "antigravity"),
+            ("trust", Some(TRUST_DIALOG_RULE.to_owned()))
+        );
+    }
+
+    #[test]
+    fn blocked_since_uses_pane_watch_when_newer_and_falls_back_to_task_time() {
+        let earlier = breaker::parse_stored_timestamp("2026-12-04T17:40:00Z").unwrap();
+        let started = breaker::parse_stored_timestamp("2026-12-04T17:50:00Z").unwrap();
+        let watched = breaker::parse_stored_timestamp("2026-12-04T17:54:25Z").unwrap();
+
+        let mut map = PaneMap::new();
+        map.insert(
+            "w1:p2".into(),
+            mv_state::pane_watch_store::PaneObservation {
+                content_hash: Some("abc".into()),
+                last_changed_at: "2026-12-04T17:54:25+00:00".into(),
+            },
+        );
+        assert_eq!(blocked_since("w1:p2", &map, Some(started)), Some(watched));
+        assert_eq!(blocked_since("w1:p2", &map, None), Some(watched));
+
+        // A stale pane-watch entry predating the current task is ignored in
+        // favor of the newer task start.
+        map.insert(
+            "w1:p2".into(),
+            mv_state::pane_watch_store::PaneObservation {
+                content_hash: Some("old".into()),
+                last_changed_at: "2026-12-04T17:40:00+00:00".into(),
+            },
+        );
+        assert_eq!(blocked_since("w1:p2", &map, Some(started)), Some(started));
+        assert_eq!(blocked_since("w1:p2", &map, None), Some(earlier));
+
+        // No pane-watch entry: falls back to task start, or None for Nexus.
+        assert_eq!(blocked_since("w1:p9", &map, Some(started)), Some(started));
+        assert_eq!(blocked_since("w1:p9", &map, None), None);
+    }
+
+    // --- fleet.grants (§4a) ----------------------------------------------
+
+    fn at(unix: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(unix).unwrap()
+    }
+
+    /// Seeds through the store's own API at Unix 500: `grant-a` (3 lanes,
+    /// 1 used, expires 2_000), `grant-b` (2 lanes, expires 1_000),
+    /// `grant-c` (seat- and role-targeted, expires 3_000), and `grant-d`,
+    /// revoked into history.
+    fn seed_grants(state_dir: &Path) {
+        use mv_state::grant_store::{with_locked, NewGrant};
+        let request =
+            |id: &str, lanes, expires_at, seat: Option<&str>, role: Option<&str>| NewGrant {
+                id: id.into(),
+                project: "alpha".into(),
+                lanes,
+                expires_at,
+                seat: seat.map(Into::into),
+                role: role.map(Into::into),
+                operator: "operator-identity".into(),
+                reason: "free-text reason".into(),
+                card: None,
+                brief: None,
+            };
+        with_locked(state_dir, |store| {
+            store.create(request("grant-a", 3, 2_000, None, None), 500)?;
+            store.create(request("grant-b", 2, 1_000, None, None), 500)?;
+            store.create(
+                request("grant-c", 1, 3_000, Some("seat-b"), Some("builder")),
+                500,
+            )?;
+            store.create(request("grant-d", 1, 3_000, None, None), 500)?;
+            assert!(store.consume("grant-a", "alpha", None, None, 600).is_some());
+            assert!(store.revoke("grant-d", 600).is_some());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Falsifier: at exactly `grant-b`'s `expires_at`, it is still listed
+    /// (awaiting sweep) but `expired` and outside `reserved`; terminal
+    /// history is omitted; no reason/operator/notice field appears; the
+    /// read rewrites nothing.
+    #[test]
+    fn fleet_grants_judge_every_active_map_entry_at_generated_at() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_grants(dir.path());
+        let path = grant_store::store_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+
+        let grants = grants(dir.path(), at(1_000)).expect("readable store");
+        assert_eq!(grants.reserved, 3, "grant-a's 2 + grant-c's 1");
+        let entry = |id: &str, lanes, used, remaining, expires_at: &str, state| GrantEntry {
+            id: id.into(),
+            project: "alpha".into(),
+            seat: None,
+            role: None,
+            lanes,
+            used,
+            remaining,
+            created_at: Some("1970-01-01T00:08:20Z".into()),
+            expires_at: Some(expires_at.into()),
+            state,
+        };
+        let mut targeted = entry("grant-c", 1, 0, 1, "1970-01-01T00:50:00Z", "active");
+        targeted.seat = Some("seat-b".into());
+        targeted.role = Some("builder".into());
+        assert_eq!(
+            grants.entries,
+            [
+                entry("grant-a", 3, 1, 2, "1970-01-01T00:33:20Z", "active"),
+                entry("grant-b", 2, 0, 2, "1970-01-01T00:16:40Z", "expired"),
+                targeted,
+            ]
+        );
+        let json = serde_json::to_string(&grants).unwrap();
+        for leaked in ["reason", "operator", "notice", "free-text", "identity"] {
+            assert!(!json.contains(leaked), "{leaked} in {json}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // One second earlier `grant-b` still reserves its lanes.
+        assert_eq!(grants_reserved(dir.path(), 999), 5);
+    }
+
+    fn grants_reserved(state_dir: &Path, now: i64) -> u64 {
+        grants(state_dir, at(now)).unwrap().reserved
+    }
+
+    #[test]
+    fn fleet_grants_missing_store_is_empty_and_creates_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            grants(dir.path(), at(1_000)),
+            Some(Grants {
+                reserved: 0,
+                entries: Vec::new()
+            })
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fleet_grants_existing_store_creates_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_grants(dir.path());
+        std::fs::remove_file(grant_store::lock_path(dir.path())).unwrap();
+        let path = grant_store::store_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+
+        assert_eq!(grants(dir.path(), at(1_000)).unwrap().reserved, 3);
+        assert!(!grant_store::lock_path(dir.path()).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn fleet_grants_unreadable_store_is_null_never_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = grant_store::store_path(dir.path());
+        for body in [
+            "{not json",
+            r#"{"schema_version": 99, "active": {}, "history": []}"#,
+        ] {
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(grants(dir.path(), at(1_000)), None, "{body}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        // An I/O error reading the store is unknown too.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(grants(dir.path(), at(1_000)), None);
+    }
+
+    /// A dispatch holding the fleet lock must not hide committed grants
+    /// or stall either the JSON feed or its written snapshot.
+    ///
+    /// Revert: switch [`grants`] from [`grant_store::load_snapshot`] to
+    /// [`grant_store::load`] (takes `dispatch.lock`) and this test fails.
+    #[test]
+    fn fleet_grants_busy_fleet_lock_stays_readable_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_grants(dir.path());
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "max_concurrent = 4\n").unwrap();
+        let config = mv_config::load::load_config(&config_path).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let lock_path = grant_store::lock_path(dir.path());
+        let holder = std::thread::spawn(move || {
+            let _guard = mv_core::lock::acquire_default(&lock_path, "fleet").unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let state_dir = dir.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let (generation, _) = next_generation(&state_dir).unwrap();
+            let snapshot = build(&config, &state_dir, None, at(1_000), |_| {
+                panic!("Herdr is down")
+            });
+            let line = encode(&snapshot).unwrap();
+            write_snapshot(&state_dir, generation, &line).unwrap();
+            done_tx.send((snapshot, line)).unwrap();
+        });
+        // T is half of acquire_default's wait (`LOCK_ACQUIRE_TIMEOUT` = 30s).
+        // A read that took the held fleet lock would poll until that deadline,
+        // so 15s fails the wait clearly. A slow but lock-free snapshot (707ms
+        // under load vs the old 500ms wall-clock bound) still finishes in time.
+        let (snapshot, line) = done_rx
+            .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT / 2)
+            .expect("status snapshot waited on the held fleet lock");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(snapshot.fleet.grants.unwrap().reserved, 3);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["fleet"]["grants"]["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3,
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line,
+        );
+    }
+
+    #[test]
+    fn write_snapshot_skips_older_generation_and_accepts_newer_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gen_a, _) = next_generation(dir.path()).unwrap();
+        let (gen_b, _) = next_generation(dir.path()).unwrap();
+        assert!(gen_a < gen_b);
+
+        let line_a = "{\"writer\":\"a\"}\n";
+        let line_b = "{\"writer\":\"b\"}\n";
+        let line_c = "{\"writer\":\"c\"}\n";
+
+        write_snapshot(dir.path(), gen_b, line_b).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line_b,
+        );
+
+        // Older writer A finishes later and skips without error.
+        write_snapshot(dir.path(), gen_a, line_a).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line_b,
+        );
+        assert_eq!(
+            read_generation_sidecar(&dir.path().join("status/status.generation")).unwrap(),
+            GenerationSidecar {
+                allocated: gen_b,
+                published: gen_b,
+            }
+        );
+
+        // A newer writer C still replaces B's snapshot.
+        let (gen_c, _) = next_generation(dir.path()).unwrap();
+        assert!(gen_b < gen_c);
+        write_snapshot(dir.path(), gen_c, line_c).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("status/status.json")).unwrap(),
+            line_c,
+        );
+        assert_eq!(
+            read_generation_sidecar(&dir.path().join("status/status.generation")).unwrap(),
+            GenerationSidecar {
+                allocated: gen_c,
+                published: gen_c,
+            }
+        );
+    }
+
+    #[test]
+    fn write_snapshot_sidecar_ahead_of_snapshot_blocks_older_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_dir = dir.path().join("status");
+        std::fs::create_dir(&status_dir).unwrap();
+        let snapshot_path = status_dir.join("status.json");
+        let sidecar_path = status_dir.join("status.generation");
+
+        // Force replacement to fail, exposing the state between the two
+        // writes. Reversing their order leaves published at 0 and fails here.
+        std::fs::write(&sidecar_path, r#"{"allocated":7,"published":0}"#).unwrap();
+        std::fs::create_dir(&snapshot_path).unwrap();
+        assert!(write_snapshot(dir.path(), 5, "{\"writer\":\"newer\"}\n").is_err());
+        assert_eq!(
+            read_generation_sidecar(&sidecar_path).unwrap(),
+            GenerationSidecar {
+                allocated: 7,
+                published: 5,
+            }
+        );
+        std::fs::remove_dir(&snapshot_path).unwrap();
+
+        // Seed the crash window by hand, with the snapshot either absent
+        // or still containing an older document. Generation 4 must skip both.
+        for original in [None, Some("{\"writer\":\"previous\"}\n")] {
+            std::fs::write(&sidecar_path, r#"{"allocated":5,"published":5}"#).unwrap();
+            if let Some(line) = original {
+                std::fs::write(&snapshot_path, line).unwrap();
+            }
+            write_snapshot(dir.path(), 4, "{\"writer\":\"older\"}\n").unwrap();
+            match original {
+                Some(line) => assert_eq!(std::fs::read_to_string(&snapshot_path).unwrap(), line),
+                None => assert!(!snapshot_path.exists()),
+            }
+            assert_eq!(
+                read_generation_sidecar(&sidecar_path).unwrap(),
+                GenerationSidecar {
+                    allocated: 5,
+                    published: 5,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn write_snapshot_recovers_from_corrupt_generation_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_dir = dir.path().join("status");
+        std::fs::create_dir(&status_dir).unwrap();
+        std::fs::write(status_dir.join("status.generation"), "{corrupt").unwrap();
+
+        let (generation, _) = next_generation(dir.path()).unwrap();
+        assert_eq!(generation, 1);
+        write_snapshot(dir.path(), generation, "{\"ok\":true}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(status_dir.join("status.json")).unwrap(),
+            "{\"ok\":true}\n",
+        );
+        assert_eq!(
+            read_generation_sidecar(&status_dir.join("status.generation")).unwrap(),
+            GenerationSidecar {
+                allocated: 1,
+                published: 1,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_generation_refuses_symlinked_generation_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_dir = dir.path().join("status");
+        std::fs::create_dir(&status_dir).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&outside, status_dir.join("status.generation")).unwrap();
+
+        assert!(next_generation(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+    }
+
+    fn queue_ticket(task_id: &str, project: &str) -> queue_store::Ticket {
+        queue_store::Ticket {
+            schema_version: queue_store::SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            project: project.to_string(),
+            card: String::new(),
+            role: "builder".to_string(),
+            priority: 0,
+            enqueued_at: "2026-12-08T00:00:00Z".to_string(),
+            seat_chain: vec!["seat-a".to_string()],
+            prefer: Vec::new(),
+            pin: "unpinned".to_string(),
+            pool: "fleet".to_string(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: Some("Queued work".to_string()),
+            column: None,
+            full: false,
+            from_revise: None,
+        }
+    }
+
+    fn enqueue_status_ticket(state_dir: &Path, task_id: &str, project: &str) {
+        queue_store::QueueStore::new(state_dir)
+            .enqueue(
+                &queue_ticket(task_id, project),
+                &format!("# Task {task_id}\n"),
+                &serde_json::json!({ "task": task_id }),
+            )
+            .unwrap();
+    }
+
+    fn empty_config(dir: &Path) -> Config {
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "max_concurrent = 4\n").unwrap();
+        mv_config::load::load_config(&config_path).unwrap()
+    }
+
+    /// Slice 5: empty queue is waiting 0 and []; tickets reuse slice 4
+    /// p50/max; an unreadable store is null; schema_version stays 1.
+    #[test]
+    fn fleet_dispatch_queue_empty_tickets_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(dir.path());
+        let now = time::macros::datetime!(2026-12-08 00:02:00 UTC);
+
+        let empty = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(empty.schema_version, 1);
+        let empty_queue = empty.fleet.dispatch_queue.as_ref().expect("readable");
+        assert_eq!(empty_queue.waiting, 0);
+        assert!(empty_queue.by_project.is_empty());
+        let empty_json = encode(&empty).unwrap();
+        assert!(empty_json.contains("\"schema_version\":1"), "{empty_json}");
+        let own = empty_json.find("\"own_queues\"").expect("own_queues");
+        let dispatch = empty_json
+            .find("\"dispatch_queue\"")
+            .expect("dispatch_queue");
+        assert!(own < dispatch, "{empty_json}");
+        let parsed: serde_json::Value = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(parsed["fleet"]["dispatch_queue"]["waiting"], 0);
+        assert_eq!(
+            parsed["fleet"]["dispatch_queue"]["by_project"],
+            serde_json::json!([])
+        );
+
+        enqueue_status_ticket(dir.path(), "20261209-builder-aaaaaa", "local");
+        enqueue_status_ticket(dir.path(), "20261209-scout-bbbbbb", "shared");
+        queue_store::QueueStore::new(dir.path())
+            .append_telemetry(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: "20261209-builder-zzzzzz".into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds: 10,
+                reason: None,
+            })
+            .unwrap();
+        queue_store::QueueStore::new(dir.path())
+            .append_telemetry(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: "20261209-builder-yyyyyy".into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds: 50,
+                reason: None,
+            })
+            .unwrap();
+        queue_store::QueueStore::new(dir.path())
+            .append_telemetry(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: "20261209-builder-xxxxxx".into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds: 30,
+                reason: None,
+            })
+            .unwrap();
+        let with_tickets = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(with_tickets.schema_version, 1);
+        let queue = with_tickets.fleet.dispatch_queue.as_ref().unwrap();
+        assert_eq!(queue.waiting, 2);
+        assert_eq!(queue.by_project.len(), 2);
+        assert_eq!(queue.by_project[0].project, "local");
+        assert_eq!(queue.by_project[0].waiting, 1);
+        assert_eq!(queue.by_project[0].wait_seconds_p50, 30);
+        assert_eq!(queue.by_project[0].wait_seconds_max, 120);
+        assert_eq!(queue.by_project[1].project, "shared");
+        assert_eq!(queue.by_project[1].waiting, 1);
+        assert_eq!(queue.by_project[1].wait_seconds_p50, 120);
+        assert_eq!(queue.by_project[1].wait_seconds_max, 120);
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let tickets = queue_store::tickets_dir(unreadable.path());
+        std::fs::create_dir_all(&tickets).unwrap();
+        std::fs::write(
+            tickets.join("000000000001-20261209-builder-aaaaaa.json"),
+            "not-json\n",
+        )
+        .unwrap();
+        let config = empty_config(unreadable.path());
+        let broken = build(&config, unreadable.path(), None, now, |_| {
+            panic!("Herdr is down")
+        });
+        assert_eq!(broken.schema_version, 1);
+        assert!(broken.fleet.dispatch_queue.is_none());
+        let broken_json = encode(&broken).unwrap();
+        assert!(
+            broken_json.contains("\"dispatch_queue\":null"),
+            "{broken_json}"
+        );
+        assert!(
+            !broken_json.contains("dispatch_queue_error"),
+            "readable-case JSON shape is unchanged; unreadable stays null: {broken_json}"
+        );
+        let line = queue_text_line(unreadable.path(), now);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "queue: unreadable (corrupt ticket 000000000001-20261209-builder-aaaaaa.json); \
+                 multiverse queue cancel 20261209-builder-aaaaaa"
+            )
+        );
+    }
+
+    #[test]
+    fn plain_status_queue_line_only_when_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(dir.path());
+        let now = time::macros::datetime!(2026-12-08 00:12:00 UTC);
+        let projects = projects(&config, None);
+        let without = render_text(&projects, queue_text_line(dir.path(), now).as_deref(), now);
+        assert_eq!(without, "projects: (none)\n");
+        assert!(!without.contains("queue:"), "{without}");
+
+        enqueue_status_ticket(dir.path(), "20261209-builder-aaaaaa", "local");
+        enqueue_status_ticket(dir.path(), "20261209-scout-bbbbbb", "shared");
+        let line = queue_text_line(dir.path(), now);
+        assert_eq!(line.as_deref(), Some("queue: 2 waiting (oldest 12m)"));
+        let with = render_text(&projects, line.as_deref(), now);
+        assert!(with.ends_with("queue: 2 waiting (oldest 12m)\n"), "{with}");
+        assert!(with.starts_with("projects: (none)\n"), "{with}");
+    }
+
+    #[test]
+    fn plain_status_unreadable_queue_is_not_an_empty_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(dir.path());
+        let now = time::macros::datetime!(2026-12-08 00:12:00 UTC);
+        let projects = projects(&config, None);
+        let tickets = queue_store::tickets_dir(dir.path());
+        std::fs::create_dir_all(&tickets).unwrap();
+        std::fs::write(
+            tickets.join("000000000003-20261209-builder-aaaaaa.json"),
+            "{",
+        )
+        .unwrap();
+        let line = queue_text_line(dir.path(), now);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "queue: unreadable (corrupt ticket 000000000003-20261209-builder-aaaaaa.json); \
+                 multiverse queue cancel 20261209-builder-aaaaaa"
+            )
+        );
+        let text = render_text(&projects, line.as_deref(), now);
+        assert!(
+            text.ends_with(
+                "queue: unreadable (corrupt ticket 000000000003-20261209-builder-aaaaaa.json); \
+                 multiverse queue cancel 20261209-builder-aaaaaa\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("waiting"), "{text}");
+    }
+
+    fn github_entry(
+        kind: github_freshness::GithubKind,
+        target: &str,
+        behind: Option<u64>,
+        error: Option<&str>,
+    ) -> GithubFreshness {
+        GithubFreshness {
+            kind,
+            target: target.into(),
+            local_sha: None,
+            remote_sha: None,
+            behind,
+            ahead: None,
+            last_push_at: Some("2026-01-01T00:00:00+00:00".into()),
+            last_export_at: Some("2026-01-01T00:00:00+00:00".into()),
+            checked_at: "2026-01-01T00:00:00+00:00".into(),
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn one_project_config(dir: &Path) -> Config {
+        let project = dir.join("project-a");
+        std::fs::create_dir_all(&project).unwrap();
+        let toml = format!(
+            r#"
+[accounts.seat-one]
+kind = "codex"
+short = "s1"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[projects.alpha]
+path = "{project}"
+"#,
+            project = project.display(),
+        );
+        mv_config::load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+    }
+
+    #[test]
+    fn plain_status_renders_each_github_kind_from_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let now = time::macros::datetime!(2026-01-02 00:00:00 UTC);
+        let mut projects = projects(&config, None);
+        let cases = [
+            (
+                github_entry(
+                    github_freshness::GithubKind::Mirror,
+                    "origin/main",
+                    Some(3),
+                    None,
+                ),
+                "    github: GitHub 3 commits behind local (unpushed; origin/main, pushed 1d ago)\n",
+            ),
+            (
+                github_entry(
+                    github_freshness::GithubKind::Export,
+                    "origin/main",
+                    Some(5),
+                    None,
+                ),
+                "    github: GitHub export 5 source commits behind local (exported 1d ago)\n",
+            ),
+            (
+                github_entry(
+                    github_freshness::GithubKind::Mirror,
+                    "origin/main",
+                    Some(0),
+                    None,
+                ),
+                "    github: up to date\n",
+            ),
+            (
+                github_entry(github_freshness::GithubKind::None, "", None, None),
+                "    github: no GitHub target\n",
+            ),
+            (
+                github_entry(
+                    github_freshness::GithubKind::Mirror,
+                    "origin/main",
+                    Some(3),
+                    Some("timed out"),
+                ),
+                "    github: unknown (timed out)\n",
+            ),
+        ];
+        for (entry, want) in cases {
+            projects[0].github = Some(entry);
+            let text = render_text(&projects, None, now);
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
+        projects[0].github = None;
+        let text = render_text(&projects, None, now);
+        assert!(!text.contains("github:"), "{text}");
+    }
+
+    #[test]
+    fn status_json_github_is_object_or_null_and_does_not_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let now = time::macros::datetime!(2026-01-02 00:00:00 UTC);
+        github_freshness::reset_probe_count();
+        let empty = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(github_freshness::probe_count(), 0);
+        assert!(empty.projects[0].github.is_none());
+        let encoded = encode(&empty).unwrap();
+        assert!(encoded.contains("\"github\":null"), "{encoded}");
+
+        let entry = github_entry(
+            github_freshness::GithubKind::Mirror,
+            "origin/main",
+            Some(3),
+            None,
+        );
+        github_freshness::write_cache_for_test(dir.path(), "alpha", &entry).unwrap();
+        github_freshness::reset_probe_count();
+        let filled = build(&config, dir.path(), None, now, |_| panic!("Herdr is down"));
+        assert_eq!(github_freshness::probe_count(), 0);
+        let github = filled.projects[0].github.as_ref().expect("cache");
+        assert_eq!(github.kind, github_freshness::GithubKind::Mirror);
+        assert_eq!(github.behind, Some(3));
+    }
+
+    /// Card `20261218-b-79595e`: a pending sweep retry marker and damaged
+    /// routing lines both show in `--json` (`projects[].degraded`) and in
+    /// plain text; a healthy project has neither the key nor a line, and
+    /// task ids and error text never leave the marker.
+    #[test]
+    fn degraded_routing_state_is_added_only_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let state = dir.path().join("state");
+        let root = dir.path().join("project-a");
+        let now = time::macros::datetime!(2026-12-18 00:00:00 UTC);
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            "2026-12-17T00:00:00+00:00\tevent=dispatch\ttask=20261217-builder-aaaaaa\tproject=alpha\n",
+        )
+        .unwrap();
+
+        let healthy = build(&config, &state, None, now, |_| panic!("Herdr is down"));
+        let healthy_json = encode(&healthy).unwrap();
+        assert!(!healthy_json.contains("degraded"), "{healthy_json}");
+        let mut listed = projects(&config, None);
+        attach_degraded(&mut listed, &config, &state);
+        assert!(!render_text(&listed, None, now).contains("degraded"));
+
+        let good = mv_state::log::encode_versioned(
+            "2026-12-17T00:01:00Z",
+            1,
+            "update",
+            &[("project", "alpha")],
+        )
+        .unwrap();
+        let bad = good.replace("project=alpha", "project=alphb");
+        let mut text = std::fs::read_to_string(&log).unwrap();
+        text.push_str(&format!("{bad}\n{bad}\n{bad}\n"));
+        std::fs::write(&log, text).unwrap();
+        mv_state::tasks::write_routing_retry(
+            &state,
+            "alpha",
+            &[
+                "20261217-builder-aaaaaa".to_string(),
+                "20261217-builder-bbbbbb".to_string(),
+            ],
+            "No space left on device (os error 28) at /secret/path",
+            time::macros::datetime!(2026-12-17 23:00:00 UTC),
+        )
+        .unwrap();
+
+        let doc = build(&config, &state, None, now, |_| panic!("Herdr is down"));
+        assert_eq!(
+            doc.projects[0].degraded,
+            Some(Degraded {
+                unrecorded_outcomes: 2,
+                retry_since: Some("2026-12-17T23:00:00Z".to_string()),
+                damaged_routing_lines: 3,
+            })
+        );
+        let json = encode(&doc).unwrap();
+        assert!(
+            json.contains(
+                "\"degraded\":{\"unrecorded_outcomes\":2,\"retry_since\":\"2026-12-17T23:00:00Z\",\"damaged_routing_lines\":3}"
+            ),
+            "{json}"
+        );
+        assert!(!json.contains("bbbbbb"), "task ids stay out: {json}");
+        assert!(!json.contains("secret"), "error text stays out: {json}");
+        assert!(json.contains("\"herdr_ok\":false"), "{json}");
+
+        let mut listed = projects(&config, None);
+        attach_degraded(&mut listed, &config, &state);
+        let rendered = render_text(&listed, None, now);
+        assert!(
+            rendered.contains(
+                "    degraded: 2 outcomes not recorded (routing append failed); \
+                 retry pending since 2026-12-17T23:00:00Z\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("    degraded: 3 damaged routing lines skipped\n"),
+            "{rendered}"
+        );
+
+        mv_state::tasks::clear_routing_retry(&state, "alpha").unwrap();
+        let doc = build(&config, &state, None, now, |_| panic!("Herdr is down"));
+        assert_eq!(
+            doc.projects[0].degraded,
+            Some(Degraded {
+                unrecorded_outcomes: 0,
+                retry_since: None,
+                damaged_routing_lines: 3,
+            })
+        );
+    }
+}

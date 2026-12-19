@@ -1,0 +1,161 @@
+#!/bin/sh
+# Standalone pre-push hook for a squash-cutover GitHub-direct workflow.
+# Copy this file into a repo's hooks; it has no dependency on any other
+# file from the tree that shipped it.
+#
+# For each ref Git feeds on stdin ("<local ref> <local sha> <remote ref>
+# <remote sha>"):
+#   - Deletion (local sha all zeros): allow.
+#   - Refuse unless the local sha is descended from
+#     multiverse.cutoverRoot (the squash-cutover root). If that key is
+#     unset, refuse: the hook is installed but not configured.
+#   - gitleaks-scan the pushed range only (see RANGE below). Missing
+#     gitleaks, or any finding, refuses. --redact is always passed;
+#     .gitleaks.toml is used when it exists at the work-tree root.
+#   - If multiverse.prePushGate is set, export the pushed sha's tree
+#     with git archive into a temp dir and run that command there via
+#     sh -c, with MV_PUSH_SHA and MV_PUSH_REF exported. A non-zero
+#     exit refuses. The temp dir is removed on every exit path.
+#   - Print one short OK line per allowed ref.
+#
+# RANGE (passed as gitleaks git --log-opts=...):
+#   When the remote sha is non-zero and present locally:
+#     <remote sha>..<local sha>
+#   Otherwise (new ref, or the remote sha is not in this object db):
+#     $ROOT^! $ROOT..<local sha>
+#   git's A..B excludes A; $ROOT^! names ROOT itself (ROOT plus the
+#   negation of its parents, which is just ROOT when ROOT is a root
+#   commit). Together those cover ROOT and every descendant being
+#   pushed, without scanning unrelated local branches.
+#
+# Never pushes, fetches, or modifies the repository. Override the
+# gitleaks binary with MV_GITLEAKS_BIN (used by the test fake).
+#
+# POSIX sh only.
+set -eu
+
+gitleaks_bin=${MV_GITLEAKS_BIN:-gitleaks}
+fail=0
+gate_tmpdir=
+
+cleanup() {
+    if [ -n "${gate_tmpdir:-}" ] && [ -d "$gate_tmpdir" ]; then
+        rm -rf "$gate_tmpdir"
+        gate_tmpdir=
+    fi
+}
+trap cleanup EXIT
+
+is_zero_sha() {
+    [ -n "$1" ] || return 1
+    case $1 in
+        *[!0]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+gitleaks_available() {
+    case $gitleaks_bin in
+        */*)
+            [ -x "$gitleaks_bin" ]
+            ;;
+        *)
+            command -v "$gitleaks_bin" >/dev/null 2>&1
+            ;;
+    esac
+}
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || repo_root=
+config=
+if [ -n "$repo_root" ] && [ -f "$repo_root/.gitleaks.toml" ]; then
+    config="$repo_root/.gitleaks.toml"
+fi
+
+root=$(git config --get multiverse.cutoverRoot </dev/null) || root=
+gate_cmd=$(git config --get multiverse.prePushGate </dev/null) || gate_cmd=
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if is_zero_sha "$local_sha"; then
+        echo "pre-push: ok $local_ref (delete)" >&2
+        continue
+    fi
+
+    if [ -z "$root" ]; then
+        echo "pre-push: hook is installed but not configured (multiverse.cutoverRoot is unset) -- refusing to push." >&2
+        echo "pre-push: set it to the squash-cutover root commit: git config multiverse.cutoverRoot <sha>" >&2
+        fail=1
+        continue
+    fi
+
+    if ! git cat-file -e "${root}^{commit}" </dev/null 2>/dev/null; then
+        echo "pre-push: multiverse.cutoverRoot ($root) is not a commit in this repository -- refusing to push." >&2
+        fail=1
+        continue
+    fi
+
+    if ! git merge-base --is-ancestor "$root" "$local_sha" </dev/null; then
+        echo "pre-push: $local_ref is not built on the cutover root ($root) -- refusing to push." >&2
+        echo "pre-push: this would upload history from before the squash cutover." >&2
+        fail=1
+        continue
+    fi
+
+    if ! gitleaks_available; then
+        echo "pre-push: gitleaks is not installed -- refusing to push unscanned commits." >&2
+        echo "pre-push: install gitleaks and retry, or set MV_GITLEAKS_BIN to its path." >&2
+        fail=1
+        continue
+    fi
+
+    remote_present=0
+    if ! is_zero_sha "$remote_sha"; then
+        if git cat-file -e "${remote_sha}^{commit}" </dev/null 2>/dev/null; then
+            remote_present=1
+        fi
+    fi
+    if [ "$remote_present" -eq 1 ]; then
+        log_opts="${remote_sha}..${local_sha}"
+    else
+        log_opts="${root}^! ${root}..${local_sha}"
+    fi
+
+    set +e
+    if [ -n "$config" ]; then
+        "$gitleaks_bin" git --config "$config" --redact -v --log-opts="$log_opts" </dev/null
+        gitleaks_status=$?
+    else
+        "$gitleaks_bin" git --redact -v --log-opts="$log_opts" </dev/null
+        gitleaks_status=$?
+    fi
+    set -e
+    if [ "$gitleaks_status" -ne 0 ]; then
+        echo "pre-push: gitleaks found a potential secret pushing $local_ref ($log_opts) -- push refused." >&2
+        fail=1
+        continue
+    fi
+
+    if [ -n "$gate_cmd" ]; then
+        gate_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/mv-pre-push-gate.XXXXXX")
+        git archive "$local_sha" </dev/null | tar -C "$gate_tmpdir" -xf -
+        set +e
+        (
+            cd "$gate_tmpdir"
+            MV_PUSH_SHA="$local_sha"
+            MV_PUSH_REF="$local_ref"
+            export MV_PUSH_SHA MV_PUSH_REF
+            sh -c "$gate_cmd" </dev/null
+        )
+        gate_status=$?
+        set -e
+        cleanup
+        if [ "$gate_status" -ne 0 ]; then
+            echo "pre-push: project gate failed for $local_ref -- push refused." >&2
+            fail=1
+            continue
+        fi
+    fi
+
+    echo "pre-push: ok $local_ref" >&2
+done
+
+exit "$fail"

@@ -1,0 +1,36 @@
+[package]
+name = "mv-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Selector, dispatch planner, runner, council, gateway, briefs, embedded prompts/skills, the Nexus seed, and usage/limits/health."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mv-core = { workspace = true }
+mv-config = { workspace = true }
+mv-herdr = { workspace = true }
+mv-state = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+regex = { workspace = true }
+toml_edit = { workspace = true }
+
+[features]
+# Test-only (card 20261207-b-5f828f): honour MULTIVERSE_TEST_GROK_TIMEOUT_MS
+# in place of the production 2s GROK_USAGE_CMD_TIMEOUT. Enabled only from
+# mv-cli's [dev-dependencies], never by a release build.
+test-support = []
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Card 20261212-b-dd1ba7: unit tests share mv-state's isolated fixture git
+# and lock-waiter signal (mv_state::worktrees::test_support).
+mv-state = { workspace = true, features = ["test-support"] }

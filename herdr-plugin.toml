@@ -1,0 +1,135 @@
+# Herdr plugin manifest for Multiverse (Rust). See scripts/bootstrap-plugin.sh
+# for the [[build]] step and docs/install.md for the install/build-from-source
+# story.
+#
+# Deliberately excluded, and why:
+#   - `dispatch` and `council` as actions: both spend subscription quota and
+#     require `--yes` on the CLI precisely so a real run is never one click.
+#     A manifest action carrying `--yes` would erase that safety distinction.
+#   - [[startup]]: not needed yet; add only once a concrete, opt-in use case
+#     exists.
+#   - [[events]]: limited to status-file-gated reconcile wakes on
+#     pane.agent_status_changed and pane.exited (never infers completion from
+#     the Herdr label).
+#   - `dispatch --dry-run`: it needs the caller's path and task, so a fixed
+#     one-click command would be a misleading preview rather than a useful
+#     action. Use the CLI directly.
+#   - [[link_handlers]]: there is no Multiverse link type to handle.
+id = "multiverse"
+name = "Multiverse"
+version = "0.1.59"
+min_herdr_version = "0.9.0"
+description = "A Herdr-native multi-agent system: read-only reports, an explicit Start action that opens live agent sessions, and an Import Python action that copies config and state."
+platforms = ["linux", "macos"]
+
+[[build]]
+# Runs on `herdr plugin install` only (after clone, before registration); a
+# nonzero exit aborts the install. Does not run on `herdr plugin link` — see
+# plugin-action.sh for the linked-checkout fallback.
+command = ["scripts/bootstrap-plugin.sh"]
+
+[[actions]]
+id = "multiverse-doctor"
+title = "Multiverse: Doctor"
+description = "Check first-run prerequisites without changing anything. Read-only."
+contexts = ["global"]
+# Herdr 0.9.5 runs runtime commands from the plugin directory; see
+# https://herdr.dev/tui/docs/plugins/#commands-and-environment
+# The wrapper owns config/state selection and the read-only marker.
+command = ["scripts/plugin-action.sh", "doctor"]
+
+[[actions]]
+id = "multiverse-check"
+title = "Multiverse: Check"
+description = "Validate config and report unfilled placeholders. Read-only — writes nothing."
+contexts = ["global"]
+command = ["scripts/plugin-action.sh", "check", "--read-only"]
+
+[[actions]]
+id = "multiverse-accounts"
+title = "Multiverse: Accounts"
+description = "List configured accounts and their current availability. Read-only — writes nothing."
+contexts = ["global"]
+command = ["scripts/plugin-action.sh", "accounts"]
+
+[[actions]]
+id = "multiverse-tasks"
+title = "Multiverse: Tasks"
+description = "Show what was dispatched and what became of it, from the routing log. Read-only — writes nothing."
+contexts = ["global"]
+command = ["scripts/plugin-action.sh", "tasks", "--read-only"]
+
+[[actions]]
+id = "multiverse-board"
+title = "Multiverse: Board"
+description = "Print the card board once and exit. Read-only — writes nothing."
+contexts = ["global"]
+command = ["scripts/plugin-action.sh", "board", "--all", "--read-only"]
+
+[[actions]]
+id = "multiverse-start"
+title = "Multiverse: Start"
+description = "Opens your home `multiverse` workspace (home Nexus chat, plus an unfocused `board` tab and pane that runs `board --all --read-only` once — pass `--dashboard` or set `[board].dashboard_tab` to watch); other projects are opened with `multiverse start <project>` or by asking the home Nexus. Dispatches nothing itself and spends no subscription quota directly, but it does open a workspace and start an interactive agent session in it — the account marked `interactive = true` in config, never a metered dispatch account."
+contexts = ["global"]
+# The wrapper derives and quotes the absolute binary invocation for Nexus
+# seeds, which are later used from each project directory.
+command = ["scripts/plugin-action.sh", "start", "multiverse"]
+
+[[actions]]
+id = "multiverse-workers"
+title = "Multiverse: Workers"
+description = "List live workers across configured projects. Read-only — writes nothing."
+contexts = ["global"]
+command = ["scripts/plugin-action.sh", "workers"]
+
+[[actions]]
+id = "multiverse-import-python"
+title = "Multiverse: Import Python config/state"
+description = "Copy a standalone Python install's config.toml, ntfy-topic, halt marker, directives, and fleet state into this plugin's config/state directories. Copies only — never moves or deletes the source — and refuses to overwrite a file already there."
+contexts = ["global"]
+# The one action that may run before config.toml exists in
+# HERDR_PLUGIN_CONFIG_DIR: copying it there is its job. See
+# plugin-action.sh's own exemption for this id.
+command = ["scripts/plugin-action.sh", "import-python"]
+
+[[actions]]
+id = "multiverse-dashboard"
+title = "Multiverse: Open board"
+description = "Focus the board pane if it is already open in this workspace or session; otherwise print the board once and leave a shell prompt. The report is read-only."
+contexts = ["global"]
+# Idempotent wrapper around the dashboard [[panes]] entrypoint: list, then
+# plugin pane focus or plugin pane open. Never closes or kills a pane.
+command = ["scripts/open-dashboard.sh"]
+
+[[actions]]
+id = "multiverse-inspect-task"
+title = "Multiverse: Inspect pane task"
+description = "Show the focused pane's task, role, status, card, worktree, and reclaim preview. Read-only. Output is in the plugin command log."
+contexts = ["pane"]
+command = ["scripts/inspect-task.sh"]
+
+[[actions]]
+id = "multiverse-reclaim-preview"
+title = "Multiverse: Preview reclaimable panes"
+description = "Preview reclaimable panes across configured projects. Read-only — closes nothing. Output is in the plugin command log."
+contexts = ["global"]
+command = ["scripts/reclaim-preview.sh"]
+
+[[panes]]
+id = "dashboard"
+title = "Multiverse Board"
+description = "Print the read-only board once, then leave an interactive shell prompt to run it again. Open explicitly via `multiverse-dashboard` or `plugin pane open`."
+placement = "tab"
+command = ["scripts/dashboard-pane.sh"]
+
+[[events]]
+# Herdr 0.9.5 has no interval event; wake a debounced, status-file-gated
+# `multiverse tasks --reconcile` sooner for the pane's project. Never infers
+# completion from Herdr's agent label — the task's status file stays the gate.
+on = "pane.agent_status_changed"
+command = ["scripts/reconcile-event.sh"]
+
+[[events]]
+# Wake the same status-file-gated reconcile when a task pane exits.
+on = "pane.exited"
+command = ["scripts/reconcile-event.sh"]

@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mv-core",
+    "crates/mv-config",
+    "crates/mv-herdr",
+    "crates/mv-state",
+    "crates/mv-engine",
+    "crates/mv-board",
+    "crates/mv-cli",
+]
+
+[workspace.package]
+version = "0.1.59"
+edition = "2021"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/BamBam4275-ORG/herdr-multiverse"
+description = "A single Rust binary that coordinates Claude, Codex, and Grok through isolated Herdr worktrees."
+keywords = ["herdr-plugin", "cli", "agent-orchestration", "git-worktree", "multi-agent"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+mv-core = { path = "crates/mv-core", version = "0.1.59" }
+mv-config = { path = "crates/mv-config", version = "0.1.59" }
+mv-herdr = { path = "crates/mv-herdr", version = "0.1.59" }
+mv-state = { path = "crates/mv-state", version = "0.1.59" }
+mv-engine = { path = "crates/mv-engine", version = "0.1.59" }
+mv-board = { path = "crates/mv-board", version = "0.1.59" }
+
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1"
+toml_edit = "0.25"
+thiserror = "2.0"
+anyhow = "1.0"
+ratatui = "0.30"
+crossterm = "0.29"
+rustix = { version = "1.1", features = ["fs", "process"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+crc32fast = "1.4"
+regex = "1.10"
+sha2 = "0.11"
+signal-hook = "0.3"
+tempfile = "3.10"
+libc = "0.2"
+dirs = "4.0"
+# Pinned to the version cargo itself hashes `{workspace-path-hash}` with
+# (see `mv_state::worktrees::workspace_path_hash`).
+rustc-stable-hash = "=0.1.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
