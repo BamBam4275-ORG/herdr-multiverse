@@ -7,6 +7,8 @@ workspace crates at the workspace version. Rust is built from this checkout
 unless --rust-bin explicitly overrides it.
 Exit status: 0 all non-skipped selected implementations, unit tests, and lock
 checks pass, 1 parity, unit test, or lock check failure, 2 setup error.
+MV_REQUIRE_CAPABILITIES turns a capability SKIP into a FAIL (see
+process_inspection.py); an unknown name in it is a setup error.
 """
 
 from __future__ import annotations
@@ -113,6 +115,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--rust-bin", help="explicit binary override (skips cargo build)")
     args = parser.parse_args(argv)
+    try:
+        process_inspection.required()
+    except ValueError as exc:
+        print(exc)
+        return 2
     unit_tests_ok = run_diff_fuzz_unit_tests()
     runner_lock_ok = check_history_runner_lock()
     implementations = ["python", "rust"] if args.impl == "both" else [args.impl]

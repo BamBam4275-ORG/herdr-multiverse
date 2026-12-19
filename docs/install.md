@@ -296,7 +296,20 @@ cargo build --release --locked -p mv-cli
 ./target/release/multiverse --version
 ```
 
-The pinned toolchain is in `rust-toolchain.toml`.
+The pinned toolchain is in `rust-toolchain.toml`. Run `cargo` through the
+rustup proxy from inside the checkout so every build uses that pin. The
+proxy picks the toolchain from its working directory and exports
+`RUSTUP_TOOLCHAIN` to everything it starts. A toolchain cargo started some
+other way, such as a test binary's nested `env!("CARGO")` build when the
+test binary is run directly, has no `RUSTUP_TOOLCHAIN`. Its `rustc` proxy
+then compiles each registry crate from that crate's own source directory,
+where no `rust-toolchain.toml` applies, so those crates get the rustup
+default (usually a newer `stable`). Cargo fingerprints those rlibs as the
+pinned version, so every later build in that build-dir fails with E0514
+("compiled by an incompatible version of rustc"). The mv-cli test support
+sets `RUSTC` for its nested build to avoid this. To work around a poisoned
+build-dir, point `CARGO_BUILD_BUILD_DIR` at a private directory, or remove
+only that lane's own build-dir. Never remove a shared one.
 
 ## Updates, removal, and named sessions
 
@@ -811,6 +824,9 @@ python3 conformance/run_all.py
 
 Both commands above must pass in full: every crate unit/integration test,
 and every committed conformance scenario under `conformance/scenarios/`.
+On an authority run, export `MV_REQUIRE_CAPABILITIES=all` (or
+`process-inspection` on macOS) so a missing `ps` fails instead of skipping;
+see [Requiring test capabilities](configuration.md#requiring-test-capabilities).
 `conformance/diff_fuzz.py` is a seeded
 Python-versus-Rust fuzzer that runs read probes after each write; four
 `dispatch --dry-run` rendering differences are accepted (role-rename

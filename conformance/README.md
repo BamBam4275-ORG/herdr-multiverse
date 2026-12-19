@@ -56,7 +56,10 @@ Scenarios that declare `"requires": ["process-inspection"]` report
 system `ps` for its own pid; they are never reported as PASS, and the
 implementation total counts them separately (`rust: 183/188 passed, 5 skipped`).
 With no skips the total line stays `rust: N/N passed`. Lanes may see these
-skips; the Nexus full suite is authoritative.
+skips; the Nexus full suite is authoritative. With
+`MV_REQUIRE_CAPABILITIES=all` (or `process-inspection`) such a scenario
+reports FAIL instead, and the run exits 1; CI and the Nexus verify run set
+it (see `docs/configuration.md`, "Requiring test capabilities").
 
 Exit 0 means every non-skipped scenario and the unit tests pass; exit 1
 means a recorded assertion or a unit test failed; exit 2 means setup/build

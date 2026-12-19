@@ -1,4 +1,10 @@
 //! Cached test probe for filesystems that accept non-UTF-8 filenames.
+//!
+//! [`REQUIRE_ENV`] can only make a missing capability stricter, never
+//! available: when it names [`CAPABILITY`] (or `all`), a caller that would
+//! skip panics instead. macOS filesystems reject these names, so a darwin
+//! authority run lists `process-inspection` only. See
+//! `docs/configuration.md`, "Requiring test capabilities".
 
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -6,6 +12,16 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub const SKIP_REASON: &str = "non-UTF-8 filenames unavailable";
+
+/// This probe's name in [`REQUIRE_ENV`].
+pub const CAPABILITY: &str = "non-utf8-names";
+
+/// Comma list of capability names, or `all`, that must not skip.
+pub const REQUIRE_ENV: &str = "MV_REQUIRE_CAPABILITIES";
+
+/// Every name [`REQUIRE_ENV`] accepts besides `all`; kept in step with
+/// `process_inspection.rs` and `conformance/process_inspection.py`.
+const KNOWN_CAPABILITIES: [&str; 2] = ["process-inspection", "non-utf8-names"];
 
 static AVAILABLE: OnceLock<io::Result<bool>> = OnceLock::new();
 
@@ -41,15 +57,54 @@ fn probe_with(create: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<bool> 
     result
 }
 
+/// Whether a [`REQUIRE_ENV`] value requires [`CAPABILITY`]. Panics on an
+/// unknown name, so a typo cannot quietly turn the requirement off.
+pub fn requires(value: Option<&str>) -> bool {
+    let mut required = false;
+    for name in value.unwrap_or("").split(',').map(str::trim) {
+        match name {
+            "" => {}
+            "all" | CAPABILITY => required = true,
+            name if KNOWN_CAPABILITIES.contains(&name) => {}
+            name => panic!(
+                "{REQUIRE_ENV}: unknown capability `{name}` (expected `all` or a \
+                 comma list of {KNOWN_CAPABILITIES:?})"
+            ),
+        }
+    }
+    required
+}
+
+fn require_env() -> Option<String> {
+    std::env::var_os(REQUIRE_ENV).map(|value| {
+        value
+            .into_string()
+            .unwrap_or_else(|value| panic!("{REQUIRE_ENV}={value:?} is not UTF-8"))
+    })
+}
+
+/// Skip when the filesystem rejects non-UTF-8 names; panics instead when
+/// [`REQUIRE_ENV`] requires this capability.
 pub fn skip_if_unavailable() -> bool {
-    skip_if_unavailable_into(available(), std::io::stderr())
+    skip_or_require_into(available(), require_env().as_deref(), std::io::stderr())
 }
 
 /// Inject a probe result and output sink without changing the host filesystem.
-pub fn skip_if_unavailable_into(available: bool, mut out: impl Write) -> bool {
+/// Never reads [`REQUIRE_ENV`].
+pub fn skip_if_unavailable_into(available: bool, out: impl Write) -> bool {
+    skip_or_require_into(available, None, out)
+}
+
+/// [`skip_if_unavailable_into`] with an injected [`REQUIRE_ENV`] value:
+/// unavailable and required panics, naming the capability and variable.
+pub fn skip_or_require_into(available: bool, require: Option<&str>, mut out: impl Write) -> bool {
     if available {
         return false;
     }
+    assert!(
+        !requires(require),
+        "{SKIP_REASON}: {REQUIRE_ENV} requires `{CAPABILITY}` on this host"
+    );
     let _ = writeln!(out, "skipping: {SKIP_REASON}");
     true
 }
@@ -113,5 +168,44 @@ mod tests {
             assert_eq!(error.kind(), expected_kind);
             assert!(!root.unwrap().exists());
         }
+    }
+
+    #[test]
+    fn unset_requirement_skips_an_unavailable_capability() {
+        for unset in [None, Some(""), Some("process-inspection")] {
+            let mut output = Vec::new();
+            assert!(skip_or_require_into(false, unset, &mut output), "{unset:?}");
+            assert_eq!(output, b"skipping: non-UTF-8 filenames unavailable\n");
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "non-UTF-8 filenames unavailable: MV_REQUIRE_CAPABILITIES requires \
+                    `non-utf8-names` on this host"
+    )]
+    fn required_and_unavailable_panics_naming_capability_and_variable() {
+        skip_or_require_into(false, Some("process-inspection,non-utf8-names"), Vec::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "MV_REQUIRE_CAPABILITIES requires `non-utf8-names`")]
+    fn all_requires_non_utf8_names() {
+        skip_or_require_into(false, Some("all"), Vec::new());
+    }
+
+    #[test]
+    fn required_and_available_runs_normally() {
+        for require in [None, Some("non-utf8-names"), Some("all")] {
+            let mut output = Vec::new();
+            assert!(!skip_or_require_into(true, require, &mut output));
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MV_REQUIRE_CAPABILITIES: unknown capability `non-utf8`")]
+    fn unknown_capability_name_panics() {
+        requires(Some("all,non-utf8"));
     }
 }

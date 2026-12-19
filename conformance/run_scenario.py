@@ -8,6 +8,8 @@ See README.md for the scenario format. Usage:
 
 Rust is built from this checkout by default. Exit status: 0 pass, 1 parity
 failure, 2 setup error. Python replay is optional and requires its checkout.
+A scenario that needs an unavailable capability SKIPs (exit 0) unless
+MV_REQUIRE_CAPABILITIES requires it, which makes it FAIL (exit 1).
 """
 
 from __future__ import annotations
@@ -323,6 +325,8 @@ def run_scenario(
     `impl`, check its `expect_tree` assertions, and return the result."""
     if process_inspection.should_skip(scenario):
         return ScenarioResult(ok=True, skipped=True)
+    if failure := process_inspection.required_but_unavailable(scenario):
+        return ScenarioResult(ok=False, failures=[failure])
     sandbox = make_sandbox()
     failures: list[str] = []
     captures: dict[str, str] = {}
@@ -487,6 +491,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--keep-sandbox", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        process_inspection.required()
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
 
     if args.impl == "rust":
         try:

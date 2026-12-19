@@ -2378,28 +2378,60 @@ mod tests {
 
     /// Proves the polling mechanism itself — design §4's "Poll 5s", at a
     /// poll interval small enough to stay fast: a background writer flips
-    /// the sidecar to `wrapped` with a non-empty `PASSDOWN.md` partway
-    /// through the wait budget, and `wait_until` notices on a later poll,
+    /// the sidecar to `wrapped` with a non-empty `PASSDOWN.md` after two
+    /// polls find no file, and `wait_until` notices on a later poll,
     /// not only on its very first check.
     #[test]
     fn wait_until_notices_a_later_write_after_several_polls() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        const EMPTY_POLLS_BEFORE_WRITE: usize = 2;
+        let budget = Duration::from_secs(15);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
         assert!(!wrap_confirmed(&path));
+        let empty_polls = Arc::new(AtomicUsize::new(0));
+        let writer_empty_polls = Arc::clone(&empty_polls);
+        let observed_write = Cell::new(false);
+        let (write_tx, write_rx) = mpsc::channel();
         let writer_path = path.clone();
         let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(30));
+            write_rx.recv_timeout(budget).unwrap();
+            let polls_before_write = writer_empty_polls.load(Ordering::SeqCst);
             fs::create_dir_all(writer_path.join(".multiverse")).unwrap();
             fs::write(writer_path.join(PASSDOWN_FILE), "## STATE\n").unwrap();
             write_sidecar(&writer_path, "wrapped").unwrap();
+            polls_before_write
         });
         let confirmed = wait_until(
             &path,
-            wrap_confirmed,
-            Duration::from_secs(2),
+            |repository| {
+                if wrap_confirmed(repository) {
+                    observed_write.set(true);
+                    true
+                } else {
+                    let polls = empty_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if polls == EMPTY_POLLS_BEFORE_WRITE {
+                        write_tx.send(()).unwrap();
+                    }
+                    false
+                }
+            },
+            budget,
             Duration::from_millis(5),
         );
-        writer.join().unwrap();
+        drop(write_tx);
+        let polls_before_write = writer.join().unwrap();
+        assert!(
+            polls_before_write >= EMPTY_POLLS_BEFORE_WRITE,
+            "the writer must wait for at least two empty polls"
+        );
+        assert!(
+            observed_write.get(),
+            "a poll must observe the writer's file"
+        );
         assert!(confirmed, "wait_until must notice the later write");
     }
 

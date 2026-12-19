@@ -1132,6 +1132,17 @@ pub struct Lane {
 /// statuses only; never liveness. Called again immediately before mutation.
 pub trait LaneObserver {
     fn check(&mut self, lane: &Lane, force: bool) -> Result<()>;
+    /// What `Worktrees::prune_with_ignored` actually calls: the same check
+    /// as [`Self::check`], handed the pass's whole [`TaskLedger`] so an
+    /// observer can read the routing log through the ledger's one memo
+    /// instead of keeping and re-decoding a second one of its own (card
+    /// `20261219-b-6daca5`). The default ignores the ledger and calls
+    /// [`Self::check`], so an observer that does not override this behaves
+    /// exactly as before.
+    fn check_in(&mut self, lane: &Lane, force: bool, ledger: &TaskLedger) -> Result<()> {
+        let _ = ledger;
+        self.check(lane, force)
+    }
     /// `task_records` is `Worktrees::task_records`'s output, passed in
     /// rather than fetched here so a caller pruning many lanes in one pass
     /// (`Worktrees::prune_with_ignored`) shares one scan of the routing log
@@ -1142,6 +1153,16 @@ pub trait LaneObserver {
         lane: &Lane,
         task_records: &[crate::index::IndexedRecord],
     ) -> Result<()>;
+    /// What `Worktrees::prune_with_ignored` actually calls: the same
+    /// recording as [`Self::record_prune`], handed the pass's whole
+    /// [`TaskLedger`] so an observer can reuse its once-per-pass decode
+    /// instead of re-parsing every record for every occupant of every
+    /// removed lane (card `20261219-b-98a734`). The default passes the
+    /// ledger's records to [`Self::record_prune`], so an observer that does
+    /// not override this behaves exactly as before.
+    fn record_prune_in(&mut self, lane: &Lane, ledger: &TaskLedger) -> Result<()> {
+        self.record_prune(lane, &ledger.records)
+    }
 }
 
 /// [`PruneOutcome::Removed`]/[`PruneOutcome::WouldRemove`]'s
@@ -3045,7 +3066,7 @@ impl Worktrees {
         // — skipping only an occupant this lane never actually dispatched
         // (no task directory ever written for it), so a pristine,
         // never-used lane from a bare `create` stays freely adoptable.
-        self.terminal_statuses(&lane, false, true, false, &self.task_records())?;
+        self.terminal_statuses(&lane, false, true, false, &self.task_ledger())?;
         // The cwd probe stays here: `create` (dispatch's fresh-id path)
         // never runs it, because a lane this process just made cannot yet
         // hold another process. `adopt` is `--into` (and any later reuse)
@@ -3212,6 +3233,13 @@ impl Worktrees {
         crate::index::records(&log_path, crate::index::Selector::Tasks).unwrap_or_default()
     }
 
+    /// [`Self::task_records`], wrapped in the [`TaskLedger`] every per-lane
+    /// check below reads instead of re-scanning those records — or the raw
+    /// routing log — once per lane.
+    fn task_ledger(&self) -> TaskLedger {
+        TaskLedger::new(self.task_records())
+    }
+
     /// `skip_never_dispatched`: when true, an occupant whose
     /// `.multiverse/tasks/<task>` directory was never written in either the
     /// project or the lane — [`Self::task_directory_exists`], i.e. no
@@ -3236,20 +3264,21 @@ impl Worktrees {
     /// has no age guard of its own, so a brief that exists at all, dispatch
     /// record or not, still means "touched", not "reusable".
     ///
-    /// `task_records` is [`Self::task_records`]'s output, passed in rather
-    /// than fetched here so a caller checking many lanes (or this same lane
-    /// more than once) shares one scan of the ledger instead of paying for
-    /// one per call — and is also `lane_task_abandoned`'s own evidence, via
-    /// [`has_terminal_outcome_in`]'s sibling [`has_dispatch_record_in`].
+    /// `ledger` is [`Self::task_ledger`]'s output, passed in rather than
+    /// fetched here so a caller checking many lanes (or this same lane more
+    /// than once) shares one scan of the ledger — and one decode of the raw
+    /// routing log [`occupant_tasks`] reads — instead of paying for one per
+    /// call. It is also `lane_task_abandoned`'s own evidence, via
+    /// [`TaskLedger::has_dispatch_record`].
     fn terminal_statuses(
         &self,
         lane: &Lane,
         force: bool,
         skip_never_dispatched: bool,
         lane_task_abandoned: bool,
-        task_records: &[crate::index::IndexedRecord],
+        ledger: &TaskLedger,
     ) -> Result<()> {
-        for task in occupant_tasks(&self.project, lane)? {
+        for task in occupant_tasks_in(&self.project, lane, &ledger.routing)? {
             if skip_never_dispatched && !self.task_directory_exists(lane, &task)? {
                 continue;
             }
@@ -3272,7 +3301,7 @@ impl Worktrees {
                 // recorded for this task's latest dispatch — a status file
                 // missing because `close_stranded` recovered the outcome
                 // after a crash, never a reason to keep the lane.
-                if force || has_terminal_outcome_in(task_records, &task) {
+                if force || ledger.has_terminal_outcome(&task) {
                     continue;
                 }
                 return Err(WorktreeError::Refused(format!(
@@ -3296,7 +3325,7 @@ impl Worktrees {
                 let result_relative = relative.with_file_name("result.md");
                 let result_path = guarded_path(root, &result_relative, true)?;
                 if !result_path.try_exists()? {
-                    if force || has_terminal_outcome_in(task_records, &task) {
+                    if force || ledger.has_terminal_outcome(&task) {
                         continue;
                     }
                     return Err(WorktreeError::Refused(format!(
@@ -3333,15 +3362,15 @@ impl Worktrees {
     /// routing-log `event=dispatch` append that follows it in
     /// `runner.rs::start_dispatch` (Scout 67a619 finding 2): a task
     /// directory with no matching `event=dispatch` record anywhere in
-    /// `task_records` reads the same as no directory at all, since that is
+    /// `ledger` reads the same as no directory at all, since that is
     /// the one window where the directory exists but the dispatch itself
     /// never happened — and no commit was ever made past its recorded cut
     /// point ([`has_commits`]). `lane_path` is `None` once the checkout is
     /// already gone (`prune_orphans`'s own use, on a branch `prune` already
     /// removed the lane directory for) — only the project's copy can still
     /// be checked then, which is exactly what a never-dispatched task
-    /// leaves nothing in either way. `task_records` is the caller's own
-    /// routing-log fetch ([`Worktrees::task_records`]), shared across every
+    /// leaves nothing in either way. `ledger` is the caller's own
+    /// routing-log fetch ([`Worktrees::task_ledger`]), shared across every
     /// lane/orphan one call checks rather than re-scanned per task.
     ///
     /// Age comes from `task`'s own branch reflog — the one timestamp
@@ -3361,7 +3390,7 @@ impl Worktrees {
         &self,
         task: &str,
         lane_path: Option<&Path>,
-        task_records: &[crate::index::IndexedRecord],
+        ledger: &TaskLedger,
     ) -> Result<bool> {
         let relative = Path::new(".multiverse/tasks").join(task);
         let directory_exists = guarded_path(&self.project, &relative, true)?.try_exists()?
@@ -3369,7 +3398,7 @@ impl Worktrees {
                 Some(lane_path) => guarded_path(lane_path, &relative, true)?.try_exists()?,
                 None => false,
             };
-        if directory_exists && has_dispatch_record_in(task_records, task) {
+        if directory_exists && ledger.has_dispatch_record(task) {
             return Ok(false);
         }
         if has_commits(&self.project, task)? {
@@ -3520,25 +3549,25 @@ impl Worktrees {
         });
         // Likewise resolved once per call, not once per lane: every lane
         // below that needs a terminal-status or archive-authority decision
-        // shares this one ledger scan (`task_records`) and this one
-        // candidate listing (`retirement_candidates`) instead of each lane
-        // re-scanning the whole routing log and re-walking every task
-        // directory on its own.
-        let task_records = self.task_records();
-        let recorded_outcomes = recorded_task_outcomes_in(&task_records);
+        // shares this one ledger scan (`ledger`, which also decodes the raw
+        // routing log `occupant_tasks`/`dispatch_pane` read at most once
+        // per unchanged log) and this one candidate listing
+        // (`retirement_candidates`) instead of each lane re-scanning the
+        // whole routing log and re-walking every task directory on its own.
+        let ledger = self.task_ledger();
+        let mut recorded_outcomes = recorded_task_outcomes_in(&ledger.records);
         let mut retirement_candidates = self.retirement_candidates()?;
         let mut outcomes = Vec::new();
         let kept = |lane: Lane, pane_clear: bool, error: WorktreeError| {
-            let target_freed =
-                self.kept_target_bytes(&lane, pane_clear, measure_only, &task_records);
+            let target_freed = self.kept_target_bytes(&lane, pane_clear, measure_only, &ledger);
             let build_dir = self.kept_build_dir_bytes(
                 &lane,
                 pane_clear,
                 measure_only,
                 build_scope.as_ref(),
-                &task_records,
+                &ledger,
             );
-            let lane_dead = !force && self.lane_dead(&lane, pane_clear, &task_records);
+            let lane_dead = !force && self.lane_dead(&lane, pane_clear, &ledger);
             PruneOutcome::Kept {
                 task: lane.task,
                 lane_dead,
@@ -3550,6 +3579,13 @@ impl Worktrees {
             }
         };
         for lane in self.lanes()? {
+            // Card `20261219-b-5f2825`: an earlier lane's removal may have
+            // recorded a result (`record_prune_in`) after
+            // `recorded_outcomes` was read, and an assessment's recorded
+            // `done` is what lets its `retire` sidecar authorize this
+            // lane's archive. Fold those in, as a fresh read would see
+            // them; a no-op until something is recorded.
+            ledger.fold_appended_results(&mut recorded_outcomes);
             // Set the instant `observer.check` itself passes, before any
             // later step in this same closure can fail — recording that the
             // one Herdr probe `check` is allowed to make already found no
@@ -3574,19 +3610,19 @@ impl Worktrees {
             // (`clean_lane`), removed, and reported as already retired.
             let mut branchless = false;
             let check = (|| {
-                observer.check(&lane, force)?;
+                observer.check_in(&lane, force, &ledger)?;
                 pane_clear = true;
                 // Fail safe: if abandonment cannot be proven (a git error,
                 // e.g. no HEAD yet), keep every existing guard in force.
                 skip_never_dispatched = self
-                    .abandoned_before_dispatch(&lane.task, Some(&lane.path), &task_records)
+                    .abandoned_before_dispatch(&lane.task, Some(&lane.path), &ledger)
                     .unwrap_or(false);
                 self.terminal_statuses(
                     &lane,
                     force,
                     skip_never_dispatched,
                     skip_never_dispatched,
-                    &task_records,
+                    &ledger,
                 )?;
                 if self.registered(&lane).is_ok() && !self.owner_branch_exists(&lane.branch)? {
                     branchless = true;
@@ -3646,7 +3682,7 @@ impl Worktrees {
                             false,
                             skip_never_dispatched,
                             skip_never_dispatched,
-                            &task_records,
+                            &ledger,
                         )
                         .err()
                         .map(|_| format!("no recorded outcome for {}", lane.task))
@@ -3665,15 +3701,15 @@ impl Worktrees {
                 // exactly like a refusal above; it never aborts the pass
                 // for every lane still to come.
                 let removal = (|| {
-                    observer.check(&lane, force)?;
+                    observer.check_in(&lane, force, &ledger)?;
                     self.terminal_statuses(
                         &lane,
                         force,
                         skip_never_dispatched,
                         skip_never_dispatched,
-                        &task_records,
+                        &ledger,
                     )?;
-                    observer.record_prune(&lane, &task_records)?;
+                    observer.record_prune_in(&lane, &ledger)?;
                     // Rescue *before* removing, never after — see
                     // `remove_lane`'s own doc comment. This is the one call
                     // whose copied-path list a caller can report;
@@ -3714,14 +3750,28 @@ impl Worktrees {
                 // That lane's task dirs now live in the main checkout (the
                 // rescue above), not in the lane just removed, so the
                 // shared listing would point a later lane's authority check
-                // at a path that is gone. Re-list only after a real removal.
-                retirement_candidates = self.retirement_candidates()?;
+                // at a path that is gone. Re-resolve only that lane's own
+                // names, and only after a real removal.
+                self.retirement_candidates_after_removal(&mut retirement_candidates, &lane)?;
                 let build_dir = match build_dir {
                     None => BuildDirReclaim::default(),
                     Some((root, Ok(dir))) => BuildDirReclaim::free(&root, &dir, measure_only),
                     Some((_, Err(kept))) => kept,
                 };
                 outcomes.push(if archiving {
+                    // A fresh authority read, not this pass's shared
+                    // `recorded_outcomes`/`retirement_candidates` the way
+                    // `prune_orphans` shares its own (card
+                    // `20261219-b-6daca5` checked and declined that): those
+                    // were read before `record_prune_in` appended a
+                    // `result` for this and every earlier removed lane, and
+                    // an appended result can move an assessment's recorded
+                    // status either way (a re-dispatched Scout whose stale
+                    // `done` this pass records as `failed`, or an
+                    // unrecorded one it records as `done`), and the shared
+                    // listing never sees a task directory written after
+                    // the pass listed it. Sharing them could change which
+                    // lanes archive.
                     PruneOutcome::Archived {
                         tip: self.archive_locked(&lane.task)?,
                         task: lane.task,
@@ -3733,11 +3783,13 @@ impl Worktrees {
                         build_dir: build_dir.path,
                     }
                 } else {
+                    // `ledger` includes every result `record_prune_in` just
+                    // appended for this lane (card `20261219-b-5f2825`), so
+                    // a lane whose only outcome was its terminal status
+                    // file, recorded above, has its branch reclaimed too.
                     let branch_refusal = if branchless {
                         Some(BRANCH_ALREADY_RETIRED.into())
-                    } else if has_terminal_outcome_in(&task_records, &lane.task)
-                        || skip_never_dispatched
-                    {
+                    } else if ledger.has_terminal_outcome(&lane.task) || skip_never_dispatched {
                         self.reclaim_locked(&lane.task).err().map(|e| e.to_string())
                     } else {
                         Some(format!("no recorded outcome for {}", lane.task))
@@ -3764,25 +3816,20 @@ impl Worktrees {
     /// second Herdr call. A lane with no recorded pane and an unsettled
     /// occupant (a bare `create`, or a lane a human works in by hand) is
     /// never dead: nothing says its owner is gone.
-    fn lane_dead(
-        &self,
-        lane: &Lane,
-        pane_clear: bool,
-        task_records: &[crate::index::IndexedRecord],
-    ) -> bool {
+    fn lane_dead(&self, lane: &Lane, pane_clear: bool, ledger: &TaskLedger) -> bool {
         if !pane_clear {
             return false;
         }
         if self
-            .terminal_statuses(lane, false, false, false, task_records)
+            .terminal_statuses(lane, false, false, false, ledger)
             .is_ok()
         {
             return true;
         }
-        occupant_tasks(&self.project, lane)
+        occupant_tasks_in(&self.project, lane, &ledger.routing)
             .map(|tasks| {
                 tasks.iter().any(|task| {
-                    dispatch_pane(&self.project, task)
+                    dispatch_pane_in(&self.project, task, &ledger.routing)
                         .ok()
                         .flatten()
                         .is_some_and(|pane| !pane.is_empty())
@@ -3824,13 +3871,13 @@ impl Worktrees {
         lane: &Lane,
         pane_clear: bool,
         dry_run: bool,
-        task_records: &[crate::index::IndexedRecord],
+        ledger: &TaskLedger,
     ) -> Option<u64> {
         if !pane_clear {
             return None;
         }
         if self
-            .terminal_statuses(lane, false, false, false, task_records)
+            .terminal_statuses(lane, false, false, false, ledger)
             .is_err()
         {
             return None;
@@ -3865,13 +3912,13 @@ impl Worktrees {
         pane_clear: bool,
         dry_run: bool,
         build_scope: Option<&(PathBuf, Option<PathBuf>)>,
-        task_records: &[crate::index::IndexedRecord],
+        ledger: &TaskLedger,
     ) -> BuildDirReclaim {
         if !pane_clear {
             return BuildDirReclaim::default();
         }
         if self
-            .terminal_statuses(lane, false, false, false, task_records)
+            .terminal_statuses(lane, false, false, false, ledger)
             .is_err()
         {
             return BuildDirReclaim::default();
@@ -4067,15 +4114,31 @@ impl Worktrees {
         } else {
             Some(lock(&self.project)?)
         };
-        // Fetched once for the whole call, not once per task: only
-        // `abandoned_before_dispatch` below needs the ledger itself, and it
-        // checks every orphan candidate this loop walks.
-        let task_records = self.task_records();
+        // Fetched once for the whole call, not once per task (card
+        // `20261219-b-98a734`): every orphan's terminal-outcome check, its
+        // `abandoned_before_dispatch` check, and any archive check's
+        // retirement authority read this one ledger — nothing this loop
+        // does appends to the routing log — and the candidate listing,
+        // built the first time an archive check needs it, since reclaiming
+        // or archiving a branch never touches a task directory.
+        let ledger = self.task_ledger();
+        let recorded = std::cell::OnceCell::new();
+        let mut candidates = None;
+        let mut authorized = |task: &str, tip: &str| -> Result<bool> {
+            // `retirement_authorized`'s own first step, kept for its error.
+            crate::log::routing_log_path_for_root(&self.project)?;
+            let candidates = match &mut candidates {
+                Some(candidates) => candidates,
+                slot @ None => slot.insert(self.retirement_candidates()?),
+            };
+            let recorded = recorded.get_or_init(|| recorded_task_outcomes_in(&ledger.records));
+            self.retirement_authorized_with(task, tip, recorded, candidates)
+        };
         let mut outcomes = Vec::new();
         for task in self.orphan_branches()? {
-            if !has_terminal_outcome(&self.project, &task)
+            if !ledger.has_terminal_outcome(&task)
                 && !self
-                    .abandoned_before_dispatch(&task, None, &task_records)
+                    .abandoned_before_dispatch(&task, None, &ledger)
                     .unwrap_or(false)
             {
                 outcomes.push(BranchOutcome::Kept {
@@ -4095,11 +4158,11 @@ impl Worktrees {
             }
             let archive = if dry_run {
                 self.tip(&task).and_then(|tip| {
-                    self.check_archive(&task, &tip)?;
+                    self.check_archive(&task, &tip, || authorized(&task, &tip))?;
                     Ok(tip)
                 })
             } else {
-                self.archive_locked(&task)
+                self.archive_locked_with(&task, |tip| authorized(&task, tip))
             };
             outcomes.push(match archive {
                 Ok(tip) => BranchOutcome::Archived { task, tip },
@@ -4418,7 +4481,17 @@ impl Worktrees {
         self.archive_locked(task)
     }
 
-    fn check_archive(&self, task: &str, tip: &str) -> Result<()> {
+    /// `authorized` answers [`Self::retirement_authorized`]'s question for
+    /// `task` at `tip` — asked only once neither an existing archive ref nor
+    /// patch-id already authorizes the archive. `prune_orphans` answers it
+    /// from one ledger and candidate listing shared across every orphan
+    /// (card `20261219-b-98a734`) instead of one fetch per orphan.
+    fn check_archive(
+        &self,
+        task: &str,
+        tip: &str,
+        authorized: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
         let branch = branch_name(task)?;
         if self.registrations()?.values().any(|value| value == &branch)
             || self.lane(task, true)?.path.exists()
@@ -4427,9 +4500,7 @@ impl Worktrees {
                 "remove the lane before archiving its branch".into(),
             ));
         }
-        if self.existing_archive(task, tip)?.is_none()
-            && !self.patch_landed(tip)?
-            && !self.retirement_authorized(task, tip)?
+        if self.existing_archive(task, tip)?.is_none() && !self.patch_landed(tip)? && !authorized()?
         {
             return Err(WorktreeError::Refused(
                 "no patch-id or completed assessment retirement authority".into(),
@@ -4468,9 +4539,20 @@ impl Worktrees {
     }
 
     fn archive_locked(&self, task: &str) -> Result<String> {
+        self.archive_locked_with(task, |tip| self.retirement_authorized(task, tip))
+    }
+
+    /// [`Self::archive_locked`], with `authorized` answering
+    /// [`Self::check_archive`]'s retirement-authority question for this
+    /// branch's tip.
+    fn archive_locked_with(
+        &self,
+        task: &str,
+        authorized: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<String> {
         let branch = branch_name(task)?;
         let tip = self.tip(task)?;
-        self.check_archive(task, &tip)?;
+        self.check_archive(task, &tip, || authorized(&tip))?;
         let pending = format!("refs/multiverse/archive-pending/{task}");
         let zero = "0".repeat(tip.len());
         let old = self
@@ -4580,7 +4662,7 @@ impl Worktrees {
     /// per-lane loop shares one listing across every lane this way instead
     /// of re-walking the project's and every lane's `.multiverse/tasks`
     /// directory for each one.
-    fn retirement_candidates(&self) -> Result<Vec<(String, PathBuf)>> {
+    fn retirement_candidates(&self) -> Result<RetirementCandidates> {
         let mut candidates: BTreeMap<String, PathBuf> = BTreeMap::new();
         let project_tasks = guarded_path(&self.project, Path::new(".multiverse/tasks"), true)?;
         if let Ok(entries) = fs::read_dir(&project_tasks) {
@@ -4593,21 +4675,82 @@ impl Worktrees {
                 candidates.insert(name, project_tasks.clone());
             }
         }
+        let mut lanes = Vec::new();
         for lane in self.lanes()? {
             let lane_tasks = guarded_path(&lane.path, Path::new(".multiverse/tasks"), true)?;
             let Ok(entries) = fs::read_dir(&lane_tasks) else {
                 continue;
             };
+            let mut names = BTreeSet::new();
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if validate_id(&name).is_err() || !entry.file_type()?.is_dir() {
                     continue;
                 }
-                candidates.entry(name).or_insert_with(|| lane_tasks.clone());
+                candidates
+                    .entry(name.clone())
+                    .or_insert_with(|| lane_tasks.clone());
+                names.insert(name);
+            }
+            lanes.push((lane.path, lane_tasks, names));
+        }
+        Ok(RetirementCandidates { candidates, lanes })
+    }
+
+    /// Brings `listing` up to date after `lane` was removed — its state
+    /// already rescued into the project's own `.multiverse/` — giving what
+    /// a fresh [`Self::retirement_candidates`] would now list without
+    /// re-walking the project's and every remaining lane's task directory
+    /// (card `20261219-b-98a734`: that re-walk after every real removal made
+    /// `prune` O(removed lanes × tasks)). Only the removed lane's own task
+    /// names can change source: each now resolves to the project's copy
+    /// when the rescue left one, else to the first remaining lane (in
+    /// `lanes()` order) still holding it, else drops out. A task directory
+    /// written into the lane after this pass first listed it is not picked
+    /// up — the pass's one listing already could not see it.
+    fn retirement_candidates_after_removal(
+        &self,
+        listing: &mut RetirementCandidates,
+        lane: &Lane,
+    ) -> Result<()> {
+        let Some(at) = listing
+            .lanes
+            .iter()
+            .position(|(path, ..)| path == &lane.path)
+        else {
+            return Ok(());
+        };
+        let (_, _, names) = listing.lanes.remove(at);
+        let project_tasks = guarded_path(&self.project, Path::new(".multiverse/tasks"), true)?;
+        for name in names {
+            if listing.candidates.get(&name) == Some(&project_tasks) {
+                continue;
+            }
+            let rescued = match fs::symlink_metadata(project_tasks.join(&name)) {
+                Ok(meta) => meta.is_dir(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            let source = if rescued {
+                Some(project_tasks.clone())
+            } else {
+                listing
+                    .lanes
+                    .iter()
+                    .find(|(_, _, held)| held.contains(&name))
+                    .map(|(_, lane_tasks, _)| lane_tasks.clone())
+            };
+            match source {
+                Some(source) => {
+                    listing.candidates.insert(name, source);
+                }
+                None => {
+                    listing.candidates.remove(&name);
+                }
             }
         }
-        Ok(candidates.into_iter().collect())
+        Ok(())
     }
 
     /// Single-task convenience wrapper: fetches its own ledger scan and
@@ -4631,13 +4774,13 @@ impl Worktrees {
         task: &str,
         tip: &str,
         recorded: &BTreeMap<String, TaskOutcome>,
-        candidates: &[(String, PathBuf)],
+        candidates: &RetirementCandidates,
     ) -> Result<bool> {
         let target_time = git(&self.project, &["show", "-s", "--format=%ct", tip], None)?
             .trim()
             .parse::<u64>()
             .map_err(|_| WorktreeError::Refused("invalid commit time".into()))?;
-        for (name, tasks_root) in candidates {
+        for (name, tasks_root) in &candidates.candidates {
             if name == task {
                 continue;
             }
@@ -5615,6 +5758,14 @@ fn lane_pending_artifacts(project: &Path, lane: &Lane) -> usize {
 /// lane's branch (an adopted occupant need not have written a local task
 /// directory yet).
 fn occupant_tasks(project: &Path, lane: &Lane) -> Result<Vec<String>> {
+    occupant_tasks_in(project, lane, &RoutingLogMemo::default())
+}
+
+/// [`occupant_tasks`], reading the routing log through `routing` — a
+/// caller asking this for many lanes (`prune_with_ignored`'s
+/// [`TaskLedger`], [`HerdrLaneObserver`]) decodes an unchanged log once,
+/// not once per lane and call.
+fn occupant_tasks_in(project: &Path, lane: &Lane, routing: &RoutingLogMemo) -> Result<Vec<String>> {
     let mut tasks = vec![lane.task.clone()];
     let local = guarded_path(&lane.path, Path::new(".multiverse/tasks"), true)?;
     if local.is_dir() {
@@ -5626,24 +5777,16 @@ fn occupant_tasks(project: &Path, lane: &Lane) -> Result<Vec<String>> {
             }
         }
     }
-    let log = crate::log::routing_log_path_for_root(project)?;
-    if log.try_exists()? {
-        let relative = log
-            .strip_prefix(project)
-            .unwrap_or(Path::new(".multiverse/routing.log"));
-        let history = read_regular(project, relative)?;
-        for line in history.lines() {
-            let fields: BTreeMap<_, _> =
-                line.split('\t').filter_map(|v| v.split_once('=')).collect();
-            if fields.get("event") == Some(&"dispatch")
-                && fields.get("branch") == Some(&lane.branch.as_str())
-            {
-                if let Some(task) = fields.get("task") {
-                    validate_id(task)?;
-                    tasks.push((*task).into());
-                }
-            }
-        }
+    let dispatched = routing.read(project, |facts| {
+        facts
+            .dispatched_onto
+            .get(&lane.branch)
+            .cloned()
+            .unwrap_or_default()
+    })?;
+    for task in dispatched.unwrap_or_default() {
+        validate_id(&task)?;
+        tasks.push(task);
     }
     tasks.sort();
     tasks.dedup();
@@ -5674,24 +5817,270 @@ fn occupant_status_text(project: &Path, lane: &Lane, task: &str) -> Result<Optio
 /// The pane Herdr was told about at dispatch time for `task`
 /// (`routing.log`'s `event=started ... pane=`), or `None` when the task
 /// was never started or the log doesn't exist. The log's *last* matching
-/// line wins, same as every other routing-log reader in this crate.
-fn dispatch_pane(project: &Path, task: &str) -> Result<Option<String>> {
-    let log = crate::log::routing_log_path_for_root(project)?;
-    if !log.try_exists()? {
-        return Ok(None);
+/// line wins, same as every other routing-log reader in this crate. Reads
+/// the routing log through `routing` — see [`occupant_tasks_in`]; every
+/// caller now shares one (card `20261219-b-98a734`).
+fn dispatch_pane_in(
+    project: &Path,
+    task: &str,
+    routing: &RoutingLogMemo,
+) -> Result<Option<String>> {
+    Ok(routing
+        .read(project, |facts| {
+            facts.started_pane.get(task).cloned().flatten()
+        })?
+        .flatten())
+}
+
+/// What [`occupant_tasks`] and [`dispatch_pane_in`] read from the raw routing
+/// log, decoded in one pass over every line instead of one pass per lane or
+/// task asked about. Each line is split exactly as both functions always
+/// split it (tab-separated `key=value` fields, a repeated key's last value
+/// winning), so every answer is the one a fresh scan of the same bytes
+/// would give.
+#[derive(Debug, Default, PartialEq)]
+struct RoutingLogFacts {
+    /// Every `event=dispatch` line's `task`, keyed by its `branch`, in log
+    /// order and not yet validated — [`occupant_tasks_in`] validates each
+    /// at use, so a malformed id still refuses only the lane whose branch
+    /// it names, at the same point a per-lane scan would have.
+    dispatched_onto: BTreeMap<String, Vec<String>>,
+    /// The last `event=started` line's `pane` per `task`: `None` when that
+    /// line carried no `pane=` field (a later line without one still
+    /// overrides an earlier line's pane, as before).
+    started_pane: BTreeMap<String, Option<String>>,
+}
+
+impl RoutingLogFacts {
+    fn decode(history: &str) -> Self {
+        let mut facts = Self::default();
+        facts.absorb(history);
+        facts
     }
-    let relative = log
-        .strip_prefix(project)
-        .unwrap_or(Path::new(".multiverse/routing.log"));
-    let history = read_regular(project, relative)?;
-    let mut pane = None;
-    for line in history.lines() {
-        let fields: BTreeMap<_, _> = line.split('\t').filter_map(|v| v.split_once('=')).collect();
-        if fields.get("event") == Some(&"started") && fields.get("task") == Some(&task) {
-            pane = fields.get("pane").map(|p| (*p).to_string());
+
+    /// Folds `history`'s lines into these facts, in order. Every fact is a
+    /// left fold over lines (appended in log order, or overwritten by a
+    /// later line), so a newline-terminated prefix's facts with its
+    /// appended remainder absorbed equal one [`Self::decode`] of both —
+    /// what [`RoutingLogMemo::read`]'s tail decode relies on.
+    fn absorb(&mut self, history: &str) {
+        let facts = self;
+        for line in history.lines() {
+            let fields: BTreeMap<_, _> =
+                line.split('\t').filter_map(|v| v.split_once('=')).collect();
+            match fields.get("event") {
+                Some(&"dispatch") => {
+                    if let (Some(branch), Some(task)) = (fields.get("branch"), fields.get("task")) {
+                        facts
+                            .dispatched_onto
+                            .entry((*branch).to_string())
+                            .or_default()
+                            .push((*task).to_string());
+                    }
+                }
+                Some(&"started") => {
+                    if let Some(task) = fields.get("task") {
+                        facts.started_pane.insert(
+                            (*task).to_string(),
+                            fields.get("pane").map(|p| (*p).to_string()),
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    Ok(pane)
+}
+
+/// The opened routing log's own `fstat` identity: device, inode, size, and
+/// modification/change times. The ledger is append-only, so any append
+/// changes the size; a rotation or replacement changes the inode.
+type RoutingLogKey = (u64, u64, u64, i64, i64, i64, i64);
+
+/// How many bytes at each end of a decoded prefix [`RoutingLogMemo`]
+/// keeps, and compares against the file again, before it trusts that
+/// prefix as unchanged — the same 4 KiB head and tail sample the routing
+/// log's own sidecar index fingerprints before extending itself from an
+/// old boundary (`index::append`). A rolled-back batch
+/// (`log::rollback_failed_batch`) or a recovered torn tail
+/// (`log::recover_unterminated_tail`) rewrites only the bytes at the end,
+/// so a rewrite that started inside this window is caught exactly.
+const ROUTING_LOG_SAMPLE: usize = 4096;
+
+/// What one [`RoutingLogMemo::read`] decoded: the facts, the `fstat`
+/// identity the log had when they were read, how many bytes they cover
+/// (more than that `fstat`'s size when an append landed mid-read), and the
+/// [`ROUTING_LOG_SAMPLE`] bytes at each end of those bytes.
+#[derive(Debug)]
+struct RoutingLogDecoded {
+    key: RoutingLogKey,
+    len: u64,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    facts: RoutingLogFacts,
+}
+
+impl RoutingLogDecoded {
+    /// Facts decoded from the whole of `history`.
+    fn full(key: RoutingLogKey, history: &str) -> Self {
+        let bytes = history.as_bytes();
+        Self {
+            key,
+            len: bytes.len() as u64,
+            head: bytes[..bytes.len().min(ROUTING_LOG_SAMPLE)].to_vec(),
+            tail: bytes[bytes.len().saturating_sub(ROUTING_LOG_SAMPLE)..].to_vec(),
+            facts: RoutingLogFacts::decode(history),
+        }
+    }
+
+    /// Whether `file` (whose `fstat` identity is `key`) is still these
+    /// decoded bytes with only more appended: the same file (device and
+    /// inode), now longer, the decoded bytes ending on a complete line,
+    /// and both samples still byte-identical where they were. Any doubt —
+    /// including an I/O error re-reading a sample — answers `false`, and
+    /// the caller decodes the whole log instead.
+    fn extended_by(&self, file: &File, key: RoutingLogKey) -> bool {
+        use std::os::unix::fs::FileExt;
+        let (dev, ino, size, ..) = key;
+        if (dev, ino) != (self.key.0, self.key.1)
+            || size <= self.len
+            || self.tail.last() != Some(&b'\n')
+        {
+            return false;
+        }
+        let mut head = vec![0; self.head.len()];
+        let mut tail = vec![0; self.tail.len()];
+        file.read_exact_at(&mut head, 0).is_ok()
+            && head == self.head
+            && file
+                .read_exact_at(&mut tail, self.len - self.tail.len() as u64)
+                .is_ok()
+            && tail == self.tail
+    }
+
+    /// Folds `appended` — the bytes that followed [`Self::len`] — into
+    /// these facts and samples, now under `key`.
+    fn extend(&mut self, key: RoutingLogKey, appended: &str) {
+        let bytes = appended.as_bytes();
+        let head_room = ROUTING_LOG_SAMPLE - self.head.len();
+        self.head
+            .extend_from_slice(&bytes[..bytes.len().min(head_room)]);
+        self.tail.extend_from_slice(bytes);
+        let excess = self.tail.len().saturating_sub(ROUTING_LOG_SAMPLE);
+        self.tail.drain(..excess);
+        self.facts.absorb(appended);
+        self.len += bytes.len() as u64;
+        self.key = key;
+    }
+}
+
+/// One decoded [`RoutingLogFacts`], reused for as long as the routing log
+/// still has the identity ([`RoutingLogKey`]) it had when it was decoded.
+/// Card `20261219-b-70848d`: `prune` asked [`occupant_tasks`]/
+/// `dispatch_pane` several times per lane, each re-reading and
+/// re-splitting the whole log, which made `worktrees --prune --dry-run`
+/// O(lanes × log lines).
+///
+/// When the identity has changed only by appends (card
+/// `20261219-b-6daca5`: a real prune appends an `event=result` per
+/// removed lane, and each append used to cost the next lane a decode of
+/// the whole log), only the appended bytes are read and decoded — see
+/// [`RoutingLogDecoded::extended_by`] for exactly what has to hold. A
+/// truncation, a rotation or replacement (a different device or inode),
+/// a decoded prefix that ended mid-line (a torn tail, which the next
+/// append's own recovery truncates away), a same-size rewrite, a changed
+/// sample, or appended bytes that are not UTF-8 all decode the whole log
+/// afresh instead, exactly as before.
+///
+/// Every read still repeats [`read_regular`]'s guarded open (and so every
+/// refusal it raises) and only skips the read and decode, so a log that
+/// grew between two calls — an append landing mid-prune, from this process
+/// or another — is seen exactly as a fresh read would see it.
+#[derive(Debug, Default)]
+struct RoutingLogMemo {
+    decoded: std::sync::Mutex<Option<RoutingLogDecoded>>,
+    /// How many whole-log decodes this memo has made, so tests can tell a
+    /// tail decode from a full one.
+    #[cfg(test)]
+    full_decodes: std::sync::atomic::AtomicUsize,
+}
+
+impl RoutingLogMemo {
+    /// `answer` applied to the project's current routing-log facts, or
+    /// `None` when the log does not exist — the same "no log, no records"
+    /// both per-call scans always answered.
+    fn read<T>(
+        &self,
+        project: &Path,
+        answer: impl FnOnce(&RoutingLogFacts) -> T,
+    ) -> Result<Option<T>> {
+        let log = crate::log::routing_log_path_for_root(project)?;
+        if !log.try_exists()? {
+            return Ok(None);
+        }
+        let relative = log
+            .strip_prefix(project)
+            .unwrap_or(Path::new(".multiverse/routing.log"));
+        let (mut file, opened, limit) = open_regular(project, relative)?;
+        let key = (
+            opened.dev(),
+            opened.ino(),
+            opened.len(),
+            opened.mtime(),
+            opened.mtime_nsec(),
+            opened.ctime(),
+            opened.ctime_nsec(),
+        );
+        let mut memo = self
+            .decoded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let decoded = match memo.take() {
+            Some(cached) if cached.key == key && cached.len == key.2 => cached,
+            Some(mut cached) if cached.extended_by(&file, key) => {
+                match read_appended(&mut file, cached.len, limit) {
+                    Some(appended) => {
+                        cached.extend(key, &appended);
+                        cached
+                    }
+                    None => self.decode_full(file, key, limit)?,
+                }
+            }
+            _ => self.decode_full(file, key, limit)?,
+        };
+        let answer = answer(&decoded.facts);
+        *memo = Some(decoded);
+        Ok(Some(answer))
+    }
+
+    /// The whole log, read from its first byte and decoded — what every
+    /// read did before tail decoding, errors included.
+    fn decode_full(
+        &self,
+        mut file: File,
+        key: RoutingLogKey,
+        limit: u64,
+    ) -> Result<RoutingLogDecoded> {
+        #[cfg(test)]
+        self.full_decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::io::Seek::rewind(&mut file)?;
+        Ok(RoutingLogDecoded::full(key, &read_opened(file, limit)?))
+    }
+}
+
+/// The bytes of `file` from `start` to its end, within the same `limit`
+/// [`read_opened`] applies to the whole file, or `None` when they cannot be
+/// read or are not UTF-8 — the caller then reads the whole file, which
+/// raises exactly the error a full read always did.
+fn read_appended(file: &mut File, start: u64, limit: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_sub(start))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// A snapshot of Herdr's own `agent list` reply, or `None` when Herdr
@@ -5756,6 +6145,11 @@ pub struct HerdrLaneObserver {
     /// always uses, bypassing `HERDR_BIN_PATH` — `None` (what [`Self::new`]
     /// sets) keeps the ordinary every-call environment resolution.
     herdr_binary: Option<String>,
+    /// The routing log [`LaneObserver::check`] reads every occupant and
+    /// pane from, decoded once per unchanged log rather than once per lane
+    /// a `prune` asks about (card `20261219-b-70848d`). A prune pass reads
+    /// through its [`TaskLedger`]'s memo instead ([`LaneObserver::check_in`]).
+    routing: RoutingLogMemo,
 }
 
 impl HerdrLaneObserver {
@@ -5766,6 +6160,7 @@ impl HerdrLaneObserver {
         Self {
             project: project.into(),
             herdr_binary: None,
+            routing: RoutingLogMemo::default(),
         }
     }
 
@@ -5781,6 +6176,7 @@ impl HerdrLaneObserver {
         Self {
             project: project.into(),
             herdr_binary: Some(herdr_binary.into()),
+            routing: RoutingLogMemo::default(),
         }
     }
 }
@@ -5828,15 +6224,17 @@ fn occupant_refusal(
     }
 }
 
-impl LaneObserver for HerdrLaneObserver {
-    fn check(&mut self, lane: &Lane, force: bool) -> Result<()> {
+impl HerdrLaneObserver {
+    /// [`LaneObserver::check`], reading the routing log through `routing`:
+    /// this observer's own memo, or a prune pass's [`TaskLedger`]'s.
+    fn check_with(&self, lane: &Lane, force: bool, routing: &RoutingLogMemo) -> Result<()> {
         let snapshot = agent_list_snapshot(self.herdr_binary.as_deref());
-        for task in occupant_tasks(&self.project, lane)? {
+        for task in occupant_tasks_in(&self.project, lane, routing)? {
             let status = occupant_status_text(&self.project, lane, &task)?;
             let settled = status
                 .as_deref()
                 .is_some_and(|s| matches!(s, "done" | "blocked" | "failed"));
-            let Some(pane) = dispatch_pane(&self.project, &task)? else {
+            let Some(pane) = dispatch_pane_in(&self.project, &task, routing)? else {
                 continue;
             };
             let live = snapshot.as_ref().and_then(|p| pane_agent_status(p, &pane));
@@ -5848,6 +6246,19 @@ impl LaneObserver for HerdrLaneObserver {
         }
         Ok(())
     }
+}
+
+impl LaneObserver for HerdrLaneObserver {
+    fn check(&mut self, lane: &Lane, force: bool) -> Result<()> {
+        self.check_with(lane, force, &self.routing)
+    }
+
+    /// Every memo answers exactly what a fresh read of the log would, so
+    /// reading through the ledger's instead of this observer's own changes
+    /// no answer — it only stops a prune pass decoding the log twice.
+    fn check_in(&mut self, lane: &Lane, force: bool, ledger: &TaskLedger) -> Result<()> {
+        self.check_with(lane, force, &ledger.routing)
+    }
 
     fn record_prune(
         &mut self,
@@ -5855,6 +6266,10 @@ impl LaneObserver for HerdrLaneObserver {
         task_records: &[crate::index::IndexedRecord],
     ) -> Result<()> {
         record_prune_outcomes(&self.project, lane, task_records)
+    }
+
+    fn record_prune_in(&mut self, lane: &Lane, ledger: &TaskLedger) -> Result<()> {
+        record_prune_outcomes_in(&self.project, lane, ledger)
     }
 }
 
@@ -5885,14 +6300,54 @@ fn record_prune_outcomes(
     lane: &Lane,
     task_records: &[crate::index::IndexedRecord],
 ) -> Result<()> {
+    record_prune_outcomes_with(
+        project,
+        lane,
+        &RoutingLogMemo::default(),
+        |task| has_terminal_outcome_in(task_records, task),
+        |_, _| {},
+    )
+}
+
+/// [`record_prune_outcomes`], answered from `prune_with_ignored`'s own
+/// [`TaskLedger`] (card `20261219-b-98a734`): its once-per-pass terminal
+/// set instead of a full parse of every record per occupant, and its
+/// [`RoutingLogMemo`] instead of a fresh decode of the raw log for this
+/// lane's occupants and every pane recorded.
+///
+/// Every result it appends is noted on `ledger` too (card
+/// `20261219-b-5f2825`), so the rest of the pass — this lane's own branch
+/// reclaim first — sees the outcome it just recorded, as a fresh read of
+/// the log would, without reading the log again.
+fn record_prune_outcomes_in(project: &Path, lane: &Lane, ledger: &TaskLedger) -> Result<()> {
+    record_prune_outcomes_with(
+        project,
+        lane,
+        &ledger.routing,
+        |task| ledger.has_terminal_outcome(task),
+        |task, status| ledger.note_appended_result(task, status),
+    )
+}
+
+/// [`record_prune_outcomes`]'s own logic, with `terminal` answering
+/// [`has_terminal_outcome_in`]'s question and `routing` the raw-log reads.
+/// `appended` is called once per `event=result` line, with its task and
+/// status, only after that line's append succeeded.
+fn record_prune_outcomes_with(
+    project: &Path,
+    lane: &Lane,
+    routing: &RoutingLogMemo,
+    terminal: impl Fn(&str) -> bool,
+    mut appended: impl FnMut(&str, &str),
+) -> Result<()> {
     // Every occupant is checked before anything is appended — mirroring
     // `record_prune_outcome`'s own two passes (`worktrees.py:3346-3360`) —
     // so a lane that fails the check is not left half-logged
     // (`rereview-engine.md` "prune outcome recording can partially mutate
     // the ledger before refusing").
     let mut to_record = Vec::new();
-    for task in occupant_tasks(project, lane)? {
-        if has_terminal_outcome_in(task_records, &task) {
+    for task in occupant_tasks_in(project, lane, routing)? {
+        if terminal(&task) {
             continue;
         }
         let status = occupant_status_text(project, lane, &task)?;
@@ -5904,8 +6359,16 @@ fn record_prune_outcomes(
         };
         to_record.push((task, status));
     }
-    for (task, status) in to_record {
-        let pane = dispatch_pane(project, &task)?.unwrap_or_default();
+    // Every pane is read before the first append, not between appends: an
+    // appended `event=result` line never changes a `started` pane, but it
+    // does change the log's identity, which would make `routing` read the
+    // log again (only the appended tail, since card `20261219-b-6daca5`)
+    // for every further occupant recorded here.
+    let mut panes = Vec::with_capacity(to_record.len());
+    for (task, _) in &to_record {
+        panes.push(dispatch_pane_in(project, task, routing)?.unwrap_or_default());
+    }
+    for ((task, status), pane) in to_record.into_iter().zip(panes) {
         let when = mv_core::time::now_stamp();
         let line = format!(
             "{when}\tevent=result\ttask={task}\tstatus={status}\tstate=reconciled\t\
@@ -5918,6 +6381,7 @@ fn record_prune_outcomes(
                     "could not record a prune outcome for {task}: {error}"
                 ))
             })?;
+        appended(&task, &status);
     }
     Ok(())
 }
@@ -5929,6 +6393,9 @@ fn record_prune_outcomes(
 /// ignored`'s per-lane loop) should fetch once via [`Worktrees::
 /// task_records`] and call [`has_terminal_outcome_in`] directly instead, so
 /// the ledger is scanned once for the whole call rather than once per task.
+/// Test-only since card `20261219-b-98a734`: every production caller now
+/// reads a shared [`TaskLedger`] instead.
+#[cfg(test)]
 fn has_terminal_outcome(project: &Path, task: &str) -> bool {
     let Ok(log) = crate::log::routing_log_path_for_root(project) else {
         return false;
@@ -5971,21 +6438,150 @@ fn has_terminal_outcome_in(records: &[crate::index::IndexedRecord], task: &str) 
     false
 }
 
-/// Whether `records` holds any `event=dispatch` line for `task`, at all —
-/// [`abandoned_before_dispatch`](Worktrees::abandoned_before_dispatch)'s own
-/// "was this ever genuinely dispatched" question, scanned over the same
-/// already-fetched ledger [`has_terminal_outcome_in`] reads. Unlike that
-/// function this does not need the log's end-to-start ordering: one
-/// `dispatch` record anywhere for `task` is enough, since a task directory
-/// existing with zero dispatch record is exactly the crash window (brief
-/// written, host died before the append) this answers `false` for.
-fn has_dispatch_record_in(records: &[crate::index::IndexedRecord], task: &str) -> bool {
-    records.iter().any(|record| {
-        record.parse().is_ok_and(|parsed| {
-            parsed.event() == "dispatch"
-                && parsed.fields.get("task").map(String::as_str) == Some(task)
-        })
-    })
+/// One prune pass's shared view of the project's task-lifecycle ledger:
+/// the routing log's task records, the per-task answers decoded from them
+/// in one pass the first time each is asked (whether a task's latest
+/// dispatch reached a terminal outcome, whether it was ever dispatched),
+/// and a memo of the raw log's dispatch and pane lines. Card
+/// `20261219-b-70848d`: per-lane passes made `prune` O(lanes × log lines).
+///
+/// Opaque outside this module: [`Worktrees::prune_with_ignored`] builds one
+/// per call and hands it to [`LaneObserver::record_prune_in`] (card
+/// `20261219-b-98a734`), whose default reads only its records.
+pub struct TaskLedger {
+    records: Vec<crate::index::IndexedRecord>,
+    terminal: std::cell::OnceCell<BTreeSet<String>>,
+    dispatched: std::cell::OnceCell<BTreeSet<String>>,
+    routing: RoutingLogMemo,
+    /// Every `event=result` this pass itself appended after [`Self::records`]
+    /// was read, task → status (a later append for the same task
+    /// overwrites). Card `20261219-b-5f2825`: `records` is read once at the
+    /// start of the pass, before [`record_prune_outcomes_in`] appends a
+    /// result for a removed lane's unrecorded occupants, so without this a
+    /// question asked after that append — the removed lane's own branch
+    /// reclaim above all — got the pre-append answer a fresh read of the
+    /// log (the behaviour before commit `c86dc9b`) never gave.
+    appended: std::cell::RefCell<BTreeMap<String, String>>,
+}
+
+impl TaskLedger {
+    fn new(records: Vec<crate::index::IndexedRecord>) -> Self {
+        Self {
+            records,
+            terminal: std::cell::OnceCell::new(),
+            dispatched: std::cell::OnceCell::new(),
+            routing: RoutingLogMemo::default(),
+            appended: std::cell::RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// Notes that this pass just appended `event=result task=<task>
+    /// status=<status>` to the routing log — exactly the line
+    /// [`record_prune_outcomes_with`] wrote, called only once that append
+    /// succeeded — so every later answer this ledger gives is the one a
+    /// fresh read of the grown log would.
+    fn note_appended_result(&self, task: &str, status: &str) {
+        self.appended
+            .borrow_mut()
+            .insert(task.to_owned(), status.to_owned());
+    }
+
+    /// [`Self::note_appended_result`]'s results so far, to fold into a
+    /// [`recorded_task_outcomes_in`] map read from [`Self::records`] at
+    /// the start of the same pass. A later `result` record sets
+    /// [`TaskOutcome::result_status`] and leaves `role` alone, and every
+    /// appended line is later than every record, so the fold matches a
+    /// fresh read. Idempotent: folding the same results twice changes
+    /// nothing.
+    fn fold_appended_results(&self, recorded: &mut BTreeMap<String, TaskOutcome>) {
+        for (task, status) in self.appended.borrow().iter() {
+            recorded.entry(task.clone()).or_default().result_status = Some(status.clone());
+        }
+    }
+
+    /// [`has_terminal_outcome_in`] over [`Self::records`] plus every result
+    /// [`Self::note_appended_result`] saw this pass append. Decided by each
+    /// task's *last* `dispatch` or terminal `result` record — the first of
+    /// either that function's end-to-start scan reaches — so walking the
+    /// records forward and letting the later one overwrite gives the same
+    /// answer for every task at once. An appended result is later than
+    /// every record, and a pass appends no `dispatch`, so a terminal one
+    /// decides its task outright.
+    fn has_terminal_outcome(&self, task: &str) -> bool {
+        if self
+            .appended
+            .borrow()
+            .get(task)
+            .is_some_and(|status| matches!(status.as_str(), "done" | "blocked" | "failed"))
+        {
+            return true;
+        }
+        self.terminal
+            .get_or_init(|| {
+                let mut latest: BTreeMap<String, bool> = BTreeMap::new();
+                for record in &self.records {
+                    let Ok(parsed) = record.parse() else {
+                        continue;
+                    };
+                    let Some(task) = parsed.fields.get("task") else {
+                        continue;
+                    };
+                    match parsed.event() {
+                        "dispatch" => {
+                            latest.insert(task.clone(), false);
+                        }
+                        "result"
+                            if matches!(
+                                parsed.fields.get("status").map(String::as_str),
+                                Some("done" | "blocked" | "failed")
+                            ) =>
+                        {
+                            latest.insert(task.clone(), true);
+                        }
+                        _ => {}
+                    }
+                }
+                latest
+                    .into_iter()
+                    .filter_map(|(task, terminal)| terminal.then_some(task))
+                    .collect()
+            })
+            .contains(task)
+    }
+
+    /// Whether [`Self::records`] holds any `event=dispatch` line for `task`,
+    /// at all — [`abandoned_before_dispatch`](Worktrees::abandoned_before_dispatch)'s
+    /// own "was this ever genuinely dispatched" question. Unlike
+    /// [`Self::has_terminal_outcome`] this does not need the log's
+    /// end-to-start ordering: one `dispatch` record anywhere for `task` is
+    /// enough, since a task directory existing with zero dispatch record is
+    /// exactly the crash window (brief written, host died before the
+    /// append) this answers `false` for.
+    fn has_dispatch_record(&self, task: &str) -> bool {
+        self.dispatched
+            .get_or_init(|| {
+                self.records
+                    .iter()
+                    .filter_map(|record| record.parse().ok())
+                    .filter(|parsed| parsed.event() == "dispatch")
+                    .filter_map(|parsed| parsed.fields.get("task").cloned())
+                    .collect()
+            })
+            .contains(task)
+    }
+}
+
+/// [`Worktrees::retirement_candidates`]'s listing: every candidate task
+/// name with the `.multiverse/tasks` directory to read it from, in name
+/// order, plus each lane's own task names (in `lanes()` order) it was
+/// composed from — what [`Worktrees::retirement_candidates_after_removal`]
+/// needs to re-resolve a removed lane's names without re-walking anything.
+#[derive(Debug)]
+struct RetirementCandidates {
+    candidates: BTreeMap<String, PathBuf>,
+    /// Each lane's checkout path, its `.multiverse/tasks` path, and the
+    /// candidate task names that directory held when listed.
+    lanes: Vec<(PathBuf, PathBuf, BTreeSet<String>)>,
 }
 
 /// What [`recorded_task_outcomes`] keeps per task: the role its most recent
@@ -6049,6 +6645,15 @@ fn recorded_task_outcomes_in(
 /// replaced out from under this call) rather than trusting the first
 /// `symlink_metadata` call alone.
 pub(crate) fn read_regular(root: &Path, relative: &Path) -> Result<String> {
+    let (file, _, limit) = open_regular(root, relative)?;
+    read_opened(file, limit)
+}
+
+/// [`read_regular`]'s guarded open, without the read: the opened file, its
+/// own `fstat` (the identity [`RoutingLogMemo`] keys on), and the byte limit
+/// [`read_opened`] must apply. Every refusal `read_regular` can raise before
+/// reading a byte is raised here, identically.
+fn open_regular(root: &Path, relative: &Path) -> Result<(File, fs::Metadata, u64)> {
     let path = guarded_path(root, relative, false)?;
     let before = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
     // Task artifacts are bounded; the append-only ledger grows with history.
@@ -6080,6 +6685,11 @@ pub(crate) fn read_regular(root: &Path, relative: &Path) -> Result<String> {
     {
         return Err(WorktreeError::Refused("file changed during open".into()));
     }
+    Ok((file, opened, limit))
+}
+
+/// [`read_regular`]'s read, of a file [`open_regular`] already opened.
+fn read_opened(file: File, limit: u64) -> Result<String> {
     use std::io::Read;
     let mut text = String::new();
     file.take(limit).read_to_string(&mut text)?;
@@ -13275,6 +13885,147 @@ pub(crate) mod tests {
         assert!(store.orphan_branches().unwrap().is_empty());
     }
 
+    /// Card `20261219-b-98a734`: `prune_orphans` answers every orphan's
+    /// terminal-outcome and retirement-authority checks from one ledger
+    /// and one candidate listing. Three orphans in one sweep, preview and
+    /// real run alike, must still each reach their own decision: one with
+    /// no recorded outcome, one an assessment's `retire` sidecar names, and
+    /// one with nothing authorizing its archive.
+    #[test]
+    fn prune_orphans_shares_one_ledger_and_listing_across_orphans() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let mut tips = BTreeMap::new();
+        for task in ["authorized", "unauthorized", "unrecorded"] {
+            let lane = store.create(task, "HEAD").unwrap();
+            fs::write(lane.path.join("README.md"), format!("{task} unique\n")).unwrap();
+            git(&lane.path, &["commit", "-am", "unique"], None).unwrap();
+            tips.insert(task, store.tip(task).unwrap());
+            git(
+                &repo.0,
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    utf8_path(&lane.path).unwrap(),
+                ],
+                None,
+            )
+            .unwrap();
+        }
+        let assessment = repo.0.join(".multiverse/tasks/assess");
+        fs::create_dir_all(&assessment).unwrap();
+        fs::write(assessment.join("result.md"), "assessed\n").unwrap();
+        fs::write(
+            assessment.join("retire"),
+            format!("multiverse/authorized {}\n", tips["authorized"]),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(assessment.join("retire"))
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(10)),
+            )
+            .unwrap();
+        fs::write(
+            repo.0.join(".multiverse/routing.log"),
+            "2026-11-01T00:00:00+00:00\tevent=result\ttask=authorized\tstatus=done\n\
+             2026-11-01T00:00:00+00:00\tevent=result\ttask=unauthorized\tstatus=failed\n\
+             2026-11-01T00:00:00+00:00\tevent=dispatch\ttask=unrecorded\trole=builder\n\
+             2026-11-01T00:00:00+00:00\tevent=dispatch\ttask=assess\trole=scout\n\
+             2026-11-01T00:05:00+00:00\tevent=result\ttask=assess\tstatus=done\n",
+        )
+        .unwrap();
+
+        let unauthorized = BranchOutcome::Kept {
+            task: "unauthorized".into(),
+            reason: "no patch-id or completed assessment retirement authority \
+                     (no archive ref was written)"
+                .into(),
+        };
+        let unrecorded = BranchOutcome::Kept {
+            task: "unrecorded".into(),
+            reason: "no recorded outcome for unrecorded".into(),
+        };
+        let authorized = BranchOutcome::Archived {
+            task: "authorized".into(),
+            tip: tips["authorized"].clone(),
+        };
+        let expected = vec![authorized, unauthorized, unrecorded];
+        assert_eq!(store.prune_orphans(true).unwrap(), expected);
+        assert_eq!(store.prune_orphans(false).unwrap(), expected);
+        assert_eq!(
+            store.orphan_branches().unwrap(),
+            ["unauthorized", "unrecorded"]
+        );
+        assert_eq!(
+            store.archived().unwrap(),
+            [("authorized".to_string(), tips["authorized"].clone())]
+        );
+    }
+
+    /// Card `20261219-b-98a734`: after a real removal, `prune_with_ignored`
+    /// updates its candidate listing in place instead of re-walking every
+    /// task directory. The update must give exactly what a fresh listing
+    /// gives: a rescued name moves to the project's copy, an unrescued
+    /// name another lane still holds falls through to that lane, and a
+    /// name nothing holds any longer drops out.
+    #[test]
+    fn retirement_candidates_after_removal_matches_a_fresh_listing() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let first = store.create("first", "HEAD").unwrap();
+        let second = store.create("second", "HEAD").unwrap();
+        for (lane, names) in [
+            (&first, &["shared", "rescued", "dropped", "fallback"][..]),
+            (&second, &["shared", "fallback", "later"][..]),
+        ] {
+            for name in names {
+                let dir = lane.path.join(".multiverse/tasks").join(name);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("result.md"), format!("{name}\n")).unwrap();
+            }
+        }
+        fs::create_dir_all(repo.0.join(".multiverse/tasks/project")).unwrap();
+        let mut listing = store.retirement_candidates().unwrap();
+        let first_tasks = first.path.join(".multiverse/tasks");
+        assert_eq!(listing.candidates["shared"], first_tasks);
+        assert_eq!(listing.candidates["fallback"], first_tasks);
+
+        // Rescue as `prune` does, then take back the two names whose
+        // rescued copies should not survive, before the lane goes away.
+        store.rescue_state(&first.path.join(".multiverse")).unwrap();
+        let project_tasks = repo.0.join(".multiverse/tasks");
+        fs::remove_dir_all(project_tasks.join("dropped")).unwrap();
+        fs::remove_dir_all(project_tasks.join("fallback")).unwrap();
+        git(
+            &repo.0,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                utf8_path(&first.path).unwrap(),
+            ],
+            None,
+        )
+        .unwrap();
+        store
+            .retirement_candidates_after_removal(&mut listing, &first)
+            .unwrap();
+
+        let fresh = store.retirement_candidates().unwrap();
+        assert_eq!(listing.candidates, fresh.candidates);
+        assert_eq!(listing.lanes, fresh.lanes);
+        let second_tasks = second.path.join(".multiverse/tasks");
+        assert_eq!(listing.candidates["shared"], project_tasks);
+        assert_eq!(listing.candidates["rescued"], project_tasks);
+        assert_eq!(listing.candidates["fallback"], second_tasks);
+        assert_eq!(listing.candidates["later"], second_tasks);
+        assert!(!listing.candidates.contains_key("dropped"));
+    }
+
     /// Card `20261117-b-18fd71` item 2: `prune_with_ignored` now fetches
     /// the routing log's task records and the retirement-candidate
     /// listing once per call via [`Worktrees::task_records`]/
@@ -13457,6 +14208,348 @@ pub(crate) mod tests {
         );
     }
 
+    /// Card `20261219-b-70848d`: [`TaskLedger`]'s one-pass answers must be
+    /// exactly the per-task scans they replace, for every ordering of
+    /// dispatch and result records — a re-dispatch after a terminal result
+    /// unsettles the task, a non-terminal result after one does not, and a
+    /// damaged line is skipped by both.
+    #[test]
+    fn task_ledger_answers_match_a_per_task_scan() {
+        let repo = TempRepo::new();
+        let when = "2026-12-19T00:00:00+00:00";
+        let lines = [
+            "event=dispatch\ttask=finished",
+            "event=result\ttask=finished\tstatus=done",
+            "event=result\ttask=redispatched\tstatus=failed",
+            "event=dispatch\ttask=redispatched",
+            "event=dispatch\ttask=running",
+            "event=result\ttask=running\tstatus=working",
+            "event=result\ttask=settled\tstatus=blocked",
+            "event=result\ttask=settled\tstatus=working",
+            "event=started\ttask=started-only\tpane=p1",
+            "v=1\tseq=9\tevent=dispatch\ttask=damaged",
+        ];
+        let log: String = lines
+            .iter()
+            .map(|line| format!("{when}\t{line}\n"))
+            .collect();
+        fs::create_dir_all(repo.0.join(".multiverse")).unwrap();
+        fs::write(repo.0.join(".multiverse/routing.log"), log).unwrap();
+        let store = repo.store();
+        let ledger = store.task_ledger();
+        let expected_terminal = [
+            ("finished", true),
+            ("redispatched", false),
+            ("running", false),
+            ("settled", true),
+            ("started-only", false),
+            ("damaged", false),
+            ("absent", false),
+        ];
+        for (task, terminal) in expected_terminal {
+            assert_eq!(
+                has_terminal_outcome_in(&ledger.records, task),
+                terminal,
+                "{task}"
+            );
+            assert_eq!(ledger.has_terminal_outcome(task), terminal, "{task}");
+            let dispatched = ledger.records.iter().any(|record| {
+                record.parse().is_ok_and(|parsed| {
+                    parsed.event() == "dispatch"
+                        && parsed.fields.get("task").map(String::as_str) == Some(task)
+                })
+            });
+            assert_eq!(ledger.has_dispatch_record(task), dispatched, "{task}");
+        }
+        assert!(ledger.has_dispatch_record("finished"));
+        assert!(!ledger.has_dispatch_record("settled"));
+    }
+
+    /// Card `20261219-b-70848d`: a warm [`RoutingLogMemo`] must answer what
+    /// a fresh read would — an append between two reads is seen by the
+    /// second — and must still raise [`read_regular`]'s own refusals,
+    /// since only the read and decode are skipped, never the guarded open.
+    #[test]
+    fn routing_log_memo_sees_appends_and_keeps_the_guarded_open() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        let log = repo.0.join(".multiverse/routing.log");
+        fs::write(
+            &log,
+            format!(
+                "2026-12-19T00:00:00+00:00\tevent=dispatch\ttask=first\tbranch={}\n",
+                lane.branch
+            ),
+        )
+        .unwrap();
+        let routing = RoutingLogMemo::default();
+        assert_eq!(
+            occupant_tasks_in(&repo.0, &lane, &routing).unwrap(),
+            ["first", "owner"]
+        );
+        assert_eq!(dispatch_pane_in(&repo.0, "first", &routing).unwrap(), None);
+
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        write!(
+            file,
+            "2026-12-19T00:00:01+00:00\tevent=dispatch\ttask=second\tbranch={}\n\
+             2026-12-19T00:00:02+00:00\tevent=started\ttask=first\tpane=p7\n",
+            lane.branch
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(
+            occupant_tasks_in(&repo.0, &lane, &routing).unwrap(),
+            occupant_tasks(&repo.0, &lane).unwrap()
+        );
+        assert_eq!(
+            occupant_tasks_in(&repo.0, &lane, &routing).unwrap(),
+            ["first", "owner", "second"]
+        );
+        assert_eq!(
+            dispatch_pane_in(&repo.0, "first", &routing).unwrap(),
+            Some("p7".into())
+        );
+
+        let real = repo.0.join(".multiverse/routing.real");
+        fs::rename(&log, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &log).unwrap();
+        let err = occupant_tasks_in(&repo.0, &lane, &routing).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            occupant_tasks(&repo.0, &lane).unwrap_err().to_string()
+        );
+    }
+
+    /// A routing log of `count` dispatch/started pairs, numbered from
+    /// `first`, each line well under [`ROUTING_LOG_SAMPLE`] so a few
+    /// hundred of them span both samples and the bytes between.
+    fn routing_lines(first: usize, count: usize) -> String {
+        (first..first + count)
+            .map(|i| {
+                format!(
+                    "2026-12-19T00:00:00+00:00\tevent=dispatch\ttask=t{i}\tbranch=multiverse/b{}\n\
+                     2026-12-19T00:00:00+00:00\tevent=started\ttask=t{}\tpane=p{i}\n",
+                    i % 7,
+                    i % 11
+                )
+            })
+            .collect()
+    }
+
+    /// Card `20261219-b-6daca5`: `routing`'s facts for `project`'s log as
+    /// it is now must equal one fresh decode of the log's current bytes,
+    /// and reading them must have cost `full_decodes` whole-log decodes in
+    /// all — so a test can tell a tail decode from a full one.
+    fn assert_memo_is_fresh(project: &Path, routing: &RoutingLogMemo, full_decodes: usize) {
+        let fresh = RoutingLogFacts::decode(
+            &fs::read_to_string(project.join(".multiverse/routing.log")).unwrap(),
+        );
+        routing
+            .read(project, |facts| assert_eq!(facts, &fresh))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            routing
+                .full_decodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            full_decodes
+        );
+    }
+
+    fn append_bytes(log: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new().append(true).open(log).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    /// Card `20261219-b-6daca5`: an append — from this process, through
+    /// `ProjectLog`, or from a second process entirely — is read and
+    /// decoded on its own, never the whole log again, and the facts are
+    /// still exactly a fresh decode's. Covers a log that starts shorter
+    /// than one sample, so the head sample has to grow with the appends.
+    #[test]
+    fn routing_log_memo_decodes_only_the_appended_tail() {
+        let repo = TempRepo::new();
+        let log = repo.0.join(".multiverse/routing.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, routing_lines(0, 1)).unwrap();
+        let routing = RoutingLogMemo::default();
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+
+        append_bytes(&log, routing_lines(1, 200).as_bytes());
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+        {
+            let decoded = routing.decoded.lock().unwrap();
+            let decoded = decoded.as_ref().unwrap();
+            let bytes = fs::read(&log).unwrap();
+            assert!(bytes.len() > 2 * ROUTING_LOG_SAMPLE);
+            assert_eq!(decoded.len, bytes.len() as u64);
+            assert_eq!(decoded.head, bytes[..ROUTING_LOG_SAMPLE]);
+            assert_eq!(decoded.tail, bytes[bytes.len() - ROUTING_LOG_SAMPLE..]);
+        }
+
+        crate::log::ProjectLog::new(&repo.0)
+            .append("2026-12-19T00:00:01+00:00\tevent=started\ttask=t3\tpane=from-project-log")
+            .unwrap();
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+
+        // A second writer: another process appending with its own fd.
+        let status = Command::new("sh")
+            .args(["-c", "printf '%s\\n' \"$1\" >> \"$2\"", "sh"])
+            .arg("2026-12-19T00:00:02+00:00\tevent=dispatch\ttask=second\tbranch=multiverse/b1")
+            .arg(&log)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+    }
+
+    /// Card `20261219-b-6daca5`: anything other than a plain append —
+    /// truncation, a rolled-back batch rewritten by a longer one, a
+    /// same-size rewrite, a changed head under growth, a replacement file
+    /// (a new inode) — decodes the whole log afresh, and an appended tail
+    /// that is not UTF-8 raises exactly a fresh read's error.
+    #[test]
+    fn routing_log_memo_decodes_afresh_unless_the_log_only_grew() {
+        let repo = TempRepo::new();
+        let log = repo.0.join(".multiverse/routing.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, routing_lines(0, 200)).unwrap();
+        let routing = RoutingLogMemo::default();
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+
+        // Truncate to a line boundary.
+        let last_line = routing_lines(199, 1);
+        let kept = fs::metadata(&log).unwrap().len() - last_line.len() as u64;
+        OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(kept)
+            .unwrap();
+        assert_memo_is_fresh(&repo.0, &routing, 2);
+
+        // A batch rolled back (truncated away) and replaced by a longer
+        // one: same inode, the file grew, but the decoded tail changed.
+        append_bytes(&log, routing_lines(500, 1).as_bytes());
+        assert_memo_is_fresh(&repo.0, &routing, 2);
+        OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(kept)
+            .unwrap();
+        append_bytes(&log, routing_lines(9_000, 2).as_bytes());
+        assert_memo_is_fresh(&repo.0, &routing, 3);
+
+        // Same-size rewrite in place: only the times change.
+        let mut bytes = fs::read(&log).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at..at + 4].copy_from_slice(b"XXXX");
+        fs::write(&log, &bytes).unwrap();
+        assert_memo_is_fresh(&repo.0, &routing, 4);
+
+        // An edit inside the head sample, then an append.
+        let file = OpenOptions::new().write(true).open(&log).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, b"task=zz", 50).unwrap();
+        drop(file);
+        append_bytes(&log, routing_lines(600, 1).as_bytes());
+        assert_memo_is_fresh(&repo.0, &routing, 5);
+
+        // Replaced by a new file holding the same bytes plus more: a
+        // different inode is never trusted as the same log.
+        let mut bytes = fs::read(&log).unwrap();
+        bytes.extend_from_slice(routing_lines(700, 1).as_bytes());
+        let replacement = repo.0.join(".multiverse/routing.next");
+        fs::write(&replacement, &bytes).unwrap();
+        fs::rename(&replacement, &log).unwrap();
+        assert_memo_is_fresh(&repo.0, &routing, 6);
+
+        // Invalid UTF-8 appended: the same error a fresh read raises.
+        append_bytes(&log, b"\xff\xfe\n");
+        let error = routing.read(&repo.0, |_| ()).unwrap_err();
+        let fresh = RoutingLogMemo::default().read(&repo.0, |_| ()).unwrap_err();
+        assert_eq!(error.to_string(), fresh.to_string());
+    }
+
+    /// Card `20261219-b-6daca5`: a torn tail — an append still in flight,
+    /// or one a crashed writer left without its newline — is decoded as a
+    /// fresh read would (as a final line), and the next read after it is a
+    /// whole-log decode, whether the line was then completed in place or
+    /// `ProjectLog::append`'s own torn-tail recovery truncated it away
+    /// before appending. A fragment that appeared and was recovered
+    /// between two reads never touched the decoded prefix, so that one is
+    /// still a tail decode.
+    #[test]
+    fn routing_log_memo_never_extends_a_torn_tail() {
+        let repo = TempRepo::new();
+        let log = repo.0.join(".multiverse/routing.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, routing_lines(0, 100)).unwrap();
+        let routing = RoutingLogMemo::default();
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+
+        append_bytes(
+            &log,
+            b"2026-12-19T00:00:03+00:00\tevent=dispatch\ttask=torn\tbranch=multiverse/b",
+        );
+        assert_memo_is_fresh(&repo.0, &routing, 1);
+        // Completed in place: `branch=multiverse/b` was a fragment.
+        append_bytes(&log, b"2\n");
+        assert_memo_is_fresh(&repo.0, &routing, 2);
+
+        append_bytes(
+            &log,
+            b"2026-12-19T00:00:04+00:00\tevent=started\ttask=torn\tpane=frag",
+        );
+        assert_memo_is_fresh(&repo.0, &routing, 2);
+        crate::log::ProjectLog::new(&repo.0)
+            .append("2026-12-19T00:00:05+00:00\tevent=started\ttask=torn\tpane=recovered")
+            .unwrap();
+        assert_memo_is_fresh(&repo.0, &routing, 3);
+
+        // Torn and recovered entirely between two reads.
+        append_bytes(
+            &log,
+            b"2026-12-19T00:00:06+00:00\tevent=dispatch\ttask=gone",
+        );
+        crate::log::ProjectLog::new(&repo.0)
+            .append("2026-12-19T00:00:07+00:00\tevent=started\ttask=torn\tpane=after")
+            .unwrap();
+        assert_memo_is_fresh(&repo.0, &routing, 3);
+    }
+
+    /// Card `20261219-b-6daca5`: during a prune pass `HerdrLaneObserver`
+    /// reads the routing log through the pass's [`TaskLedger`] memo
+    /// (`check_in`), so the pass decodes the log once, not once per memo.
+    #[test]
+    fn herdr_observer_check_in_reads_through_the_ledger_memo() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        fs::write(
+            repo.0.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-19T00:00:00+00:00\tevent=dispatch\ttask=owner\tbranch={}\n",
+                lane.branch
+            ),
+        )
+        .unwrap();
+        let ledger = store.task_ledger();
+        let mut observer =
+            HerdrLaneObserver::with_herdr_binary(&repo.0, "/nonexistent/fake-herdr-unused");
+        observer.check_in(&lane, false, &ledger).unwrap();
+        occupant_tasks_in(&repo.0, &lane, &ledger.routing).unwrap();
+        let decodes =
+            |memo: &RoutingLogMemo| memo.full_decodes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(decodes(&ledger.routing), 1);
+        assert_eq!(decodes(&observer.routing), 0);
+        observer.check(&lane, false).unwrap();
+        assert_eq!(decodes(&observer.routing), 1);
+    }
+
     /// `prune_with_ignored` fetches `task_records` once per call and now
     /// hands that same slice to every lane's `observer.record_prune`
     /// (card `20261117-b-c9349a`), instead of `record_prune_outcomes`
@@ -13514,6 +14607,127 @@ pub(crate) mod tests {
             1,
             "the already-recorded occupant's outcome must not be duplicated: {after:?}"
         );
+    }
+
+    /// Card `20261219-b-5f2825`: a merged lane whose only outcome is its
+    /// terminal status *file* is removed, gets its `event=result` recorded
+    /// by `record_prune_in`, and has its branch reclaimed in the same pass.
+    /// The pass's [`TaskLedger`] is read before that append; before this
+    /// card the branch check after removal asked that pre-append ledger,
+    /// found no recorded outcome, and kept the branch with "no recorded
+    /// outcome for <task>" (commits `c86dc9b`/`277eff2` had replaced a
+    /// fresh read of the log that saw the append).
+    #[test]
+    fn prune_reclaims_the_branch_of_a_lane_whose_outcome_it_just_recorded() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261219-builder-5f2825";
+        let lane = store.create(task, "HEAD").unwrap();
+        fs::write(
+            repo.0.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-19T00:00:00+00:00\tevent=dispatch\ttask={task}\trole=builder\tbranch={}\n",
+                lane.branch
+            ),
+        )
+        .unwrap();
+        let local = lane.path.join(".multiverse/tasks").join(task);
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("status"), "done\n").unwrap();
+        fs::write(local.join("result.md"), "result\n").unwrap();
+        assert!(!has_terminal_outcome(&repo.0, task));
+
+        let mut observer =
+            HerdrLaneObserver::with_herdr_binary(&repo.0, "/nonexistent/fake-herdr-unused");
+        let outcomes = store.prune(&mut observer, false, false, &[]).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(
+                &outcomes[0],
+                PruneOutcome::Removed { task: removed, branch_refusal: None, .. }
+                    if removed == task
+            ),
+            "{:?}",
+            outcomes[0]
+        );
+        assert!(!lane.path.exists());
+        assert!(has_terminal_outcome(&repo.0, task));
+        assert!(!store.branch_exists(task).unwrap());
+    }
+
+    /// Card `20261219-b-5f2825`, archive side: an assessment lane removed
+    /// earlier in a pass, whose `done` this pass recorded from its status
+    /// file, authorizes a later lane's archive through its `retire`
+    /// sidecar — as a fresh read of the log would, and did before commit
+    /// `c86dc9b` shared one pass-start `recorded_outcomes`.
+    #[test]
+    fn prune_archive_authority_sees_an_assessment_outcome_recorded_earlier_in_the_pass() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let scout = store.create("20261101-scout-aaaaaa", "HEAD").unwrap();
+        let builder = store.create("20261102-builder-bbbbbb", "HEAD").unwrap();
+        fs::write(builder.path.join("feature"), "unique\n").unwrap();
+        git(&builder.path, &["add", "feature"], None).unwrap();
+        git(&builder.path, &["commit", "-m", "unique feature"], None).unwrap();
+        let tip = store.tip(&builder.task).unwrap();
+        fs::write(
+            repo.0.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-19T00:00:00+00:00\tevent=dispatch\ttask={}\trole=scout\tbranch={}\n\
+                 2026-12-19T00:00:01+00:00\tevent=dispatch\ttask={}\trole=builder\tbranch={}\n",
+                scout.task, scout.branch, builder.task, builder.branch
+            ),
+        )
+        .unwrap();
+        for (task, status) in [(&scout.task, "done\n"), (&builder.task, "done\n")] {
+            let dir = repo.0.join(".multiverse/tasks").join(task);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("status"), status).unwrap();
+            fs::write(dir.join("result.md"), "result\n").unwrap();
+        }
+        let retire = repo
+            .0
+            .join(".multiverse/tasks")
+            .join(&scout.task)
+            .join("retire");
+        fs::write(&retire, format!("{} {tip}\n", builder.task)).unwrap();
+        File::options()
+            .write(true)
+            .open(&retire)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(10)),
+            )
+            .unwrap();
+        // The scout's `done` is only a status file so far: nothing
+        // authorizes the builder's archive before the pass records it.
+        assert!(!store.retirement_authorized(&builder.task, &tip).unwrap());
+
+        let mut observer =
+            HerdrLaneObserver::with_herdr_binary(&repo.0, "/nonexistent/fake-herdr-unused");
+        let outcomes = store.prune(&mut observer, false, false, &[]).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            matches!(
+                &outcomes[0],
+                PruneOutcome::Removed { task, branch_refusal: None, .. } if task == &scout.task
+            ),
+            "{:?}",
+            outcomes[0]
+        );
+        assert!(
+            matches!(
+                &outcomes[1],
+                PruneOutcome::Archived { task, tip: archived, .. }
+                    if task == &builder.task && archived == &tip
+            ),
+            "{:?}",
+            outcomes[1]
+        );
+        assert!(!scout.path.exists());
+        assert!(!builder.path.exists());
+        assert!(!store.branch_exists(&scout.task).unwrap());
+        assert!(!store.branch_exists(&builder.task).unwrap());
     }
 
     #[test]

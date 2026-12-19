@@ -32,6 +32,53 @@ const FIXTURE_ROOT_ENV: &str = "MV_HEAVY_SUITE_FIXTURE_ROOT";
 /// Turns every "integration unavailable" skip into a failing test.
 const REQUIRE_ENV: &str = "MV_REQUIRE_HEAVY_SUITE_INTEGRATION";
 
+/// Attempts (including the first) and the delay between them when a test
+/// spawn fails with `ExecutableFileBusy`.
+///
+/// Parallel threads `fs::copy`/`fs::write` an executable and then `exec`
+/// it. Another thread's `fork()` in that window inherits the still-open
+/// write fd (CLOEXEC closes it only at that child's own exec), so Linux
+/// `execve` of the just-written file returns ETXTBSY. macOS does not.
+/// This is the same race `mv_herdr::run::spawn_with_retry` covers in
+/// production; tests cannot use that helper because they spawn through
+/// `std::process::Command` directly.
+///
+/// 50 × 10 ms = 500 ms. Linux clears the window as soon as the inheriting
+/// child execs or exits — microseconds when idle, longer under load when
+/// many children still hold inherited fds. Production uses 8 × 15 ms for a
+/// live Herdr binary; this suite copies a large `multiverse` binary per
+/// fixture and runs four threads, so the budget is larger, but still far
+/// under the 15 s fixture hang guard and it does not widen any other
+/// timeout. Other I/O errors return immediately.
+const SPAWN_BUSY_ATTEMPTS: u32 = 50;
+const SPAWN_BUSY_DELAY: Duration = Duration::from_millis(10);
+
+/// Retry `spawn` while it fails with `ExecutableFileBusy`, then return
+/// the first success or the last error once the budget is spent.
+fn spawn_with_busy_retry<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for attempt in 1..=SPAWN_BUSY_ATTEMPTS {
+        match spawn() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_BUSY_ATTEMPTS =>
+            {
+                std::thread::sleep(SPAWN_BUSY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("loop always returns on its last iteration")
+}
+
+fn command_output(command: &mut Command) -> Output {
+    spawn_with_busy_retry(|| command.output()).unwrap()
+}
+
+fn command_spawn(command: &mut Command) -> Child {
+    spawn_with_busy_retry(|| command.spawn()).unwrap()
+}
+
 /// An unsafe override fails loudly instead of skipping: the operator asked
 /// for this location, so a silent fallback would hide the misconfiguration.
 fn override_root() -> Option<PathBuf> {
@@ -163,7 +210,7 @@ fn suite_codex_parent() {
         .write_all(b"MV_BROKER_OUTPUT_BEGIN\n")
         .unwrap();
     std::io::stdout().flush().unwrap();
-    let mut child = command.spawn().unwrap();
+    let mut child = command_spawn(&mut command);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -403,16 +450,14 @@ impl Fixture {
         command
     }
     fn suite(&self) -> Output {
-        broker_output(self.command(&["heavy", "suite"]).output().unwrap())
+        broker_output(command_output(&mut self.command(&["heavy", "suite"])))
     }
     fn spawn(&self) -> Running {
-        Running(Some(
+        Running(Some(command_spawn(
             self.command(&["heavy", "suite"])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        ))
+                .stderr(Stdio::piped()),
+        )))
     }
     fn snapshot(&self) -> heavy_store::HeavySnapshot {
         heavy_store::snapshot(&self.path("state")).unwrap()
@@ -449,6 +494,15 @@ impl Drop for Running {
         }
     }
 }
+/// `default_wait` for a waiter that must stay queued until the test
+/// releases it, so expiry is never what ends it. Its wait spans
+/// `spawn` plus up to two `until` observations, each under the 15 s hang
+/// guard, which can outlast any short wait under load. 30m is the
+/// production default and exceeds the 30 s `suite_codex_parent` guard, so
+/// those guards, not this wait, bound a stuck waiter. Expiry itself is
+/// measured only with the Fixture's 1 s default.
+const QUEUED_WAIT: &str = "default_wait = '30m'\n";
+
 fn until(mut condition: impl FnMut() -> bool) {
     let guard = Instant::now() + Duration::from_secs(15);
     while !condition() {
@@ -543,13 +597,13 @@ fn raw_argv_refuses_suffixes_reordering_repeated_config_and_alias_paths() {
     ] {
         let mut words = vec!["heavy", "suite"];
         words.extend(suffix);
-        code(&fixture.command(&words).output().unwrap(), 2);
+        code(&command_output(&mut fixture.command(&words)), 2);
         assert!(!fixture.path("main/ran").exists());
         assert!(!fixture.path("config/heavy").exists());
     }
     // Help is the one accepted suffix: it prints usage and starts nothing.
     for flag in ["--help", "-h"] {
-        let output = fixture.command(&["heavy", "suite", flag]).output().unwrap();
+        let output = command_output(&mut fixture.command(&["heavy", "suite", flag]));
         code(&output, 0);
         assert!(String::from_utf8_lossy(&output.stdout).contains("accepts no arguments"));
         assert!(!fixture.path("main/ran").exists());
@@ -606,21 +660,21 @@ fn selects_main_script_and_ignores_hostile_environment() {
 [ -n "$MULTIVERSE_HEAVY_JOB_ID" ] || exit 87
 printf 'main\n' > "$MULTIVERSE_HEAVY_MAIN_ROOT/ran"
 "#);
-    let output = fixture
-        .command(&["heavy", "suite"])
-        .current_dir(&lane)
-        .env("PATH", fixture.path("hostile-path"))
-        .env("HOME", lane.join("hostile-home"))
-        .env("MULTIVERSE_CONFIG", "/missing/hostile-config")
-        .env("MULTIVERSE_STATE_DIR", fixture.path("hostile-state"))
-        .env(
-            "HERDR_PLUGIN_STATE_DIR",
-            fixture.path("hostile-plugin-state"),
-        )
-        .env("BASH_ENV", "/missing/hostile-bash-env")
-        .env("GIT_SSH_COMMAND", "exit 98")
-        .output()
-        .unwrap();
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .current_dir(&lane)
+            .env("PATH", fixture.path("hostile-path"))
+            .env("HOME", lane.join("hostile-home"))
+            .env("MULTIVERSE_CONFIG", "/missing/hostile-config")
+            .env("MULTIVERSE_STATE_DIR", fixture.path("hostile-state"))
+            .env(
+                "HERDR_PLUGIN_STATE_DIR",
+                fixture.path("hostile-plugin-state"),
+            )
+            .env("BASH_ENV", "/missing/hostile-bash-env")
+            .env("GIT_SSH_COMMAND", "exit 98"),
+    );
     code(&output, 0);
     assert_eq!(
         fs::read_to_string(fixture.path("main/ran")).unwrap(),
@@ -706,7 +760,10 @@ fn swapping_script_path_while_queued_does_not_change_open_file() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    fixture.config("per_project_waiting = 2", "suite.sh");
+    fixture.config(
+        &format!("per_project_waiting = 2\n{QUEUED_WAIT}"),
+        "suite.sh",
+    );
     let mut gate =
         heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
     let slot = gate.try_admit(1).unwrap().unwrap();
@@ -738,29 +795,23 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
+    // default_wait expiry behind a held remote slot, with no --wait surface.
+    // Expiry is the measurement, so nothing has to be observed before it.
     fixture.config("per_project_waiting = 2", "suite.sh");
     let mut gate =
         heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
     let slot = gate.try_admit(1).unwrap().unwrap();
-    let mut first = fixture.spawn();
-    until(|| {
-        fixture
-            .snapshot()
-            .pools
-            .iter()
-            .any(|p| p.waiting.len() == 1)
-    });
-    let mut second = fixture.spawn();
-    until(|| {
-        fixture
-            .snapshot()
-            .pools
-            .iter()
-            .any(|p| p.waiting.len() == 2)
-    });
-    code(&fixture.suite(), 1); // held/waiting cap
-    code(&first.wait(), 1); // default_wait, no --wait surface
-    code(&second.wait(), 1);
+    let started = Instant::now();
+    let expired = fixture.spawn().wait();
+    code(&expired, 1);
+    let stderr = String::from_utf8_lossy(&expired.stderr);
+    assert!(
+        stderr.contains("holder fixture gate")
+            && stderr.contains("timed out after 1s waiting for remote slot"),
+        "{stderr}"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(remote_pool_waiting(&fixture), 0);
     drop(slot);
     drop(gate);
     assert!(!fixture.path("main/ran").exists());
@@ -768,20 +819,22 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
         fixture.script(&format!("exit {exit}"));
         code(&fixture.suite(), exit);
     }
-    // FIFO with two separately attributed lanes and a held remote slot.
-    fixture.config("per_project_waiting = 3\ndefault_wait = '10s'", "suite.sh");
+    // FIFO and the held/waiting cap with two separately attributed lanes and
+    // a held remote slot. The waiters' expiry is not under test here.
+    fixture.config(
+        &format!("per_project_waiting = 2\n{QUEUED_WAIT}"),
+        "suite.sh",
+    );
     fixture
         .script("printf '%s\\n' \"$MULTIVERSE_TASK_ID\" >> \"$MULTIVERSE_HEAVY_MAIN_ROOT/order\"");
     let mut gate =
-        heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 3).unwrap();
+        heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
     let slot = gate.try_admit(1).unwrap().unwrap();
-    let mut first = Running(Some(
+    let mut first = Running(Some(command_spawn(
         fixture
             .command(&["heavy", "suite"])
-            .current_dir(fixture.lane("aaaaaa"))
-            .spawn()
-            .unwrap(),
-    ));
+            .current_dir(fixture.lane("aaaaaa")),
+    )));
     until(|| {
         fixture
             .snapshot()
@@ -789,13 +842,11 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
             .iter()
             .any(|p| p.waiting.len() == 1)
     });
-    let mut second = Running(Some(
+    let mut second = Running(Some(command_spawn(
         fixture
             .command(&["heavy", "suite"])
-            .current_dir(fixture.lane("bbbbbb"))
-            .spawn()
-            .unwrap(),
-    ));
+            .current_dir(fixture.lane("bbbbbb")),
+    )));
     until(|| {
         fixture
             .snapshot()
@@ -803,6 +854,15 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
             .iter()
             .any(|p| p.waiting.len() == 2)
     });
+    let capped = fixture.suite();
+    code(&capped, 1); // held/waiting cap
+    assert!(
+        String::from_utf8_lossy(&capped.stderr)
+            .contains("busy: held 1/1, waiting 2/2 (per-project cap)"),
+        "{}",
+        String::from_utf8_lossy(&capped.stderr)
+    );
+    assert_eq!(remote_pool_waiting(&fixture), 2);
     drop(slot);
     drop(gate);
     code(&first.wait(), 0);
@@ -841,7 +901,7 @@ fn remote_max_runtime_kills_the_suite_releases_the_slot_and_names_the_bound() {
         return;
     };
     fixture.config(
-        "remote_max_runtime = '1s'\ndefault_wait = '15s'\nper_project_waiting = 2\n",
+        &format!("remote_max_runtime = '1s'\n{QUEUED_WAIT}per_project_waiting = 2\n"),
         "suite.sh",
     );
     fixture.script(
@@ -858,10 +918,7 @@ exec /bin/sleep 30
     let mut holder = fixture.spawn();
     until(|| fixture.path("main/ready").exists());
     assert_eq!(remote_pool_held(&fixture), 1);
-    let status = fixture
-        .command(&["heavy", "status", "--json"])
-        .output()
-        .unwrap();
+    let status = command_output(&mut fixture.command(&["heavy", "status", "--json"]));
     code(&status, 0);
     let snapshot: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     let remote = snapshot["pools"]
@@ -873,7 +930,7 @@ exec /bin/sleep 30
     let holder_json = &remote["holders"][0];
     assert_eq!(holder_json["remote_max_runtime_s"], 1);
     assert!(holder_json["over_bound"].as_bool().is_some());
-    let text = fixture.command(&["heavy", "status"]).output().unwrap();
+    let text = command_output(&mut fixture.command(&["heavy", "status"]));
     code(&text, 0);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("/ 1s"), "{text}");
@@ -881,9 +938,7 @@ exec /bin/sleep 30
     let mut waiter = fixture.spawn();
     until(|| remote_pool_waiting(&fixture) == 1);
     until(|| {
-        fixture
-            .command(&["heavy", "status", "--json"])
-            .output()
+        spawn_with_busy_retry(|| fixture.command(&["heavy", "status", "--json"]).output())
             .ok()
             .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
             .and_then(|snapshot| {
@@ -897,7 +952,7 @@ exec /bin/sleep 30
             .and_then(|pool| pool["holders"][0]["over_bound"].as_bool())
             == Some(true)
     });
-    let over_text = fixture.command(&["heavy", "status"]).output().unwrap();
+    let over_text = command_output(&mut fixture.command(&["heavy", "status"]));
     code(&over_text, 0);
     let over_text = String::from_utf8(over_text.stdout).unwrap();
     assert!(over_text.contains("over bound"), "{over_text}");
@@ -929,11 +984,11 @@ fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
     fixture.config("remote_probe = true\n", "suite.sh");
     let stub = stub_ssh_g(&fixture, "127.0.0.1", port);
     let started = Instant::now();
-    let output = fixture
-        .command(&["heavy", "suite"])
-        .env("PATH", path_with_stub(&stub))
-        .output()
-        .unwrap();
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .env("PATH", path_with_stub(&stub)),
+    );
     let output = broker_output(output);
     code(&output, 1);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -961,11 +1016,11 @@ fn remote_probe_admits_a_listening_local_port() {
     let port = listener.local_addr().unwrap().port();
     fixture.config("remote_probe = true\n", "suite.sh");
     let stub = stub_ssh_g(&fixture, "127.0.0.1", port);
-    let output = fixture
-        .command(&["heavy", "suite"])
-        .env("PATH", path_with_stub(&stub))
-        .output()
-        .unwrap();
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .env("PATH", path_with_stub(&stub)),
+    );
     code(&broker_output(output), 0);
     assert_eq!(
         fs::read_to_string(fixture.path("main/ran")).unwrap(),
@@ -983,15 +1038,15 @@ fn rule_requires_both_switches_validates_and_refuses_conflicts_and_lanes() {
     for switches in [vec![], vec!["--install"], vec!["--yes"]] {
         let mut args = vec!["heavy", "suite-rule"];
         args.extend(switches);
-        code(&fixture.command(&args).output().unwrap(), 0);
+        code(&command_output(&mut fixture.command(&args)), 0);
         assert!(!fixture.path("codex/rules").exists());
     }
     let install = || {
-        fixture
-            .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
-            .arg(fixture.path("fake-codex"))
-            .output()
-            .unwrap()
+        command_output(
+            fixture
+                .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+                .arg(fixture.path("fake-codex")),
+        )
     };
     executable(&fixture.path("fake-codex"), "exit 1");
     code(&install(), 1);
@@ -1011,19 +1066,19 @@ fn rule_requires_both_switches_validates_and_refuses_conflicts_and_lanes() {
     assert_eq!(fs::read_to_string(&target).unwrap(), "# operator edited\n");
     fs::remove_file(&target).unwrap();
     code(
-        &fixture
-            .command(&["heavy", "suite-rule", "--install", "--yes"])
-            .current_dir(fixture.lane("aaaaaa"))
-            .output()
-            .unwrap(),
+        &command_output(
+            fixture
+                .command(&["heavy", "suite-rule", "--install", "--yes"])
+                .current_dir(fixture.lane("aaaaaa")),
+        ),
         1,
     );
     code(
-        &fixture
-            .command(&["heavy", "suite-rule", "--install", "--yes"])
-            .env("MULTIVERSE_TASK_ID", "fixture")
-            .output()
-            .unwrap(),
+        &command_output(
+            fixture
+                .command(&["heavy", "suite-rule", "--install", "--yes"])
+                .env("MULTIVERSE_TASK_ID", "fixture"),
+        ),
         1,
     );
     assert!(!target.exists());
@@ -1117,21 +1172,17 @@ fn copy_dispatch_binary(sandbox: &support::Sandbox) -> PathBuf {
 }
 
 fn dispatch(sandbox: &support::Sandbox, task: &str) -> Output {
-    sandbox
-        .command(copy_dispatch_binary(sandbox))
-        .args([
-            "dispatch",
-            sandbox.project.to_str().unwrap(),
-            task,
-            "--role",
-            "scout",
-            "--timeout",
-            "5",
-            "--yes",
-            "--wait",
-        ])
-        .output()
-        .unwrap()
+    command_output(sandbox.command(copy_dispatch_binary(sandbox)).args([
+        "dispatch",
+        sandbox.project.to_str().unwrap(),
+        task,
+        "--role",
+        "scout",
+        "--timeout",
+        "5",
+        "--yes",
+        "--wait",
+    ]))
 }
 
 #[test]
@@ -1165,11 +1216,11 @@ fn rule_refuses_state_binding_that_differs_from_ordinary_commands() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    let output = fixture
-        .command(&["heavy", "suite-rule", "--install", "--yes"])
-        .env("MULTIVERSE_STATE_DIR", fixture.path("other-state"))
-        .output()
-        .unwrap();
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite-rule", "--install", "--yes"])
+            .env("MULTIVERSE_STATE_DIR", fixture.path("other-state")),
+    );
     code(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("state directory ordinary commands currently resolve"));
@@ -1229,7 +1280,7 @@ fn separate_state_directory_shares_the_ordinary_remote_queue() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    fixture.config("default_wait = '10s'", "suite.sh");
+    fixture.config(QUEUED_WAIT, "suite.sh");
     let mut gate =
         heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
     let slot = gate.try_admit(1).unwrap().unwrap();
@@ -1273,15 +1324,15 @@ fn standalone_config_in_state_supports_preview_install_and_broker_admission() {
         }
         command
     };
-    let preview = command(&["heavy", "suite-rule"]).output().unwrap();
+    let preview = command_output(&mut command(&["heavy", "suite-rule"]));
     code(&preview, 0);
     assert!(String::from_utf8_lossy(&preview.stdout).contains(config.to_str().unwrap()));
     assert!(!fixture.path("codex/rules").exists());
     code(
-        &command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
-            .arg(fixture.path("fake-codex"))
-            .output()
-            .unwrap(),
+        &command_output(
+            command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+                .arg(fixture.path("fake-codex")),
+        ),
         0,
     );
     assert!(
@@ -1291,7 +1342,7 @@ fn standalone_config_in_state_supports_preview_install_and_broker_admission() {
     );
     assert!(!fixture.path("state/heavy").exists());
     code(
-        &broker_output(command(&["heavy", "suite"]).output().unwrap()),
+        &broker_output(command_output(&mut command(&["heavy", "suite"]))),
         0,
     );
     assert!(fixture.path("main/ran").exists());
@@ -1331,7 +1382,7 @@ fn rule_and_broker_refuse_either_binding_under_heavy_state() {
             if !suite {
                 command.arg("--codex-bin").arg(fixture.path("fake-codex"));
             }
-            let output = command.output().unwrap();
+            let output = command_output(&mut command);
             code(&output, if suite { 3 } else { 1 });
             assert!(String::from_utf8_lossy(&output.stderr).contains(if suite {
                 "unsafe broker executable/config location"
@@ -1370,11 +1421,11 @@ printf '%s\n' '{{"decision":"allow"}}'
             checked = fixture.path("checked.rules")
         ),
     );
-    let output = fixture
-        .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
-        .arg(fixture.path("fake-codex"))
-        .output()
-        .unwrap();
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+            .arg(fixture.path("fake-codex")),
+    );
     code(&output, 0);
     let text =
         fs::read_to_string(fixture.path("codex/rules/multiverse-heavy-suite.rules")).unwrap();
@@ -1505,11 +1556,11 @@ fn rule_refuses_writable_executable_config_and_ancestors_including_sticky_parent
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         for bits in [0o020, 0o002] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode | bits)).unwrap();
-            let output = fixture
-                .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
-                .arg(fixture.path("fake-codex"))
-                .output()
-                .unwrap();
+            let output = command_output(
+                fixture
+                    .command(&["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+                    .arg(fixture.path("fake-codex")),
+            );
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
             code(&output, 1);
             assert!(
@@ -1521,7 +1572,7 @@ fn rule_refuses_writable_executable_config_and_ancestors_including_sticky_parent
     }
     fs::set_permissions(fixture.path("config"), fs::Permissions::from_mode(0o1777)).unwrap();
     code(
-        &fixture.command(&["heavy", "suite-rule"]).output().unwrap(),
+        &command_output(&mut fixture.command(&["heavy", "suite-rule"])),
         1,
     );
 }
@@ -1561,23 +1612,23 @@ fn rule_refuses_both_paths_in_any_project_worktree_or_cargo_shared_build() {
             } else {
                 config.clone()
             };
-            let output = Command::new(exe)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", fixture.path("home"))
-                .env("CARGO_HOME", fixture.path("cargo"))
-                .env("MULTIVERSE_STATE_DIR", fixture.path("state"))
-                .env("HERDR_PLUGIN_CONFIG_DIR", fixture.path("config"))
-                .env("HERDR_PLUGIN_STATE_DIR", fixture.path("state"))
-                .env("HERDR_BIN_PATH", fixture.path("fake-herdr"))
-                .env("CODEX_HOME", fixture.path("codex"))
-                .arg("--config")
-                .arg(cfg)
-                .args(["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
-                .arg(fixture.path("fake-codex"))
-                .current_dir(fixture.path("main"))
-                .output()
-                .unwrap();
+            let output = command_output(
+                Command::new(exe)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", fixture.path("home"))
+                    .env("CARGO_HOME", fixture.path("cargo"))
+                    .env("MULTIVERSE_STATE_DIR", fixture.path("state"))
+                    .env("HERDR_PLUGIN_CONFIG_DIR", fixture.path("config"))
+                    .env("HERDR_PLUGIN_STATE_DIR", fixture.path("state"))
+                    .env("HERDR_BIN_PATH", fixture.path("fake-herdr"))
+                    .env("CODEX_HOME", fixture.path("codex"))
+                    .arg("--config")
+                    .arg(cfg)
+                    .args(["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
+                    .arg(fixture.path("fake-codex"))
+                    .current_dir(fixture.path("main")),
+            );
             code(&output, 1);
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains("outside lane-writable locations"),
@@ -1628,12 +1679,12 @@ fn calling_codex_lane_binds_broker_cwd_before_any_ticket_or_marker() {
     fs::write(&config, text).unwrap();
     // The parent's process comm is codex, and it stays at own throughout.
     for forbidden in [&sibling, &other, &fixture.path("main")] {
-        let output = fixture
-            .command(&["heavy", "suite"])
-            .current_dir(&own)
-            .env("MV_SUITE_BROKER_CWD", forbidden)
-            .output()
-            .unwrap();
+        let output = command_output(
+            fixture
+                .command(&["heavy", "suite"])
+                .current_dir(&own)
+                .env("MV_SUITE_BROKER_CWD", forbidden),
+        );
         code(&output, 3);
         assert!(!String::from_utf8_lossy(&output.stderr).contains(forbidden.to_str().unwrap()));
         assert!(
@@ -1667,14 +1718,60 @@ fn loader_variables_refuse_before_any_ticket_or_script() {
         "DYLD_INSERT_LIBRARIES",
         "DYLD_FAKE",
     ] {
-        let output = fixture
-            .command(&["heavy", "suite"])
-            .env(key, "")
-            .output()
-            .unwrap();
+        let output = command_output(fixture.command(&["heavy", "suite"]).env(key, ""));
         code(&output, 3);
         assert!(String::from_utf8_lossy(&output.stderr).contains("loader environment is forbidden"));
         assert!(!fixture.path("state/heavy").exists());
         assert!(!fixture.path("main/ran").exists());
+    }
+}
+
+/// Injected `ExecutableFileBusy` (no real fork, no Linux ETXTBSY): the
+/// first two attempts fail, the third succeeds. This is the proof the
+/// retry arm runs on every host, including macOS where `exec` ignores an
+/// open write fd.
+#[test]
+fn spawn_with_busy_retry_retries_injected_executable_file_busy_then_succeeds() {
+    let mut calls = 0u32;
+    let value = spawn_with_busy_retry(|| {
+        calls += 1;
+        if calls < 3 {
+            Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+        } else {
+            Ok(42)
+        }
+    })
+    .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn spawn_with_busy_retry_returns_busy_after_the_budget_is_spent() {
+    let mut calls = 0u32;
+    let error = spawn_with_busy_retry(|| -> std::io::Result<()> {
+        calls += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+    })
+    .unwrap_err();
+    assert_eq!(calls, SPAWN_BUSY_ATTEMPTS);
+    assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+}
+
+#[test]
+fn spawn_with_busy_retry_does_not_retry_other_io_errors() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::WouldBlock,
+    ] {
+        let mut calls = 0u32;
+        let error = spawn_with_busy_retry(|| -> std::io::Result<()> {
+            calls += 1;
+            Err(std::io::Error::from(kind))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1, "{kind:?} must not be retried");
+        assert_eq!(error.kind(), kind);
     }
 }

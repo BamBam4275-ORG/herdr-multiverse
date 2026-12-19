@@ -264,6 +264,48 @@ A deliberate behavioral drift in a wired-up command is expected to fail
 this harness. Narrower unit tests live next to the parsers and stateful
 logic they cover.
 
+CI's Ubuntu `test` and `darwin` jobs list tests excluded by `target_os`
+attributes in their GitHub step summaries, grouped by cfg expression with
+counts and source locations. The source inventory needs no Cargo build:
+
+```sh
+python3 -B scripts/ci/platform_gated_tests.py --check --platform linux
+python3 -B scripts/ci/platform_gated_tests.py --check --platform macos
+python3 -B scripts/ci/test_platform_gated_tests.py
+```
+
+`tests/platform-gated.txt` pins each gated test by cfg expression, file, and
+test path, without line numbers, so unrelated edits above a gated test do not
+drift it; summaries still show `file:line`, computed live. After deliberately
+adding, removing, renaming, or re-gating a gated test, or moving it to another
+file, run `python3 -B scripts/ci/platform_gated_tests.py --update` and review
+the inventory diff. CI fails on drift. The parser follows cfg attributes on
+tests, enclosing inline and file modules, and file-level inner attributes;
+it handles `all`, `any`, and `not` with `test` enabled. Other predicates are
+unknown, so a summary lists a test only when its cfg is definitely false
+on that OS. Macro-generated tests, `cfg_attr`, and gates without `target_os`
+are outside this inventory. These counts describe source exclusions, not
+runtime skips or proof that the remaining tests ran.
+
+## State history scale budgets
+
+The dedicated `release-scale-budgets` CI job runs the 250k/500k-record history,
+prune, and append workloads in release mode with both `MV_STATE_SCALE=1` and
+`MV_REQUIRE_SCALE_BUDGETS=1`. Required mode fails if the scale flag is missing;
+ordinary local tests still skip the large workloads by default. Debug builds
+reject enabled scale budgets.
+
+The Nexus runs the same check locally through the heavy-job queue, with
+`CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`:
+
+```sh
+multiverse heavy run --pool local -- env MV_STATE_SCALE=1 MV_REQUIRE_SCALE_BUDGETS=1 cargo test --release -p mv-state --test scale_history release_scale_budgets -- --nocapture
+```
+
+`--nocapture` exposes each elapsed time and budget in the log. See the
+[scale workload notes](../crates/mv-state/benches/README.md) for fixture sizes,
+ceilings, and shared-host timing limitations.
+
 ## Design decisions we rejected
 
 - **An async (`tokio`) runtime** — see [Runtime model](#runtime-model)

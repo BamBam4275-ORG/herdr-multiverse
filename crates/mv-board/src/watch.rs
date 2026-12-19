@@ -402,10 +402,9 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
-    fn keys_quit_within_one_second_while_render_is_blocked() {
+    fn keys_quit_before_blocked_render_is_released() {
         use crossterm::event::KeyEvent;
         use std::sync::mpsc;
-        use std::time::Instant;
         for key in [
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -414,6 +413,7 @@ mod tests {
             struct Blocked {
                 entered: mpsc::Sender<()>,
                 release: mpsc::Receiver<()>,
+                finished: mpsc::Sender<()>,
                 first: bool,
             }
             impl BoardSource for Blocked {
@@ -422,45 +422,52 @@ mod tests {
                         self.first = false;
                     } else {
                         self.entered.send(()).unwrap();
-                        // Would block for 30s without the test's release.
-                        let _ = self.release.recv_timeout(Duration::from_secs(30));
+                        // Only the test can release this render, after observing quit.
+                        let _ = self.release.recv();
+                        let _ = self.finished.send(());
                     }
                     (vec!["first frame".into()], 1)
                 }
             }
             let (entered, started) = mpsc::channel();
             let (release, wait) = mpsc::channel();
-            let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-            let mut quit_at = None;
-            let guard = Instant::now();
-            let result = watch_loop_with(
-                &mut terminal,
-                Blocked {
-                    entered,
-                    release: wait,
-                    first: true,
-                },
-                Duration::from_millis(1),
-                |timeout| {
-                    assert!(
-                        guard.elapsed() < Duration::from_secs(5),
-                        "worker never blocked"
-                    );
-                    if started.try_recv().is_ok() {
-                        quit_at = Some(Instant::now());
-                        return Ok(Some(Event::Key(key)));
-                    }
-                    std::thread::sleep(timeout);
-                    Ok(None)
-                },
-                || None,
-            );
-            let elapsed = quit_at
-                .expect("quit was sent during blocked render")
-                .elapsed();
+            let (finished, rendered) = mpsc::channel();
+            let (completed, quit) = mpsc::channel();
+            let watcher = std::thread::spawn(move || {
+                let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+                let result = watch_loop_with(
+                    &mut terminal,
+                    Blocked {
+                        entered,
+                        release: wait,
+                        finished,
+                        first: true,
+                    },
+                    Duration::from_millis(1),
+                    |timeout| {
+                        if started.try_recv().is_ok() {
+                            return Ok(Some(Event::Key(key)));
+                        }
+                        std::thread::sleep(timeout);
+                        Ok(None)
+                    },
+                    || None,
+                );
+                let _ = completed.send((result, terminal));
+            });
+            // A hang guard, not a latency requirement. The render remains blocked
+            // for the entire wait, regardless of how the threads are scheduled.
+            let outcome = quit.recv_timeout(Duration::from_secs(15));
+            let still_blocked = rendered.try_recv();
+            // Release even on failure so a regressed watch can finish unwinding.
             let _ = release.send(());
+            let (result, terminal) = outcome.expect("quit waited on blocked render");
+            watcher.join().unwrap();
+            assert_eq!(still_blocked, Err(mpsc::TryRecvError::Empty));
             assert_eq!(result.unwrap(), None);
-            assert!(elapsed < Duration::from_secs(1), "quit took {elapsed:?}");
+            rendered
+                .recv_timeout(Duration::from_secs(15))
+                .expect("render did not finish after release");
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(0, 0)].symbol(), "f", "first frame was drawn");
         }

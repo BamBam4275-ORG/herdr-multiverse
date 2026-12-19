@@ -1,10 +1,11 @@
-//! Run the expensive budgets explicitly; ordinary CI exercises only small data.
+//! Dedicated release CI runs the expensive budgets; ordinary tests use small data.
 #[path = "../benches/scale_support/mod.rs"]
 mod scale_support;
 
 use scale_support::{
     append_versioned_workload, append_workload, history_workloads,
-    prune_archive_candidate_workload, prune_real_removal_workload, prune_workload, History,
+    prune_archive_candidate_workload, prune_orphans_workload, prune_real_removal_workload,
+    prune_recording_removal_workload, prune_workload, History,
 };
 
 /// Card `20261124-b-831813`: every prune below reads the cwd override,
@@ -37,12 +38,20 @@ fn synthetic_history_preserves_state_read_contracts() {
     // removes the lanes and branches it creates, so it can't share a root
     // with either prune workload above.
     prune_real_removal_workload(&History::new(1_000, 50), 2);
+    // Likewise its own: its orphan branches must be the only ones there.
+    prune_orphans_workload(&History::new(1_000, 50), 2);
+    // Its own too: it removes its lanes and appends to its own ledger.
+    prune_recording_removal_workload(&History::new(1_000, 50), 2);
 }
 
 #[test]
 fn release_scale_budgets() {
     no_host_cwd_probe();
     if std::env::var("MV_STATE_SCALE").as_deref() != Ok("1") {
+        assert!(
+            std::env::var("MV_REQUIRE_SCALE_BUDGETS").as_deref() != Ok("1"),
+            "MV_REQUIRE_SCALE_BUDGETS=1 requires MV_STATE_SCALE=1 and cargo test --release"
+        );
         eprintln!("set MV_STATE_SCALE=1 and use --release to run scale budgets");
         return;
     }
@@ -63,6 +72,11 @@ fn release_scale_budgets() {
             lanes,
         ));
         timings.extend(prune_real_removal_workload(
+            &History::new(lines, tasks),
+            lanes,
+        ));
+        timings.extend(prune_orphans_workload(&History::new(lines, tasks), lanes));
+        timings.extend(prune_recording_removal_workload(
             &History::new(lines, tasks),
             lanes,
         ));

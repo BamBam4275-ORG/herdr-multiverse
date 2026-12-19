@@ -4198,6 +4198,32 @@ fn usable_wait_status(
 #[path = "../../../tests/support/manifest_dir.rs"]
 pub(crate) mod manifest_dir;
 
+/// The `RUSTC` for a test helper's nested `env!("CARGO")` build of
+/// `fake-herdr`, shared by this module's and `council`'s `fake_binary()`.
+///
+/// Card 20261219-b-7609e9 (mirrors card 20261219-b-08bc38's mv-cli fix):
+/// `env!("CARGO")` is the toolchain's own cargo, not the rustup proxy, so
+/// the nested build does not get the `RUSTUP_TOOLCHAIN` that the proxy
+/// exports. When this test binary was not started by a proxied cargo (run
+/// directly, or by a launcher that bypasses the proxy), that variable is
+/// absent. Cargo then calls the `rustc` proxy once per unit, and rustup
+/// resolves the toolchain from that unit's cwd: workspace crates get the
+/// `rust-toolchain.toml` pin, but registry crates compile from their own
+/// package root and get the rustup default. Those foreign-rustc rlibs are
+/// fingerprinted as the pin, so this build and every later one in the same
+/// build-dir fail with E0514. Use the rustc that sits beside this cargo,
+/// which is the compiler that built this test. An explicitly set `RUSTC` is
+/// inherited unchanged, because the outer build used it too.
+#[cfg(test)]
+pub(crate) fn nested_build_rustc() -> Option<PathBuf> {
+    if std::env::var_os("RUSTC").is_some() {
+        return None;
+    }
+    let rustc =
+        Path::new(env!("CARGO")).with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    rustc.is_file().then_some(rustc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4413,7 +4439,11 @@ mod tests {
             // Another package's binary is not refreshed by `cargo test`.
             // Let Cargo check freshness, then use its artifact path so custom
             // target directories and profiles do not require path guesses.
-            let output = Command::new(env!("CARGO"))
+            let mut build = Command::new(env!("CARGO"));
+            if let Some(rustc) = nested_build_rustc() {
+                build.env("RUSTC", rustc);
+            }
+            let output = build
                 .args([
                     "build",
                     "-p",

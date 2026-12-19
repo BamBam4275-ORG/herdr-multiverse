@@ -16,6 +16,7 @@ from unittest.mock import patch
 import process_inspection
 import run_all
 from fake_herdr import argv_matches
+import run_scenario as run_scenario_module
 from run_scenario import run_scenario
 
 
@@ -48,6 +49,11 @@ class ReplayTests(unittest.TestCase):
         minimal one-step scenario each test customizes."""
         self.temp = tempfile.TemporaryDirectory(prefix="conformance-test-")
         self.addCleanup(self.temp.cleanup)
+        # Authority runs export MV_REQUIRE_CAPABILITIES; tests set it themselves.
+        environ = patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop(process_inspection.REQUIRE_ENV, None)
         self.root = Path(self.temp.name)
         self.binary = self.root / "test cli"
         self.scenario = {
@@ -249,6 +255,77 @@ class ReplayTests(unittest.TestCase):
         self.assertNotIn('SKIP (process inspection unavailable)', text)
         self.assertIn('rust: 1/1 passed', text)
         self.assertNotIn('skipped', text)
+
+    def run_all_needing_ps(self, *, available, require):
+        """`run_all.main` over one `needs-ps` scenario with the probe forced
+        to `available` and MV_REQUIRE_CAPABILITIES set to `require`."""
+        self.scenario['id'] = 'needs-ps'
+        self.scenario['requires'] = ['process-inspection']
+        (self.root / 'needs-ps.json').write_text(json.dumps(self.scenario))
+        output = io.StringIO()
+        with process_inspection.override(available), \
+             patch.dict(os.environ, {process_inspection.REQUIRE_ENV: require}), \
+             patch.object(run_all, 'SCENARIOS_DIR', self.root), \
+             patch.object(run_all, 'build_rust_binary', return_value=str(self.binary)), \
+             contextlib.redirect_stdout(output):
+            status = run_all.main([])
+        return status, output.getvalue()
+
+    def test_required_capability_turns_skip_into_fail(self):
+        self.cli("raise SystemExit('should not run')\n")
+        for require in ['process-inspection', 'all', 'non-utf8-names, process-inspection']:
+            with self.subTest(require=require):
+                status, text = self.run_all_needing_ps(available=False, require=require)
+                self.assertEqual(status, 1)
+                self.assertIn('needs-ps [rust]: FAIL', text)
+                self.assertIn(
+                    'process inspection unavailable: MV_REQUIRE_CAPABILITIES '
+                    'requires `process-inspection` on this host', text)
+                self.assertNotIn('SKIP', text)
+                self.assertIn('rust: 0/1 passed', text)
+                self.assertNotIn('skipped', text)
+
+    def test_requiring_another_capability_keeps_the_skip(self):
+        self.cli("raise SystemExit('should not run')\n")
+        for require in ['', 'non-utf8-names']:
+            with self.subTest(require=require):
+                status, text = self.run_all_needing_ps(available=False, require=require)
+                self.assertEqual(status, 0)
+                self.assertIn('needs-ps [rust]: SKIP (process inspection unavailable)', text)
+                self.assertIn('rust: 0/1 passed, 1 skipped', text)
+
+    def test_required_and_available_runs_normally(self):
+        self.cli("print('recorded')\n")
+        status, text = self.run_all_needing_ps(available=True, require='all')
+        self.assertEqual(status, 0)
+        self.assertIn('needs-ps [rust]: PASS', text)
+        self.assertIn('rust: 1/1 passed', text)
+
+    def test_unknown_required_capability_is_a_setup_error(self):
+        self.cli("print('recorded')\n")
+        status, text = self.run_all_needing_ps(available=True, require='process-inspecton')
+        self.assertEqual(status, 2)
+        self.assertIn('MV_REQUIRE_CAPABILITIES: unknown capability `process-inspecton`', text)
+        self.assertNotIn('needs-ps [rust]', text)
+
+    def test_run_scenario_exits_one_when_a_required_capability_is_missing(self):
+        self.cli("raise SystemExit('should not run')\n")
+        self.scenario['requires'] = ['process-inspection']
+        path = self.root / 'needs-ps.json'
+        path.write_text(json.dumps(self.scenario))
+        argv = [str(path), '--rust-bin', str(self.binary)]
+        for require, expected_status, expected_line in [
+            (None, 0, 'regression [rust]: SKIP (process inspection unavailable)'),
+            ('process-inspection', 1, 'regression [rust]: FAIL'),
+        ]:
+            with self.subTest(require=require):
+                if require is not None:
+                    os.environ[process_inspection.REQUIRE_ENV] = require
+                output = io.StringIO()
+                with process_inspection.override(False), contextlib.redirect_stdout(output):
+                    status = run_scenario_module.main(argv)
+                self.assertEqual(status, expected_status)
+                self.assertIn(expected_line, output.getvalue())
 
     def test_summary_without_skips_stays_impl_passed_over_total(self):
         self.assertEqual(run_all.format_impl_summary('rust', 188, 0, 0), 'rust: 188/188 passed')

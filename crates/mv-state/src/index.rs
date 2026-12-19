@@ -3,6 +3,7 @@
 //! `records()` always scans the log bytes; the sidecar is still written
 //! for writers and for [`read_index`] / Python-format compatibility.
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -14,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use mv_core::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 
-use crate::log::{looks_versioned, split_fields, DamagedRecord, LogRecord};
+use crate::log::{DamagedRecord, LogRecord, VERSIONED_EVENTS};
 
 const TASK_EVENTS: &[&str] = &[
     "dispatch",
@@ -189,11 +190,31 @@ thread_local! {
     static BETWEEN_STAT_AND_READ: RefCell<Option<StatReadHook>> =
         const { RefCell::new(None) };
     static SIDECAR_ACCESSES: Cell<usize> = const { Cell::new(0) };
+    // Whole-log reads by `Snapshot::read`, and bytes read by `append`'s
+    // bounded fast path, so tests can tell which path an append took.
+    static FULL_LOG_READS: Cell<usize> = const { Cell::new(0) };
+    static BOUNDED_READ_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn note_sidecar_access() {
     SIDECAR_ACCESSES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_log_reads() {
+    FULL_LOG_READS.with(|count| count.set(0));
+    BOUNDED_READ_BYTES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn full_log_reads() -> usize {
+    FULL_LOG_READS.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn bounded_read_bytes() -> usize {
+    BOUNDED_READ_BYTES.with(|count| count.get())
 }
 
 #[cfg(test)]
@@ -312,6 +333,8 @@ struct Snapshot {
 
 impl Snapshot {
     fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        FULL_LOG_READS.with(|count| count.set(count.get() + 1));
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
         let mut bytes = Vec::new();
@@ -345,6 +368,104 @@ impl Snapshot {
             high_water_seq,
         }
     }
+}
+
+/// The part of the log `append`'s fast path reads instead of all of it:
+/// the fingerprint's head sample, plus every byte from the old boundary's
+/// tail sample to EOF. That window covers the tail sample, the byte before
+/// the boundary, and the newly appended bytes, so the old fingerprint can
+/// be checked and the new one written without reading the trusted middle.
+struct BoundedView {
+    dev: u64,
+    ino: u64,
+    /// `bytes[..4096]`, read only when `start > 0`; otherwise the window
+    /// already begins at offset 0 and holds the head itself.
+    head: Vec<u8>,
+    /// Offset in the log of `window[0]`.
+    start: usize,
+    /// `bytes[start..]`, read to EOF as the file stands at read time.
+    window: Vec<u8>,
+}
+
+impl BoundedView {
+    /// Read the view for an old `boundary` from `file`, already opened and
+    /// `fstat`ed as `meta`. A file that has shrunk below `boundary` yields a
+    /// short window rather than an error; `extends` rejects it.
+    fn read(file: &mut File, meta: &fs::Metadata, boundary: usize) -> io::Result<Self> {
+        let start = boundary.saturating_sub(4096);
+        let head = if start == 0 {
+            Vec::new()
+        } else {
+            read_from(file, 0, Some(4096))?
+        };
+        let window = read_from(file, start as u64, None)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            head,
+            start,
+            window,
+        })
+    }
+
+    /// Log length as of the window read.
+    fn len(&self) -> usize {
+        self.start + self.window.len()
+    }
+
+    /// The same check `append` made against a full snapshot: the old
+    /// boundary still lies inside the file, ends a line, and the old
+    /// fingerprint still matches the log up to it.
+    fn extends(&self, boundary: usize, index: IndexStat, old: &Fingerprint) -> bool {
+        boundary <= self.len()
+            && (self.start == 0 || self.head.len() == 4096)
+            && (boundary == 0 || self.window[boundary - 1 - self.start] == b'\n')
+            && *old == self.fingerprint(boundary, index, old.count, old.high_water_seq)
+    }
+
+    /// `Snapshot::fingerprint` over the same log, for a `boundary` between
+    /// the old boundary `read` was given and `len`.
+    fn fingerprint(
+        &self,
+        boundary: usize,
+        index: IndexStat,
+        count: u64,
+        high_water_seq: u64,
+    ) -> Fingerprint {
+        let head = if self.start == 0 {
+            &self.window[..boundary.min(4096)]
+        } else {
+            &self.head[..]
+        };
+        let tail = &self.window[boundary.saturating_sub(4096) - self.start..boundary - self.start];
+        let mut sampled = head.to_vec();
+        sampled.extend_from_slice(tail);
+        Fingerprint {
+            dev: self.dev,
+            ino: self.ino,
+            hash: sha1_hex(&sampled),
+            boundary: boundary as u64,
+            index_len: index.len,
+            index_mtime_secs: index.mtime_secs,
+            index_mtime_nanos: index.mtime_nanos,
+            count,
+            high_water_seq,
+        }
+    }
+}
+
+/// Read from `offset` to EOF, or at most `limit` bytes. A file shorter
+/// than asked for is a short read, not an error.
+fn read_from(file: &mut File, offset: u64, limit: Option<u64>) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    match limit {
+        Some(limit) => Read::by_ref(file).take(limit).read_to_end(&mut bytes)?,
+        None => file.read_to_end(&mut bytes)?,
+    };
+    #[cfg(test)]
+    BOUNDED_READ_BYTES.with(|count| count.set(count.get() + bytes.len()));
+    Ok(bytes)
 }
 
 /// Identity of the on-disk sidecar index file right now: its size and
@@ -384,28 +505,78 @@ pub fn fingerprint_path(log_path: &Path) -> PathBuf {
     name.into()
 }
 
+/// The only fields an [`IndexEntry`] reads, borrowed from one decoded line.
+/// Same rules as `log::split_fields` — the `when` column is skipped, a part
+/// without `=` is ignored, a key ends at its first `=`, and the last of a
+/// duplicated key wins — plus `log::looks_versioned`, but without building
+/// an owned map of every field on every line. Rebuild runs this once per
+/// log line, so that map was its dominant per-line cost.
+#[derive(Default)]
+struct IndexedFields<'a> {
+    event: Option<&'a str>,
+    task: Option<&'a str>,
+    item: Option<&'a str>,
+    seq: Option<&'a str>,
+    has_v: bool,
+    has_crc32: bool,
+}
+
+impl<'a> IndexedFields<'a> {
+    fn parse(line: &'a str) -> Self {
+        let mut fields = Self::default();
+        for (key, value) in line
+            .split('\t')
+            .skip(1)
+            .filter_map(|part| part.split_once('='))
+        {
+            match key {
+                "event" => fields.event = Some(value),
+                "task" => fields.task = Some(value),
+                "item" => fields.item = Some(value),
+                "seq" => fields.seq = Some(value),
+                "v" => fields.has_v = true,
+                "crc32" => fields.has_crc32 = true,
+                _ => {}
+            }
+        }
+        fields
+    }
+
+    /// `log::looks_versioned` over the same line.
+    fn versioned(&self) -> bool {
+        self.has_v
+            || self.seq.is_some()
+            || self.has_crc32
+            || self
+                .event
+                .is_some_and(|event| VERSIONED_EVENTS.contains(&event))
+    }
+}
+
 fn metadata(bytes: &[u8], ordinal: u64, offset: u64, previous: u64) -> IndexEntry {
-    // Lossy conversion only to extract fields; `invalid_utf8` below is
-    // computed from the original bytes, so damage is still reported
-    // truthfully even though field parsing tolerates it.
-    let text = String::from_utf8_lossy(bytes);
+    // Validate once: a valid line is borrowed as-is, and only a damaged one
+    // pays for the lossy copy. Lossy text is used only to extract fields;
+    // `invalid_utf8` reports the original bytes, so damage is still
+    // reported truthfully even though field parsing tolerates it.
+    let (text, invalid_utf8) = match std::str::from_utf8(bytes) {
+        Ok(text) => (Cow::Borrowed(text), false),
+        Err(_) => (String::from_utf8_lossy(bytes), true),
+    };
     let line = text.strip_suffix('\n').unwrap_or(&text);
-    let (_, fields) = split_fields(line);
-    let seq = fields
-        .get("seq")
-        .and_then(|value| value.parse::<u64>().ok());
+    let fields = IndexedFields::parse(line);
+    let seq = fields.seq.and_then(|value| value.parse::<u64>().ok());
     IndexEntry {
         v: 1,
         ordinal,
         offset,
         length: bytes.len() as u64,
         high_water_seq: previous.max(seq.unwrap_or(0)),
-        event: fields.get("event").cloned().unwrap_or_default(),
-        task: fields.get("task").cloned().unwrap_or_default(),
-        item: fields.get("item").cloned().unwrap_or_default(),
+        event: fields.event.unwrap_or_default().to_owned(),
+        task: fields.task.unwrap_or_default().to_owned(),
+        item: fields.item.unwrap_or_default().to_owned(),
         seq,
-        versioned: looks_versioned(&fields),
-        invalid_utf8: std::str::from_utf8(bytes).is_err(),
+        versioned: fields.versioned(),
+        invalid_utf8,
     }
 }
 
@@ -548,16 +719,25 @@ pub fn read_index(log_path: &Path) -> io::Result<Option<Vec<IndexEntry>>> {
     }
 }
 
+/// Serialize `value` as one compact JSON line onto the end of `out`. Same
+/// bytes as `serde_json::to_vec` plus a newline, without a temporary
+/// buffer per value.
+fn write_json_line(out: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
+    out.push(b'\n');
+    Ok(())
+}
+
 fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    bytes.push(b'\n');
+    let mut bytes = Vec::new();
+    write_json_line(&mut bytes, value)?;
     Ok(bytes)
 }
 
 fn write_index(log_path: &Path, snapshot: &Snapshot, entries: &[IndexEntry]) -> io::Result<()> {
     let mut bytes = Vec::new();
     for entry in entries {
-        bytes.extend(json_bytes(entry)?);
+        write_json_line(&mut bytes, entry)?;
     }
     // Write the index before the fingerprint: a crash between the two
     // writes leaves a fingerprint that no longer matches the new index, so
@@ -613,8 +793,17 @@ pub(crate) fn invalidate_if_past_eof(log_path: &Path) -> io::Result<()> {
 
 /// Update after a durable append, under the same project lock. A missing index,
 /// wrong boundary, rotation, truncation, or changed metadata rebuilds the cache.
+///
+/// The fast path never reads the whole log: it reads the fingerprint's
+/// head sample and the bytes from the old tail sample to EOF (see
+/// `BoundedView`). Only the rebuild fallback reads every byte.
 pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
-    let snapshot = Snapshot::read(log_path)?;
+    let mut file = File::open(log_path)?;
+    let meta = file.metadata()?;
+    #[cfg(test)]
+    if let Some(hook) = BETWEEN_STAT_AND_READ.with(|slot| slot.borrow_mut().take()) {
+        hook(log_path);
+    }
     let old_fingerprint = fs::read(fingerprint_path(log_path))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Fingerprint>(&bytes).ok());
@@ -630,31 +819,29 @@ pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
     // required instead of a cheap append. Trusting identity for the
     // unchanged prefix instead of re-decoding and re-scanning the index and
     // the log keeps the check — and the index file read itself — bounded by
-    // the new bytes rather than the whole file.
+    // the new bytes rather than the whole file. Every check runs on the
+    // bytes actually read, never on the `fstat` length, so a log that grew
+    // between the stat and the read is indexed up to what was read, just
+    // as a full read would have.
     let boundary = usize::try_from(append_offset).ok();
-    let valid = boundary
-        .zip(index_stat)
-        .zip(old_fingerprint.as_ref())
-        .is_some_and(|((boundary, index_stat), old_fingerprint)| {
-            boundary <= snapshot.bytes.len()
-                && (boundary == 0 || snapshot.bytes[boundary - 1] == b'\n')
-                && *old_fingerprint
-                    == snapshot.fingerprint(
-                        boundary,
-                        index_stat,
-                        old_fingerprint.count,
-                        old_fingerprint.high_water_seq,
-                    )
-        });
-    if !valid {
+    let view = match boundary.zip(index_stat).zip(old_fingerprint.as_ref()) {
+        Some(((boundary, index_stat), old_fingerprint)) => {
+            let view = BoundedView::read(&mut file, &meta, boundary)?;
+            view.extends(boundary, index_stat, old_fingerprint)
+                .then_some(view)
+        }
+        None => None,
+    };
+    let Some(view) = view else {
+        let snapshot = Snapshot::read(log_path)?;
         let entries = scan(&snapshot.bytes);
         return write_index(log_path, &snapshot, &entries);
-    }
+    };
     let boundary = boundary.expect("validated above");
     let old_fingerprint = old_fingerprint.expect("validated above");
     let new_entries = scan_from(
-        &snapshot.bytes,
-        boundary,
+        &view.window,
+        boundary - view.start,
         old_fingerprint.count,
         boundary as u64,
         old_fingerprint.high_water_seq,
@@ -662,10 +849,12 @@ pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
     // Fast path: append only the new entries to the index file (opened for
     // append, not rewritten, and never read back), sync durably, then
     // update the fingerprint to cover the whole file.
-    let mut file = crate::log::private_file(&index_path(log_path), true)?;
+    let mut bytes = Vec::new();
     for entry in &new_entries {
-        file.write_all(&json_bytes(entry)?)?;
+        write_json_line(&mut bytes, entry)?;
     }
+    let mut file = crate::log::private_file(&index_path(log_path), true)?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
     let index_stat = IndexStat::read(log_path)?;
     let count = old_fingerprint.count + new_entries.len() as u64;
@@ -674,12 +863,7 @@ pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
         .map_or(old_fingerprint.high_water_seq, |entry| entry.high_water_seq);
     write_atomic(
         &fingerprint_path(log_path),
-        &json_bytes(&snapshot.fingerprint(
-            snapshot.bytes.len(),
-            index_stat,
-            count,
-            high_water_seq,
-        ))?,
+        &json_bytes(&view.fingerprint(view.len(), index_stat, count, high_water_seq))?,
     )
 }
 
@@ -738,7 +922,7 @@ fn sha1_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::log::{
-        encode_versioned,
+        encode_versioned, looks_versioned, split_fields,
         tests::{TempProject, WHEN},
     };
     use std::fs::OpenOptions;
@@ -1093,9 +1277,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn records_matches_log_snapshot_on_scenario_damaged_and_invalid_utf8_logs() {
-        let project = TempProject::new();
+    /// Every `routing.log` body embedded in the conformance scenarios.
+    fn scenario_logs() -> Vec<Vec<u8>> {
         let mut logs: Vec<Vec<u8>> = Vec::new();
         let scenarios = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/scenarios");
         for entry in fs::read_dir(&scenarios).unwrap() {
@@ -1111,6 +1294,13 @@ mod tests {
             !logs.is_empty(),
             "expected routing.log fixtures under conformance/scenarios"
         );
+        logs
+    }
+
+    #[test]
+    fn records_matches_log_snapshot_on_scenario_damaged_and_invalid_utf8_logs() {
+        let project = TempProject::new();
+        let mut logs = scenario_logs();
 
         let damaged = encode_versioned(WHEN, 7, "message", &[("body", "\"hello\"")])
             .unwrap()
@@ -1207,5 +1397,543 @@ mod tests {
             sidecar_accesses() > 0,
             "read_index must keep opening the sidecar"
         );
+    }
+
+    /// The index `rebuild` writes for [`mixed_fixture_log`]. Computed
+    /// independently of this crate, from the field rules `metadata` had
+    /// before card 20261219-b-997c5c, so it pins the format rather than
+    /// whatever the current code happens to emit.
+    const MIXED_INDEX_GOLDEN: &[u8] = include_bytes!("../tests/fixtures/index/mixed.index.jsonl");
+
+    /// Normal legacy and versioned lines, unknown and duplicated fields,
+    /// unicode, invalid UTF-8, CRLF, text that needs JSON escaping, odd
+    /// `seq` values, an empty line, a damaged CRC and a torn tail. Kept in
+    /// code rather than as a checked-in log so no editor can repair the
+    /// torn tail, the CRLF or the invalid bytes.
+    fn mixed_fixture_log() -> Vec<u8> {
+        let message = encode_versioned(
+            WHEN,
+            5,
+            "message",
+            &[
+                ("id", "fixture-1"),
+                ("from", "source"),
+                ("to", "scale"),
+                ("body", "\"café ü 日本\""),
+            ],
+        )
+        .unwrap();
+        let update = encode_versioned(
+            WHEN,
+            3,
+            "update",
+            &[
+                ("task", "20261102-builder-aaaaaa"),
+                ("zeta", "1"),
+                ("x-unknown", "ü=β"),
+            ],
+        )
+        .unwrap();
+        let backlog = encode_versioned(
+            WHEN,
+            9,
+            "backlog",
+            &[("item", "カード-ü"), ("role", "Builder")],
+        )
+        .unwrap();
+        let damaged = encode_versioned(WHEN, 30, "message", &[("body", "\"history\"")])
+            .unwrap()
+            .replace("history", "damaged");
+        let lines: Vec<Vec<u8>> = vec![
+            format!("{WHEN}\tevent=dispatch\ttask=20261102-builder-aaaaaa\trole=builder\taccount=synthetic\n").into_bytes(),
+            format!("{message}\n").into_bytes(),
+            format!("{update}\n").into_bytes(),
+            format!("{backlog}\n").into_bytes(),
+            format!("{WHEN}\tevent=annotation\titem=20261102-b-aaaaaa\tnote=\"é\"\n").into_bytes(),
+            // Duplicates (last wins), a bare part, an empty part, an empty key.
+            format!("{WHEN}\tevent=dispatch\ttask=first\torphan\t\t=nokey\tevent=update\ttask=second\n").into_bytes(),
+            // The `when` column is never a field, even when it holds `=`.
+            b"when=seq=77\tevent=started\ttask=20261102-scout-bbbbbb\n".to_vec(),
+            b"legacy\tevent=dispatch\ttask=\xff\xfe-bad\tev\xffent=ghost\n".to_vec(),
+            b"legacy\tv=1\tseq=1\xff\tevent=message\n".to_vec(),
+            format!("{WHEN}\tevent=result\ttask=crlf-task\r\n").into_bytes(),
+            format!("{WHEN}\tevent=backlog\titem=\"quoted\"\\path\u{1b}\ttask=tab-free\n").into_bytes(),
+            format!("{WHEN}\tseq=+12\tevent=close\n").into_bytes(),
+            format!("{WHEN}\tseq=18446744073709551616\tevent=message\n").into_bytes(),
+            format!("{WHEN}\tseq=\tevent=update\n").into_bytes(),
+            b"\n".to_vec(),
+            format!("{WHEN}\tevent=pane\ttask=t\tcrc32=deadbeef\n").into_bytes(),
+            format!("{WHEN}\tv=2\tevent=limit\n").into_bytes(),
+            format!("{WHEN}\tseq=0018\tevent=stale-pane\ttask=20261102-builder-aaaaaa\n").into_bytes(),
+            format!("{damaged}\n").into_bytes(),
+            format!("{WHEN}\tv=1\tseq=40\tevent=message\tbody=\"torn").into_bytes(),
+        ];
+        let bytes = lines.concat();
+        assert_eq!(bytes.len(), 1344, "fixture drifted from its golden index");
+        bytes
+    }
+
+    /// `metadata` as it was before card 20261219-b-997c5c: an owned map of
+    /// every field on every line, and a second UTF-8 validation. Kept only
+    /// as the reference the borrowed field pass must agree with.
+    fn map_metadata(bytes: &[u8], ordinal: u64, offset: u64, previous: u64) -> IndexEntry {
+        let text = String::from_utf8_lossy(bytes);
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let (_, fields) = split_fields(line);
+        let seq = fields
+            .get("seq")
+            .and_then(|value| value.parse::<u64>().ok());
+        IndexEntry {
+            v: 1,
+            ordinal,
+            offset,
+            length: bytes.len() as u64,
+            high_water_seq: previous.max(seq.unwrap_or(0)),
+            event: fields.get("event").cloned().unwrap_or_default(),
+            task: fields.get("task").cloned().unwrap_or_default(),
+            item: fields.get("item").cloned().unwrap_or_default(),
+            seq,
+            versioned: looks_versioned(&fields),
+            invalid_utf8: std::str::from_utf8(bytes).is_err(),
+        }
+    }
+
+    #[test]
+    fn rebuild_writes_the_golden_index_for_a_mixed_log() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let bytes = mixed_fixture_log();
+        fs::write(log.path(), &bytes).unwrap();
+        let entries = rebuild(log.path()).unwrap();
+        let written = fs::read(index_path(log.path())).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(MIXED_INDEX_GOLDEN)
+        );
+        assert_eq!(written, MIXED_INDEX_GOLDEN);
+        assert_eq!(decode(MIXED_INDEX_GOLDEN), Some(entries.clone()));
+        assert_eq!(read_index(log.path()).unwrap(), Some(entries.clone()));
+        let all = records(log.path(), Selector::All).unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|record| record.entry.clone())
+                .collect::<Vec<_>>(),
+            entries
+        );
+        assert_eq!(
+            all.last().unwrap().bytes,
+            format!("{WHEN}\tv=1\tseq=40\tevent=message\tbody=\"torn").into_bytes()
+        );
+    }
+
+    #[test]
+    fn incremental_append_over_the_mixed_log_writes_the_golden_index() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let bytes = mixed_fixture_log();
+        // A complete-line prefix ending after the CRLF line (ordinal 9).
+        let boundary = 790;
+        assert_eq!(&bytes[boundary - 2..boundary], b"\r\n");
+        fs::write(log.path(), &bytes[..boundary]).unwrap();
+        rebuild(log.path()).unwrap();
+        let index_inode = fs::metadata(index_path(log.path())).unwrap().ino();
+        let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
+        file.write_all(&bytes[boundary..]).unwrap();
+        drop(file);
+        assert_eq!(append_via(log.path(), boundary as u64), AppendPath::Bounded);
+        assert_eq!(
+            fs::metadata(index_path(log.path())).unwrap().ino(),
+            index_inode,
+            "the fast path appends to the index in place instead of rebuilding it"
+        );
+        assert_eq!(
+            fs::read(index_path(log.path())).unwrap(),
+            MIXED_INDEX_GOLDEN
+        );
+    }
+
+    #[test]
+    fn field_pass_matches_the_owned_map_reference_line_by_line() {
+        let edge_lines: [&[u8]; 22] = [
+            b"",
+            b"\t",
+            b"=",
+            b"\t=",
+            b"a\tevent",
+            b"a\tevent=",
+            b"a\tEVENT=update",
+            b"a\tevent=update\tevent=dispatch",
+            b"a\tevent=dispatch\tevent=update",
+            b"a\tevent=message\r",
+            b"a\tseq=-1",
+            b"a\tseq= 1",
+            b"a\tseq=1_000",
+            b"a\tseq=5\tseq=x",
+            b"a\tseq=x\tseq=5\n",
+            b"a\tv\tcrc32",
+            b"a\tv=\tcrc32=",
+            b"\xff\tevent=update",
+            b"a\tevent=upd\xffate\n",
+            b"a\tte\xffsk=x\ttask=y\xfe\n",
+            b"a\titem=\xe2\x82\n",
+            b"a\ttask=one\ttask=two\titem=x\titem=\n",
+        ];
+        let mut logs = scenario_logs();
+        logs.push(mixed_fixture_log());
+        logs.push(edge_lines.join(&b"\n"[..]));
+        logs.extend(edge_lines.iter().map(|line| line.to_vec()));
+        for bytes in &logs {
+            for (ordinal, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+                for previous in [0, 10, u64::MAX] {
+                    assert_eq!(
+                        metadata(line, ordinal as u64, 7, previous),
+                        map_metadata(line, ordinal as u64, 7, previous),
+                        "{:?}",
+                        String::from_utf8_lossy(line)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Which path an `append` call took: the bounded fast path never calls
+    /// `Snapshot::read`, and every fallback calls it exactly once.
+    #[derive(Debug, PartialEq, Eq)]
+    enum AppendPath {
+        Bounded,
+        Rebuilt,
+    }
+
+    fn append_via(log_path: &Path, append_offset: u64) -> AppendPath {
+        reset_log_reads();
+        append(log_path, append_offset).unwrap();
+        match full_log_reads() {
+            0 => AppendPath::Bounded,
+            1 => AppendPath::Rebuilt,
+            reads => panic!("append read the whole log {reads} times"),
+        }
+    }
+
+    fn read_fingerprint(log_path: &Path) -> Fingerprint {
+        serde_json::from_slice(&fs::read(fingerprint_path(log_path)).unwrap()).unwrap()
+    }
+
+    /// What `append` left on disk must be what a from-scratch `rebuild`
+    /// writes for the same log: the same index bytes, and the same
+    /// fingerprint apart from the index file's mtime, which the rebuild's
+    /// rewrite moves. `read_index` must also trust the sidecar as `append`
+    /// left it, so that fingerprint really describes the log.
+    fn assert_matches_rebuild(log_path: &Path, case: &str) {
+        let index = fs::read(index_path(log_path)).unwrap();
+        let fingerprint = read_fingerprint(log_path);
+        assert_eq!(
+            read_index(log_path).unwrap(),
+            Some(scan(&fs::read(log_path).unwrap())),
+            "{case}: append left a sidecar that does not describe the log"
+        );
+        rebuild(log_path).unwrap();
+        assert_eq!(index, fs::read(index_path(log_path)).unwrap(), "{case}");
+        let rebuilt = read_fingerprint(log_path);
+        assert_eq!(
+            (
+                fingerprint.dev,
+                fingerprint.ino,
+                &fingerprint.hash,
+                fingerprint.boundary,
+                fingerprint.index_len,
+                fingerprint.count,
+                fingerprint.high_water_seq,
+            ),
+            (
+                rebuilt.dev,
+                rebuilt.ino,
+                &rebuilt.hash,
+                rebuilt.boundary,
+                rebuilt.index_len,
+                rebuilt.count,
+                rebuilt.high_water_seq,
+            ),
+            "{case}"
+        );
+    }
+
+    /// `count` legacy lines numbered from `first`, each exactly 64 bytes,
+    /// so 64 of them fill one 4 KiB fingerprint sample. Each carries an
+    /// out-of-order `seq` so the high-water mark has to thread correctly.
+    fn fixed_lines(first: usize, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for i in first..first + count {
+            let mut line = format!(
+                "legacy\tevent=update\tseq={}\ttask=t{i}\tpad=",
+                (i * 37) % 101
+            );
+            line.push_str(&"x".repeat(63 - line.len()));
+            line.push('\n');
+            assert_eq!(line.len(), 64);
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        bytes
+    }
+
+    fn append_bytes(log_path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new().append(true).open(log_path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    /// Write `old`, index it, then append `new` behind the index's back,
+    /// leaving the sidecar exactly as `append` would find it after a write.
+    fn indexed_then_grown(log_path: &Path, old: &[u8], new: &[u8]) {
+        fs::write(log_path, old).unwrap();
+        rebuild(log_path).unwrap();
+        append_bytes(log_path, new);
+    }
+
+    #[test]
+    fn bounded_append_matches_rebuild_across_the_sample_edges() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        // Old boundaries below, at and above one and two 4 KiB samples, and
+        // new tails shorter than, equal to and longer than one sample.
+        for prefix in [0, 1, 63, 64, 65, 127, 128, 129, 300] {
+            for suffix in [1, 63, 64, 65, 200] {
+                let case = format!("{prefix} lines + {suffix}");
+                let old = fixed_lines(0, prefix);
+                let new = fixed_lines(prefix, suffix);
+                indexed_then_grown(log.path(), &old, &new);
+                assert_eq!(
+                    append_via(log.path(), old.len() as u64),
+                    AppendPath::Bounded,
+                    "{case}"
+                );
+                assert!(
+                    bounded_read_bytes() <= 2 * 4096 + new.len(),
+                    "{case}: read {} bytes",
+                    bounded_read_bytes()
+                );
+                assert_matches_rebuild(log.path(), &case);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_append_from_every_line_end_of_the_mixed_log_writes_the_golden_index() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let bytes = mixed_fixture_log();
+        let line_ends = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(at, _)| at + 1);
+        for boundary in std::iter::once(0).chain(line_ends) {
+            indexed_then_grown(log.path(), &bytes[..boundary], &bytes[boundary..]);
+            assert_eq!(
+                append_via(log.path(), boundary as u64),
+                AppendPath::Bounded,
+                "boundary {boundary}"
+            );
+            assert_eq!(
+                fs::read(index_path(log.path())).unwrap(),
+                MIXED_INDEX_GOLDEN,
+                "boundary {boundary}"
+            );
+            assert_matches_rebuild(log.path(), &format!("boundary {boundary}"));
+        }
+    }
+
+    #[test]
+    fn bounded_append_rebuilds_a_truncated_log() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let old = fixed_lines(0, 200);
+
+        // Shrunk below the old boundary.
+        fs::write(log.path(), &old).unwrap();
+        rebuild(log.path()).unwrap();
+        fs::write(log.path(), &old[..150 * 64]).unwrap();
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "shrunk");
+
+        // Shrunk, then regrown past the old boundary with other lines: the
+        // boundary still ends a line, but the bytes before it changed.
+        fs::write(log.path(), &old).unwrap();
+        rebuild(log.path()).unwrap();
+        let mut regrown = old[..150 * 64].to_vec();
+        regrown.extend_from_slice(&fixed_lines(1000, 60));
+        fs::write(log.path(), &regrown).unwrap();
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "regrown");
+    }
+
+    #[test]
+    fn bounded_append_rebuilds_a_replaced_log() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let old = fixed_lines(0, 200);
+        let new = fixed_lines(200, 3);
+
+        // Same size and inode, different head: only the separate head read
+        // can see this, since the tail sample is unchanged.
+        fs::write(log.path(), &old).unwrap();
+        rebuild(log.path()).unwrap();
+        let mut replaced = old.clone();
+        replaced[..64].copy_from_slice(&fixed_lines(500, 1));
+        fs::write(log.path(), &replaced).unwrap();
+        append_bytes(log.path(), &new);
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "same inode, new head");
+
+        // Same bytes, new inode.
+        fs::write(log.path(), &old).unwrap();
+        rebuild(log.path()).unwrap();
+        let replacement = project.0.join("replacement");
+        fs::write(&replacement, [old.as_slice(), new.as_slice()].concat()).unwrap();
+        fs::rename(&replacement, log.path()).unwrap();
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "renamed over");
+    }
+
+    #[test]
+    fn bounded_append_handles_torn_tails() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let old = fixed_lines(0, 200);
+
+        // New bytes end mid-line: still an extension, indexed as-is.
+        let mut torn = fixed_lines(200, 2);
+        torn.extend_from_slice(b"legacy\tevent=update\tseq=500\ttask=torn");
+        indexed_then_grown(log.path(), &old, &torn);
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Bounded
+        );
+        assert_matches_rebuild(log.path(), "torn new tail");
+
+        // The indexed prefix itself ended mid-line, so the old boundary is
+        // not a line end and the bytes after it continue that line.
+        let mut torn_old = old.clone();
+        torn_old.extend_from_slice(b"legacy\tevent=update\ttask=torn");
+        indexed_then_grown(log.path(), &torn_old, &fixed_lines(200, 2));
+        assert_eq!(
+            append_via(log.path(), torn_old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "torn old boundary");
+
+        // Torn back inside the last indexed line.
+        indexed_then_grown(log.path(), &old, &[]);
+        fs::write(log.path(), &old[..old.len() - 3]).unwrap();
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "torn below boundary");
+    }
+
+    #[test]
+    fn bounded_append_reads_what_is_there_after_a_change_between_stat_and_read() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let old = fixed_lines(0, 200);
+        let new = fixed_lines(200, 3);
+
+        // Grown after the stat: indexed up to what was read, as a full
+        // read would have been.
+        indexed_then_grown(log.path(), &old, &new);
+        let late = fixed_lines(203, 2);
+        let written = late.clone();
+        set_between_stat_and_read(move |path| append_bytes(path, &written));
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Bounded
+        );
+        assert_eq!(
+            read_fingerprint(log.path()).boundary,
+            (old.len() + new.len() + late.len()) as u64
+        );
+        assert_matches_rebuild(log.path(), "grown after stat");
+
+        // Truncated below the old boundary after the stat.
+        indexed_then_grown(log.path(), &old, &new);
+        set_between_stat_and_read(|path| {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(100 * 64)
+                .unwrap();
+        });
+        assert_eq!(
+            append_via(log.path(), old.len() as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "truncated after stat");
+    }
+
+    #[test]
+    fn bounded_append_rebuilds_from_a_corrupt_or_mismatched_cache() {
+        let project = TempProject::new();
+        let log = project.log();
+        let _guard = log.lock().unwrap();
+        let old = fixed_lines(0, 200);
+        let new = fixed_lines(200, 3);
+        type Damage = (&'static str, fn(&Path));
+        let damages: [Damage; 4] = [
+            ("corrupt fingerprint", |log_path: &Path| {
+                fs::write(fingerprint_path(log_path), b"corrupt").unwrap();
+            }),
+            ("missing index", |log_path: &Path| {
+                fs::remove_file(index_path(log_path)).unwrap();
+            }),
+            ("edited index", |log_path: &Path| {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(index_path(log_path))
+                    .unwrap();
+                file.write_all(b"{}\n").unwrap();
+            }),
+            ("missing fingerprint", |log_path: &Path| {
+                fs::remove_file(fingerprint_path(log_path)).unwrap();
+            }),
+        ];
+        for (case, damage) in damages {
+            indexed_then_grown(log.path(), &old, &new);
+            damage(log.path());
+            assert_eq!(
+                append_via(log.path(), old.len() as u64),
+                AppendPath::Rebuilt,
+                "{case}"
+            );
+            assert_matches_rebuild(log.path(), case);
+        }
+
+        // A reported offset other than the indexed boundary, even one on a
+        // line end inside the file.
+        indexed_then_grown(log.path(), &old, &new);
+        assert_eq!(
+            append_via(log.path(), (old.len() - 64) as u64),
+            AppendPath::Rebuilt
+        );
+        assert_matches_rebuild(log.path(), "other offset");
     }
 }

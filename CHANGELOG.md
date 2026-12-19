@@ -9,6 +9,98 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.57] - 2026-12-19
+
+### Added
+
+- CI: Linux and macOS test summaries now name tests excluded by `target_os`
+  gates, with counts and source locations. A checked source inventory and
+  parser tests require deliberate updates when platform gates change.
+- Tests: `MV_REQUIRE_CAPABILITIES` (a comma list of `process-inspection`,
+  `non-utf8-names`, or `all`) turns a capability skip in the shared Rust
+  test helpers into a panic, and a conformance `SKIP` into `FAIL`. CI sets
+  it (`all` on ubuntu and the conformance replay, `process-inspection` on
+  darwin), and the Nexus verify run should export it.
+
+### Changed
+
+- CI now runs the state history scale budgets in a dedicated release job and
+  fails if required scale coverage is disabled.
+- Release scale measurements now include history size and budget safety factor, and captured budget failures list every exceeded operation across both sizes. Budget values are unchanged.
+
+### Fixed
+
+- Tests: the mv-cli test support's nested `fake-herdr` build now sets
+  `RUSTC` to the rustc beside `env!("CARGO")`. Previously, a test binary
+  started without `RUSTUP_TOOLCHAIN` (for example, run directly) compiled
+  registry crates with the rustup default toolchain and workspace crates
+  with the pinned one. That poisoned the build-dir with E0514 for every
+  later build, so every Sandbox CLI test failed.
+- State: the routing-log sidecar index's append fast path no longer reads the
+  whole `routing.log` on every append. It reads the 4 KiB fingerprint head
+  and the bytes from the old 4 KiB tail sample to EOF, and falls back to the
+  existing full read and rebuild whenever the log is not a clean extension
+  (shrunk, replaced, a non-newline boundary, or a corrupt or mismatched
+  cache). Index bytes, fingerprints and recovery outcomes are unchanged.
+- Board watch tests prove quit completes before a blocked render is released and
+  check terminal restoration with generous hang guards to tolerate host load.
+- Tests: `heavy_suite` retries a spawn that fails with `ExecutableFileBusy`
+  (Linux ETXTBSY) after copying or writing an executable, so parallel
+  threads no longer flake when another fork inherits the copy's write fd.
+- State: `worktrees --prune` reclaims the branch of a merged lane whose only
+  outcome was its terminal status file, in the same pass that records that
+  outcome. Since the prune pass began sharing one routing-log read, the
+  lane was removed and its result recorded, but the branch was kept with
+  "no recorded outcome for <task>", unlike what `--prune --dry-run`
+  predicted. The pass now also sees an assessment outcome recorded earlier
+  in the same pass when it decides whether a later lane may be archived.
+- `worktrees --prune` real removal no longer decodes the whole routing log
+  again after every outcome it records. When the log has only grown since
+  the last read (same file, a complete last line, and unchanged 4 KiB
+  head and tail samples), only the appended bytes are read and decoded. A
+  truncation, rotation, replacement, same-size rewrite or torn tail still
+  decodes the whole log. The Herdr observer now reads through the prune
+  pass's shared memo instead of keeping a second one, so a pass decodes
+  the log once. A new scale workload, `worktree_prune_recording_removal`,
+  measures removal that has to record outcomes. Prune decisions, outputs,
+  refusal texts and on-disk records are unchanged.
+- `worktrees --prune` (dry-run included) no longer rescans the whole routing
+  log several times per lane. One prune now decodes the log's task records,
+  and the raw dispatch and pane lines it checks, once for the whole call.
+  It decodes the raw lines again only after the log changes. This makes the
+  status and archive-candidate scans linear in history size instead of
+  O(lanes × log lines). Prune decisions, outputs and refusal texts are
+  unchanged.
+- Tests: mv-engine's in-crate `fake_binary()` helpers (in `runner` and
+  `council`) now set `RUSTC` for their nested `fake-herdr` build to the
+  rustc beside `env!("CARGO")`, as the mv-cli test support does. A test
+  binary started without `RUSTUP_TOOLCHAIN` (for example, run directly)
+  previously compiled registry crates with the rustup default toolchain,
+  which poisoned the build-dir with E0514 for every later build.
+- Tests: `heavy_suite` no longer trips its hang guard under load in the
+  remote-queue FIFO test. Waiters that must stay queued now use a 30m
+  `default_wait`, so a slow spawn can't let them expire mid-observation;
+  default-wait expiry is checked on its own with a 1 s wait, and the
+  per-project cap refusal is asserted by its message, not just exit 1.
+- Release tests: the real source-build test now copies `config.example.toml`, which the
+  CLI embeds, so the macOS release-tests CI job can build from source.
+- `worktrees --prune` real removal and the orphan-branch sweep no longer
+  rescan history once per lane or orphan. Recording a removed lane's
+  outcome reads the pass's shared ledger instead of re-parsing every task
+  record per occupant. After each removal, only the removed lane's own
+  task names are re-resolved instead of re-walking every task directory.
+  The orphan sweep answers every orphan's outcome and archive-authority
+  checks from one ledger and one candidate listing. A new scale workload,
+  `worktree_prune_orphans`, measures the sweep. Prune decisions, outputs,
+  refusal texts and on-disk records are unchanged.
+- State: the routing-log index rebuild and full scans no longer build a map of
+  every field on every line, validate UTF-8 twice, or serialize each index
+  entry into its own buffer. The index bytes are unchanged and pinned by a
+  golden fixture. This gives `index_rebuild` headroom under its 2 s scale
+  budget at 500k lines.
+- Tests: Gate the lifecycle later-write test on two empty polls instead of a
+  scheduler delay, and assert that polling observes the subsequent write.
+
 ## [0.1.56] - 2026-12-19
 
 ### Added

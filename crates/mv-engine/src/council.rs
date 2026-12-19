@@ -1615,7 +1615,11 @@ mod tests {
         // Ask Cargo for a finished artifact (its lock serializes the
         // rebuild), then copy it to a private path so later workspace
         // rebuilds cannot touch the file we exec.
-        let output = Command::new(env!("CARGO"))
+        let mut build = Command::new(env!("CARGO"));
+        if let Some(rustc) = crate::runner::nested_build_rustc() {
+            build.env("RUSTC", rustc);
+        }
+        let output = build
             .args([
                 "build",
                 "-p",

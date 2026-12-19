@@ -84,6 +84,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check and summarize platform-gated tests
+        run: python3 -B scripts/ci/platform_gated_tests.py --check --platform linux --summary "$GITHUB_STEP_SUMMARY"
+      - name: Test platform-gated test parser
+        run: python3 -B scripts/ci/test_platform_gated_tests.py
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
@@ -96,14 +100,40 @@ jobs:
           set -eu
           root=$(mktemp -d "$HOME/heavy-suite.XXXXXX")
           echo "MV_HEAVY_SUITE_FIXTURE_ROOT=$root" >> "$GITHUB_ENV"
+      # Capability probes (ps, non-UTF-8 names) fail instead of skipping
+      # here. See docs/configuration.md, "Requiring test capabilities".
       - run: cargo test --workspace --all-features --locked --no-fail-fast
         env:
           MV_REQUIRE_HEAVY_SUITE_INTEGRATION: "1"
+          MV_REQUIRE_CAPABILITIES: all
       - name: Clean workspace temp artifacts
         if: always()
         run: |
           rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
           if [ -n "${MV_HEAVY_SUITE_FIXTURE_ROOT:-}" ]; then rm -rf -- "$MV_HEAVY_SUITE_FIXTURE_ROOT"; fi
+
+  release-scale-budgets:
+    name: release scale budgets
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    env:
+      RUST_TEST_THREADS: 4
+      MV_STATE_SCALE: "1"
+      MV_REQUIRE_SCALE_BUDGETS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run required scale budgets and print measurements
+        run: cargo test --release --locked -p mv-state --test scale_history release_scale_budgets -- --nocapture
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   release-build:
     name: release build
@@ -261,11 +291,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check and summarize platform-gated tests
+        run: python3 -B scripts/ci/platform_gated_tests.py --check --platform macos --summary "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test crates with macOS-only cfg
+        # macOS filesystems reject non-UTF-8 names, so only ps is required.
+        env:
+          MV_REQUIRE_CAPABILITIES: process-inspection
         run: cargo test --locked --all-features --no-fail-fast -p mv-cli -p mv-engine -p mv-state
       - name: Clean workspace temp artifacts
         if: always()

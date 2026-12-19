@@ -32,7 +32,7 @@ class RealReleaseTests(BootstrapTests):
         # Copy only build inputs, never the frozen Python reference or user data.
         for name in ("crates", "fixtures/herdr", "prompts", "templates"):
             shutil.copytree(REPO / name, self.root / name)
-        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "config.example.toml"):
             shutil.copy2(REPO / name, self.root / name)
         self.assertFalse((self.root / "target").exists())
         self.env.update({

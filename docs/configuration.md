@@ -1526,6 +1526,48 @@ MV_HEAVY_SUITE_FIXTURE_ROOT=$(mktemp -d ~/hs.XXXX) MV_REQUIRE_HEAVY_SUITE_INTEGR
   fails instead and names the reason. Without it, tests skip as before, so
   lanes on shared build hosts stay green.
 
+### Requiring test capabilities
+
+Some tests need a host capability that a sandboxed lane may lack. Two
+shared helpers probe for them, `tests/support/process_inspection.rs` and
+`tests/support/non_utf8_names.rs`. When a capability is missing, the
+affected test prints `skipping: <reason>` to stderr and Cargo still reports
+it `ok`. In the conformance harness, a scenario with `"requires":
+["process-inspection"]` prints `SKIP (process inspection unavailable)` and
+exits 0 (`conformance/process_inspection.py`).
+
+| Capability | Probe | Missing when |
+|---|---|---|
+| `process-inspection` | `ps -p <own pid>` succeeds | the sandbox denies `ps` (some lane sandboxes) |
+| `non-utf8-names` | a file named `bad-\xff` can be created | always on macOS (APFS rejects the name) |
+
+`MV_REQUIRE_CAPABILITIES` turns those skips into failures on runs whose
+results count. Its value is a comma list of the capability names above, or
+`all` for every name in the table:
+
+- When a listed capability is missing, the Rust helper panics with
+  ``<reason>: MV_REQUIRE_CAPABILITIES requires `<capability>` on this host``,
+  and the conformance scenario reports `FAIL` with the same message, making
+  `run_all.py` and `run_scenario.py` exit 1.
+- An unknown name is an error: the Rust helper panics, and `run_all.py`
+  and `run_scenario.py` exit 2 before replaying anything. A misspelled name
+  therefore cannot quietly turn the check off.
+- When the variable is unset or empty, missing capabilities still skip
+  visibly, so lanes in restricted sandboxes stay green.
+- The variable never makes a capability available, and helper unit tests
+  that inject a probe result do not read it.
+
+`all` means every listed capability, on every platform. Because macOS
+cannot have `non-utf8-names`, darwin authority runs list
+`process-inspection` only. CI sets `all` on the ubuntu `test` job and the
+conformance replay step, and `process-inspection` on the darwin job. The
+Nexus verify run on the Linux verify host must export it too:
+
+```sh
+MV_REQUIRE_CAPABILITIES=all cargo test --workspace --all-features --locked --no-fail-fast
+MV_REQUIRE_CAPABILITIES=all python3 conformance/run_all.py
+```
+
 ## `[docker]`: read-only Docker probes
 
 Read-only Docker probes (`multiverse sweep`'s host Docker scan and the
