@@ -1,4 +1,8 @@
 #!/bin/sh
+# RETIRED from release use after the 2026-12-19 direct-push cutover.
+# Retained for legacy CI and signed-gate regressions; do not use for releases.
+# Current flow and hook setup: scripts/release/README.md.
+#
 # Prepare a later public release without replacing the public Git history.
 # Usage: scripts/release/sync-public.sh PUBLIC_CLONE_DIR VERSION
 # Requires the same four Git identity variables as export-fresh.sh.

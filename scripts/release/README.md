@@ -1,16 +1,72 @@
 # Public releases
 
-Use `export-fresh.sh` only to seed the initial public repository. For later
-releases, use `sync-public.sh` with an existing public clone so its commits
-and tags remain intact. Never replace the public history or force-push.
+Releases push this repository's own `main` directly to GitHub. The one-time
+squash cutover completed on 2026-12-19. Later commits and tags must descend
+from the cutover root (`git config multiverse.cutoverRoot`).
+
+## Hook setup
+
+Install the direct-push hook with
+`sh scripts/github-direct/install.sh <repo> <root-sha> [gate]`. The root
+commit must already exist locally; use the cutover root configured by the
+operator. The optional gate is a quoted shell command configured outside
+the repository. For example, with placeholders replaced:
+
+```sh
+sh scripts/github-direct/install.sh <repo> <root-sha>
+sh scripts/github-direct/install.sh <repo> <root-sha> '<gate-command>'
+```
+
+The installer sets `multiverse.cutoverRoot` and, when supplied,
+`multiverse.prePushGate`. It installs `scripts/github-direct/pre-push` in
+the common Git hooks directory, or the configured `core.hooksPath`.
+It refuses a hooks directory containing tracked files and refuses to
+overwrite a different hook without `--force` (which saves a backup).
+See [the hook README](../github-direct/README.md) before replacing an older
+hook installation.
+
+Every later push checks ancestry against the cutover root, runs gitleaks
+over the pushed range, and runs the optional `multiverse.prePushGate`.
+Missing gitleaks, a finding, or a failed gate refuses the push. The Nexus
+uses an external private-names gate over the pushed tree and commit
+messages. Keep its command and deny list outside the repository.
+
+## Each release
+
+1. Collect fragments with `sh scripts/release/collect-changelog.sh`. Bump
+   the workspace and internal dependency versions in `Cargo.toml`, matching
+   `Cargo.lock` entries, and `herdr-plugin.toml`. Update the README version
+   and move `[Unreleased]` into a dated changelog section. Commit on `main`
+   as `release: vX.Y.Z` and run the required checks for that commit.
+2. Push the release commit through the installed hook:
+
+   ```sh
+   git push origin main
+   ```
+
+3. After that push succeeds, create and push the annotated release tag:
+
+   ```sh
+   git tag -a vX.Y.Z -m vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+   The tag push starts the Release workflow in `.github/workflows/release.yml`.
+   It checks versions, builds the platform archives, and publishes the
+   GitHub Release. Wait for publication before installing from the tag.
+
+The release commit and tag belong to this repository. The separate public
+checkout and `v<version>-source` marker are retired. Preserve the history
+rooted at the cutover root on every later push.
 
 ## Host-held release signing
 
 The local packaging path prepares files for an operator-controlled artifact
 endpoint. It makes no network calls and does not build, tag, push, or publish.
-The existing `sync-public.sh` and GitHub release workflow remain in place
-until the later cutover slice. The installer verifies these signed files
-when a release public key is configured (see "Installer verification").
+The direct-push flow above triggers the GitHub Release workflow. Switching
+the artifact endpoint is a separate operator step. The installer verifies
+these signed files when a release public key is configured (see "Installer
+verification").
 
 The operator provisions build and signing hosts, the receipt store and gate
 public key, and an HTTPS/object-store endpoint with immutable `v<version>/`
@@ -33,10 +89,10 @@ permissions (for example, mode 0600). Symlinks are refused.
    signed receipt in `MV_GATE_RECEIPT_DIR/<commit>/`. Configure
    `MV_GATE_PUBLIC_KEY` for `scripts/ci/verify-gate.sh`; its normal freshness,
    command-set, signature and artifact checks all apply.
-2. Create the plain Git tag `v<version>` for that commit. Both lightweight
-   and annotated tags are accepted. Review before pushing the source and tag
-   to the Git remote. Packaging requires the tag locally and verifies the
-   versions from the committed files, independent of working-tree edits.
+2. Push the release source, then create and push its annotated `v<version>`
+   tag as described above. Packaging accepts lightweight or annotated tags,
+   requires the tag locally, and verifies the versions from the committed
+   files, independent of working-tree edits.
 3. On build hosts, use the pinned toolchains and lockfile to build the four
    targets below. Each archive contains the executable named `multiverse`.
    Gather the archives into a separate input directory. The packager hashes
@@ -117,8 +173,8 @@ internal source/receipt revalidation entry point.
    `SHA256SUMS.minisig` together into a new immutable endpoint version
    directory. Never replace an existing version. Endpoint access controls
    and an atomic publication mechanism are operator responsibilities.
-   `scripts/bootstrap-plugin.sh` consumes this layout (below); workflow
-   removal follows successful cutover.
+   `scripts/bootstrap-plugin.sh` consumes this layout (below). Replacing the
+   GitHub artifact workflow requires a separate endpoint cutover.
 
 Run `python3 scripts/release/test_package.py` and
 `python3 scripts/ci/test_gate.py` for offline regressions. Tests use synthetic
@@ -190,175 +246,15 @@ release` and no `signed release verification` line. Also run
 `scripts/tests/test_bootstrap_signed.py`, loaded by
 `python3 scripts/test_plugin.py`.
 
-## Later releases
+## Retired export scripts
 
-Commit the release source, including matching `[workspace.package].version`
-in `Cargo.toml` and top-level `version` in `herdr-plugin.toml`. Pass the
-version without a `v` prefix. Set `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
-`GIT_COMMITTER_NAME`, and `GIT_COMMITTER_EMAIL` explicitly, then run:
+`scripts/release/sync-public.sh` and `scripts/release/export-fresh.sh` are
+retired from release use. They remain with `test_export.py` for the legacy
+regressions still invoked by `.github/workflows/ci.yml`,
+`scripts/ci/gate.sh`, and `scripts/ci/orchestrate.sh`. The signed receipt
+command lists in `scripts/ci/verify-gate.sh` and related tests also retain
+`test-export`. Removing these together requires a separate gate update.
 
-```sh
-sh scripts/release/sync-public.sh /path/to/public-clone 0.2.0
-```
-
-The public clone must be separate from the source checkout, have a clean
-index and working tree (including untracked files), and be on `main`.
-The script fetches `origin`'s `main` and requires it to be an ancestor of
-local `main`; behind or diverged clones are refused. Local commits ahead of
-`origin/main` are preserved. A pre-existing local `v<version>` tag is refused.
-The clone needs access to its configured origin; the script does not change
-remote URLs. It requires Git, rsync, Python 3.11+ (`tomllib`), and the same
-build/check tools as the fresh exporter.
-
-The script runs `export-fresh.sh` in a disposable temporary repository,
-exporting committed source `HEAD` and running every check described below.
-Its temporary single-commit history never enters the public clone. In the
-default local mode, Cargo runs inside that export pin `CARGO_BUILD_BUILD_DIR`
-and `CARGO_TARGET_DIR` under
-`${XDG_CACHE_HOME:-$HOME/.cache}/multiverse/sync-public/<hash>` keyed by the
-canonical public-clone path, so repeated releases reuse one cache instead of
-orphaning per-export `shared-build` directories. In remote verification mode
-(`MV_EXPORT_VERIFY=remote`, below), `sync-public.sh` does not create or use
-this local build cache. Both manifest versions must
-match the requested version before the clone's tree is changed. Export/check
-failures leave that tree and its commits untouched. The temporary export is
-removed on exit or an intercepted termination signal.
-
-After verification, the script removes build/check artifacts from the
-temporary tree, repeats the public-clone safety checks, and replaces the
-clone's files with `rsync --checksum --delete`, excluding `.git`. Comparing
-contents also replaces stale files with identical sizes and timestamps. This deletes
-obsolete files and any ignored local files in the public clone: use a
-dedicated release clone. It commits as `release: v<version>` with the supplied
-identity and creates the annotated tag `v<version>` (the committer identity
-also supplies the tagger). Review the commit and tag before publishing.
-Failures during copying, committing, or tagging can leave a partially
-prepared local clone; inspect its status and history before retrying.
-
-The script prints this command and never executes it. Run it from the public
-clone when ready; it publishes `main` and the new tag without force:
-
-```sh
-git push origin main v0.2.0
-```
-
-## Initial fresh export
-
-Run `sh scripts/release/export-fresh.sh OUTPUT_DIR` with the four Git author
-and committer identity variables listed in the script set explicitly. The
-output directory must be empty. The script exports committed `HEAD`, creates
-one new commit on `main`, and runs the build, Rust tests, conformance checks,
-and available name/secret checks. It never adds a remote or pushes.
-
-Every exporter run streams stdout and stderr to the caller and saves both in
-one persistent log outside the export directory. The final summary prints
-`log: <absolute path>` after `overall: PASS` or `overall: FAIL`; failed runs
-also repeat each `FAIL:` check line in order. Early fatal exits print the log
-path too. `sync-public.sh` inherits this behavior, so diagnostics survive the
-removal of its disposable export even when a check fails.
-
-Set `MV_EXPORT_LOG_DIR` to an absolute directory to choose the log location.
-Otherwise it defaults to
-`${XDG_STATE_HOME:-$HOME/.local/state}/multiverse/export-logs`. The directory
-has mode `0700`, and each run creates a unique log with mode `0600`. A
-relative directory refuses with exit `2`; an unusable log location refuses
-with exit `1` before checks run. The log directory must be outside the
-export directory. Logs are never deleted automatically; retain or remove
-them as needed. Temporary capture pipes and archives are removed on exit,
-including HUP, INT, and TERM, while the log remains.
-
-Archive creation and extraction are checked separately. An archive failure
-stops before creating the new repository or running checks, even if Git has
-already emitted an otherwise readable archive. The temporary archive is
-removed on success, failure, or an intercepted termination signal.
-
-Run `python3 -B scripts/release/test_export.py` for fast regressions covering
-that failure, fresh history, source config preservation, and exclusion of
-uncommitted, untracked, and ignored files. These tests use a synthetic source
-repository and fixture build commands; a real export is still required to
-verify the Rust build and tests. Private data must remain untracked: this
-script exports every tracked file in `HEAD`.
-
-The same suite covers later releases against a local bare origin, with no
-network or real SSH/toolchain execution: history/tag/identity preservation,
-tracked-tree replacement, no push, failed-check isolation, matching versions,
-and refusal of dirty, off-main, behind, or diverged public clones. Build,
-conformance, and scanner commands are fixtures in these tests.
-
-Set `MV_PRIVATE_NAMES` to the operator's external deny-list to enable the
-name check. The exporter requires a `gitleaks` binary at or above the
-minimum version pinned in `scripts/release/gitleaks-version.sh` (checked
-via `gitleaks version`) and never falls back to Docker. In local mode it
-uses `gitleaks` on the local `PATH`; in remote verification mode it checks
-over `ssh` for an eligible `gitleaks` binary on the remote `PATH` first
-(scanning the streamed tree there), falling back to local `gitleaks` only
-when that probe ran successfully and proved the remote host has none or an
-older version; an `ssh` failure on the probe (including a `255` transport
-failure) fails the scan instead. If no eligible `gitleaks` binary
-is available, the export fails outright with an install message rather than
-silently skipping the scan.
-
-## Remote verification
-
-To keep heavy Rust builds and test suites off a source-only workstation,
-`export-fresh.sh` (and `sync-public.sh` via it) supports an opt-in remote
-verification mode selected by three required environment variables (plus
-two optional Cargo cache overrides):
-
-```sh
-MV_EXPORT_VERIFY=remote \
-MV_EXPORT_VERIFY_HOST=build-host \
-MV_EXPORT_VERIFY_DIR=/srv/verify \
-sh scripts/release/sync-public.sh /path/to/public-clone 0.2.0
-```
-
-All three `MV_EXPORT_VERIFY`, `MV_EXPORT_VERIFY_HOST`, and
-`MV_EXPORT_VERIFY_DIR` variables are required in remote mode; leaving
-`MV_EXPORT_VERIFY_HOST` or `MV_EXPORT_VERIFY_DIR` unset (or blank) refuses
-with exit status `2`. Optional `MV_EXPORT_VERIFY_CARGO_HOME` (e.g.
-`/var/cache/cargo-home`) and `MV_EXPORT_VERIFY_TARGET_DIR` (e.g.
-`/var/cache/cargo-target`) export `CARGO_HOME` and `CARGO_TARGET_DIR` to the
-remote build/test/conformance steps only when explicitly set; leaving them
-unset leaves the remote host's own environment and Cargo config untouched.
-When `MV_EXPORT_VERIFY` is unset (or `local`), default local behavior is
-unchanged.
-
-In remote mode:
-
-- The exporter acquires an atomic lock directory at
-  `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` (`mkdir`, failing if it already
-  exists, refusing immediately without waiting or stealing, and printing
-  the exact `rmdir` command if a stale lock remains after a crash), then
-  stages a `git archive` of the export's single commit and streams it over
-  `ssh` into the fixed `<MV_EXPORT_VERIFY_DIR>/mv-export` workspace
-  (emptied before unpack so Cargo's shared build-dir reuses one build tree
-  across releases).
-- Over `ssh`, from that directory, with all `HERDR_*` variables unset,
-  `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4`, it runs
-  `cargo build --locked`, `cargo test --workspace --locked`, and
-  `python3 conformance/run_all.py`, reporting the same `PASS:` / `FAIL:`
-  check names and `overall:` status as local mode. Remote commands never
-  choose their own target or build directory (never creating
-  `<MV_EXPORT_VERIFY_DIR>/target` and never unsetting
-  `CARGO_BUILD_BUILD_DIR`), using the build host's shared Cargo environment
-  and config unless `MV_EXPORT_VERIFY_CARGO_HOME` or
-  `MV_EXPORT_VERIFY_TARGET_DIR` is set.
-- `gitleaks` runs remotely against the streamed tree if an eligible
-  `gitleaks` binary (`>=` pinned minimum version) is on the remote `PATH`;
-  if the `ssh` probe proves the remote binary missing or older, it falls
-  back to local `gitleaks`, or refuses with an install message (never
-  invoking Docker). Any nonzero `ssh` status from the probe (`255` for a
-  transport failure) or an unrecognized probe reply is `FAIL: gitleaks dir
-  scan`, never a local fallback.
-- After those steps finish, `<MV_EXPORT_VERIFY_DIR>/mv-export` is removed
-  and `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` is released (always attempted
-  even if workspace removal fails) and reported as the `remote cleanup`
-  check: if either removal fails, `FAIL: remote cleanup` names what was
-  left behind and makes the overall status `FAIL`. On an abnormal exit (a
-  failed stream or a signal), workspace removal and lock release are still
-  attempted in the `EXIT` trap, best-effort, with only a warning, since
-  the run has already failed.
-- Lightweight checks (`changelog.d` fragments, `check-private-names.sh`,
-  and tracked-tree-unchanged) remain local.
-- `sync-public.sh` neither creates nor uses its local Cargo build cache
-  under `${XDG_CACHE_HOME:-$HOME/.cache}/multiverse/sync-public/`.
+Run `python3 -B scripts/release/test_export.py` to check that retained
+behavior with synthetic repositories and fixture build/scan commands.
+Use the direct-push flow above for all releases.

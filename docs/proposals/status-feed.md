@@ -364,7 +364,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
                      "task": "20261206-builder-aaaaaa", "role": "builder", "label": "cargo test",
                      "since": "2026-12-06T18:00:05Z", "age_s": 312 } ],
       "waiting": [ { "request_id": "h-80c100000000", "project": "project-b", "task": null,
-                     "role": null, "label": "sync-public",
+                     "role": null, "label": "cargo doc",
                      "queued_at": "2026-12-06T18:03:00Z", "position": 1 } ] },
     { "pool": "remote", "capacity": 1, "held": 0, "orphaned": false, "external": false,
       "holders": [], "waiting": [] }
@@ -423,6 +423,12 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file. They are not Herdr facts, so `producer.herdr_ok: false` does not null them.
 
 ## 4d. GitHub freshness
+
+This repository pushes its own `main` directly to GitHub after the
+2026-12-19 squash cutover. Use `mirror` for this shared history. The `export`
+fields below describe the supported mode for projects with separate export
+histories. See the [publishing checklist](../release/publishing-checklist.md)
+for this repository's release flow.
 
 **Emitted.** `projects[].github` is the cached freshness object (`crates/mv-state/src/github_freshness.rs`) or `null` when that project has no cache file. Additive; `schema_version` stays `1`. `status --json` never probes git; `status --write` (and `write_tick`) re-probe entries older than 15 minutes before collecting. The probe is read-only: `git ls-remote`, and `git fetch --no-write-fetch-head` only when the remote sha is not yet local. It never pushes and never writes the working tree or index.
 

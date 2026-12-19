@@ -1,4 +1,8 @@
 #!/bin/sh
+# RETIRED from release use after the 2026-12-19 direct-push cutover.
+# Retained for legacy CI and signed-gate regressions; do not use for releases.
+# Current flow and hook setup: scripts/release/README.md.
+#
 # Exports the tracked tree at HEAD into a brand-new, history-free git repo
 # and verifies that export is fit to publish as this project's public
 # mirror: one fresh commit, no prior history.

@@ -1,13 +1,12 @@
 # Publishing checklist
 
-This records, in order, what it actually took to prepare and publish
-`herdr-multiverse` as a public, open-source Rust project from a private
-development checkout, so the same shape of work can be repeated for other
-projects. Every item below names the file, script, workflow, or command
-that does it; nothing here is invented. Anything that could not be
-confirmed from a file, a commit, or a read-only `gh` query is listed
-explicitly at the end under "Verify manually" instead of being stated as
-fact.
+Releases push this repository's own `main` directly to GitHub. The one-time
+squash cutover completed on 2026-12-19; all later pushes must descend from
+the cutover root (`git config multiverse.cutoverRoot`). The separate public
+checkout and export flow are retired. Sections 4 and 5 describe hook setup
+and the current release steps. Historical gotchas and GitHub settings
+observations below are retained as context; recheck settings before relying
+on them.
 
 ## 1. Repo hygiene and required files
 
@@ -56,56 +55,31 @@ fact.
   conventions file): the authoritative required-checks list and
   commit/scope conventions that every other doc above points back to.
 
-## 2. Scrub: private-names deny list, secrets, and history
+## 2. Private names, secrets, and history
 
-- **Private-names deny list** — `scripts/check-private-names.sh`. The
-  deny list itself is **not** in the repo: it is an external file (one
-  name or regex fragment per line, blank lines and `#` comments ignored)
-  that the operator points at via the `MV_PRIVATE_NAMES` environment
-  variable. If `MV_PRIVATE_NAMES` is unset, or points at a missing/empty
-  file, the script prints a notice to stderr and exits `0` — "skip," not
-  "pass." The check itself runs `git grep -niE "$PATTERN"` against the
-  tracked tree from the repo root, so it only ever sees committed content.
-  CI's `private-names` job in `.github/workflows/ci.yml` runs
-  `scripts/check-private-names.sh` with no `MV_PRIVATE_NAMES` set, so that
-  job is a structural no-op in CI by design — the check only has teeth
-  when an operator exports `MV_PRIVATE_NAMES` locally, or when
-  `export-fresh.sh` inherits it (see below). Two local wrappers resolve
-  the list for you: the opt-in pre-push hook (`scripts/hooks/pre-push`)
-  and the release gate (`scripts/ci/gate.sh`, section 5) both fall back to
-  `~/.config/multiverse/private-names.txt` when `MV_PRIVATE_NAMES` is
-  unset. The hook prints one skip line when neither exists; the gate
-  refuses to run without a non-empty list, so a gated release can never
-  skip this check.
-- **Secrets** — `export-fresh.sh`'s gitleaks step scans the exported
-  tree with `.gitleaks.toml`. It requires a `gitleaks` binary at or above
-  the version pinned in `scripts/release/gitleaks-version.sh` (`8.30.1`
-  today) and never invokes Docker. In local mode it uses `gitleaks` on the
-  local `PATH`; in remote verification mode it first checks over `ssh` for
-  an eligible `gitleaks` binary on the remote `PATH` (scanning the
-  streamed tree there), falling back to local `gitleaks` only when that
-  probe ran successfully and proved the remote host has none or an older
-  version; an `ssh` failure on the probe (including a `255` transport
-  failure) fails the scan instead. An older or missing `gitleaks` fails
-  the export with an install message rather than skipping the scan. CI's
-  `secrets` job runs the same pinned version over the full git history
-  (`gitleaks git --redact`), and the opt-in pre-push hook scans the
-  commits being pushed.
-- **History** — `export-fresh.sh` never ships any dev-repo commit history.
-  It runs `git archive --output=... HEAD` (tracked files at `HEAD` only;
-  untracked and gitignored paths can never leak in, by construction of
-  `git archive`) into a scratch directory, extracts it, then `git init -b
-  main`, `git add -A`, and a single `chore: initial public release`
-  commit. That one-commit tree is what gets checked and, for a first
-  publish, pushed.
-- **Later releases keep public history** — `sync-public.sh` does not
-  repeat the fresh-history step against the public remote. It runs
-  `export-fresh.sh` into a disposable temp directory to get a
-  fully-checked tree, then replaces the *files* of an existing, durable
-  public clone with `rsync -a --checksum --delete --exclude=/.git`, and
-  commits+tags on top of that clone's own accumulated history. The public
-  repo therefore has its own linear history, separate from and shorter
-  than the private dev repo's.
+- **History**: `scripts/github-direct/pre-push` refuses any pushed commit
+  that is not a descendant of the cutover root. GitHub `main` and this
+  repository's `main` now share that history. Preserve it on every later
+  push; no fresh export or source-only tag is part of a release.
+- **Secrets**: the hook requires gitleaks and runs it with `--redact` over
+  the pushed range, using `.gitleaks.toml` when present. For a new ref or
+  a remote tip unavailable locally, it scans the cutover root and its
+  descendants through the pushed commit. Missing gitleaks or findings
+  refuse the push. CI's `secrets` job also scans Git history using the
+  version pinned in `scripts/release/gitleaks-version.sh`.
+- **Project gate**: the hook runs `multiverse.prePushGate` when configured,
+  with `MV_PUSH_SHA` and `MV_PUSH_REF` set, from a temporary archive of the
+  pushed tree. A failing command refuses the push. The Nexus uses a local
+  private-names gate over the tree and commit messages, configured outside
+  the repository. Keep the gate command and private deny list external.
+  The direct-push hook does not infer a private-names list or run the old
+  hook's `MV_REQUIRE_GATE` receipt checks automatically.
+- **Existing name checks**: `scripts/check-private-names.sh` accepts an
+  external `MV_PRIVATE_NAMES` list and skips with a notice when it is
+  unavailable. CI's `private-names` job supplies no list. The signed local
+  gate (`scripts/ci/gate.sh`) requires a non-empty list, falling back to
+  the operator's configured default. It is separate from the optional
+  direct-push gate command.
 
 ## 3. CI and release workflows
 
@@ -131,9 +105,10 @@ tags.
   `release-build` (`scripts/build.sh`, then with
   `MV_TEST_PLUGIN_REQUIRE_CLI=1` and `MULTIVERSE_TEST_BIN` pointing at the
   built binary `python3 -B scripts/test_plugin.py` and `python3 -B
-  scripts/release/test_export.py`), `msrv` (`RUSTUP_TOOLCHAIN` pinned to
-  the `rust-version` in `Cargo.toml`), `deny` (use PATH `cargo-deny` only
-  when `cargo deny --version` prints exactly `cargo-deny 0.20.2`; otherwise
+  scripts/release/test_export.py` for retained legacy export regressions),
+  `msrv` (`RUSTUP_TOOLCHAIN` pinned to the `rust-version` in `Cargo.toml`),
+  `deny` (use PATH `cargo-deny` only when `cargo deny --version` prints
+  exactly `cargo-deny 0.20.2`; otherwise
   `cargo install --locked --force --root "$RUNNER_TEMP/deny"
   cargo-deny@0.20.2` and put that root's `bin` on PATH, then
   `cargo deny check` — not the Docker `cargo-deny-action`),
@@ -202,157 +177,76 @@ tags.
   `if: github.repository == 'BamBam4275-ORG/herdr-multiverse'`, if a
   `runs-on:` line contains `${{`, or if Dependabot config is present.
 
-## 4. First publish
+## 4. Install the direct-push hook
 
-1. Run `scripts/release/export-fresh.sh OUTPUT_DIR` with
-   `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, and
-   `GIT_COMMITTER_EMAIL` all exported explicitly (these become the single
-   export commit's identity; the script hardcodes none of its own). The
-   output directory must not already exist with content in it.
-2. Before trusting a real export, run
-   `python3 -B scripts/release/test_export.py` — it exercises export
-   and later-sync behavior against synthetic fixtures (failure detection,
-   history/tag/identity preservation, exclusion of untracked/ignored
-   files) without touching the real toolchain, so it's fast to run
-   repeatedly.
-3. `export-fresh.sh` itself never adds a remote and never pushes
-   (documented in its own header comment); creating the GitHub repository
-   and running the first `git push` is a deliberate, separate, manual
-   step the operator takes by hand.
-4. Immediately re-clone that pushed repository to a durable location with
-   `gh repo clone <owner>/<repo>` — not a scratch or temp directory — and
-   use that clone as the target for every later `sync-public.sh` run
-   (section 5). A scratch-directory clone used as the release target is a
-   known gotcha; see section 7.
+Use `sh scripts/github-direct/install.sh <repo> <root-sha> [gate]`, with
+the cutover root already present as a local commit. Obtain the root from
+the operator's configuration; read it with `git config multiverse.cutoverRoot`
+on a configured checkout. Replace the placeholders below:
 
-## 5. Each release (steady state)
+```sh
+sh scripts/github-direct/install.sh <repo> <root-sha>
+sh scripts/github-direct/install.sh <repo> <root-sha> '<gate-command>'
+```
 
-1. Run `scripts/release/collect-changelog.sh` first, so every
-   `changelog.d/` fragment (see `changelog.d/README.md`) is merged into
-   `[Unreleased]` and its fragment file removed before that section gets
-   moved below — a fragment left uncollected would otherwise ship into
-   the public tree unchanged, since `export-fresh.sh`'s `git archive`
-   exports whatever is still tracked. Then land one version-bump commit
-   on the dev repo's trunk: the workspace `[workspace.package].version`
-   in `Cargo.toml`, every crate's own pinned version under
-   `[workspace.dependencies]` in the same file, `Cargo.lock`'s matching
-   entries, `herdr-plugin.toml`'s top-level `version`, the `README.md`
-   Status line, and `CHANGELOG.md` (move the `[Unreleased]` entries under
-   a new `## [X.Y.Z] - YYYY-MM-DD` heading and add its link reference at
-   the bottom). Merge it to `main` before releasing. As a backstop,
-   `export-fresh.sh`'s "changelog.d fragments collected" check refuses
-   the export (and therefore `sync-public.sh`) if any file besides
-   `README.md` is still present in `changelog.d/` at `HEAD`, in case this
-   step is skipped. No script performs the `[Unreleased]` → dated-version
-   move itself; it stays a hand edit.
-2. Produce a gate receipt for the merged version-bump commit. On a clean
-   checkout of that commit, run `scripts/ci/gate.sh` with
-   `MV_GATE_KEY_FILE` (a minisign secret key with no group or other
-   permissions), `MV_GATE_RECEIPT_DIR`, `MV_GATE_HOST_ROLE`, and a
-   private-names list (section 2) set. It refuses a dirty or untracked
-   tree, runs `cargo build --workspace --locked`, the `AGENTS.md` required
-   checks, `MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py`,
-   `python3 scripts/release/test_export.py`, and
-   `scripts/check-private-names.sh` in a fixed order, and only if all pass
-   writes `<commit>/receipt.json` and its `.minisig` under the receipt
-   directory. `scripts/ci/verify-gate.sh <commit> [public-key]` checks the
-   signature, schema, check order, any artifact hashes, the receipt's age
-   (`MV_GATE_MAX_AGE_HOURS`, default 72), and how long the run took
-   (`MV_GATE_MAX_RUN_HOURS`, default 24). Key resolution order is the
-   optional `PUBLIC_KEY` argument, then `MV_GATE_PUBLIC_KEY` (an absolute
-   path), then `docs/release/keys/gate.pub`. Committing that default key
-   is an operator step; until it is tracked, pass the argument or set
-   `MV_GATE_PUBLIC_KEY` when you run verify-gate by hand.
-3. From the dev repo, with all four `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
-   variables exported (and `MV_GATE_RECEIPT_DIR` still set), run:
+The final argument is optional. It sets `multiverse.prePushGate`; the root
+sets `multiverse.cutoverRoot`. The installer copies the hook into the common
+Git hooks directory, or the configured `core.hooksPath`. It refuses a hooks
+directory containing tracked files and refuses to overwrite a different
+hook unless `--force` is given, which saves a backup. Review an existing
+hook configuration before replacing it. See
+[`scripts/github-direct/README.md`](../../scripts/github-direct/README.md)
+for installer behavior, configuration, and scan ranges.
+
+`scripts/release/sync-public.sh`, `export-fresh.sh`, and `test_export.py`
+are marked retired. They remain because CI, the local gate, and its
+orchestrator still run the export regressions, and signed-receipt command
+lists still require that check. Their removal needs a coordinated gate
+update. They are no longer release preparation steps.
+
+## 5. Each release
+
+1. Run `sh scripts/release/collect-changelog.sh` so every fragment is
+   collected into `[Unreleased]`. Update `Cargo.toml`'s workspace version
+   and internal dependency pins, matching `Cargo.lock` entries,
+   `herdr-plugin.toml`'s top-level version, the README Status version, and
+   `CHANGELOG.md`'s dated version section and link reference. Commit on
+   `main` as `release: vX.Y.Z`.
+2. Run the required checks for that release commit. If preparing host-held
+   signed packages, also produce and verify its signed gate receipt as
+   described in [the release scripts guide](../../scripts/release/README.md#host-held-release-signing).
+   Receipt signing and artifact endpoint publication remain separate from
+   the direct-push hook's optional project gate.
+3. Push the release commit through the installed hook:
 
    ```sh
-   MV_REQUIRE_GATE=1 sh scripts/release/sync-public.sh <public-clone> <version>
+   git push origin main
    ```
 
-   With `MV_REQUIRE_GATE=1`, `sync-public.sh` refuses to create the
-   release tag unless `verify-gate.sh` accepts a receipt for the source
-   `HEAD`. Without it, the receipt is not checked. `sync-public.sh` (like
-   the pre-push hook) calls `verify-gate.sh` without a key argument and
-   inherits `MV_GATE_PUBLIC_KEY` from the environment. Until the operator
-   commits `docs/release/keys/gate.pub`, set `MV_GATE_PUBLIC_KEY` to the
-   absolute path of the gate public key when running with
-   `MV_REQUIRE_GATE=1`.
-
-   (version without a `v` prefix). This refuses if the public clone is
-   dirty, not on `main`, behind or diverged from its own `origin/main`, or
-   if a `v<version>` tag already exists there; and it refuses (after the
-   fresh export's checks pass, before replacing the public clone's tree) if
-   both manifest versions in the fresh export don't exactly match
-   `<version>`.
-
-   When running from a source-only workstation where heavy Rust builds and
-   full test suites must stay off the local machine, opt into remote
-   verification instead of building locally:
+4. After that succeeds, create and push the annotated release tag:
 
    ```sh
-   MV_EXPORT_VERIFY=remote \
-   MV_EXPORT_VERIFY_HOST=build-host \
-   MV_EXPORT_VERIFY_DIR=/srv/verify \
-   sh scripts/release/sync-public.sh <public-clone> <version>
+   git tag -a vX.Y.Z -m vX.Y.Z
+   git push origin vX.Y.Z
    ```
 
-   All three `MV_EXPORT_VERIFY`, `MV_EXPORT_VERIFY_HOST`, and
-   `MV_EXPORT_VERIFY_DIR` variables are required in remote mode (missing
-   `HOST` or `DIR` exits `2` before exporting). Optional
-   `MV_EXPORT_VERIFY_CARGO_HOME` (e.g. `/var/cache/cargo-home`) and
-   `MV_EXPORT_VERIFY_TARGET_DIR` (e.g. `/var/cache/cargo-target`) export
-   `CARGO_HOME` and `CARGO_TARGET_DIR` on the remote host only when set;
-   otherwise the remote host's own Cargo environment and config are left
-   untouched (remote commands never create `<MV_EXPORT_VERIFY_DIR>/target`
-   and never unset `CARGO_BUILD_BUILD_DIR`). `export-fresh.sh` takes an
-   atomic remote lock at `<MV_EXPORT_VERIFY_DIR>/mv-export.lock` (refusing
-   immediately without waiting or stealing if held, and printing the exact
-   `rmdir` command to clear a stale lock after a crash), streams a
-   `git archive` of the export's single commit over `ssh` into a fixed
-   `<MV_EXPORT_VERIFY_DIR>/mv-export` workspace (reusing one path so the
-   build host's shared Cargo build-dir reuses one tree), runs
-   `cargo build --locked`, `cargo test --workspace --locked`, and
-   `python3 conformance/run_all.py` there with `HERDR_*` unset,
-   `CARGO_BUILD_JOBS=4`, and `RUST_TEST_THREADS=4`, runs `gitleaks`
-   remotely against the streamed tree if an eligible `gitleaks` binary is
-   on the remote `PATH` (falling back to local `gitleaks` only when the
-   `ssh` probe proved the remote binary missing or older, or refusing
-   without ever invoking Docker; a failed probe is `FAIL: gitleaks dir
-   scan`), and removes `mv-export` and releases `mv-export.lock` afterward
-   as the `remote cleanup` check — a failed removal is `FAIL: remote
-   cleanup` and an overall `FAIL`, naming what to remove by hand. The light checks (`changelog.d`
-   fragments, `check-private-names.sh`, and tracked-tree-unchanged) remain
-   local, and `sync-public.sh` does not create or use a local Cargo build
-   cache. Leaving `MV_EXPORT_VERIFY` unset preserves the default local
-   verification flow.
-4. Review the commit and tag `sync-public.sh` created in the public clone
-   before publishing anything — it only prepares them locally.
-5. From the public clone, run the printed command yourself:
+   The tag push starts `.github/workflows/release.yml`, which checks
+   versions, builds the platform archives, attests them, and publishes
+   the GitHub Release with assets and `SHA256SUMS`. Wait for it to finish
+   before installing from the tag. Both pushes use the same ancestry,
+   gitleaks, and optional project gate checks.
+5. Reinstall the plugin from the published tag, then update any symlink or
+   `PATH` entry that points at its installed binary with an atomic rename.
+   Run `multiverse timer refresh` after a new signature so launchd
+   refreshes its launch constraint, and confirm the tool's `--version`.
+   See [Upgrade to the latest release](../install.md#upgrade-to-the-latest-release).
 
-   ```sh
-   git push origin main v<version>
-   ```
-
-   Treat this push as the one deliberate, human-run step in the whole
-   flow (see section 7) — nothing in this repo runs it automatically.
-6. Tag the dev repo `v<version>-source` so the private history has a
-   matching marker for exactly what tree was published.
-7. If the project is also distributed as an installable plugin/package,
-   reinstall from the new tag (e.g. `herdr plugin install <owner>/<repo>
-   --ref v<version> --yes`), then re-link whatever symlink or `PATH` entry
-   points at the installed binary — each install can resolve to a
-   different install root — atomically (`ln -s NEW <dir>/.multiverse.new &&
-   mv -f <dir>/.multiverse.new <link>`; never `cp` over a running binary),
-   run `multiverse timer refresh` so launchd refreshes the agent's launch
-   constraint (LWCR) after the new signature, and confirm with the tool's
-   own `--version` output. See [Upgrade to the latest release](../install.md#upgrade-to-the-latest-release).
-8. Pushing the tag triggers `.github/workflows/release.yml` automatically,
-   which builds, attests, and publishes the GitHub Release with assets
-   and `SHA256SUMS`.
+The release tag marks the source commit in this repository. A separate
+public clone and a `v<version>-source` marker are no longer used.
 
 ## 6. Manual / GitHub settings
 
+These observations predate this checklist update and have not been rechecked.
 Nothing in this repository's scripts or workflows touches these; they are
 GitHub repository settings, set by hand, outside of version control.
 
@@ -379,11 +273,13 @@ GitHub repository settings, set by hand, outside of version control.
   protection (or a ruleset) added by hand.
 - **Merge button options**: confirmed via `gh api` — squash, merge-commit,
   and rebase merges are all allowed; "delete branch on merge" is off.
-- **Repository push**: the one release-flow step GitHub itself requires a
-  human (or a credential outside the automation) for — `git push origin
-  main v<version>` against the public clone (section 5, step 5).
+- **Repository push**: use `git push origin main`, then push the annotated
+  release tag from this repository (section 5). The installed direct-push
+  hook checks each push before it reaches GitHub.
 
 ## 7. Gotchas we hit
+
+Export-script incidents below describe the retired flow.
 
 - **A POSIX pipeline hides the first command's exit status.** The
   original export piped `git archive HEAD | tar -x`; a failing `git
@@ -435,7 +331,8 @@ GitHub repository settings, set by hand, outside of version control.
   against `.gitleaks.toml`, the Docker fallback has been removed (avoiding
   broken default-context Docker calls when no local Docker VM is running),
   and `export-fresh.sh` fails with an install message instead of skipping
-  when no eligible `gitleaks` binary is available (section 2).
+  when no eligible `gitleaks` binary is available. The direct-push hook
+  also refuses when gitleaks is missing (section 2).
 - **Every plugin reinstall changes the install root.** Reinstalling from
   a new release tag resolves to a new install directory each time, so
   anything that hardcoded the previous install's path (a symlink, a
@@ -459,9 +356,8 @@ GitHub repository settings, set by hand, outside of version control.
   release; `verify-version` currently only catches a mismatch after the
   tag has already been pushed.
 - Don't let the only secrets scan silently no-op when Docker is absent.
-  This is done now: `export-fresh.sh` fails when no usable scanner is
-  available, and CI's `secrets` job scans the full history on every push
-  to `main` (pull requests get no automatic CI).
+  The direct-push hook refuses when gitleaks is missing, and CI's
+  `secrets` job scans Git history on pushes and pull requests.
 - Enable branch protection on `main` (and decide whether it should
   require review from `CODEOWNERS`) before or at first publish, rather
   than leaving it as an open gap discovered later — it was still unset as
@@ -469,12 +365,10 @@ GitHub repository settings, set by hand, outside of version control.
 - Run the private-names check in CI with a deny list actually populated,
   rather than relying on an operator's local list; as configured today,
   CI's `private-names` job always passes regardless of what the tree
-  contains. The local gate (`scripts/ci/gate.sh`) and
-  `MV_REQUIRE_GATE=1` close most of this gap for a gated release.
-- Treat the final `git push origin main v<version>` as deliberately
-  human-only, and say so up front in the docs for anyone adopting this
-  flow, rather than having an operator discover it only when an
-  automated run refuses to perform it.
+  contains. Configure the external private-names command through
+  `multiverse.prePushGate` for direct pushes (section 2).
+- Document the two publication steps up front: push `main`, then create
+  and push the annotated release tag. The hook checks both pushes.
 
 ## Adapting for a private, proprietary repo
 
@@ -484,12 +378,11 @@ GitHub repository settings, set by hand, outside of version control.
   reserved" under its employer/company agreement) instead of copying
   `LICENSE-MIT`/`LICENSE-APACHE` verbatim — update `CONTRIBUTING.md`'s
   license section to match whatever the repo actually grants.
-- **No public export step needed.** Sections 2 and 4's export/scrub/sync
-  machinery (`export-fresh.sh`, `sync-public.sh`, `test_export.py`,
-  history-free fresh export) exists specifically because this project
-  keeps a separate, durable public mirror with its own independent
-  history. A single private repo with no public mirror does not need any
-  of those three files — commit and tag directly on the one repo instead.
+- **Direct pushes**: this project also uses a single history after its
+  one-time squash cutover. A private repo can follow the same commit,
+  push, and tag sequence. Install the hook with that repo's own cutover
+  root and optional project gate; the retired export scripts are not
+  needed for release preparation.
 - **Parts that still apply regardless of visibility**: the CI workflow
   shape (`fmt`/`clippy`/`test`/`rustdoc`/`deny` on GitHub-hosted runners,
   push to `main`, pull requests, and tags), the conformance-style regression
