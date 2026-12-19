@@ -9,6 +9,27 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.60] - 2026-12-19
+
+### Changed
+
+- Releases now push this repository's `main` and annotated tags directly to
+  GitHub through the cutover ancestry, gitleaks, and optional project gate
+  hook. The separate public export flow is retired; its scripts remain for
+  legacy CI and signed-gate regressions.
+
+### Fixed
+
+- CLI: the dispatch-queue drain's `dropped` and `still queued` lines now
+  name each ticket's project (`queue: still queued <task> for <project>
+  (<reason>)`), as `started` lines already did. The drain is fleet-wide, so
+  a reason such as "project already has 2 agent(s) running" used to read as
+  being about the project `tasks --reconcile` ran in. A reconcile scoped to
+  one or more projects now folds other projects' still-queued tickets into
+  one ``queue: N tickets for other projects still queued (see `multiverse
+  queue`)`` line; `sweep` and the hub's widened reconcile still list every
+  ticket.
+
 ## [0.1.59] - 2026-12-19
 
 ### Fixed
