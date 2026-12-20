@@ -207,10 +207,25 @@ fn valid_lane_env_preview_and_launch_contain_only_the_path() {
     // bytes where the preview names the configured path.
     let script = fs::read_to_string(tasks[0].join("launch.sh")).unwrap();
     let snapshot = assert_sourced_released_snapshot(&sandbox, &script, &env_file);
-    // Card 20261220-b-b69dd6: the first line puts the lane guard on PATH;
-    // the launch line follows it unchanged.
+    // The first line sources the lane guard setup, which puts guard-bin first
+    // on PATH; the launch line follows it unchanged.
     let (guard, launch) = script.split_once('\n').unwrap();
-    assert!(guard.starts_with("PATH='"), "{guard}");
+    let guard_bin = mv_engine::runner::lane_guard_task_dir(
+        &sandbox.root.join("runtime"),
+        &sandbox.project,
+        tasks[0].file_name().unwrap().to_str().unwrap(),
+    )
+    .unwrap()
+    .join("guard-bin");
+    let setup_path = guard_bin.join("lane-env.sh");
+    assert_eq!(guard, format!(". '{}'", setup_path.display()));
+    assert!(setup_path.is_file(), "{}", setup_path.display());
+    let setup = fs::read_to_string(&setup_path).unwrap();
+    let path_line = format!(
+        "PATH='{}'\"${{PATH:+:$PATH}}\" && export PATH",
+        guard_bin.display()
+    );
+    assert_eq!(setup.lines().last(), Some(path_line.as_str()), "{setup}");
     assert!(launch.starts_with(&line.replace(env_file.to_str().unwrap(), &snapshot)));
     assert_no_values(&sandbox, &env_file);
 }
