@@ -260,8 +260,7 @@ commit messages and is configured outside the repository. See the
 
 Collect the changelog, bump versions, commit `release: vX.Y.Z`, and run the
 required checks. Push `main`, then create an annotated `vX.Y.Z` tag and push
-it to start the Release workflow. The separate public-checkout export flow
-is retired; its scripts remain for legacy CI/gate regressions. See the
+it to start the Release workflow. See the
 [publishing checklist](release/publishing-checklist.md) for release commands.
 
 ## Conformance testing

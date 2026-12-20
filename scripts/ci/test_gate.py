@@ -30,7 +30,6 @@ REPO = Path(__file__).resolve().parents[2]
 GATE = REPO / "scripts/ci/gate.sh"
 VERIFY = REPO / "scripts/ci/verify-gate.sh"
 PRE_PUSH = REPO / "scripts/hooks/pre-push"
-SYNC_PUBLIC = REPO / "scripts/release/sync-public.sh"
 CHECK_PRIVATE_NAMES = REPO / "scripts/check-private-names.sh"
 GITLEAKS_VERSION_SCRIPT = REPO / "scripts/release/gitleaks-version.sh"
 
@@ -43,7 +42,6 @@ REQUIRED_NAMES = (
     "cargo-doc",
     "cargo-deny",
     "test-plugin",
-    "test-export",
     "private-names",
 )
 
@@ -56,7 +54,6 @@ EXPECTED_SHIM_CHECKS = (
     "cargo doc --workspace --all-features --no-deps --locked",
     "cargo deny check",
     "python3 scripts/test_plugin.py",
-    "python3 scripts/release/test_export.py",
 )
 
 FAIL_ENV_BY_INDEX = (
@@ -68,7 +65,6 @@ FAIL_ENV_BY_INDEX = (
     "MV_GATE_TEST_EXIT_DOC",
     "MV_GATE_TEST_EXIT_DENY",
     "MV_GATE_TEST_EXIT_PLUGIN",
-    "MV_GATE_TEST_EXIT_EXPORT",
 )
 
 HAVE_MINISIGN = shutil.which("minisign") is not None
@@ -276,8 +272,6 @@ class _GateFixtureBase(unittest.TestCase):
             '    printf "MV_TEST_PLUGIN_REQUIRE_CLI=%s\\n" '
             '"${MV_TEST_PLUGIN_REQUIRE_CLI-}" >> "$MV_GATE_TEST_ENV_LOG"\n'
             '    exit "${MV_GATE_TEST_EXIT_PLUGIN:-0}" ;;\n'
-            "  scripts/release/test_export.py|*/scripts/release/test_export.py)\n"
-            '    exit "${MV_GATE_TEST_EXIT_EXPORT:-0}" ;;\n'
             "  *)\n"
             '    printf "python3 shim: unexpected invocation: python3 %s\\n" "$*" >&2\n'
             "    exit 99 ;;\n"
@@ -488,7 +482,7 @@ class GateTests(_GateFixtureBase):
 
     def test_scripts_are_valid_posix_sh(self):
         """sh -n accepts every shell script this slice writes or wires."""
-        for path in (GATE, VERIFY, PRE_PUSH, SYNC_PUBLIC, CHECK_PRIVATE_NAMES):
+        for path in (GATE, VERIFY, PRE_PUSH, CHECK_PRIVATE_NAMES):
             with self.subTest(path=str(path.relative_to(REPO))):
                 result = subprocess.run(
                     ["sh", "-n", str(path)],
@@ -570,8 +564,8 @@ class GateTests(_GateFixtureBase):
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
     def test_nonzero_stops_and_writes_no_receipt(self):
-        """Any nonzero check (including test-export) stops the gate, skips
-        later checks, and writes no receipt."""
+        """Any nonzero check stops the gate, skips later checks, and writes
+        no receipt."""
         self.generate_keypair()
         for index, fail_env in enumerate(FAIL_ENV_BY_INDEX):
             with self.subTest(fail=EXPECTED_SHIM_CHECKS[index]):
@@ -699,17 +693,6 @@ class GateTests(_GateFixtureBase):
             # Undo the synthetic counter bump from this unit check.
             globals()["_MINISIGN_SKIPS"] = before
 
-    def test_sync_public_verifies_gate_before_tag(self):
-        """The release-tag path calls verify-gate.sh under MV_REQUIRE_GATE=1
-        immediately before creating the annotated tag."""
-        text = SYNC_PUBLIC.read_text()
-        gate_at = text.index('sh "$PLUGIN_ROOT/scripts/ci/verify-gate.sh" "$SOURCE_COMMIT"')
-        tag_at = text.index('tag -a "v$VERSION"')
-        self.assertLess(gate_at, tag_at)
-        self.assertIn("MV_REQUIRE_GATE:-}", text)
-        assign_at = text.index('SOURCE_COMMIT=$(git -C "$PLUGIN_ROOT" rev-parse HEAD)')
-        self.assertGreater(gate_at, assign_at)
-
 
 class ReceiptSchemaTests(_GateFixtureBase):
     """Re-signed negative tests proving verify-gate.sh enforces every schema,
@@ -792,7 +775,7 @@ class ReceiptSchemaTests(_GateFixtureBase):
 
     def test_missing_command_rejected(self):
         def drop_one(d):
-            d["commands"] = [item for item in d["commands"] if item["name"] != "test-export"]
+            d["commands"] = [item for item in d["commands"] if item["name"] != "test-plugin"]
 
         res = self._mutate_and_verify(drop_one)
         self.assertIn("missing required command", res.stderr)

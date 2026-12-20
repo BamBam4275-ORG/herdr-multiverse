@@ -100,8 +100,8 @@ commands.
 ### Gate receipts
 
 `scripts/ci/gate.sh` runs `cargo build --workspace --locked` and the
-required checks above in a fixed order, together with `MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py`,
-`python3 scripts/release/test_export.py` (retained legacy export regressions), and
+required checks above in a fixed order, together with
+`MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py` and
 `scripts/check-private-names.sh`. If every one passes on a clean tree, it
 writes a minisign-signed receipt for `HEAD` under
 `$MV_GATE_RECEIPT_DIR/<commit>/`. It writes no receipt on a dirty or
@@ -110,10 +110,9 @@ key with no group or other permissions), `MV_GATE_RECEIPT_DIR`,
 `MV_GATE_HOST_ROLE`, and a non-empty private-names list; the script's
 header documents every variable. `scripts/ci/verify-gate.sh <commit>
 [public-key]` checks a receipt's signature, schema, check order, artifacts,
-and age. Host-held release packaging uses these receipts. The legacy
-`scripts/hooks/pre-push` and retired `scripts/release/sync-public.sh` honor
-`MV_REQUIRE_GATE=1`; the current GitHub-direct hook runs only the optional
-`multiverse.prePushGate` command in addition to ancestry and secrets checks.
+and age. Host-held release packaging uses these receipts. The installed
+direct-push hook runs the optional `multiverse.prePushGate` command in addition
+to ancestry and secrets checks.
 Without a key argument, the verifier uses `MV_GATE_PUBLIC_KEY` (an absolute
 path), falling back to `docs/release/keys/gate.pub` when unset. Committing
 that default key is an operator step.

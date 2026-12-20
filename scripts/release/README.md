@@ -245,16 +245,3 @@ release` and no `signed release verification` line. Also run
 `v<version>/` directory. Offline regressions for every refusal are in
 `scripts/tests/test_bootstrap_signed.py`, loaded by
 `python3 scripts/test_plugin.py`.
-
-## Retired export scripts
-
-`scripts/release/sync-public.sh` and `scripts/release/export-fresh.sh` are
-retired from release use. They remain with `test_export.py` for the legacy
-regressions still invoked by `.github/workflows/ci.yml`,
-`scripts/ci/gate.sh`, and `scripts/ci/orchestrate.sh`. The signed receipt
-command lists in `scripts/ci/verify-gate.sh` and related tests also retain
-`test-export`. Removing these together requires a separate gate update.
-
-Run `python3 -B scripts/release/test_export.py` to check that retained
-behavior with synthetic repositories and fixture build/scan commands.
-Use the direct-push flow above for all releases.

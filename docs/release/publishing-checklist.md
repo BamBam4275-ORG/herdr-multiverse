@@ -107,8 +107,7 @@ tags.
   `test` (`cargo test --workspace --all-features --locked --no-fail-fast`),
   `release-build` (`scripts/build.sh`, then with
   `MV_TEST_PLUGIN_REQUIRE_CLI=1` and `MULTIVERSE_TEST_BIN` pointing at the
-  built binary `python3 -B scripts/test_plugin.py` and `python3 -B
-  scripts/release/test_export.py` for retained legacy export regressions),
+  built binary `python3 -B scripts/test_plugin.py`),
   `msrv` (`RUSTUP_TOOLCHAIN` pinned to the `rust-version` in `Cargo.toml`),
   `deny` (use PATH `cargo-deny` only when `cargo deny --version` prints
   exactly `cargo-deny 0.20.2`; otherwise
@@ -203,12 +202,6 @@ hook configuration before replacing it. See
 [`scripts/github-direct/README.md`](../../scripts/github-direct/README.md)
 for installer behavior, configuration, and scan ranges.
 
-`scripts/release/sync-public.sh`, `export-fresh.sh`, and `test_export.py`
-are marked retired. They remain because CI, the local gate, and its
-orchestrator still run the export regressions, and signed-receipt command
-lists still require that check. Their removal needs a coordinated gate
-update. They are no longer release preparation steps.
-
 ## 5. Each release
 
 1. Run `sh scripts/release/collect-changelog.sh` so every fragment is
@@ -284,14 +277,6 @@ GitHub repository settings, set by hand, outside of version control.
 
 ## 7. Gotchas we hit
 
-Export-script incidents below describe the retired flow.
-
-- **A POSIX pipeline hides the first command's exit status.** The
-  original export piped `git archive HEAD | tar -x`; a failing `git
-  archive` could be masked by a successful `tar -x` on a truncated
-  stream. Fixed (commit `f8e8a80`) by staging the archive to a file and
-  checking its own exit status before ever extracting it — this is why
-  `export-fresh.sh` writes to a `mktemp` file first.
 - **Linux-only CI failures that don't reproduce on macOS** (commit
   `7939faf`, discovered on the first public CI run): enumerating `/proc`
   on a shared Linux runner hits other users' (and root's) processes and
@@ -321,23 +306,10 @@ Export-script incidents below describe the retired flow.
   simply renaming the fixture. The general shape: a private-names
   false-positive can come from your own fixtures, not just from leaked
   real data.
-- **Docker being down blocks the only secrets scan.** When the operator's
-  Docker was down for maintenance, the gitleaks step in `export-fresh.sh`
-  silently skipped (it only runs `if command -v docker`). The release
-  notes for that cycle record running gitleaks through a separate,
-  checksum-verified Docker shim instead of skipping outright — a reminder
-  that a green export with Docker absent is not evidence gitleaks ran.
-  Homebrew's locally-installed gitleaks (a newer version than the
-  `v8.21.2` image pinned at the time) was also observed to flag the
-  redaction module's own test placeholders as false positives — a
-  locally-installed scanner can disagree with the pinned one used by the
-  script. Both are fixed now: the pin lives in
-  `scripts/release/gitleaks-version.sh` as a minimum version checked
-  against `.gitleaks.toml`, the Docker fallback has been removed (avoiding
-  broken default-context Docker calls when no local Docker VM is running),
-  and `export-fresh.sh` fails with an install message instead of skipping
-  when no eligible `gitleaks` binary is available. The direct-push hook
-  also refuses when gitleaks is missing (section 2).
+- **A missing scanner must block the push.** The direct-push hook refuses
+  when gitleaks is missing (section 2). The version pin lives in
+  `scripts/release/gitleaks-version.sh`; keep it aligned with the scanner
+  configuration in `.gitleaks.toml` when updating the CI secrets job.
 - **Every plugin reinstall changes the install root.** Reinstalling from
   a new release tag resolves to a new install directory each time, so
   anything that hardcoded the previous install's path (a symlink, a

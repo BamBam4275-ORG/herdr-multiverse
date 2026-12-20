@@ -1,6 +1,6 @@
 #!/bin/sh
-# Run the required local checks from AGENTS.md (plus release export and
-# private-names checks) and write a minisign-signed receipt for the current
+# Run the required local checks from AGENTS.md (plus the
+# private-names check) and write a minisign-signed receipt for the current
 # HEAD commit. Fails closed if the index or tracked worktree differs from
 # HEAD, if untracked non-ignored files exist, or if any check exits nonzero,
 # writing no receipt in those cases.
@@ -153,9 +153,8 @@ run_check() {
 }
 
 # Required set and order: AGENTS.md, plus scripts/test_plugin.py with
-# MV_TEST_PLUGIN_REQUIRE_CLI=1, scripts/release/test_export.py, and
-# scripts/check-private-names.sh. Names and commands are the canonical
-# ordered list verify-gate.sh requires.
+# MV_TEST_PLUGIN_REQUIRE_CLI=1 and scripts/check-private-names.sh. Names and
+# commands are the canonical ordered list verify-gate.sh requires.
 run_check cargo-build \
     "cargo build --workspace --locked" \
     cargo build --workspace --locked
@@ -205,10 +204,6 @@ fi
 record_command test-plugin \
     "MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py" \
     "$plugin_code"
-
-run_check test-export \
-    "python3 scripts/release/test_export.py" \
-    python3 scripts/release/test_export.py
 
 # Guard again right before execution so a removed/emptied deny-list cannot
 # silently turn check-private-names.sh into a skip mid-run.
