@@ -2249,13 +2249,21 @@ unsandboxed process running as the same user:
   there, but no lane writes. Creation and replacement use held directory
   descriptors with `O_NOFOLLOW|O_DIRECTORY` and inode checks before and after
   publication; symlinks and replaced directories refuse regeneration.
-  It holds three POSIX `sh` wrappers (mode `0755`). Guard directories remain
-  in fleet state after task removal; the runner has no prune hook.
+  It holds three POSIX `sh` wrappers (mode `0755`) and shell startup files
+  (mode `0600`), all published through the same no-follow writer. Guard
+  directories remain in fleet state after task removal; the runner has no prune hook.
   On the command route, the first line of
-  `launch.sh` is `PATH='<guard>'"${PATH:+:$PATH}" && export PATH`, and the
-  second line is the launch line that the dispatch preview prints. On the
-  native `agent start` route, the same words are appended to the setup
-  line typed into the pane.
+  `launch.sh` sources `<guard>/lane-env.sh`, and the second line is the
+  launch line that the dispatch preview prints. On the native `agent start`
+  route, the same source command is appended to the setup line typed into
+  the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
+  `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, and `.zlogin`
+  files chain the user's existing startup files, then restore the guard
+  prefix after system and user startup. The original `ZDOTDIR` (or HOME)
+  is retained, including changes made by those user files. The bash hook
+  chains an existing readable `BASH_ENV` file, then restores the prefix.
+  Existing `BASH_ENV` values must name a file directly; shell expansions
+  within that value are not evaluated by the chaining hook.
   - `launchctl` passes `print`, `list`, `print-disabled`, `print-cache`,
     `blame`, `version`, `help`, `procinfo` and `hostinfo` to
     `/bin/launchctl`.
@@ -2325,12 +2333,17 @@ Limits:
   Fleet-state placement prevents Codex seatbelt lane writes, but is not
   same-user isolation for other vendors. Regeneration repairs edited wrappers
   only at launch or the never-started retry.
-- On macOS, a login shell (`zsh -l`, `bash -l`, `sh -l`) runs
-  `path_helper` from `/etc/zprofile` or `/etc/profile`. That moves a
-  prepended directory behind `/bin`, so a vendor that runs each command in
-  a login shell reaches `/bin/launchctl` by name. Claude Code's Bash tool
-  was observed to keep a prepended directory first. Whether Codex's shell
-  tool does was not verified.
+- On macOS, login shells run `path_helper` from `/etc/zprofile` or
+  `/etc/profile`, which can move a prepended directory behind `/bin`.
+  On 2026-12-20, a Codex lane with the guard in its launch script resolved
+  `launchctl` to `/bin/launchctl`; its shell reported `/bin/zsh 569X`,
+  a non-login shell. This establishes lost PATH priority, not where it
+  was lost. The generated hooks restore priority for ordinary zsh startup
+  and noninteractive bash, including `zsh -lc` and `bash -lc`. They require
+  the vendor to preserve `ZDOTDIR` and `BASH_ENV` and allow startup files.
+  `zsh -f` and interactive bash are outside this coverage. Noninteractive
+  `sh -lc` ignores `ENV` on macOS, so it remains a known gap. Claude Code's Bash tool was observed
+  to keep a prepended directory first.
 - A bare-name deny-list prefix rule cannot see a verb that comes after an
   option (`systemctl --user stop x`), an empty argument, or a call made
   through `sh -c` or `env`. The whole-command absolute denies cover options
