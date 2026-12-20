@@ -272,7 +272,7 @@ commands are ready for production.
   upgrading from the Python reference.
 - [`docs/parity.md`](docs/parity.md): Python/Rust parity status.
 - [`docs/release/publishing-checklist.md`](docs/release/publishing-checklist.md):
-  how a release is gated, exported, and published.
+  how a release is gated and published.
 
 ## Configuration
 

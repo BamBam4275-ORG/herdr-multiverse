@@ -426,9 +426,14 @@ Project lane counts come from the project's routing log, the same count dispatch
 
 This repository pushes its own `main` directly to GitHub after the
 2026-12-19 squash cutover. Use `mirror` for this shared history. The `export`
-fields below describe the supported mode for projects with separate export
-histories. See the [publishing checklist](../release/publishing-checklist.md)
-for this repository's release flow.
+fields below describe an opt-in compatibility mode for projects that
+intentionally keep a separate source checkout/history whose GitHub remote
+does not share local `main`'s history. Set `[projects.<name>.github].source_tag`
+to a glob such as `v*-source` for those projects; the highest matching local
+tag marks the source commit represented by the export. `source_tag`,
+`kind: export`, and `last_export_at` belong to this compatibility mode.
+It is not this repository's release mechanism. See the
+[publishing checklist](../release/publishing-checklist.md) for its release flow.
 
 **Emitted.** `projects[].github` is the cached freshness object (`crates/mv-state/src/github_freshness.rs`) or `null` when that project has no cache file. Additive; `schema_version` stays `1`. `status --json` never probes git; `status --write` (and `write_tick`) re-probe entries older than 15 minutes before collecting. The probe is read-only: `git ls-remote`, and `git fetch --no-write-fetch-head` only when the remote sha is not yet local. It never pushes and never writes the working tree or index.
 
@@ -451,15 +456,15 @@ for this repository's release flow.
 | Field | Meaning |
 |---|---|
 | `projects[].github` | Cached freshness, or `null` when `<state>/github-freshness/<project>.json` is missing |
-| `kind` | `"mirror"` (compare local main to the remote branch), `"export"` (count source commits after the highest `source_tag` match), or `"none"` (no GitHub target) |
+| `kind` | `"mirror"` (compare local main to the remote branch), `"export"` (opt-in separate source history mode; count source commits after the highest `source_tag` match), or `"none"` (no GitHub target) |
 | `target` | Remote plus branch, with URL userinfo stripped |
 | `local_sha` / `remote_sha` | Tip shas when known; `null` otherwise. Export records the remote head for display only |
 | `behind` / `ahead` | How far GitHub lags local main, and the reverse. Export sets `behind` only |
-| `last_push_at` / `last_export_at` | Committer time of the remote sha (mirror) or the export marker (export); the unused field is `null` |
+| `last_push_at` / `last_export_at` | Committer time of the remote sha (mirror) or the source commit marked by the last export tag (opt-in compatibility mode); the unused field is `null` |
 | `checked_at` | When this cache file was last written |
 | `error` | Last probe error; a failed probe keeps previous counts, sets this, and updates `checked_at` |
 
-Plain `status` prints one short line per project when a cache file exists: `github: GitHub 3 commits behind local (unpushed; origin/main, pushed 2h ago)`, `github: GitHub export 5 source commits behind local (exported 1d ago)`, `github: up to date`, `github: no GitHub target`, or `github: unknown (<error>)`. `workers` uses the same short label (JSON key `github`). The board header shows `gh 3↓`, `gh ok`, `gh –`, or `gh ?`, and omits the label when there is no cache file.
+Plain `status` prints one short line per project when a cache file exists: `github: GitHub 3 commits behind local (unpushed; origin/main, pushed 2h ago)`, `github: GitHub export 5 source commits behind local (exported 1d ago)`, `github: up to date`, `github: no GitHub target`, or `github: unknown (<error>)`. `workers` uses the same short label (JSON key `github`). The `GitHub export ... source commits` label appears for projects using the separate source history compatibility mode. The board header shows `gh 3↓`, `gh ok`, `gh –`, or `gh ?`, and omits the label when there is no cache file.
 
 No-secrets: URL userinfo is stripped from `target` and from error strings. A halt reason is still redacted as in §5.
 

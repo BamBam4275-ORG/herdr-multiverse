@@ -30,7 +30,6 @@ COMMANDS = (
     ('cargo-doc', 'RUSTDOCFLAGS=-D warnings cargo doc --workspace --all-features --no-deps --locked'),
     ('cargo-deny', 'cargo deny check'),
     ('test-plugin', 'MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py'),
-    ('test-export', 'python3 scripts/release/test_export.py'),
     ('private-names', 'sh scripts/check-private-names.sh'),
 )
 

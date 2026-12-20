@@ -134,8 +134,15 @@ refreshes stale entries.
 |---|---|---|
 | `remote` | `origin` | Remote name in the project repo, or a URL/path |
 | `branch` | `main` | Remote branch |
-| `source_tag` | unset | Glob such as `v*-source`; when set, export mode counts source commits after the highest matching local tag |
+| `source_tag` | unset | Opt-in compatibility mode for a separate source history; glob such as `v*-source` counts source commits after the highest matching local tag |
 | `enabled` | `true` | `false` reports no GitHub target without probing |
+
+Use `source_tag` when a project intentionally keeps a separate source
+checkout/history and its GitHub remote does not share local `main`'s history.
+The matching local tag marks the source commit represented by the export;
+`status` and `workers` then show `GitHub export ... source commits`.
+This repository pushes `main` and version tags directly to GitHub and does
+not use this compatibility mode for releases.
 
 Without a table, a project with an `origin` remote is mirrored against
 `origin/main`; without `origin`, there is no GitHub target.
