@@ -775,7 +775,13 @@ fn raw_argv_refuses_suffixes_reordering_repeated_config_and_alias_paths() {
     for flag in ["--help", "-h"] {
         let output = command_output(&mut fixture.command(&["heavy", "suite", flag]));
         code(&output, 0);
-        assert!(String::from_utf8_lossy(&output.stdout).contains("accepts no arguments"));
+        let usage = String::from_utf8_lossy(&output.stdout);
+        assert!(usage.contains("accepts no arguments"), "{usage}");
+        // The feature is opt-in: help must say it is off until configured.
+        assert!(
+            usage.contains("off by default, opt-in only through a heavy.suites entry"),
+            "{usage}"
+        );
         assert!(!fixture.path("main/ran").exists());
         assert!(!fixture.path("config/heavy").exists());
     }
