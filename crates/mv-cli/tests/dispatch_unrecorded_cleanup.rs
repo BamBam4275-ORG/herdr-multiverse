@@ -226,7 +226,14 @@ fn a_writer_lane_with_its_brief_is_rolled_back_when_record_dispatch_fails() {
         return;
     }
 
-    let output = dispatch_with(&sandbox, None, "builder", &["--yes"]);
+    let input = sandbox.root.join("notes.md");
+    fs::write(&input, "dispatch input\n").unwrap();
+    let output = dispatch_with(
+        &sandbox,
+        None,
+        "builder",
+        &["--yes", "--input", input.to_str().unwrap()],
+    );
     assert_code(&output, 1);
     assert!(stderr(&output).contains("routing log"), "{}", dump(&output));
     assert!(!lane_path(&sandbox, &task).exists(), "{}", dump(&output));
@@ -318,6 +325,163 @@ fn a_lane_with_uncommitted_changes_is_kept() {
         "{}",
         dump(&output)
     );
+}
+
+/// A hook's unrelated task state is not dispatch-owned scaffolding, even
+/// when the project ignores `.multiverse/`. Each path must stop cleanup
+/// independently; the other task's directory is not this attempt's.
+#[test]
+fn unrelated_multiverse_files_keep_the_lane() {
+    for ignored in [false, true] {
+        for relative in [
+            ".multiverse/not-owned.txt",
+            ".multiverse/tasks/another-task/brief.md",
+        ] {
+            let sandbox = Sandbox::new();
+            if ignored {
+                ignore_task_state(&sandbox);
+            }
+            let task = predicted_task(&sandbox, "builder");
+            failing_checkout_hook(
+                &sandbox,
+                &format!(
+                    "    mkdir -p .multiverse/tasks/another-task\n    echo 'not ours' > {relative}"
+                ),
+            );
+
+            let output = dispatch_with(&sandbox, None, "builder", &["--yes"]);
+            assert_code(&output, 1);
+            let lane = lane_path(&sandbox, &task);
+            assert!(lane.exists(), "{}", dump(&output));
+            assert_eq!(
+                fs::read_to_string(lane.join(relative)).unwrap(),
+                "not ours\n",
+                "{}",
+                dump(&output)
+            );
+            assert!(branch_exists(&sandbox, &task));
+            assert!(
+                stderr(&output).contains("warning: dispatch:")
+                    && stderr(&output).contains("uncommitted changes"),
+                "{}",
+                dump(&output)
+            );
+        }
+    }
+}
+
+/// The expected brief bytes come from the launch, not a later directory
+/// snapshot that would mistake another writer's edits for our scaffold.
+#[test]
+fn a_modified_dispatch_brief_keeps_the_lane() {
+    let sandbox = Sandbox::new();
+    ignore_task_state(&sandbox);
+    let task = predicted_task(&sandbox, "builder");
+    if !read_only_routing_log(&sandbox) {
+        return;
+    }
+    let lane = lane_path(&sandbox, &task);
+    let brief = lane.join(".multiverse/tasks").join(&task).join("brief.md");
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "modify-brief-herdr.sh",
+        &format!(
+            "if [ -f {brief} ]; then echo 'unrelated edit' >> {brief}; fi",
+            brief = sh_quote(&brief),
+        ),
+    );
+
+    let output = dispatch_with(&sandbox, Some(&herdr), "builder", &["--yes"]);
+    assert_code(&output, 1);
+    assert!(lane.exists(), "{}", dump(&output));
+    assert!(fs::read_to_string(&brief)
+        .unwrap()
+        .contains("unrelated edit"));
+    assert!(branch_exists(&sandbox, &task));
+    assert!(
+        stderr(&output).contains("warning: dispatch:")
+            && stderr(&output).contains("uncommitted changes"),
+        "{}",
+        dump(&output)
+    );
+}
+
+/// The parent repository can still check branch ancestry, but the lane's
+/// damaged git pointer makes its status unknowable. Never force-remove it.
+#[test]
+fn a_lane_is_kept_when_git_status_fails() {
+    let sandbox = Sandbox::new();
+    ignore_task_state(&sandbox);
+    let task = predicted_task(&sandbox, "builder");
+    failing_checkout_hook(
+        &sandbox,
+        "    printf 'gitdir: missing-git-directory\\n' > .git",
+    );
+
+    let output = dispatch_with(&sandbox, None, "builder", &["--yes"]);
+    assert_code(&output, 1);
+    let lane = lane_path(&sandbox, &task);
+    assert!(lane.exists(), "{}", dump(&output));
+    assert_eq!(
+        fs::read_to_string(lane.join(".git")).unwrap(),
+        "gitdir: missing-git-directory\n"
+    );
+    assert!(branch_exists(&sandbox, &task));
+    assert!(
+        stderr(&output).contains("warning: dispatch:")
+            && stderr(&output).contains("git status in lane:"),
+        "{}",
+        dump(&output)
+    );
+}
+
+/// Make the append-failure seam unreadable too, after the brief exists.
+/// Neither a reader's task directory nor a writer's lane may be removed
+/// without proof that the log does not record this task.
+#[test]
+fn an_unreadable_routing_log_keeps_all_artifacts() {
+    for role in ["scout", "builder"] {
+        let sandbox = Sandbox::new();
+        ignore_task_state(&sandbox);
+        let task = predicted_task(&sandbox, role);
+        if !read_only_routing_log(&sandbox) {
+            return;
+        }
+        let cwd = if role == "builder" {
+            lane_path(&sandbox, &task)
+        } else {
+            sandbox.project.clone()
+        };
+        let brief = cwd.join(".multiverse/tasks").join(&task).join("brief.md");
+        let log = sandbox.project.join(".multiverse/routing.log");
+        let herdr = herdr_wrapper(
+            &sandbox,
+            "unreadable-log-herdr.sh",
+            &format!(
+                "if [ -f {brief} ]; then chmod 000 {log}; fi",
+                brief = sh_quote(&brief),
+                log = sh_quote(&log),
+            ),
+        );
+
+        let output = dispatch_with(&sandbox, Some(&herdr), role, &["--yes"]);
+        let unreadable = fs::read(&log).is_err();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(unreadable, "the hook must make the log unreadable");
+        assert_code(&output, 1);
+        assert!(brief.exists(), "{}", dump(&output));
+        assert!(
+            stderr(&output).contains("warning: dispatch:")
+                && stderr(&output).contains("routing log could not be read"),
+            "{}",
+            dump(&output)
+        );
+        if role == "builder" {
+            assert!(cwd.exists());
+            assert!(branch_exists(&sandbox, &task));
+            assert!(base_ref_exists(&sandbox, &task));
+        }
+    }
 }
 
 /// A lane some live pane has as its working directory is never removed.

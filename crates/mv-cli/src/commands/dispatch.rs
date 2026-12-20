@@ -5437,6 +5437,7 @@ fn discard_unrecorded_leftovers(
     project_root: &Path,
     task_id: &str,
     into: Option<&str>,
+    scaffold: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), String> {
     let state = project_root.join(".multiverse");
     let mut directories = vec![state.join("tasks").join(task_id)];
@@ -5477,7 +5478,7 @@ fn discard_unrecorded_leftovers(
     if lane.exists() {
         // `worktree remove --force` below discards uncommitted work; only
         // this module's own `.multiverse/` scaffolding may be there.
-        if lane_has_uncommitted_changes(&lane)? {
+        if lane_has_uncommitted_changes(&lane, scaffold)? {
             return Err(format!("lane {task_id} has uncommitted changes"));
         }
         let panes = herdr_records(argv::pane_list(None), "panes")
@@ -5505,14 +5506,24 @@ fn discard_unrecorded_leftovers(
     Ok(())
 }
 
-/// Whether `lane`'s working tree or index differs from its checkout
-/// anywhere outside `.multiverse/` (the brief, inputs and other task state
-/// dispatch itself writes there). `Err` when git cannot tell.
-fn lane_has_uncommitted_changes(lane: &Path) -> Result<bool, String> {
+/// Whether `lane` has any changes except unchanged, untracked files this
+/// attempt wrote. Include ignored files: a project's `.gitignore` must not
+/// hide unrelated task state from a forced worktree removal. Older queue
+/// attempts have no in-memory ownership evidence, so exempt nothing.
+fn lane_has_uncommitted_changes(
+    lane: &Path,
+    scaffold: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<bool, String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(lane)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+        ])
         .output()
         .map_err(|error| format!("git: {error}"))?;
     if !output.status.success() {
@@ -5521,16 +5532,40 @@ fn lane_has_uncommitted_changes(lane: &Path) -> Result<bool, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let status = String::from_utf8_lossy(&output.stdout);
-    Ok(status
-        .split('\0')
-        .filter(|record| !record.is_empty())
-        .any(|record| {
-            // A staged rename or copy is a change whatever its paths.
-            let path = record.get(3..).unwrap_or("");
-            matches!(record.as_bytes().first(), Some(b'R' | b'C'))
-                || (path != ".multiverse" && !path.starts_with(".multiverse/"))
-        }))
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|r| !r.is_empty())
+    {
+        // All tracked/index changes count, including renames and copies.
+        if !record.starts_with(b"?? ") && !record.starts_with(b"!! ") {
+            return Ok(true);
+        }
+        let Ok(path) = std::str::from_utf8(&record[3..]) else {
+            return Ok(true);
+        };
+        let Some(expected) = scaffold.get(Path::new(path)) else {
+            return Ok(true);
+        };
+        // Refuse symlinks at every component, even if they resolve to the
+        // expected bytes. Only regular files in real directories are ours.
+        let mut full = lane.to_path_buf();
+        for component in Path::new(path).components() {
+            full.push(component);
+            let metadata = std::fs::symlink_metadata(&full)
+                .map_err(|error| format!("inspect {}: {error}", full.display()))?;
+            if metadata.file_type().is_symlink() {
+                return Ok(true);
+            }
+        }
+        if !full.is_file()
+            || std::fs::read(&full).map_err(|error| format!("read {}: {error}", full.display()))?
+                != *expected
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// One `git -C project_root` call for [`discard_unrecorded_leftovers`];
@@ -5838,6 +5873,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 &project_root,
                 &ticket.task_id,
                 into.as_deref(),
+                &BTreeMap::new(),
             ) {
                 release_drain_trial(&mut store);
                 return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
@@ -5888,6 +5924,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                     &project_root,
                     &ticket.task_id,
                     into.as_deref(),
+                    &store.unrecorded_scaffold,
                 ) {
                     eprintln!(
                         "warning: dispatch queue: {} left leftovers: {cleanup}",
@@ -6116,10 +6153,15 @@ pub(super) struct RealDispatchStore {
     queued_task: Option<String>,
     /// Card `20261220-b-9f452d`: the task id [`prepare`](DispatchStore::prepare)
     /// found wholly unused — no task or input directory, lane, or branch
-    /// under it — before creating anything, so whatever exists under it
-    /// after a failure before `record_dispatch` is this attempt's own.
+    /// under it — before creating anything. Forced lane removal still
+    /// requires per-file ownership evidence after a failed attempt.
     /// Read by [`Self::discard_unrecorded_attempt`].
     claimed_task: Option<String>,
+    /// Exact relative paths and bytes written by this attempt before the
+    /// dispatch record. Never infer ownership from a task directory prefix.
+    /// Status and launch files are written only after the record, so neither
+    /// is disposable during unrecorded-start cleanup.
+    unrecorded_scaffold: BTreeMap<PathBuf, Vec<u8>>,
     /// A drained queue ticket's frozen brief, which
     /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
     /// fresh one. `None` for every live dispatch.
@@ -6219,6 +6261,7 @@ impl RealDispatchStore {
             pinned_seat: resolved.pinned_seat,
             queued_task: None,
             claimed_task: None,
+            unrecorded_scaffold: BTreeMap::new(),
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -6356,6 +6399,7 @@ impl RealDispatchStore {
             pinned_seat: None,
             queued_task: None,
             claimed_task: None,
+            unrecorded_scaffold: BTreeMap::new(),
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -6755,7 +6799,8 @@ impl RealDispatchStore {
     /// would remove, the lane path, and the owner branch. Checked under the
     /// project lock just before [`prepare`](DispatchStore::prepare) creates
     /// anything, so a later rollback can only ever remove what this attempt
-    /// itself created. Anything it cannot inspect counts as present.
+    /// itself created, subject to the lane's per-file ownership check.
+    /// Anything it cannot inspect counts as present.
     fn task_id_unused(&self, candidate: &str) -> bool {
         let state = self.project_root.join(".multiverse");
         let mut paths = vec![
@@ -6809,6 +6854,7 @@ impl RealDispatchStore {
             &self.project_root,
             &task_id,
             self.into.as_deref(),
+            &self.unrecorded_scaffold,
         ) {
             eprintln!("warning: dispatch: {task_id} left leftovers: {reason}");
         }
@@ -7957,6 +8003,7 @@ impl DispatchStore for RealDispatchStore {
     /// checkout for a reader), mint the agent name, and render the brief —
     /// everything [`PreparedLaunch`] carries. Runs under both locks.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
+        self.unrecorded_scaffold.clear();
         self.snapshot_lane_env()?;
         self.isolated = self.write_scope != "none";
         let cwd = if self.isolated {
@@ -8020,6 +8067,21 @@ impl DispatchStore for RealDispatchStore {
                     .create(&self.task_id, "HEAD")
                     .map_err(|e| RunnerError::Refused(format!("worktree create: {e}")))?,
             };
+            if self.into.is_none() {
+                // `Worktrees::create` also writes this self-ignoring marker.
+                // Match its generated bytes, never a snapshot of whatever
+                // a checkout hook may have left there (keep in sync with
+                // mv_state::worktrees::ensure_state_dir).
+                self.unrecorded_scaffold.insert(
+                    PathBuf::from(".multiverse/.gitignore"),
+                    b"# Multiverse's own artifacts. Not the project's.\n*\n\n\
+# ...except the one file a human writes: this project's own role\n\
+# chains (OPEN-QUESTIONS.md Q18). A routing decision that cannot be\n\
+# committed is one that vanishes with the checkout.\n\
+!roster.toml\n"
+                        .to_vec(),
+                );
+            }
             self.branch = lane.branch;
             lane.path
         } else {
@@ -8066,9 +8128,18 @@ impl DispatchStore for RealDispatchStore {
                         "--input {raw:?}: another --input already uses the basename {basename:?}"
                     )));
                 }
-                std::fs::copy(&source, inputs_dir.join(&basename))
+                let expected = std::fs::read(&source)
                     .map_err(|e| RunnerError::Refused(format!("--input {raw:?}: {e}")))?;
-                context.push(format!(".multiverse/inputs/{}/{basename}", self.task_id));
+                let destination = inputs_dir.join(&basename);
+                let fresh = matches!(destination.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                std::fs::copy(&source, &destination)
+                    .map_err(|e| RunnerError::Refused(format!("--input {raw:?}: {e}")))?;
+                let relative = format!(".multiverse/inputs/{}/{basename}", self.task_id);
+                if fresh {
+                    self.unrecorded_scaffold
+                        .insert(PathBuf::from(&relative), expected);
+                }
+                context.push(relative);
             }
             context
         };
@@ -8258,9 +8329,22 @@ impl DispatchStore for RealDispatchStore {
         // Card 20261219-b-888291: `write_brief` has just created the task
         // directory, fresh; the cited copies the brief lists land in it
         // before anything is logged or any agent exists.
-        let task_dir = launch.cwd.join(".multiverse/tasks").join(&launch.task_id);
+        let relative_task = PathBuf::from(".multiverse/tasks").join(&launch.task_id);
+        self.unrecorded_scaffold.insert(
+            relative_task.join("brief.md"),
+            launch.brief.as_bytes().to_vec(),
+        );
+        let task_dir = launch.cwd.join(&relative_task);
         write_cited_copies(&task_dir, &self.cited)
             .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
+        for entry in &self.cited {
+            if let CitedOutcome::Copied { bytes, .. } = &entry.outcome {
+                self.unrecorded_scaffold.insert(
+                    relative_task.join("cited").join(entry.copy_name()),
+                    bytes.clone(),
+                );
+            }
+        }
         let when = mv_core::time::now_stamp();
         let mut line = format!(
             "{when}\tevent=dispatch\ttask={task}\tproject={project}\trole={role}\taccount={account}\t\
