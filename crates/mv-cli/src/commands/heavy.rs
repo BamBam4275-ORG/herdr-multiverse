@@ -930,19 +930,29 @@ fn operator_home() -> Result<PathBuf, Failure> {
     });
     #[cfg(not(target_os = "macos"))]
     {
-        let output = Command::new("/usr/bin/getent")
-            .env_clear()
-            .args(["passwd", &uid.to_string()])
-            .output()
-            .map_err(operation)?;
-        if !output.status.success() {
-            return Err(operation(
-                "could not resolve operator home from account database",
-            ));
-        }
-        let account = String::from_utf8_lossy(&output.stdout);
-        absolute_home(account.split(':').nth(5).unwrap_or(""))
+        getent_operator_home(uid, |args| {
+            Command::new("/usr/bin/getent")
+                .env_clear()
+                .args(args)
+                .output()
+        })
     }
+}
+
+/// The account helper is the only process boundary; tests provide its output.
+#[cfg(any(not(target_os = "macos"), test))]
+fn getent_operator_home(
+    uid: u32,
+    mut getent: impl FnMut(&[&str]) -> std::io::Result<std::process::Output>,
+) -> Result<PathBuf, Failure> {
+    let output = getent(&["passwd", &uid.to_string()]).map_err(operation)?;
+    if !output.status.success() {
+        return Err(operation(
+            "could not resolve operator home from account database",
+        ));
+    }
+    let account = String::from_utf8_lossy(&output.stdout);
+    absolute_home(account.split(':').nth(5).unwrap_or(""))
 }
 
 fn absolute_home(home: &str) -> Result<PathBuf, Failure> {
@@ -1312,7 +1322,19 @@ fn decimal(text: &str) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 fn caller_process(pid: u32) -> Option<CallerProcess> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    read_caller_proc_status(pid, |path| std::fs::read_to_string(path))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_caller_proc_status(
+    pid: u32,
+    mut read: impl FnMut(&str) -> std::io::Result<String>,
+) -> Option<CallerProcess> {
+    parse_caller_proc_status(pid, &read(&format!("/proc/{pid}/status")).ok()?)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_caller_proc_status(pid: u32, text: &str) -> Option<CallerProcess> {
     let field = |key: &str| -> Option<&str> {
         let mut values = text.lines().filter_map(|line| line.strip_prefix(key));
         let value = values.next()?.trim();
@@ -2151,6 +2173,16 @@ impl SuiteService {
         })
     }
 
+    fn for_operator(
+        executable: &Path,
+        config: &Path,
+        launchd: bool,
+        uid: u32,
+        home: impl FnOnce() -> Result<PathBuf, Failure>,
+    ) -> Result<Self, Failure> {
+        Self::new(executable, config, &home()?, launchd, uid).map_err(Failure::Config)
+    }
+
     fn target(&self) -> String {
         format!("gui/{}/{SUITE_SERVICE_LABEL}", self.uid)
     }
@@ -2492,10 +2524,9 @@ fn suite_service(args: &ArgMatches) -> Result<(), Failure> {
         mv_engine::codex_execpolicy::validate_broker_locations(&executable, &config_path, &config)
             .map_err(operation)?;
     }
-    let home = service_home()?;
     let uid = rustix::process::getuid().as_raw();
-    let service = SuiteService::new(&executable, &config_path, &home, launchd, uid)
-        .map_err(Failure::Config)?;
+    let service =
+        SuiteService::for_operator(&executable, &config_path, launchd, uid, service_home)?;
     let mut manager = |words: &[&str]| -> std::io::Result<Option<String>> {
         let (command, _) = service_manager(words)
             .ok_or_else(|| std::io::Error::other("unsupported service manager"))?;
@@ -3222,7 +3253,14 @@ fn registered_lane(root: &Path, lane: &Path, task: &str) -> bool {
 /// registered project's lane, then exit. Not a daemon and no extra rights:
 /// it is the operator's own `heavy run --pool remote` queue and slot path.
 fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
-    if !supervisor_caller_allowed(caller_process, std::process::id())
+    suite_serve_with_caller(args, caller_process)
+}
+
+fn suite_serve_with_caller(
+    args: &ArgMatches,
+    read: impl FnMut(u32) -> Option<CallerProcess>,
+) -> Result<(), Failure> {
+    if !supervisor_caller_allowed(read, std::process::id())
         || std::env::var_os("MULTIVERSE_TASK_ID").is_some()
         || std::env::current_dir()
             .ok()
@@ -3875,6 +3913,168 @@ mod tests {
         }
     }
 
+    #[test]
+    fn operator_home_reads_getent_passwd_and_fails_closed() {
+        const PASSWD: &[u8] = b"op:x:1000:1000:Operator:/home/op:/bin/sh\n";
+        let lookup = |output: std::process::Output| {
+            let mut calls = Vec::new();
+            let home = super::getent_operator_home(1000, |args| {
+                calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+                Ok(output.clone())
+            });
+            assert_eq!(calls, [vec!["passwd", "1000"]]);
+            home
+        };
+        assert_eq!(
+            lookup(command_output(0, PASSWD, b"")).unwrap(),
+            Path::new("/home/op")
+        );
+        for output in [
+            command_output(1, PASSWD, b""),
+            command_output(0, b"", b""),
+            command_output(0, b"op:x:1000:1000:Operator\n", b""),
+            command_output(0, b"not a passwd record\n", b""),
+            command_output(0, b"op:x:1000:1000:Operator::/bin/sh\n", b""),
+            command_output(0, b"op:x:1000:1000:Operator:home/op:/bin/sh\n", b""),
+        ] {
+            assert!(lookup(output).is_err());
+        }
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            assert!(super::getent_operator_home(1000, |args| {
+                assert_eq!(args, ["passwd", "1000"]);
+                Err(Error::from(kind))
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn getent_failure_prevents_service_files_and_manager_calls() {
+        use super::{getent_operator_home, SuiteService};
+        use crate::exit::Failure;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let passwd = format!("op:x:1000:1000:Operator:{}:/bin/sh\n", home.display());
+        let mut calls = Vec::new();
+        let error = SuiteService::for_operator(
+            Path::new("/opt/mv/multiverse"),
+            Path::new("/etc/mv/config.toml"),
+            false,
+            1000,
+            || getent_operator_home(1000, |_| Ok(command_output(1, passwd.as_bytes(), b""))),
+        )
+        .and_then(|service| {
+            service
+                .install(
+                    true,
+                    &mut |args| {
+                        calls.push(args.join(" "));
+                        Ok(None)
+                    },
+                    &mut Vec::new(),
+                )
+                .map_err(Failure::Config)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, Failure::Operation(message) if message.contains("from account database"))
+        );
+        assert!(calls.is_empty());
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    const PROC_STATUS: &str = "Name:\tmultiverse\nState:\tR (running)\nPid:\t22\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n";
+
+    #[test]
+    fn caller_proc_status_requires_each_unambiguous_well_formed_field() {
+        use super::{parse_caller_proc_status, CallerProcess};
+        assert_eq!(
+            parse_caller_proc_status(22, PROC_STATUS),
+            Some(CallerProcess {
+                pid: 22,
+                parent: 1,
+                uid: 1000,
+                comm: "multiverse".into(),
+            })
+        );
+        for field in [
+            "Name:\tmultiverse\n",
+            "Pid:\t22\n",
+            "PPid:\t1\n",
+            "Uid:\t1000\t1000\t1000\t1000\n",
+        ] {
+            for replacement in [String::new(), field.repeat(2), field.replacen(':', "=", 1)] {
+                let text = PROC_STATUS.replace(field, &replacement);
+                assert_eq!(parse_caller_proc_status(22, &text), None, "{text:?}");
+            }
+        }
+        for (from, to) in [
+            ("multiverse", ""),
+            ("multiverse", "multi\tverse"),
+            ("multiverse", "multi\0verse"),
+            ("Pid:\t22", "Pid:\t23"),
+            ("Pid:\t22", "Pid:\tx"),
+            ("Pid:\t22", "Pid:\t+22"),
+            ("Pid:\t22", "Pid:\t4294967296"),
+            ("PPid:\t1", "PPid:\t"),
+            ("PPid:\t1", "PPid:\tx"),
+            ("PPid:\t1", "PPid:\t-1"),
+            ("PPid:\t1", "PPid:\t+1"),
+            ("PPid:\t1", "PPid:\t4294967296"),
+        ] {
+            let text = PROC_STATUS.replace(from, to);
+            assert_eq!(parse_caller_proc_status(22, &text), None, "{text:?}");
+        }
+        let uids = "1000\t1000\t1000\t1000";
+        for value in ["", "1000", "1000 1000 1000", "1000 1000 1000 1000 1000"] {
+            let text = PROC_STATUS.replace(uids, value);
+            assert_eq!(parse_caller_proc_status(22, &text), None, "{text:?}");
+        }
+        for index in 0..4 {
+            for value in ["1001", "x", "-1000", "+1000", "4294967296"] {
+                let mut fields = ["1000"; 4];
+                fields[index] = value;
+                let text = PROC_STATUS.replace(uids, &fields.join("\t"));
+                assert_eq!(parse_caller_proc_status(22, &text), None, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn caller_proc_reader_failures_refuse_before_supervisor_service_config_or_state() {
+        use super::{read_caller_proc_status, suite_serve_with_caller, supervisor_caller_allowed};
+        use crate::exit::Failure;
+        let mut paths = Vec::new();
+        let observed = read_caller_proc_status(22, |path| {
+            paths.push(path.to_owned());
+            Ok(PROC_STATUS.to_owned())
+        });
+        assert_eq!(paths, ["/proc/22/status"]);
+        assert_eq!(observed.unwrap().parent, 1);
+        assert!(supervisor_caller_allowed(
+            |pid| read_caller_proc_status(pid, |_| Ok(PROC_STATUS.to_owned())),
+            22
+        ));
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            assert!(read_caller_proc_status(22, |_| Err(Error::from(kind))).is_none());
+            let mut calls = 0;
+            // Empty matches deliberately cannot supply config arguments. The
+            // caller refusal must precede that access and the manager query.
+            let error = suite_serve_with_caller(&clap::ArgMatches::default(), |pid| {
+                calls += 1;
+                read_caller_proc_status(pid, |path| {
+                    assert_eq!(path, format!("/proc/{pid}/status"));
+                    Err(Error::from(kind))
+                })
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, Failure::Operation(message) if message.contains("cannot run from a dispatched lane"))
+            );
+            assert_eq!(calls, 1, "{kind:?}");
+        }
+    }
+
     /// Answer the two `dscl` lookups in order, recording each argv.
     fn dscl_lookup(
         search: std::process::Output,
@@ -4292,6 +4492,56 @@ mod tests {
 ExecStart={ path=/opt/mv/multiverse ; argv[]=/opt/mv/multiverse --config /etc/mv/config.toml heavy suite-serve ; ignore_errors=no ; start_time=[Thu 2026-12-17 10:00:00 UTC] ; stop_time=[n/a] ; pid=30 ; code=(null) ; status=0/0 }
 FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
 ";
+
+    #[test]
+    fn systemd_query_requests_the_fixed_unit_and_all_identity_properties() {
+        let service = super::SuiteService::new(
+            Path::new("/opt/mv/multiverse"),
+            Path::new("/etc/mv/config.toml"),
+            Path::new("/home/op"),
+            false,
+            1000,
+        )
+        .unwrap();
+        let mut calls = Vec::new();
+        let job = service
+            .query(&mut |args| {
+                calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+                Ok(Some(SYSTEMD_RUNNING.to_owned()))
+            })
+            .unwrap();
+        assert_eq!(
+            calls,
+            [vec![
+                "--user",
+                "show",
+                "-p",
+                "MainPID",
+                "-p",
+                "ExecStart",
+                "-p",
+                "FragmentPath",
+                "multiverse-heavy-suite.service",
+            ]]
+        );
+        assert!(job.running);
+        assert_eq!(job.pid, Some(30));
+        assert_eq!(job.program, "/opt/mv/multiverse");
+        assert_eq!(
+            job.arguments,
+            [
+                "/opt/mv/multiverse",
+                "--config",
+                "/etc/mv/config.toml",
+                "heavy",
+                "suite-serve"
+            ]
+        );
+        assert_eq!(
+            job.definition,
+            "/home/op/.config/systemd/user/multiverse-heavy-suite.service"
+        );
+    }
 
     #[test]
     fn supervisor_identity_requires_the_service_managers_main_pid() {
