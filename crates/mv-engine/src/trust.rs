@@ -56,8 +56,7 @@ pub const AGENT_KINDS: &[&str] = &[
 /// `Bash(rm *)` is deliberately NOT here: it cuts on `write_scope`, not
 /// role — a grok WRITER runs in its own isolated worktree and needs `rm` to
 /// clean it up, while a grok READER runs in the shared project root and
-/// still must not (`GROK_READER_NEVER_LIST` in the Python original, not yet
-/// ported here).
+/// still must not ([`GROK_READER_NEVER_LIST`]).
 ///
 /// **THE ACCEPTED COST:** grok under `--always-approve` auto-approves `rm`
 /// unless denied, with no Claude-style critical-path stall — so a grok
@@ -67,8 +66,9 @@ pub const AGENT_KINDS: &[&str] = &[
 /// spelling fleet-wide punished writers without closing it.
 ///
 /// [`service_manager_never_list`] follows the Oracle's rules (card
-/// `20261220-b-b69dd6`). This list is not yet wired into the Rust
-/// dispatch's grok launch args; the lane's `PATH` guard still applies.
+/// `20261220-b-b69dd6`). Every dispatched grok seat carries this list as
+/// repeated `--deny` arguments through [`grok_specialist_launch_args`]
+/// (card `20261220-b-cad1b8`).
 pub fn grok_never_list(home: &Path) -> Vec<String> {
     let mut rules = grok_oracle_never_list(home);
     rules.extend(service_manager_never_list());
@@ -357,6 +357,37 @@ pub fn grok_reader_worktrees_deny(project_root: &Path) -> String {
         "Edit({}/**)",
         project_root.join(".multiverse").join("worktrees").display()
     )
+}
+
+/// Grok's deny lever (`grok --help`: `--deny <RULE>`, "Permission deny
+/// rule"). Unlike Claude's variadic [`CLAUDE_DISALLOWED_TOOLS_FLAG`], it
+/// takes exactly one rule, so it is repeated before every rule.
+pub const GROK_DENY_FLAG: &str = "--deny";
+
+/// The deny arguments a dispatched grok seat's launch carries after its
+/// native model/effort args (`mv_herdr::argv::native_args`) — the grok
+/// counterpart of [`claude_specialist_launch_args`] (card
+/// `20261220-b-cad1b8`). Every seat gets [`grok_never_list`] (which already
+/// carries [`service_manager_never_list`] and the `herdr` denies); a
+/// reader (`write_scope == "none"`) also gets [`GROK_READER_NEVER_LIST`]
+/// and [`grok_reader_worktrees_deny`] for `project_root`, the same role
+/// cut the claude path makes. Each rule is its own argv element after its
+/// own [`GROK_DENY_FLAG`], so both launch routes quote it the same way
+/// they quote the claude rules.
+pub fn grok_specialist_launch_args(
+    home: &Path,
+    write_scope: &str,
+    project_root: &Path,
+) -> Vec<String> {
+    let mut rules = grok_never_list(home);
+    if write_scope == "none" {
+        rules.extend(GROK_READER_NEVER_LIST.iter().map(|s| s.to_string()));
+        rules.push(grok_reader_worktrees_deny(project_root));
+    }
+    rules
+        .into_iter()
+        .flat_map(|rule| [GROK_DENY_FLAG.to_string(), rule])
+        .collect()
 }
 
 /// Claude's own name for what grok calls `--always-approve`
@@ -888,6 +919,48 @@ mod tests {
         assert_eq!(
             grok_reader_worktrees_deny(Path::new("/projects/demo")),
             "Edit(/projects/demo/.multiverse/worktrees/**)"
+        );
+    }
+
+    /// Card `20261220-b-cad1b8`: a writer gets exactly the fleet list, each
+    /// rule behind its own `--deny`. Falsifier: emit `--deny` once
+    /// (claude's variadic shape) or drop the service-manager rules.
+    #[test]
+    fn grok_writer_launch_args_deny_every_never_list_rule_one_flag_each() {
+        let home = Path::new("/home/demo");
+        let args = grok_specialist_launch_args(home, "declared", Path::new("/projects/demo"));
+        let expected: Vec<String> = grok_never_list(home)
+            .into_iter()
+            .flat_map(|rule| ["--deny".to_string(), rule])
+            .collect();
+        assert_eq!(args, expected);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--deny", "Bash(launchctl bootout *)"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--deny", "Bash(/bin/launchctl)"]));
+        assert!(!args.iter().any(|a| a == "Bash(rm *)"));
+        assert!(!args.iter().any(|a| a.contains(".multiverse/worktrees")));
+    }
+
+    /// Card `20261220-b-cad1b8`: a reader adds the `rm` and worktrees
+    /// denies after the fleet list, matching the claude role cut.
+    #[test]
+    fn grok_reader_launch_args_add_rm_and_the_worktrees_deny() {
+        let home = Path::new("/home/demo");
+        let project = Path::new("/projects/demo");
+        let args = grok_specialist_launch_args(home, "none", project);
+        let writer = grok_specialist_launch_args(home, "declared", project);
+        assert_eq!(&args[..writer.len()], writer.as_slice());
+        assert_eq!(
+            &args[writer.len()..],
+            [
+                "--deny",
+                "Bash(rm *)",
+                "--deny",
+                "Edit(/projects/demo/.multiverse/worktrees/**)",
+            ]
         );
     }
 

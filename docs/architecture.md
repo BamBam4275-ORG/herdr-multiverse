@@ -341,8 +341,8 @@ Calls reaching a wrapper pass its read-only allow list to the real binary;
 other calls reaching it exit 126. Claude deny rules cover exact and
 argument-taking state-changing pairs and deny the covered absolute binaries
 outright, including queries, so queries must use names on `PATH`. The Grok
-never list contains the same rules, but dispatch does not yet supply that list
-to Grok seats. Codex has no extra exec-policy rule.
+never list contains the same rules, and dispatch passes it to every Grok seat
+as repeated `--deny` arguments. Codex has no extra exec-policy rule.
 
 PATH reassignment, `env -i`, shell rc files, command wrappers and macOS login
 shell `path_helper` can discard or reorder the prefix. An unsandboxed same-user

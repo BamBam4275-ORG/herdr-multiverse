@@ -8014,6 +8014,24 @@ impl DispatchStore for RealDispatchStore {
                 &self.write_scope,
                 &self.project_root,
             ));
+        } else if self.account.kind == "grok" {
+            // Card 20261220-b-cad1b8: a dispatched grok seat gets the
+            // Oracle's never list (and the reader denies for a reader) as
+            // repeated `--deny` rules, through the same `native_args` both
+            // launch routes already quote. Same home refusal as above.
+            let home = mv_config::load::resolve_home_dir().ok_or_else(|| {
+                RunnerError::Refused(
+                    "cannot resolve a home directory for the grok seat (no $HOME and no \
+                     passwd entry for the current user) — refusing rather than writing \
+                     deny-list rules anchored at /"
+                        .to_string(),
+                )
+            })?;
+            native_args.extend(mv_engine::trust::grok_specialist_launch_args(
+                &home,
+                &self.write_scope,
+                &self.project_root,
+            ));
         }
         let short = self
             .config
@@ -13561,11 +13579,25 @@ review_scope = "repo"
     }
 
     impl HomeEnvGuard {
-        fn unset() -> Self {
+        fn lock() -> std::sync::MutexGuard<'static, ()> {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn unset() -> Self {
+            let held = Self::lock();
             let previous = std::env::var_os("HOME");
             std::env::remove_var("HOME");
+            Self {
+                previous,
+                _lock: held,
+            }
+        }
+
+        fn set(home: &Path) -> Self {
+            let held = Self::lock();
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home);
             Self {
                 previous,
                 _lock: held,
@@ -13647,6 +13679,151 @@ review_scope = "repo"
             !rules.iter().any(|r| r == "Edit(//.gitconfig)"),
             "{rules:?}"
         );
+    }
+
+    // --- card 20261220-b-cad1b8: a grok seat's deny rules, from `prepare` -
+
+    /// A grok account whose `GROK_HOME` lives under `config_dir`. `command`
+    /// selects the `launch.sh` route; empty selects `agent start`.
+    fn grok_seat_account(config_dir: &Path, command: &str) -> Account {
+        let toml = format!(
+            "[accounts.seat]\nkind = \"grok\"\nshort = \"gk\"\n\
+             config_dir_var = \"GROK_HOME\"\nconfig_dir = \"{}\"\n\
+             pool = \"grok:test\"\ncommand = \"{command}\"\n",
+            config_dir.join("grok-home").display(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        config.accounts["seat"].clone()
+    }
+
+    /// The rule after every `--deny` in `args`, asserting none is
+    /// dangling.
+    fn grok_denies(args: &[String]) -> Vec<String> {
+        let first = args
+            .iter()
+            .position(|a| a == "--deny")
+            .expect("--deny must be carried");
+        args[first..]
+            .chunks(2)
+            .map(|pair| {
+                assert_eq!(pair[0], "--deny", "{args:?}");
+                pair[1].clone()
+            })
+            .collect()
+    }
+
+    /// Falsifier: drop the `kind == "grok"` branch in `prepare` and no
+    /// `--deny` is carried; drop the reader cut and `Bash(rm *)` vanishes.
+    #[test]
+    fn prepare_gives_a_grok_reader_the_never_list_and_reader_denies() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = HomeEnvGuard::set(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let account = grok_seat_account(config_dir.path(), "");
+        let empty_config_dir = tempfile::tempdir().unwrap();
+        let empty_config =
+            load::load_config_str("", &empty_config_dir.path().join("config.toml")).unwrap();
+        // No `[roles.council]` entry: `write_scope` defaults to "none".
+        let mut store = RealDispatchStore::for_seat(
+            empty_config,
+            config_dir.path().to_path_buf(),
+            "p".into(),
+            project.clone(),
+            Role::Council,
+            account,
+            "grok-test".into(),
+            "20261220-council-aaaaaa".into(),
+            "question text".into(),
+            "test".into(),
+            false,
+        );
+
+        let launch = store.prepare().unwrap();
+        assert_eq!(launch.kind, "grok");
+        assert_eq!(launch.command, None);
+        assert_eq!(&launch.native_args[..2], ["--model", "grok-test"]);
+        let rules = grok_denies(&launch.native_args);
+        let mut expected = mv_engine::trust::grok_never_list(home.path());
+        expected.push("Bash(rm *)".into());
+        expected.push(mv_engine::trust::grok_reader_worktrees_deny(&project));
+        assert_eq!(rules, expected);
+        for rule in [
+            "Bash(git push)",
+            "Bash(sudo *)",
+            "Bash(herdr *)",
+            "Bash(launchctl bootout *)",
+            "Bash(systemctl stop *)",
+            "Bash(/bin/launchctl)",
+        ] {
+            assert!(rules.iter().any(|r| r == rule), "{rule}: {rules:?}");
+        }
+        let ssh = format!("Read({})", home.path().join(".ssh").join("**").display());
+        assert!(rules.contains(&ssh), "{rules:?}");
+        assert!(!launch.native_args.iter().any(|a| a == "--disallowedTools"));
+    }
+
+    /// A grok writer gets the fleet list without the reader denies, and
+    /// the `launch.sh` line quotes each rule as its own word, exactly as
+    /// it does the claude `--disallowedTools` rules.
+    #[test]
+    fn prepare_gives_a_grok_writer_the_never_list_quoted_into_launch_sh() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let home = tempfile::tempdir().unwrap();
+        let _home = HomeEnvGuard::set(home.path());
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut store = store_for(
+            &project,
+            config_dir.path(),
+            Role::Builder,
+            "20261220-builder-aaaaaa",
+        );
+        store.account = grok_seat_account(config_dir.path(), "fake-grok");
+        store.write_scope = "declared".into();
+
+        let launch = store.prepare().unwrap();
+        assert_ne!(launch.cwd, project);
+        let rules = grok_denies(&launch.native_args);
+        assert_eq!(rules, mv_engine::trust::grok_never_list(home.path()));
+        assert!(rules.iter().any(|r| r == "Bash(launchctl bootout *)"));
+        assert!(!rules.iter().any(|r| r == "Bash(rm *)"), "{rules:?}");
+        assert!(
+            !rules.iter().any(|r| r.contains(".multiverse/worktrees")),
+            "{rules:?}"
+        );
+
+        let line = runner::command_launch_line(
+            &launch.cwd,
+            launch.command.as_deref().unwrap(),
+            &launch.native_args,
+        )
+        .unwrap();
+        assert!(line.contains(" 'fake-grok' '--model' "), "{line}");
+        assert!(
+            line.contains(" '--deny' 'Bash(launchctl bootout *)' "),
+            "{line}"
+        );
+        assert!(line.contains(" '--deny' 'Bash(sudo *)' "), "{line}");
     }
 
     // --- lane_setup redaction and distinct failure state (critic finding 8) -

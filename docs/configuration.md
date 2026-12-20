@@ -2202,8 +2202,13 @@ unsandboxed process running as the same user:
   (`mv_engine::trust::service_manager_never_list`). The Nexus's own launch does not get these rules, because the operator or
   Nexus starts the heavy-suite service with `launchctl kickstart`.
 - **Grok deny rules.** The same rules are appended to `grok_never_list`,
-  in the same exact and argument-wildcard `Bash(...)` syntax. The Rust
-  dispatch does not yet pass that list to Grok seats, so only the `PATH` guard applies to them today.
+  in the same exact and argument-wildcard `Bash(...)` syntax. Every
+  dispatched Grok seat carries that whole list (including the `git push`,
+  `sudo`, `herdr` and `~/.ssh` denies) as one `--deny <rule>` per rule,
+  on both the `launch.sh` and `agent start` routes. A Grok reader
+  (`write_scope = "none"`) also gets `Bash(rm *)` and an `Edit` deny on
+  `<project>/.multiverse/worktrees/**`
+  (`mv_engine::trust::grok_specialist_launch_args`).
 - **Codex: no exec-policy rule.** Codex loads `prefix_rule` files only
   from `CODEX_HOME/rules`, which is the operator's per-account rules
   directory. Dispatch never writes there (see
@@ -2217,8 +2222,8 @@ Limits:
 
 - The `PATH` guard only catches a name that is looked up on `PATH`. A
   direct call to `/bin/launchctl` skips it. The Claude deny rules block
-  covered absolute binaries outright, and so does the Grok list once it is
-  wired in. Codex lanes have no such list. The Codex seatbelt was observed to deny
+  covered absolute binaries outright, and so do the Grok deny rules.
+  Codex lanes have no such list. The Codex seatbelt was observed to deny
   `launchctl submit` and `bootstrap`; `bootout` was not probed.
 - PATH reassignment (`PATH=/bin:/usr/bin`), `env -i`, shell rc files and
   command wrappers can remove or reorder the prefix. An unsandboxed lane
