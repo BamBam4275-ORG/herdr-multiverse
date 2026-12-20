@@ -922,58 +922,76 @@ fn grant_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(),
 fn operator_home() -> Result<PathBuf, Failure> {
     let uid = rustix::process::getuid().as_raw();
     #[cfg(target_os = "macos")]
-    let output = Command::new("/usr/bin/dscl")
-        .env_clear()
-        .args([".", "-search", "/Users", "UniqueID", &uid.to_string()])
-        .output()
-        .map_err(operation)?;
+    return dscl_operator_home(uid, |args| {
+        Command::new("/usr/bin/dscl")
+            .env_clear()
+            .args(args)
+            .output()
+    });
     #[cfg(not(target_os = "macos"))]
-    let output = Command::new("/usr/bin/getent")
-        .env_clear()
-        .args(["passwd", &uid.to_string()])
-        .output()
-        .map_err(operation)?;
+    {
+        let output = Command::new("/usr/bin/getent")
+            .env_clear()
+            .args(["passwd", &uid.to_string()])
+            .output()
+            .map_err(operation)?;
+        if !output.status.success() {
+            return Err(operation(
+                "could not resolve operator home from account database",
+            ));
+        }
+        let account = String::from_utf8_lossy(&output.stdout);
+        absolute_home(account.split(':').nth(5).unwrap_or(""))
+    }
+}
+
+fn absolute_home(home: &str) -> Result<PathBuf, Failure> {
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err(operation("could not resolve absolute operator home"));
+    }
+    Ok(home)
+}
+
+/// macOS account lookup through `dscl`: the UID search names the account,
+/// then that account's `NFSHomeDirectory` record names its home. `dscl` is
+/// the only process boundary, so tests can answer it with recorded output.
+#[cfg(any(target_os = "macos", test))]
+fn dscl_operator_home(
+    uid: u32,
+    mut dscl: impl FnMut(&[&str]) -> std::io::Result<std::process::Output>,
+) -> Result<PathBuf, Failure> {
+    let output =
+        dscl(&[".", "-search", "/Users", "UniqueID", &uid.to_string()]).map_err(operation)?;
     if !output.status.success() {
         return Err(operation(
             "could not resolve operator home from account database",
         ));
     }
     let account = String::from_utf8_lossy(&output.stdout);
-    #[cfg(target_os = "macos")]
-    let home = {
-        let name = account
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| operation("missing operator account"))?;
-        if name.contains('/') || name.starts_with('-') {
-            return Err(operation("invalid operator account"));
-        }
-        let output = Command::new("/usr/bin/dscl")
-            .env_clear()
-            .args([
-                ".",
-                "-read",
-                &["", "Users", name].join("/"),
-                "NFSHomeDirectory",
-            ])
-            .output()
-            .map_err(operation)?;
-        if !output.status.success() {
-            return Err(operation("could not resolve operator home"));
-        }
+    let name = account
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| operation("missing operator account"))?;
+    if name.contains('/') || name.starts_with('-') {
+        return Err(operation("invalid operator account"));
+    }
+    let output = dscl(&[
+        ".",
+        "-read",
+        &["", "Users", name].join("/"),
+        "NFSHomeDirectory",
+    ])
+    .map_err(operation)?;
+    if !output.status.success() {
+        return Err(operation("could not resolve operator home"));
+    }
+    absolute_home(
         String::from_utf8_lossy(&output.stdout)
             .trim()
             .strip_prefix("NFSHomeDirectory: ")
-            .unwrap_or("")
-            .to_owned()
-    };
-    #[cfg(not(target_os = "macos"))]
-    let home = account.split(':').nth(5).unwrap_or("").to_owned();
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return Err(operation("could not resolve absolute operator home"));
-    }
-    Ok(home)
+            .unwrap_or(""),
+    )
 }
 
 /// Compare raw argv before config loading or subprocess creation. The allow
@@ -1349,15 +1367,31 @@ fn parse_caller_lsof_process(pid: u32, text: &str) -> Option<CallerProcess> {
 /// `proc_pidinfo` read would need `unsafe`, which the workspace forbids.
 #[cfg(target_os = "macos")]
 fn caller_process(pid: u32) -> Option<CallerProcess> {
-    let output = Command::new("/usr/sbin/lsof")
+    parse_caller_lsof_process(pid, &lsof_cwd_record(pid, "-FpRuc", lsof)?)
+}
+
+#[cfg(target_os = "macos")]
+fn lsof(args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("/usr/sbin/lsof")
         .env_clear()
-        .args(["-w", "-a", "-p", &pid.to_string(), "-d", "cwd", "-FpRuc"])
+        .args(args)
         .output()
-        .ok()?;
+}
+
+/// Run the fixed `lsof` query for one process's cwd file set through `run`.
+/// Only a clean exit with no diagnostics and UTF-8 output yields a record;
+/// a failed, noisy or unreadable answer is no observation at all.
+#[cfg(any(target_os = "macos", test))]
+fn lsof_cwd_record(
+    pid: u32,
+    fields: &str,
+    run: impl FnOnce(&[&str]) -> std::io::Result<std::process::Output>,
+) -> Option<String> {
+    let output = run(&["-w", "-a", "-p", &pid.to_string(), "-d", "cwd", fields]).ok()?;
     if !output.status.success() || !output.stderr.is_empty() {
         return None;
     }
-    parse_caller_lsof_process(pid, std::str::from_utf8(&output.stdout).ok()?)
+    String::from_utf8(output.stdout).ok()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1391,15 +1425,7 @@ fn caller_cwd(pid: u32) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("/usr/sbin/lsof")
-            .env_clear()
-            .args(["-w", "-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-            .output()
-            .ok()?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return None;
-        }
-        parse_caller_lsof(pid, std::str::from_utf8(&output.stdout).ok()?)?
+        parse_caller_lsof(pid, &lsof_cwd_record(pid, "-Fn", lsof)?)?
             .canonicalize()
             .ok()
     }
@@ -1573,13 +1599,18 @@ impl ServiceJob {
     }
 }
 
-/// Parse `launchctl print gui/<uid>/<label>`. Only the job's own top-level
-/// fields count: nested blocks (such as a resource coalition's own `state`)
-/// are skipped. Repeated top-level fields fail closed, so argument bytes
-/// cannot add a second `pid`, `path` or `program` line.
+/// Parse `launchctl print gui/<uid>/<label>`. The root line must name the
+/// fixed job label in a per-user GUI domain, so output describing any other
+/// job never matches. Only the job's own top-level fields count: nested
+/// blocks (such as a resource coalition's own `state`) are skipped. Repeated
+/// top-level fields fail closed, so argument bytes cannot add a second `pid`,
+/// `path` or `program` line.
 fn parse_launchd_job(text: &str) -> Option<ServiceJob> {
     let mut lines = text.lines();
-    lines.next()?.strip_suffix(" = {")?;
+    let (domain, label) = lines.next()?.strip_suffix(" = {")?.rsplit_once('/')?;
+    if label != SUITE_SERVICE_LABEL || decimal(domain.strip_prefix("gui/")?).is_none() {
+        return None;
+    }
     let mut depth = 1usize;
     let mut fields = std::collections::BTreeMap::new();
     let mut arguments: Option<Vec<String>> = None;
@@ -3841,6 +3872,221 @@ mod tests {
         }
     }
 
+    fn command_output(code: i32, stdout: &[u8], stderr: &[u8]) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        }
+    }
+
+    /// Answer the two `dscl` lookups in order, recording each argv.
+    fn dscl_lookup(
+        search: std::process::Output,
+        read: std::process::Output,
+    ) -> (Result<PathBuf, crate::exit::Failure>, Vec<Vec<String>>) {
+        let mut calls = Vec::new();
+        let mut answers = vec![read, search];
+        let home = super::dscl_operator_home(501, |args| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            answers
+                .pop()
+                .ok_or_else(|| Error::other("unexpected dscl call"))
+        });
+        (home, calls)
+    }
+
+    #[test]
+    fn operator_home_reads_dscl_account_records_and_fails_closed() {
+        use crate::exit::Failure;
+        // Written from dscl(1)'s documented output, not captured from a
+        // host: `dscl . -search /Users UniqueID 501` prints the record name,
+        // then the matched attribute; `dscl . -read <account-record>
+        // NFSHomeDirectory` prints `<key>: <value>`.
+        const SEARCH: &[u8] = b"op\t\tUniqueID = (\n    501\n)\n\n";
+        const READ: &[u8] = b"NFSHomeDirectory: /home/op\n";
+        let (home, calls) =
+            dscl_lookup(command_output(0, SEARCH, b""), command_output(0, READ, b""));
+        assert_eq!(home.unwrap(), Path::new("/home/op"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], [".", "-search", "/Users", "UniqueID", "501"]);
+        let record = Path::new(&calls[1][2]);
+        assert_eq!(record.parent(), Some(Path::new("/Users")));
+        assert_eq!(record.file_name().unwrap(), "op");
+        assert_eq!(
+            calls[1],
+            [".", "-read", record.to_str().unwrap(), "NFSHomeDirectory"]
+        );
+        let refused = |home: &Result<PathBuf, Failure>, why: &str| {
+            assert!(
+                matches!(home, Err(Failure::Operation(message)) if message.contains(why)),
+                "{home:?}"
+            );
+        };
+        // A failed, empty or unsafe account search never reaches a second
+        // lookup, whatever the home record would have said.
+        for (search, why) in [
+            (command_output(1, SEARCH, b""), "from account database"),
+            (command_output(0, b"", b""), "missing operator account"),
+            (
+                command_output(0, b" \n\t\n", b""),
+                "missing operator account",
+            ),
+            (
+                command_output(0, b"../op\t\tUniqueID = (\n    501\n)\n", b""),
+                "invalid operator account",
+            ),
+            (
+                command_output(0, b"-op\t\tUniqueID = (\n    501\n)\n", b""),
+                "invalid operator account",
+            ),
+        ] {
+            let (home, calls) = dscl_lookup(search, command_output(0, READ, b""));
+            refused(&home, why);
+            assert_eq!(calls.len(), 1, "{why}");
+        }
+        // The second lookup must succeed and name one absolute home.
+        for (read, why) in [
+            (
+                command_output(1, READ, b""),
+                "could not resolve operator home",
+            ),
+            (
+                command_output(70, b"", b"Data source (.) is not valid.\n"),
+                "could not resolve operator home",
+            ),
+            (command_output(0, b"", b""), "absolute operator home"),
+            (
+                command_output(0, b"No such key: NFSHomeDirectory\n", b""),
+                "absolute operator home",
+            ),
+            (
+                command_output(0, b"HomeDirectory: /home/op\n", b""),
+                "absolute operator home",
+            ),
+            (
+                command_output(0, b"NFSHomeDirectory: home/op\n", b""),
+                "absolute operator home",
+            ),
+        ] {
+            let (home, calls) = dscl_lookup(command_output(0, SEARCH, b""), read);
+            refused(&home, why);
+            assert_eq!(calls.len(), 2, "{why}");
+        }
+        let mut calls = 0;
+        let home = super::dscl_operator_home(501, |_| {
+            calls += 1;
+            Err(Error::from(ErrorKind::NotFound))
+        });
+        assert!(home.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn lsof_answers_need_a_clean_exit_and_never_admit_an_unobserved_caller() {
+        use super::{
+            lsof_cwd_record, parse_caller_lsof, parse_caller_lsof_process,
+            supervisor_caller_allowed, CallerProcess,
+        };
+        use std::collections::BTreeMap;
+        // Written from lsof(8)'s "OUTPUT FOR OTHER PROGRAMS" field format,
+        // not captured from a host: `-FpRuc` gives the process set (p, R,
+        // c, u in lsof's order) then the cwd file set; `-Fn` adds its name.
+        let record = |pid: u32, parent: u32, comm: &str| {
+            format!("p{pid}\nR{parent}\nc{comm}\nu501\nfcwd\n").into_bytes()
+        };
+        let mut seen = Vec::new();
+        let text = lsof_cwd_record(22, "-FpRuc", |args| {
+            seen.push(args.join(" "));
+            Ok(command_output(0, &record(22, 21, "multiverse"), b""))
+        })
+        .unwrap();
+        assert_eq!(seen, ["-w -a -p 22 -d cwd -FpRuc"]);
+        assert_eq!(
+            parse_caller_lsof_process(22, &text),
+            Some(CallerProcess {
+                pid: 22,
+                parent: 21,
+                uid: 501,
+                comm: "multiverse".into(),
+            })
+        );
+        let cwd = lsof_cwd_record(22, "-Fn", |args| {
+            assert_eq!(args, ["-w", "-a", "-p", "22", "-d", "cwd", "-Fn"]);
+            Ok(command_output(0, b"p22\nfcwd\nn/home/op/project\n", b""))
+        })
+        .unwrap();
+        assert_eq!(
+            parse_caller_lsof(22, &cwd).unwrap(),
+            Path::new("/home/op/project")
+        );
+        // Failed, noisy or non-UTF-8 answers are no observation, even with a
+        // well-formed record on stdout.
+        let mut non_utf8 = record(22, 21, "multiverse");
+        non_utf8[7] = 0xff;
+        let failures = [
+            command_output(1, &record(22, 21, "multiverse"), b""),
+            command_output(
+                0,
+                &record(22, 21, "multiverse"),
+                b"lsof: WARNING: can't stat() nfs file system /net\n",
+            ),
+            command_output(1, b"", b"lsof: no process ID specified\n"),
+            command_output(0, &non_utf8, b""),
+        ];
+        for output in &failures {
+            assert!(
+                lsof_cwd_record(22, "-FpRuc", |_| Ok(output.clone())).is_none(),
+                "{output:?}"
+            );
+        }
+        assert!(lsof_cwd_record(22, "-Fn", |_| Err(Error::from(ErrorKind::NotFound))).is_none());
+        // Clean but malformed records still observe nothing.
+        for text in [
+            "",
+            "p22\n",
+            "p22\nR21\ncmultiverse\nu501\n",
+            "p22\nR21\ncmultiverse\nu501\nfcwd\np23\nR1\ncsh\nu501\nfcwd\n",
+            "p22\nR21\ncmultiverse\nu501\nfcwd\nn/home/op\n",
+        ] {
+            let answer = lsof_cwd_record(22, "-FpRuc", |_| {
+                Ok(command_output(0, text.as_bytes(), b""))
+            });
+            assert!(
+                answer
+                    .and_then(|text| parse_caller_lsof_process(22, &text))
+                    .is_none(),
+                "{text:?}"
+            );
+        }
+        // The supervisor admission walk sees only what the answers allow:
+        // a clean chain to init passes, and any one failed answer refuses.
+        let chain = BTreeMap::from([
+            (22, record(22, 21, "multiverse")),
+            (21, record(21, 1, "launchd-helper")),
+        ]);
+        let walk = |broken: Option<(u32, &std::process::Output)>| {
+            supervisor_caller_allowed(
+                |pid| {
+                    let answer = match broken {
+                        Some((at, output)) if at == pid => output.clone(),
+                        _ => command_output(0, chain.get(&pid)?, b""),
+                    };
+                    let text = lsof_cwd_record(pid, "-FpRuc", |_| Ok(answer))?;
+                    parse_caller_lsof_process(pid, &text)
+                },
+                22,
+            )
+        };
+        assert!(walk(None));
+        for output in &failures {
+            for pid in [22, 21] {
+                assert!(!walk(Some((pid, output))), "{pid} {output:?}");
+            }
+        }
+    }
+
     #[test]
     fn suite_cursor_rotates_projects_and_lanes_with_continuously_pending_requests() {
         use super::SuiteCursor;
@@ -4098,6 +4344,26 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
         ] {
             assert_eq!(service_main_pid(text, true, &launchd), None, "{text:?}");
         }
+        // The root line names the job launchctl described. Another label,
+        // even one running the same program and argv from the same plist,
+        // or a job outside a per-user GUI domain, is not the fixed job.
+        let root = "gui/501/com.multiverse.heavy-suite-serve = {\n";
+        for other in [
+            "gui/501/com.example.other = {\n",
+            "gui/501/com.multiverse.heavy-suite-serve.extra = {\n",
+            "gui/501/x.com.multiverse.heavy-suite-serve = {\n",
+            "gui/501/com.multiverse/heavy-suite-serve = {\n",
+            "system/com.multiverse.heavy-suite-serve = {\n",
+            "user/501/com.multiverse.heavy-suite-serve = {\n",
+            "gui/x/com.multiverse.heavy-suite-serve = {\n",
+            "gui//com.multiverse.heavy-suite-serve = {\n",
+            "com.multiverse.heavy-suite-serve = {\n",
+            "gui/501/com.multiverse.heavy-suite-serve {\n",
+        ] {
+            let text = LAUNCHD_RUNNING.replacen(root, other, 1);
+            assert_ne!(text, LAUNCHD_RUNNING, "{other:?}");
+            assert_eq!(service_main_pid(&text, true, &launchd), None, "{other:?}");
+        }
     }
 
     #[test]
@@ -4237,6 +4503,41 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
             Duration::from_secs(1)
         )
         .is_err());
+    }
+
+    #[test]
+    fn service_query_rejects_oversized_output_and_kills_its_process_group() {
+        use super::query_service_pid;
+        use std::process::Command;
+        use std::time::Instant;
+        let temp = suite_test_temp();
+        let marker = temp.path().join("late-helper-write");
+        // A background helper holds stdout open and would write the marker
+        // after 3s if it outlived the query. The leader writes 20 * 4096
+        // bytes, past the 64 KiB cap, long before the 10s timeout.
+        let mut command = Command::new("/bin/sh");
+        command
+            .env_clear()
+            .args([
+                "-c",
+                "( /bin/sleep 3; : > \"$1\" ) &\n\
+                 i=0\n\
+                 while [ \"$i\" -lt 20 ]; do printf '%4096s' x; i=$((i + 1)); done\n\
+                 wait",
+                "sh",
+            ])
+            .arg(&marker);
+        let started = Instant::now();
+        let error = query_service_pid(command, false, &systemd_spec(), Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "service query output too large");
+        assert_ne!(error.kind(), ErrorKind::TimedOut);
+        let rejected = started.elapsed();
+        assert!(rejected < Duration::from_secs(3), "{rejected:?}");
+        // The whole query process group was killed with the rejection, so
+        // the helper never reaches its write.
+        std::thread::sleep(Duration::from_secs(4).saturating_sub(rejected));
+        assert!(!marker.exists(), "query helper outlived the rejection");
     }
 
     /// Records every service-manager call; `print`/`show` answers `job`.
@@ -5050,6 +5351,69 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
                 "unchanged",
                 "{attack}"
             );
+        }
+    }
+
+    #[test]
+    fn suite_claim_refuses_fifo_directory_and_symlink_request_entries() {
+        use super::claim_suite_request;
+        use std::io::Write as _;
+        for entry in ["file", "fifo", "directory", "symlink"] {
+            let temp = suite_test_temp();
+            let dir = temp
+                .path()
+                .join(".multiverse/worktrees/task/.multiverse/heavy-suite");
+            std::fs::create_dir_all(&dir).unwrap();
+            // A waiting broker, so only the request entry decides.
+            let broker = std::fs::File::create(dir.join("broker.lock")).unwrap();
+            super::flock(&broker, super::FlockOperation::NonBlockingLockExclusive).unwrap();
+            let request = dir.join("request");
+            let target = temp.path().join("valid-request");
+            std::fs::write(&target, "abc-1\n").unwrap();
+            let mut _fifo_ends = None;
+            match entry {
+                "file" => std::fs::write(&request, "abc-1\n").unwrap(),
+                "fifo" => {
+                    assert!(std::process::Command::new("/usr/bin/mkfifo")
+                        .arg(&request)
+                        .status()
+                        .unwrap()
+                        .success());
+                    // Buffer a valid request in the FIFO, so only the type
+                    // check stands between it and a claim.
+                    let reader = rustix::fs::open(
+                        &request,
+                        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+                        rustix::fs::Mode::empty(),
+                    )
+                    .unwrap();
+                    let mut writer = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&request)
+                        .unwrap();
+                    writer.write_all(b"abc-1\n").unwrap();
+                    _fifo_ends = Some((reader, writer));
+                }
+                "directory" => std::fs::create_dir(&request).unwrap(),
+                _ => std::os::unix::fs::symlink(&target, &request).unwrap(),
+            }
+            let claim = claim_suite_request(temp.path(), "task").unwrap();
+            if entry == "file" {
+                // Control: the same exchange with a regular request is servable.
+                assert_eq!(claim.unwrap().id, "abc-1");
+                continue;
+            }
+            assert!(claim.is_none(), "{entry}");
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["broker.lock", "request"], "{entry}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "abc-1\n");
+            if entry == "symlink" {
+                assert_eq!(std::fs::read_link(&request).unwrap(), target);
+            }
         }
     }
 

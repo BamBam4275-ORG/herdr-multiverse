@@ -435,7 +435,7 @@ fn queue() -> Command {
 fn heavy() -> Command {
     group("heavy", "Serialize heavy commands through FIFO job slots")
         .subcommand(Command::new("suite")
-            .about("Run this project's registered trusted remote suite; accepts no arguments")
+            .about("Run this project's registered trusted remote suite; off by default, opt-in only through a heavy.suites entry; accepts no arguments")
             // Collect suffixes only to give the broker its exact usage refusal.
             // The raw argv gate runs before any config load or process spawn.
             // Plain --help is answered by clap, also before any config load.
