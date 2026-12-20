@@ -1272,8 +1272,11 @@ fn local_min_free_holds_without_a_slot_and_times_out_naming_the_floor() {
         "touch",
         "must-not-exist",
     ]);
-    sandbox.wait_for_waiters(1);
-    let snapshot = sandbox.status();
+    let mut snapshot = Value::Null;
+    until(|| {
+        snapshot = sandbox.status();
+        local(&snapshot)["waiting"].as_array().unwrap().len() == 1
+    });
     assert_eq!(local(&snapshot)["held"], 0);
     assert_eq!(local(&snapshot)["waiting"][0]["label"], "disk-wait");
     assert_eq!(local(&snapshot)["waiting"][0]["position"], 1);
@@ -1390,21 +1393,37 @@ fn heavy_status_shows_remote_holder_age_against_the_bound() {
         "-c",
         "trap '' TERM; sleep 30",
     ]);
-    until(|| remote_pool(&sandbox.status())["held"].as_u64() == Some(1));
-    let under = sandbox.status();
+    // Retain each observation: the runtime limit can reap the holder before
+    // another status subprocess gets to read it.
+    let mut under = Value::Null;
+    let mut over = Value::Null;
+    let mut over_text = String::new();
+    until(|| {
+        let snapshot = sandbox.status();
+        let pool = remote_pool(&snapshot);
+        if pool["held"].as_u64() == Some(1) {
+            if under.is_null() {
+                under = snapshot.clone();
+            }
+            if pool["holders"][0]["over_bound"].as_bool() == Some(true) {
+                over = snapshot;
+            }
+        }
+        let text = sandbox.status_text();
+        if text.contains("over bound") {
+            over_text = text;
+        }
+        !under.is_null() && !over.is_null() && !over_text.is_empty()
+    });
     let holder_json = &remote_pool(&under)["holders"][0];
     assert_eq!(holder_json["remote_max_runtime_s"], 1);
     assert!(holder_json["over_bound"].as_bool().is_some());
-    let text = sandbox.status_text();
-    assert!(text.contains("/ 1s"), "{text}");
-    until(|| {
-        remote_pool(&sandbox.status())["holders"]
-            .as_array()
-            .and_then(|holders| holders.first())
-            .and_then(|holder| holder["over_bound"].as_bool())
-            == Some(true)
-    });
-    let over_text = sandbox.status_text();
+    assert!(holder_json["age_s"].as_u64().is_some());
+    let holder_json = &remote_pool(&over)["holders"][0];
+    assert_eq!(holder_json["remote_max_runtime_s"], 1);
+    assert_eq!(holder_json["over_bound"], true);
+    assert!(holder_json["age_s"].as_u64().unwrap() >= 1);
+    assert!(over_text.contains("/ 1s"), "{over_text}");
     assert!(over_text.contains("over bound"), "{over_text}");
     let holder_status = holder.wait();
     assert_eq!(holder_status.code(), Some(1));
