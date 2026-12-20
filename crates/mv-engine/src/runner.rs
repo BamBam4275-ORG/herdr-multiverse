@@ -807,8 +807,6 @@ pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), 
 /// The project key is a stable encoding of the absolute root, split into
 /// components so even long paths fit filesystem component limits.
 fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
-    use std::os::unix::ffi::OsStrExt;
-
     let state = launch
         .environment
         .iter()
@@ -821,9 +819,45 @@ fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
                     .into(),
             )
         })?;
-    let mut dir = state.join("lane-guard");
-    let key: String = launch
-        .project_root
+    Ok(lane_guard_task_dir(&state, &launch.project_root, &launch.task_id)?.join(LANE_GUARD_DIR))
+}
+
+/// The task's fleet-state guard directory, shared by installation and cleanup.
+/// Resolve only the trusted state prefix; guard components remain no-follow.
+/// Project key components retain dispatch's stable hex encoding.
+pub fn lane_guard_task_dir(state: &Path, project: &Path, task: &str) -> std::io::Result<PathBuf> {
+    lane_guard_paths(state, project, task).map(|(_, dir)| dir)
+}
+
+/// Return the guard root and task directory from one canonical state lookup.
+fn lane_guard_paths(
+    state: &Path,
+    project: &Path,
+    task: &str,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let mut parts = Path::new(task).components();
+    if !state.is_absolute()
+        || !project.is_absolute()
+        || !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+        || task.contains('/')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid lane guard path",
+        ));
+    }
+    let state = fs::canonicalize(state).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot canonicalize lane guard state directory: {error}"),
+        )
+    })?;
+    let root = state.join("lane-guard");
+    let mut dir = root.clone();
+    let key: String = project
         .as_os_str()
         .as_bytes()
         .iter()
@@ -832,10 +866,14 @@ fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     for chunk in key.as_bytes().chunks(120) {
         dir.push(std::str::from_utf8(chunk).expect("hex project key"));
     }
-    dir.push("tasks");
-    dir.push(&launch.task_id);
-    dir.push(LANE_GUARD_DIR);
-    Ok(dir)
+    Ok((root, dir.join("tasks").join(task)))
+}
+
+/// Remove only a removed lane's task guard and its empty project parents.
+/// Missing guards are harmless; symlinks at or below the guard root are refused.
+pub fn remove_lane_guard(state: &Path, project: &Path, task: &str) -> std::io::Result<bool> {
+    let (root, dir) = lane_guard_paths(state, project, task)?;
+    mv_core::atomic::remove_dir_tree_nofollow(&dir, &root)
 }
 
 /// Install accidental-call protection outside the lane worktree. Both launch
@@ -7916,6 +7954,115 @@ mod tests {
         let mut second = store.launch.clone();
         second.project_root = second.project_root.join("other-project");
         assert_ne!(first, lane_guard_dir(&second).unwrap());
+    }
+
+    #[test]
+    fn lane_guard_installs_and_removes_through_a_symlinked_state_ancestor() {
+        let (sandbox, mut store, _fake) = fixture();
+        let real = sandbox.0.join("real");
+        let link = sandbox.0.join("link");
+        fs::create_dir_all(real.join("state")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let state = link.join("state");
+        store.launch.environment = vec![(
+            "MULTIVERSE_STATE_DIR".into(),
+            state.to_string_lossy().into_owned(),
+        )];
+
+        let guard = install_lane_guard(&store.launch).unwrap();
+        assert!(guard.starts_with(real.join("state/lane-guard")));
+        assert_eq!(guard.canonicalize().unwrap(), guard);
+        assert!(guard.join("launchctl").is_file());
+        assert!(
+            remove_lane_guard(&state, &store.launch.project_root, &store.launch.task_id).unwrap()
+        );
+        assert!(!guard.exists());
+        assert!(real.join("state").is_dir());
+        assert!(
+            !remove_lane_guard(&state, &store.launch.project_root, &store.launch.task_id).unwrap()
+        );
+    }
+
+    #[test]
+    fn lane_guard_install_and_removal_refuse_symlinks_at_or_below_guard_root() {
+        for depth in [0, 1, 2] {
+            let (sandbox, mut store, _fake) = fixture();
+            let state = sandbox.0.join("runtime");
+            let root = state.join("lane-guard");
+            let guard = lane_guard_dir(&store.launch).unwrap();
+            let linked = match depth {
+                0 => root.clone(),
+                1 => root.join(
+                    guard
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .components()
+                        .next()
+                        .unwrap(),
+                ),
+                _ => guard.clone(),
+            };
+            let target = sandbox.0.join("target");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("launchctl"), "unchanged").unwrap();
+            fs::create_dir_all(linked.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &linked).unwrap();
+            // Reach the trusted state through a symlink as well. Only this
+            // prefix may be resolved; resolving the whole guard would escape.
+            let state_link = sandbox.0.join("state-link");
+            std::os::unix::fs::symlink(&state, &state_link).unwrap();
+            store.launch.environment = vec![(
+                "MULTIVERSE_STATE_DIR".into(),
+                state_link.to_string_lossy().into_owned(),
+            )];
+
+            let error = install_lane_guard(&store.launch).unwrap_err();
+            assert!(
+                error.to_string().contains("not a real directory"),
+                "{error}"
+            );
+            assert!(remove_lane_guard(
+                &state_link,
+                &store.launch.project_root,
+                &store.launch.task_id
+            )
+            .is_err());
+            assert!(fs::symlink_metadata(&linked)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read_to_string(target.join("launchctl")).unwrap(),
+                "unchanged"
+            );
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn lane_guard_install_and_removal_refuse_unresolvable_state() {
+        let (sandbox, mut store, _fake) = fixture();
+        let state = sandbox.0.join("missing-state");
+        store.launch.environment = vec![(
+            "MULTIVERSE_STATE_DIR".into(),
+            state.to_string_lossy().into_owned(),
+        )];
+        let error = install_lane_guard(&store.launch).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot canonicalize lane guard state directory"),
+            "{error}"
+        );
+        let error = remove_lane_guard(&state, &store.launch.project_root, &store.launch.task_id)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot canonicalize lane guard state directory"),
+            "{error}"
+        );
+        assert!(!state.exists());
     }
 
     #[test]

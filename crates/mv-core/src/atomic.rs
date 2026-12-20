@@ -197,6 +197,134 @@ fn write_atomic_files_nofollow_hook(
     verify()
 }
 
+/// Remove a directory tree strictly below `root` without following symlinks,
+/// including in absolute ancestors. Missing directories return `false`.
+/// Afterwards remove empty parents up to, but excluding, `root`.
+/// Descriptor-relative operations prevent replaced ancestors redirecting deletes;
+/// detected directory replacements or symlinks cause an error.
+pub fn remove_dir_tree_nofollow(path: &Path, root: &Path) -> io::Result<bool> {
+    use rustix::fs::{open, openat, unlinkat, AtFlags, Mode, OFlags};
+    use std::path::Component;
+
+    if !root.is_absolute()
+        || !path.starts_with(root)
+        || path == root
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cleanup path escapes root",
+        ));
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dirs = vec![open("/", flags, Mode::empty())?];
+    let mut names = Vec::new();
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let parent = dirs.last().expect("root descriptor");
+        match openat(parent, name, flags, Mode::empty()) {
+            Ok(child) => dirs.push(child),
+            Err(rustix::io::Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        names.push(name);
+    }
+    let verify = || -> io::Result<()> {
+        for (index, name) in names.iter().enumerate() {
+            verify_directory_entry(&dirs[index], name, &dirs[index + 1])?;
+        }
+        Ok(())
+    };
+    verify()?;
+    remove_directory_contents(dirs.last().expect("task descriptor"), &verify)?;
+    verify()?;
+    let last = names.len() - 1;
+    unlinkat(&dirs[last], names[last], AtFlags::REMOVEDIR)?;
+    let root_depth = root
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    for index in (root_depth..last).rev() {
+        verify_directory_entry(&dirs[index], names[index], &dirs[index + 1])?;
+        match unlinkat(&dirs[index], names[index], AtFlags::REMOVEDIR) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn verify_directory_entry(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    child: &std::os::fd::OwnedFd,
+) -> io::Result<()> {
+    use rustix::fs::{fstat, statat, AtFlags, FileType};
+    let entry = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let held = fstat(child)?;
+    if FileType::from_raw_mode(entry.st_mode) != FileType::Directory
+        || entry.st_dev != held.st_dev
+        || entry.st_ino != held.st_ino
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory changed during cleanup",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_directory_contents(
+    directory: &std::os::fd::OwnedFd,
+    verify: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt;
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let name = std::ffi::OsStr::from_bytes(bytes);
+        verify()?;
+        let info = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(info.st_mode) {
+            FileType::Directory => {
+                let child = openat(
+                    directory,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                let verify_child = || {
+                    verify()?;
+                    verify_directory_entry(directory, name, &child)
+                };
+                remove_directory_contents(&child, &verify_child)?;
+                verify_child()?;
+                unlinkat(directory, name, AtFlags::REMOVEDIR)?;
+            }
+            FileType::Symlink => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "symlink on cleanup path",
+                ))
+            }
+            _ => {
+                verify()?;
+                unlinkat(directory, name, AtFlags::empty())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// fsync `dir` so a create, rename, or unlink inside it is durable once this
 /// returns. Pairs with [`write_atomic`] and [`write_atomic_with_mode`],
 /// which call this after their rename.
@@ -253,6 +381,23 @@ fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nofollow_cleanup_trims_empty_parents_but_keeps_root_and_neighbors() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap().join("lane-guard");
+        let path = root.join("project/tasks/task");
+        fs::create_dir_all(path.join("guard-bin")).unwrap();
+        fs::write(path.join("guard-bin/wrapper"), "guard").unwrap();
+        fs::write(root.join("neighbor"), "keep").unwrap();
+        assert!(remove_dir_tree_nofollow(&path, &root).unwrap());
+        assert!(!root.join("project").exists());
+        assert_eq!(fs::read_to_string(root.join("neighbor")).unwrap(), "keep");
+        assert!(!remove_dir_tree_nofollow(&path, &root).unwrap());
+        assert!(remove_dir_tree_nofollow(&root, &root).is_err());
+        assert!(remove_dir_tree_nofollow(&root.join("../neighbor"), &root).is_err());
+        assert!(remove_dir_tree_nofollow(sandbox.path(), &root).is_err());
+    }
 
     #[test]
     fn nofollow_batch_creates_and_regenerates_with_modes_and_no_temps() {

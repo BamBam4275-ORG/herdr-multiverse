@@ -5423,6 +5423,7 @@ fn routing_log_records_start(project_root: &Path, task_id: &str) -> bool {
 /// working directory, a lane branch holding commits, or a pane listing
 /// Herdr cannot give is left alone (`Err`), so the start is skipped.
 fn discard_unrecorded_leftovers(
+    fleet_state: &Path,
     project_root: &Path,
     task_id: &str,
     into: Option<&str>,
@@ -5473,6 +5474,10 @@ fn discard_unrecorded_leftovers(
             .to_str()
             .ok_or_else(|| format!("lane {task_id} has a non-UTF-8 path"))?;
         lane_git(project_root, &["worktree", "remove", "--force", path])?;
+        if let Err(error) = mv_engine::runner::remove_lane_guard(fleet_state, project_root, task_id)
+        {
+            eprintln!("warning: guard dir cleanup failed for {task_id}: {error}");
+        }
     }
     if branch {
         worktrees
@@ -5785,9 +5790,12 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         // of it left behind is not another task's collision; clear it, or
         // `collision_rebind` refuses the ticket on every drain.
         if !routing_log_names_task(&project_root, &ticket.task_id) {
-            if let Err(reason) =
-                discard_unrecorded_leftovers(&project_root, &ticket.task_id, into.as_deref())
-            {
+            if let Err(reason) = discard_unrecorded_leftovers(
+                &self.state_dir,
+                &project_root,
+                &ticket.task_id,
+                into.as_deref(),
+            ) {
                 release_drain_trial(&mut store);
                 return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
             }
@@ -5832,9 +5840,12 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             // Nothing recorded: roll back what this attempt created under
             // the ticket's id, so the next drain starts it under that id.
             Err(error) => {
-                if let Err(cleanup) =
-                    discard_unrecorded_leftovers(&project_root, &ticket.task_id, into.as_deref())
-                {
+                if let Err(cleanup) = discard_unrecorded_leftovers(
+                    &self.state_dir,
+                    &project_root,
+                    &ticket.task_id,
+                    into.as_deref(),
+                ) {
                     eprintln!(
                         "warning: dispatch queue: {} left leftovers: {cleanup}",
                         ticket.task_id

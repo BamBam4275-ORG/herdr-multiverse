@@ -42,6 +42,9 @@
 //! similar cache inside `.multiverse/tasks/<task>/` rather than refusing
 //! the lane on the symlinks those caches contain (card `20261122-b-4961e4`).
 //!
+//! Removed or archived lanes also lose their fleet-state guard directory. Cleanup
+//! refuses symlinks and reports a warning without failing prune.
+//!
 //! Card `20261115-b-9815fe` / the operator's kill rule: `--prune` reports a kept
 //! lane's lingering host processes (pid, command, cwd) and never signals
 //! them. The operator ends them by hand. `--force` skips the leftover
@@ -70,7 +73,7 @@ use mv_state::worktrees::{
     QuarantineOutcome, QuarantineReason, RescueReport, Worktrees, BRANCH_ALREADY_RETIRED,
 };
 
-use super::doctor::resolve_config_path;
+use super::doctor::{resolve_config_path, state_dir_from_config};
 use crate::exit::Failure;
 
 fn fail(e: impl std::fmt::Display) -> Failure {
@@ -770,6 +773,23 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         }
         if !is_kept {
             println!("    {}", action_line(outcome));
+        }
+        if matches!(
+            outcome,
+            PruneOutcome::Removed { .. } | PruneOutcome::Archived { .. }
+        ) {
+            let cleanup = resolve_config_path(args.get_one::<String>("config").map(String::as_str))
+                .map(|(config, _)| state_dir_from_config(&config))
+                .map_err(|error| error.to_string())
+                .and_then(|state| {
+                    mv_engine::runner::remove_lane_guard(&state, worktrees.project(), task)
+                        .map_err(|error| error.to_string())
+                });
+            match cleanup {
+                Ok(true) => println!("    guard dir removed"),
+                Ok(false) => {}
+                Err(error) => println!("    warning: guard dir cleanup failed for {task}: {error}"),
+            }
         }
         for note in reap_notes.get(task).into_iter().flatten() {
             println!("{note}");
