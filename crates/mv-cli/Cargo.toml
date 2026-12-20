@@ -15,6 +15,10 @@ workspace = true
 name = "multiverse"
 path = "src/main.rs"
 
+[features]
+# Only fixture builds may substitute the service-manager query executable.
+test-heavy-suite = []
+
 [dependencies]
 clap = { workspace = true }
 mv-core = { workspace = true }

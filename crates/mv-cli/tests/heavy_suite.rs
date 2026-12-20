@@ -190,17 +190,15 @@ fn binding_available(executable: &Path, config_path: &Path) -> bool {
     }
 }
 
-/// Give only stdin a terminal. Output remains on the fixture pipes, and the
-/// production worker-ancestry check still applies to every supervisor.
-fn terminal_command(executable: &Path) -> Command {
-    let mut command = Command::new("python3");
-    command
-        .args([
-            "-c",
-            "import os, sys; master, slave = os.openpty(); os.dup2(slave, 0); os.set_inheritable(master, True); os.execv(sys.argv[1], sys.argv[1:])",
-        ])
-        .arg(executable);
-    command
+/// Test-feature builds alone accept this fake service-manager query. It
+/// reports the invoking supervisor's PID, as a real fixed host job would.
+fn fake_service_query(path: &Path) {
+    let body = if cfg!(target_os = "macos") {
+        "printf 'state = running\\npid = %s\\n' \"$PPID\""
+    } else {
+        "printf '%s\\n' \"$PPID\""
+    };
+    executable(path, body);
 }
 
 #[test]
@@ -224,7 +222,7 @@ fn suite_operator_parent() {
     let mut child = command_spawn(&mut command);
     let config = PathBuf::from(std::env::var_os("MV_SUITE_CONFIG").unwrap());
     let serve = || {
-        let mut serve = terminal_command(Path::new(&std::env::var_os("MV_SUITE_BROKER").unwrap()));
+        let mut serve = Command::new(std::env::var_os("MV_SUITE_BROKER").unwrap());
         serve
             .env_clear()
             .env(
@@ -232,6 +230,11 @@ fn suite_operator_parent() {
                 std::env::var_os("MV_SUITE_SERVE_PATH").unwrap_or("/usr/bin:/bin".into()),
             )
             .env("HOME", std::env::var_os("MV_SUITE_SERVE_HOME").unwrap())
+            .env("HERDR_BIN_PATH", "/dev/null")
+            .env(
+                "MV_TEST_SUITE_SERVICE_QUERY",
+                std::env::var_os("MV_SUITE_SERVICE_QUERY").unwrap(),
+            )
             .arg("--config")
             .arg(&config)
             .args(["heavy", "suite-serve"])
@@ -463,10 +466,17 @@ recipient = ["sandbox"]
 struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Option<Self> {
+        if !cfg!(feature = "test-heavy-suite") {
+            integration_unavailable(
+                "positive supervisor fixtures require --features test-heavy-suite".into(),
+            );
+            return None;
+        }
         let fixture = Self(target_temp());
         for dir in ["home", "config", "state", "codex", "main", "hostile-path"] {
             private_directory(&fixture.path(dir));
         }
+        fake_service_query(&fixture.path("service-query"));
         executable(&fixture.path("fake-herdr"), "exit 99");
         executable(
             &fixture.path("fake-codex"),
@@ -551,8 +561,6 @@ impl Fixture {
             let mut parent = Command::new(std::env::current_exe().unwrap());
             parent.args(["--exact", "suite_operator_parent", "--nocapture", "--quiet"]);
             parent
-        } else if words.get(1).copied() == Some("suite-serve") {
-            terminal_command(executable)
         } else {
             Command::new(executable)
         };
@@ -565,13 +573,15 @@ impl Fixture {
             .env("HERDR_PLUGIN_CONFIG_DIR", self.path("config"))
             .env("HERDR_PLUGIN_STATE_DIR", self.path("state"))
             .env("MULTIVERSE_STATE_DIR", self.path("state"))
-            .env("MULTIVERSE_CONFIG", config);
+            .env("MULTIVERSE_CONFIG", config)
+            .env("MV_TEST_SUITE_SERVICE_QUERY", self.path("service-query"));
         if suite {
             command
                 .env("MV_SUITE_BROKER", executable)
                 .env("MV_SUITE_CODEX", self.path("parent/codex"))
                 .env("MV_SUITE_CONFIG", config)
                 .env("MV_SUITE_SERVE_HOME", self.path("home"))
+                .env("MV_SUITE_SERVICE_QUERY", self.path("service-query"))
                 .current_dir(self.lane("aaaaaa"));
         } else {
             command.arg("--config").arg(config).args(words).current_dir(
@@ -2054,7 +2064,7 @@ fn supervisor_refuses_noninteractive_caller_even_with_a_self_set_host_marker() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // An actual lane is refused by ancestry before the identity check.
         assert!(
-            stderr.contains("requires an interactive terminal")
+            stderr.contains("requires the fixed host service job")
                 || stderr.contains("cannot run from a dispatched lane"),
             "{stderr}"
         );
@@ -2062,6 +2072,91 @@ fn supervisor_refuses_noninteractive_caller_even_with_a_self_set_host_marker() {
     assert!(!fixture.path("unopened-state").exists());
     assert!(!fixture.path("state/heavy").exists());
     assert!(!fixture.path("main/ran").exists());
+}
+
+/// The supervisor must refuse even after the worker is gone from the process
+/// tree. This case uses the ordinary binary with no fake query injection.
+#[test]
+fn supervisor_refuses_daemonized_worker_with_pty_or_old_marker() {
+    let temp = target_temp();
+    let script = r#"
+import os, sys, time
+if os.fork():
+    os._exit(0)
+os.setsid()
+if os.fork():
+    os._exit(0)
+end = time.monotonic() + 5
+while os.getppid() != 1 and time.monotonic() < end:
+    time.sleep(.01)
+if os.getppid() != 1:
+    os.write(2, b'daemon fixture did not reparent to init')
+    os._exit(99)
+os.chdir('/')
+os.environ.pop('MULTIVERSE_TASK_ID', None)
+if sys.argv[2] == 'pty':
+    master, slave = os.openpty()
+    os.dup2(slave, 0)
+    os.set_inheritable(master, True)
+else:
+    os.environ['MULTIVERSE_HEAVY_SUITE_HOST_JOB'] = '1'
+os.execv(sys.argv[1], [sys.argv[1], '--config', sys.argv[3], 'heavy', 'suite-serve'])
+"#;
+    for mode in ["pty", "marker"] {
+        let mut command = Command::new("python3");
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("HERDR_BIN_PATH", "/dev/null")
+            .env(
+                "HERDR_PLUGIN_CONFIG_DIR",
+                temp.path().join("unopened-config"),
+            )
+            .env("HERDR_PLUGIN_STATE_DIR", temp.path().join("unopened-state"))
+            .env("MULTIVERSE_TASK_ID", "20260101-builder-aaaaaa")
+            .args(["-c", script, env!("CARGO_BIN_EXE_multiverse"), mode])
+            .arg(temp.path().join("missing-config.toml"))
+            .stdin(Stdio::null());
+        let output = command_output(&mut command);
+        // The double-fork parent exits 0; the inherited stderr proves that the
+        // orphaned grandchild reached the identity refusal, before config IO.
+        code(&output, 0);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("requires the fixed host service job"),
+            "{stderr}"
+        );
+        assert!(!temp.path().join("unopened-state").exists());
+    }
+}
+
+#[test]
+fn waiting_broker_rejects_planted_success_when_staging_is_removed() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config(QUEUED_WAIT, "suite.sh");
+    fixture.script(
+        r#"
+printf ready > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
+while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/continue" ]; do /bin/sleep 0.01; done
+exit 7
+"#,
+    );
+    let mut broker = fixture.spawn();
+    until(|| fixture.path("main/ready").exists());
+    let dir = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+    let id = fs::read_to_string(dir.join("request")).unwrap();
+    fs::remove_file(dir.join(format!(".{}.exit", id.trim()))).unwrap();
+    fs::write(dir.join(format!("{}.exit", id.trim())), r#"{"code":0}"#).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(broker.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    fs::write(fixture.path("main/continue"), "").unwrap();
+    let output = broker.wait();
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stopped before reporting a result"));
+    assert_eq!(remote_pool_held(&fixture), 0);
 }
 
 #[test]

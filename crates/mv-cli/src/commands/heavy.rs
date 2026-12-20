@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{IsTerminal, Read, Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -1440,42 +1440,147 @@ fn supervisor_caller_allowed(mut read: impl FnMut(u32) -> Option<CallerProcess>,
     false
 }
 
-const SUITE_HOST_JOB_ENV: &str = "MULTIVERSE_HEAVY_SUITE_HOST_JOB";
+const SUITE_SERVICE_LABEL: &str = "com.multiverse.heavy-suite-serve";
+const SUITE_SERVICE_UNIT: &str = "multiverse-heavy-suite.service";
+const SERVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Noninteractive supervisors must be launched directly by the host service
-/// manager, with its explicit marker. An orphaned worker without it is refused.
-fn supervisor_identity_allowed(
-    terminal: bool,
-    host_job: bool,
-    own: Option<CallerProcess>,
-    mut read: impl FnMut(u32) -> Option<CallerProcess>,
-) -> bool {
-    if terminal {
-        return true;
-    }
-    let Some(own) = own.filter(|_| host_job) else {
-        return false;
-    };
-    let Some(parent) = read(own.parent).filter(|parent| parent.pid == own.parent) else {
-        return false;
-    };
-    let manager = if cfg!(target_os = "macos") {
-        parent.pid == 1
-            && parent.uid == 0
-            && parent
-                .comm
-                .file_name()
-                .is_some_and(|name| name == "launchd")
-    } else if cfg!(target_os = "linux") {
-        parent
-            .comm
-            .file_name()
-            .is_some_and(|name| name == "systemd")
-            && (parent.uid == 0 || parent.uid == own.uid)
+/// Read only a running job's single decimal main PID. Duplicate or surprising
+/// fields fail closed, including launchctl's non-running job descriptions.
+fn service_main_pid(text: &str, launchd: bool) -> Option<u32> {
+    let pid = if launchd {
+        let mut pids = text
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("pid = "));
+        let pid = decimal(pids.next()?)?;
+        if pids.next().is_some()
+            || text
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("state = "))
+                .collect::<Vec<_>>()
+                != ["state = running"]
+        {
+            return None;
+        }
+        pid
     } else {
-        false
+        decimal(text.strip_suffix('\n')?)?
     };
-    manager && read(own.pid).as_ref() == Some(&own) && read(parent.pid).as_ref() == Some(&parent)
+    (pid != 0).then_some(pid)
+}
+
+/// The command path and job name are fixed in production. Do not inherit a
+/// caller's bus address, search path, service-manager options or loader env.
+fn service_query_command() -> Option<(Command, bool)> {
+    let uid = rustix::process::getuid().as_raw();
+    let (mut command, launchd) = if cfg!(target_os = "macos") {
+        let mut command = Command::new("/bin/launchctl");
+        command
+            .arg("print")
+            .arg(format!("gui/{uid}/{SUITE_SERVICE_LABEL}"));
+        (command, true)
+    } else if cfg!(target_os = "linux") {
+        let mut command = Command::new("/usr/bin/systemctl");
+        command.args([
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            SUITE_SERVICE_UNIT,
+        ]);
+        (command, false)
+    } else {
+        return None;
+    };
+    command.env_clear().env("LC_ALL", "C");
+    if !launchd {
+        command.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/run/user/{uid}/bus"),
+        );
+    }
+    // Fixture-only injection is absent from ordinary builds. Even test builds
+    // keep the worker walk and own-PID comparison.
+    #[cfg(feature = "test-heavy-suite")]
+    if let Some(path) = std::env::var_os("MV_TEST_SUITE_SERVICE_QUERY") {
+        let mut fake = Command::new(path);
+        fake.env_clear();
+        command = fake;
+    }
+    Some((command, launchd))
+}
+
+/// Poll both the child and its bounded, nonblocking output. A stuck query or
+/// inherited pipe cannot stall identity validation. Kill timed-out queries and
+/// their helpers before reaping the leader.
+fn query_service_pid(
+    mut command: Command,
+    launchd: bool,
+    timeout: Duration,
+) -> std::io::Result<Option<u32>> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = command.spawn()?;
+    let mut reaped = false;
+    let result = (|| {
+        let mut stdout = child.stdout.take().expect("piped service query stdout");
+        fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
+        let started = Instant::now();
+        let mut output = Vec::new();
+        loop {
+            let mut buffer = [0; 4096];
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait()? {
+                        reaped = true;
+                        return Ok(status
+                            .success()
+                            .then(|| {
+                                std::str::from_utf8(&output)
+                                    .ok()
+                                    .and_then(|text| service_main_pid(text, launchd))
+                            })
+                            .flatten());
+                    }
+                }
+                Ok(n) => output.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+            if output.len() > 64 * 1024 {
+                return Err(std::io::Error::other("service query output too large"));
+            }
+            if started.elapsed() >= timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "service query timed out",
+                ));
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+    })();
+    if !reaped {
+        if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
+}
+
+fn supervisor_identity_allowed(
+    own: u32,
+    query: impl FnOnce() -> std::io::Result<Option<u32>>,
+) -> bool {
+    matches!(query(), Ok(Some(pid)) if pid == own && pid != 0)
 }
 
 #[derive(Clone)]
@@ -1658,7 +1763,12 @@ fn run_suite(config_path: &Path) -> Result<(), Failure> {
     let (index, _task, lane) = caller_lane(&caller, &cwd, &roots).ok_or_else(caller_refusal)?;
     suite_registration(&config, projects[index].0)?;
     let signals = SignalFlags::install().map_err(operation)?;
-    file_suite_request(&lane, config.heavy.default_wait, &signals)
+    file_suite_request(
+        &lane,
+        config.heavy.default_wait,
+        suite_completion_wait(config.heavy.default_wait, config.heavy.remote_max_runtime),
+        &signals,
+    )
 }
 
 /// Exchange directory beneath the lane root. The fleet permission profile
@@ -1720,7 +1830,20 @@ fn relay(file: &mut Option<File>, output: &mut dyn Write) {
     }
 }
 
-fn file_suite_request(lane: &Path, pickup: Duration, signals: &SignalFlags) -> Result<(), Failure> {
+// Allow queue pickup, bounded execution, and probe/termination/publication time.
+// An explicitly unbounded suite still cannot park its lane broker forever.
+fn suite_completion_wait(queue: Duration, runtime: Option<Duration>) -> Duration {
+    queue
+        .saturating_add(runtime.unwrap_or(Duration::from_secs(24 * 60 * 60)))
+        .saturating_add(Duration::from_secs(60))
+}
+
+fn file_suite_request(
+    lane: &Path,
+    pickup: Duration,
+    completion: Duration,
+    signals: &SignalFlags,
+) -> Result<(), Failure> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = SUITE_EXCHANGE
         .iter()
@@ -1777,6 +1900,7 @@ fn file_suite_request(lane: &Path, pickup: Duration, signals: &SignalFlags) -> R
     let started = Instant::now();
     let (mut out, mut err) = (None::<File>, None::<File>);
     let mut cancelled = None;
+    let mut claimed = None;
     loop {
         let signal = signals.take();
         if out.is_none() {
@@ -1811,6 +1935,13 @@ fn file_suite_request(lane: &Path, pickup: Duration, signals: &SignalFlags) -> R
         // read it after the supervisor has published and released its lock.
         let done = flock(&request, FlockOperation::NonBlockingLockShared).is_ok();
         if !done {
+            let claimed = claimed.get_or_insert_with(Instant::now);
+            if claimed.elapsed() >= completion {
+                return finish(Err(operation(format!(
+                    "timed out after {}s waiting for the suite supervisor to finish a claimed request",
+                    completion.as_secs()
+                ))));
+            }
             std::thread::sleep(WAIT_STEP);
             continue;
         }
@@ -2016,23 +2147,37 @@ impl SuiteClaim {
         use rustix::fs::{fstat, renameat, statat, AtFlags};
         let staged = format!(".{}.exit", self.id);
         let final_name = format!("{}.exit", self.id);
-        self.result.write_all(&serde_json::to_vec(result)?)?;
-        self.result.flush()?;
-        let held = fstat(&self.result)?;
-        let matches = |name: &str| -> std::io::Result<()> {
-            let named = statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if named.st_dev != held.st_dev || named.st_ino != held.st_ino {
-                return Err(std::io::Error::other("suite result inode was replaced"));
-            }
+        let publication = (|| {
+            self.result.write_all(&serde_json::to_vec(result)?)?;
+            self.result.flush()?;
+            let held = fstat(&self.result)?;
+            let matches = |name: &str| -> std::io::Result<()> {
+                let named = statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                if named.st_dev != held.st_dev || named.st_ino != held.st_ino {
+                    return Err(std::io::Error::other("suite result inode was replaced"));
+                }
+                Ok(())
+            };
+            matches(&staged)?;
+            // Replace a hostile final directory entry without following it.
+            // Renaming needs no additional hard link on the exchange filesystem.
+            renameat(&self.dir, &staged, &self.dir, &final_name)?;
+            matches(&final_name)?;
             Ok(())
-        };
-        matches(&staged)?;
-        // Replace a hostile final directory entry without following it.
-        // Renaming needs no additional hard link on the exchange filesystem.
-        renameat(&self.dir, &staged, &self.dir, &final_name)?;
-        matches(&final_name)?;
+        })();
+        if publication.is_err() {
+            // Unlink the entry itself, never a symlink target, before unlocking.
+            // If cleanup is unavailable retain the lock until process exit.
+            // In particular, never drop it onto an attacker-planted success.
+            if let Err(error) = rustix::fs::unlinkat(&self.dir, &final_name, AtFlags::empty()) {
+                if error != Errno::NOENT {
+                    std::mem::forget(self.request);
+                    return publication;
+                }
+            }
+        }
         drop(self.request);
-        Ok(())
+        publication
     }
 }
 
@@ -2079,14 +2224,14 @@ fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
     {
         return Err(operation("suite-serve cannot run from a dispatched lane"));
     }
-    if !supervisor_identity_allowed(
-        std::io::stdin().is_terminal(),
-        std::env::var_os(SUITE_HOST_JOB_ENV).is_some_and(|value| value == "1"),
-        caller_process(std::process::id()),
-        caller_process,
-    ) {
+    if !supervisor_identity_allowed(std::process::id(), || {
+        let Some((command, launchd)) = service_query_command() else {
+            return Ok(None);
+        };
+        query_service_pid(command, launchd, SERVICE_QUERY_TIMEOUT)
+    }) {
         return Err(operation(
-            "suite-serve requires an interactive terminal or a marked host service-manager job",
+            "suite-serve requires the fixed host service job's main PID",
         ));
     }
     let only = args.get_one::<String>("task");
@@ -2755,7 +2900,12 @@ mod tests {
         let signals = SignalFlags::install().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let broker = std::thread::spawn(move || {
-            let result = file_suite_request(&lane, Duration::from_secs(5), &signals);
+            let result = file_suite_request(
+                &lane,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &signals,
+            );
             tx.send(result).unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2860,78 +3010,177 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_identity_requires_terminal_or_marked_service_manager_parent() {
-        use super::{supervisor_identity_allowed, CallerProcess};
-        let own = CallerProcess {
-            pid: 30,
-            parent: 1,
-            uid: 1000,
-            comm: "multiverse".into(),
-        };
-        let parent = CallerProcess {
-            pid: 1,
-            parent: 0,
-            uid: 0,
-            comm: if cfg!(target_os = "macos") {
-                "launchd"
+    fn supervisor_identity_requires_the_service_managers_main_pid() {
+        use super::{service_main_pid, supervisor_identity_allowed};
+        assert!(supervisor_identity_allowed(30, || Ok(Some(30))));
+        for pid in [None, Some(0), Some(1), Some(31)] {
+            assert!(!supervisor_identity_allowed(30, || Ok(pid)));
+        }
+        assert!(!supervisor_identity_allowed(30, || Err(
+            std::io::Error::other("query failed")
+        )));
+        assert_eq!(service_main_pid("30\n", false), Some(30));
+        for text in [
+            "",
+            "30",
+            "0\n",
+            "30\n31\n",
+            "MainPID=30\n",
+            "garbage\n",
+            " 30\n",
+            "-30\n",
+        ] {
+            assert_eq!(service_main_pid(text, false), None, "{text:?}");
+        }
+        assert_eq!(
+            service_main_pid("job = {\n\tstate = running\n\tpid = 30\n}\n", true),
+            Some(30)
+        );
+        for text in [
+            "state = running\n",
+            "state = waiting\npid = 30\n",
+            "pid = 30\n",
+            "state = running\npid = 0\n",
+            "state = running\npid = garbage\n",
+            "state = running\npid = 30\npid = 31\n",
+            "state = running\nstate = running\npid = 30\n",
+            "state = running\npid = 30 extra\n",
+        ] {
+            assert_eq!(service_main_pid(text, true), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn service_query_fails_closed_on_exit_garbage_missing_output_and_timeout() {
+        use super::query_service_pid;
+        use std::process::Command;
+        use std::time::Instant;
+        for (body, expected) in [
+            ("printf '30\\n'", Some(30)),
+            ("printf '31\\n'", Some(31)),
+            ("printf '30\\n'; exit 1", None),
+            ("printf garbage", None),
+            ("exit 0", None),
+            ("printf '30\\n31\\n'", None),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().args(["-c", body]);
+            assert_eq!(
+                query_service_pid(command, false, Duration::from_secs(2)).unwrap(),
+                expected
+            );
+        }
+        // A child holding the output pipe open must be bounded too.
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().args(["-c", "/bin/sleep 30 & wait"]);
+        let started = Instant::now();
+        let error = query_service_pid(command, false, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(query_service_pid(
+            Command::new("/does-not-exist"),
+            false,
+            Duration::from_secs(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn waiting_broker_rejects_success_when_staging_publication_fails() {
+        use super::{claim_suite_request, file_suite_request, SignalFlags, SuiteResult};
+        use std::time::Instant;
+        for symlink_final in [false, true] {
+            let temp = suite_test_temp();
+            let root = temp.path().to_owned();
+            let lane = root.join(".multiverse/worktrees/task");
+            let signals = SignalFlags::install().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let broker = std::thread::spawn(move || {
+                tx.send(file_suite_request(
+                    &lane,
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    &signals,
+                ))
+                .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let claim = loop {
+                if let Some(claim) = claim_suite_request(&root, "task").unwrap() {
+                    break claim;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let dir = root.join(".multiverse/worktrees/task/.multiverse/heavy-suite");
+            std::fs::remove_file(dir.join(format!(".{}.exit", claim.id))).unwrap();
+            let victim = root.join("forged-success");
+            std::fs::write(&victim, r#"{"code":0}"#).unwrap();
+            let final_name = dir.join(format!("{}.exit", claim.id));
+            if symlink_final {
+                std::os::unix::fs::symlink(&victim, &final_name).unwrap();
             } else {
-                "systemd"
+                std::fs::write(&final_name, r#"{"code":0}"#).unwrap();
             }
-            .into(),
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            assert!(claim
+                .publish(&SuiteResult {
+                    code: 7,
+                    message: None,
+                    truncated: false
+                })
+                .is_err());
+            let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(result, Err(crate::exit::Failure::Operation(ref message)) if message.contains("stopped before reporting")),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read_to_string(victim).unwrap(), r#"{"code":0}"#);
+            broker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn waiting_broker_times_out_while_supervisor_keeps_claim_locked() {
+        use super::{claim_suite_request, file_suite_request, SignalFlags};
+        use std::time::Instant;
+        let temp = suite_test_temp();
+        let root = temp.path().to_owned();
+        let lane = root.join(".multiverse/worktrees/task");
+        let signals = SignalFlags::install().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let broker = std::thread::spawn(move || {
+            tx.send(file_suite_request(
+                &lane,
+                Duration::from_secs(5),
+                Duration::from_millis(150),
+                &signals,
+            ))
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let claim = loop {
+            if let Some(claim) = claim_suite_request(&root, "task").unwrap() {
+                break claim;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
         };
-        let read = |pid| match pid {
-            30 => Some(own.clone()),
-            1 => Some(parent.clone()),
-            _ => None,
-        };
-        assert!(supervisor_identity_allowed(true, false, None, |_| None));
-        // Reparenting to init alone must not confer supervisor identity.
-        assert!(!supervisor_identity_allowed(
-            false,
-            false,
-            Some(own.clone()),
-            read
-        ));
-        assert!(supervisor_identity_allowed(
-            false,
-            true,
-            Some(own.clone()),
-            read
-        ));
-        assert!(!supervisor_identity_allowed(
-            false,
-            true,
-            Some(own.clone()),
-            |_| None
-        ));
-        let mut shell = parent.clone();
-        shell.comm = "sh".into();
-        assert!(!supervisor_identity_allowed(
-            false,
-            true,
-            Some(own.clone()),
-            |pid| {
-                if pid == 1 {
-                    Some(shell.clone())
-                } else {
-                    read(pid)
-                }
-            }
-        ));
-        let mut calls = 0;
-        assert!(!supervisor_identity_allowed(
-            false,
-            true,
-            Some(own.clone()),
-            |pid| {
-                calls += 1;
-                if calls > 1 {
-                    None
-                } else {
-                    read(pid)
-                }
-            }
-        ));
+        let result = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(result, Err(crate::exit::Failure::Operation(ref message)) if message.contains("finish a claimed request")),
+            "{result:?}"
+        );
+        drop(claim);
+        broker.join().unwrap();
+        assert_eq!(
+            super::suite_completion_wait(Duration::from_secs(10), Some(Duration::from_secs(30))),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            super::suite_completion_wait(Duration::ZERO, None),
+            Duration::from_secs(86460)
+        );
     }
 
     #[test]
