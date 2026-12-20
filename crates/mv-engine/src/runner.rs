@@ -558,13 +558,14 @@ fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
 /// and kept at `0700`.
 ///
 /// Card `20261220-b-b69dd6`: the script's first line prepends the lane
-/// guard (see [`install_lane_guard`]) to `PATH`; `line` follows unchanged
+/// guard (see [`install_lane_guard`]) to `PATH` and installs shell startup
+/// hooks via a sourced setup file; `line` follows unchanged
 /// on the second, so the dispatch preview's [`command_launch_line`] is
 /// still that line byte-for-byte.
 fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, RunnerError> {
     let guard = install_lane_guard(launch)?;
     let path = task_dir(launch).join("launch.sh");
-    let script = format!("{}\n{line}\n", lane_guard_path_line(&guard));
+    let script = format!("{}\n{line}\n", lane_guard_setup_line(&guard));
     // Replaced by rename with `0700` already set on the temp fd before
     // fsync and rename, so a pane sourcing `launch.sh` never sees a
     // truncated script or a non-executable `0600` window.
@@ -790,14 +791,18 @@ pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, Strin
     ]
 }
 
-/// (Re)writes the fleet-state guard directory (`0700`) and its `0755`
-/// wrappers through no-follow directory descriptors. Refuses symlinked or
+/// (Re)writes the fleet-state guard directory (`0700`), `0755` wrappers,
+/// and `0600` startup files through no-follow directory descriptors. Refuses symlinked or
 /// replaced components rather than redirecting dispatch's writes.
 pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), RunnerError> {
-    let scripts = lane_guard_scripts(binaries);
+    let mut scripts: Vec<_> = lane_guard_scripts(binaries)
+        .into_iter()
+        .map(|(name, script)| (name, script, 0o755))
+        .collect();
+    scripts.extend(lane_guard_startup_scripts(dir));
     let files: Vec<_> = scripts
         .iter()
-        .map(|(name, script)| (*name, script.as_bytes(), 0o755))
+        .map(|(name, script, mode)| (*name, script.as_bytes(), *mode))
         .collect();
     mv_core::atomic::write_atomic_files_nofollow(dir, &files)?;
     Ok(())
@@ -892,6 +897,71 @@ pub fn lane_guard_path_line(guard: &Path) -> String {
         "PATH={}\"${{PATH:+:$PATH}}\" && export PATH",
         quote(&guard.to_string_lossy())
     )
+}
+
+/// Source one short setup path on both launch routes, keeping the native
+/// pane line below Herdr's terminal limit even for long fleet-state paths.
+fn lane_guard_setup_line(guard: &Path) -> String {
+    format!(". {}", quote(&guard.join("lane-env.sh").to_string_lossy()))
+}
+
+/// Reapply PATH after system and user startup files. Keep the user's original
+/// startup directory/hook for chaining, including when setup is sourced again.
+/// Noninteractive sh ignores ENV, and interactive bash ignores BASH_ENV.
+fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> {
+    let directory = quote(&guard.to_string_lossy());
+    let bash_env = quote(&guard.join("bash-env.sh").to_string_lossy());
+    let path = lane_guard_path_line(guard);
+    let mut scripts = vec![
+        (
+            "lane-env.sh",
+            format!(
+                "if [ \"${{ZDOTDIR-}}\" != {directory} ]; then\n\
+                 MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\nfi\n\
+                 if [ \"${{BASH_ENV-}}\" != {bash_env} ]; then\n\
+                 MULTIVERSE_LANE_BASH_ENV=\"${{BASH_ENV-}}\"\nfi\n\
+                 ZDOTDIR={directory}\nBASH_ENV={bash_env}\n\
+                 export MULTIVERSE_LANE_ZDOTDIR MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV\n\
+                 {path}\n"
+            ),
+            0o600,
+        ),
+        (
+            "bash-env.sh",
+            format!(
+                "if [ -n \"${{MULTIVERSE_LANE_BASH_ENV-}}\" ] && \
+                 [ \"$MULTIVERSE_LANE_BASH_ENV\" != {bash_env} ] && \
+                 [ -r \"$MULTIVERSE_LANE_BASH_ENV\" ]; then\n\
+                 . \"$MULTIVERSE_LANE_BASH_ENV\"\nfi\n\
+                 BASH_ENV={bash_env}\nexport BASH_ENV\n{path}\n"
+            ),
+            0o600,
+        ),
+    ];
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"] {
+        // macOS /etc/zshrc chooses history while ZDOTDIR still names the guard.
+        // Its earlier .zkbd lookup also sees the guard, but only reads a rare cache.
+        let history = if name == ".zshrc" {
+            format!(
+                "if [ \"${{HISTFILE-}}\" = {directory}/.zsh_history ]; then\n\
+                 HISTFILE=\"$ZDOTDIR/.zsh_history\"\nfi\n"
+            )
+        } else {
+            String::new()
+        };
+        scripts.push((
+            name,
+            format!(
+                "ZDOTDIR=\"${{MULTIVERSE_LANE_ZDOTDIR-$HOME}}\"\nexport ZDOTDIR\n\
+                 {history}if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
+                 . \"$ZDOTDIR/{name}\"\nfi\n\
+                 MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\n\
+                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{path}\n"
+            ),
+            0o600,
+        ));
+    }
+    scripts
 }
 
 /// [`argv::pane_run`], refused with a clear reason instead of handing
@@ -3787,10 +3857,10 @@ fn start_agent_in_pane<S: DispatchStore>(
             environment_setup_line(&cd, &vars, store.lane_env_file())
         };
         // Card `20261220-b-b69dd6`: this route has no `launch.sh`, so the
-        // typed setup line carries the lane guard's `PATH` words itself;
+        // typed setup line sources the lane guard's environment file;
         // `agent start` runs in this same pane shell.
         let guard = install_lane_guard(launch)?;
-        let script = format!("{script} && {}", lane_guard_path_line(&guard));
+        let script = format!("{script} && {}", lane_guard_setup_line(&guard));
         checked(herdr, pane_run_checked(pane, &script)?, COMMAND_TIMEOUT)?;
         let result = herdr.call(
             &argv::agent_start(
@@ -7542,7 +7612,7 @@ mod tests {
             format!(
                 "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN && {}",
                 quote(&task.launch.cwd.to_string_lossy()),
-                lane_guard_path_line(&lane_guard_dir(&task.launch).unwrap())
+                lane_guard_setup_line(&lane_guard_dir(&task.launch).unwrap())
             )
         );
         assert!(!task_dir(&task.launch).join("launch.sh").exists());
@@ -7552,7 +7622,7 @@ mod tests {
     /// `launch.sh` exactly as `write_launch_script` writes it for `line`.
     fn guarded_launch_script(launch: &PreparedLaunch, line: &str) -> String {
         let guard = lane_guard_dir(launch).unwrap();
-        format!("{}\n{line}\n", lane_guard_path_line(&guard))
+        format!("{}\n{line}\n", lane_guard_setup_line(&guard))
     }
 
     /// A fake "real binary" that appends its argv to `<name>.log`, each
@@ -7725,6 +7795,11 @@ mod tests {
                 "[--user][--no-pager][{verb}][example.service][--lines=5][-q]\n"
             ));
         }
+        // Card 20261220-b-9597a6: keep the explicit system scope in argv too.
+        let args = ["--system", "show", "example.service"];
+        let output = run_guard(&guard, "systemctl", &args);
+        assert!(output.status.success(), "systemctl {args:?}: {output:?}");
+        expected.push_str("[--system][show][example.service]\n");
         assert_eq!(fs::read_to_string(&systemctl_log).unwrap(), expected);
     }
 
@@ -7823,6 +7898,154 @@ mod tests {
         );
     }
 
+    /// Resolve names only, with isolated HOME and deliberately reordered PATH.
+    /// Removing a hook fails its shell/mode combination; .zlogin also checks
+    /// priority before it can hide a missing .zprofile PATH restoration.
+    /// User files run once, including logout, and repeated setup cannot recurse.
+    #[test]
+    fn lane_guard_survives_login_shell_startup_and_chains_user_files() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let user_zdotdir = root.join("user zsh's files");
+        let guard = root.join("guard's directory").join(LANE_GUARD_DIR);
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&user_zdotdir).unwrap();
+        for (name, marker) in [
+            (".zshenv", "e"),
+            (".zprofile", "p"),
+            (".zshrc", "r"),
+            (".zlogin", "l"),
+            (".zlogout", "o"),
+        ] {
+            let before = if name == ".zlogin" {
+                format!(
+                    "[ \"$(command -v launchctl)\" = {} ] || exit 97\n",
+                    quote(&guard.join("launchctl").to_string_lossy())
+                )
+            } else {
+                String::new()
+            };
+            let after = if name == ".zlogout" {
+                "printf '%s\\n' \"$TRACE\"\n"
+            } else {
+                ""
+            };
+            fs::write(
+                user_zdotdir.join(name),
+                format!(
+                    "{before}export TRACE=\"${{TRACE-}}{marker}\"\nPATH=/usr/bin:/bin\n{after}"
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(home.join(".bash_profile"), "PATH=/usr/bin:/bin\n").unwrap();
+        let user_bash_env = root.join("user bash's hook");
+        fs::write(
+            &user_bash_env,
+            "export TRACE=\"${TRACE-}b\"\nPATH=/usr/bin:/bin\n",
+        )
+        .unwrap();
+        let (binaries, launch_log, system_log) = guard_recorders(&root);
+        write_lane_guard(&guard, &binaries).unwrap();
+        for (shell, flags, trace) in [
+            ("/bin/zsh", "-c", "e"),
+            ("/bin/zsh", "-lc", "epl"),
+            ("/bin/zsh", "-ic", "er"),
+            ("/bin/zsh", "-lic", "eprl"),
+            ("/bin/bash", "-c", "b"),
+            ("/bin/bash", "-lc", "b"),
+        ] {
+            if !Path::new(shell).exists() {
+                eprintln!("skipping unavailable shell {shell}");
+                continue;
+            }
+            let setup = lane_guard_setup_line(&guard);
+            // Exercise logout hooks with an explicit exit from interactive login zsh.
+            let probe =
+                "command -v launchctl; command -v systemctl; printf '%s\\n' \"$TRACE\"; exit";
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "{setup} && {setup} && exec {shell} {flags} {}",
+                        quote(probe)
+                    ),
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("ZDOTDIR", &user_zdotdir)
+                .env("BASH_ENV", &user_bash_env)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell} {flags}: {output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let logout = if shell == "/bin/zsh" && flags.contains('l') && flags.contains('i') {
+                format!("{trace}o\n")
+            } else {
+                String::new()
+            };
+            assert_eq!(
+                stdout,
+                format!(
+                    "{}\n{}\n{trace}\n{logout}",
+                    guard.join("launchctl").display(),
+                    guard.join("systemctl").display(),
+                ),
+                "{shell} {flags}: {output:?}"
+            );
+            println!("{shell} {flags}:\n{stdout}");
+        }
+        if Path::new("/bin/zsh").exists() {
+            let setup = lane_guard_setup_line(&guard);
+            // Seed the macOS /etc/zshrc default so other zsh hosts test it too.
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "{setup} && exec /bin/zsh -ic {}",
+                        quote("print -r -- $HISTFILE")
+                    ),
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("ZDOTDIR", &user_zdotdir)
+                .env("HISTFILE", guard.join(".zsh_history"))
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "history: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("{}\n", user_zdotdir.join(".zsh_history").display()),
+                "history: {output:?}"
+            );
+        }
+        assert!(!launch_log.exists());
+        assert!(!system_log.exists());
+        for name in [
+            "lane-env.sh",
+            "bash-env.sh",
+            ".zshenv",
+            ".zprofile",
+            ".zshrc",
+            ".zlogin",
+            ".zlogout",
+        ] {
+            assert_eq!(
+                fs::metadata(guard.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg(guard.join(name))
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+
     /// The host search never picks a lane guard's own wrapper or a
     /// relative `PATH` entry.
     #[test]
@@ -7897,10 +8120,7 @@ mod tests {
         let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
         assert_eq!(
             script.lines().next().unwrap(),
-            format!(
-                "PATH={}\"${{PATH:+:$PATH}}\" && export PATH",
-                quote(&guard.to_string_lossy())
-            )
+            lane_guard_setup_line(&guard)
         );
 
         let (_sandbox, mut store, mut fake) = fixture();
@@ -7908,7 +8128,7 @@ mod tests {
         let guard = check_guard(&task.launch);
         let runs = fake.called("pane", "run");
         assert!(
-            runs[0].argv[4].ends_with(&format!(" && {}", lane_guard_path_line(&guard))),
+            runs[0].argv[4].ends_with(&format!(" && {}", lane_guard_setup_line(&guard))),
             "{}",
             runs[0].argv[4]
         );
