@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -1139,9 +1139,66 @@ impl Drop for SuiteChild {
 
 const SUITE_OUTPUT_LIMIT: usize = 1024 * 1024;
 
+const SUITE_MESSAGE_LIMIT: usize = 4096;
+const SUITE_LINE_LIMIT: usize = 16384;
+
+/// The same boundary applies to stream lines, queue notices and exit messages.
+#[derive(Clone, Default)]
+struct SuiteRedaction {
+    replacements: Vec<(String, &'static str)>,
+}
+
+impl SuiteRedaction {
+    fn add(&mut self, value: impl Into<String>, replacement: &'static str) {
+        let value = value.into();
+        if !value.is_empty() {
+            self.replacements.push((value, replacement));
+            self.replacements
+                .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        }
+    }
+
+    fn text(&self, text: &str, limit: usize) -> String {
+        let clean = |text: &str| {
+            text.chars()
+                .filter(|c| !c.is_control() && !unicode_format(*c))
+                .collect::<String>()
+        };
+        let mut text = mv_core::redact::redact_text(&clean(text));
+        for (value, replacement) in &self.replacements {
+            let value = clean(value);
+            if !value.is_empty() {
+                text = text.replace(&value, replacement);
+            }
+        }
+        let mut end = limit.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text
+    }
+
+    fn result(&self, outcome: Result<(), Failure>, truncated: bool) -> SuiteResult {
+        match outcome {
+            Ok(()) => SuiteResult {
+                code: 0,
+                message: None,
+                truncated,
+            },
+            Err(failure) => SuiteResult {
+                code: failure.code(),
+                message: Some(self.text(&failure.to_string(), SUITE_MESSAGE_LIMIT))
+                    .filter(|text| !text.is_empty()),
+                truncated,
+            },
+        }
+    }
+}
+
 /// Drain after truncation so output cannot wedge the slot holder. Return one
 /// flag to the broker, which prints a single notice after both readers finish.
-fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: &Path) -> bool {
+fn suite_output(mut input: impl Read, mut output: impl Write, redaction: &SuiteRedaction) -> bool {
     let mut remaining = SUITE_OUTPUT_LIMIT;
     let mut truncated = false;
     let mut buffer = [0; 4096];
@@ -1152,18 +1209,14 @@ fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: 
             truncated = true;
             return;
         }
-        let text = String::from_utf8_lossy(line);
-        let text: String = text
-            .chars()
-            .filter(|c| (!c.is_control() || *c == '\t') && !unicode_format(*c))
-            .collect();
-        let mut text = mv_core::redact::redact_text(&text)
-            .replace(host, "[host]")
-            .replace(home.to_string_lossy().as_ref(), "[home]");
+        let mut text = redaction.text(&String::from_utf8_lossy(line), SUITE_LINE_LIMIT);
         if newline {
             text.push('\n');
         }
-        let count = text.len().min(remaining);
+        let mut count = text.len().min(remaining);
+        while !text.is_char_boundary(count) {
+            count -= 1;
+        }
         let _ = output.write_all(&text.as_bytes()[..count]);
         let _ = output.flush();
         truncated |= count < text.len();
@@ -1179,7 +1232,7 @@ fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: 
                 emit(&line, true, oversized);
                 line.clear();
                 oversized = false;
-            } else if line.len() < 16384 {
+            } else if line.len() < SUITE_LINE_LIMIT {
                 line.push(byte);
             } else {
                 oversized = true;
@@ -1341,6 +1394,36 @@ fn caller_cwd(pid: u32) -> Option<PathBuf> {
         let _ = pid;
         None
     }
+}
+
+/// Reach init without a worker ancestor, missing observation, cycle or changed
+/// link. No caller-controlled environment or cwd participates in this decision.
+fn supervisor_caller_allowed(mut read: impl FnMut(u32) -> Option<CallerProcess>, own: u32) -> bool {
+    let mut pid = own;
+    let mut chain = Vec::new();
+    for _ in 0..CALLER_DEPTH {
+        if pid == 1 {
+            return chain
+                .iter()
+                .all(|info: &CallerProcess| read(info.pid).as_ref() == Some(info));
+        }
+        if pid == 0 || chain.iter().any(|info: &CallerProcess| info.pid == pid) {
+            return false;
+        }
+        let Some(info) = read(pid).filter(|info| info.pid == pid) else {
+            return false;
+        };
+        if info.comm.file_name().is_some_and(|name| {
+            ["codex", "claude", "gemini", "grok"]
+                .iter()
+                .any(|worker| name == *worker)
+        }) {
+            return false;
+        }
+        pid = info.parent;
+        chain.push(info);
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -1711,6 +1794,7 @@ struct SuiteClaim {
     id: String,
     out: File,
     err: File,
+    result: File,
 }
 
 fn open_beneath(
@@ -1820,6 +1904,22 @@ fn claim_suite_request(root: &Path, task: &str) -> std::io::Result<Option<SuiteC
             Mode::from_raw_mode(0o600),
         )
     };
+    // Reserve and retain the staging inode before exposing the claim. A lane
+    // precreating either result name cannot spend a remote slot.
+    if !matches!(
+        statat(&dir, format!("{id}.exit"), AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    ) {
+        return Ok(None);
+    }
+    let Ok(result) = open_beneath(
+        &dir,
+        &format!(".{id}.exit"),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    ) else {
+        return Ok(None);
+    };
     // `.out` is the claim the broker waits for, so create it last.
     let Ok(err) = create("err") else {
         return Ok(None);
@@ -1833,6 +1933,7 @@ fn claim_suite_request(root: &Path, task: &str) -> std::io::Result<Option<SuiteC
         request,
         out,
         err,
+        result,
     }))
 }
 
@@ -1858,18 +1959,26 @@ impl SuiteClaim {
 
     /// Publish atomically within the claimed directory descriptor, then
     /// release the request lock the broker watches.
-    fn publish(self, result: &SuiteResult) -> std::io::Result<()> {
-        use rustix::fs::{Mode, OFlags};
+    fn publish(mut self, result: &SuiteResult) -> std::io::Result<()> {
+        use rustix::fs::{fstat, linkat, statat, unlinkat, AtFlags};
         let staged = format!(".{}.exit", self.id);
-        let mut file = open_beneath(
-            &self.dir,
-            &staged,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-            Mode::from_raw_mode(0o600),
-        )?;
-        file.write_all(&serde_json::to_vec(result)?)?;
-        drop(file);
-        rustix::fs::renameat(&self.dir, &staged, &self.dir, format!("{}.exit", self.id))?;
+        let final_name = format!("{}.exit", self.id);
+        self.result.write_all(&serde_json::to_vec(result)?)?;
+        self.result.flush()?;
+        let held = fstat(&self.result)?;
+        let matches = |name: &str| -> std::io::Result<()> {
+            let named = statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if named.st_dev != held.st_dev || named.st_ino != held.st_ino {
+                return Err(std::io::Error::other("suite result inode was replaced"));
+            }
+            Ok(())
+        };
+        matches(&staged)?;
+        // linkat is an atomic no-replace publication on both supported hosts.
+        // Never overwrite a lane-precreated final file, directory or symlink.
+        linkat(&self.dir, &staged, &self.dir, &final_name, AtFlags::empty())?;
+        matches(&final_name)?;
+        unlinkat(&self.dir, &staged, AtFlags::empty())?;
         drop(self.request);
         Ok(())
     }
@@ -1907,7 +2016,8 @@ fn registered_lane(root: &Path, lane: &Path, task: &str) -> bool {
 /// registered project's lane, then exit. Not a daemon and no extra rights:
 /// it is the operator's own `heavy run --pool remote` queue and slot path.
 fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
-    if std::env::var_os("MULTIVERSE_TASK_ID").is_some()
+    if !supervisor_caller_allowed(caller_process, std::process::id())
+        || std::env::var_os("MULTIVERSE_TASK_ID").is_some()
         || std::env::current_dir()
             .ok()
             .and_then(|p| p.canonicalize().ok())
@@ -1925,6 +2035,8 @@ fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
     let config = super::load_config(args)?;
     let state = suite_state_dir(&config)?;
     let signals = SignalFlags::install().map_err(operation)?;
+    let home = operator_home()?;
+    let mut candidates = Vec::new();
     for project in config.heavy.suites.keys() {
         let Some(root) = config
             .projects
@@ -1939,50 +2051,111 @@ fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
         let Ok(entries) = std::fs::read_dir(root.join(".multiverse/worktrees")) else {
             continue;
         };
-        let mut tasks: Vec<String> = entries
+        for task in entries
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|task| mv_core::id::is_valid_identifier(task))
             .filter(|task| only.is_none_or(|only| only == task))
-            .collect();
-        tasks.sort();
-        for task in tasks {
-            // A lane controls its own exchange directory; its errors must not
-            // stop the supervisor from serving other lanes.
-            let mut claim = match claim_suite_request(&root, &task) {
-                Ok(Some(claim)) => claim,
-                Ok(None) => continue,
-                Err(error) => {
-                    eprintln!("heavy: skipped lane {task}: {error}");
-                    continue;
-                }
-            };
-            let lane = root.join(".multiverse/worktrees").join(&task);
-            let (outcome, truncated) = serve_suite(
-                &config, state, project, &root, &lane, &task, &mut claim, &signals,
-            );
-            let result = match outcome {
-                Ok(()) => SuiteResult {
-                    code: 0,
-                    message: None,
-                    truncated,
-                },
-                Err(failure) => SuiteResult {
-                    code: failure.code(),
-                    message: Some(failure.to_string()).filter(|text| !text.is_empty()),
-                    truncated,
-                },
-            };
-            claim.publish(&result).map_err(operation)?;
-            println!(
-                "heavy: served registered suite for project {project} lane {task}: exit {}",
-                result.code
-            );
-            return Ok(());
+        {
+            candidates.push((project.clone(), task, root.clone()));
         }
+    }
+    let mut cursor = SuiteCursor::open(state).map_err(operation)?;
+    cursor.rotate(&mut candidates);
+    for (project, task, root) in candidates {
+        let mut claim = match claim_suite_request(&root, &task) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => continue,
+            Err(_) => {
+                eprintln!("heavy: skipped unavailable lane exchange");
+                continue;
+            }
+        };
+        // Persist progress before validation/execution/publication can fail.
+        cursor.advance(&project, &task).map_err(operation)?;
+        drop(cursor);
+        let lane = root.join(".multiverse/worktrees").join(&task);
+        let mut redaction = SuiteRedaction::default();
+        redaction.add(state.to_string_lossy(), "[state]");
+        redaction.add(home.to_string_lossy(), "[home]");
+        redaction.add(root.to_string_lossy(), "[project]");
+        redaction.add(config.source_path.to_string_lossy(), "[config]");
+        if let Some(host) = config.heavy.build_host.as_deref() {
+            redaction.add(host, "[host]");
+        }
+        let (outcome, truncated) = serve_suite(
+            &config,
+            state,
+            &project,
+            &root,
+            &lane,
+            &task,
+            &mut claim,
+            &signals,
+            &home,
+            &mut redaction,
+        );
+        let result = redaction.result(outcome, truncated);
+        if claim.publish(&result).is_err() {
+            eprintln!("heavy: skipped lane with unavailable result publication");
+            cursor = SuiteCursor::open(state).map_err(operation)?;
+            continue;
+        }
+        println!(
+            "heavy: served registered suite for project {project} lane {task}: exit {}",
+            result.code
+        );
+        return Ok(());
     }
     println!("heavy: no pending registered suite request");
     Ok(())
+}
+
+/// Trusted fleet state, locked only through selection and cursor advancement.
+/// Keep the same inode so concurrent one-shot supervisors share one lock.
+struct SuiteCursor {
+    file: File,
+    last: Option<(String, String)>,
+}
+
+impl SuiteCursor {
+    fn open(state: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(state)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(state.join("heavy-suite-cursor"))?;
+        flock(&file, FlockOperation::LockExclusive)?;
+        let mut text = String::new();
+        (&mut file).take(4096).read_to_string(&mut text)?;
+        let last = if text.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&text)?)
+        };
+        Ok(Self { file, last })
+    }
+
+    fn rotate(&self, candidates: &mut [(String, String, PathBuf)]) {
+        candidates.sort();
+        if let Some(last) = self.last.as_ref() {
+            let split = candidates
+                .partition_point(|(project, task, _)| (project, task) <= (&last.0, &last.1));
+            candidates.rotate_left(split);
+        }
+    }
+
+    fn advance(&mut self, project: &str, task: &str) -> std::io::Result<()> {
+        self.file.rewind()?;
+        self.file.set_len(0)?;
+        self.file
+            .write_all(&serde_json::to_vec(&(project, task))?)?;
+        self.file.sync_data()
+    }
 }
 
 /// Re-validate and run one claimed request through the remote FIFO pool.
@@ -1997,6 +2170,8 @@ fn serve_suite(
     task: &str,
     claim: &mut SuiteClaim,
     signals: &SignalFlags,
+    home: &Path,
+    redaction: &mut SuiteRedaction,
 ) -> (Result<(), Failure>, bool) {
     let mut truncated = false;
     let outcome = (|| {
@@ -2012,9 +2187,15 @@ fn serve_suite(
         };
         let script = open_suite(root, relative).map_err(|_| unsafe_suite())?;
         let (interpreter, option) = suite_interpreter(&script).map_err(|_| unsafe_suite())?;
-        let home = operator_home()?;
         if config.heavy.remote_probe {
-            refuse_unreachable_build_host(host)?;
+            let resolved = heavy_store::probe_build_host(
+                host,
+                heavy_store::REMOTE_PROBE_TIMEOUT,
+                resolve_ssh_g,
+                heavy_store::tcp_connect,
+            )
+            .map_err(|_| operation("registered build host unreachable; no command was run"))?;
+            redaction.add(resolved.hostname, "[host]");
         }
         let limit = config.heavy.default_wait;
         let meta = TicketMeta {
@@ -2048,17 +2229,14 @@ fn serve_suite(
             }
             let snapshot = heavy_store::snapshot(state).map_err(|e| store_operation(state, e))?;
             let (position, holder) = queue_position(&snapshot, "remote", ticket.request_id());
-            let holder: String = holder
-                .chars()
-                .filter(|c| !c.is_control() && !unicode_format(*c))
-                .take(256)
-                .collect();
-            let holder = holder.replace(host, "[host]");
             if last_position != Some(position) {
-                let _ = writeln!(
-                    claim.err,
-                    "heavy: waiting for remote slot (position {position}; holder {holder})"
+                let notice = redaction.text(
+                    &format!(
+                        "heavy: waiting for remote slot (position {position}; holder {holder})"
+                    ),
+                    SUITE_MESSAGE_LIMIT,
                 );
+                let _ = writeln!(claim.err, "{notice}");
                 last_position = Some(position);
             }
             let remaining = limit.saturating_sub(started.elapsed());
@@ -2081,7 +2259,7 @@ fn serve_suite(
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
+            .env("HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("MULTIVERSE_HEAVY_HOST", host)
@@ -2111,10 +2289,10 @@ fn serve_suite(
         let stderr = child.child.stderr.take().expect("piped suite stderr");
         let out_file = claim.out.try_clone().map_err(operation)?;
         let err_file = claim.err.try_clone().map_err(operation)?;
-        let (out_host, err_host) = (host.to_owned(), host.to_owned());
-        let out_home = home.clone();
-        let out = std::thread::spawn(move || suite_output(stdout, out_file, &out_host, &out_home));
-        let err = std::thread::spawn(move || suite_output(stderr, err_file, &err_host, &home));
+        let out_redaction = redaction.clone();
+        let err_redaction = redaction.clone();
+        let out = std::thread::spawn(move || suite_output(stdout, out_file, &out_redaction));
+        let err = std::thread::spawn(move || suite_output(stderr, err_file, &err_redaction));
         let spawned = Instant::now();
         let mut cancelled = false;
         let mut cancel = || {
@@ -2418,13 +2596,260 @@ mod tests {
     }
 
     #[test]
+    fn suite_cursor_rotates_projects_and_lanes_with_continuously_pending_requests() {
+        use super::SuiteCursor;
+        let temp = suite_test_temp();
+        // Keep every request pending, including the lexically first project
+        // and task, and reopen trusted state for every one-shot invocation.
+        let pending = vec![
+            ("a".to_owned(), "a".to_owned(), temp.path().join("first")),
+            ("a".to_owned(), "b".to_owned(), temp.path().join("second")),
+            ("b".to_owned(), "a".to_owned(), temp.path().join("third")),
+        ];
+        for invocation in 0..9 {
+            let mut cursor = SuiteCursor::open(temp.path()).unwrap();
+            let mut candidates = pending.clone();
+            cursor.rotate(&mut candidates);
+            let (project, task, _) = &candidates[0];
+            assert_eq!(
+                (project, task),
+                (&pending[invocation % 3].0, &pending[invocation % 3].1)
+            );
+            // This commit precedes execution and publication in suite_serve.
+            // No publication is needed to advance the next invocation.
+            cursor.advance(project, task).unwrap();
+        }
+        let mut cursor = SuiteCursor::open(temp.path()).unwrap();
+        cursor.advance("removed", "removed").unwrap();
+        drop(cursor);
+        let cursor = SuiteCursor::open(temp.path()).unwrap();
+        let mut candidates = pending.clone();
+        cursor.rotate(&mut candidates);
+        assert_eq!(
+            candidates[0], pending[0],
+            "removed cursor lane wraps to first pending lane"
+        );
+    }
+
+    #[test]
+    fn suite_claim_retains_staging_inode_and_rejects_publication_tampering() {
+        use super::{claim_suite_request, SuiteResult};
+        use std::os::unix::fs::symlink;
+        for attack in [
+            "none",
+            "stage-precreate",
+            "final-precreate",
+            "stage-unlink",
+            "stage-replace",
+            "stage-symlink",
+            "final-create",
+            "final-replace",
+            "final-unlink",
+        ] {
+            let temp = suite_test_temp();
+            let dir = temp
+                .path()
+                .join(".multiverse/worktrees/task/.multiverse/heavy-suite");
+            std::fs::create_dir_all(&dir).unwrap();
+            let broker = std::fs::File::create(dir.join("broker.lock")).unwrap();
+            super::flock(&broker, super::FlockOperation::NonBlockingLockExclusive).unwrap();
+            std::fs::write(dir.join("request"), "abc-1\n").unwrap();
+            let staged = dir.join(".abc-1.exit");
+            let final_name = dir.join("abc-1.exit");
+            if attack.ends_with("precreate") {
+                let name = if attack == "stage-precreate" {
+                    &staged
+                } else {
+                    &final_name
+                };
+                std::fs::write(name, "precreated").unwrap();
+                assert!(claim_suite_request(temp.path(), "task").unwrap().is_none());
+                assert!(!dir.join("abc-1.out").exists());
+                continue;
+            }
+            let claim = claim_suite_request(temp.path(), "task").unwrap().unwrap();
+            assert!(
+                staged.is_file(),
+                "staging must be reserved before the out claim"
+            );
+            let victim = temp.path().join("untouched");
+            std::fs::write(&victim, "unchanged").unwrap();
+            match attack {
+                "stage-unlink" => std::fs::remove_file(&staged).unwrap(),
+                "stage-replace" | "stage-symlink" => {
+                    std::fs::remove_file(&staged).unwrap();
+                    if attack == "stage-replace" {
+                        std::fs::write(&staged, "replacement").unwrap();
+                    } else {
+                        symlink(&victim, &staged).unwrap();
+                    }
+                }
+                "final-create" | "final-replace" | "final-unlink" => {
+                    std::fs::write(&final_name, "precreated").unwrap();
+                    if attack != "final-create" {
+                        std::fs::remove_file(&final_name).unwrap();
+                    }
+                    if attack == "final-replace" {
+                        symlink(&victim, &final_name).unwrap();
+                    }
+                }
+                _ => {}
+            }
+            let result = SuiteResult {
+                code: 0,
+                message: Some("sanitized result".into()),
+                truncated: false,
+            };
+            let publication = claim.publish(&result);
+            if matches!(attack, "none" | "final-unlink") {
+                publication.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<SuiteResult>(&std::fs::read(final_name).unwrap())
+                        .unwrap(),
+                    result
+                );
+            } else {
+                assert!(publication.is_err(), "{attack}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(victim).unwrap(),
+                "unchanged",
+                "{attack}"
+            );
+        }
+    }
+
+    #[test]
+    fn suite_result_and_stream_share_bounded_redaction() {
+        use super::{SuiteRedaction, SUITE_MESSAGE_LIMIT};
+        let mut redaction = SuiteRedaction::default();
+        for (value, replacement) in [
+            ("fixture-host", "[host]"),
+            ("internal.invalid", "[host]"),
+            ("192.0.2.17", "[host]"),
+            ("/operator/home", "[home]"),
+            ("/private/fleet-state", "[state]"),
+        ] {
+            redaction.add(value, replacement);
+        }
+        let input = "fixture-host internal.invalid 192.0.2.17 /operator/home /private/fleet-state api_key=secretvalue123 \u{1b}\u{202e}in\u{2066}ternal.invalid";
+        for failure in [
+            super::operation(input),
+            crate::exit::Failure::Config(input.into()),
+        ] {
+            let result = redaction.result(Err(failure), false);
+            let message = result.message.unwrap();
+            for forbidden in [
+                "fixture-host",
+                "internal.invalid",
+                "192.0.2.17",
+                "/operator/home",
+                "/private/fleet-state",
+                "secretvalue123",
+            ] {
+                assert!(!message.contains(forbidden), "{message}");
+            }
+            assert!(!message
+                .chars()
+                .any(|c| c.is_control() || super::unicode_format(c)));
+            assert!(message.contains("[host]"));
+            assert!(message.contains("[home]"));
+            assert!(message.contains("[state]"));
+        }
+        let mut output = Vec::new();
+        super::suite_output(input.as_bytes(), &mut output, &redaction);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            redaction.text(input, super::SUITE_LINE_LIMIT)
+        );
+        let result = redaction.result(
+            Err(super::operation("é".repeat(SUITE_MESSAGE_LIMIT))),
+            false,
+        );
+        assert!(result.message.unwrap().len() <= SUITE_MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn supervisor_ancestry_fails_closed_on_workers_incomplete_or_changed_walks() {
+        use super::{supervisor_caller_allowed, CallerProcess, CALLER_DEPTH};
+        let own = CallerProcess {
+            pid: 30,
+            parent: 20,
+            uid: 1000,
+            comm: "multiverse".into(),
+        };
+        let parent = CallerProcess {
+            pid: 20,
+            parent: 1,
+            uid: 1000,
+            comm: "sh".into(),
+        };
+        let read = |pid| match pid {
+            30 => Some(own.clone()),
+            20 => Some(parent.clone()),
+            _ => None,
+        };
+        assert!(supervisor_caller_allowed(read, 30));
+        for worker in ["codex", "/fixed/bin/codex", "claude", "gemini", "grok"] {
+            let mut worker_parent = parent.clone();
+            worker_parent.comm = worker.into();
+            assert!(!supervisor_caller_allowed(
+                |pid| if pid == 20 {
+                    Some(worker_parent.clone())
+                } else {
+                    read(pid)
+                },
+                30
+            ));
+        }
+        assert!(!supervisor_caller_allowed(|_| None, 30));
+        assert!(!supervisor_caller_allowed(
+            |pid| if pid == 20 { None } else { read(pid) },
+            30
+        ));
+        for end in [0, 20, 30] {
+            let mut changed = parent.clone();
+            changed.parent = end;
+            assert!(!supervisor_caller_allowed(
+                |pid| if pid == 20 {
+                    Some(changed.clone())
+                } else {
+                    read(pid)
+                },
+                30
+            ));
+        }
+        let mut calls = 0;
+        assert!(!supervisor_caller_allowed(
+            |pid| {
+                calls += 1;
+                if calls > 2 {
+                    None
+                } else {
+                    read(pid)
+                }
+            },
+            30
+        ));
+        assert!(!supervisor_caller_allowed(
+            |pid| Some(CallerProcess {
+                pid,
+                parent: pid + 1,
+                uid: 1000,
+                comm: "sh".into(),
+            }),
+            30
+        ));
+        assert_eq!(CALLER_DEPTH, 64);
+    }
+
+    #[test]
     fn output_strips_format_and_bidi_controls() {
         let mut output = Vec::new();
         super::suite_output(
             "a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{e0001}f\n".as_bytes(),
             &mut output,
-            "fixture-host",
-            Path::new("/operator-home"),
+            &super::SuiteRedaction::default(),
         );
         assert_eq!(output, b"abcdef\n");
     }
@@ -2524,7 +2949,6 @@ mod tests {
     #[test]
     fn suite_output_has_one_budget_for_newlines_and_unterminated_tail() {
         use super::{suite_output, SUITE_OUTPUT_LIMIT};
-        let home = Path::new("/fixture/home");
         let mut prefix = vec![b'a'; SUITE_OUTPUT_LIMIT - 1];
         for chunk in prefix.chunks_mut(4096) {
             *chunk.last_mut().unwrap() = b'\n';
@@ -2547,7 +2971,11 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert_eq!(
-                suite_output(input.as_slice(), &mut output, "fixture-host", home),
+                suite_output(
+                    input.as_slice(),
+                    &mut output,
+                    &super::SuiteRedaction::default()
+                ),
                 truncated
             );
             assert_eq!(output, expected);
@@ -2557,8 +2985,7 @@ mod tests {
         assert!(suite_output(
             vec![b'x'; 16385].as_slice(),
             &mut output,
-            "fixture-host",
-            home
+            &super::SuiteRedaction::default()
         ));
         assert!(output.is_empty());
     }

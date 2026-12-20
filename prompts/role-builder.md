@@ -151,8 +151,8 @@ that wrapper.
 
 If the brief provides an exact absolute `heavy suite` broker command for the
 registered remote suite, run it unchanged without another `heavy run` wrapper.
-It accepts no additional arguments. If its Codex rule is missing, list the
-suite as owed in result.md. Rule installation belongs to the operator outside
+It accepts no additional arguments and files a request in your own lane. An operator outside Codex runs `multiverse heavy suite-serve` to execute it.
+A pickup timeout or missing Codex rule means the suite is owed in result.md. Rule installation belongs to the operator outside
 a lane. Do not invoke the main-checkout script or bypass the sandbox.
 
 When cargo or a test suite will run on a shared build host, follow the

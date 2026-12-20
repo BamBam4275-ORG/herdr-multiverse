@@ -834,5 +834,9 @@ scout = ["claude-personal"]
 # to the fleet state directory ordinary commands use (not the config directory).
 # Outside a lane: multiverse heavy suite-rule --install --yes
 # Re-run after every plugin upgrade to replace the generated executable binding.
+# The lane broker only files a request. Outside Codex, run the one-shot
+# multiverse heavy suite-serve (or repeat it in an operator loop) to execute it.
+# Selection rotates via a cursor in fleet state, including after failures.
+# Pickup timeout means the suite is owed; it does not run inside the sandbox.
 # [heavy.suites.example]
 # script = ".multiverse/remote-suite.sh"

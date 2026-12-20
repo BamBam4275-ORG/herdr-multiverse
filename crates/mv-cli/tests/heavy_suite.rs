@@ -1,7 +1,7 @@
 //! Broker fixtures use private target-directory trees and fake suites/Herdr.
 //! No SSH, model session or operator config is exercised. The fake `codex`
-//! parent also plays the outside supervisor: while its broker waits, it runs
-//! `heavy suite-serve` with a clean environment from outside the lane.
+//! worker and outside supervisor are siblings under a test operator process.
+//! The operator runs `heavy suite-serve` outside the fake Codex ancestry.
 //!
 //! `MV_HEAVY_SUITE_FIXTURE_ROOT` relocates fixtures to a private 0700 root
 //! when the Cargo target tree fails the production broker checks, and
@@ -189,22 +189,16 @@ fn binding_available(executable: &Path, config_path: &Path) -> bool {
 }
 
 #[test]
-fn suite_codex_parent() {
-    let Some(broker) = std::env::var_os("MV_SUITE_BROKER") else {
+fn suite_operator_parent() {
+    let Some(_) = std::env::var_os("MV_SUITE_BROKER") else {
         return;
     };
     let int = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let term = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, int.clone()).unwrap();
     signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone()).unwrap();
-    let mut command = Command::new(broker);
-    command
-        .arg("--config")
-        .arg(std::env::var_os("MV_SUITE_CONFIG").unwrap())
-        .args(["heavy", "suite"]);
-    if let Some(cwd) = std::env::var_os("MV_SUITE_BROKER_CWD") {
-        command.current_dir(cwd);
-    }
+    let mut command = Command::new(std::env::var_os("MV_SUITE_CODEX").unwrap());
+    command.args(["--exact", "suite_codex_parent", "--nocapture", "--quiet"]);
     // The harness has already printed its banner. Prefix a separator so the
     // outer fixture can discard harness output without altering broker bytes.
     use std::io::Write;
@@ -226,7 +220,9 @@ fn suite_codex_parent() {
             .arg("--config")
             .arg(&config)
             .args(["heavy", "suite-serve"])
-            .current_dir(config.parent().unwrap())
+            // The fixture may itself live beneath a dispatched worktree.
+            // Model the outside operator independently of that outer cwd.
+            .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -270,6 +266,57 @@ fn suite_codex_parent() {
                 let _ = server.wait();
             }
             panic!("broker fixture exceeded hang guard");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A worker ancestor stays at its own lane while its broker may change cwd.
+#[test]
+fn suite_codex_parent() {
+    let Some(broker) = std::env::var_os("MV_SUITE_BROKER") else {
+        return;
+    };
+    let int = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let term = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, int.clone()).unwrap();
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone()).unwrap();
+    let mut command = Command::new(broker);
+    command
+        .arg("--config")
+        .arg(std::env::var_os("MV_SUITE_CONFIG").unwrap());
+    if std::env::var_os("MV_SUITE_REFUSE_SERVE").is_some() {
+        command
+            .args(["heavy", "suite-serve"])
+            .env_remove("MULTIVERSE_TASK_ID")
+            .env_remove("MV_SUITE_REFUSE_SERVE")
+            .current_dir("/");
+    } else {
+        command.args(["heavy", "suite"]);
+        if let Some(cwd) = std::env::var_os("MV_SUITE_BROKER_CWD") {
+            command.current_dir(cwd);
+        }
+    }
+    use std::io::Write;
+    std::io::stdout()
+        .write_all(b"MV_BROKER_OUTPUT_BEGIN\n")
+        .unwrap();
+    std::io::stdout().flush().unwrap();
+    let mut child = command_spawn(&mut command);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            std::process::exit(status.code().unwrap_or(99));
+        }
+        for (flag, signal) in [(&int, Signal::INT), (&term, Signal::TERM)] {
+            if flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                kill_process(Pid::from_raw(child.id() as i32).unwrap(), signal).unwrap();
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("worker fixture exceeded hang guard");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -486,8 +533,8 @@ impl Fixture {
     fn command_with_binding(&self, words: &[&str], executable: &Path, config: &Path) -> Command {
         let suite = words == ["heavy", "suite"];
         let mut command = if suite {
-            let mut parent = Command::new(self.path("parent/codex"));
-            parent.args(["--exact", "suite_codex_parent", "--nocapture", "--quiet"]);
+            let mut parent = Command::new(std::env::current_exe().unwrap());
+            parent.args(["--exact", "suite_operator_parent", "--nocapture", "--quiet"]);
             parent
         } else {
             Command::new(executable)
@@ -505,15 +552,18 @@ impl Fixture {
         if suite {
             command
                 .env("MV_SUITE_BROKER", executable)
+                .env("MV_SUITE_CODEX", self.path("parent/codex"))
                 .env("MV_SUITE_CONFIG", config)
                 .env("MV_SUITE_SERVE_HOME", self.path("home"))
                 .current_dir(self.lane("aaaaaa"));
         } else {
-            command
-                .arg("--config")
-                .arg(config)
-                .args(words)
-                .current_dir(self.path("main"));
+            command.arg("--config").arg(config).args(words).current_dir(
+                if matches!(words.get(1).copied(), Some("suite-rule" | "suite-serve")) {
+                    PathBuf::from("/")
+                } else {
+                    self.path("main")
+                },
+            );
         }
         command
     }
@@ -596,7 +646,7 @@ fn broker_output(mut output: Output) -> Output {
     if let Some(index) = output
         .stdout
         .windows(separator.len())
-        .position(|bytes| bytes == separator)
+        .rposition(|bytes| bytes == separator)
     {
         output.stdout.drain(..index + separator.len());
     }
@@ -1080,9 +1130,10 @@ fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
     code(&output, 1);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(&format!(
-            "build_host fixture-host unreachable (127.0.0.1:{port}:"
-        )),
+        stderr.contains("registered build host unreachable; no command was run")
+            && !stderr.contains("fixture-host")
+            && !stderr.contains("127.0.0.1")
+            && !stderr.contains(&format!(":{port}")),
         "{stderr}"
     );
     assert!(!fixture.path("main/ran").exists());
@@ -1714,7 +1765,7 @@ fn rule_refuses_both_paths_in_any_project_worktree_or_cargo_shared_build() {
                     .arg(cfg)
                     .args(["heavy", "suite-rule", "--install", "--yes", "--codex-bin"])
                     .arg(fixture.path("fake-codex"))
-                    .current_dir(fixture.path("main")),
+                    .current_dir("/"),
             );
             code(&output, 1);
             assert!(
@@ -1931,6 +1982,194 @@ fn supervisor_refuses_unregistered_or_moved_lanes_before_any_ticket() {
     assert_eq!(exit_record(&dir, "abc-4")["code"], 3);
     assert!(!fixture.path("main/ran").exists());
     assert!(!fixture.path("state/heavy").exists());
+}
+
+#[test]
+fn supervisor_refuses_worker_ancestry_after_cwd_and_environment_are_cleared() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut worker = Command::new(fixture.path("parent/codex"));
+    worker
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fixture.path("home"))
+        .env("HERDR_BIN_PATH", fixture.path("fake-herdr"))
+        .env("HERDR_PLUGIN_STATE_DIR", fixture.path("unopened-state"))
+        .env("MV_SUITE_BROKER", fixture.path("multiverse"))
+        .env("MV_SUITE_CONFIG", fixture.path("missing-config.toml"))
+        .env("MV_SUITE_SERVE_HOME", fixture.path("home"))
+        .env("MV_SUITE_REFUSE_SERVE", "1")
+        .env("MULTIVERSE_TASK_ID", "20260101-builder-aaaaaa")
+        .args(["--exact", "suite_codex_parent", "--nocapture", "--quiet"])
+        .current_dir(fixture.lane("aaaaaa"));
+    let output = broker_output(command_output(&mut worker));
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot run from a dispatched lane"));
+    assert!(!fixture.path("unopened-state").exists());
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(!fixture.path("main/ran").exists());
+}
+
+#[test]
+fn supervisor_cursor_serves_later_lane_despite_first_lane_refiling_and_failing() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.script("exit 1");
+    let first = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+    let second = fixture.lane("bbbbbb").join(".multiverse/heavy-suite");
+    let _first_lock = forged_request(&first, "abc-1\n");
+    let _second_lock = forged_request(&second, "abc-2\n");
+    code(&serve(&fixture), 0);
+    assert_eq!(exit_record(&first, "abc-1")["code"], 1);
+    assert!(!second.join("abc-2.exit").exists());
+    // Keep the first lane continuously pending under fresh ids.
+    fs::write(first.join("request"), "abc-3\n").unwrap();
+    code(&serve(&fixture), 0);
+    assert_eq!(exit_record(&second, "abc-2")["code"], 1);
+    assert!(!first.join("abc-3.out").exists());
+    assert!(fixture.path("state/heavy-suite-cursor").is_file());
+    fs::write(second.join("request"), "abc-4\n").unwrap();
+    code(&serve(&fixture), 0);
+    assert_eq!(exit_record(&first, "abc-3")["code"], 1);
+}
+
+#[test]
+fn supervisor_skips_precreated_result_names_without_spending_a_slot() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let first = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+    let second = fixture.lane("bbbbbb").join(".multiverse/heavy-suite");
+    let _first_lock = forged_request(&first, "abc-1\n");
+    let _second_lock = forged_request(&second, "abc-2\n");
+    fs::write(first.join(".abc-1.exit"), "hostile staging file").unwrap();
+    code(&serve(&fixture), 0);
+    assert!(!first.join("abc-1.out").exists());
+    assert_eq!(exit_record(&second, "abc-2")["code"], 0);
+    fs::remove_file(first.join(".abc-1.exit")).unwrap();
+    fs::write(first.join("abc-1.exit"), "hostile final file").unwrap();
+    fs::write(second.join("request"), "abc-3\n").unwrap();
+    code(&serve(&fixture), 0);
+    assert!(!first.join("abc-1.out").exists());
+    assert_eq!(exit_record(&second, "abc-3")["code"], 0);
+}
+
+#[test]
+fn supervisor_publication_tampering_stays_with_the_lane_and_advances_cursor() {
+    for attack in [
+        "unlink-stage",
+        "replace-stage",
+        "symlink-stage",
+        "precreate-final",
+        "replace-final",
+        "unlink-final",
+    ] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.script(
+            r#"
+case "$MULTIVERSE_TASK_ID" in
+  *aaaaaa)
+    printf ready > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
+    while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/continue" ]; do /bin/sleep 0.01; done
+    ;;
+esac
+"#,
+        );
+        let first = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+        let second = fixture.lane("bbbbbb").join(".multiverse/heavy-suite");
+        let _first_lock = forged_request(&first, "abc-1\n");
+        let _second_lock = forged_request(&second, "abc-2\n");
+        let victim = fixture.path("untouched");
+        fs::write(&victim, "unchanged").unwrap();
+        let mut server = Running(Some(command_spawn(
+            fixture
+                .command(&["heavy", "suite-serve"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )));
+        until(|| fixture.path("main/ready").exists());
+        let staged = first.join(".abc-1.exit");
+        let final_name = first.join("abc-1.exit");
+        match attack {
+            "unlink-stage" => fs::remove_file(&staged).unwrap(),
+            "replace-stage" => {
+                fs::remove_file(&staged).unwrap();
+                fs::write(&staged, "replacement").unwrap();
+            }
+            "symlink-stage" => {
+                fs::remove_file(&staged).unwrap();
+                symlink(&victim, &staged).unwrap();
+            }
+            "precreate-final" => fs::write(&final_name, "precreated").unwrap(),
+            "replace-final" => {
+                fs::write(&final_name, "precreated").unwrap();
+                fs::remove_file(&final_name).unwrap();
+                symlink(&victim, &final_name).unwrap();
+            }
+            "unlink-final" => {
+                fs::write(&final_name, "precreated").unwrap();
+                fs::remove_file(&final_name).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        fs::write(fixture.path("main/continue"), "").unwrap();
+        let output = server.wait();
+        code(&output, 0);
+        if attack == "unlink-final" {
+            assert_eq!(exit_record(&first, "abc-1")["code"], 0);
+            code(&serve(&fixture), 0);
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("unavailable result publication"),
+                "{attack}"
+            );
+        }
+        assert_eq!(exit_record(&second, "abc-2")["code"], 0, "{attack}");
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "unchanged",
+            "{attack}"
+        );
+        assert_eq!(remote_pool_held(&fixture), 0);
+        // Refiling the sabotaging lane must not pin selection there.
+        fs::write(first.join("request"), "abc-3\n").unwrap();
+        fs::write(second.join("request"), "abc-4\n").unwrap();
+        code(&serve(&fixture), 0);
+        assert_eq!(exit_record(&first, "abc-3")["code"], 0);
+    }
+}
+
+#[test]
+fn supervisor_validation_and_store_result_messages_hide_operator_paths() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let dir = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+    let _lock = forged_request(&dir, "abc-1\n");
+    fixture.config("", "missing-suite.sh");
+    code(&serve(&fixture), 0);
+    let record = exit_record(&dir, "abc-1");
+    assert_eq!(record["code"], 3);
+    assert!(!record["message"]
+        .as_str()
+        .unwrap()
+        .contains(fixture.path("main").to_str().unwrap()));
+    fixture.config("", "suite.sh");
+    fs::write(dir.join("request"), "abc-2\n").unwrap();
+    fs::write(fixture.path("state/heavy"), "blocks the store").unwrap();
+    code(&serve(&fixture), 0);
+    let record = exit_record(&dir, "abc-2");
+    assert_eq!(record["code"], 1);
+    let message = record["message"].as_str().unwrap();
+    assert!(
+        !message.contains(fixture.path("state").to_str().unwrap()),
+        "{message}"
+    );
+    assert!(!message.contains("fixture-host"), "{message}");
 }
 
 #[test]
