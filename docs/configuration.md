@@ -2304,7 +2304,19 @@ unsandboxed process running as the same user:
   on both the `launch.sh` and `agent start` routes. A Grok reader
   (`write_scope = "none"`) also gets `Bash(rm *)` and an `Edit` deny on
   `<project>/.multiverse/worktrees/**`
-  (`mv_engine::trust::grok_specialist_launch_args`).
+  (`mv_engine::trust::grok_specialist_launch_args`). `Bash` is the right
+  name even though Grok's shell tool is called `run_terminal_command`.
+  In Grok's permission rules, `Bash` is the tool class for that shell
+  tool, and the model's tool schema never lists the rules because Grok
+  enforces them itself. Grok's docs say deny rules still apply under
+  `--always-approve`. They match the command text, not what `PATH`
+  resolves, so `Bash(launchctl bootout *)` also catches
+  `/bin/launchctl bootout ...`. Grok also strips `env`, `nohup`,
+  `timeout` and similar wrappers, looks through `sudo` and `xargs`, and
+  checks the script passed to `bash -c`. Grok 1.0.116's `grok inspect`
+  loads every rule this list produces with none skipped, and it skips a
+  rule that names an unknown tool. It does not show `--deny` flags, so
+  that check used the same rule strings in a throwaway `config.toml`.
 - **Codex: no exec-policy rule.** Codex loads `prefix_rule` files only
   from `CODEX_HOME/rules`, which is the operator's per-account rules
   directory. Dispatch never writes there (see
@@ -2332,7 +2344,14 @@ Limits:
   prepended directory behind `/bin`, so a vendor that runs each command in
   a login shell reaches `/bin/launchctl` by name. Claude Code's Bash tool
   was observed to keep a prepended directory first. Whether Codex's shell
-  tool does was not verified.
+  tool does was not verified. A Grok lane reported that its shell reaches
+  `/bin/launchctl` by name, so on Grok seats the deny rules, not the
+  wrapper, are what block a state-changing call.
+- Under `--always-approve`, Grok runs a command it cannot split into
+  plain segments (command substitution, backticks, a subshell, control
+  flow) unless a deny rule matches the whole string. A call such as
+  `$(command -v launchctl) bootout ...` therefore passes the Grok deny
+  rules.
 - A bare-name deny-list prefix rule cannot see a verb that comes after an
   option (`systemctl --user stop x`), an empty argument, or a call made
   through `sh -c` or `env`. The whole-command absolute denies cover options
