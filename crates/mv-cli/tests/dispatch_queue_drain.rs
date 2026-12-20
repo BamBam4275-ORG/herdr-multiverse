@@ -1420,6 +1420,148 @@ fn a_tickets_own_unrecorded_leftovers_do_not_refuse_it() {
     assert!(waiting(&sandbox).is_empty());
 }
 
+/// Exercise both queue cleanup decisions with a log that cannot be read.
+/// A directory at the log path fails even for users that ignore file modes.
+fn unreadable_routing_log_keeps_queue_artifacts(into: bool, after_brief: bool) {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    let lane = into.then(|| settled_lane(&sandbox));
+    let input = sandbox.root.join("notes.md");
+    fs::write(&input, "input to preserve\n").unwrap();
+    fill_fleet(&sandbox, 1);
+    let mut args = vec![
+        "Inspect the queued work",
+        "--role",
+        if into { "builder" } else { "scout" },
+        "--input",
+        input.to_str().unwrap(),
+        "--yes",
+    ];
+    if into {
+        args.extend(["--into", LANE]);
+    }
+    let task = queued_task(&dispatch(&sandbox, &args));
+    free_fleet(&sandbox);
+
+    let state = sandbox.project.join(".multiverse");
+    let mut directories = vec![
+        state.join("tasks").join(&task),
+        state.join("inputs").join(&task),
+    ];
+    if let Some(lane) = &lane {
+        directories.extend([
+            lane.join(".multiverse/tasks").join(&task),
+            lane.join(".multiverse/inputs").join(&task),
+        ]);
+    }
+    let cwd = lane.as_ref().unwrap_or(&sandbox.project);
+    let brief = cwd.join(".multiverse/tasks").join(&task).join("brief.md");
+    let log = state.join("routing.log");
+    fs::create_dir_all(&state).unwrap();
+    // Before start, retain a record naming the ticket, as well as its
+    // artifacts. After prepare, let the id remain available until the hook.
+    let record = if after_brief { "earlier-task" } else { &task };
+    fs::write(
+        &log,
+        format!("2025-01-01T00:00:00Z\tevent=note\ttask={record}\n"),
+    )
+    .unwrap();
+    let saved = sandbox.root.join("readable-routing.log");
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let output = if after_brief {
+        let paths = directories
+            .iter()
+            .map(|path| quote(path))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let herdr = herdr_wrapper(
+            &sandbox,
+            "unreadable-log-herdr.sh",
+            &format!(
+                "if [ -f {brief} ] && [ -f {log} ]; then\n  \
+                 mv {log} {saved} || exit 1\n  mkdir {log} || exit 1\n  \
+                 for directory in {paths}; do\n    mkdir -p \"$directory\" || exit 1\n    \
+                 printf '%s\\n' 'artifact to preserve' > \"$directory/keep.txt\" || exit 1\n  \
+                 done\nfi",
+                brief = quote(&brief),
+                log = quote(&log),
+                saved = quote(&saved),
+            ),
+        );
+        reconcile_with_herdr(&sandbox, &herdr)
+    } else {
+        for directory in &directories {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("keep.txt"), "artifact to preserve\n").unwrap();
+        }
+        fs::rename(&log, &saved).unwrap();
+        fs::create_dir(&log).unwrap();
+        reconcile(&sandbox)
+    };
+    let dump = format!("{}\n{}", stdout(&output), stderr(&output));
+    assert!(
+        fs::read_to_string(&log).is_err(),
+        "the log must be unreadable: {dump}"
+    );
+    for directory in &directories {
+        assert_eq!(
+            fs::read_to_string(directory.join("keep.txt"))
+                .ok()
+                .as_deref(),
+            Some("artifact to preserve\n"),
+            "{} must survive: {dump}",
+            directory.display()
+        );
+    }
+    if after_brief {
+        assert!(brief.is_file(), "the prepared brief must survive: {dump}");
+        if into {
+            assert_eq!(
+                fs::read_to_string(cwd.join(".multiverse/inputs").join(&task).join("notes.md"))
+                    .unwrap(),
+                "input to preserve\n"
+            );
+        }
+    }
+    assert_eq!(waiting(&sandbox), vec![task.clone()], "{dump}");
+    assert!(
+        stdout(&output).contains("routing log could not be read"),
+        "{dump}"
+    );
+    assert!(
+        telemetry_for(&sandbox, &task, "skip").iter().any(|line| {
+            line["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("routing log could not be read"))
+        }),
+        "{dump}"
+    );
+}
+
+/// Revert the pre-start checked decision to `unwrap_or(false)` and the
+/// reader's recorded task directory is deleted before a new start is tried.
+#[test]
+fn an_unreadable_routing_log_before_a_reader_start_keeps_artifacts() {
+    unreadable_routing_log_keeps_queue_artifacts(false, false);
+}
+
+#[test]
+fn an_unreadable_routing_log_before_an_into_start_keeps_artifacts() {
+    unreadable_routing_log_keeps_queue_artifacts(true, false);
+}
+
+/// Revert the failed-start checked decision to `unwrap_or(false)` and the
+/// prepared task directory is deleted after the routing-log append fails.
+#[test]
+fn an_unreadable_routing_log_after_a_reader_prepare_keeps_artifacts() {
+    unreadable_routing_log_keeps_queue_artifacts(false, true);
+}
+
+#[test]
+fn an_unreadable_routing_log_after_an_into_prepare_keeps_artifacts() {
+    unreadable_routing_log_keeps_queue_artifacts(true, true);
+}
+
 /// Finding 2: a new workspace whose reply names no root pane. Revert the
 /// `owned_workspace` close in `finalize_dispatch_attempt` and the `local`
 /// workspace is left behind with nothing recording it.

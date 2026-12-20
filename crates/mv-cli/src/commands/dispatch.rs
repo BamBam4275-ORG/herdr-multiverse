@@ -1624,12 +1624,7 @@ fn rebind_free_task_id(
 /// Whether `project_root/.multiverse/routing.log` already names `task_id`
 /// as an exact `task=` field — a failed-to-start record, a dispatch, or
 /// any later result. Prefix matches (`task=foo` vs `task=foo-2`) are not
-/// records of `foo`.
-fn routing_log_names_task(project_root: &Path, task_id: &str) -> bool {
-    routing_log_names_task_checked(project_root, task_id).unwrap_or(false)
-}
-
-/// [`routing_log_names_task`], with `None` when the log exists but cannot
+/// records of `foo`. Returns `None` when the log exists but cannot
 /// be located or read: a caller about to delete something must not read
 /// that as "unrecorded". An absent log names nothing (`Some(false)`).
 fn routing_log_names_task_checked(project_root: &Path, task_id: &str) -> Option<bool> {
@@ -5867,16 +5862,25 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         // The id is this ticket's own. Whatever an earlier, unrecorded start
         // of it left behind is not another task's collision; clear it, or
         // `collision_rebind` refuses the ticket on every drain.
-        if !routing_log_names_task(&project_root, &ticket.task_id) {
-            if let Err(reason) = discard_unrecorded_leftovers(
-                &self.state_dir,
-                &project_root,
-                &ticket.task_id,
-                into.as_deref(),
-                &BTreeMap::new(),
-            ) {
+        match routing_log_names_task_checked(&project_root, &ticket.task_id) {
+            Some(true) => {}
+            None => {
                 release_drain_trial(&mut store);
-                return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
+                return StartOutcome::Skip(
+                    "routing log could not be read to prove the task unrecorded".to_string(),
+                );
+            }
+            Some(false) => {
+                if let Err(reason) = discard_unrecorded_leftovers(
+                    &self.state_dir,
+                    &project_root,
+                    &ticket.task_id,
+                    into.as_deref(),
+                    &BTreeMap::new(),
+                ) {
+                    release_drain_trial(&mut store);
+                    return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
+                }
             }
         }
         // `FleetLock::AlreadyHeld` skips admission; run it here, under the
@@ -5909,33 +5913,38 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                     commits: request.commits,
                 })
             }
-            // Recorded failed-to-start: the id is spent, so is the ticket.
-            Err(error) if routing_log_names_task(&project_root, &ticket.task_id) => {
-                StartOutcome::Drop(format!(
+            Err(error) => match routing_log_names_task_checked(&project_root, &ticket.task_id) {
+                // Recorded failed-to-start: the id is spent, so is the ticket.
+                Some(true) => StartOutcome::Drop(format!(
                     "failed to start: {}",
                     compact_reason(&error.to_string())
-                ))
-            }
-            // Nothing recorded: roll back what this attempt created under
-            // the ticket's id, so the next drain starts it under that id.
-            Err(error) => {
-                if let Err(cleanup) = discard_unrecorded_leftovers(
-                    &self.state_dir,
-                    &project_root,
-                    &ticket.task_id,
-                    into.as_deref(),
-                    &store.unrecorded_scaffold,
-                ) {
-                    eprintln!(
-                        "warning: dispatch queue: {} left leftovers: {cleanup}",
-                        ticket.task_id
-                    );
-                }
-                StartOutcome::Skip(format!(
-                    "could not start: {}",
+                )),
+                None => StartOutcome::Skip(format!(
+                    "could not start: {}; routing log could not be read to prove the task \
+                     unrecorded",
                     compact_reason(&error.to_string())
-                ))
-            }
+                )),
+                // Nothing recorded: roll back what this attempt created under
+                // the ticket's id, so the next drain starts it under that id.
+                Some(false) => {
+                    if let Err(cleanup) = discard_unrecorded_leftovers(
+                        &self.state_dir,
+                        &project_root,
+                        &ticket.task_id,
+                        into.as_deref(),
+                        &store.unrecorded_scaffold,
+                    ) {
+                        eprintln!(
+                            "warning: dispatch queue: {} left leftovers: {cleanup}",
+                            ticket.task_id
+                        );
+                    }
+                    StartOutcome::Skip(format!(
+                        "could not start: {}",
+                        compact_reason(&error.to_string())
+                    ))
+                }
+            },
         }
     }
 
@@ -6894,7 +6903,8 @@ impl RealDispatchStore {
                 return true;
             }
         }
-        routing_log_names_task(&self.project_root, candidate)
+        // An unreadable log cannot prove this id free for another task.
+        routing_log_names_task_checked(&self.project_root, candidate).unwrap_or(true)
     }
 
     fn append_routing(&self, line: &str) -> Result<(), RunnerError> {
