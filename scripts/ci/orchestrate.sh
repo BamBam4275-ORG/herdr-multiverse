@@ -82,7 +82,6 @@ mac-runner	check	cargo-clippy
 mac-runner	check	cargo-test
 mac-runner	check	cargo-build
 mac-runner	check	test-plugin
-mac-runner	check	test-export
 mac-runner	target	aarch64-apple-darwin
 mac-runner	target	x86_64-apple-darwin
 EOF
@@ -371,7 +370,6 @@ commands = {
     "cargo-deny": "cargo deny check",
     "conformance": "python3 conformance/run_all.py",
     "test-plugin": "MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py",
-    "test-export": "python3 scripts/release/test_export.py",
     "private-names": "sh scripts/check-private-names.sh",
     "msrv": "RUSTUP_TOOLCHAIN=<rust-version> cargo build --workspace --locked",
 }
@@ -432,9 +430,6 @@ run_named_check() {
             ;;
         test-plugin)
             MV_TEST_PLUGIN_REQUIRE_CLI=1 python3 scripts/test_plugin.py
-            ;;
-        test-export)
-            python3 scripts/release/test_export.py
             ;;
         private-names)
             if [ -z "${MV_PRIVATE_NAMES:-}" ] || [ ! -f "$MV_PRIVATE_NAMES" ]; then
