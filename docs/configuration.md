@@ -1233,7 +1233,9 @@ An exec-policy `allow` does not take the broker outside the Codex sandbox,
 which confines queue writes, HOME and the network. So the lane broker only
 files a request in its own lane (`<lane>/.multiverse/heavy-suite/`) and
 waits. A fixed host service-manager job serves it from outside any lane.
-An operator starts that installed job with one of:
+The operator installs that job once with `heavy suite-service install`
+(below). It then starts every 60 seconds; the operator or Nexus can also
+start it at once:
 
 ```sh
 /bin/launchctl kickstart gui/$(id -u)/com.multiverse.heavy-suite-serve
@@ -1245,20 +1247,39 @@ registered project's lane, then exits 0. With nothing pending it prints
 `heavy: no pending registered suite request`. It refuses from a lane or with
 `MULTIVERSE_TASK_ID` set, and refuses any Codex, Claude, Gemini or Grok worker
 ancestor even after cwd and environment changes. Before reading config or
-state it asks the service manager for the fixed job's main PID and requires
-that PID to equal its own. A terminal, reparenting to init, and the former
+state it asks the service manager for the fixed job and requires all of:
+
+- the job's main PID equals its own PID;
+- the job's program is its own canonical executable, and the job's argv is
+  exactly that executable, `--config <absolute canonical config>`, `heavy`,
+  `suite-serve`, equal to its own raw argv (so a supervisor started with
+  `--task` never passes: the installed job passes none);
+- the job is defined by the operator's own file:
+  `~/Library/LaunchAgents/com.multiverse.heavy-suite-serve.plist` with
+  launchd `type = LaunchAgent` on macOS, or a `FragmentPath` of exactly
+  `~/.config/systemd/user/multiverse-heavy-suite.service` on Linux. `~` is
+  the account database's home, not `$HOME`. A job submitted with
+  `launchctl submit`, a plist bootstrapped from any other path (such as a
+  lane) and a transient `systemd-run` unit under `/run/user` all refuse.
+
+A terminal, reparenting to init, and the former
 `MULTIVERSE_HEAVY_SUITE_HOST_JOB` marker grant no identity.
 
 On macOS the query is `/bin/launchctl print
-gui/<uid>/com.multiverse.heavy-suite-serve`: exactly one decimal `pid = N`
-line and `state = running` are required. On Linux it is
-`/usr/bin/systemctl --user show -p MainPID --value
-multiverse-heavy-suite.service`: exactly one nonzero decimal PID is required.
+gui/<uid>/com.multiverse.heavy-suite-serve`. Only the job's own top-level
+fields count (nested blocks, such as a resource coalition's own `state`, are
+skipped): exactly one `state = running`, one decimal `pid = N`, one
+`program`, one `path`, one `type` and one `arguments` block, whose lines are
+the argv. On Linux it is `/usr/bin/systemctl --user show -p MainPID -p
+ExecStart -p FragmentPath multiverse-heavy-suite.service`: exactly those three
+properties once each, a nonzero decimal `MainPID`, and one ExecStart command
+whose `path=` is the program and whose space-joined `argv[]=` is the argv.
 The query has a two-second timeout and a 64 KiB output cap. It uses an empty
 environment except `LC_ALL=C` and, on Linux, `XDG_RUNTIME_DIR=/run/user/<uid>`
 and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus`. Caller-supplied
 bus addresses, PATH and loader variables are not forwarded. Missing jobs,
-invalid output, failed commands and timeouts refuse service.
+invalid output, failed commands, timeouts, repeated fields and any program,
+argv or definition mismatch refuse service.
 
 It requires the lane to be a registered worktree on `multiverse/<task>`, opens
 every lane path component without following symlinks, ignores malformed or
@@ -1276,49 +1297,122 @@ INT/TERM to the waiting broker is forwarded to the suite's process group.
 See [architecture](architecture.md#supervised-exit-a-lane-request-served-from-outside)
 for the threat notes.
 
-The host-job installer (card `0c58c5`) must install the fixed label or unit,
-owned and configured outside lane write access. Its main process must be the
-installed binary with an explicit absolute `--config` path and arguments
-`heavy suite-serve`. No shell parent may stand in for that main process. Set
-the working directory outside any lane and omit `MULTIVERSE_TASK_ID`. A Nexus
-inside a worker requests service from this job; running the command directly
-from its pane is refused. A same-uid process outside any sandbox already has
-operator rights, including changing service definitions. This guard stops
-sandboxed lanes; it does not isolate an unrestricted operator account from
-itself.
+#### Installing the suite-serve host job
 
-A macOS LaunchAgent plist must include these keys (replace the absolute paths
-at install time):
+The operator installs the fixed job once per host, outside any lane, with
+the installed plugin binary and the fleet config the job should use:
 
-```xml
-<dict>
-  <key>Label</key><string>com.multiverse.heavy-suite-serve</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/absolute/install/multiverse</string>
-    <string>--config</string><string>/absolute/config/config.toml</string>
-    <string>heavy</string><string>suite-serve</string>
-  </array>
-  <key>WorkingDirectory</key><string>/</string>
-  <key>StartInterval</key><integer>10</integer>
-</dict>
+```sh
+multiverse --config /absolute/fleet/config.toml heavy suite-service install
+multiverse --config /absolute/fleet/config.toml heavy suite-service install --yes
+multiverse --config /absolute/fleet/config.toml heavy suite-service status
+multiverse --config /absolute/fleet/config.toml heavy suite-service uninstall [--yes]
 ```
 
-Install and bootstrap it in `gui/<uid>` under that label. For Linux, install
-`multiverse-heavy-suite.service` in the operator's user manager:
+`install` without `--yes` prints the exact files, the program line and the
+service-manager commands, and changes nothing. `--yes` writes the files and
+then runs those commands. It never runs `launchctl` or `systemctl` to load or
+enable anything without `--yes`. The program is the canonical path of the
+running `multiverse` executable and the canonical `--config` path, followed
+by `heavy suite-serve`; the job runs from `/` and sets `HOME` (the account
+database's home), `LC_ALL=C` and `PATH=/usr/bin:/bin:/usr/sbin:/sbin`.
+Service managers may inherit other environment variables. The definition does not set
+`MULTIVERSE_TASK_ID`; its presence at runtime still causes refusal. Install refuses from a lane or with
+`MULTIVERSE_TASK_ID` set, without `[heavy] suite_state_dir`, and when the
+executable or config fails the same location checks as `suite-rule`
+(not group/world-writable, outside temp, lanes and shared build roots).
+Re-run `install --yes` after every plugin upgrade: the executable path is part
+of the definition, and a job left on the old path is refused at runtime.
 
-```ini
-[Unit]
-Description=Serve a registered heavy suite request
+- **macOS** writes `~/Library/LaunchAgents/com.multiverse.heavy-suite-serve.plist`
+  (mode `0644`) with `ProgramArguments` as above, `WorkingDirectory` `/`,
+  `EnvironmentVariables`, `StartInterval` 60 and `ProcessType` `Background`,
+  then runs `launchctl bootstrap gui/<uid> <plist>`. If a job with that label
+  is already loaded from anywhere else, it first runs `launchctl bootout
+  gui/<uid>/com.multiverse.heavy-suite-serve`. An unchanged file already
+  loaded from that path needs no command.
+- **Linux** writes `~/.config/systemd/user/multiverse-heavy-suite.service`
+  (`Type=exec`, `ExecStart=` as above, `WorkingDirectory=/`, `Environment=`)
+  and `multiverse-heavy-suite.timer` (`OnActiveSec=60s`,
+  `OnUnitInactiveSec=60s`, `WantedBy=timers.target`), then runs `systemctl
+  --user daemon-reload` and `systemctl --user enable --now
+  multiverse-heavy-suite.timer`. Because systemd joins `argv[]` with spaces
+  and expands `%` and `$` in unit files, Linux refuses executable, config or
+  home paths containing whitespace, quotes, backslashes, `;`, `%`, `$` or
+  braces.
 
-[Service]
-Type=exec
-ExecStart=/absolute/install/multiverse --config /absolute/config/config.toml heavy suite-serve
-WorkingDirectory=/
+The job definition prevents manager-inherited loader injection before the
+executable starts. On macOS, `EnvironmentVariables` overrides these dyld inputs
+with empty strings: `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`,
+`DYLD_FRAMEWORK_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`,
+`DYLD_FALLBACK_FRAMEWORK_PATH`, `DYLD_VERSIONED_LIBRARY_PATH`,
+`DYLD_VERSIONED_FRAMEWORK_PATH`, `DYLD_IMAGE_SUFFIX`, `DYLD_ROOT_PATH`,
+`DYLD_OVERLAY_PATH`, `DYLD_SHARED_REGION`, `DYLD_SHARED_CACHE_DIR`,
+`DYLD_SHARED_CACHE_PATH`, `DYLD_SHARED_CACHE_DONT_VALIDATE`, `DYLD_USE_CLOSURES`,
+`DYLD_CLOSURE_MODE`, `DYLD_CLOSURE_DIR` and `DYLD_PRINT_TO_FILE`. This covers library insertion,
+path substitution, shared-cache and closure overrides, and file logging,
+including older dyld inputs. See Apple's [dyld configuration source](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp).
+
+On Linux, the service uses `UnsetEnvironment=` to remove `LD_AUDIT`,
+`LD_ASSUME_KERNEL`, `LD_BIND_NOT`, `LD_BIND_NOW`, `LD_DEBUG`, `LD_DEBUG_OUTPUT`,
+`LD_DYNAMIC_WEAK`, `LD_HWCAP_MASK`, `LD_LIBRARY_PATH`, `LD_ORIGIN_PATH`,
+`LD_PRELOAD`, `LD_PROFILE`, `LD_PROFILE_OUTPUT`, `LD_SHOW_AUXV`,
+`LD_TRACE_LOADED_OBJECTS`, `LD_TRACE_PRELINKING`, `LD_USE_LOAD_BIAS`,
+`LD_VERBOSE`, `LD_WARN`, `LD_PREFER_MAP_32BIT_EXEC` and `GLIBC_TUNABLES`.
+The list covers glibc's documented current and historical loader controls,
+musl's library-path/preload controls and glibc tunables. This requires systemd
+235 or newer: unsetting is the final environment assembly step before exec,
+regardless of the manager's inherited values. `ExecStart` still runs the
+canonical executable directly. See [ld.so](https://man7.org/linux/man-pages/man8/ld.so.8.html)
+and [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec).
+These fixed lists must be reviewed when supporting a new loader. They do not
+make the entire manager environment empty, authenticate an unrestricted
+same-UID process, or protect modified executables or OS loader configuration.
+
+Each generated file has an exact versioned header containing
+``Generated by `multiverse heavy suite-service install`; format=1``, the
+file kind and a SHA-256 checksum of its body. The header is line 3 after the
+fixed XML declaration and doctype for a plist, and line 1 for a unit or timer.
+Install and uninstall require an intact header and checksum, the expected
+filename, and the fixed job label or unit structure. An embedded marker, an
+edited body, a misplaced header, an unknown format version or a symlink
+refuses before changes or manager mutations. The checksum detects edits;
+it does not prove provenance against someone who can rewrite both body and
+header. Older unversioned definitions are refused too: the operator must move
+them aside before installing the new definition.
+
+`uninstall` without `--yes` prints what it would do. With `--yes` it removes
+recognized intact definitions: on macOS it first runs `launchctl bootout`
+only when the loaded job came from that plist; on Linux it disables the fixed
+timer, stops the fixed service, removes the files, then reloads the manager.
+At the mutation boundary an exact argument allow-list restricts macOS bootout
+to `gui/<numeric uid>/com.multiverse.heavy-suite-serve`, bootstrap to that GUI
+domain and the fixed plist path, and Linux operations to the fixed service
+and timer. Invalid, empty, relative, substituted or domain-only targets refuse
+before spawning. `status` is read-only: it reports each definition
+(`not installed`, `installed, current`, `installed, differs from this
+binary/config`), whether the loaded job matches the runtime pin above, and
+the start command.
+
+Use the normal binary without the `test-heavy-suite` feature. A test-feature
+build refuses `install --yes` and `uninstall --yes` unless its service manager
+is the fixture's injected fake.
+
+The Nexus is nudged when nobody serves a request. `sweep --tick` and
+`tasks --reconcile` (including `--read-only`) print one line per lane whose
+well-formed request has waited unclaimed (no `<id>.out` yet) for 90 seconds
+or more:
+
+```text
+heavy: lane <task> (project <name>) has waited <N>s for its suite request to be served; start the host job: /bin/launchctl kickstart gui/<uid>/com.multiverse.heavy-suite-serve
 ```
 
-The installer may add a user timer to start the one-shot service regularly.
-Use the normal binary without the `test-heavy-suite` feature for either job.
+That is read-only: it never follows a symlinked request, takes no lock and
+never starts the job.
+
+A same-uid process outside any sandbox already has operator rights, including
+changing service definitions. The runtime pin stops sandboxed lanes; it does
+not isolate an unrestricted operator account from itself.
 
 Result publication renames the supervisor's retained staging inode onto the
 final result name, replacing a planted file or symlink entry without following
