@@ -7795,6 +7795,11 @@ mod tests {
                 "[--user][--no-pager][{verb}][example.service][--lines=5][-q]\n"
             ));
         }
+        // Card 20261220-b-9597a6: keep the explicit system scope in argv too.
+        let args = ["--system", "show", "example.service"];
+        let output = run_guard(&guard, "systemctl", &args);
+        assert!(output.status.success(), "systemctl {args:?}: {output:?}");
+        expected.push_str("[--system][show][example.service]\n");
         assert_eq!(fs::read_to_string(&systemctl_log).unwrap(), expected);
     }
 
