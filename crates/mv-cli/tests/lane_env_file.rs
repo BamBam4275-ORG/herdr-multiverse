@@ -207,7 +207,11 @@ fn valid_lane_env_preview_and_launch_contain_only_the_path() {
     // bytes where the preview names the configured path.
     let script = fs::read_to_string(tasks[0].join("launch.sh")).unwrap();
     let snapshot = assert_sourced_released_snapshot(&sandbox, &script, &env_file);
-    assert!(script.starts_with(&line.replace(env_file.to_str().unwrap(), &snapshot)));
+    // Card 20261220-b-b69dd6: the first line puts the lane guard on PATH;
+    // the launch line follows it unchanged.
+    let (guard, launch) = script.split_once('\n').unwrap();
+    assert!(guard.starts_with("PATH='"), "{guard}");
+    assert!(launch.starts_with(&line.replace(env_file.to_str().unwrap(), &snapshot)));
     assert_no_values(&sandbox, &env_file);
 }
 

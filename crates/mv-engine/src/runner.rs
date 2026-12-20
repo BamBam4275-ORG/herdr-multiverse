@@ -556,13 +556,304 @@ fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
 /// same owner-only task directory as `brief.md`. Rewritten (not
 /// `create_new`) so the never-started retry can reuse it — atomically,
 /// and kept at `0700`.
+///
+/// Card `20261220-b-b69dd6`: the script's first line prepends the lane
+/// guard (see [`install_lane_guard`]) to `PATH`; `line` follows unchanged
+/// on the second, so the dispatch preview's [`command_launch_line`] is
+/// still that line byte-for-byte.
 fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, RunnerError> {
+    let guard = install_lane_guard(launch)?;
     let path = task_dir(launch).join("launch.sh");
+    let script = format!("{}\n{line}\n", lane_guard_path_line(&guard));
     // Replaced by rename with `0700` already set on the temp fd before
     // fsync and rename, so a pane sourcing `launch.sh` never sees a
     // truncated script or a non-executable `0600` window.
-    mv_core::atomic::write_atomic_with_mode(&path, format!("{line}\n").as_bytes(), 0o700)?;
+    mv_core::atomic::write_atomic_with_mode(&path, script.as_bytes(), 0o700)?;
     Ok(path)
+}
+
+/// The lane guard directory's name below fleet state (card
+/// `20261220-b-b69dd6`).
+pub const LANE_GUARD_DIR: &str = "guard-bin";
+
+/// Exit status of every refused guard call: "found but not executable",
+/// so a script can tell a refusal from a missing command (127).
+pub const LANE_GUARD_REFUSED_EXIT: i32 = 126;
+
+/// The real `launchctl` a guard wrapper hands read-only calls to.
+pub const LAUNCHCTL_PATH: &str = "/bin/launchctl";
+
+/// The default real `systemctl`; [`LaneGuardBinaries::for_host`] searches
+/// further when it is absent.
+pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
+
+/// `launchctl` subcommands a lane may still run: queries only.
+pub const LAUNCHCTL_READ_ONLY: &[&str] = &[
+    "print",
+    "list",
+    "print-disabled",
+    "print-cache",
+    "blame",
+    "version",
+    "help",
+    "procinfo",
+    "hostinfo",
+];
+
+/// `systemctl` verbs a lane may still run: queries only.
+pub const SYSTEMCTL_READ_ONLY: &[&str] = &[
+    "show",
+    "status",
+    "is-active",
+    "is-enabled",
+    "is-failed",
+    "cat",
+    "list-units",
+    "list-unit-files",
+    "list-timers",
+    "help",
+];
+
+/// `systemctl` options that never take a separate value. systemctl's
+/// option parser permutes, so a value-taking option given as two words
+/// (`-p status stop x`) would hide the real verb from the wrapper; any
+/// other option must be spelled `--name=value` or it is refused.
+const SYSTEMCTL_GUARD_FLAGS: &[&str] = &[
+    "--user",
+    "--system",
+    "--global",
+    "--no-pager",
+    "--no-legend",
+    "--no-ask-password",
+    "--quiet",
+    "-q",
+    "--all",
+    "-a",
+    "--full",
+    "-l",
+    "--plain",
+    "--failed",
+    "--value",
+    "--recursive",
+    "-r",
+    "--show-types",
+    "--reverse",
+    "--after",
+    "--before",
+    "--with-dependencies",
+];
+
+/// The real binaries a lane guard's wrappers exec for allowed calls.
+/// Written into each generated wrapper as an absolute path by the
+/// generator, never read from a variable the lane controls; tests pass a
+/// fake recorder here instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneGuardBinaries {
+    pub launchctl: PathBuf,
+    pub systemctl: PathBuf,
+}
+
+impl LaneGuardBinaries {
+    /// This host's binaries: [`LAUNCHCTL_PATH`], and the first executable
+    /// `systemctl` among [`SYSTEMCTL_PATH`], `/bin/systemctl`, then the
+    /// absolute `PATH` entries that are not a lane guard directory.
+    /// Falls back to [`SYSTEMCTL_PATH`] so an allowed call on a host
+    /// without systemd fails as "not found" rather than recursing.
+    pub fn for_host(guard_dir: &Path) -> Self {
+        Self {
+            launchctl: PathBuf::from(LAUNCHCTL_PATH),
+            systemctl: find_systemctl(guard_dir, std::env::var_os("PATH").as_deref()),
+        }
+    }
+}
+
+fn is_lane_guard_dir(dir: &Path) -> bool {
+    dir.file_name() == Some(LANE_GUARD_DIR.as_ref())
+        && dir
+            .components()
+            .any(|c| c.as_os_str() == ".multiverse" || c.as_os_str() == "lane-guard")
+}
+
+fn find_systemctl(guard_dir: &Path, path: Option<&std::ffi::OsStr>) -> PathBuf {
+    let fixed = [
+        PathBuf::from(SYSTEMCTL_PATH),
+        PathBuf::from("/bin/systemctl"),
+    ];
+    let searched = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute() && dir != guard_dir && !is_lane_guard_dir(dir))
+        .map(|dir| dir.join("systemctl"));
+    fixed
+        .into_iter()
+        .chain(searched)
+        .find(|candidate| {
+            let executable = fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+            let guarded = fs::canonicalize(candidate)
+                .ok()
+                .and_then(|real| real.parent().map(is_lane_guard_dir))
+                .unwrap_or(true);
+            executable && !guarded
+        })
+        .unwrap_or_else(|| PathBuf::from(SYSTEMCTL_PATH))
+}
+
+/// Shared head of every guard wrapper: shebang, provenance, and the
+/// `refuse` function that exits [`LANE_GUARD_REFUSED_EXIT`] without
+/// running anything.
+fn lane_guard_head(tool: &str, real: Option<&Path>) -> String {
+    let real = real
+        .map(|path| format!("real={}\n", quote(&path.to_string_lossy())))
+        .unwrap_or_default();
+    format!(
+        "#!/bin/sh\n\
+         # Generated by multiverse dispatch (lane guard); rewritten on every launch.\n\
+         # A multiverse lane never changes the service manager: only read-only\n\
+         # {tool} calls reach the real binary, and everything else exits \
+         {LANE_GUARD_REFUSED_EXIT}.\n\
+         {real}\
+         refuse() {{\n\
+         \x20 printf 'multiverse: %s refused in a multiverse lane (%s)\\n' \"{tool} $1\" \"$2\" >&2\n\
+         \x20 exit {LANE_GUARD_REFUSED_EXIT}\n\
+         }}\n\
+         [ \"$#\" -gt 0 ] || refuse '' 'no subcommand'\n"
+    )
+}
+
+/// The `launchctl` wrapper: [`LAUNCHCTL_READ_ONLY`] subcommands exec
+/// `real` with argv intact. Anything else — a state-changing or unknown
+/// subcommand, no subcommand, an empty argument, or an argument ending in
+/// `/` (a domain-only target such as `gui/501/` from an empty variable) —
+/// is refused.
+pub fn launchctl_guard_script(real: &Path) -> String {
+    format!(
+        "{head}sub=$1\n\
+         for arg in \"$@\"; do\n\
+         \x20 case $arg in\n\
+         \x20   '') refuse \"$sub\" 'empty argument' ;;\n\
+         \x20   */) refuse \"$sub\" \"domain-only target $arg\" ;;\n\
+         \x20 esac\n\
+         done\n\
+         case $sub in\n\
+         \x20 {allowed}) exec \"$real\" \"$@\" ;;\n\
+         esac\n\
+         refuse \"$sub\" 'not a read-only subcommand'\n",
+        head = lane_guard_head("launchctl", Some(real)),
+        allowed = LAUNCHCTL_READ_ONLY.join("|"),
+    )
+}
+
+/// The `systemctl` wrapper: the verb is the first non-option argument,
+/// and only [`SYSTEMCTL_READ_ONLY`] verbs exec `real`. Refused like
+/// [`launchctl_guard_script`], plus any option that is neither a known
+/// no-value flag nor spelled `--name=value`.
+pub fn systemctl_guard_script(real: &Path) -> String {
+    format!(
+        "{head}verb=\n\
+         for arg in \"$@\"; do\n\
+         \x20 case $arg in\n\
+         \x20   '') refuse \"$verb\" 'empty argument' ;;\n\
+         \x20   */) refuse \"$verb\" \"domain-only target $arg\" ;;\n\
+         \x20   --*=*) ;;\n\
+         \x20   {flags}) ;;\n\
+         \x20   -*) refuse \"$verb\" \"option $arg is not read-only; spell a value as --name=value\" ;;\n\
+         \x20   *) [ -n \"$verb\" ] || verb=$arg ;;\n\
+         \x20 esac\n\
+         done\n\
+         [ -n \"$verb\" ] || refuse '' 'no subcommand'\n\
+         case $verb in\n\
+         \x20 {allowed}) exec \"$real\" \"$@\" ;;\n\
+         esac\n\
+         refuse \"$verb\" 'not a read-only subcommand'\n",
+        head = lane_guard_head("systemctl", Some(real)),
+        flags = SYSTEMCTL_GUARD_FLAGS.join("|"),
+        allowed = SYSTEMCTL_READ_ONLY.join("|"),
+    )
+}
+
+/// The `launchd` wrapper: `/sbin/launchd` is the one other launchd tool
+/// reachable by name, and a lane has no reason to run it at all.
+pub fn launchd_guard_script() -> String {
+    format!(
+        "{}refuse \"$1\" 'launchd is never run from a lane'\n",
+        lane_guard_head("launchd", None)
+    )
+}
+
+/// Every wrapper a lane guard directory holds, by file name.
+pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, String); 3] {
+    [
+        ("launchctl", launchctl_guard_script(&binaries.launchctl)),
+        ("systemctl", systemctl_guard_script(&binaries.systemctl)),
+        ("launchd", launchd_guard_script()),
+    ]
+}
+
+/// (Re)writes the fleet-state guard directory (`0700`) and its `0755`
+/// wrappers through no-follow directory descriptors. Refuses symlinked or
+/// replaced components rather than redirecting dispatch's writes.
+pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), RunnerError> {
+    let scripts = lane_guard_scripts(binaries);
+    let files: Vec<_> = scripts
+        .iter()
+        .map(|(name, script)| (*name, script.as_bytes(), 0o755))
+        .collect();
+    mv_core::atomic::write_atomic_files_nofollow(dir, &files)?;
+    Ok(())
+}
+
+/// Bind the guard to dispatch's resolved fleet state, never ambient config.
+/// The project key is a stable encoding of the absolute root, split into
+/// components so even long paths fit filesystem component limits.
+fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let state = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            RunnerError::Refused(
+                "lane guard requires an absolute MULTIVERSE_STATE_DIR in the launch environment"
+                    .into(),
+            )
+        })?;
+    let mut dir = state.join("lane-guard");
+    let key: String = launch
+        .project_root
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    for chunk in key.as_bytes().chunks(120) {
+        dir.push(std::str::from_utf8(chunk).expect("hex project key"));
+    }
+    dir.push("tasks");
+    dir.push(&launch.task_id);
+    dir.push(LANE_GUARD_DIR);
+    Ok(dir)
+}
+
+/// Install accidental-call protection outside the lane worktree. Both launch
+/// routes prepend this directory to the environment supplied to the vendor.
+fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+    let dir = lane_guard_dir(launch)?;
+    write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir))?;
+    Ok(dir)
+}
+
+/// The shell words that put `guard` first on `PATH` and export it. An
+/// empty or unset `PATH` gains no trailing `:`, which would otherwise add
+/// the current directory to the search.
+pub fn lane_guard_path_line(guard: &Path) -> String {
+    format!(
+        "PATH={}\"${{PATH:+:$PATH}}\" && export PATH",
+        quote(&guard.to_string_lossy())
+    )
 }
 
 /// [`argv::pane_run`], refused with a clear reason instead of handing
@@ -3457,6 +3748,11 @@ fn start_agent_in_pane<S: DispatchStore>(
         } else {
             environment_setup_line(&cd, &vars, store.lane_env_file())
         };
+        // Card `20261220-b-b69dd6`: this route has no `launch.sh`, so the
+        // typed setup line carries the lane guard's `PATH` words itself;
+        // `agent start` runs in this same pane shell.
+        let guard = install_lane_guard(launch)?;
+        let script = format!("{script} && {}", lane_guard_path_line(&guard));
         checked(herdr, pane_run_checked(pane, &script)?, COMMAND_TIMEOUT)?;
         let result = herdr.call(
             &argv::agent_start(
@@ -4245,7 +4541,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(fs::canonicalize(path).unwrap())
         }
     }
     impl Drop for Sandbox {
@@ -5651,7 +5947,13 @@ mod tests {
             seat: "test-seat".into(),
             brief: "scoped task\n".into(),
             native_args: argv::native_args("test-model", "codex", Some("high"), &cwd),
-            environment: vec![("CODEX_HOME".into(), config.to_string_lossy().into_owned())],
+            environment: vec![
+                ("CODEX_HOME".into(), config.to_string_lossy().into_owned()),
+                (
+                    "MULTIVERSE_STATE_DIR".into(),
+                    runtime.to_string_lossy().into_owned(),
+                ),
+            ],
             clear_auth: vec!["OPENAI_API_KEY".into()],
             command: None,
         };
@@ -7059,7 +7361,10 @@ mod tests {
             .iter()
             .any(|arg| arg.starts_with("permissions.fleet")));
         let path = task_dir(&task.launch).join("launch.sh");
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{joined}\n"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            guarded_launch_script(&task.launch, &joined)
+        );
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "launch.sh mode was {mode:o}");
         let runs = fake.called("pane", "run");
@@ -7099,7 +7404,10 @@ mod tests {
         let mut seen = String::new();
         held.read_to_string(&mut seen).unwrap();
         assert_eq!(seen, earlier);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "second line\n");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            guarded_launch_script(&task.launch, "second line")
+        );
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "launch.sh mode was {mode:o}");
     }
@@ -7194,12 +7502,420 @@ mod tests {
         assert_eq!(
             runs[0].argv[4],
             format!(
-                "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN",
-                quote(&task.launch.cwd.to_string_lossy())
+                "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN && {}",
+                quote(&task.launch.cwd.to_string_lossy()),
+                lane_guard_path_line(&lane_guard_dir(&task.launch).unwrap())
             )
         );
         assert!(!task_dir(&task.launch).join("launch.sh").exists());
         assert_eq!(fake.called("agent", "start").len(), 1);
+    }
+
+    /// `launch.sh` exactly as `write_launch_script` writes it for `line`.
+    fn guarded_launch_script(launch: &PreparedLaunch, line: &str) -> String {
+        let guard = lane_guard_dir(launch).unwrap();
+        format!("{}\n{line}\n", lane_guard_path_line(&guard))
+    }
+
+    /// A fake "real binary" that appends its argv to `<name>.log`, each
+    /// word bracketed, and exits 0. Guard tests point the generator at
+    /// these, so the real `launchctl`/`systemctl` never run.
+    fn guard_recorders(dir: &Path) -> (LaneGuardBinaries, PathBuf, PathBuf) {
+        let mut paths = Vec::new();
+        for name in ["launchctl", "systemctl"] {
+            let log = dir.join(format!("{name}.log"));
+            let fake = dir.join(format!("fake-{name}"));
+            fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done >> {log}\n\
+                     printf '\\n' >> {log}\n",
+                    log = quote(&log.to_string_lossy())
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            paths.push((fake, log));
+        }
+        let (systemctl, systemctl_log) = paths.pop().unwrap();
+        let (launchctl, launchctl_log) = paths.pop().unwrap();
+        (
+            LaneGuardBinaries {
+                launchctl,
+                systemctl,
+            },
+            launchctl_log,
+            systemctl_log,
+        )
+    }
+
+    /// Runs one generated wrapper by its own shebang with `PATH` holding
+    /// only the guard directory, so nothing can reach a real binary.
+    fn run_guard(guard: &Path, name: &str, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(guard.join(name))
+            .args(args)
+            .env_clear()
+            .env("PATH", guard)
+            .output()
+            .unwrap()
+    }
+
+    /// The brief's own state-changing list, for both tools: every entry
+    /// is refused by whichever wrapper it reaches.
+    const BRIEF_REFUSED: &[&str] = &[
+        "bootout",
+        "bootstrap",
+        "remove",
+        "unload",
+        "load",
+        "submit",
+        "kill",
+        "kickstart",
+        "enable",
+        "disable",
+        "start",
+        "stop",
+        "restart",
+        "mask",
+        "unmask",
+        "edit",
+        "set-environment",
+        "daemon-reload",
+        "frobnicate",
+    ];
+
+    /// Card `20261220-b-b69dd6`: every refused call exits 126 with the
+    /// lane message and never runs the "real" binary — including the
+    /// incident's empty-variable forms. Falsifier: drop the `*/)` or
+    /// `'')` case from the wrapper and `bootout gui/501/` or
+    /// `bootout ""` reaches the recorder.
+    #[test]
+    fn lane_guard_refuses_state_changing_calls_without_running_the_real_binary() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
+        write_lane_guard(&guard, &binaries).unwrap();
+
+        let mut launchctl: Vec<Vec<&str>> = BRIEF_REFUSED
+            .iter()
+            .chain(crate::trust::LAUNCHCTL_STATE_CHANGING)
+            .map(|sub| vec![*sub, "gui/501/com.example.job"])
+            .collect();
+        launchctl.extend([
+            vec!["bootout", ""],
+            vec!["bootout", "gui/501/"],
+            vec!["bootout"],
+            vec![""],
+            vec![],
+            vec!["print", "gui/501/"],
+            vec!["print", ""],
+            vec!["list", "", "x"],
+        ]);
+        let mut systemctl: Vec<Vec<&str>> = BRIEF_REFUSED
+            .iter()
+            .chain(crate::trust::SYSTEMCTL_STATE_CHANGING)
+            .map(|verb| vec![*verb, "example.service"])
+            .collect();
+        systemctl.extend([
+            vec!["--user", "stop", "example.service"],
+            vec!["-p", "status", "stop", "example.service"],
+            vec!["--property", "status", "stop", "example.service"],
+            vec!["--", "stop", "example.service"],
+            vec!["-qa", "status"],
+            vec!["status", ""],
+            vec!["status", "/run/example/"],
+            vec!["--user"],
+            vec![""],
+            vec![],
+        ]);
+        for (name, cases) in [("launchctl", launchctl), ("systemctl", systemctl)] {
+            for args in cases {
+                let output = run_guard(&guard, name, &args);
+                assert_eq!(
+                    output.status.code(),
+                    Some(LANE_GUARD_REFUSED_EXIT),
+                    "{name} {args:?}"
+                );
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("refused in a multiverse lane"),
+                    "{name} {args:?}: {stderr}"
+                );
+            }
+        }
+        for args in [vec![], vec!["-h"], vec!["--version"]] {
+            let output = run_guard(&guard, "launchd", &args);
+            assert_eq!(output.status.code(), Some(LANE_GUARD_REFUSED_EXIT));
+        }
+        assert!(!launchctl_log.exists(), "fake launchctl was called");
+        assert!(!systemctl_log.exists(), "fake systemctl was called");
+    }
+
+    /// Card `20261220-b-b69dd6`: every read-only call reaches the real
+    /// binary with its argv intact, quoting and spaces included.
+    #[test]
+    fn lane_guard_passes_read_only_calls_through_with_argv_intact() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
+        write_lane_guard(&guard, &binaries).unwrap();
+
+        let mut expected = String::new();
+        for sub in LAUNCHCTL_READ_ONLY {
+            let args = [*sub, "gui/501/com.example.job", "two words", "it's"];
+            let output = run_guard(&guard, "launchctl", &args);
+            assert!(output.status.success(), "launchctl {args:?}: {output:?}");
+            expected.push_str(&format!(
+                "[{sub}][gui/501/com.example.job][two words][it's]\n"
+            ));
+        }
+        assert_eq!(fs::read_to_string(&launchctl_log).unwrap(), expected);
+
+        let mut expected = String::new();
+        for verb in SYSTEMCTL_READ_ONLY {
+            let args = [
+                "--user",
+                "--no-pager",
+                *verb,
+                "example.service",
+                "--lines=5",
+                "-q",
+            ];
+            let output = run_guard(&guard, "systemctl", &args);
+            assert!(output.status.success(), "systemctl {args:?}: {output:?}");
+            expected.push_str(&format!(
+                "[--user][--no-pager][{verb}][example.service][--lines=5][-q]\n"
+            ));
+        }
+        assert_eq!(fs::read_to_string(&systemctl_log).unwrap(), expected);
+    }
+
+    /// The generator, not the lane, names the real binary: it is written
+    /// into each wrapper as an absolute path and no variable is read.
+    #[test]
+    fn lane_guard_wrappers_embed_the_real_binary_and_stay_posix() {
+        let binaries = LaneGuardBinaries {
+            launchctl: PathBuf::from("/bin/launchctl"),
+            systemctl: PathBuf::from("/home/op/odd 'bin'/systemctl"),
+        };
+        for (name, script) in lane_guard_scripts(&binaries) {
+            assert!(script.starts_with("#!/bin/sh\n"), "{name}");
+            assert!(!script.contains("${"), "{name} reads a variable: {script}");
+            assert!(!script.contains("[["), "{name} is not POSIX: {script}");
+            assert!(!script.contains("local "), "{name} is not POSIX: {script}");
+        }
+        let [launchctl, systemctl, launchd] = lane_guard_scripts(&binaries);
+        assert!(launchctl.1.contains("real='/bin/launchctl'\n"));
+        assert!(systemctl
+            .1
+            .contains("real='/home/op/odd '\"'\"'bin'\"'\"'/systemctl'\n"));
+        assert!(!launchd.1.contains("real="), "{}", launchd.1);
+    }
+
+    /// Regeneration restores a tampered wrapper in place, keeps the modes,
+    /// and refuses a symlink where the directory should be.
+    #[test]
+    fn lane_guard_regenerates_in_place_and_refuses_a_symlinked_dir() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let (binaries, _, _) = guard_recorders(sandbox.path());
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
+        write_lane_guard(&guard, &binaries).unwrap();
+        fs::write(guard.join("launchctl"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        write_lane_guard(&guard, &binaries).unwrap();
+        assert_eq!(
+            fs::read_to_string(guard.join("launchctl")).unwrap(),
+            launchctl_guard_script(&binaries.launchctl)
+        );
+        assert_eq!(
+            fs::metadata(&guard).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let target = sandbox.path().join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        let linked = sandbox.path().canonicalize().unwrap().join("linked");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        let error = write_lane_guard(&linked, &binaries).unwrap_err();
+        assert!(
+            error.to_string().contains("not a real directory"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// The PATH words put the guard first, and an empty PATH gains no
+    /// trailing `:` (the current directory). Uses `command -v`, which
+    /// resolves a name without running it.
+    #[test]
+    fn lane_guard_path_line_puts_the_guard_first_on_path() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let (binaries, _, _) = guard_recorders(sandbox.path());
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
+        write_lane_guard(&guard, &binaries).unwrap();
+        let line = lane_guard_path_line(&guard);
+        let resolved = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "{line} && command -v launchctl && command -v systemctl"
+            ))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .output()
+            .unwrap();
+        assert!(resolved.status.success(), "{resolved:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&resolved.stdout),
+            format!(
+                "{}\n{}\n",
+                guard.join("launchctl").display(),
+                guard.join("systemctl").display()
+            )
+        );
+        let empty = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{line} && printf '%s' \"$PATH\""))
+            .env_clear()
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&empty.stdout),
+            guard.display().to_string()
+        );
+    }
+
+    /// The host search never picks a lane guard's own wrapper or a
+    /// relative `PATH` entry.
+    #[test]
+    fn find_systemctl_skips_lane_guard_dirs_and_relative_entries() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let other_guard = sandbox
+            .path()
+            .join(".multiverse/tasks/other/")
+            .join(LANE_GUARD_DIR);
+        let bin = sandbox.path().join("bin");
+        for dir in [&other_guard, &bin] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("systemctl"), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(dir.join("systemctl"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let own_guard = sandbox.path().join("own").join(LANE_GUARD_DIR);
+        let path = std::env::join_paths([
+            PathBuf::from("relative"),
+            other_guard.clone(),
+            own_guard.clone(),
+            bin.clone(),
+        ])
+        .unwrap();
+        let found = find_systemctl(&own_guard, Some(&path));
+        assert!(!found.starts_with(&other_guard), "{}", found.display());
+        if !Path::new(SYSTEMCTL_PATH).exists() && !Path::new("/bin/systemctl").exists() {
+            assert_eq!(found, bin.join("systemctl"));
+            let none = find_systemctl(&own_guard, Some(other_guard.as_os_str()));
+            assert_eq!(none, PathBuf::from(SYSTEMCTL_PATH));
+        }
+    }
+
+    /// Card `20261220-b-b69dd6`: both launch routes write the guard
+    /// (`0700` directory, `0755` wrappers naming `/bin/launchctl`) in
+    /// isolated fleet state, and `launch.sh`'s first line puts it
+    /// first on `PATH`. Falsifier: skip `install_lane_guard` in either
+    /// route and its half fails.
+    #[test]
+    fn dispatch_installs_the_lane_guard_on_both_routes() {
+        let check_guard = |launch: &PreparedLaunch| {
+            let guard = lane_guard_dir(launch).unwrap();
+            assert!(!guard.starts_with(&launch.cwd));
+            assert!(guard.starts_with(
+                launch
+                    .environment
+                    .iter()
+                    .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
+                    .unwrap()
+                    .1
+                    .as_str()
+            ));
+            assert!(!task_dir(launch).join(LANE_GUARD_DIR).exists());
+            let meta = fs::symlink_metadata(&guard).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            for name in ["launchctl", "systemctl", "launchd"] {
+                let mode = fs::metadata(guard.join(name)).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o755, "{name} mode {mode:o}");
+            }
+            assert!(fs::read_to_string(guard.join("launchctl"))
+                .unwrap()
+                .contains("real='/bin/launchctl'\n"));
+            guard
+        };
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let guard = check_guard(&task.launch);
+        let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+        assert_eq!(
+            script.lines().next().unwrap(),
+            format!(
+                "PATH={}\"${{PATH:+:$PATH}}\" && export PATH",
+                quote(&guard.to_string_lossy())
+            )
+        );
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let guard = check_guard(&task.launch);
+        let runs = fake.called("pane", "run");
+        assert!(
+            runs[0].argv[4].ends_with(&format!(" && {}", lane_guard_path_line(&guard))),
+            "{}",
+            runs[0].argv[4]
+        );
+    }
+
+    #[test]
+    fn lane_guard_missing_or_relative_launch_state_refuses_both_routes() {
+        for command_route in [false, true] {
+            for state in [None, Some("relative-state")] {
+                let (_sandbox, mut store, mut fake) = fixture();
+                store
+                    .launch
+                    .environment
+                    .retain(|(key, _)| key != "MULTIVERSE_STATE_DIR");
+                if let Some(value) = state {
+                    store
+                        .launch
+                        .environment
+                        .push(("MULTIVERSE_STATE_DIR".into(), value.into()));
+                }
+                if command_route {
+                    store.launch.command = Some("wrapper".into());
+                    fake.command_route = true;
+                }
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("lane guard requires an absolute MULTIVERSE_STATE_DIR"),
+                    "{error}"
+                );
+                assert!(fake.called("agent", "start").is_empty());
+                assert!(fake.called("pane", "run").is_empty());
+                assert!(!task_dir(&store.launch).join(LANE_GUARD_DIR).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn lane_guard_namespaces_projects_with_the_same_task_id() {
+        let (_sandbox, store, _fake) = fixture();
+        let first = lane_guard_dir(&store.launch).unwrap();
+        let mut second = store.launch.clone();
+        second.project_root = second.project_root.join("other-project");
+        assert_ne!(first, lane_guard_dir(&second).unwrap());
     }
 
     #[test]
@@ -7491,10 +8207,13 @@ mod tests {
         let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
         assert_eq!(
             script,
-            format!(
-                "cd {} && unset MULTIVERSE_NEXUS_TOKEN && {}\n",
-                quote(&task.launch.cwd.to_string_lossy()),
-                r#"WRAPPER='a b' 'tool' '--prompt' 'two words' 'it'"'"'s ready' '--native' 'three words'"#
+            guarded_launch_script(
+                &task.launch,
+                &format!(
+                    "cd {} && unset MULTIVERSE_NEXUS_TOKEN && {}",
+                    quote(&task.launch.cwd.to_string_lossy()),
+                    r#"WRAPPER='a b' 'tool' '--prompt' 'two words' 'it'"'"'s ready' '--native' 'three words'"#
+                )
             )
         );
         assert_eq!(fake.called("pane", "run").len(), 1);
@@ -7517,7 +8236,7 @@ mod tests {
         let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
         let line =
             command_launch_line(&task.launch.cwd, command, &task.launch.native_args).unwrap();
-        assert_eq!(script, format!("{line}\n"));
+        assert_eq!(script, guarded_launch_script(&task.launch, &line));
         assert!(
             line.ends_with(" && WRAPPER='a b' 'tool' '--flag' 'x y' '--native' 'three words'"),
             "{line}"
@@ -7557,7 +8276,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap(),
-            format!("{line}\n")
+            guarded_launch_script(&task.launch, &line)
         );
         assert!(!line.contains("private-canary-456"));
         assert!(line.contains(&format!(
@@ -7644,7 +8363,7 @@ mod tests {
             command_launch_line(&task.launch.cwd, command, &task.launch.native_args).unwrap();
         let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
         assert!(expected.contains("SENTINEL_SINGLE_SOURCE"), "{expected}");
-        assert_eq!(script, format!("{expected}\n"));
+        assert_eq!(script, guarded_launch_script(&task.launch, &expected));
     }
 
     /// Card `20261207-b-942d0e`: a quoted program path containing spaces
@@ -8833,7 +9552,14 @@ mod tests {
     fn a_grok_dispatch_pre_trusts_the_project_root_and_lane_in_its_own_grok_home() {
         let (sandbox, mut store, mut fake) = grok_fixture();
         let grok_home = sandbox.0.join("grok-home");
-        store.launch.environment = vec![("GROK_HOME".into(), grok_home.to_string_lossy().into())];
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+        store
+            .launch
+            .environment
+            .push(("GROK_HOME".into(), grok_home.to_string_lossy().into()));
         dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         let rendered = fs::read_to_string(grok_home.join("trusted_folders.toml")).unwrap();
         let doc: toml_edit::DocumentMut = rendered.parse().unwrap();
@@ -8914,10 +9640,14 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     fn agy_fixture() -> (Sandbox, Store, Fake) {
         let (sandbox, mut store, mut fake) = fixture();
         store.launch.kind = "antigravity".into();
-        store.launch.environment = vec![(
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+        store.launch.environment.push((
             "HOME".into(),
             sandbox.0.join("home").to_string_lossy().into(),
-        )];
+        ));
         store.launch.cwd = store
             .launch
             .project_root

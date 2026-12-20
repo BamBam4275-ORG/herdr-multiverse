@@ -70,6 +70,133 @@ where
     Ok(())
 }
 
+/// Create `dir` and atomically replace named files using held directory
+/// descriptors. Every component of this absolute path must be a real directory,
+/// never a symlink. New directories and the final directory have mode `0700`.
+/// Existing ancestor permissions are unchanged.
+///
+/// Each `(name, contents, mode)` must name a single file. Temporary creation,
+/// chmod, sync and rename are descriptor-relative; directory identities are
+/// checked before and after publication. A concurrent rename can cause refusal
+/// and partial publication in the original directory, but cannot redirect writes
+/// into a replacement directory. Callers must keep the parent outside the
+/// writer's sandbox; this does not prevent a same-uid process changing it later.
+pub fn write_atomic_files_nofollow(dir: &Path, files: &[(&str, &[u8], u32)]) -> io::Result<()> {
+    write_atomic_files_nofollow_hook(dir, files, || Ok(()))
+}
+
+fn write_atomic_files_nofollow_hook(
+    dir: &Path,
+    files: &[(&str, &[u8], u32)],
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::fs::{mkdirat, openat, renameat, unlinkat, AtFlags, Mode, OFlags, CWD};
+    use std::ffi::OsString;
+    use std::path::Component;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute directory and single file names",
+        )
+    };
+    if !dir.is_absolute()
+        || files.iter().any(|(name, _, _)| {
+            let mut parts = Path::new(name).components();
+            !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some()
+        })
+    {
+        return Err(invalid());
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let mut dirs = vec![File::from(openat(CWD, "/", flags, Mode::empty())?)];
+    let mut names = Vec::<OsString>::new();
+    for component in dir.components() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(invalid()),
+        };
+        let parent = dirs.last().expect("root descriptor");
+        let opened = match openat(parent, name, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) => {
+                match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => parent.sync_all()?,
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                openat(parent, name, flags, Mode::empty())
+            }
+            result => result,
+        };
+        let child = opened.map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("not a real directory on atomic write path: {error}"),
+            )
+        })?;
+        dirs.push(File::from(child));
+        names.push(name.to_owned());
+    }
+    // Never chmod the filesystem root, even for an empty batch.
+    if names.is_empty() {
+        return Err(invalid());
+    }
+    let verify = || -> io::Result<()> {
+        for (index, name) in names.iter().enumerate() {
+            let entry = rustix::fs::statat(&dirs[index], name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let held = rustix::fs::fstat(&dirs[index + 1])?;
+            if entry.st_dev != held.st_dev || entry.st_ino != held.st_ino {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory changed during atomic write",
+                ));
+            }
+        }
+        Ok(())
+    };
+    verify()?;
+    let parent = dirs.last().expect("final directory descriptor");
+    set_file_mode(parent, 0o700)?;
+    before_publish()?;
+    verify()?;
+    for (name, contents, mode) in files {
+        verify()?;
+        let (temp_name, mut temp) = loop {
+            let temp_name = format!(
+                ".lane-guard-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            );
+            match openat(
+                parent,
+                temp_name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => break (temp_name, File::from(fd)),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let written = (|| -> io::Result<()> {
+            io::Write::write_all(&mut temp, contents)?;
+            set_file_mode(&temp, *mode)?;
+            temp.sync_all()?;
+            verify()?;
+            renameat(parent, temp_name.as_str(), parent, *name)?;
+            parent.sync_all()?;
+            verify()
+        })();
+        let _ = unlinkat(parent, temp_name.as_str(), AtFlags::empty());
+        written?;
+    }
+    parent.sync_all()?;
+    verify()
+}
+
 /// fsync `dir` so a create, rename, or unlink inside it is durable once this
 /// returns. Pairs with [`write_atomic`] and [`write_atomic_with_mode`],
 /// which call this after their rename.
@@ -126,6 +253,117 @@ fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nofollow_batch_creates_and_regenerates_with_modes_and_no_temps() {
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path().canonicalize().unwrap().join("new/task/bin");
+        for contents in [b"old".as_slice(), b"new".as_slice()] {
+            write_atomic_files_nofollow(&dir, &[("tool", contents, 0o755)]).unwrap();
+            assert_eq!(fs::read(dir.join("tool")).unwrap(), contents);
+            assert_eq!(
+                fs::metadata(dir.join("tool")).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn nofollow_batch_refuses_symlinks_in_any_component() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for dir in [link.clone(), link.join("nested/bin")] {
+            assert!(write_atomic_files_nofollow(&dir, &[("tool", b"changed", 0o755)]).is_err());
+        }
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
+
+    /// Swap either the final directory or an ancestor after it has been opened.
+    /// Both a real replacement and a symlink must refuse before temp creation,
+    /// leaving the original file and the replacement target unchanged.
+    #[test]
+    fn nofollow_batch_refuses_directory_swaps_without_redirecting_writes() {
+        for ancestor in [false, true] {
+            for symlink in [false, true] {
+                let sandbox = tempfile::tempdir().unwrap();
+                let root = sandbox.path().canonicalize().unwrap();
+                let dir = root.join("parent/bin");
+                write_atomic_files_nofollow(&dir, &[("tool", b"original", 0o755)]).unwrap();
+                let swapped = if ancestor {
+                    root.join("parent")
+                } else {
+                    dir.clone()
+                };
+                let moved = root.join("moved");
+                let target = root.join("target");
+                fs::create_dir(&target).unwrap();
+                let replacement_bin = if ancestor {
+                    target.join("bin")
+                } else {
+                    target.clone()
+                };
+                fs::create_dir_all(&replacement_bin).unwrap();
+                fs::write(replacement_bin.join("tool"), b"victim").unwrap();
+                let error =
+                    write_atomic_files_nofollow_hook(&dir, &[("tool", b"changed", 0o755)], || {
+                        fs::rename(&swapped, &moved)?;
+                        if symlink {
+                            std::os::unix::fs::symlink(&target, &swapped)?;
+                        } else {
+                            fs::rename(&target, &swapped)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert!(error.to_string().contains("directory changed"), "{error}");
+                let original_bin = if ancestor { moved.join("bin") } else { moved };
+                let replacement_bin = if ancestor {
+                    swapped.join("bin")
+                } else {
+                    swapped
+                };
+                assert_eq!(fs::read(original_bin.join("tool")).unwrap(), b"original");
+                assert_eq!(fs::read(replacement_bin.join("tool")).unwrap(), b"victim");
+                assert_eq!(fs::read_dir(original_bin).unwrap().count(), 1);
+                assert_eq!(fs::read_dir(replacement_bin).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn nofollow_batch_replaces_file_symlink_without_touching_target() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"victim").unwrap();
+        let dir = root.join("bin");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("tool")).unwrap();
+        write_atomic_files_nofollow(&dir, &[("tool", b"wrapper", 0o755)]).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"victim");
+        assert_eq!(fs::read(dir.join("tool")).unwrap(), b"wrapper");
+        assert!(!fs::symlink_metadata(dir.join("tool")).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn nofollow_batch_refuses_relative_paths_and_escaping_names() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path().canonicalize().unwrap();
+        assert!(write_atomic_files_nofollow(Path::new("relative/bin"), &[]).is_err());
+        for name in ["", ".", "..", "../tool", "/tool", "nested/tool"] {
+            assert!(write_atomic_files_nofollow(&dir, &[(name, b"x", 0o755)]).is_err());
+        }
+    }
 
     #[test]
     fn creates_the_file_with_the_given_contents() {
