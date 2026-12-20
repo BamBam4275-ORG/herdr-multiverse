@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -84,6 +84,9 @@ Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `dow
 | `heavy suite` | — | yes (Rust-only) |
 | `heavy suite-rule` | — | yes (Rust-only) |
 | `heavy suite-serve` | — | yes (Rust-only) |
+| `heavy suite-service install` | — | yes (Rust-only) |
+| `heavy suite-service uninstall` | — | yes (Rust-only) |
+| `heavy suite-service status` | — | yes (Rust-only) |
 | `import-python` | — | yes (Rust-only) |
 | `inspect` | yes | yes |
 | `new` | yes | yes |
@@ -1372,4 +1375,4 @@ fails during cleanup; a killed process cannot execute rollback.
 
 ## Registered heavy suites
 
-Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It files a request in its own lane and relays sanitized output and a bounded, sanitized result message. An operator outside Codex invokes `heavy suite-serve` to claim one request, validate the registered worktree and script, and run it through the remote queue. A cursor in trusted fleet state rotates selection across projects and lanes before execution, including failed or sabotaged requests. Publication errors stay with that lane and scanning continues. Worker ancestry or an incomplete ancestor walk refuses the supervisor before config or state access. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite-serve` honours `[heavy] remote_probe` and `remote_max_runtime`; lane diagnostics hide host endpoints and operator paths while preserving exit codes. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.
+Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It files a request in its own lane and relays sanitized output and a bounded, sanitized result message. The installed host job runs `heavy suite-serve` with no options to claim one request, validate the registered worktree and script, and run it through the remote queue. A cursor in trusted fleet state rotates selection across projects and lanes before execution, including failed or sabotaged requests. Publication errors stay with that lane and scanning continues. Worker ancestry or an incomplete ancestor walk refuses the supervisor before config or state access. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite-serve` honours `[heavy] remote_probe` and `remote_max_runtime`; lane diagnostics hide host endpoints and operator paths while preserving exit codes. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.

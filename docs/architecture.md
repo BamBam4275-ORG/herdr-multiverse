@@ -349,8 +349,9 @@ shell `path_helper` can discard or reorder the prefix. An unsandboxed same-user
 lane can edit the wrappers. Direct absolute calls bypass the wrappers for
 vendors without active deny rules. Bare-name prefix rules also miss verbs
 after options; the wrapper catches these only when reached through the guarded
-PATH. Guard directories remain in fleet state after task removal; cleanup is
-not part of the runner's lifecycle. See
+PATH. Worktree prune/archive and unrecorded dispatch cleanup remove the
+removed lane's fleet-state guard directory; unsafe cleanup paths are refused
+and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
 
@@ -389,7 +390,7 @@ and limits.
 The broker is split across the sandbox boundary, and neither half gains rights it did not already have:
 
 - **Inside the lane** (`heavy suite`, `mv-cli::commands::heavy::run_suite`): the broker checks raw argv, refuses loader variables, validates its executable/config locations and identifies the caller. It walks the ancestors to the nearest `codex` process: `/proc` on Linux and the fixed `lsof -FpRuc` helper on macOS, because the seatbelt denies `/bin/ps` (exit 126) while `lsof` works there. It requires that process's cwd to be exactly its own `.multiverse/worktrees/<task>` root. It does not resolve the operator home (`dscl` fails in the sandbox), read the main checkout, touch the queue or open a network connection. It files `<lane>/.multiverse/heavy-suite/request`, whose only content is a random request id, and holds `broker.lock` while it waits. It streams `<id>.out`/`<id>.err` and exits with the code from `<id>.exit`.
-- **Outside, run as the main process of a fixed host job** (`heavy suite-serve`): a one-shot command, not a daemon, never an agent session. The operator installs the job once with `heavy suite-service install --yes` (`mv-cli::commands::heavy::SuiteService`); the service manager starts it every 60 seconds, and the operator or Nexus can start it at once. `sweep --tick` and `tasks --reconcile` print the start command for a request left unclaimed for 90 seconds (read-only). It refuses worker ancestry, a lane cwd or `MULTIVERSE_TASK_ID`, then requires the service manager to report its own PID as the job's main PID, running its own canonical executable and exact argv from the operator's definition file. It serves at most one pending request, then exits. It uses the same remote FIFO store, per-project caps, `remote_probe` and `remote_max_runtime` as `heavy run --pool remote`.
+- **Outside, run as the main process of a fixed host job** (`heavy suite-serve` with no options): a one-shot command, not a daemon, never an agent session. The operator installs the job once with `heavy suite-service install --yes` (`mv-cli::commands::heavy::SuiteService`); the service manager starts it every 60 seconds, and the operator or Nexus can start it at once. `sweep --tick` and `tasks --reconcile` print the start command for a request left unclaimed for 90 seconds (read-only). It refuses worker ancestry, a lane cwd or `MULTIVERSE_TASK_ID`, then requires the service manager to report its own PID as the job's main PID, running its own canonical executable and exact argv from the operator's definition file. It serves at most one pending request, then exits. It uses the same remote FIFO store, per-project caps, `remote_probe` and `remote_max_runtime` as `heavy run --pool remote`.
 
 `codex sandbox` probes on macOS chose this location. A sandboxed lane can write its own worktree (including `<lane>/.multiverse/`), `/tmp` and `$TMPDIR`. It cannot write `$HOME`. It can read files the outside writes and `flock` them. `/tmp` and `$TMPDIR` are shared by every lane, so only the lane's own worktree binds a request to one lane: the fleet permission profile denies writes to sibling worktrees, and a lane cannot create or rename entries in `.multiverse/worktrees`.
 

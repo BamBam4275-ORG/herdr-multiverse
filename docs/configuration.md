@@ -1242,8 +1242,9 @@ start it at once:
 /usr/bin/systemctl --user start multiverse-heavy-suite.service
 ```
 
-`suite-serve` is one-shot: it serves at most one pending request from a
-registered project's lane, then exits 0. With nothing pending it prints
+`heavy suite-serve` takes no options and is one-shot: it serves at most one
+pending request from a registered project's lane, then exits 0. With nothing
+pending it prints
 `heavy: no pending registered suite request`. It refuses from a lane or with
 `MULTIVERSE_TASK_ID` set, and refuses any Codex, Claude, Gemini or Grok worker
 ancestor even after cwd and environment changes. Before reading config or
@@ -1252,8 +1253,7 @@ state it asks the service manager for the fixed job and requires all of:
 - the job's main PID equals its own PID;
 - the job's program is its own canonical executable, and the job's argv is
   exactly that executable, `--config <absolute canonical config>`, `heavy`,
-  `suite-serve`, equal to its own raw argv (so a supervisor started with
-  `--task` never passes: the installed job passes none);
+  `suite-serve`, equal to its own raw argv;
 - the job is defined by the operator's own file:
   `~/Library/LaunchAgents/com.multiverse.heavy-suite-serve.plist` with
   launchd `type = LaunchAgent` on macOS, or a `FragmentPath` of exactly
@@ -2249,8 +2249,10 @@ unsandboxed process running as the same user:
   there, but no lane writes. Creation and replacement use held directory
   descriptors with `O_NOFOLLOW|O_DIRECTORY` and inode checks before and after
   publication; symlinks and replaced directories refuse regeneration.
-  It holds three POSIX `sh` wrappers (mode `0755`). Guard directories remain
-  in fleet state after task removal; the runner has no prune hook.
+  It holds three POSIX `sh` wrappers (mode `0755`). Worktree prune/archive
+  and unrecorded dispatch cleanup remove the removed lane's fleet-state guard
+  directory; unsafe cleanup paths are refused and prune reports a warning
+  without failing.
   On the command route, the first line of
   `launch.sh` is `PATH='<guard>'"${PATH:+:$PATH}" && export PATH`, and the
   second line is the launch line that the dispatch preview prints. On the

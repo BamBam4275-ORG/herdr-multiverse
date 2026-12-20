@@ -3233,11 +3233,6 @@ fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
     {
         return Err(operation("suite-serve cannot run from a dispatched lane"));
     }
-    let only = args.get_one::<String>("task");
-    if only.is_some_and(|task| !mv_core::id::is_valid_identifier(task)) {
-        eprintln!("heavy: --task must be a valid task identifier");
-        return Err(Failure::Reported(2));
-    }
     // The service manager must report this PID as the fixed job's main
     // process, running exactly this executable and argv from the operator's
     // own definition file.
@@ -3277,7 +3272,6 @@ fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|task| mv_core::id::is_valid_identifier(task))
-            .filter(|task| only.is_none_or(|only| only == task))
         {
             candidates.push((project.clone(), task, root.clone()));
         }
