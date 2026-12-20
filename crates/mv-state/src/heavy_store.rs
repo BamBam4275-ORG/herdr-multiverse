@@ -2444,6 +2444,57 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reports_remote_slot_before_and_after_holder_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = enqueue(dir.path(), "remote", meta("remote-job")).unwrap();
+        let slot = File::create(slot_path(dir.path(), "remote")).unwrap();
+        flock(&slot, FlockOperation::LockExclusive).unwrap();
+
+        // Admission locks the slot before publishing its holder record.
+        // Model both a first admission and reuse of a previous holder's slot.
+        for stale in [false, true] {
+            if stale {
+                let previous = enqueue(dir.path(), "remote", meta("previous")).unwrap();
+                let record = HolderRecord {
+                    schema_version: SCHEMA_VERSION,
+                    request_id: previous.request_id().to_string(),
+                    admitted_at: mv_core::time::now_stamp(),
+                };
+                fs::write(
+                    holder_path(dir.path(), "remote"),
+                    serde_json::to_vec(&record).unwrap(),
+                )
+                .unwrap();
+                drop(previous);
+            }
+            let pool = &snapshot(dir.path()).unwrap().pools[0];
+            assert_eq!(pool.held, 1);
+            assert!(pool.orphaned);
+            assert!(pool.holders.is_empty());
+            assert_eq!(pool.waiting.len(), 1);
+            assert_eq!(pool.waiting[0].ticket, *ticket.record());
+        }
+
+        let record = HolderRecord {
+            schema_version: SCHEMA_VERSION,
+            request_id: ticket.request_id().to_string(),
+            admitted_at: mv_core::time::now_stamp(),
+        };
+        fs::write(
+            holder_path(dir.path(), "remote"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let pool = &snapshot(dir.path()).unwrap().pools[0];
+        assert_eq!(pool.held, 1);
+        assert!(!pool.orphaned);
+        assert_eq!(pool.holders.len(), 1);
+        assert_eq!(pool.holders[0].ticket, *ticket.record());
+        assert_eq!(pool.holders[0].admitted_at, record.admitted_at);
+        assert!(pool.waiting.is_empty());
+    }
+
+    #[test]
     fn snapshot_skips_dead_tickets_and_a_stale_holder_record() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");

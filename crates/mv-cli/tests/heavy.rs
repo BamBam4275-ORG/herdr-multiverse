@@ -1272,8 +1272,11 @@ fn local_min_free_holds_without_a_slot_and_times_out_naming_the_floor() {
         "touch",
         "must-not-exist",
     ]);
-    sandbox.wait_for_waiters(1);
-    let snapshot = sandbox.status();
+    let mut snapshot = Value::Null;
+    until(|| {
+        snapshot = sandbox.status();
+        local(&snapshot)["waiting"].as_array().unwrap().len() == 1
+    });
     assert_eq!(local(&snapshot)["held"], 0);
     assert_eq!(local(&snapshot)["waiting"][0]["label"], "disk-wait");
     assert_eq!(local(&snapshot)["waiting"][0]["position"], 1);
@@ -1375,6 +1378,33 @@ fn remote_max_runtime_is_ignored_for_local_runs() {
     );
 }
 
+fn has_remote_runtime_observation(pool: &Value) -> bool {
+    let holder = &pool["holders"][0];
+    pool["held"].as_u64() == Some(1)
+        && holder["remote_max_runtime_s"].as_u64().is_some()
+        && holder["over_bound"].as_bool().is_some()
+        && holder["age_s"].as_u64().is_some()
+}
+
+#[test]
+fn remote_runtime_observation_requires_holder_metadata() {
+    let reserved = serde_json::json!({"held": 1, "orphaned": true, "holders": []});
+    assert!(!has_remote_runtime_observation(&reserved));
+    let complete = serde_json::json!({
+        "held": 1,
+        "holders": [{"remote_max_runtime_s": 1, "over_bound": false, "age_s": 0}]
+    });
+    assert!(has_remote_runtime_observation(&complete));
+    for field in ["remote_max_runtime_s", "over_bound", "age_s"] {
+        let mut incomplete = complete.clone();
+        incomplete["holders"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(!has_remote_runtime_observation(&incomplete), "{field}");
+    }
+}
+
 #[test]
 fn heavy_status_shows_remote_holder_age_against_the_bound() {
     let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_runtime = '1s'\n");
@@ -1390,21 +1420,38 @@ fn heavy_status_shows_remote_holder_age_against_the_bound() {
         "-c",
         "trap '' TERM; sleep 30",
     ]);
-    until(|| remote_pool(&sandbox.status())["held"].as_u64() == Some(1));
-    let under = sandbox.status();
+    // Retain each observation: the runtime limit can reap the holder before
+    // another status subprocess gets to read it. A locked slot can precede
+    // holder publication, so retain only observations with runtime metadata.
+    let mut under = Value::Null;
+    let mut over = Value::Null;
+    let mut over_text = String::new();
+    until(|| {
+        let snapshot = sandbox.status();
+        let pool = remote_pool(&snapshot);
+        if has_remote_runtime_observation(pool) {
+            if under.is_null() {
+                under = snapshot.clone();
+            }
+            if pool["holders"][0]["over_bound"].as_bool() == Some(true) {
+                over = snapshot;
+            }
+        }
+        let text = sandbox.status_text();
+        if text.contains("over bound") {
+            over_text = text;
+        }
+        !under.is_null() && !over.is_null() && !over_text.is_empty()
+    });
     let holder_json = &remote_pool(&under)["holders"][0];
     assert_eq!(holder_json["remote_max_runtime_s"], 1);
     assert!(holder_json["over_bound"].as_bool().is_some());
-    let text = sandbox.status_text();
-    assert!(text.contains("/ 1s"), "{text}");
-    until(|| {
-        remote_pool(&sandbox.status())["holders"]
-            .as_array()
-            .and_then(|holders| holders.first())
-            .and_then(|holder| holder["over_bound"].as_bool())
-            == Some(true)
-    });
-    let over_text = sandbox.status_text();
+    assert!(holder_json["age_s"].as_u64().is_some());
+    let holder_json = &remote_pool(&over)["holders"][0];
+    assert_eq!(holder_json["remote_max_runtime_s"], 1);
+    assert_eq!(holder_json["over_bound"], true);
+    assert!(holder_json["age_s"].as_u64().unwrap() >= 1);
+    assert!(over_text.contains("/ 1s"), "{over_text}");
     assert!(over_text.contains("over bound"), "{over_text}");
     let holder_status = holder.wait();
     assert_eq!(holder_status.code(), Some(1));
