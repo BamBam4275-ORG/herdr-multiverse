@@ -41,10 +41,13 @@ on them.
   checklist specific to this project (plugin manifest, role read/write/exec
   scope, release build hooks).
 - **`.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}`**.
-- **Dependabot**: `.github/dependabot.yml` is not present. Version bumps
-  are a maintainer task.
+- **Dependabot**: `.github/dependabot.yml` enables weekly Cargo updates
+  for `/` and `/conformance/history/runner`, plus GitHub Actions updates
+  for `/`. Each entry groups minor and patch updates and allows at most
+  five open update PRs.
 - **`rust-toolchain.toml`**: pins the exact channel and components
   (`rustfmt`, `clippy`) every CI job and every contributor build against.
+  Dependabot does not update this toolchain pin; maintainers update it.
 - **`deny.toml`**: `cargo-deny` configuration — `[advisories]`,
   `[licenses]` (an explicit allow-list plus a `confidence-threshold`),
   `[bans]`, and `[sources]` (`unknown-registry`/`unknown-git` both
@@ -162,10 +165,10 @@ tags.
   leg packages a `.tar.gz` plus a `.sha256`. `provenance` and `release`
   (`gh release create`) run on `ubuntu-latest`. `actions/upload-artifact`,
   `actions/download-artifact`, `actions/attest-build-provenance`, and
-  `gh release create` remain for now (GitHub services pending OWN-INFRA
-  3-5). A `concurrency` group keyed on the tag ref, with
-  `cancel-in-progress: false`, prevents a re-pushed tag from racing a
-  release already in flight.
+  `gh release create` remain part of the release flow. CI, conformance,
+  and release run on GitHub-hosted runners. A `concurrency` group keyed
+  on the tag ref, with `cancel-in-progress: false`, prevents a re-pushed
+  tag from racing a release already in flight.
 - **Dependabot** — see section 1. `scripts/ci/test_workflows.py` (wired
   into `scripts/test_plugin.py`) fails if a workflow names a self-hosted
   runner, if a `runs-on:` label is outside `{ubuntu-latest, macos-latest,
@@ -175,7 +178,9 @@ tags.
   `repository_dispatch`, `discussion*`, or `issues` as a key or list item,
   if any job is missing
   `if: github.repository == 'BamBam4275-ORG/herdr-multiverse'`, if a
-  `runs-on:` line contains `${{`, or if Dependabot config is present.
+  `runs-on:` line contains `${{`, or if Dependabot's version-2 config
+  lacks the three weekly update entries, minor/patch groups, or limit
+  of five open PRs per entry.
 
 ## 4. Install the direct-push hook
 
@@ -391,8 +396,8 @@ Export-script incidents below describe the retired flow.
   security/permission-review checklist, `CODEOWNERS`, and the
   tag-triggered build-then-`gh release create` shape in `release.yml`
   (confirm each pinned third-party Action's own terms cover use on a
-  private repo). Do not add Dependabot config that would open unattended
-  update PRs.
+  private repo). Keep the weekly grouped Dependabot update configuration
+  and review its update PRs.
 - **`check-private-names.sh` can still be worth keeping** on a private
   repo if it has its own names that must never reach a further-downstream
   artifact or a different, less-trusted audience (a client name, an
@@ -430,8 +435,9 @@ value below (or the value for this repo) carries over:
   queried repo fields did not cover this.
 - **Repository topics** — the read-only query returned `null`.
 - Whether **Dependabot alerts / security updates** are turned on at the
-  repository level. This repo has no `dependabot.yml`; those toggles are
-  a separate GitHub setting not covered by any file in the tree.
+  repository level. Weekly version updates are configured in
+  `.github/dependabot.yml`; alerts and security-update toggles are separate
+  GitHub settings not covered by that file.
 - The **collaborator/team access model** beyond `CODEOWNERS` (org teams,
   outside collaborators, who can push directly to `main` given branch
   protection is currently unset) — not visible in any file or in the
