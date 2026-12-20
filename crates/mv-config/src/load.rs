@@ -1785,8 +1785,10 @@ pub struct ProjectGithub {
     pub remote: String,
     /// Remote branch. Default `"main"`.
     pub branch: String,
-    /// Optional glob, e.g. `"v*-source"`. When set, the project is in
-    /// export mode.
+    /// Optional glob, e.g. `"v*-source"`, for projects with an intentionally
+    /// separate source checkout/history whose GitHub remote does not share
+    /// local `main`'s history. Counts source commits after the highest matching
+    /// local tag. This repository's direct-push releases do not use this mode.
     pub source_tag: Option<String>,
     /// `false` reports "no GitHub target" without probing.
     pub enabled: bool,
