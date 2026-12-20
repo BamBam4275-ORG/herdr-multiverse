@@ -15,7 +15,7 @@ result.
 
 | Role | Assigned checks | Assigned targets |
 | --- | --- | --- |
-| `mac-runner` | `cargo-fmt`, `cargo-clippy`, `cargo-test`, `cargo-build`, `test-plugin`, `test-export` | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
+| `mac-runner` | `cargo-fmt`, `cargo-clippy`, `cargo-test`, `cargo-build`, `test-plugin` | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
 | `linux-build` | `cargo-fmt`, `cargo-clippy`, `cargo-test`, `cargo-build`, `cargo-doc`, `cargo-deny`, `conformance`, `private-names`, `msrv` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
 | `windows-build` | none yet | none yet |
 
