@@ -9,6 +9,33 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.62] - 2026-12-20
+
+### Changed
+
+- Docs: describe lane guard cleanup during worktree prune/archive and
+  unrecorded dispatch cleanup, and list the Rust-only `heavy suite-service`
+  install, uninstall and status commands in the parity inventory.
+
+### Removed
+
+- CLI: removed the unusable `heavy suite-serve --task` option. The installed
+  host job scans all registered lanes and keeps its fairness cursor.
+
+### Fixed
+
+- Dispatch: restore the lane service-manager guard PATH prefix after zsh and
+  noninteractive bash startup, including login shells, while chaining user
+  startup files. Noninteractive `sh -lc` remains a documented gap.
+- Lane guards preserve zsh logout hooks and correct macOS history defaults to
+  the user's startup directory. Startup file permissions are explicit, and shell
+  tests check guard priority after both profile and interactive startup.
+- Lane guard regression tests verify that `systemctl --system show` reaches
+  the recorder with its system scope unchanged.
+- Release orchestration no longer schedules the retired export check, and
+  architecture documentation no longer lists the retired release sync script
+  in the fleet shutdown behavior.
+
 ## [0.1.61] - 2026-12-20
 
 ### Added
