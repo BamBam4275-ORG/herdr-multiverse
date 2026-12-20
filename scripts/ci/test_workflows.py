@@ -5,7 +5,9 @@ Parses workflow YAML as text (stdlib only; no YAML library) and fails if a
 workflow names a self-hosted runner, uses a runner label outside the
 standard free set, uses pull_request_target, names a classic escape
 event, has a job without the repository guard, uses a runs-on
-expression, or if Dependabot config is present.
+expression, or if Dependabot's weekly grouped updates drift from policy.
+Dependabot checks use the checked-in block layout and flow lists, also
+without a YAML library; validate YAML syntax separately when editing it.
 
 Run with: python3 -B scripts/ci/test_workflows.py
 
@@ -24,10 +26,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github/workflows"
-DEPENDABOT_CANDIDATES = (
-    REPO / ".github/dependabot.yml",
-    REPO / ".github/dependabot.yaml",
-)
+DEPENDABOT = REPO / ".github/dependabot.yml"
 
 ALLOWED_EVENTS = frozenset({"push", "workflow_dispatch", "pull_request"})
 REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
@@ -448,9 +447,43 @@ jobs:
             )
             self.assertEqual(scan_workflow_text(text), [], label)
 
-    def test_dependabot_config_is_absent(self):
-        present = [str(path.relative_to(REPO)) for path in DEPENDABOT_CANDIDATES if path.exists()]
-        self.assertEqual(present, [], f"Dependabot config must not exist: {present}")
+    def test_dependabot_weekly_grouped_updates(self):
+        self.assertTrue(DEPENDABOT.is_file(), f"missing {DEPENDABOT}")
+        self.assertFalse(DEPENDABOT.with_suffix(".yaml").exists(), "duplicate Dependabot config")
+        text = strip_yaml_comments(DEPENDABOT.read_text())
+        header, *updates = re.split(r"(?m)^  - package-ecosystem: ", text)
+        self.assertEqual(header.strip(), "version: 2\nupdates:")
+        self.assertEqual(len(updates), 3)
+        locations = []
+        for update in updates:
+            ecosystem = _unquote(update.splitlines()[0])
+            with self.subTest(ecosystem=ecosystem, update=update):
+                directory = re.search(r"(?m)^    directory: (.+)$", update)
+                self.assertIsNotNone(directory, "missing update directory")
+                directory = _unquote(directory.group(1))
+                locations.append((ecosystem, directory))
+                schedule = re.search(r"(?m)^    schedule:\n      interval: (.+)$", update)
+                self.assertIsNotNone(schedule, "missing schedule interval")
+                self.assertEqual(_unquote(schedule.group(1)), "weekly")
+                self.assertRegex(update, r"(?m)^    open-pull-requests-limit: 5$")
+                group = re.search(
+                    r"(?m)^    groups:\n      [A-Za-z][\w-]*:\n"
+                    r"        patterns: (\[[^\n]+\])\n"
+                    r"        update-types: (\[[^\n]+\])$",
+                    update,
+                )
+                self.assertIsNotNone(group, "missing minor/patch group")
+                self.assertEqual(_split_flow_sequence(group.group(1)), ["*"])
+                self.assertCountEqual(_split_flow_sequence(group.group(2)), ["minor", "patch"])
+                if ecosystem == "cargo":
+                    manifest_dir = REPO / directory.lstrip("/")
+                    self.assertTrue((manifest_dir / "Cargo.toml").is_file())
+                    self.assertTrue((manifest_dir / "Cargo.lock").is_file())
+        self.assertCountEqual(locations, [
+            ("cargo", "/"),
+            ("cargo", "/conformance/history/runner"),
+            ("github-actions", "/"),
+        ])
 
     def test_workflows_directory_has_yaml(self):
         self.assertTrue(WORKFLOWS.is_dir(), f"missing {WORKFLOWS}")

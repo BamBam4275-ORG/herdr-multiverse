@@ -118,7 +118,8 @@ not embed those paths.
 
 ## What this does not do
 
-It does not replace `scripts/ci/gate.sh` (signed receipt), does not
-package or sign release archives, does not publish artifacts, and does
-not delete `.github/workflows`. Those are separate slices. It does not
-call `gh`, the GitHub API, or an artifact attestation service.
+It does not replace `scripts/ci/gate.sh` (signed receipt), package or
+sign release archives, or publish artifacts. CI, conformance, and release
+run on GitHub-hosted runners, and Dependabot is enabled for dependency
+updates. This local orchestrator does not call `gh`, the GitHub API, or an
+artifact attestation service.
