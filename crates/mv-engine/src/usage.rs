@@ -1655,7 +1655,12 @@ pub fn run_grok_usage_command(
             cmd.env(var, dir);
         }
     }
-    let mut child = cmd.spawn().ok()?;
+    let spawned = cmd.spawn();
+    #[cfg(test)]
+    if let Err(error) = &spawned {
+        eprintln!("grok usage spawn failed for {}: {error}", binary.display());
+    }
+    let mut child = spawned.ok()?;
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -1794,8 +1799,13 @@ pub fn grok_gauge(
 mod process_inspection;
 
 #[cfg(test)]
+#[path = "test_scripts.rs"]
+pub(crate) mod test_scripts;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use test_scripts::write_script;
 
     fn capacity_map() -> mv_config::load::UsageMap {
         use mv_config::load::{UsageAggregate, UsageMap, UsageScale};
@@ -2009,10 +2019,8 @@ usage_file = "/legacy.json"
     }
 
     fn capacity_script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-capacity");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&script, format!("#!/bin/sh\n{body}\n"), 0o700);
         script
     }
 
@@ -3261,16 +3269,13 @@ scale = "percent"
     #[cfg(unix)]
     #[test]
     fn run_grok_usage_command_succeeds_and_enforces_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let ok_script = dir.path().join("fake-grok-ok");
-        std::fs::write(
+        write_script(
             &ok_script,
             "#!/bin/sh\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then echo '{\"left_pct\": 77}'; exit 0; fi\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         // Card `20261212-b-dd1ba7`: the success path is not about timing,
         // so give it a timeout no loaded host reaches.
@@ -3278,8 +3283,7 @@ scale = "percent"
         assert!(out.contains("77"), "{out}");
 
         let slow_script = dir.path().join("fake-grok-slow");
-        std::fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").unwrap();
-        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&slow_script, "#!/bin/sh\nsleep 10\n", 0o755);
 
         let start = Instant::now();
         let timed_out = run_grok_usage_command(&slow_script, None, None, Duration::from_millis(80));
@@ -3315,21 +3319,18 @@ scale = "percent"
     #[cfg(unix)]
     #[test]
     fn refresh_configured_usage_providers_dedupes_pools_skips_builtins_and_maps_last_error() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let count_file = dir.path().join("provider-calls");
         let provider_script = dir.path().join("fake-provider");
-        std::fs::write(
+        write_script(
             &provider_script,
             format!(
                 "#!/bin/sh\necho x >> '{}'\nprintf '%s\\n' '{{\"used\":0.38,\"window\":300}}'\n",
                 count_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&provider_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
 
         let mut builtin = capacity_account();
         builtin.name = "builtin-seat".into();

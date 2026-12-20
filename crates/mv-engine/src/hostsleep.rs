@@ -570,19 +570,18 @@ mod tests {
     #[test]
     fn isolated_probe_runs_only_the_injected_binary_and_propagates_failure() {
         use crate::directives::tests::TempDir;
-        use std::os::unix::fs::PermissionsExt;
+        use crate::usage::test_scripts::write_script;
         let dir = TempDir::new();
         let binary = dir.0.join("fake-pmset");
-        std::fs::write(
+        write_script(
             &binary,
             "#!/bin/sh\n[ \"$#\" -eq 2 ] || exit 9\n[ \"$1\" = -g ] || exit 9\n[ \"$2\" = log ] || exit 9\nprintf '%s\\n' '2026-11-02 01:00:00 +0000\\tSleep\\tstart'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let stdout = run_pmset_log_with(&binary.to_string_lossy()).unwrap();
         assert!(stdout.contains("Sleep"));
 
-        std::fs::write(&binary, "#!/bin/sh\nexit 7\n").unwrap();
+        write_script(&binary, "#!/bin/sh\nexit 7\n", 0o700);
         assert!(matches!(
             run_pmset_log_with(&binary.to_string_lossy()),
             Err(PmsetError::Exit(7))

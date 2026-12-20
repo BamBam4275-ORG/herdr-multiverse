@@ -1764,18 +1764,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn df_subprocess_is_always_an_explicit_fake() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::usage::test_scripts::write_script;
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("fake-df");
-        std::fs::write(
+        write_script(
             &binary,
             format!(
                 "#!/bin/sh\n[ \"$1\" = -Pk ] || exit 9\nprintf '%s' '{}'\n",
                 df(5)
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let text = dockerreport::host_probe(binary.to_str().unwrap(), &["-Pk", "isolated"]);
         assert_eq!(parse_df(&text.unwrap()).unwrap().available_bytes, 5 << 30);
     }

@@ -546,11 +546,9 @@ mod tests {
     fn isolated_probe_uses_only_read_argv_and_propagates_failure() {
         // Revert-mutation: drop --context <name> from collect_with_timeout -> fake-docker exits 9 and test fails.
         use crate::directives::tests::TempDir;
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let binary = dir.0.join("fake-docker");
-        std::fs::write(&binary, "#!/bin/sh\n[ \"$#\" -eq 7 ] || exit 9\n[ \"$1\" = --context ] || exit 9\n[ \"$2\" = build-host ] || exit 9\n[ \"$3\" = ps ] || exit 9\n[ \"$4\" = --all ] || exit 9\n[ \"$5\" = --no-trunc ] || exit 9\n[ \"$6\" = --format ] || exit 9\n[ \"$7\" = '{{json .}}' ] || exit 9\nprintf '%s\\n' '{\"ID\":\"fake\",\"Names\":\"test\",\"Image\":\"test:1\",\"Status\":\"Up\",\"Labels\":\"multiverse.owner=demo/orch,multiverse.temp=1\"}'\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::usage::test_scripts::write_script(&binary, "#!/bin/sh\n[ \"$#\" -eq 7 ] || exit 9\n[ \"$1\" = --context ] || exit 9\n[ \"$2\" = build-host ] || exit 9\n[ \"$3\" = ps ] || exit 9\n[ \"$4\" = --all ] || exit 9\n[ \"$5\" = --no-trunc ] || exit 9\n[ \"$6\" = --format ] || exit 9\n[ \"$7\" = '{{json .}}' ] || exit 9\nprintf '%s\\n' '{\"ID\":\"fake\",\"Names\":\"test\",\"Image\":\"test:1\",\"Status\":\"Up\",\"Labels\":\"multiverse.owner=demo/orch,multiverse.temp=1\"}'\n", 0o700);
         // A generous bound: this only runs a trivial echo-only fake binary, so
         // the real 10s production default stays tight while this test tolerates
         // scheduling delay under host contention instead of flaking on it.
@@ -562,7 +560,7 @@ mod tests {
                 .len(),
             1
         );
-        std::fs::write(&binary, "#!/bin/sh\nexit 7\n").unwrap();
+        crate::usage::test_scripts::write_script(&binary, "#!/bin/sh\nexit 7\n", 0o700);
         assert!(matches!(
             collect_with_timeout(&binary, Some("build-host"), timeout),
             Err(DockerReportError::Exit(7))
@@ -575,16 +573,14 @@ mod tests {
     fn collect_with_unset_context_spawns_no_docker_and_reports_not_configured() {
         // Revert-mutation: move the unset-context guard after mv_herdr::run::run in collect_with_timeout -> marker file is created and test fails.
         use crate::directives::tests::TempDir;
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let binary = dir.0.join("fake-docker");
         let marker = dir.0.join("spawned");
-        std::fs::write(
+        crate::usage::test_scripts::write_script(
             &binary,
             format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let timeout = Duration::from_secs(60);
         for context in [None, Some(""), Some("   ")] {
             let err = collect_with_timeout(&binary, context, timeout)
@@ -1623,17 +1619,15 @@ mod host_tests {
     #[test]
     fn subprocess_probe_captures_only_fake_docker_output() {
         // Revert-mutation: drop or alter forwarded argv in host_probe -> fake-docker exits 9 and test fails.
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("fake-docker");
-        std::fs::write(&binary, "#!/bin/sh\n[ \"$1\" = ps ] || exit 9\nprintf '%s\\n' '{\"Names\":\"fake\",\"State\":\"exited\"}'\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::usage::test_scripts::write_script(&binary, "#!/bin/sh\n[ \"$1\" = ps ] || exit 9\nprintf '%s\\n' '{\"Names\":\"fake\",\"State\":\"exited\"}'\n", 0o700);
         let text = host_probe(binary.to_str().unwrap(), &["ps"]).unwrap();
         assert_eq!(
             container_lines(&host_rows(&text), now(), None),
             ["docker: stopped container fake (unknown age) unlabeled"]
         );
-        std::fs::write(&binary, "#!/bin/sh\nexit 7\n").unwrap();
+        crate::usage::test_scripts::write_script(&binary, "#!/bin/sh\nexit 7\n", 0o700);
         assert!(host_probe(binary.to_str().unwrap(), &["ps"]).is_none());
     }
 }
