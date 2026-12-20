@@ -836,6 +836,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                     ));
                     if git_is_repo(path) {
                         lines.push(format!("\u{2713} project {} git repo", project.name));
+                    } else if project.name == mv_state::activity::HUB_PROJECT_NAME {
+                        lines.push(format!(
+                            "- project {}: not a git repo (home hub)",
+                            project.name
+                        ));
                     } else {
                         lines.push(format!("\u{2717} project {} git repo", project.name));
                         lines.push(format!("  Fix: Run `git init` in {}.", path.display()));

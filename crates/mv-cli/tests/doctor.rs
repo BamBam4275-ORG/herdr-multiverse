@@ -1,0 +1,104 @@
+//! Project Git checks with isolated config, state, HOME and fake Herdr.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+fn doctor(project_name: &str, git_repo: bool, expected_code: i32) -> String {
+    let root = tempfile::tempdir().unwrap();
+    for directory in ["home", "config", "state", "project"] {
+        fs::create_dir(root.path().join(directory)).unwrap();
+    }
+    let fake = root.path().join("fake-herdr");
+    fs::write(
+        &fake,
+        "#!/bin/sh\ncase \"$*\" in\n  --version) printf 'herdr 0.9.5\\n' ;;\n  'plugin config-dir multiverse') printf '%s\\n' \"$HERDR_PLUGIN_CONFIG_DIR\" ;;\n  *) exit 99 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.path().join("config/config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[accounts.test-seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\n\n[projects.{project_name}]\npath = {:?}\n",
+            root.path().join("home"),
+            root.path().join("project"),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("home/.gitconfig"),
+        "[user]\nname = Test\nemail = test@example.invalid\n",
+    )
+    .unwrap();
+    let command = |binary: &Path| {
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.path().join("home"))
+            .env("HERDR_PLUGIN_CONFIG_DIR", root.path().join("config"))
+            .env("HERDR_PLUGIN_STATE_DIR", root.path().join("state"))
+            .env("MULTIVERSE_CONFIG", &config)
+            .env("MULTIVERSE_STATE_DIR", root.path().join("state"))
+            .env("MULTIVERSE_ALLOW_TEMP_PROJECTS", "1")
+            .env("HERDR_BIN_PATH", &fake)
+            .env("MV_TEST_FORBID_REAL_HERDR", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.path().join("home/.gitconfig"))
+            .current_dir(root.path().join("project"));
+        command
+    };
+    if git_repo {
+        let output = command(Path::new("git"))
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let output = command(Path::new(env!("CARGO_BIN_EXE_multiverse")))
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected_code),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    stdout
+}
+
+#[test]
+fn home_hub_without_git_is_informational_and_passes() {
+    let name = mv_state::activity::HUB_PROJECT_NAME;
+    let output = doctor(name, false, 0);
+    assert!(
+        output.contains(&format!("- project {name}: not a git repo (home hub)")),
+        "{output}"
+    );
+    assert!(!output.contains("git init"), "{output}");
+    assert!(output.contains("All checks passed."), "{output}");
+}
+
+#[test]
+fn ordinary_project_without_git_remains_an_issue() {
+    let output = doctor("sandbox", false, 1);
+    assert!(output.contains("✗ project sandbox git repo"), "{output}");
+    assert!(output.contains("git init"), "{output}");
+    assert!(!output.contains("(home hub)"), "{output}");
+    assert!(output.contains("Doctor found 1 issue(s)."), "{output}");
+}
+
+#[test]
+fn home_hub_with_git_still_passes_the_git_check() {
+    let name = mv_state::activity::HUB_PROJECT_NAME;
+    let output = doctor(name, true, 0);
+    assert!(
+        output.contains(&format!("✓ project {name} git repo")),
+        "{output}"
+    );
+    assert!(!output.contains("not a git repo"), "{output}");
+}

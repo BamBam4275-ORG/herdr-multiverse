@@ -200,8 +200,19 @@ fn probe_repo(
         return Err("timed out".into());
     }
 
-    if github.is_none() && !has_remote(root, "origin", remaining(deadline))? {
-        return Ok(none_record(checked_at));
+    if github.is_none() {
+        let inside_work_tree = match git(
+            root,
+            &["rev-parse", "--is-inside-work-tree"],
+            remaining(deadline),
+        ) {
+            Ok(output) => output.trim() == "true",
+            Err(error) if error.contains("not a git repository") => false,
+            Err(error) => return Err(error),
+        };
+        if !inside_work_tree || !has_remote(root, "origin", remaining(deadline))? {
+            return Ok(none_record(checked_at));
+        }
     }
 
     let remote = github
@@ -568,6 +579,8 @@ fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> 
         .arg("-C")
         .arg(root)
         .args(args)
+        // Keep diagnostic matching for non-repositories independent of locale.
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", SSH_BATCH)
         .stdin(Stdio::null())
@@ -991,6 +1004,72 @@ path = "{project}"
         let record = load(&state, "alpha").expect("cache");
         assert_eq!(record.kind, GithubKind::None);
         assert!(record.error.is_none());
+    }
+
+    #[test]
+    fn non_repo_without_github_is_none_and_clears_old_error() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let state = root.path().join("state");
+        std::fs::create_dir(&project).unwrap();
+        let config = project_config(&project, "");
+        write_cache(
+            &state,
+            "alpha",
+            &sample(GithubKind::None, "", None, Some("old probe error")),
+        )
+        .unwrap();
+
+        refresh_if_stale(&config, &state, NOW, Duration::ZERO);
+
+        let record = load(&state, "alpha").expect("cache");
+        assert_eq!(record, none_record(mv_core::time::format_seconds_utc(NOW)));
+        assert_eq!(status_label(&record, NOW), "no GitHub target");
+    }
+
+    #[test]
+    fn non_repo_with_github_still_reports_error() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let state = root.path().join("state");
+        std::fs::create_dir(&project).unwrap();
+        let config = project_config(&project, "[projects.alpha.github]\n");
+
+        refresh_if_stale(&config, &state, NOW, Duration::ZERO);
+
+        let record = load(&state, "alpha").expect("cache");
+        assert_eq!(record.kind, GithubKind::Mirror);
+        assert_eq!(record.target, "origin/main");
+        assert!(record.error.is_some(), "{record:?}");
+        assert!(status_label(&record, NOW).starts_with("unknown ("));
+    }
+
+    #[test]
+    fn bare_repo_with_origin_without_github_is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project.git");
+        let state = root.path().join("state");
+        std::fs::create_dir(&project).unwrap();
+        git_ok(&project, &["init", "-q", "--bare"], None);
+        git_ok(&project, &["remote", "add", "origin", "."], None);
+        let config = project_config(&project, "");
+
+        refresh_if_stale(&config, &state, NOW, Duration::ZERO);
+
+        let record = load(&state, "alpha").expect("cache");
+        assert_eq!(record, none_record(mv_core::time::format_seconds_utc(NOW)));
+    }
+
+    #[test]
+    fn missing_directory_without_github_still_reports_error() {
+        let root = tempfile::tempdir().unwrap();
+        let result = probe_repo(
+            &root.path().join("missing"),
+            None,
+            Instant::now() + PROBE_TIMEOUT,
+            mv_core::time::format_seconds_utc(NOW),
+        );
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]
