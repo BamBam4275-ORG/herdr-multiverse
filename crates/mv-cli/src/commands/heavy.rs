@@ -3885,11 +3885,11 @@ mod tests {
     fn dscl_lookup(
         search: std::process::Output,
         read: std::process::Output,
-    ) -> (Result<PathBuf, crate::exit::Failure>, Vec<String>) {
+    ) -> (Result<PathBuf, crate::exit::Failure>, Vec<Vec<String>>) {
         let mut calls = Vec::new();
         let mut answers = vec![read, search];
         let home = super::dscl_operator_home(501, |args| {
-            calls.push(args.join(" "));
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect());
             answers
                 .pop()
                 .ok_or_else(|| Error::other("unexpected dscl call"))
@@ -3902,19 +3902,21 @@ mod tests {
         use crate::exit::Failure;
         // Written from dscl(1)'s documented output, not captured from a
         // host: `dscl . -search /Users UniqueID 501` prints the record name,
-        // then the matched attribute; `dscl . -read /Users/<name>
+        // then the matched attribute; `dscl . -read <account-record>
         // NFSHomeDirectory` prints `<key>: <value>`.
         const SEARCH: &[u8] = b"op\t\tUniqueID = (\n    501\n)\n\n";
-        const READ: &[u8] = b"NFSHomeDirectory: /Users/op\n";
+        const READ: &[u8] = b"NFSHomeDirectory: /home/op\n";
         let (home, calls) =
             dscl_lookup(command_output(0, SEARCH, b""), command_output(0, READ, b""));
-        assert_eq!(home.unwrap(), Path::new("/Users/op"));
+        assert_eq!(home.unwrap(), Path::new("/home/op"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], [".", "-search", "/Users", "UniqueID", "501"]);
+        let record = Path::new(&calls[1][2]);
+        assert_eq!(record.parent(), Some(Path::new("/Users")));
+        assert_eq!(record.file_name().unwrap(), "op");
         assert_eq!(
-            calls,
-            [
-                ". -search /Users UniqueID 501",
-                ". -read /Users/op NFSHomeDirectory"
-            ]
+            calls[1],
+            [".", "-read", record.to_str().unwrap(), "NFSHomeDirectory"]
         );
         let refused = |home: &Result<PathBuf, Failure>, why: &str| {
             assert!(
@@ -3960,11 +3962,11 @@ mod tests {
                 "absolute operator home",
             ),
             (
-                command_output(0, b"HomeDirectory: /Users/op\n", b""),
+                command_output(0, b"HomeDirectory: /home/op\n", b""),
                 "absolute operator home",
             ),
             (
-                command_output(0, b"NFSHomeDirectory: Users/op\n", b""),
+                command_output(0, b"NFSHomeDirectory: home/op\n", b""),
                 "absolute operator home",
             ),
         ] {
@@ -4012,12 +4014,12 @@ mod tests {
         );
         let cwd = lsof_cwd_record(22, "-Fn", |args| {
             assert_eq!(args, ["-w", "-a", "-p", "22", "-d", "cwd", "-Fn"]);
-            Ok(command_output(0, b"p22\nfcwd\nn/Users/op/project\n", b""))
+            Ok(command_output(0, b"p22\nfcwd\nn/home/op/project\n", b""))
         })
         .unwrap();
         assert_eq!(
             parse_caller_lsof(22, &cwd).unwrap(),
-            Path::new("/Users/op/project")
+            Path::new("/home/op/project")
         );
         // Failed, noisy or non-UTF-8 answers are no observation, even with a
         // well-formed record on stdout.
@@ -4046,7 +4048,7 @@ mod tests {
             "p22\n",
             "p22\nR21\ncmultiverse\nu501\n",
             "p22\nR21\ncmultiverse\nu501\nfcwd\np23\nR1\ncsh\nu501\nfcwd\n",
-            "p22\nR21\ncmultiverse\nu501\nfcwd\nn/Users/op\n",
+            "p22\nR21\ncmultiverse\nu501\nfcwd\nn/home/op\n",
         ] {
             let answer = lsof_cwd_record(22, "-FpRuc", |_| {
                 Ok(command_output(0, text.as_bytes(), b""))
