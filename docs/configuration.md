@@ -1214,8 +1214,10 @@ Codex process per lane, as dispatch starts it with `--no-daemon`. It is not vali
 for a Codex server process shared across sessions.
 It requires the same uid and reads that process's canonical cwd, then rechecks
 the broker's own record and every ancestor record for unchanged pid, parent,
-uid and comm. On Linux it reads `/proc`; on macOS it uses fixed `ps` and
-`lsof` helpers with empty environments and strictly parsed output. That cwd
+uid and comm. On Linux it reads `/proc`; on macOS it uses the fixed `lsof`
+helper (`-FpRuc` for each process, `-Fn` for the cwd) with an empty
+environment and strictly parsed output, because the Codex seatbelt denies
+`/bin/ps`. That cwd
 must be exactly a registered project's `.multiverse/worktrees/<task-id>` root.
 The broker's own cwd must be within that same lane. No Codex ancestor,
 unreadable or changed identity/cwd, a main checkout, a sibling lane, another
@@ -1227,8 +1229,109 @@ No registration, unsafe script, missing host or zero remote capacity exits 3.
 A present `DYLD_*` or `LD_*` variable also refuses at entry. This is detection
 only: a dynamic loader may already have acted before the broker starts.
 
-The broker ignores the caller's environment for config/state selection and
-starts its script with an empty environment plus these values:
+An exec-policy `allow` does not take the broker outside the Codex sandbox,
+which confines queue writes, HOME and the network. So the lane broker only
+files a request in its own lane (`<lane>/.multiverse/heavy-suite/`) and
+waits. A fixed host service-manager job serves it from outside any lane.
+An operator starts that installed job with one of:
+
+```sh
+/bin/launchctl kickstart gui/$(id -u)/com.multiverse.heavy-suite-serve
+/usr/bin/systemctl --user start multiverse-heavy-suite.service
+```
+
+`suite-serve` is one-shot: it serves at most one pending request from a
+registered project's lane, then exits 0. With nothing pending it prints
+`heavy: no pending registered suite request`. It refuses from a lane or with
+`MULTIVERSE_TASK_ID` set, and refuses any Codex, Claude, Gemini or Grok worker
+ancestor even after cwd and environment changes. Before reading config or
+state it asks the service manager for the fixed job's main PID and requires
+that PID to equal its own. A terminal, reparenting to init, and the former
+`MULTIVERSE_HEAVY_SUITE_HOST_JOB` marker grant no identity.
+
+On macOS the query is `/bin/launchctl print
+gui/<uid>/com.multiverse.heavy-suite-serve`: exactly one decimal `pid = N`
+line and `state = running` are required. On Linux it is
+`/usr/bin/systemctl --user show -p MainPID --value
+multiverse-heavy-suite.service`: exactly one nonzero decimal PID is required.
+The query has a two-second timeout and a 64 KiB output cap. It uses an empty
+environment except `LC_ALL=C` and, on Linux, `XDG_RUNTIME_DIR=/run/user/<uid>`
+and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus`. Caller-supplied
+bus addresses, PATH and loader variables are not forwarded. Missing jobs,
+invalid output, failed commands and timeouts refuse service.
+
+It requires the lane to be a registered worktree on `multiverse/<task>`, opens
+every lane path component without following symlinks, ignores malformed or
+abandoned requests, and takes nothing from the request but an id for its
+result files. The checks, queueing and script launch below happen in
+`suite-serve`. The lane broker streams the sanitized output and exits with
+the relayed code. The registration, host and state refusals above also exit 3
+early in the lane. A request nobody serves within `default_wait` is withdrawn
+and exits 1. After claim, the broker also has a deadline: `default_wait` plus
+`remote_max_runtime` plus 60 seconds for probes, termination and publication.
+When `remote_max_runtime` is unset or `off`, the runtime allowance for this
+broker deadline is 24 hours. Expiry exits 1 with a claimed-request timeout;
+the supervisor's runtime policy still comes from `remote_max_runtime`.
+INT/TERM to the waiting broker is forwarded to the suite's process group.
+See [architecture](architecture.md#supervised-exit-a-lane-request-served-from-outside)
+for the threat notes.
+
+The host-job installer (card `0c58c5`) must install the fixed label or unit,
+owned and configured outside lane write access. Its main process must be the
+installed binary with an explicit absolute `--config` path and arguments
+`heavy suite-serve`. No shell parent may stand in for that main process. Set
+the working directory outside any lane and omit `MULTIVERSE_TASK_ID`. A Nexus
+inside a worker requests service from this job; running the command directly
+from its pane is refused. A same-uid process outside any sandbox already has
+operator rights, including changing service definitions. This guard stops
+sandboxed lanes; it does not isolate an unrestricted operator account from
+itself.
+
+A macOS LaunchAgent plist must include these keys (replace the absolute paths
+at install time):
+
+```xml
+<dict>
+  <key>Label</key><string>com.multiverse.heavy-suite-serve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/install/multiverse</string>
+    <string>--config</string><string>/absolute/config/config.toml</string>
+    <string>heavy</string><string>suite-serve</string>
+  </array>
+  <key>WorkingDirectory</key><string>/</string>
+  <key>StartInterval</key><integer>10</integer>
+</dict>
+```
+
+Install and bootstrap it in `gui/<uid>` under that label. For Linux, install
+`multiverse-heavy-suite.service` in the operator's user manager:
+
+```ini
+[Unit]
+Description=Serve a registered heavy suite request
+
+[Service]
+Type=exec
+ExecStart=/absolute/install/multiverse --config /absolute/config/config.toml heavy suite-serve
+WorkingDirectory=/
+```
+
+The installer may add a user timer to start the one-shot service regularly.
+Use the normal binary without the `test-heavy-suite` feature for either job.
+
+Result publication renames the supervisor's retained staging inode onto the
+final result name, replacing a planted file or symlink entry without following
+it or requiring hard links. The broker ignores an exit file while the
+supervisor holds the request lock and reads the result only after release.
+If publication fails, it unlinks the final entry without following symlinks
+before releasing the lock. If that cleanup also fails, it retains the lock
+until the supervisor exits. A missing result at release fails the broker.
+Selection advances the locked fleet-state cursor before execution; corrupt cursor JSON logs a warning and
+starts selection with an empty cursor so serving can continue.
+
+The lane broker ignores the caller's environment for config/state selection.
+`suite-serve` starts the script with an empty environment plus these values:
 
 | Variable | Source |
 |---|---|
@@ -1237,8 +1340,8 @@ starts its script with an empty environment plus these values:
 | `GIT_CONFIG_NOSYSTEM` / `GIT_CONFIG_GLOBAL` | `1` / `/dev/null` |
 | `MULTIVERSE_HEAVY_HOST` | Trusted `[heavy] build_host` |
 | `MULTIVERSE_HEAVY_MAIN_ROOT` | Canonical configured main checkout |
-| `MULTIVERSE_HEAVY_LANE_ROOT` | Canonical calling Codex session lane root |
-| `MULTIVERSE_TASK_ID` | Calling Codex session lane directory's task id |
+| `MULTIVERSE_HEAVY_LANE_ROOT` | Canonical root of the lane that filed the request |
+| `MULTIVERSE_TASK_ID` | That lane directory's task id |
 | `MULTIVERSE_HEAVY_JOB_ID` | Generated heavy-queue request id |
 
 Fleet queue state for the broker comes only from `[heavy] suite_state_dir`, an
@@ -1249,11 +1352,12 @@ environment variables, including `MULTIVERSE_STATE_DIR`,
 before touching any queue. Set it to the same state directory ordinary fleet
 commands use, even when plugin config and state directories are separate. FIFO,
 project held/waiting caps, active grants and `default_wait` use the same heavy
-store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply with
-the same semantics, messages and exit codes as `heavy run --pool remote`: when
-`remote_probe` is true the broker probes before enqueueing (`ssh -G`, then a 3s
-TCP connect); an unreachable host exits 1 with
-`build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot.
+store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply
+before and during execution respectively. When `remote_probe` is true the
+supervisor probes before enqueueing (`ssh -G`, then a 3s TCP connect); an
+unreachable host exits 1 with
+`registered build host unreachable; no command was run` and takes no slot.
+The suite diagnostic omits the endpoint and resolver error.
 When `remote_max_runtime` is set, an admitted suite past the bound is sent TERM
 to the process group the broker already starts, then KILL after a 5s grace,
 exits 1 with `remote run exceeded remote_max_runtime <bound>s after <elapsed>s`,
@@ -1272,7 +1376,10 @@ surviving local descendants after normal completion. Suite output has one strict
 1 MiB budget per stream, including newlines and any final unterminated line;
 that final line stays unterminated. Oversized lines are discarded, terminal
 controls and Unicode format/bidi characters stripped and host/home values
-redacted. Readers keep draining after the cap. One broker diagnostic reports truncation after the readers finish, outside
+redacted, including every IP address returned by the probe's DNS lookup.
+Bounds discard a word that crosses the cap and re-check redaction after
+truncation, so cutting a message cannot expose a credential prefix.
+Readers keep draining after the cap. One broker diagnostic reports truncation after the readers finish, outside
 the suite payload budget. The broker creates no durable output log.
 
 The **registered script's contract** is to use fixed SSH/rsync arguments and
@@ -1508,10 +1615,20 @@ parents. Each affected test then prints
 running its body. A test that runs prints `heavy-suite integration: ran
 <test>`. Both lines go to stderr even without `--nocapture`.
 
+Supervisor fixtures require `--features test-heavy-suite`. That explicit test
+feature alone enables `MV_TEST_SUITE_SERVICE_QUERY`, which substitutes a
+fixture-owned executable for the service-manager query. The fake reports its
+parent supervisor's PID. Ordinary builds contain no such override. Never ship
+or install a binary built with this feature. The worker-ancestry refusal
+remains active; run positive supervisor cases on a host outside any agent
+process. A negative Python 3 fixture double-forks, reparents to init, clears
+its lane environment and cwd, and adds a PTY or the old host marker; both
+cases must refuse service without using the fake query.
+
 The Nexus and CI run the tests from a private fixture root:
 
 ```sh
-MV_HEAVY_SUITE_FIXTURE_ROOT=$(mktemp -d ~/hs.XXXX) MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1 cargo test -p mv-cli --test heavy_suite
+MV_HEAVY_SUITE_FIXTURE_ROOT=$(mktemp -d ~/hs.XXXX) MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1 cargo test -p mv-cli --features test-heavy-suite --test heavy_suite
 ```
 
 - `MV_HEAVY_SUITE_FIXTURE_ROOT` must be an absolute, existing directory owned

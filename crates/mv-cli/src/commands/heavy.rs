@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -1090,9 +1091,11 @@ impl SuiteChild {
         Ok(guard)
     }
 
+    /// `cancel` reports the lane broker's forwarded INT/TERM once.
     fn wait_forwarding(
         &mut self,
         signals: &SignalFlags,
+        cancel: &mut dyn FnMut() -> Option<Signal>,
         runtime_bound: Option<(Instant, Duration)>,
     ) -> Result<ExitStatus, Failure> {
         loop {
@@ -1100,7 +1103,7 @@ impl SuiteChild {
                 self.complete = true;
                 return Ok(status);
             }
-            while let Some(signal) = signals.take() {
+            while let Some(signal) = signals.take().or_else(&mut *cancel) {
                 if let Some(pid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
                     let _ = rustix::process::kill_process_group(pid, signal);
                 }
@@ -1137,9 +1140,77 @@ impl Drop for SuiteChild {
 
 const SUITE_OUTPUT_LIMIT: usize = 1024 * 1024;
 
+const SUITE_MESSAGE_LIMIT: usize = 4096;
+const SUITE_LINE_LIMIT: usize = 16384;
+
+/// The same boundary applies to stream lines, queue notices and exit messages.
+#[derive(Clone, Default)]
+struct SuiteRedaction {
+    replacements: Vec<(String, &'static str)>,
+}
+
+impl SuiteRedaction {
+    fn add(&mut self, value: impl Into<String>, replacement: &'static str) {
+        let value = value.into();
+        if !value.is_empty() {
+            self.replacements.push((value, replacement));
+            self.replacements
+                .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        }
+    }
+
+    fn text(&self, text: &str, limit: usize) -> String {
+        let clean = |text: &str| {
+            text.chars()
+                .filter(|c| !c.is_control() && !unicode_format(*c))
+                .collect::<String>()
+        };
+        let mut text = clean(text);
+        loop {
+            text = mv_core::redact::redact_text(&text);
+            for (value, replacement) in &self.replacements {
+                let value = clean(value);
+                if !value.is_empty() {
+                    text = text.replace(&value, replacement);
+                }
+            }
+            if text.len() <= limit {
+                return text;
+            }
+            // Drop the whole word that crosses the boundary, including an
+            // unrecognized credential. Re-check after cutting: a new end of
+            // string can itself make a credential pattern match.
+            let end = text
+                .char_indices()
+                .take_while(|(index, _)| *index <= limit)
+                .filter(|(_, c)| c.is_whitespace())
+                .map(|(index, _)| index)
+                .last()
+                .unwrap_or(0);
+            text.truncate(end);
+        }
+    }
+
+    fn result(&self, outcome: Result<(), Failure>, truncated: bool) -> SuiteResult {
+        match outcome {
+            Ok(()) => SuiteResult {
+                code: 0,
+                message: None,
+                truncated,
+            },
+            Err(failure) => SuiteResult {
+                code: failure.code(),
+                message: Some(self.text(&failure.to_string(), SUITE_MESSAGE_LIMIT))
+                    .filter(|text| !text.is_empty()),
+                truncated,
+            },
+        }
+    }
+}
+
 /// Drain after truncation so output cannot wedge the slot holder. Return one
 /// flag to the broker, which prints a single notice after both readers finish.
-fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: &Path) -> bool {
+fn suite_output(mut input: impl Read, mut output: impl Write, redaction: &SuiteRedaction) -> bool {
     let mut remaining = SUITE_OUTPUT_LIMIT;
     let mut truncated = false;
     let mut buffer = [0; 4096];
@@ -1150,19 +1221,17 @@ fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: 
             truncated = true;
             return;
         }
-        let text = String::from_utf8_lossy(line);
-        let text: String = text
-            .chars()
-            .filter(|c| (!c.is_control() || *c == '\t') && !unicode_format(*c))
-            .collect();
-        let mut text = mv_core::redact::redact_text(&text)
-            .replace(host, "[host]")
-            .replace(home.to_string_lossy().as_ref(), "[home]");
+        let mut text = redaction.text(&String::from_utf8_lossy(line), SUITE_LINE_LIMIT);
         if newline {
             text.push('\n');
         }
-        let count = text.len().min(remaining);
-        let _ = output.write_all(&text.as_bytes()[..count]);
+        let bounded = if text.len() > remaining {
+            redaction.text(&text, remaining)
+        } else {
+            text.clone()
+        };
+        let count = bounded.len();
+        let _ = output.write_all(bounded.as_bytes());
         let _ = output.flush();
         truncated |= count < text.len();
         remaining -= count;
@@ -1177,7 +1246,7 @@ fn suite_output(mut input: impl Read, mut output: impl Write, host: &str, home: 
                 emit(&line, true, oversized);
                 line.clear();
                 oversized = false;
-            } else if line.len() < 16384 {
+            } else if line.len() < SUITE_LINE_LIMIT {
                 line.push(byte);
             } else {
                 oversized = true;
@@ -1252,37 +1321,43 @@ fn caller_process(pid: u32) -> Option<CallerProcess> {
     })
 }
 
+/// One `lsof -FpRuc` process record: `p`, `R` (parent), `c` and `u` fields
+/// in lsof's fixed order, then the `fcwd` file set selected by `-d cwd`.
 #[cfg(any(target_os = "macos", test))]
-fn parse_caller_ps(pid: u32, text: &str) -> Option<CallerProcess> {
-    let line = text.strip_suffix('\n')?;
-    if line.chars().any(char::is_control) {
+fn parse_caller_lsof_process(pid: u32, text: &str) -> Option<CallerProcess> {
+    let lines: Vec<_> = text.split_terminator('\n').collect();
+    let [process, parent, comm, uid, "fcwd"] = lines.as_slice() else {
+        return None;
+    };
+    if !text.ends_with('\n') || *process != format!("p{pid}") {
         return None;
     }
-    let (parent, rest) = line.trim_start().split_once(char::is_whitespace)?;
-    let (uid, comm) = rest.trim_start().split_once(char::is_whitespace)?;
-    let comm = comm.trim_start();
-    if comm.is_empty() {
+    let comm = comm.strip_prefix('c')?;
+    if comm.is_empty() || comm.chars().any(char::is_control) {
         return None;
     }
     Some(CallerProcess {
         pid,
-        parent: decimal(parent)?,
-        uid: decimal(uid)?,
+        parent: decimal(parent.strip_prefix('R')?)?,
+        uid: decimal(uid.strip_prefix('u')?)?,
         comm: PathBuf::from(comm),
     })
 }
 
+/// The Codex seatbelt denies `/bin/ps` (exit 126) but allows `lsof`, so the
+/// ancestor walk uses the same fixed helper as `caller_cwd`. An in-process
+/// `proc_pidinfo` read would need `unsafe`, which the workspace forbids.
 #[cfg(target_os = "macos")]
 fn caller_process(pid: u32) -> Option<CallerProcess> {
-    let output = Command::new("/bin/ps")
+    let output = Command::new("/usr/sbin/lsof")
         .env_clear()
-        .args(["-o", "ppid=,uid=,comm=", "-p", &pid.to_string()])
+        .args(["-w", "-a", "-p", &pid.to_string(), "-d", "cwd", "-FpRuc"])
         .output()
         .ok()?;
     if !output.status.success() || !output.stderr.is_empty() {
         return None;
     }
-    parse_caller_ps(pid, std::str::from_utf8(&output.stdout).ok()?)
+    parse_caller_lsof_process(pid, std::str::from_utf8(&output.stdout).ok()?)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1333,6 +1408,179 @@ fn caller_cwd(pid: u32) -> Option<PathBuf> {
         let _ = pid;
         None
     }
+}
+
+/// Reach init without a worker ancestor, missing observation, cycle or changed
+/// link. No caller-controlled environment or cwd participates in this decision.
+fn supervisor_caller_allowed(mut read: impl FnMut(u32) -> Option<CallerProcess>, own: u32) -> bool {
+    let mut pid = own;
+    let mut chain = Vec::new();
+    for _ in 0..CALLER_DEPTH {
+        if pid == 1 {
+            return chain
+                .iter()
+                .all(|info: &CallerProcess| read(info.pid).as_ref() == Some(info));
+        }
+        if pid == 0 || chain.iter().any(|info: &CallerProcess| info.pid == pid) {
+            return false;
+        }
+        let Some(info) = read(pid).filter(|info| info.pid == pid) else {
+            return false;
+        };
+        if info.comm.file_name().is_some_and(|name| {
+            ["codex", "claude", "gemini", "grok"]
+                .iter()
+                .any(|worker| name == *worker)
+        }) {
+            return false;
+        }
+        pid = info.parent;
+        chain.push(info);
+    }
+    false
+}
+
+const SUITE_SERVICE_LABEL: &str = "com.multiverse.heavy-suite-serve";
+const SUITE_SERVICE_UNIT: &str = "multiverse-heavy-suite.service";
+const SERVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Read only a running job's single decimal main PID. Duplicate or surprising
+/// fields fail closed, including launchctl's non-running job descriptions.
+fn service_main_pid(text: &str, launchd: bool) -> Option<u32> {
+    let pid = if launchd {
+        let mut pids = text
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("pid = "));
+        let pid = decimal(pids.next()?)?;
+        if pids.next().is_some()
+            || text
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("state = "))
+                .collect::<Vec<_>>()
+                != ["state = running"]
+        {
+            return None;
+        }
+        pid
+    } else {
+        decimal(text.strip_suffix('\n')?)?
+    };
+    (pid != 0).then_some(pid)
+}
+
+/// The command path and job name are fixed in production. Do not inherit a
+/// caller's bus address, search path, service-manager options or loader env.
+fn service_query_command() -> Option<(Command, bool)> {
+    let uid = rustix::process::getuid().as_raw();
+    let (mut command, launchd) = if cfg!(target_os = "macos") {
+        let mut command = Command::new("/bin/launchctl");
+        command
+            .arg("print")
+            .arg(format!("gui/{uid}/{SUITE_SERVICE_LABEL}"));
+        (command, true)
+    } else if cfg!(target_os = "linux") {
+        let mut command = Command::new("/usr/bin/systemctl");
+        command.args([
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            SUITE_SERVICE_UNIT,
+        ]);
+        (command, false)
+    } else {
+        return None;
+    };
+    command.env_clear().env("LC_ALL", "C");
+    if !launchd {
+        command.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/run/user/{uid}/bus"),
+        );
+    }
+    // Fixture-only injection is absent from ordinary builds. Even test builds
+    // keep the worker walk and own-PID comparison.
+    #[cfg(feature = "test-heavy-suite")]
+    if let Some(path) = std::env::var_os("MV_TEST_SUITE_SERVICE_QUERY") {
+        let mut fake = Command::new(path);
+        fake.env_clear();
+        command = fake;
+    }
+    Some((command, launchd))
+}
+
+/// Poll both the child and its bounded, nonblocking output. A stuck query or
+/// inherited pipe cannot stall identity validation. Kill timed-out queries and
+/// their helpers before reaping the leader.
+fn query_service_pid(
+    mut command: Command,
+    launchd: bool,
+    timeout: Duration,
+) -> std::io::Result<Option<u32>> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = command.spawn()?;
+    let mut reaped = false;
+    let result = (|| {
+        let mut stdout = child.stdout.take().expect("piped service query stdout");
+        fcntl_setfl(&stdout, fcntl_getfl(&stdout)? | OFlags::NONBLOCK)?;
+        let started = Instant::now();
+        let mut output = Vec::new();
+        loop {
+            let mut buffer = [0; 4096];
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait()? {
+                        reaped = true;
+                        return Ok(status
+                            .success()
+                            .then(|| {
+                                std::str::from_utf8(&output)
+                                    .ok()
+                                    .and_then(|text| service_main_pid(text, launchd))
+                            })
+                            .flatten());
+                    }
+                }
+                Ok(n) => output.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+            if output.len() > 64 * 1024 {
+                return Err(std::io::Error::other("service query output too large"));
+            }
+            if started.elapsed() >= timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "service query timed out",
+                ));
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+    })();
+    if !reaped {
+        if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
+}
+
+fn supervisor_identity_allowed(
+    own: u32,
+    query: impl FnOnce() -> std::io::Result<Option<u32>>,
+) -> bool {
+    matches!(query(), Ok(Some(pid)) if pid == own && pid != 0)
 }
 
 #[derive(Clone)]
@@ -1429,6 +1677,40 @@ fn caller_lane(
     None
 }
 
+/// Shared by the lane broker (an early refusal) and `suite-serve` (the
+/// authority): the project's registered script and the remote host.
+fn suite_registration<'a>(
+    config: &'a Config,
+    project: &str,
+) -> Result<(&'a Path, &'a str), Failure> {
+    let relative = config.heavy.suites.get(project).ok_or_else(|| {
+        Failure::Config(format!(
+            "heavy: no suite is registered for project {project:?}; no command was run"
+        ))
+    })?;
+    let host = config
+        .heavy
+        .build_host
+        .as_deref()
+        .filter(|_| config.heavy.remote_slots > 0)
+        .ok_or_else(|| {
+            Failure::Config(
+                "heavy: suite requires [heavy] build_host and remote_slots > 0; no command was run"
+                    .into(),
+            )
+        })?;
+    Ok((relative, host))
+}
+
+fn suite_state_dir(config: &Config) -> Result<&Path, Failure> {
+    config.heavy.suite_state_dir.as_deref().ok_or_else(|| {
+        Failure::Config("heavy: suite requires [heavy] suite_state_dir; no command was run".into())
+    })
+}
+
+/// The lane broker runs inside the Codex sandbox, which confines its queue,
+/// HOME and network access. It only files a request in its own lane; the
+/// outside `heavy suite-serve` re-validates it and runs the suite.
 fn run_suite(config_path: &Path) -> Result<(), Failure> {
     // Raw argv has already been checked. Scrub *before* parsing, whose default
     // project paths may otherwise consult HOME/config/state environment.
@@ -1448,20 +1730,15 @@ fn run_suite(config_path: &Path) -> Result<(), Failure> {
         )
     })?;
     let caller = calling_codex().ok_or_else(caller_refusal)?;
-    let home = operator_home()?;
-    // `ssh -G` is resolved on PATH. Save the caller's PATH so a probe can find
-    // the same `ssh` `heavy run` would, then scrub as before.
-    let caller_path = std::env::var_os("PATH");
+    // No HOME: the account database is unreachable inside the sandbox, and
+    // the lane's HOME must not select config or state.
     for (key, _) in std::env::vars_os() {
         std::env::remove_var(key);
     }
-    std::env::set_var("HOME", &home);
     std::env::set_var("PATH", "/usr/bin:/bin");
     let config =
         mv_config::load::load_config(config_path).map_err(|e| Failure::Config(e.to_string()))?;
-    let state = config.heavy.suite_state_dir.as_deref().ok_or_else(|| {
-        Failure::Config("heavy: suite requires [heavy] suite_state_dir; no command was run".into())
-    })?;
+    suite_state_dir(&config)?;
     mv_engine::codex_execpolicy::validate_broker_locations(&executable, config_path, &config)
         .map_err(|_| {
             Failure::Config(
@@ -1483,165 +1760,826 @@ fn run_suite(config_path: &Path) -> Result<(), Failure> {
         })
         .collect();
     let roots: Vec<_> = projects.iter().map(|(_, root)| root.clone()).collect();
-    let (index, task, lane) = caller_lane(&caller, &cwd, &roots).ok_or_else(caller_refusal)?;
-    let (project, root) = &projects[index];
-    let project = project.as_str();
-    let relative = config.heavy.suites.get(project).ok_or_else(|| {
-        Failure::Config(format!(
-            "heavy: no suite is registered for project {project:?}; no command was run"
-        ))
-    })?;
-    let host = config
-        .heavy
-        .build_host
-        .as_deref()
-        .filter(|_| config.heavy.remote_slots > 0)
-        .ok_or_else(|| {
-            Failure::Config(
-                "heavy: suite requires [heavy] build_host and remote_slots > 0; no command was run"
-                    .into(),
-            )
-        })?;
-    let unsafe_suite = || {
-        Failure::Config(format!(
-        "heavy: registered suite for project {project:?} is not a safe regular file beneath {}; no command was run", root.display()))
-    };
-    let script = open_suite(root, relative).map_err(|_| unsafe_suite())?;
-    let (interpreter, option) = suite_interpreter(&script).map_err(|_| unsafe_suite())?;
-    if config.heavy.remote_probe {
-        if let Some(path) = caller_path {
-            std::env::set_var("PATH", path);
-        }
-        let probed = refuse_unreachable_build_host(host);
-        std::env::set_var("PATH", "/usr/bin:/bin");
-        probed?;
-    }
-    let limit = config.heavy.default_wait;
-    let meta = TicketMeta {
-        project: Some(project.to_owned()),
-        role: role_from_task_id(&task),
-        task_id: Some(task.clone()),
-        label: "registered remote suite".into(),
-        deadline: Some(mv_core::time::format_seconds_utc(
-            time::OffsetDateTime::now_utc() + time::Duration::seconds(limit.as_secs() as i64),
-        )),
-    };
+    let (index, _task, lane) = caller_lane(&caller, &cwd, &roots).ok_or_else(caller_refusal)?;
+    suite_registration(&config, projects[index].0)?;
     let signals = SignalFlags::install().map_err(operation)?;
-    let started = Instant::now();
-    let mut ticket = heavy_store::enqueue_capped(
-        state,
-        "remote",
-        meta,
-        config.heavy.per_project_held,
-        config.heavy.per_project_waiting,
+    file_suite_request(
+        &lane,
+        config.heavy.default_wait,
+        suite_completion_wait(config.heavy.default_wait, config.heavy.remote_max_runtime),
+        &signals,
     )
-    .map_err(|e| store_operation(state, e))?;
-    let mut last_position = None;
-    let slot = loop {
-        if let Some(signal) = signals.take() {
-            return Err(Failure::Reported(signal_exit_code(signal)));
+}
+
+/// Exchange directory beneath the lane root. The fleet permission profile
+/// lets only this lane (and the operator) write there; sibling lanes are
+/// denied. Files: `broker.lock` (held by the waiting broker), `request`
+/// (its id; `suite-serve` holds an exclusive lock on it while serving),
+/// `<id>.out`/`<id>.err` (sanitized output, `.out` marks the claim),
+/// `<id>.cancel` (the broker's INT/TERM), and `<id>.exit` (the result).
+const SUITE_EXCHANGE: [&str; 2] = [".multiverse", "heavy-suite"];
+const SUITE_REQUEST: &str = "request";
+const SUITE_BROKER_LOCK: &str = "broker.lock";
+const SUITE_REQUEST_LIMIT: u64 = 128;
+
+fn suite_request_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{:x}{:08x}-{:x}",
+        now.as_secs(),
+        now.subsec_nanos(),
+        std::process::id()
+    )
+}
+
+fn valid_suite_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || byte == b'-')
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SuiteResult {
+    code: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+fn signal_name(signal: Signal) -> &'static str {
+    if signal == Signal::INT {
+        "INT"
+    } else {
+        "TERM"
+    }
+}
+
+/// Copy whatever the supervisor has appended since the last call.
+fn relay(file: &mut Option<File>, output: &mut dyn Write) {
+    if let Some(file) = file {
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = file.read(&mut buffer) {
+            let _ = output.write_all(&buffer[..n]);
         }
-        if let Some(slot) = ticket
-            .try_admit(config.heavy.remote_slots)
-            .map_err(|e| store_operation(state, e))?
-        {
-            break slot;
+        let _ = output.flush();
+    }
+}
+
+// Allow queue pickup, bounded execution, and probe/termination/publication time.
+// An explicitly unbounded suite still cannot park its lane broker forever.
+fn suite_completion_wait(queue: Duration, runtime: Option<Duration>) -> Duration {
+    queue
+        .saturating_add(runtime.unwrap_or(Duration::from_secs(24 * 60 * 60)))
+        .saturating_add(Duration::from_secs(60))
+}
+
+fn file_suite_request(
+    lane: &Path,
+    pickup: Duration,
+    completion: Duration,
+    signals: &SignalFlags,
+) -> Result<(), Failure> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = SUITE_EXCHANGE
+        .iter()
+        .fold(lane.to_path_buf(), |path, part| path.join(part));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(operation)?;
+    let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+    let broker_lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(nofollow)
+        .open(dir.join(SUITE_BROKER_LOCK))
+        .map_err(operation)?;
+    match flock(&broker_lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(Errno::AGAIN) => {
+            return Err(operation(
+                "a registered suite request is already active in this lane",
+            ));
         }
-        let snapshot = heavy_store::snapshot(state).map_err(|e| store_operation(state, e))?;
-        let (position, holder) = queue_position(&snapshot, "remote", ticket.request_id());
-        let holder: String = holder
-            .chars()
-            .filter(|c| !c.is_control() && !unicode_format(*c))
-            .take(256)
-            .collect();
-        let holder = holder.replace(host, "[host]");
-        if last_position != Some(position) {
-            eprintln!("heavy: waiting for remote slot (position {position}; holder {holder})");
-            last_position = Some(position);
+        Err(error) => return Err(operation(error)),
+    }
+    // Leftovers belong to an earlier broker that no longer holds the lock.
+    let clear = || {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_name() != SUITE_BROKER_LOCK {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
         }
-        let remaining = limit.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(operation(format!(
-                "timed out after {}s waiting for remote slot (position {position})",
-                limit.as_secs()
-            )));
-        }
-        std::thread::sleep(WAIT_STEP.min(remaining));
     };
-    if let Some(signal) = signals.take() {
-        return Err(Failure::Reported(signal_exit_code(signal)));
+    clear();
+    let id = suite_request_id();
+    let staged = dir.join(format!(".{id}.request"));
+    std::fs::write(&staged, format!("{id}\n")).map_err(operation)?;
+    std::fs::rename(&staged, dir.join(SUITE_REQUEST)).map_err(operation)?;
+    let request = File::open(dir.join(SUITE_REQUEST)).map_err(operation)?;
+    let named = |suffix: &str| dir.join(format!("{id}.{suffix}"));
+    let finish = |result: Result<(), Failure>| {
+        clear();
+        let _ = std::fs::remove_file(dir.join(SUITE_BROKER_LOCK));
+        let _ = std::fs::remove_dir(&dir);
+        result
+    };
+    eprintln!(
+        "heavy: suite request filed; waiting for the operator's `multiverse heavy suite-serve`"
+    );
+    let started = Instant::now();
+    let (mut out, mut err) = (None::<File>, None::<File>);
+    let mut cancelled = None;
+    let mut claimed = None;
+    loop {
+        let signal = signals.take();
+        if out.is_none() {
+            err = File::open(named("err")).ok();
+            out = File::open(named("out")).ok();
+            if out.is_none() && (signal.is_some() || started.elapsed() >= pickup) {
+                // Withdraw only while no supervisor holds the request.
+                if flock(&request, FlockOperation::NonBlockingLockExclusive).is_ok()
+                    && !named("out").exists()
+                {
+                    return finish(Err(match signal {
+                        Some(signal) => Failure::Reported(signal_exit_code(signal)),
+                        None => operation(format!(
+                            "timed out after {}s waiting for `multiverse heavy suite-serve` to take the request",
+                            pickup.as_secs()
+                        )),
+                    }));
+                }
+            }
+        }
+        if let Some(signal) = signal.filter(|_| cancelled.is_none()) {
+            cancelled = Some(signal);
+            let _ = std::fs::write(named("cancel"), signal_name(signal));
+        }
+        if out.is_none() {
+            std::thread::sleep(WAIT_STEP);
+            continue;
+        }
+        relay(&mut out, &mut std::io::stdout());
+        relay(&mut err, &mut std::io::stderr());
+        // A lane can plant an exit file while the suite is running. Only
+        // read it after the supervisor has published and released its lock.
+        let done = flock(&request, FlockOperation::NonBlockingLockShared).is_ok();
+        if !done {
+            let claimed = claimed.get_or_insert_with(Instant::now);
+            if claimed.elapsed() >= completion {
+                return finish(Err(operation(format!(
+                    "timed out after {}s waiting for the suite supervisor to finish a claimed request",
+                    completion.as_secs()
+                ))));
+            }
+            std::thread::sleep(WAIT_STEP);
+            continue;
+        }
+        relay(&mut out, &mut std::io::stdout());
+        relay(&mut err, &mut std::io::stderr());
+        let result = std::fs::read(named("exit"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SuiteResult>(&bytes).ok());
+        let Some(result) = result else {
+            return finish(Err(operation(
+                "the suite supervisor stopped before reporting a result",
+            )));
+        };
+        if let Some(message) = &result.message {
+            eprintln!("{message}");
+        }
+        if result.truncated {
+            eprintln!(
+                "heavy: suite output truncated (1 MiB per stream; oversized lines discarded)"
+            );
+        }
+        return finish(if result.code == 0 {
+            Ok(())
+        } else {
+            Err(Failure::Reported(result.code))
+        });
     }
-    let mut command = Command::new(interpreter);
-    if let Some(option) = option {
-        command.arg(option);
+}
+
+/// A request the supervisor locked, plus the output files it created.
+struct SuiteClaim {
+    dir: File,
+    request: File,
+    id: String,
+    out: File,
+    err: File,
+    result: File,
+}
+
+fn open_beneath(
+    dir: &File,
+    name: &str,
+    flags: rustix::fs::OFlags,
+    mode: rustix::fs::Mode,
+) -> std::io::Result<File> {
+    use rustix::fs::OFlags;
+    Ok(File::from(rustix::fs::openat(
+        dir,
+        name,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )?))
+}
+
+/// Lock and claim `<lane>/.multiverse/heavy-suite/request`. Every lane path
+/// component is opened without following symlinks, relative to the trusted
+/// main root. `None` means nothing servable: missing, already being served,
+/// withdrawn, malformed, or abandoned by its broker.
+fn claim_suite_request(root: &Path, task: &str) -> std::io::Result<Option<SuiteClaim>> {
+    use rustix::fs::{fstat, statat, AtFlags, Mode, OFlags};
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY;
+    let missing = |error: &std::io::Error| {
+        error.kind() == std::io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(Errno::LOOP.raw_os_error())
+            || error.raw_os_error() == Some(Errno::NOTDIR.raw_os_error())
+    };
+    let mut dir = File::from(rustix::fs::openat(
+        rustix::fs::CWD,
+        root,
+        directory | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    for part in [".multiverse", "worktrees", task]
+        .into_iter()
+        .chain(SUITE_EXCHANGE)
+    {
+        dir = match open_beneath(&dir, part, directory, Mode::empty()) {
+            Ok(next) => next,
+            Err(error) if missing(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
     }
-    command.arg(format!("/dev/fd/{}", script.as_raw_fd()));
-    command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &home)
+    let uid = rustix::process::getuid().as_raw();
+    if dir.metadata()?.uid() != uid {
+        return Ok(None);
+    }
+    let request = match open_beneath(
+        &dir,
+        SUITE_REQUEST,
+        OFlags::RDONLY | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = request.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.len() > SUITE_REQUEST_LIMIT {
+        return Ok(None);
+    }
+    match flock(&request, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(Errno::AGAIN) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    // The broker may have withdrawn and refiled between open and lock.
+    let held = fstat(&request)?;
+    match statat(&dir, SUITE_REQUEST, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(named) if named.st_dev == held.st_dev && named.st_ino == held.st_ino => {}
+        _ => return Ok(None),
+    }
+    let mut text = String::new();
+    (&request)
+        .take(SUITE_REQUEST_LIMIT)
+        .read_to_string(&mut text)?;
+    let Some(id) = text
+        .strip_suffix('\n')
+        .filter(|id| valid_suite_request_id(id))
+    else {
+        return Ok(None);
+    };
+    // A request without a waiting broker has nobody to report to.
+    let broker = match open_beneath(
+        &dir,
+        SUITE_BROKER_LOCK,
+        OFlags::RDONLY | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !broker.metadata()?.is_file()
+        || flock(&broker, FlockOperation::NonBlockingLockShared).is_ok()
+    {
+        return Ok(None);
+    }
+    drop(broker);
+    let create = |suffix: &str| {
+        open_beneath(
+            &dir,
+            &format!("{id}.{suffix}"),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::from_raw_mode(0o600),
+        )
+    };
+    // Reserve and retain the staging inode before exposing the claim. A lane
+    // precreating either result name cannot spend a remote slot.
+    if !matches!(
+        statat(&dir, format!("{id}.exit"), AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    ) {
+        return Ok(None);
+    }
+    let Ok(result) = open_beneath(
+        &dir,
+        &format!(".{id}.exit"),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    ) else {
+        return Ok(None);
+    };
+    // `.out` is the claim the broker waits for, so create it last.
+    let Ok(err) = create("err") else {
+        return Ok(None);
+    };
+    let Ok(out) = create("out") else {
+        return Ok(None);
+    };
+    Ok(Some(SuiteClaim {
+        id: id.to_owned(),
+        dir,
+        request,
+        out,
+        err,
+        result,
+    }))
+}
+
+impl SuiteClaim {
+    /// One-shot: the broker's INT/TERM, at most once per serve.
+    fn cancel(&self) -> Option<Signal> {
+        use rustix::fs::{Mode, OFlags};
+        let file = open_beneath(
+            &self.dir,
+            &format!("{}.cancel", self.id),
+            OFlags::RDONLY | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut text = String::new();
+        let _ = file.take(8).read_to_string(&mut text);
+        Some(if text == "INT" {
+            Signal::INT
+        } else {
+            Signal::TERM
+        })
+    }
+
+    /// Publish atomically within the claimed directory descriptor, then
+    /// release the request lock the broker watches.
+    fn publish(mut self, result: &SuiteResult) -> std::io::Result<()> {
+        use rustix::fs::{fstat, renameat, statat, AtFlags};
+        let staged = format!(".{}.exit", self.id);
+        let final_name = format!("{}.exit", self.id);
+        let publication = (|| {
+            self.result.write_all(&serde_json::to_vec(result)?)?;
+            self.result.flush()?;
+            let held = fstat(&self.result)?;
+            let matches = |name: &str| -> std::io::Result<()> {
+                let named = statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                if named.st_dev != held.st_dev || named.st_ino != held.st_ino {
+                    return Err(std::io::Error::other("suite result inode was replaced"));
+                }
+                Ok(())
+            };
+            matches(&staged)?;
+            // Replace a hostile final directory entry without following it.
+            // Renaming needs no additional hard link on the exchange filesystem.
+            renameat(&self.dir, &staged, &self.dir, &final_name)?;
+            matches(&final_name)?;
+            Ok(())
+        })();
+        if publication.is_err() {
+            // Unlink the entry itself, never a symlink target, before unlocking.
+            // If cleanup is unavailable retain the lock until process exit.
+            // In particular, never drop it onto an attacker-planted success.
+            if let Err(error) = rustix::fs::unlinkat(&self.dir, &final_name, AtFlags::empty()) {
+                if error != Errno::NOENT {
+                    std::mem::forget(self.request);
+                    return publication;
+                }
+            }
+        }
+        drop(self.request);
+        publication
+    }
+}
+
+/// The lane must be a registered worktree of the trusted main checkout on its
+/// own `multiverse/<task>` branch, read through the main repository.
+fn registered_lane(root: &Path, lane: &Path, task: &str) -> bool {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "list", "--porcelain", "-z"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("MULTIVERSE_HEAVY_HOST", host)
-        .env("MULTIVERSE_HEAVY_MAIN_ROOT", root)
-        .env("MULTIVERSE_HEAVY_LANE_ROOT", &lane)
-        .env("MULTIVERSE_TASK_ID", &task)
-        .env("MULTIVERSE_HEAVY_JOB_ID", ticket.request_id())
-        .current_dir(root)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    // Production CLI is single-threaded until after this spawn. Restore both
-    // descriptors before starting the output readers; no unsafe pre_exec.
-    let fd = slot.inheritable_fd().map_err(operation)?;
-    let flags = fcntl_getfd(&script).map_err(operation)?;
-    fcntl_setfd(&script, flags.difference(FdFlags::CLOEXEC)).map_err(operation)?;
-    let child = command.spawn();
-    let restored_script = fcntl_setfd(&script, flags);
-    let restored_slot = fcntl_setfd(fd, FdFlags::CLOEXEC);
-    let mut child = SuiteChild::restored(
-        child.map_err(|_| operation("could not start registered suite"))?,
-        restored_script.and(restored_slot),
-    )
-    .map_err(operation)?;
-    let stdout = child.child.stdout.take().expect("piped suite stdout");
-    let stderr = child.child.stderr.take().expect("piped suite stderr");
-    let host_owned = host.to_owned();
-    let out_home = home.clone();
-    let out_host = host_owned.clone();
-    let out =
-        std::thread::spawn(move || suite_output(stdout, std::io::stdout(), &out_host, &out_home));
-    let err =
-        std::thread::spawn(move || suite_output(stderr, std::io::stderr(), &host_owned, &home));
-    let spawned = Instant::now();
-    let status = match child.wait_forwarding(
-        &signals,
-        config
-            .heavy
-            .remote_max_runtime
-            .map(|bound| (spawned, bound)),
-    ) {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = out.join();
-            let _ = err.join();
-            return Err(error);
-        }
+        .stderr(Stdio::null())
+        .output();
+    let Some(output) = output.ok().filter(|output| output.status.success()) else {
+        return false;
     };
-    let out_truncated = out.join().unwrap_or(false);
-    let err_truncated = err.join().unwrap_or(false);
-    if out_truncated || err_truncated {
-        eprintln!("heavy: suite output truncated (1 MiB per stream; oversized lines discarded)");
+    let branch = format!("branch refs/heads/multiverse/{task}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut current = None;
+    for field in text.split('\0') {
+        if let Some(path) = field.strip_prefix("worktree ") {
+            current = Path::new(path).canonicalize().ok();
+        } else if field == branch && current.as_deref() == Some(lane) {
+            return true;
+        }
     }
-    let code = status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Failure::Reported(code as u8))
+    false
+}
+
+/// Supervisor side, outside the sandbox: serve one pending request from a
+/// registered project's lane, then exit. Not a daemon and no extra rights:
+/// it is the operator's own `heavy run --pool remote` queue and slot path.
+fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
+    if !supervisor_caller_allowed(caller_process, std::process::id())
+        || std::env::var_os("MULTIVERSE_TASK_ID").is_some()
+        || std::env::current_dir()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .as_deref()
+            .and_then(task_id_from_cwd)
+            .is_some()
+    {
+        return Err(operation("suite-serve cannot run from a dispatched lane"));
     }
+    if !supervisor_identity_allowed(std::process::id(), || {
+        let Some((command, launchd)) = service_query_command() else {
+            return Ok(None);
+        };
+        query_service_pid(command, launchd, SERVICE_QUERY_TIMEOUT)
+    }) {
+        return Err(operation(
+            "suite-serve requires the fixed host service job's main PID",
+        ));
+    }
+    let only = args.get_one::<String>("task");
+    if only.is_some_and(|task| !mv_core::id::is_valid_identifier(task)) {
+        eprintln!("heavy: --task must be a valid task identifier");
+        return Err(Failure::Reported(2));
+    }
+    let config = super::load_config(args)?;
+    let state = suite_state_dir(&config)?;
+    let signals = SignalFlags::install().map_err(operation)?;
+    let home = operator_home()?;
+    let mut candidates = Vec::new();
+    for project in config.heavy.suites.keys() {
+        let Some(root) = config
+            .projects
+            .get(project)
+            .and_then(|project| project.path.value())
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .and_then(|path| path.canonicalize().ok())
+        else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(root.join(".multiverse/worktrees")) else {
+            continue;
+        };
+        for task in entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|task| mv_core::id::is_valid_identifier(task))
+            .filter(|task| only.is_none_or(|only| only == task))
+        {
+            candidates.push((project.clone(), task, root.clone()));
+        }
+    }
+    let mut cursor = SuiteCursor::open(state).map_err(operation)?;
+    cursor.rotate(&mut candidates);
+    for (project, task, root) in candidates {
+        let mut claim = match claim_suite_request(&root, &task) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => continue,
+            Err(_) => {
+                eprintln!("heavy: skipped unavailable lane exchange");
+                continue;
+            }
+        };
+        // Persist progress before validation/execution/publication can fail.
+        cursor.advance(&project, &task).map_err(operation)?;
+        drop(cursor);
+        let lane = root.join(".multiverse/worktrees").join(&task);
+        let mut redaction = SuiteRedaction::default();
+        redaction.add(state.to_string_lossy(), "[state]");
+        redaction.add(home.to_string_lossy(), "[home]");
+        redaction.add(root.to_string_lossy(), "[project]");
+        redaction.add(config.source_path.to_string_lossy(), "[config]");
+        if let Some(host) = config.heavy.build_host.as_deref() {
+            redaction.add(host, "[host]");
+        }
+        let (outcome, truncated) = serve_suite(
+            &config,
+            state,
+            &project,
+            &root,
+            &lane,
+            &task,
+            &mut claim,
+            &signals,
+            &home,
+            &mut redaction,
+        );
+        let result = redaction.result(outcome, truncated);
+        if claim.publish(&result).is_err() {
+            eprintln!("heavy: skipped lane with unavailable result publication");
+            cursor = SuiteCursor::open(state).map_err(operation)?;
+            continue;
+        }
+        println!(
+            "heavy: served registered suite for project {project} lane {task}: exit {}",
+            result.code
+        );
+        return Ok(());
+    }
+    println!("heavy: no pending registered suite request");
+    Ok(())
+}
+
+/// Trusted fleet state, locked only through selection and cursor advancement.
+/// Keep the same inode so concurrent one-shot supervisors share one lock.
+struct SuiteCursor {
+    file: File,
+    last: Option<(String, String)>,
+}
+
+impl SuiteCursor {
+    fn open(state: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(state)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(state.join("heavy-suite-cursor"))?;
+        flock(&file, FlockOperation::LockExclusive)?;
+        let mut text = Vec::new();
+        (&mut file).take(4096).read_to_end(&mut text)?;
+        let last = if text.is_empty() {
+            None
+        } else {
+            match serde_json::from_slice(&text) {
+                Ok(last) => Some(last),
+                Err(_) => {
+                    eprintln!("heavy: invalid suite cursor; starting with an empty cursor");
+                    None
+                }
+            }
+        };
+        Ok(Self { file, last })
+    }
+
+    fn rotate(&self, candidates: &mut [(String, String, PathBuf)]) {
+        candidates.sort();
+        if let Some(last) = self.last.as_ref() {
+            let split = candidates
+                .partition_point(|(project, task, _)| (project, task) <= (&last.0, &last.1));
+            candidates.rotate_left(split);
+        }
+    }
+
+    fn advance(&mut self, project: &str, task: &str) -> std::io::Result<()> {
+        self.file.rewind()?;
+        self.file.set_len(0)?;
+        self.file
+            .write_all(&serde_json::to_vec(&(project, task))?)?;
+        self.file.sync_data()
+    }
+}
+
+/// Resolve once for both the bounded probe and redaction, so the IPs used
+/// by the probe cannot differ from a second DNS lookup for the output filter.
+fn suite_probe_connect(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    redaction: &mut SuiteRedaction,
+) -> Result<(), String> {
+    let host = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("heavy-suite-probe".into())
+        .spawn(move || {
+            let addresses = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addresses| addresses.collect::<Vec<_>>());
+            let (addresses, result) = match addresses {
+                Ok(addresses) => {
+                    let result = addresses
+                        .first()
+                        .ok_or_else(|| "no addresses".to_owned())
+                        .and_then(|address| {
+                            TcpStream::connect_timeout(address, timeout)
+                                .map(|_| ())
+                                .map_err(|error| error.to_string())
+                        });
+                    (addresses, result)
+                }
+                Err(error) => (Vec::new(), Err(error.to_string())),
+            };
+            let _ = tx.send((addresses, result));
+        })
+        .map_err(|error| error.to_string())?;
+    let (addresses, result) = rx
+        .recv_timeout(timeout)
+        .map_err(|_| "timed out".to_owned())?;
+    for address in addresses {
+        redaction.add(address.ip().to_string(), "[host]");
+    }
+    result
+}
+
+/// Re-validate and run one claimed request through the remote FIFO pool.
+/// Every value comes from trusted config; the request supplies none.
+#[allow(clippy::too_many_arguments)]
+fn serve_suite(
+    config: &Config,
+    state: &Path,
+    project: &str,
+    root: &Path,
+    lane: &Path,
+    task: &str,
+    claim: &mut SuiteClaim,
+    signals: &SignalFlags,
+    home: &Path,
+    redaction: &mut SuiteRedaction,
+) -> (Result<(), Failure>, bool) {
+    let mut truncated = false;
+    let outcome = (|| {
+        if !registered_lane(root, lane, task) {
+            return Err(Failure::Config(format!(
+                "heavy: lane {task} is not a registered worktree on multiverse/{task}; no command was run"
+            )));
+        }
+        let (relative, host) = suite_registration(config, project)?;
+        let unsafe_suite = || {
+            Failure::Config(format!(
+                "heavy: registered suite for project {project:?} is not a safe regular file beneath {}; no command was run",
+                root.display()
+            ))
+        };
+        let script = open_suite(root, relative).map_err(|_| unsafe_suite())?;
+        let (interpreter, option) = suite_interpreter(&script).map_err(|_| unsafe_suite())?;
+        if config.heavy.remote_probe {
+            let resolved = heavy_store::probe_build_host(
+                host,
+                heavy_store::REMOTE_PROBE_TIMEOUT,
+                resolve_ssh_g,
+                |host, port, timeout| suite_probe_connect(host, port, timeout, redaction),
+            )
+            .map_err(|_| operation("registered build host unreachable; no command was run"))?;
+            redaction.add(resolved.hostname, "[host]");
+        }
+        let limit = config.heavy.default_wait;
+        let meta = TicketMeta {
+            project: Some(project.to_owned()),
+            role: role_from_task_id(task),
+            task_id: Some(task.to_owned()),
+            label: "registered remote suite".into(),
+            deadline: Some(mv_core::time::format_seconds_utc(
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(limit.as_secs() as i64),
+            )),
+        };
+        let started = Instant::now();
+        let mut ticket = heavy_store::enqueue_capped(
+            state,
+            "remote",
+            meta,
+            config.heavy.per_project_held,
+            config.heavy.per_project_waiting,
+        )
+        .map_err(|e| store_operation(state, e))?;
+        let mut last_position = None;
+        let slot = loop {
+            if let Some(signal) = signals.take().or_else(|| claim.cancel()) {
+                return Err(Failure::Reported(signal_exit_code(signal)));
+            }
+            if let Some(slot) = ticket
+                .try_admit(config.heavy.remote_slots)
+                .map_err(|e| store_operation(state, e))?
+            {
+                break slot;
+            }
+            let snapshot = heavy_store::snapshot(state).map_err(|e| store_operation(state, e))?;
+            let (position, holder) = queue_position(&snapshot, "remote", ticket.request_id());
+            if last_position != Some(position) {
+                let notice = redaction.text(
+                    &format!(
+                        "heavy: waiting for remote slot (position {position}; holder {holder})"
+                    ),
+                    SUITE_MESSAGE_LIMIT,
+                );
+                let _ = writeln!(claim.err, "{notice}");
+                last_position = Some(position);
+            }
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(operation(format!(
+                    "timed out after {}s waiting for remote slot (position {position})",
+                    limit.as_secs()
+                )));
+            }
+            std::thread::sleep(WAIT_STEP.min(remaining));
+        };
+        if let Some(signal) = signals.take().or_else(|| claim.cancel()) {
+            return Err(Failure::Reported(signal_exit_code(signal)));
+        }
+        let mut command = Command::new(interpreter);
+        if let Some(option) = option {
+            command.arg(option);
+        }
+        command.arg(format!("/dev/fd/{}", script.as_raw_fd()));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("MULTIVERSE_HEAVY_HOST", host)
+            .env("MULTIVERSE_HEAVY_MAIN_ROOT", root)
+            .env("MULTIVERSE_HEAVY_LANE_ROOT", lane)
+            .env("MULTIVERSE_TASK_ID", task)
+            .env("MULTIVERSE_HEAVY_JOB_ID", ticket.request_id())
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        // This CLI is single-threaded until after this spawn. Restore both
+        // descriptors before starting the output readers; no unsafe pre_exec.
+        let fd = slot.inheritable_fd().map_err(operation)?;
+        let flags = fcntl_getfd(&script).map_err(operation)?;
+        fcntl_setfd(&script, flags.difference(FdFlags::CLOEXEC)).map_err(operation)?;
+        let child = command.spawn();
+        let restored_script = fcntl_setfd(&script, flags);
+        let restored_slot = fcntl_setfd(fd, FdFlags::CLOEXEC);
+        let mut child = SuiteChild::restored(
+            child.map_err(|_| operation("could not start registered suite"))?,
+            restored_script.and(restored_slot),
+        )
+        .map_err(operation)?;
+        let stdout = child.child.stdout.take().expect("piped suite stdout");
+        let stderr = child.child.stderr.take().expect("piped suite stderr");
+        let out_file = claim.out.try_clone().map_err(operation)?;
+        let err_file = claim.err.try_clone().map_err(operation)?;
+        let out_redaction = redaction.clone();
+        let err_redaction = redaction.clone();
+        let out = std::thread::spawn(move || suite_output(stdout, out_file, &out_redaction));
+        let err = std::thread::spawn(move || suite_output(stderr, err_file, &err_redaction));
+        let spawned = Instant::now();
+        let mut cancelled = false;
+        let mut cancel = || {
+            if cancelled {
+                return None;
+            }
+            let signal = claim.cancel();
+            cancelled = signal.is_some();
+            signal
+        };
+        let status = child.wait_forwarding(
+            signals,
+            &mut cancel,
+            config
+                .heavy
+                .remote_max_runtime
+                .map(|bound| (spawned, bound)),
+        );
+        truncated = out.join().unwrap_or(false) | err.join().unwrap_or(false);
+        let status = status?;
+        let code = status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(Failure::Reported(code as u8))
+        }
+    })();
+    (outcome, truncated)
 }
 
 fn suite_rule(args: &ArgMatches) -> Result<(), Failure> {
@@ -1658,7 +2596,9 @@ fn suite_rule(args: &ArgMatches) -> Result<(), Failure> {
     let config = super::load_config(args)?;
     let state = super::doctor::state_dir_from_config(&config.source_path);
     if config.heavy.suite_state_dir.as_deref() != Some(state.as_path()) {
-        return Err(operation("suite-rule requires [heavy] suite_state_dir to equal the state directory ordinary commands currently resolve"));
+        return Err(operation(
+            "suite-rule requires [heavy] suite_state_dir to equal the state directory ordinary commands currently resolve",
+        ));
     }
     let codex_home = args
         .get_one::<String>("codex-home")
@@ -1690,6 +2630,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
     if name == "suite-rule" {
         return suite_rule(args);
+    }
+    if name == "suite-serve" {
+        return suite_serve(args);
     }
     let config = super::load_config(args)?;
     let state = super::doctor::state_dir_from_config(&config.source_path);
@@ -1869,30 +2812,31 @@ mod tests {
 
     #[test]
     fn process_helpers_refuse_surprising_records() {
-        use super::{parse_caller_lsof, parse_caller_ps};
-        assert_eq!(
-            parse_caller_ps(20, " 1 1000 codex\n").unwrap().comm,
-            Path::new("codex")
-        );
+        use super::{parse_caller_lsof, parse_caller_lsof_process};
+        let record = |comm: &str| format!("p20\nR1\nc{comm}\nu1000\nfcwd\n");
+        let process = parse_caller_lsof_process(20, &record("codex")).unwrap();
+        assert_eq!((process.pid, process.parent, process.uid), (20, 1, 1000));
+        assert_eq!(process.comm, Path::new("codex"));
         for comm in ["/Library/Application Support/bin/codex", "codex extra"] {
             assert_eq!(
-                parse_caller_ps(20, &format!(" 1 1000 {comm}\n"))
-                    .unwrap()
-                    .comm,
+                parse_caller_lsof_process(20, &record(comm)).unwrap().comm,
                 Path::new(comm)
             );
         }
         for text in [
-            "1 1000 codex",
-            "1 1000 codex\n\n",
-            "1 1000 \n",
-            "1 1000\n",
-            "-1 1000 codex\n",
-            "1 x codex\n",
-            "1 1000 codex\r\n",
-            "1 1000 /path/with\tcontrol/codex\n",
+            "p20\nR1\nccodex\nu1000\nfcwd",
+            "p20\nR1\nccodex\nu1000\nfcwd\n\n",
+            "p20\nR1\nc\nu1000\nfcwd\n",
+            "p20\nR1\nu1000\nfcwd\n",
+            "p21\nR1\nccodex\nu1000\nfcwd\n",
+            "p20\nR-1\nccodex\nu1000\nfcwd\n",
+            "p20\nR1\nccodex\nux\nfcwd\n",
+            "p20\nc codex\nR1\nu1000\nfcwd\n",
+            "p20\nR1\nccodex\r\nu1000\nfcwd\n",
+            "p20\nR1\nc/path/with\tcontrol/codex\nu1000\nfcwd\n",
+            "p20\nR1\nccodex\nu1000\nfcwd\nn/lane\n",
         ] {
-            assert!(parse_caller_ps(20, text).is_none(), "{text:?}");
+            assert!(parse_caller_lsof_process(20, text).is_none(), "{text:?}");
         }
         assert_eq!(
             parse_caller_lsof(20, "p20\nfcwd\nn/lane with spaces\n").unwrap(),
@@ -1911,13 +2855,556 @@ mod tests {
     }
 
     #[test]
+    fn suite_cursor_rotates_projects_and_lanes_with_continuously_pending_requests() {
+        use super::SuiteCursor;
+        let temp = suite_test_temp();
+        // Keep every request pending, including the lexically first project
+        // and task, and reopen trusted state for every one-shot invocation.
+        let pending = vec![
+            ("a".to_owned(), "a".to_owned(), temp.path().join("first")),
+            ("a".to_owned(), "b".to_owned(), temp.path().join("second")),
+            ("b".to_owned(), "a".to_owned(), temp.path().join("third")),
+        ];
+        for invocation in 0..9 {
+            let mut cursor = SuiteCursor::open(temp.path()).unwrap();
+            let mut candidates = pending.clone();
+            cursor.rotate(&mut candidates);
+            let (project, task, _) = &candidates[0];
+            assert_eq!(
+                (project, task),
+                (&pending[invocation % 3].0, &pending[invocation % 3].1)
+            );
+            // This commit precedes execution and publication in suite_serve.
+            // No publication is needed to advance the next invocation.
+            cursor.advance(project, task).unwrap();
+        }
+        let mut cursor = SuiteCursor::open(temp.path()).unwrap();
+        cursor.advance("removed", "removed").unwrap();
+        drop(cursor);
+        let cursor = SuiteCursor::open(temp.path()).unwrap();
+        let mut candidates = pending.clone();
+        cursor.rotate(&mut candidates);
+        assert_eq!(
+            candidates[0], pending[0],
+            "removed cursor lane wraps to first pending lane"
+        );
+    }
+
+    #[test]
+    fn waiting_broker_waits_for_request_lock_before_reading_exit() {
+        use super::{claim_suite_request, file_suite_request, SignalFlags, SuiteResult};
+        use std::time::{Duration, Instant};
+        let temp = suite_test_temp();
+        let root = temp.path().to_owned();
+        let lane = root.join(".multiverse/worktrees/task");
+        let signals = SignalFlags::install().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let broker = std::thread::spawn(move || {
+            let result = file_suite_request(
+                &lane,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &signals,
+            );
+            tx.send(result).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let claim = loop {
+            if let Some(claim) = claim_suite_request(&root, "task").unwrap() {
+                break claim;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let final_name = root
+            .join(".multiverse/worktrees/task/.multiverse/heavy-suite")
+            .join(format!("{}.exit", claim.id));
+        std::fs::write(&final_name, r#"{"code":0}"#).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        claim
+            .publish(&SuiteResult {
+                code: 7,
+                message: None,
+                truncated: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(crate::exit::Failure::Reported(7))
+        ));
+        broker.join().unwrap();
+    }
+
+    #[test]
+    fn suite_cursor_recovers_corrupt_json_and_persists_next_selection() {
+        use super::SuiteCursor;
+        let temp = suite_test_temp();
+        let path = temp.path().join("heavy-suite-cursor");
+        for corrupt in [
+            b"{".as_slice(),
+            b"null",
+            b"[1, 2]",
+            b"[\"a\"]",
+            b"[\"a\",\"b\"] garbage",
+            b"\xff",
+        ] {
+            std::fs::write(&path, corrupt).unwrap();
+            let mut cursor = SuiteCursor::open(temp.path()).unwrap();
+            assert!(cursor.last.is_none(), "{corrupt:?}");
+            cursor.advance("project", "task").unwrap();
+            drop(cursor);
+            assert_eq!(
+                SuiteCursor::open(temp.path()).unwrap().last,
+                Some(("project".into(), "task".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn suite_probe_redacts_every_dns_address_from_the_same_lookup() {
+        use std::net::ToSocketAddrs;
+        let addresses: Vec<_> = ("localhost", 0).to_socket_addrs().unwrap().collect();
+        let listener = std::net::TcpListener::bind(addresses[0]).unwrap();
+        let mut redaction = super::SuiteRedaction::default();
+        super::suite_probe_connect(
+            "localhost",
+            listener.local_addr().unwrap().port(),
+            std::time::Duration::from_secs(3),
+            &mut redaction,
+        )
+        .unwrap();
+        for address in addresses {
+            let ip = address.ip().to_string();
+            assert_eq!(redaction.text(&ip, 4096), "[host]", "{ip}");
+        }
+    }
+
+    #[test]
+    fn suite_redaction_never_truncates_a_word_into_a_secret_prefix() {
+        let mut redaction = super::SuiteRedaction::default();
+        // A non-pattern value is fully replaced even when it spans the cap.
+        let secret = "unrecognized-secret".repeat(500);
+        redaction.add(&secret, "[host]");
+        assert_eq!(redaction.text(&format!("ok {secret}"), 4096), "ok [host]");
+        // An unknown word crossing either cap is discarded, never sliced.
+        let input = format!("ok {}", "unrecognized-value".repeat(500));
+        assert_eq!(redaction.text(&input, 4096), "ok");
+        // Truncation can create a credential boundary that needs a re-check.
+        let input = "ok AKIA1234567890ABCDEF word";
+        assert!(!redaction.text(input, 22).contains("1234567890"));
+        let mut output = Vec::new();
+        let mut prefix = vec![b'x'; super::SUITE_OUTPUT_LIMIT - 6];
+        for chunk in prefix.chunks_mut(4096) {
+            *chunk.last_mut().unwrap() = b'\n';
+        }
+        let input = [prefix.as_slice(), b"ok unrecognized-value\n"].concat();
+        assert!(super::suite_output(
+            input.as_slice(),
+            &mut output,
+            &redaction
+        ));
+        assert!(!String::from_utf8(output).unwrap().contains("unrec"));
+    }
+
+    #[test]
+    fn supervisor_identity_requires_the_service_managers_main_pid() {
+        use super::{service_main_pid, supervisor_identity_allowed};
+        assert!(supervisor_identity_allowed(30, || Ok(Some(30))));
+        for pid in [None, Some(0), Some(1), Some(31)] {
+            assert!(!supervisor_identity_allowed(30, || Ok(pid)));
+        }
+        assert!(!supervisor_identity_allowed(30, || Err(
+            std::io::Error::other("query failed")
+        )));
+        assert_eq!(service_main_pid("30\n", false), Some(30));
+        for text in [
+            "",
+            "30",
+            "0\n",
+            "30\n31\n",
+            "MainPID=30\n",
+            "garbage\n",
+            " 30\n",
+            "-30\n",
+        ] {
+            assert_eq!(service_main_pid(text, false), None, "{text:?}");
+        }
+        assert_eq!(
+            service_main_pid("job = {\n\tstate = running\n\tpid = 30\n}\n", true),
+            Some(30)
+        );
+        for text in [
+            "state = running\n",
+            "state = waiting\npid = 30\n",
+            "pid = 30\n",
+            "state = running\npid = 0\n",
+            "state = running\npid = garbage\n",
+            "state = running\npid = 30\npid = 31\n",
+            "state = running\nstate = running\npid = 30\n",
+            "state = running\npid = 30 extra\n",
+        ] {
+            assert_eq!(service_main_pid(text, true), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn service_query_fails_closed_on_exit_garbage_missing_output_and_timeout() {
+        use super::query_service_pid;
+        use std::process::Command;
+        use std::time::Instant;
+        for (body, expected) in [
+            ("printf '30\\n'", Some(30)),
+            ("printf '31\\n'", Some(31)),
+            ("printf '30\\n'; exit 1", None),
+            ("printf garbage", None),
+            ("exit 0", None),
+            ("printf '30\\n31\\n'", None),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().args(["-c", body]);
+            assert_eq!(
+                query_service_pid(command, false, Duration::from_secs(2)).unwrap(),
+                expected
+            );
+        }
+        // A child holding the output pipe open must be bounded too.
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().args(["-c", "/bin/sleep 30 & wait"]);
+        let started = Instant::now();
+        let error = query_service_pid(command, false, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(query_service_pid(
+            Command::new("/does-not-exist"),
+            false,
+            Duration::from_secs(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn waiting_broker_rejects_success_when_staging_publication_fails() {
+        use super::{claim_suite_request, file_suite_request, SignalFlags, SuiteResult};
+        use std::time::Instant;
+        for symlink_final in [false, true] {
+            let temp = suite_test_temp();
+            let root = temp.path().to_owned();
+            let lane = root.join(".multiverse/worktrees/task");
+            let signals = SignalFlags::install().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let broker = std::thread::spawn(move || {
+                tx.send(file_suite_request(
+                    &lane,
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    &signals,
+                ))
+                .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let claim = loop {
+                if let Some(claim) = claim_suite_request(&root, "task").unwrap() {
+                    break claim;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let dir = root.join(".multiverse/worktrees/task/.multiverse/heavy-suite");
+            std::fs::remove_file(dir.join(format!(".{}.exit", claim.id))).unwrap();
+            let victim = root.join("forged-success");
+            std::fs::write(&victim, r#"{"code":0}"#).unwrap();
+            let final_name = dir.join(format!("{}.exit", claim.id));
+            if symlink_final {
+                std::os::unix::fs::symlink(&victim, &final_name).unwrap();
+            } else {
+                std::fs::write(&final_name, r#"{"code":0}"#).unwrap();
+            }
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            assert!(claim
+                .publish(&SuiteResult {
+                    code: 7,
+                    message: None,
+                    truncated: false
+                })
+                .is_err());
+            let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(result, Err(crate::exit::Failure::Operation(ref message)) if message.contains("stopped before reporting")),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read_to_string(victim).unwrap(), r#"{"code":0}"#);
+            broker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn waiting_broker_times_out_while_supervisor_keeps_claim_locked() {
+        use super::{claim_suite_request, file_suite_request, SignalFlags};
+        use std::time::Instant;
+        let temp = suite_test_temp();
+        let root = temp.path().to_owned();
+        let lane = root.join(".multiverse/worktrees/task");
+        let signals = SignalFlags::install().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let broker = std::thread::spawn(move || {
+            tx.send(file_suite_request(
+                &lane,
+                Duration::from_secs(5),
+                Duration::from_millis(150),
+                &signals,
+            ))
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let claim = loop {
+            if let Some(claim) = claim_suite_request(&root, "task").unwrap() {
+                break claim;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let result = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(result, Err(crate::exit::Failure::Operation(ref message)) if message.contains("finish a claimed request")),
+            "{result:?}"
+        );
+        drop(claim);
+        broker.join().unwrap();
+        assert_eq!(
+            super::suite_completion_wait(Duration::from_secs(10), Some(Duration::from_secs(30))),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            super::suite_completion_wait(Duration::ZERO, None),
+            Duration::from_secs(86460)
+        );
+    }
+
+    #[test]
+    fn suite_claim_retains_staging_inode_and_rejects_publication_tampering() {
+        use super::{claim_suite_request, SuiteResult};
+        use std::os::unix::fs::symlink;
+        for attack in [
+            "none",
+            "stage-precreate",
+            "final-precreate",
+            "stage-unlink",
+            "stage-replace",
+            "stage-symlink",
+            "final-create",
+            "final-replace",
+            "final-unlink",
+        ] {
+            let temp = suite_test_temp();
+            let dir = temp
+                .path()
+                .join(".multiverse/worktrees/task/.multiverse/heavy-suite");
+            std::fs::create_dir_all(&dir).unwrap();
+            let broker = std::fs::File::create(dir.join("broker.lock")).unwrap();
+            super::flock(&broker, super::FlockOperation::NonBlockingLockExclusive).unwrap();
+            std::fs::write(dir.join("request"), "abc-1\n").unwrap();
+            let staged = dir.join(".abc-1.exit");
+            let final_name = dir.join("abc-1.exit");
+            if attack.ends_with("precreate") {
+                let name = if attack == "stage-precreate" {
+                    &staged
+                } else {
+                    &final_name
+                };
+                std::fs::write(name, "precreated").unwrap();
+                assert!(claim_suite_request(temp.path(), "task").unwrap().is_none());
+                assert!(!dir.join("abc-1.out").exists());
+                continue;
+            }
+            let claim = claim_suite_request(temp.path(), "task").unwrap().unwrap();
+            assert!(
+                staged.is_file(),
+                "staging must be reserved before the out claim"
+            );
+            let victim = temp.path().join("untouched");
+            std::fs::write(&victim, "unchanged").unwrap();
+            match attack {
+                "stage-unlink" => std::fs::remove_file(&staged).unwrap(),
+                "stage-replace" | "stage-symlink" => {
+                    std::fs::remove_file(&staged).unwrap();
+                    if attack == "stage-replace" {
+                        std::fs::write(&staged, "replacement").unwrap();
+                    } else {
+                        symlink(&victim, &staged).unwrap();
+                    }
+                }
+                "final-create" | "final-replace" | "final-unlink" => {
+                    std::fs::write(&final_name, "precreated").unwrap();
+                    if attack != "final-create" {
+                        std::fs::remove_file(&final_name).unwrap();
+                    }
+                    if attack == "final-replace" {
+                        symlink(&victim, &final_name).unwrap();
+                    }
+                }
+                _ => {}
+            }
+            let result = SuiteResult {
+                code: 0,
+                message: Some("sanitized result".into()),
+                truncated: false,
+            };
+            let publication = claim.publish(&result);
+            if matches!(
+                attack,
+                "none" | "final-create" | "final-replace" | "final-unlink"
+            ) {
+                publication.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<SuiteResult>(&std::fs::read(final_name).unwrap())
+                        .unwrap(),
+                    result
+                );
+            } else {
+                assert!(publication.is_err(), "{attack}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(victim).unwrap(),
+                "unchanged",
+                "{attack}"
+            );
+        }
+    }
+
+    #[test]
+    fn suite_result_and_stream_share_bounded_redaction() {
+        use super::{SuiteRedaction, SUITE_MESSAGE_LIMIT};
+        let mut redaction = SuiteRedaction::default();
+        for (value, replacement) in [
+            ("fixture-host", "[host]"),
+            ("internal.invalid", "[host]"),
+            ("192.0.2.17", "[host]"),
+            ("/operator/home", "[home]"),
+            ("/private/fleet-state", "[state]"),
+        ] {
+            redaction.add(value, replacement);
+        }
+        let input = "fixture-host internal.invalid 192.0.2.17 /operator/home /private/fleet-state api_key=secretvalue123 \u{1b}\u{202e}in\u{2066}ternal.invalid";
+        for failure in [
+            super::operation(input),
+            crate::exit::Failure::Config(input.into()),
+        ] {
+            let result = redaction.result(Err(failure), false);
+            let message = result.message.unwrap();
+            for forbidden in [
+                "fixture-host",
+                "internal.invalid",
+                "192.0.2.17",
+                "/operator/home",
+                "/private/fleet-state",
+                "secretvalue123",
+            ] {
+                assert!(!message.contains(forbidden), "{message}");
+            }
+            assert!(!message
+                .chars()
+                .any(|c| c.is_control() || super::unicode_format(c)));
+            assert!(message.contains("[host]"));
+            assert!(message.contains("[home]"));
+            assert!(message.contains("[state]"));
+        }
+        let mut output = Vec::new();
+        super::suite_output(input.as_bytes(), &mut output, &redaction);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            redaction.text(input, super::SUITE_LINE_LIMIT)
+        );
+        let result = redaction.result(
+            Err(super::operation("é".repeat(SUITE_MESSAGE_LIMIT))),
+            false,
+        );
+        assert!(result.message.unwrap().len() <= SUITE_MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn supervisor_ancestry_fails_closed_on_workers_incomplete_or_changed_walks() {
+        use super::{supervisor_caller_allowed, CallerProcess, CALLER_DEPTH};
+        let own = CallerProcess {
+            pid: 30,
+            parent: 20,
+            uid: 1000,
+            comm: "multiverse".into(),
+        };
+        let parent = CallerProcess {
+            pid: 20,
+            parent: 1,
+            uid: 1000,
+            comm: "sh".into(),
+        };
+        let read = |pid| match pid {
+            30 => Some(own.clone()),
+            20 => Some(parent.clone()),
+            _ => None,
+        };
+        assert!(supervisor_caller_allowed(read, 30));
+        for worker in ["codex", "/fixed/bin/codex", "claude", "gemini", "grok"] {
+            let mut worker_parent = parent.clone();
+            worker_parent.comm = worker.into();
+            assert!(!supervisor_caller_allowed(
+                |pid| if pid == 20 {
+                    Some(worker_parent.clone())
+                } else {
+                    read(pid)
+                },
+                30
+            ));
+        }
+        assert!(!supervisor_caller_allowed(|_| None, 30));
+        assert!(!supervisor_caller_allowed(
+            |pid| if pid == 20 { None } else { read(pid) },
+            30
+        ));
+        for end in [0, 20, 30] {
+            let mut changed = parent.clone();
+            changed.parent = end;
+            assert!(!supervisor_caller_allowed(
+                |pid| if pid == 20 {
+                    Some(changed.clone())
+                } else {
+                    read(pid)
+                },
+                30
+            ));
+        }
+        let mut calls = 0;
+        assert!(!supervisor_caller_allowed(
+            |pid| {
+                calls += 1;
+                if calls > 2 {
+                    None
+                } else {
+                    read(pid)
+                }
+            },
+            30
+        ));
+        assert!(!supervisor_caller_allowed(
+            |pid| Some(CallerProcess {
+                pid,
+                parent: pid + 1,
+                uid: 1000,
+                comm: "sh".into(),
+            }),
+            30
+        ));
+        assert_eq!(CALLER_DEPTH, 64);
+    }
+
+    #[test]
     fn output_strips_format_and_bidi_controls() {
         let mut output = Vec::new();
         super::suite_output(
             "a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{e0001}f\n".as_bytes(),
             &mut output,
-            "fixture-host",
-            Path::new("/operator-home"),
+            &super::SuiteRedaction::default(),
         );
         assert_eq!(output, b"abcdef\n");
     }
@@ -2017,7 +3504,6 @@ mod tests {
     #[test]
     fn suite_output_has_one_budget_for_newlines_and_unterminated_tail() {
         use super::{suite_output, SUITE_OUTPUT_LIMIT};
-        let home = Path::new("/fixture/home");
         let mut prefix = vec![b'a'; SUITE_OUTPUT_LIMIT - 1];
         for chunk in prefix.chunks_mut(4096) {
             *chunk.last_mut().unwrap() = b'\n';
@@ -2027,11 +3513,7 @@ mod tests {
             (b"tail".to_vec(), b"tail".to_vec(), false),
             (exact.clone(), exact.clone(), false),
             ([exact.as_slice(), b"\n"].concat(), exact, true),
-            (
-                [prefix.as_slice(), b"tail"].concat(),
-                [prefix.as_slice(), b"t"].concat(),
-                true,
-            ),
+            ([prefix.as_slice(), b"tail"].concat(), prefix.clone(), true),
             (
                 [prefix.as_slice(), b"x\n"].concat(),
                 [prefix.as_slice(), b"x"].concat(),
@@ -2040,7 +3522,11 @@ mod tests {
         ] {
             let mut output = Vec::new();
             assert_eq!(
-                suite_output(input.as_slice(), &mut output, "fixture-host", home),
+                suite_output(
+                    input.as_slice(),
+                    &mut output,
+                    &super::SuiteRedaction::default()
+                ),
                 truncated
             );
             assert_eq!(output, expected);
@@ -2050,8 +3536,7 @@ mod tests {
         assert!(suite_output(
             vec![b'x'; 16385].as_slice(),
             &mut output,
-            "fixture-host",
-            home
+            &super::SuiteRedaction::default()
         ));
         assert!(output.is_empty());
     }

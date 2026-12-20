@@ -6556,7 +6556,7 @@ impl RealDispatchStore {
                     rule_status == Some(mv_engine::codex_execpolicy::RuleStatus::Matching)
                 }) {
                     constraints.push(format!(
-                        "Run the registered remote heavy suite with exactly `{}`. It accepts no extra arguments. Do not invoke the main-checkout script directly.",
+                        "Run the registered remote heavy suite with exactly `{}`. It accepts no extra arguments and files a request in your own lane. An operator outside Codex must run `multiverse heavy suite-serve` to execute it. If no supervisor picks it up, list the suite as owed in result.md. Do not invoke the main-checkout script directly.",
                         rule.command()
                     ));
                 } else {
