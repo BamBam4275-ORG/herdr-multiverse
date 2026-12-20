@@ -183,9 +183,24 @@ fn binding_available(executable: &Path, config_path: &Path) -> bool {
             // Some shared build hosts cannot provide private target ancestors.
             // Do not bypass the production check or change those ancestors;
             // point FIXTURE_ROOT_ENV at a private directory instead.
-            integration_unavailable(format!("{error}; a private fixture root outside forbidden roots is required; set {FIXTURE_ROOT_ENV}"))
+            integration_unavailable(format!(
+                "{error}; a private fixture root outside forbidden roots is required; set {FIXTURE_ROOT_ENV}"
+            ))
         }
     }
+}
+
+/// Give only stdin a terminal. Output remains on the fixture pipes, and the
+/// production worker-ancestry check still applies to every supervisor.
+fn terminal_command(executable: &Path) -> Command {
+    let mut command = Command::new("python3");
+    command
+        .args([
+            "-c",
+            "import os, sys; master, slave = os.openpty(); os.dup2(slave, 0); os.set_inheritable(master, True); os.execv(sys.argv[1], sys.argv[1:])",
+        ])
+        .arg(executable);
+    command
 }
 
 #[test]
@@ -209,7 +224,7 @@ fn suite_operator_parent() {
     let mut child = command_spawn(&mut command);
     let config = PathBuf::from(std::env::var_os("MV_SUITE_CONFIG").unwrap());
     let serve = || {
-        let mut serve = Command::new(std::env::var_os("MV_SUITE_BROKER").unwrap());
+        let mut serve = terminal_command(Path::new(&std::env::var_os("MV_SUITE_BROKER").unwrap()));
         serve
             .env_clear()
             .env(
@@ -536,6 +551,8 @@ impl Fixture {
             let mut parent = Command::new(std::env::current_exe().unwrap());
             parent.args(["--exact", "suite_operator_parent", "--nocapture", "--quiet"]);
             parent
+        } else if words.get(1).copied() == Some("suite-serve") {
+            terminal_command(executable)
         } else {
             Command::new(executable)
         };
@@ -1676,12 +1693,11 @@ fn dispatch_distinguishes_stale_upgrade_from_missing_rule_without_writing() {
     support::assert_code(&stale, 0);
     assert!(support::stderr(&stale).contains("stale after an upgrade"));
     assert_eq!(fs::read_to_string(&rule.target).unwrap(), rule.text);
-    assert!(sandbox
-        .task_dirs()
-        .iter()
-        .any(|path| fs::read_to_string(path.join("brief.md"))
+    assert!(sandbox.task_dirs().iter().any(|path| {
+        fs::read_to_string(path.join("brief.md"))
             .unwrap()
-            .contains("stale after an upgrade")));
+            .contains("stale after an upgrade")
+    }));
 }
 
 #[test]
@@ -2012,6 +2028,94 @@ fn supervisor_refuses_worker_ancestry_after_cwd_and_environment_are_cleared() {
 }
 
 #[test]
+fn supervisor_refuses_noninteractive_caller_even_with_a_self_set_host_marker() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for marker in [false, true] {
+        let mut command = Command::new(fixture.path("multiverse"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", fixture.path("home"))
+            .env("HERDR_BIN_PATH", fixture.path("fake-herdr"))
+            .env("HERDR_PLUGIN_CONFIG_DIR", fixture.path("config"))
+            .env("HERDR_PLUGIN_STATE_DIR", fixture.path("unopened-state"))
+            .arg("--config")
+            .arg(fixture.path("missing-config.toml"))
+            .args(["heavy", "suite-serve"])
+            .current_dir("/")
+            .stdin(Stdio::null());
+        if marker {
+            command.env("MULTIVERSE_HEAVY_SUITE_HOST_JOB", "1");
+        }
+        let output = command_output(&mut command);
+        code(&output, 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // An actual lane is refused by ancestry before the identity check.
+        assert!(
+            stderr.contains("requires an interactive terminal")
+                || stderr.contains("cannot run from a dispatched lane"),
+            "{stderr}"
+        );
+    }
+    assert!(!fixture.path("unopened-state").exists());
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(!fixture.path("main/ran").exists());
+}
+
+#[test]
+fn waiting_broker_ignores_planted_success_until_failing_suite_publishes() {
+    for symlink_final in [false, true] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.config(QUEUED_WAIT, "suite.sh");
+        fixture.script(
+            r#"
+printf ready > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
+while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/continue" ]; do /bin/sleep 0.01; done
+exit 7
+"#,
+        );
+        let mut broker = fixture.spawn();
+        until(|| fixture.path("main/ready").exists());
+        let dir = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+        let id = fs::read_to_string(dir.join("request")).unwrap();
+        let final_name = dir.join(format!("{}.exit", id.trim()));
+        let victim = fixture.path("forged-success");
+        fs::write(&victim, r#"{"code":0}"#).unwrap();
+        if symlink_final {
+            symlink(&victim, &final_name).unwrap();
+        } else {
+            fs::write(&final_name, r#"{"code":0}"#).unwrap();
+        }
+        // Give the broker several polling intervals to observe the forgery.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(broker.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        fs::write(fixture.path("main/continue"), "").unwrap();
+        code(&broker.wait(), 7);
+        assert_eq!(fs::read_to_string(victim).unwrap(), r#"{"code":0}"#);
+        assert_eq!(remote_pool_held(&fixture), 0);
+    }
+}
+
+#[test]
+fn supervisor_recovers_corrupt_cursor_and_keeps_serving() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let dir = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+    let _lock = forged_request(&dir, "abc-1\n");
+    fs::write(fixture.path("state/heavy-suite-cursor"), "{ corrupt").unwrap();
+    let output = serve(&fixture);
+    code(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid suite cursor"));
+    assert_eq!(exit_record(&dir, "abc-1")["code"], 0);
+    assert!(fixture.path("main/ran").exists());
+}
+
+#[test]
 fn supervisor_cursor_serves_later_lane_despite_first_lane_refiling_and_failing() {
     let Some(fixture) = Fixture::new() else {
         return;
@@ -2119,7 +2223,7 @@ esac
         fs::write(fixture.path("main/continue"), "").unwrap();
         let output = server.wait();
         code(&output, 0);
-        if attack == "unlink-final" {
+        if matches!(attack, "precreate-final" | "replace-final" | "unlink-final") {
             assert_eq!(exit_record(&first, "abc-1")["code"], 0);
             code(&serve(&fixture), 0);
         } else {

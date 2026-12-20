@@ -1232,7 +1232,8 @@ only: a dynamic loader may already have acted before the broker starts.
 An exec-policy `allow` does not take the broker outside the Codex sandbox,
 which confines queue writes, HOME and the network. So the lane broker only
 files a request in its own lane (`<lane>/.multiverse/heavy-suite/`) and
-waits. The operator or Nexus serves it from outside any lane:
+waits. An operator terminal or a host service-manager job serves it from
+outside any lane:
 
 ```sh
 multiverse --config /absolute/fleet/config.toml heavy suite-serve [--task ID]
@@ -1241,7 +1242,11 @@ multiverse --config /absolute/fleet/config.toml heavy suite-serve [--task ID]
 `suite-serve` is one-shot: it serves at most one pending request from a
 registered project's lane, then exits 0. With nothing pending it prints
 `heavy: no pending registered suite request`. It refuses from a lane or with
-`MULTIVERSE_TASK_ID` set. It requires the lane to be a registered worktree on
+`MULTIVERSE_TASK_ID` set, and refuses any Codex, Claude, Gemini or Grok worker
+ancestor even after cwd and environment changes. Before reading config or
+state it also requires either a terminal on stdin or the host-job identity
+below. A detached process reaching init without a worker ancestor does not
+qualify by ancestry alone. It requires the lane to be a registered worktree on
 `multiverse/<task>`, opens every lane path component without following
 symlinks, ignores malformed or abandoned requests, and takes nothing from the
 request but an id for its result files. The checks, queueing and script
@@ -1252,6 +1257,25 @@ refusals above also exit 3 early in the lane. A request nobody serves within
 forwarded to the suite's process group. See
 [architecture](architecture.md#supervised-exit-a-lane-request-served-from-outside)
 for the threat notes.
+
+The host job (card `0c58c5`) must set `MULTIVERSE_HEAVY_SUITE_HOST_JOB=1` in
+the service manager's job definition and execute the installed binary directly
+with an explicit absolute `--config` path. A shell wrapper must `exec` it.
+On macOS its immediate parent must be root-owned pid 1 `launchd`; on Linux it
+must be `systemd`, owned by root or the supervisor's uid. Missing, changed or
+unreadable process observations refuse the job. Keep the marker in the host
+job's environment, outside lane control; do not forward a lane environment
+into this job. The marker alone grants no access from an ordinary shell or
+worker. A Nexus running inside a worker requests service from this host job;
+it cannot run `suite-serve` itself.
+
+Result publication renames the supervisor's retained staging inode onto the
+final result name, replacing a planted file or symlink entry without following
+it or requiring hard links. The broker ignores an exit file while the
+supervisor holds the request lock and reads the result only after release.
+A missing result at release fails the broker. Selection advances the locked
+fleet-state cursor before execution; corrupt cursor JSON logs a warning and
+starts selection with an empty cursor so serving can continue.
 
 The lane broker ignores the caller's environment for config/state selection.
 `suite-serve` starts the script with an empty environment plus these values:
@@ -1275,11 +1299,12 @@ environment variables, including `MULTIVERSE_STATE_DIR`,
 before touching any queue. Set it to the same state directory ordinary fleet
 commands use, even when plugin config and state directories are separate. FIFO,
 project held/waiting caps, active grants and `default_wait` use the same heavy
-store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply with
-the same semantics, messages and exit codes as `heavy run --pool remote`: when
-`remote_probe` is true the broker probes before enqueueing (`ssh -G`, then a 3s
-TCP connect); an unreachable host exits 1 with
-`build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot.
+store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply
+before and during execution respectively. When `remote_probe` is true the
+supervisor probes before enqueueing (`ssh -G`, then a 3s TCP connect); an
+unreachable host exits 1 with
+`registered build host unreachable; no command was run` and takes no slot.
+The suite diagnostic omits the endpoint and resolver error.
 When `remote_max_runtime` is set, an admitted suite past the bound is sent TERM
 to the process group the broker already starts, then KILL after a 5s grace,
 exits 1 with `remote run exceeded remote_max_runtime <bound>s after <elapsed>s`,
@@ -1298,7 +1323,10 @@ surviving local descendants after normal completion. Suite output has one strict
 1 MiB budget per stream, including newlines and any final unterminated line;
 that final line stays unterminated. Oversized lines are discarded, terminal
 controls and Unicode format/bidi characters stripped and host/home values
-redacted. Readers keep draining after the cap. One broker diagnostic reports truncation after the readers finish, outside
+redacted, including every IP address returned by the probe's DNS lookup.
+Bounds discard a word that crosses the cap and re-check redaction after
+truncation, so cutting a message cannot expose a credential prefix.
+Readers keep draining after the cap. One broker diagnostic reports truncation after the readers finish, outside
 the suite payload budget. The broker creates no durable output log.
 
 The **registered script's contract** is to use fixed SSH/rsync arguments and
@@ -1533,6 +1561,10 @@ parents. Each affected test then prints
 `heavy-suite integration: skipped (<reason>) <test>` and passes without
 running its body. A test that runs prints `heavy-suite integration: ran
 <test>`. Both lines go to stderr even without `--nocapture`.
+
+Supervisor fixtures use Python 3 to attach a private terminal to stdin while
+keeping stdout and stderr captured. The worker-ancestry refusal remains active;
+run positive supervisor cases on a host outside any agent process.
 
 The Nexus and CI run the tests from a private fixture root:
 

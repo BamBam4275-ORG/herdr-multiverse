@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{IsTerminal, Read, Seek, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -1164,19 +1165,30 @@ impl SuiteRedaction {
                 .filter(|c| !c.is_control() && !unicode_format(*c))
                 .collect::<String>()
         };
-        let mut text = mv_core::redact::redact_text(&clean(text));
-        for (value, replacement) in &self.replacements {
-            let value = clean(value);
-            if !value.is_empty() {
-                text = text.replace(&value, replacement);
+        let mut text = clean(text);
+        loop {
+            text = mv_core::redact::redact_text(&text);
+            for (value, replacement) in &self.replacements {
+                let value = clean(value);
+                if !value.is_empty() {
+                    text = text.replace(&value, replacement);
+                }
             }
+            if text.len() <= limit {
+                return text;
+            }
+            // Drop the whole word that crosses the boundary, including an
+            // unrecognized credential. Re-check after cutting: a new end of
+            // string can itself make a credential pattern match.
+            let end = text
+                .char_indices()
+                .take_while(|(index, _)| *index <= limit)
+                .filter(|(_, c)| c.is_whitespace())
+                .map(|(index, _)| index)
+                .last()
+                .unwrap_or(0);
+            text.truncate(end);
         }
-        let mut end = limit.min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        text
     }
 
     fn result(&self, outcome: Result<(), Failure>, truncated: bool) -> SuiteResult {
@@ -1213,11 +1225,13 @@ fn suite_output(mut input: impl Read, mut output: impl Write, redaction: &SuiteR
         if newline {
             text.push('\n');
         }
-        let mut count = text.len().min(remaining);
-        while !text.is_char_boundary(count) {
-            count -= 1;
-        }
-        let _ = output.write_all(&text.as_bytes()[..count]);
+        let bounded = if text.len() > remaining {
+            redaction.text(&text, remaining)
+        } else {
+            text.clone()
+        };
+        let count = bounded.len();
+        let _ = output.write_all(bounded.as_bytes());
         let _ = output.flush();
         truncated |= count < text.len();
         remaining -= count;
@@ -1424,6 +1438,44 @@ fn supervisor_caller_allowed(mut read: impl FnMut(u32) -> Option<CallerProcess>,
         chain.push(info);
     }
     false
+}
+
+const SUITE_HOST_JOB_ENV: &str = "MULTIVERSE_HEAVY_SUITE_HOST_JOB";
+
+/// Noninteractive supervisors must be launched directly by the host service
+/// manager, with its explicit marker. An orphaned worker without it is refused.
+fn supervisor_identity_allowed(
+    terminal: bool,
+    host_job: bool,
+    own: Option<CallerProcess>,
+    mut read: impl FnMut(u32) -> Option<CallerProcess>,
+) -> bool {
+    if terminal {
+        return true;
+    }
+    let Some(own) = own.filter(|_| host_job) else {
+        return false;
+    };
+    let Some(parent) = read(own.parent).filter(|parent| parent.pid == own.parent) else {
+        return false;
+    };
+    let manager = if cfg!(target_os = "macos") {
+        parent.pid == 1
+            && parent.uid == 0
+            && parent
+                .comm
+                .file_name()
+                .is_some_and(|name| name == "launchd")
+    } else if cfg!(target_os = "linux") {
+        parent
+            .comm
+            .file_name()
+            .is_some_and(|name| name == "systemd")
+            && (parent.uid == 0 || parent.uid == own.uid)
+    } else {
+        false
+    };
+    manager && read(own.pid).as_ref() == Some(&own) && read(parent.pid).as_ref() == Some(&parent)
 }
 
 #[derive(Clone)]
@@ -1692,7 +1744,7 @@ fn file_suite_request(lane: &Path, pickup: Duration, signals: &SignalFlags) -> R
         Err(Errno::AGAIN) => {
             return Err(operation(
                 "a registered suite request is already active in this lane",
-            ))
+            ));
         }
         Err(error) => return Err(operation(error)),
     }
@@ -1755,8 +1807,9 @@ fn file_suite_request(lane: &Path, pickup: Duration, signals: &SignalFlags) -> R
         }
         relay(&mut out, &mut std::io::stdout());
         relay(&mut err, &mut std::io::stderr());
-        let done = named("exit").exists()
-            || flock(&request, FlockOperation::NonBlockingLockShared).is_ok();
+        // A lane can plant an exit file while the suite is running. Only
+        // read it after the supervisor has published and released its lock.
+        let done = flock(&request, FlockOperation::NonBlockingLockShared).is_ok();
         if !done {
             std::thread::sleep(WAIT_STEP);
             continue;
@@ -1960,7 +2013,7 @@ impl SuiteClaim {
     /// Publish atomically within the claimed directory descriptor, then
     /// release the request lock the broker watches.
     fn publish(mut self, result: &SuiteResult) -> std::io::Result<()> {
-        use rustix::fs::{fstat, linkat, statat, unlinkat, AtFlags};
+        use rustix::fs::{fstat, renameat, statat, AtFlags};
         let staged = format!(".{}.exit", self.id);
         let final_name = format!("{}.exit", self.id);
         self.result.write_all(&serde_json::to_vec(result)?)?;
@@ -1974,11 +2027,10 @@ impl SuiteClaim {
             Ok(())
         };
         matches(&staged)?;
-        // linkat is an atomic no-replace publication on both supported hosts.
-        // Never overwrite a lane-precreated final file, directory or symlink.
-        linkat(&self.dir, &staged, &self.dir, &final_name, AtFlags::empty())?;
+        // Replace a hostile final directory entry without following it.
+        // Renaming needs no additional hard link on the exchange filesystem.
+        renameat(&self.dir, &staged, &self.dir, &final_name)?;
         matches(&final_name)?;
-        unlinkat(&self.dir, &staged, AtFlags::empty())?;
         drop(self.request);
         Ok(())
     }
@@ -2026,6 +2078,16 @@ fn suite_serve(args: &ArgMatches) -> Result<(), Failure> {
             .is_some()
     {
         return Err(operation("suite-serve cannot run from a dispatched lane"));
+    }
+    if !supervisor_identity_allowed(
+        std::io::stdin().is_terminal(),
+        std::env::var_os(SUITE_HOST_JOB_ENV).is_some_and(|value| value == "1"),
+        caller_process(std::process::id()),
+        caller_process,
+    ) {
+        return Err(operation(
+            "suite-serve requires an interactive terminal or a marked host service-manager job",
+        ));
     }
     let only = args.get_one::<String>("task");
     if only.is_some_and(|task| !mv_core::id::is_valid_identifier(task)) {
@@ -2130,12 +2192,18 @@ impl SuiteCursor {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(state.join("heavy-suite-cursor"))?;
         flock(&file, FlockOperation::LockExclusive)?;
-        let mut text = String::new();
-        (&mut file).take(4096).read_to_string(&mut text)?;
+        let mut text = Vec::new();
+        (&mut file).take(4096).read_to_end(&mut text)?;
         let last = if text.is_empty() {
             None
         } else {
-            Some(serde_json::from_str(&text)?)
+            match serde_json::from_slice(&text) {
+                Ok(last) => Some(last),
+                Err(_) => {
+                    eprintln!("heavy: invalid suite cursor; starting with an empty cursor");
+                    None
+                }
+            }
         };
         Ok(Self { file, last })
     }
@@ -2156,6 +2224,48 @@ impl SuiteCursor {
             .write_all(&serde_json::to_vec(&(project, task))?)?;
         self.file.sync_data()
     }
+}
+
+/// Resolve once for both the bounded probe and redaction, so the IPs used
+/// by the probe cannot differ from a second DNS lookup for the output filter.
+fn suite_probe_connect(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    redaction: &mut SuiteRedaction,
+) -> Result<(), String> {
+    let host = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("heavy-suite-probe".into())
+        .spawn(move || {
+            let addresses = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addresses| addresses.collect::<Vec<_>>());
+            let (addresses, result) = match addresses {
+                Ok(addresses) => {
+                    let result = addresses
+                        .first()
+                        .ok_or_else(|| "no addresses".to_owned())
+                        .and_then(|address| {
+                            TcpStream::connect_timeout(address, timeout)
+                                .map(|_| ())
+                                .map_err(|error| error.to_string())
+                        });
+                    (addresses, result)
+                }
+                Err(error) => (Vec::new(), Err(error.to_string())),
+            };
+            let _ = tx.send((addresses, result));
+        })
+        .map_err(|error| error.to_string())?;
+    let (addresses, result) = rx
+        .recv_timeout(timeout)
+        .map_err(|_| "timed out".to_owned())?;
+    for address in addresses {
+        redaction.add(address.ip().to_string(), "[host]");
+    }
+    result
 }
 
 /// Re-validate and run one claimed request through the remote FIFO pool.
@@ -2183,7 +2293,9 @@ fn serve_suite(
         let (relative, host) = suite_registration(config, project)?;
         let unsafe_suite = || {
             Failure::Config(format!(
-            "heavy: registered suite for project {project:?} is not a safe regular file beneath {}; no command was run", root.display()))
+                "heavy: registered suite for project {project:?} is not a safe regular file beneath {}; no command was run",
+                root.display()
+            ))
         };
         let script = open_suite(root, relative).map_err(|_| unsafe_suite())?;
         let (interpreter, option) = suite_interpreter(&script).map_err(|_| unsafe_suite())?;
@@ -2192,7 +2304,7 @@ fn serve_suite(
                 host,
                 heavy_store::REMOTE_PROBE_TIMEOUT,
                 resolve_ssh_g,
-                heavy_store::tcp_connect,
+                |host, port, timeout| suite_probe_connect(host, port, timeout, redaction),
             )
             .map_err(|_| operation("registered build host unreachable; no command was run"))?;
             redaction.add(resolved.hostname, "[host]");
@@ -2339,7 +2451,9 @@ fn suite_rule(args: &ArgMatches) -> Result<(), Failure> {
     let config = super::load_config(args)?;
     let state = super::doctor::state_dir_from_config(&config.source_path);
     if config.heavy.suite_state_dir.as_deref() != Some(state.as_path()) {
-        return Err(operation("suite-rule requires [heavy] suite_state_dir to equal the state directory ordinary commands currently resolve"));
+        return Err(operation(
+            "suite-rule requires [heavy] suite_state_dir to equal the state directory ordinary commands currently resolve",
+        ));
     }
     let codex_home = args
         .get_one::<String>("codex-home")
@@ -2632,6 +2746,195 @@ mod tests {
     }
 
     #[test]
+    fn waiting_broker_waits_for_request_lock_before_reading_exit() {
+        use super::{claim_suite_request, file_suite_request, SignalFlags, SuiteResult};
+        use std::time::{Duration, Instant};
+        let temp = suite_test_temp();
+        let root = temp.path().to_owned();
+        let lane = root.join(".multiverse/worktrees/task");
+        let signals = SignalFlags::install().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let broker = std::thread::spawn(move || {
+            let result = file_suite_request(&lane, Duration::from_secs(5), &signals);
+            tx.send(result).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let claim = loop {
+            if let Some(claim) = claim_suite_request(&root, "task").unwrap() {
+                break claim;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let final_name = root
+            .join(".multiverse/worktrees/task/.multiverse/heavy-suite")
+            .join(format!("{}.exit", claim.id));
+        std::fs::write(&final_name, r#"{"code":0}"#).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        claim
+            .publish(&SuiteResult {
+                code: 7,
+                message: None,
+                truncated: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(crate::exit::Failure::Reported(7))
+        ));
+        broker.join().unwrap();
+    }
+
+    #[test]
+    fn suite_cursor_recovers_corrupt_json_and_persists_next_selection() {
+        use super::SuiteCursor;
+        let temp = suite_test_temp();
+        let path = temp.path().join("heavy-suite-cursor");
+        for corrupt in [
+            b"{".as_slice(),
+            b"null",
+            b"[1, 2]",
+            b"[\"a\"]",
+            b"[\"a\",\"b\"] garbage",
+            b"\xff",
+        ] {
+            std::fs::write(&path, corrupt).unwrap();
+            let mut cursor = SuiteCursor::open(temp.path()).unwrap();
+            assert!(cursor.last.is_none(), "{corrupt:?}");
+            cursor.advance("project", "task").unwrap();
+            drop(cursor);
+            assert_eq!(
+                SuiteCursor::open(temp.path()).unwrap().last,
+                Some(("project".into(), "task".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn suite_probe_redacts_every_dns_address_from_the_same_lookup() {
+        use std::net::ToSocketAddrs;
+        let addresses: Vec<_> = ("localhost", 0).to_socket_addrs().unwrap().collect();
+        let listener = std::net::TcpListener::bind(addresses[0]).unwrap();
+        let mut redaction = super::SuiteRedaction::default();
+        super::suite_probe_connect(
+            "localhost",
+            listener.local_addr().unwrap().port(),
+            std::time::Duration::from_secs(3),
+            &mut redaction,
+        )
+        .unwrap();
+        for address in addresses {
+            let ip = address.ip().to_string();
+            assert_eq!(redaction.text(&ip, 4096), "[host]", "{ip}");
+        }
+    }
+
+    #[test]
+    fn suite_redaction_never_truncates_a_word_into_a_secret_prefix() {
+        let mut redaction = super::SuiteRedaction::default();
+        // A non-pattern value is fully replaced even when it spans the cap.
+        let secret = "unrecognized-secret".repeat(500);
+        redaction.add(&secret, "[host]");
+        assert_eq!(redaction.text(&format!("ok {secret}"), 4096), "ok [host]");
+        // An unknown word crossing either cap is discarded, never sliced.
+        let input = format!("ok {}", "unrecognized-value".repeat(500));
+        assert_eq!(redaction.text(&input, 4096), "ok");
+        // Truncation can create a credential boundary that needs a re-check.
+        let input = "ok AKIA1234567890ABCDEF word";
+        assert!(!redaction.text(input, 22).contains("1234567890"));
+        let mut output = Vec::new();
+        let mut prefix = vec![b'x'; super::SUITE_OUTPUT_LIMIT - 6];
+        for chunk in prefix.chunks_mut(4096) {
+            *chunk.last_mut().unwrap() = b'\n';
+        }
+        let input = [prefix.as_slice(), b"ok unrecognized-value\n"].concat();
+        assert!(super::suite_output(
+            input.as_slice(),
+            &mut output,
+            &redaction
+        ));
+        assert!(!String::from_utf8(output).unwrap().contains("unrec"));
+    }
+
+    #[test]
+    fn supervisor_identity_requires_terminal_or_marked_service_manager_parent() {
+        use super::{supervisor_identity_allowed, CallerProcess};
+        let own = CallerProcess {
+            pid: 30,
+            parent: 1,
+            uid: 1000,
+            comm: "multiverse".into(),
+        };
+        let parent = CallerProcess {
+            pid: 1,
+            parent: 0,
+            uid: 0,
+            comm: if cfg!(target_os = "macos") {
+                "launchd"
+            } else {
+                "systemd"
+            }
+            .into(),
+        };
+        let read = |pid| match pid {
+            30 => Some(own.clone()),
+            1 => Some(parent.clone()),
+            _ => None,
+        };
+        assert!(supervisor_identity_allowed(true, false, None, |_| None));
+        // Reparenting to init alone must not confer supervisor identity.
+        assert!(!supervisor_identity_allowed(
+            false,
+            false,
+            Some(own.clone()),
+            read
+        ));
+        assert!(supervisor_identity_allowed(
+            false,
+            true,
+            Some(own.clone()),
+            read
+        ));
+        assert!(!supervisor_identity_allowed(
+            false,
+            true,
+            Some(own.clone()),
+            |_| None
+        ));
+        let mut shell = parent.clone();
+        shell.comm = "sh".into();
+        assert!(!supervisor_identity_allowed(
+            false,
+            true,
+            Some(own.clone()),
+            |pid| {
+                if pid == 1 {
+                    Some(shell.clone())
+                } else {
+                    read(pid)
+                }
+            }
+        ));
+        let mut calls = 0;
+        assert!(!supervisor_identity_allowed(
+            false,
+            true,
+            Some(own.clone()),
+            |pid| {
+                calls += 1;
+                if calls > 1 {
+                    None
+                } else {
+                    read(pid)
+                }
+            }
+        ));
+    }
+
+    #[test]
     fn suite_claim_retains_staging_inode_and_rejects_publication_tampering() {
         use super::{claim_suite_request, SuiteResult};
         use std::os::unix::fs::symlink;
@@ -2701,7 +3004,10 @@ mod tests {
                 truncated: false,
             };
             let publication = claim.publish(&result);
-            if matches!(attack, "none" | "final-unlink") {
+            if matches!(
+                attack,
+                "none" | "final-create" | "final-replace" | "final-unlink"
+            ) {
                 publication.unwrap();
                 assert_eq!(
                     serde_json::from_slice::<SuiteResult>(&std::fs::read(final_name).unwrap())
@@ -2958,11 +3264,7 @@ mod tests {
             (b"tail".to_vec(), b"tail".to_vec(), false),
             (exact.clone(), exact.clone(), false),
             ([exact.as_slice(), b"\n"].concat(), exact, true),
-            (
-                [prefix.as_slice(), b"tail"].concat(),
-                [prefix.as_slice(), b"t"].concat(),
-                true,
-            ),
+            ([prefix.as_slice(), b"tail"].concat(), prefix.clone(), true),
             (
                 [prefix.as_slice(), b"x\n"].concat(),
                 [prefix.as_slice(), b"x"].concat(),
