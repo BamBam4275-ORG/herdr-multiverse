@@ -9,6 +9,102 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.61] - 2026-12-20
+
+### Added
+
+- CLI: `heavy suite-service install|uninstall|status` prints, installs or
+  removes the fixed host job that runs `heavy suite-serve` every 60 seconds:
+  a LaunchAgent plist under `~/Library/LaunchAgents` (macOS) or a user
+  service and timer under `~/.config/systemd/user` (Linux). Nothing is written
+  or loaded without `--yes`, and uninstall removes only generated files.
+  `suite-serve` now also requires the service manager to report its own
+  canonical executable, exact `--config … heavy suite-serve` argv and the
+  operator's definition file (not a submitted job, lane plist or transient
+  unit), and parses only the job's top-level `launchctl print` fields.
+  `sweep --tick` and `tasks --reconcile` print the start command for a suite
+  request left unclaimed for 90 seconds.
+- Dispatch: lanes now get accidental-call protection for service-manager
+  mistakes. Each launch writes POSIX sh wrappers for `launchctl`, `systemctl`
+  and `launchd` under fleet state's `lane-guard/<project-key>/tasks/<task>/guard-bin/`
+  and puts that directory first on the pane's `PATH`. Descriptor-relative,
+  no-follow creation and inode checks refuse symlinks and directory swaps.
+  Read-only queries reaching the wrappers pass through; state-changing,
+  unknown or malformed calls reaching them exit 126. Claude rules deny both
+  exact and argument-taking mutation pairs and the covered absolute binaries
+  outright, including option-before-verb calls. The Grok list carries the
+  same rules but is not yet supplied by dispatch. Codex gets no extra
+  exec-policy rule. PATH reassignment, `env -i`, rc files, command wrappers,
+  editing wrappers from unsandboxed same-user lanes and direct absolute calls
+  for vendors without active deny rules can bypass this protection. See
+  `docs/configuration.md#lane-service-manager-guard` for limits and retained
+  fleet-state guard directories.
+
+### Changed
+
+- Docs: clarified that GitHub freshness `source_tag` is an opt-in
+  compatibility mode for projects with separate source and GitHub histories;
+  this repository releases by pushing `main` and version tags directly.
+- CLI: `heavy suite` help now says the feature is off by default and opt-in
+  only through a project's `heavy.suites` entry.
+- Enable weekly Dependabot updates for the Cargo workspace, history runner,
+  and GitHub Actions, grouping minor and patch updates per update entry with
+  a limit of five open PRs. Keep CI, conformance, and release on GitHub-hosted runners.
+
+### Removed
+
+- Release: removed the retired public-clone export scripts and regression
+  suite from hosted CI and the signed local gate. Releases push `main` and
+  an annotated version tag directly to GitHub.
+
+### Fixed
+
+- CLI: suite-service definitions override dyld injection inputs on macOS and
+  unset Linux loader controls before exec. Manager mutations reject arguments
+  outside the fixed job allow-list before spawning.
+- CLI: suite-service replacement and removal require an exact versioned header,
+  an intact body checksum and the fixed job identity. Embedded markers, edited
+  definitions and older unversioned files require operator migration.
+- CLI: `heavy suite` now works from a sandboxed Codex lane. On macOS the
+  caller check reads the process chain with the fixed `lsof` helper instead
+  of `/bin/ps`, which the Codex seatbelt denies. The lane broker files a
+  request in its own worktree, and the new one-shot `heavy suite-serve`
+  runs it from outside the sandbox. The operator or Nexus runs that command;
+  it re-validates the lane as a registered worktree, runs only the
+  registered script through the remote queue, and returns sanitized output
+  and the exit code to the lane. Still off unless a project has a
+  `heavy.suites` entry.
+- Dispatch and lane cleanup resolve the trusted fleet state directory before
+  accessing lane guards, allowing symlinked state ancestors such as macOS
+  temporary directories while still refusing symlinks at or below `lane-guard`.
+- Workers report no GitHub target for projects outside a Git work tree when
+  no GitHub table is configured. Doctor treats the home hub's missing Git
+  repository as informational, while other non-repository projects still fail.
+- Heavy suite: the supervisor's launchd identity check now requires
+  `launchctl print` to describe the fixed `com.multiverse.heavy-suite-serve`
+  job in a per-user `gui/<uid>` domain; output for any other label no longer
+  matches, even when its program, argv and plist path do.
+- Worktree prune and unrecorded dispatch cleanup remove the deleted lane’s fleet-state guard directory, preserve sibling guards, and warn on unsafe paths without failing prune.
+- Dispatch: Grok seats now receive the Grok never list as repeated
+  `--deny` rules on both launch routes, covering `git push`, `sudo`,
+  `herdr`, `~/.ssh` and the state-changing service-manager calls.
+  Grok readers also get `Bash(rm *)` and the project worktrees `Edit` deny.
+  Before this fix, only the lane `PATH` guard applied to Grok lanes.
+- CLI: status and dispatch capacity checks ignore a lane's own `.multiverse/`
+  state when deciding whether a done writing lane has uncommitted work.
+
+### Security
+
+- CLI: sanitize all registered-suite output and result diagnostics, rotate supervisor selection using trusted fleet state, isolate lane publication failures, and refuse worker ancestry before supervisor config access.
+- CLI: registered suite supervisors now require the fixed service-manager job's
+  main PID; terminals and caller-set host markers grant no access. Failed result
+  publication removes planted exit entries before unlocking, and brokers stop
+  waiting on held claims after a bounded completion deadline.
+- CLI: registered heavy suites replace planted result entries without hard
+  links and wait for the supervisor lock before accepting completion. Supervisors
+  require a terminal or a marked host service-manager job, redact probe IPs and
+  bounded output, and recover from corrupt selection cursors.
+
 ## [0.1.60] - 2026-12-19
 
 ### Changed
