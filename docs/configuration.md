@@ -2257,11 +2257,14 @@ unsandboxed process running as the same user:
   launch line that the dispatch preview prints. On the native `agent start`
   route, the same source command is appended to the setup line typed into
   the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
-  `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, and `.zlogin`
-  files chain the user's existing startup files, then restore the guard
-  prefix after system and user startup. The original `ZDOTDIR` (or HOME)
-  is retained, including changes made by those user files. The bash hook
-  chains an existing readable `BASH_ENV` file, then restores the prefix.
+  `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, and
+  `.zlogout` files chain the user's existing startup and logout files, then
+  restore the guard prefix after system and user startup. The original
+  `ZDOTDIR` (or HOME) is retained, including changes made by those user files.
+  Before sourcing the user's `.zshrc`, the hook corrects macOS's default
+  `HISTFILE` from `<guard>/.zsh_history` to the user's `ZDOTDIR/.zsh_history`;
+  the user file can still choose its own history path. The bash hook chains
+  an existing readable `BASH_ENV` file, then restores the prefix.
   Existing `BASH_ENV` values must name a file directly; shell expansions
   within that value are not evaluated by the chaining hook.
   - `launchctl` passes `print`, `list`, `print-disabled`, `print-cache`,
@@ -2342,7 +2345,9 @@ Limits:
   and noninteractive bash, including `zsh -lc` and `bash -lc`. They require
   the vendor to preserve `ZDOTDIR` and `BASH_ENV` and allow startup files.
   `zsh -f` and interactive bash are outside this coverage. Noninteractive
-  `sh -lc` ignores `ENV` on macOS, so it remains a known gap. Claude Code's Bash tool was observed
+  `sh -lc` runs `/etc/profile` (`path_helper`) on macOS but reads neither
+  `ENV` nor `BASH_ENV`, so nothing restores the prefix; plain `sh -c` keeps
+  it. Claude Code's Bash tool was observed
   to keep a prepended directory first.
 - A bare-name deny-list prefix rule cannot see a verb that comes after an
   option (`systemctl --user stop x`), an empty argument, or a call made

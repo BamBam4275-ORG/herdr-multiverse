@@ -795,18 +795,14 @@ pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, Strin
 /// and `0600` startup files through no-follow directory descriptors. Refuses symlinked or
 /// replaced components rather than redirecting dispatch's writes.
 pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), RunnerError> {
-    let mut scripts = lane_guard_scripts(binaries).to_vec();
+    let mut scripts: Vec<_> = lane_guard_scripts(binaries)
+        .into_iter()
+        .map(|(name, script)| (name, script, 0o755))
+        .collect();
     scripts.extend(lane_guard_startup_scripts(dir));
     let files: Vec<_> = scripts
         .iter()
-        .map(|(name, script)| {
-            let mode = if name.starts_with('.') || name.ends_with(".sh") {
-                0o600
-            } else {
-                0o755
-            };
-            (*name, script.as_bytes(), mode)
-        })
+        .map(|(name, script, mode)| (*name, script.as_bytes(), *mode))
         .collect();
     mv_core::atomic::write_atomic_files_nofollow(dir, &files)?;
     Ok(())
@@ -912,7 +908,7 @@ fn lane_guard_setup_line(guard: &Path) -> String {
 /// Reapply PATH after system and user startup files. Keep the user's original
 /// startup directory/hook for chaining, including when setup is sourced again.
 /// Noninteractive sh ignores ENV, and interactive bash ignores BASH_ENV.
-fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String)> {
+fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> {
     let directory = quote(&guard.to_string_lossy());
     let bash_env = quote(&guard.join("bash-env.sh").to_string_lossy());
     let path = lane_guard_path_line(guard);
@@ -928,6 +924,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String)> {
                  export MULTIVERSE_LANE_ZDOTDIR MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV\n\
                  {path}\n"
             ),
+            0o600,
         ),
         (
             "bash-env.sh",
@@ -938,18 +935,30 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String)> {
                  . \"$MULTIVERSE_LANE_BASH_ENV\"\nfi\n\
                  BASH_ENV={bash_env}\nexport BASH_ENV\n{path}\n"
             ),
+            0o600,
         ),
     ];
-    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"] {
+        // macOS /etc/zshrc chooses history while ZDOTDIR still names the guard.
+        // Its earlier .zkbd lookup also sees the guard, but only reads a rare cache.
+        let history = if name == ".zshrc" {
+            format!(
+                "if [ \"${{HISTFILE-}}\" = {directory}/.zsh_history ]; then\n\
+                 HISTFILE=\"$ZDOTDIR/.zsh_history\"\nfi\n"
+            )
+        } else {
+            String::new()
+        };
         scripts.push((
             name,
             format!(
                 "ZDOTDIR=\"${{MULTIVERSE_LANE_ZDOTDIR-$HOME}}\"\nexport ZDOTDIR\n\
-                 if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
+                 {history}if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
                  . \"$ZDOTDIR/{name}\"\nfi\n\
                  MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\n\
                  ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{path}\n"
             ),
+            0o600,
         ));
     }
     scripts
@@ -7885,14 +7894,16 @@ mod tests {
     }
 
     /// Resolve names only, with isolated HOME and deliberately reordered PATH.
-    /// Removing a startup hook must fail its shell/mode combination. Existing
-    /// user files still run once, and a second setup must not chain to itself.
+    /// Removing a hook fails its shell/mode combination; .zlogin also checks
+    /// priority before it can hide a missing .zprofile PATH restoration.
+    /// User files run once, including logout, and repeated setup cannot recurse.
     #[test]
     fn lane_guard_survives_login_shell_startup_and_chains_user_files() {
         let sandbox = tempfile::tempdir().unwrap();
         let root = sandbox.path().canonicalize().unwrap();
         let home = root.join("home");
         let user_zdotdir = root.join("user zsh's files");
+        let guard = root.join("guard's directory").join(LANE_GUARD_DIR);
         fs::create_dir(&home).unwrap();
         fs::create_dir(&user_zdotdir).unwrap();
         for (name, marker) in [
@@ -7900,10 +7911,26 @@ mod tests {
             (".zprofile", "p"),
             (".zshrc", "r"),
             (".zlogin", "l"),
+            (".zlogout", "o"),
         ] {
+            let before = if name == ".zlogin" {
+                format!(
+                    "[ \"$(command -v launchctl)\" = {} ] || exit 97\n",
+                    quote(&guard.join("launchctl").to_string_lossy())
+                )
+            } else {
+                String::new()
+            };
+            let after = if name == ".zlogout" {
+                "printf '%s\\n' \"$TRACE\"\n"
+            } else {
+                ""
+            };
             fs::write(
                 user_zdotdir.join(name),
-                format!("export TRACE=\"${{TRACE-}}{marker}\"\nPATH=/usr/bin:/bin\n"),
+                format!(
+                    "{before}export TRACE=\"${{TRACE-}}{marker}\"\nPATH=/usr/bin:/bin\n{after}"
+                ),
             )
             .unwrap();
         }
@@ -7915,11 +7942,11 @@ mod tests {
         )
         .unwrap();
         let (binaries, launch_log, system_log) = guard_recorders(&root);
-        let guard = root.join("guard's directory").join(LANE_GUARD_DIR);
         write_lane_guard(&guard, &binaries).unwrap();
         for (shell, flags, trace) in [
             ("/bin/zsh", "-c", "e"),
             ("/bin/zsh", "-lc", "epl"),
+            ("/bin/zsh", "-ic", "er"),
             ("/bin/zsh", "-lic", "eprl"),
             ("/bin/bash", "-c", "b"),
             ("/bin/bash", "-lc", "b"),
@@ -7929,7 +7956,9 @@ mod tests {
                 continue;
             }
             let setup = lane_guard_setup_line(&guard);
-            let probe = "command -v launchctl; command -v systemctl; printf '%s\\n' \"$TRACE\"";
+            // Exercise logout hooks with an explicit exit from interactive login zsh.
+            let probe =
+                "command -v launchctl; command -v systemctl; printf '%s\\n' \"$TRACE\"; exit";
             let output = std::process::Command::new("/bin/sh")
                 .args([
                     "-c",
@@ -7947,16 +7976,46 @@ mod tests {
                 .unwrap();
             assert!(output.status.success(), "{shell} {flags}: {output:?}");
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let logout = if shell == "/bin/zsh" && flags.contains('l') && flags.contains('i') {
+                format!("{trace}o\n")
+            } else {
+                String::new()
+            };
             assert_eq!(
                 stdout,
                 format!(
-                    "{}\n{}\n{trace}\n",
+                    "{}\n{}\n{trace}\n{logout}",
                     guard.join("launchctl").display(),
                     guard.join("systemctl").display(),
                 ),
                 "{shell} {flags}: {output:?}"
             );
             println!("{shell} {flags}:\n{stdout}");
+        }
+        if Path::new("/bin/zsh").exists() {
+            let setup = lane_guard_setup_line(&guard);
+            // Seed the macOS /etc/zshrc default so other zsh hosts test it too.
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "{setup} && exec /bin/zsh -ic {}",
+                        quote("print -r -- $HISTFILE")
+                    ),
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("ZDOTDIR", &user_zdotdir)
+                .env("HISTFILE", guard.join(".zsh_history"))
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "history: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("{}\n", user_zdotdir.join(".zsh_history").display()),
+                "history: {output:?}"
+            );
         }
         assert!(!launch_log.exists());
         assert!(!system_log.exists());
@@ -7967,6 +8026,7 @@ mod tests {
             ".zprofile",
             ".zshrc",
             ".zlogin",
+            ".zlogout",
         ] {
             assert_eq!(
                 fs::metadata(guard.join(name)).unwrap().permissions().mode() & 0o777,
