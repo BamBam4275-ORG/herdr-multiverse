@@ -3199,7 +3199,7 @@ fn worktrees_prune_removes_only_the_removed_lanes_guard() {
 
 #[test]
 fn worktrees_prune_warns_and_preserves_symlinked_guards() {
-    // Task, tasks/, project key, lane-guard/, and state itself.
+    // State is trusted; task, tasks/, project key, and lane-guard/ are protected.
     for level in ["task", "tasks", "key", "lane-guard", "state"] {
         let sandbox = Sandbox::new();
         fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
@@ -3231,16 +3231,26 @@ fn worktrees_prune_warns_and_preserves_symlinked_guards() {
         let removed = sandbox.cli(&["worktrees", sandbox.project.to_str().unwrap(), "--prune"]);
         assert_code(&removed, 0);
         assert!(!lane.path.exists(), "{}", stdout(&removed));
-        assert!(
-            stdout(&removed).contains("warning: guard dir cleanup failed"),
-            "{}",
-            stdout(&removed)
-        );
         assert!(fs::symlink_metadata(&linked).unwrap().is_symlink());
-        assert_eq!(
-            fs::read_to_string(guard.join("guard-bin/wrapper")).unwrap(),
-            "untouched"
-        );
+        if level == "state" {
+            assert!(
+                stdout(&removed).contains("guard dir removed"),
+                "{}",
+                stdout(&removed)
+            );
+            assert!(!guard.exists());
+            assert!(target.is_dir());
+        } else {
+            assert!(
+                stdout(&removed).contains("warning: guard dir cleanup failed"),
+                "{}",
+                stdout(&removed)
+            );
+            assert_eq!(
+                fs::read_to_string(guard.join("guard-bin/wrapper")).unwrap(),
+                "untouched"
+            );
+        }
     }
 }
 
