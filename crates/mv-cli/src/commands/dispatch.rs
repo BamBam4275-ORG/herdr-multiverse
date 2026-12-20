@@ -1626,16 +1626,23 @@ fn rebind_free_task_id(
 /// any later result. Prefix matches (`task=foo` vs `task=foo-2`) are not
 /// records of `foo`.
 fn routing_log_names_task(project_root: &Path, task_id: &str) -> bool {
-    let Ok(log_path) = mv_state::log::routing_log_path_for_root(project_root) else {
-        return false;
+    routing_log_names_task_checked(project_root, task_id).unwrap_or(false)
+}
+
+/// [`routing_log_names_task`], with `None` when the log exists but cannot
+/// be located or read: a caller about to delete something must not read
+/// that as "unrecorded". An absent log names nothing (`Some(false)`).
+fn routing_log_names_task_checked(project_root: &Path, task_id: &str) -> Option<bool> {
+    let log_path = mv_state::log::routing_log_path_for_root(project_root).ok()?;
+    let log = match std::fs::read_to_string(log_path) {
+        Ok(log) => log,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     };
-    let Ok(log) = std::fs::read_to_string(log_path) else {
-        return false;
-    };
-    log.lines().any(|line| {
+    Some(log.lines().any(|line| {
         line.split('\t')
             .any(|field| field.strip_prefix("task=").is_some_and(|id| id == task_id))
-    })
+    }))
 }
 
 /// `AccountLookup` over a loaded [`Config`] — a newtype rather than `impl
@@ -4550,6 +4557,9 @@ impl Engine for RealEngine {
         let mut noted_fleet_wait = false;
         let attempt = loop {
             let attempt = runner::dispatch(&mut store, &mut herdr, &current_pane, &timing);
+            if attempt.is_err() {
+                store.discard_unrecorded_attempt();
+            }
             if store.grant_state_warned {
                 grant_state_warned.set(true);
             }
@@ -5465,6 +5475,11 @@ fn discard_unrecorded_leftovers(
         }
     }
     if lane.exists() {
+        // `worktree remove --force` below discards uncommitted work; only
+        // this module's own `.multiverse/` scaffolding may be there.
+        if lane_has_uncommitted_changes(&lane)? {
+            return Err(format!("lane {task_id} has uncommitted changes"));
+        }
         let panes = herdr_records(argv::pane_list(None), "panes")
             .ok_or_else(|| format!("herdr could not list panes to check lane {task_id}"))?;
         if panes.iter().any(|pane| cwd_inside(pane, &lane)) {
@@ -5488,6 +5503,34 @@ fn discard_unrecorded_leftovers(
         let _ = lane_git(project_root, &["update-ref", "-d", base.as_str()]);
     }
     Ok(())
+}
+
+/// Whether `lane`'s working tree or index differs from its checkout
+/// anywhere outside `.multiverse/` (the brief, inputs and other task state
+/// dispatch itself writes there). `Err` when git cannot tell.
+fn lane_has_uncommitted_changes(lane: &Path) -> Result<bool, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(lane)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .output()
+        .map_err(|error| format!("git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git status in lane: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let status = String::from_utf8_lossy(&output.stdout);
+    Ok(status
+        .split('\0')
+        .filter(|record| !record.is_empty())
+        .any(|record| {
+            // A staged rename or copy is a change whatever its paths.
+            let path = record.get(3..).unwrap_or("");
+            matches!(record.as_bytes().first(), Some(b'R' | b'C'))
+                || (path != ".multiverse" && !path.starts_with(".multiverse/"))
+        }))
 }
 
 /// One `git -C project_root` call for [`discard_unrecorded_leftovers`];
@@ -6071,6 +6114,12 @@ pub(super) struct RealDispatchStore {
     /// than rebinding, and [`Self::task_id_taken`] does not count the
     /// ticket itself as a holder. `None` for every live dispatch.
     queued_task: Option<String>,
+    /// Card `20261220-b-9f452d`: the task id [`prepare`](DispatchStore::prepare)
+    /// found wholly unused — no task or input directory, lane, or branch
+    /// under it — before creating anything, so whatever exists under it
+    /// after a failure before `record_dispatch` is this attempt's own.
+    /// Read by [`Self::discard_unrecorded_attempt`].
+    claimed_task: Option<String>,
     /// A drained queue ticket's frozen brief, which
     /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
     /// fresh one. `None` for every live dispatch.
@@ -6169,6 +6218,7 @@ impl RealDispatchStore {
             borrowed_critic: resolved.borrowed_critic,
             pinned_seat: resolved.pinned_seat,
             queued_task: None,
+            claimed_task: None,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -6305,6 +6355,7 @@ impl RealDispatchStore {
             borrowed_critic: false,
             pinned_seat: None,
             queued_task: None,
+            claimed_task: None,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -6697,6 +6748,70 @@ impl RealDispatchStore {
             return Ok(true);
         }
         Ok(self.task_id_has_leftovers(candidate))
+    }
+
+    /// Card `20261220-b-9f452d`: whether nothing at all exists under
+    /// `candidate` yet — every directory [`discard_unrecorded_leftovers`]
+    /// would remove, the lane path, and the owner branch. Checked under the
+    /// project lock just before [`prepare`](DispatchStore::prepare) creates
+    /// anything, so a later rollback can only ever remove what this attempt
+    /// itself created. Anything it cannot inspect counts as present.
+    fn task_id_unused(&self, candidate: &str) -> bool {
+        let state = self.project_root.join(".multiverse");
+        let mut paths = vec![
+            state.join("tasks").join(candidate),
+            state.join("worktrees").join(candidate),
+        ];
+        if let Some(into) = &self.into {
+            let adopted = state.join("worktrees").join(into).join(".multiverse");
+            paths.push(adopted.join("tasks").join(candidate));
+            paths.push(adopted.join("inputs").join(candidate));
+        }
+        let absent = |path: &PathBuf| matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if !paths.iter().all(absent) {
+            return false;
+        }
+        match mv_state::worktrees::Worktrees::new(&self.project_root) {
+            Ok(worktrees) => matches!(worktrees.branch_exists(candidate), Ok(false)),
+            // Not a repository root: no lane or branch can exist under it.
+            Err(_) => true,
+        }
+    }
+
+    /// Card `20261220-b-9f452d`: after a failed [`runner::dispatch`], roll
+    /// back what this attempt created under its own task id when the
+    /// routing log does not name it — a failure (or crash) between
+    /// `prepare` / `write_brief` and `record_dispatch` that nothing would
+    /// otherwise ever reconcile. The same [`discard_unrecorded_leftovers`]
+    /// a drained queue ticket's unrecorded start uses, with its safety
+    /// rules: a lane holding commits or uncommitted changes, one a live
+    /// pane is inside, or one Herdr cannot list panes for is kept, with a
+    /// warning. Runs only for an id [`Self::task_id_unused`] proved empty
+    /// before `prepare` created anything; a recorded failed start is kept
+    /// for inspection, and an unreadable routing log keeps everything.
+    fn discard_unrecorded_attempt(&mut self) {
+        let Some(task_id) = self.claimed_task.take() else {
+            return;
+        };
+        match routing_log_names_task_checked(&self.project_root, &task_id) {
+            Some(false) => {}
+            Some(true) => return,
+            None => {
+                eprintln!(
+                    "warning: dispatch: kept what {task_id} created: the routing log could not \
+                     be read to prove it unrecorded"
+                );
+                return;
+            }
+        }
+        if let Err(reason) = discard_unrecorded_leftovers(
+            &self.config_dir,
+            &self.project_root,
+            &task_id,
+            self.into.as_deref(),
+        ) {
+            eprintln!("warning: dispatch: {task_id} left leftovers: {reason}");
+        }
     }
 
     /// Leftovers a previous dispatch of `candidate` left behind, even when
@@ -7871,6 +7986,9 @@ impl DispatchStore for RealDispatchStore {
             // earlier rebind safe to trust — idempotent in the common case,
             // a fresh answer if the candidate was claimed in between.
             self.task_id = self.collision_rebind(&self.task_id_base)?;
+            self.claimed_task = self
+                .task_id_unused(&self.task_id)
+                .then(|| self.task_id.clone());
 
             // Critic finding 1 / card 20261102-b-0a4062: `--into` continues
             // this task in an already-existing writer's lane (its worktree,
@@ -7911,6 +8029,9 @@ impl DispatchStore for RealDispatchStore {
             // relationship with `recheck_admission`'s early rebind as the
             // isolated branch above.
             self.task_id = self.collision_rebind(&self.task_id_base)?;
+            self.claimed_task = self
+                .task_id_unused(&self.task_id)
+                .then(|| self.task_id.clone());
             self.project_root.clone()
         };
 
