@@ -2879,6 +2879,15 @@ fn run_with(
     for line in grant_expiry_lines(&state_dir, now, dry_run) {
         println!("{line}");
     }
+    // Card `20261220-b-0c58c5`: a Codex lane's registered-suite request that
+    // nobody has served names the host-job start command. Read-only; the
+    // tick never starts the job itself.
+    if tick {
+        for line in super::heavy::suite_request_nudges(&config, None, std::time::SystemTime::now())
+        {
+            println!("{line}");
+        }
+    }
     let read_only = std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
     let stale_only = args.get_flag("stale-only");
     let timing = Timing::default();

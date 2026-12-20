@@ -702,6 +702,20 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
 /// own doc comment for why the split exists.
 pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     run_with(args, &mut HerdrAgents)?;
+    // Card `20261220-b-0c58c5`: name an unserved registered-suite request
+    // and the host-job start command. Read-only, so `--read-only` too.
+    if args.get_flag("reconcile") {
+        if let Ok(config) = super::load_config(args) {
+            let scope = reconcile_scope(args);
+            for line in super::heavy::suite_request_nudges(
+                &config,
+                scope.as_deref(),
+                std::time::SystemTime::now(),
+            ) {
+                println!("{line}");
+            }
+        }
+    }
     // Card `20261208-b-b9ced6` slice 3: a reconcile that settled a worker
     // starts the next queued dispatch into the room it freed (the drain
     // takes `dispatch.lock`, then `queue.lock`). Never under `--read-only`

@@ -191,14 +191,27 @@ fn binding_available(executable: &Path, config_path: &Path) -> bool {
 }
 
 /// Test-feature builds alone accept this fake service-manager query. It
-/// reports the invoking supervisor's PID, as a real fixed host job would.
-fn fake_service_query(path: &Path) {
-    let body = if cfg!(target_os = "macos") {
-        "printf 'state = running\\npid = %s\\n' \"$PPID\""
+/// models a correctly installed fixed host job: the invoking supervisor's PID,
+/// its own program and argv, and the generated definition under `home`.
+fn fake_service_query(path: &Path, home: &Path) {
+    executable(path, &fake_service_job(home, "\"$1\"", "$*"));
+}
+
+/// Shell for a fake job whose program and argv are `program` and `argv`
+/// (shell words, expanded after `set --` of the supervisor's own argv).
+fn fake_service_job(home: &Path, program: &str, argv: &str) -> String {
+    let own = "set -- $(/bin/ps -ww -o command= -p \"$PPID\")";
+    if cfg!(target_os = "macos") {
+        format!(
+            "{own}\nprintf 'gui/1/com.multiverse.heavy-suite-serve = {{\\n\\tpath = %s\\n\\ttype = LaunchAgent\\n\\tstate = running\\n\\tprogram = %s\\n\\targuments = {{\\n' '{}/Library/LaunchAgents/com.multiverse.heavy-suite-serve.plist' {program}\nfor word in {argv}; do printf '\\t\\t%s\\n' \"$word\"; done\nprintf '\\t}}\\n\\tpid = %s\\n\\tresource coalition = {{\\n\\t\\tstate = active\\n\\t}}\\n}}\\n' \"$PPID\"\n",
+            home.display()
+        )
     } else {
-        "printf '%s\\n' \"$PPID\""
-    };
-    executable(path, body);
+        format!(
+            "{own}\nprintf 'MainPID=%s\\nExecStart={{ path=%s ; argv[]=%s ; ignore_errors=no ; pid=%s }}\\nFragmentPath=%s\\n' \"$PPID\" {program} \"{argv}\" \"$PPID\" '{}/.config/systemd/user/multiverse-heavy-suite.service'\n",
+            home.display()
+        )
+    }
 }
 
 #[test]
@@ -476,7 +489,7 @@ impl Fixture {
         for dir in ["home", "config", "state", "codex", "main", "hostile-path"] {
             private_directory(&fixture.path(dir));
         }
-        fake_service_query(&fixture.path("service-query"));
+        fake_service_query(&fixture.path("service-query"), &fixture.path("home"));
         executable(&fixture.path("fake-herdr"), "exit 99");
         executable(
             &fixture.path("fake-codex"),
@@ -585,7 +598,10 @@ impl Fixture {
                 .current_dir(self.lane("aaaaaa"));
         } else {
             command.arg("--config").arg(config).args(words).current_dir(
-                if matches!(words.get(1).copied(), Some("suite-rule" | "suite-serve")) {
+                if matches!(
+                    words.get(1).copied(),
+                    Some("suite-rule" | "suite-serve" | "suite-service")
+                ) {
                     PathBuf::from("/")
                 } else {
                     self.path("main")
@@ -2447,4 +2463,178 @@ fn spawn_with_busy_retry_does_not_retry_other_io_errors() {
         assert_eq!(calls, 1, "{kind:?} must not be retried");
         assert_eq!(error.kind(), kind);
     }
+}
+
+/// `heavy suite-service` without a Fixture: lane refusals and the test-build
+/// guard run before any config, HOME or service-manager access.
+fn bare_suite_service(home: &Path, cwd: &Path, words: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_multiverse"));
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("HERDR_BIN_PATH", "/dev/null")
+        .env("HERDR_PLUGIN_CONFIG_DIR", home.join("unopened-config"))
+        .env("HERDR_PLUGIN_STATE_DIR", home.join("unopened-state"))
+        .arg("--config")
+        .arg(home.join("missing-config.toml"))
+        .args(["heavy", "suite-service"])
+        .args(words)
+        .current_dir(cwd)
+        .stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn suite_service_refuses_from_lanes_before_touching_home_or_the_service_manager() {
+    let temp = target_temp();
+    let home = temp.path().canonicalize().unwrap().join("home");
+    private_directory(&home);
+    let lane = temp
+        .path()
+        .join("project/.multiverse/worktrees/20260101-builder-aaaaaa");
+    private_directory(&lane);
+    for words in [
+        &["install"][..],
+        &["install", "--yes"],
+        &["uninstall", "--yes"],
+        &["status"],
+    ] {
+        let output = command_output(&mut bare_suite_service(&home, &lane, words));
+        code(&output, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot run from a dispatched lane"),
+            "{words:?}"
+        );
+        let output = command_output(
+            bare_suite_service(&home, Path::new("/"), words)
+                .env("MULTIVERSE_TASK_ID", "20260101-builder-aaaaaa"),
+        );
+        code(&output, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot run from a dispatched lane"),
+            "{words:?}"
+        );
+    }
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+}
+
+#[test]
+fn test_feature_builds_refuse_to_install_or_remove_without_an_injected_manager() {
+    if !cfg!(feature = "test-heavy-suite") {
+        return;
+    }
+    let temp = target_temp();
+    let home = temp.path().canonicalize().unwrap().join("home");
+    private_directory(&home);
+    for words in [&["install", "--yes"][..], &["uninstall", "--yes"]] {
+        let output = command_output(&mut bare_suite_service(&home, Path::new("/"), words));
+        code(&output, 1);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("test-feature builds never install"),
+            "{words:?}"
+        );
+    }
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+}
+
+/// Logs each service-manager call; reports the fixed job as not loaded.
+fn logging_service_manager(fixture: &Fixture) {
+    let log = fixture.path("manager.log");
+    let body = if cfg!(target_os = "macos") {
+        format!(
+            "printf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in print) exit 113 ;; esac\n",
+            log.display()
+        )
+    } else {
+        format!(
+            "printf '%s\\n' \"$*\" >> '{}'\ncase \"$2\" in show) printf 'MainPID=0\\nExecStart=\\nFragmentPath=\\n' ;; esac\n",
+            log.display()
+        )
+    };
+    executable(&fixture.path("service-query"), &body);
+}
+
+#[test]
+fn suite_service_previews_installs_reports_and_uninstalls_through_the_injected_manager() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    logging_service_manager(&fixture);
+    let definitions: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![fixture.path("home/Library/LaunchAgents/com.multiverse.heavy-suite-serve.plist")]
+    } else {
+        vec![
+            fixture.path("home/.config/systemd/user/multiverse-heavy-suite.service"),
+            fixture.path("home/.config/systemd/user/multiverse-heavy-suite.timer"),
+        ]
+    };
+    let log = || fs::read_to_string(fixture.path("manager.log")).unwrap_or_default();
+    let preview = command_output(&mut fixture.command(&["heavy", "suite-service", "install"]));
+    code(&preview, 0);
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    for needle in [
+        fixture.path("multiverse").to_str().unwrap(),
+        fixture.path("config/config.toml").to_str().unwrap(),
+        "suite-serve",
+        "Nothing was written or loaded",
+    ] {
+        assert!(stdout.contains(needle), "{needle}\n{stdout}");
+    }
+    assert!(definitions.iter().all(|path| !path.exists()));
+    assert!(!log().contains("bootstrap") && !log().contains("enable"));
+    code(
+        &command_output(&mut fixture.command(&["heavy", "suite-service", "install", "--yes"])),
+        0,
+    );
+    assert!(definitions.iter().all(|path| path.is_file()));
+    let expected = if cfg!(target_os = "macos") {
+        format!("bootstrap gui/{}", rustix::process::getuid().as_raw())
+    } else {
+        "--user enable --now multiverse-heavy-suite.timer".to_owned()
+    };
+    assert!(log().contains(&expected), "{}", log());
+    let status = command_output(&mut fixture.command(&["heavy", "suite-service", "status"]));
+    code(&status, 0);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("(installed, current)"));
+    code(
+        &command_output(&mut fixture.command(&["heavy", "suite-service", "uninstall", "--yes"])),
+        0,
+    );
+    assert!(definitions.iter().all(|path| !path.exists()));
+    assert!(!fixture.path("state/heavy").exists());
+}
+
+#[test]
+fn supervisor_refuses_a_job_running_another_program_config_or_definition() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let home = fixture.path("home");
+    let lane_home = fixture.lane("aaaaaa");
+    for (home, program, argv) in [
+        (&home, "/bin/sh", "/bin/sh $2 $3 $4 $5"),
+        (&home, "\"$1\"", "$1 $2 /etc/other.toml $4 $5"),
+        (
+            &home,
+            "\"$1\"",
+            "$1 $2 $3 $4 $5 --task 20260101-builder-aaaaaa",
+        ),
+        (&lane_home, "\"$1\"", "$*"),
+    ] {
+        executable(
+            &fixture.path("service-query"),
+            &fake_service_job(home, program, argv),
+        );
+        let output = serve(&fixture);
+        code(&output, 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("requires the fixed host service job")
+                || stderr.contains("cannot run from a dispatched lane"),
+            "{argv}: {stderr}"
+        );
+    }
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(!fixture.path("main/ran").exists());
 }
