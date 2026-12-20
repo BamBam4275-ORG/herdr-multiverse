@@ -1930,6 +1930,32 @@ fn exit_record(dir: &Path, id: &str) -> serde_json::Value {
 }
 
 #[test]
+fn suite_serve_rejects_task_option_before_config_or_service_access() {
+    let temp = target_temp();
+    let home = temp.path().canonicalize().unwrap().join("home");
+    private_directory(&home);
+    for task in ["20260101-builder-aaaaaa", "../x"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_multiverse"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("HERDR_BIN_PATH", "/dev/null")
+            .env("HERDR_PLUGIN_CONFIG_DIR", home.join("unopened-config"))
+            .env("HERDR_PLUGIN_STATE_DIR", home.join("unopened-state"))
+            .arg("--config")
+            .arg(home.join("missing-config.toml"))
+            .args(["heavy", "suite-serve", "--task", task])
+            .current_dir(&home)
+            .stdin(Stdio::null());
+        let output = command_output(&mut command);
+        code(&output, 2);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--task'"));
+    }
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+}
+
+#[test]
 fn suite_serve_runs_only_outside_lanes_and_reports_nothing_pending() {
     let Some(fixture) = Fixture::new() else {
         return;
@@ -1951,10 +1977,6 @@ fn suite_serve_runs_only_outside_lanes_and_reports_nothing_pending() {
             .env("MULTIVERSE_TASK_ID", "20260101-builder-aaaaaa"),
     );
     code(&tagged, 1);
-    code(
-        &command_output(&mut fixture.command(&["heavy", "suite-serve", "--task", "../x"])),
-        2,
-    );
     assert!(!fixture.path("state/heavy").exists());
     assert!(!fixture.path("main/ran").exists());
 }
