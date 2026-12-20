@@ -2249,15 +2249,26 @@ unsandboxed process running as the same user:
   there, but no lane writes. Creation and replacement use held directory
   descriptors with `O_NOFOLLOW|O_DIRECTORY` and inode checks before and after
   publication; symlinks and replaced directories refuse regeneration.
-  It holds three POSIX `sh` wrappers (mode `0755`). Worktree prune/archive
+  It holds three POSIX `sh` wrappers (mode `0755`) and shell startup files
+  (mode `0600`), all published through the same no-follow writer. Worktree prune/archive
   and unrecorded dispatch cleanup remove the removed lane's fleet-state guard
   directory; unsafe cleanup paths are refused and prune reports a warning
   without failing.
   On the command route, the first line of
-  `launch.sh` is `PATH='<guard>'"${PATH:+:$PATH}" && export PATH`, and the
-  second line is the launch line that the dispatch preview prints. On the
-  native `agent start` route, the same words are appended to the setup
-  line typed into the pane.
+  `launch.sh` sources `<guard>/lane-env.sh`, and the second line is the
+  launch line that the dispatch preview prints. On the native `agent start`
+  route, the same source command is appended to the setup line typed into
+  the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
+  `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, and
+  `.zlogout` files chain the user's existing startup and logout files, then
+  restore the guard prefix after system and user startup. The original
+  `ZDOTDIR` (or HOME) is retained, including changes made by those user files.
+  Before sourcing the user's `.zshrc`, the hook corrects macOS's default
+  `HISTFILE` from `<guard>/.zsh_history` to the user's `ZDOTDIR/.zsh_history`;
+  the user file can still choose its own history path. The bash hook chains
+  an existing readable `BASH_ENV` file, then restores the prefix.
+  Existing `BASH_ENV` values must name a file directly; shell expansions
+  within that value are not evaluated by the chaining hook.
   - `launchctl` passes `print`, `list`, `print-disabled`, `print-cache`,
     `blame`, `version`, `help`, `procinfo` and `hostinfo` to
     `/bin/launchctl`.
@@ -2281,6 +2292,21 @@ unsandboxed process running as the same user:
     the real binary. Dispatch writes its absolute path into each wrapper.
     `multiverse timer install|refresh|remove` run from inside a lane is
     refused in the same way. Run it from an operator shell.
+  - On macOS, login shells run `path_helper` from `/etc/zprofile` or
+    `/etc/profile`, which can move a prepended directory behind `/bin`.
+    On 2026-12-20, a Codex lane with the guard in its launch script resolved
+    `launchctl` to `/bin/launchctl`; its shell reported `/bin/zsh 569X`,
+    a non-login shell. This establishes lost PATH priority, not where it
+    was lost. The generated hooks restore priority for ordinary zsh startup
+    and noninteractive bash, including `zsh -lc` and `bash -lc`. They require
+    the vendor to preserve `ZDOTDIR` and `BASH_ENV` and allow startup files.
+    `zsh -f` and interactive bash are outside this coverage. Noninteractive
+    `sh -lc` runs `/etc/profile` (`path_helper`) on macOS but reads neither
+    `ENV` nor `BASH_ENV`, so nothing restores the prefix; plain `sh -c` keeps
+    it. Claude Code's Bash tool was observed to keep a prepended directory
+    first. A Grok lane reported that its shell reaches `/bin/launchctl` by
+    name. When a vendor's shell loses the guard prefix, its calls depend on
+    the vendor deny rules described below.
 - **Claude deny rules.** A dispatched Claude seat's `--disallowedTools`
   gets both `Bash(<name> <subcommand>)` and
   `Bash(<name> <subcommand> *)` for each state-changing `launchctl`
@@ -2330,7 +2356,9 @@ Limits:
 
 - The `PATH` guard only catches a name that is looked up on `PATH`. A
   direct call to `/bin/launchctl` skips it. The Claude deny rules block
-  covered absolute binaries outright, and so do the Grok deny rules.
+  covered absolute binaries outright. Grok's deny rules cover those paths
+  when its command matcher recognizes the call, subject to the parsing
+  limit below.
   Codex lanes have no such list. The Codex seatbelt was observed to deny
   `launchctl submit` and `bootstrap`; `bootout` was not probed.
 - PATH reassignment (`PATH=/bin:/usr/bin`), `env -i`, shell rc files and
@@ -2339,20 +2367,12 @@ Limits:
   Fleet-state placement prevents Codex seatbelt lane writes, but is not
   same-user isolation for other vendors. Regeneration repairs edited wrappers
   only at launch or the never-started retry.
-- On macOS, a login shell (`zsh -l`, `bash -l`, `sh -l`) runs
-  `path_helper` from `/etc/zprofile` or `/etc/profile`. That moves a
-  prepended directory behind `/bin`, so a vendor that runs each command in
-  a login shell reaches `/bin/launchctl` by name. Claude Code's Bash tool
-  was observed to keep a prepended directory first. Whether Codex's shell
-  tool does was not verified. A Grok lane reported that its shell reaches
-  `/bin/launchctl` by name, so on Grok seats the deny rules, not the
-  wrapper, are what block a state-changing call.
 - Under `--always-approve`, Grok runs a command it cannot split into
   plain segments (command substitution, backticks, a subshell, control
   flow) unless a deny rule matches the whole string. A call such as
   `$(command -v launchctl) bootout ...` therefore passes the Grok deny
   rules.
-- A bare-name deny-list prefix rule cannot see a verb that comes after an
+- A Claude bare-name deny-list prefix rule cannot see a verb that comes after an
   option (`systemctl --user stop x`), an empty argument, or a call made
   through `sh -c` or `env`. The whole-command absolute denies cover options
   before verbs on those absolute paths. A call through `sh -c` or `env` is
