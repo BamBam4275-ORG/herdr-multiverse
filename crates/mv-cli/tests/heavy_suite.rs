@@ -2666,3 +2666,43 @@ fn supervisor_refuses_a_job_running_another_program_config_or_definition() {
     assert!(!fixture.path("state/heavy").exists());
     assert!(!fixture.path("main/ran").exists());
 }
+
+#[test]
+fn supervisor_refuses_a_matching_systemd_job_with_another_main_pid_before_config_or_state() {
+    // Keep the fixture type-checked on macOS; runtime identity is Linux-only.
+    if !cfg!(target_os = "linux") {
+        report_integration("skipped (systemd supervisor requires Linux)");
+        return;
+    }
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    // The path must remain canonical for own_suite_job_spec, but loading this
+    // config would report a parse error instead of the required PID refusal.
+    fs::write(fixture.path("config/config.toml"), "[invalid config").unwrap();
+    let valid = fake_service_job(&fixture.path("home"), "\"$1\"", "$*");
+    let log = fixture.path("query-ran");
+    let query = |body: &str| {
+        executable(
+            &fixture.path("service-query"),
+            &format!("printf 'queried\\n' >> '{}'\n{body}", log.display()),
+        );
+    };
+    query(&valid);
+    let control = serve(&fixture);
+    code(&control, 3);
+    assert!(
+        !String::from_utf8_lossy(&control.stderr).contains("requires the fixed host service job")
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "queried\n");
+    let wrong_pid = valid.replacen("\\n' \"$PPID\"", "\\n' \"$((PPID+1))\"", 1);
+    assert_ne!(wrong_pid, valid);
+    query(&wrong_pid);
+    let output = serve(&fixture);
+    code(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("requires the fixed host service job's main PID"));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "queried\nqueried\n");
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(!fixture.path("main/ran").exists());
+}
