@@ -2140,13 +2140,24 @@ config load. The profile is never combined with
 A lane never needs to change a service manager, and one bad call can do
 host-wide damage: `launchctl bootout gui/<uid>/$D` with `$D` empty boots
 out the whole GUI domain and logs the operator out. Every dispatched lane,
-council seats included, therefore gets these layers, whatever its vendor
-or launch route:
+council seats included, therefore gets accidental-call protection on both
+launch routes. These layers do not enforce a security boundary against an
+unsandboxed process running as the same user:
 
 - **A `PATH` guard.** On each launch, and again on the never-started
-  retry, dispatch rewrites `.multiverse/tasks/<task>/guard-bin/` (mode
-  `0700`) in the lane's own working directory. It holds three POSIX `sh`
-  wrappers (mode `0755`). On the command route, the first line of
+  retry, dispatch rewrites
+  `<fleet-state>/lane-guard/<project-key>/tasks/<task>/guard-bin/` (mode
+  `0700`). The project key is the absolute project root encoded as hex,
+  split into components of at most 120 characters. Fleet state comes only
+  from dispatch's bound `MULTIVERSE_STATE_DIR` launch value, resolving
+  `HERDR_PLUGIN_STATE_DIR`. A missing or relative launch value refuses
+  launch. Codex's fleet permission profile permits reading and execution
+  there, but no lane writes. Creation and replacement use held directory
+  descriptors with `O_NOFOLLOW|O_DIRECTORY` and inode checks before and after
+  publication; symlinks and replaced directories refuse regeneration.
+  It holds three POSIX `sh` wrappers (mode `0755`). Guard directories remain
+  in fleet state after task removal; the runner has no prune hook.
+  On the command route, the first line of
   `launch.sh` is `PATH='<guard>'"${PATH:+:$PATH}" && export PATH`, and the
   second line is the launch line that the dispatch preview prints. On the
   native `agent start` route, the same words are appended to the setup
@@ -2165,7 +2176,7 @@ or launch route:
     hide the real verb.
   - `launchd` (`/sbin/launchd` is the only other launchd tool on `PATH`)
     is always refused.
-  - Every other call exits 126 and runs nothing. That covers
+  - Other calls that reach a wrapper exit 126 and run nothing. That covers
     state-changing and unknown subcommands, a missing subcommand, an
     empty argument, and an argument ending in `/` (a domain-only target).
     The refusal prints
@@ -2175,20 +2186,24 @@ or launch route:
     `multiverse timer install|refresh|remove` run from inside a lane is
     refused in the same way. Run it from an operator shell.
 - **Claude deny rules.** A dispatched Claude seat's `--disallowedTools`
-  gets `Bash(<name> <subcommand> *)` for each state-changing `launchctl`
+  gets both `Bash(<name> <subcommand>)` and
+  `Bash(<name> <subcommand> *)` for each state-changing `launchctl`
   subcommand (`bootout`, `bootstrap`, `remove`, `load`, `unload`,
   `submit`, `kill`, `kickstart`, `enable`, `disable`, `reboot`, ...). It
   gets the same for each state-changing `systemctl` verb (`start`, `stop`,
   `restart`, `enable`, `disable`, `mask`, `unmask`, `edit`,
   `set-environment`, `daemon-reload`, ...). Each rule appears under the
   bare name and every absolute path (`/bin/launchctl`,
-  `/usr/bin/systemctl`, `/bin/systemctl`). `launchd` and `/sbin/launchd`
-  are denied too (`mv_engine::trust::service_manager_never_list`). The
-  Nexus's own launch does not get these rules, because the operator or
+  `/usr/bin/systemctl`, `/bin/systemctl`). The absolute binaries also get
+  whole-command denies (`Bash(<path>)` and `Bash(<path> *)`) because a
+  fixed verb prefix misses options before the verb. This denies absolute
+  read-only calls too; use `launchctl` or `systemctl` by name for queries.
+  `launchd` and `/sbin/launchd` are denied too
+  (`mv_engine::trust::service_manager_never_list`). The Nexus's own launch does not get these rules, because the operator or
   Nexus starts the heavy-suite service with `launchctl kickstart`.
 - **Grok deny rules.** The same rules are appended to `grok_never_list`,
-  in the same `Bash(... *)` syntax. The Rust dispatch does not yet pass
-  that list to Grok seats, so only the `PATH` guard applies to them today.
+  in the same exact and argument-wildcard `Bash(...)` syntax. The Rust
+  dispatch does not yet pass that list to Grok seats, so only the `PATH` guard applies to them today.
 - **Codex: no exec-policy rule.** Codex loads `prefix_rule` files only
   from `CODEX_HOME/rules`, which is the operator's per-account rules
   directory. Dispatch never writes there (see
@@ -2201,20 +2216,28 @@ or launch route:
 Limits:
 
 - The `PATH` guard only catches a name that is looked up on `PATH`. A
-  direct call to `/bin/launchctl` skips it. The Claude deny rules include
-  the absolute forms, and so does the Grok list once it is wired in.
-  Codex lanes have no such list. The Codex seatbelt was observed to deny
+  direct call to `/bin/launchctl` skips it. The Claude deny rules block
+  covered absolute binaries outright, and so does the Grok list once it is
+  wired in. Codex lanes have no such list. The Codex seatbelt was observed to deny
   `launchctl submit` and `bootstrap`; `bootout` was not probed.
+- PATH reassignment (`PATH=/bin:/usr/bin`), `env -i`, shell rc files and
+  command wrappers can remove or reorder the prefix. An unsandboxed lane
+  running as the same user can edit the wrappers or rename their directory.
+  Fleet-state placement prevents Codex seatbelt lane writes, but is not
+  same-user isolation for other vendors. Regeneration repairs edited wrappers
+  only at launch or the never-started retry.
 - On macOS, a login shell (`zsh -l`, `bash -l`, `sh -l`) runs
   `path_helper` from `/etc/zprofile` or `/etc/profile`. That moves a
   prepended directory behind `/bin`, so a vendor that runs each command in
   a login shell reaches `/bin/launchctl` by name. Claude Code's Bash tool
   was observed to keep a prepended directory first. Whether Codex's shell
   tool does was not verified.
-- A deny-list prefix rule cannot see a verb that comes after an option
-  (`systemctl --user stop x`), an empty argument, or a call made through
-  `sh -c` or `env`. The `PATH` guard refuses those when they are reached
-  by name.
+- A bare-name deny-list prefix rule cannot see a verb that comes after an
+  option (`systemctl --user stop x`), an empty argument, or a call made
+  through `sh -c` or `env`. The whole-command absolute denies cover options
+  before verbs on those absolute paths. A call through `sh -c` or `env` is
+  parsed by the wrapper only if it still resolves through the guarded PATH;
+  state-changing or malformed calls reaching it are refused.
 - `loginctl`, `systemd-run`, `osascript` and `shutdown` are not wrapped.
   `systemd-run --user --scope` is how lanes cap build memory on Linux
   hosts.

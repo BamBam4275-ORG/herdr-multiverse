@@ -211,18 +211,14 @@ const LAUNCHCTL_NAMES: &[&str] = &["launchctl", "/bin/launchctl"];
 /// Names a lane can reach `systemctl` by: bare, and both usual absolute paths.
 const SYSTEMCTL_NAMES: &[&str] = &["systemctl", "/usr/bin/systemctl", "/bin/systemctl"];
 
-/// Bash denies for every state-changing service-manager call a dispatched
-/// lane could make (card `20261220-b-b69dd6`): each
-/// [`LAUNCHCTL_STATE_CHANGING`] and [`SYSTEMCTL_STATE_CHANGING`] entry
-/// under every bare and absolute name, plus `launchd` itself. Same
-/// `Bash(<prefix> *)` shape as the existing rules, which both Claude's
-/// `--disallowedTools` and grok's `--deny` accept.
+/// Accidental-call protection for dispatched lanes: exact and argument-taking
+/// state-changing pairs, plus whole-command denies for absolute binaries and
+/// `launchd`. Absolute calls must use the wrapper by name even for queries,
+/// because a fixed verb prefix cannot handle options before the verb.
 ///
-/// A prefix rule cannot see a verb that follows an option
-/// (`systemctl --user stop x`), an empty argument, or a call through
-/// `sh -c`/`env`; the lane's `PATH` guard (`runner::LANE_GUARD_DIR`)
-/// refuses those by name. Never attach this to a Nexus: the operator or
-/// Nexus starts the heavy-suite service with `launchctl kickstart`.
+/// Bare-name prefix rules still miss option-before-verb and indirect calls;
+/// the PATH wrapper handles these only while its PATH entry is preserved.
+/// Never attach this to a Nexus, which starts the heavy-suite service.
 pub fn service_manager_never_list() -> Vec<String> {
     let launchctl = LAUNCHCTL_NAMES
         .iter()
@@ -232,9 +228,20 @@ pub fn service_manager_never_list() -> Vec<String> {
         .flat_map(|name| SYSTEMCTL_STATE_CHANGING.iter().map(move |sub| (name, sub)));
     let mut rules: Vec<String> = launchctl
         .chain(systemctl)
-        .map(|(name, sub)| format!("Bash({name} {sub} *)"))
+        .flat_map(|(name, sub)| {
+            [
+                format!("Bash({name} {sub})"),
+                format!("Bash({name} {sub} *)"),
+            ]
+        })
         .collect();
-    for name in ["launchd", "/sbin/launchd"] {
+    for name in [
+        "/bin/launchctl",
+        "/usr/bin/systemctl",
+        "/bin/systemctl",
+        "launchd",
+        "/sbin/launchd",
+    ] {
         rules.push(format!("Bash({name})"));
         rules.push(format!("Bash({name} *)"));
     }
@@ -623,7 +630,76 @@ mod tests {
         }
     }
 
-    /// Read-only queries stay allowed, and the Nexus's own launch never
+    /// Match the exact and trailing argument-wildcard forms generated here.
+    /// This models the rule grammar, not a vendor-runtime integration test.
+    fn service_rule_matches(rule: &str, command: &str) -> bool {
+        let Some(body) = rule
+            .strip_prefix("Bash(")
+            .and_then(|body| body.strip_suffix(')'))
+        else {
+            return false;
+        };
+        if let Some(prefix) = body.strip_suffix(" *") {
+            command
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(' '))
+        } else {
+            body == command
+        }
+    }
+
+    #[test]
+    fn service_manager_rules_match_exact_and_absolute_option_before_verb_calls() {
+        let home = Path::new("/home/demo");
+        let claude = claude_specialist_launch_args(
+            &home.join(".claude"),
+            home,
+            Path::new("/home/demo/directives"),
+            "task",
+            Path::new("/projects/demo"),
+        );
+        let grok = grok_never_list(home);
+        for rules in [&claude, &grok] {
+            let denied =
+                |command: &str| rules.iter().any(|rule| service_rule_matches(rule, command));
+            for (names, verbs) in [
+                (LAUNCHCTL_NAMES, LAUNCHCTL_STATE_CHANGING),
+                (SYSTEMCTL_NAMES, SYSTEMCTL_STATE_CHANGING),
+            ] {
+                for name in names {
+                    for verb in verbs {
+                        assert!(denied(&format!("{name} {verb}")), "exact {name} {verb}");
+                        assert!(
+                            denied(&format!("{name} {verb} example")),
+                            "arguments {name} {verb}"
+                        );
+                    }
+                }
+            }
+            for command in [
+                "/usr/bin/systemctl --user stop x",
+                "/bin/systemctl --user reboot",
+                "/bin/launchctl --system reboot",
+                "/usr/bin/systemctl",
+                "/bin/systemctl",
+                "/bin/launchctl",
+                "/usr/bin/systemctl --user status x",
+            ] {
+                assert!(denied(command), "{command}");
+            }
+            for command in [
+                "systemctl status x",
+                "systemctl --user status x",
+                "launchctl list",
+                "systemctl rebooted x",
+                "launchctl rebooted",
+            ] {
+                assert!(!denied(command), "{command}");
+            }
+        }
+    }
+
+    /// Bare read-only queries stay allowed, and the Nexus's own launch never
     /// carries the service-manager denies (it starts the heavy-suite
     /// service with `launchctl kickstart`).
     #[test]

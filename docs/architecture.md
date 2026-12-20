@@ -323,27 +323,37 @@ ceilings, and shared-host timing limitations.
 
 ## Lane safety
 
-Dispatched lanes run vendor CLIs with permission prompts bypassed, so
-anything a lane must never do is enforced at launch rather than trusted to
-the brief. One such rule is that a lane never changes a service manager.
-`mv-engine::runner` writes a per-task guard directory of POSIX `sh`
-wrappers (`launchctl`, `systemctl`, `launchd`) and puts it first on the
-pane's `PATH`, on both launch routes. A wrapper passes read-only queries
-to the real binary, whose absolute path dispatch writes into it. Every
-other call exits 126 without running anything, including any call with
-an empty argument or a domain-only target. `mv-engine::trust::service_manager_never_list`
-adds the state-changing subcommands, bare and by absolute path, to each
-dispatched Claude seat's `--disallowedTools` and to the Grok never list.
-Codex lanes get no extra rule, because Codex reads exec-policy rules only
-from the operator's own rules directory.
+Dispatched lanes run vendor CLIs with permission prompts bypassed.
+Service-manager wrappers provide accidental-call protection for mistakes such
+as an empty cleanup variable. They do not enforce a security boundary against
+an unsandboxed process running as the same user.
 
-The layers overlap but each one has a gap. A direct `/bin/launchctl` call
-skips the `PATH` guard, and Codex lanes have no deny list to catch it.
-The Codex seatbelt was observed to deny `submit` and `bootstrap`;
-`bootout` was not probed. A macOS login shell's `path_helper` moves the
-guard behind `/bin`. A prefix deny rule cannot see a verb that follows an
-option. See [configuration](configuration.md#lane-service-manager-guard)
-for the allow lists and limits.
+`mv-engine::runner` writes per-task POSIX `sh` wrappers (`launchctl`,
+`systemctl`, `launchd`) below `<fleet-state>/lane-guard/<project-key>/tasks/<task>/guard-bin/`.
+The project key encodes the absolute project root as hex, split into path
+components. Fleet state comes from dispatch's bound `MULTIVERSE_STATE_DIR`
+launch value, which resolves `HERDR_PLUGIN_STATE_DIR`; missing or relative
+values refuse launch. The Codex lane can read and execute the wrappers but
+cannot write this subtree through its fleet permission profile.
+Creation and replacement use no-follow directory descriptors and validate each
+directory's inode before and after publication, refusing symlinks or changed
+components. Both launch routes put the guard first on the pane's `PATH`.
+Calls reaching a wrapper pass its read-only allow list to the real binary;
+other calls reaching it exit 126. Claude deny rules cover exact and
+argument-taking state-changing pairs and deny the covered absolute binaries
+outright, including queries, so queries must use names on `PATH`. The Grok
+never list contains the same rules, but dispatch does not yet supply that list
+to Grok seats. Codex has no extra exec-policy rule.
+
+PATH reassignment, `env -i`, shell rc files, command wrappers and macOS login
+shell `path_helper` can discard or reorder the prefix. An unsandboxed same-user
+lane can edit the wrappers. Direct absolute calls bypass the wrappers for
+vendors without active deny rules. Bare-name prefix rules also miss verbs
+after options; the wrapper catches these only when reached through the guarded
+PATH. Guard directories remain in fleet state after task removal; cleanup is
+not part of the runner's lifecycle. See
+[configuration](configuration.md#lane-service-manager-guard) for allow lists
+and limits.
 
 ## Design decisions we rejected
 

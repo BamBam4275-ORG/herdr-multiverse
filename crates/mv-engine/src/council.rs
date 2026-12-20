@@ -1861,6 +1861,14 @@ mod tests {
             environment: vec![
                 ("CODEX_HOME".into(), config.to_string_lossy().into_owned()),
                 ("MULTIVERSE_NEXUS_TOKEN".into(), "parent-nexus-token".into()),
+                (
+                    "MULTIVERSE_STATE_DIR".into(),
+                    runtime
+                        .canonicalize()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
             ],
             clear_auth: vec!["OPENAI_API_KEY".into()],
             command: None,

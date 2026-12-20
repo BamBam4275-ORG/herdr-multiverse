@@ -572,7 +572,7 @@ fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, R
     Ok(path)
 }
 
-/// The lane guard directory's name inside a task directory (card
+/// The lane guard directory's name below fleet state (card
 /// `20261220-b-b69dd6`).
 pub const LANE_GUARD_DIR: &str = "guard-bin";
 
@@ -669,7 +669,9 @@ impl LaneGuardBinaries {
 
 fn is_lane_guard_dir(dir: &Path) -> bool {
     dir.file_name() == Some(LANE_GUARD_DIR.as_ref())
-        && dir.components().any(|c| c.as_os_str() == ".multiverse")
+        && dir
+            .components()
+            .any(|c| c.as_os_str() == ".multiverse" || c.as_os_str() == "lane-guard")
 }
 
 fn find_systemctl(guard_dir: &Path, path: Option<&std::ffi::OsStr>) -> PathBuf {
@@ -788,37 +790,58 @@ pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, Strin
     ]
 }
 
-/// (Re)writes the lane guard directory `dir` (`0700`) and its `0755`
-/// wrappers. Each wrapper is replaced by rename, so a lane already running
-/// from an earlier attempt never sees a missing wrapper and falls through
-/// to the real binary. A symlink or file at `dir` is refused rather than
-/// followed or removed.
+/// (Re)writes the fleet-state guard directory (`0700`) and its `0755`
+/// wrappers through no-follow directory descriptors. Refuses symlinked or
+/// replaced components rather than redirecting dispatch's writes.
 pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), RunnerError> {
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dir)?.is_dir() {
-                return Err(RunnerError::Refused(format!(
-                    "lane guard {} is not a real directory",
-                    dir.display()
-                )));
-            }
-        }
-        Err(e) => return Err(e.into()),
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    for (name, script) in lane_guard_scripts(binaries) {
-        mv_core::atomic::write_atomic_with_mode(&dir.join(name), script.as_bytes(), 0o755)?;
-    }
+    let scripts = lane_guard_scripts(binaries);
+    let files: Vec<_> = scripts
+        .iter()
+        .map(|(name, script)| (*name, script.as_bytes(), 0o755))
+        .collect();
+    mv_core::atomic::write_atomic_files_nofollow(dir, &files)?;
     Ok(())
 }
 
-/// Card `20261220-b-b69dd6`: writes this task's lane guard directory
-/// inside its own `.multiverse/tasks/<task>/` and returns it. Every route
-/// prepends it to the pane shell's `PATH` with [`lane_guard_path_line`],
-/// so a lane's `launchctl`/`systemctl`/`launchd` resolve to the wrappers.
+/// Bind the guard to dispatch's resolved fleet state, never ambient config.
+/// The project key is a stable encoding of the absolute root, split into
+/// components so even long paths fit filesystem component limits.
+fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let state = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            RunnerError::Refused(
+                "lane guard requires an absolute MULTIVERSE_STATE_DIR in the launch environment"
+                    .into(),
+            )
+        })?;
+    let mut dir = state.join("lane-guard");
+    let key: String = launch
+        .project_root
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    for chunk in key.as_bytes().chunks(120) {
+        dir.push(std::str::from_utf8(chunk).expect("hex project key"));
+    }
+    dir.push("tasks");
+    dir.push(&launch.task_id);
+    dir.push(LANE_GUARD_DIR);
+    Ok(dir)
+}
+
+/// Install accidental-call protection outside the lane worktree. Both launch
+/// routes prepend this directory to the environment supplied to the vendor.
 fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
-    let dir = task_dir(launch).join(LANE_GUARD_DIR);
+    let dir = lane_guard_dir(launch)?;
     write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir))?;
     Ok(dir)
 }
@@ -4518,7 +4541,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(fs::canonicalize(path).unwrap())
         }
     }
     impl Drop for Sandbox {
@@ -5924,7 +5947,13 @@ mod tests {
             seat: "test-seat".into(),
             brief: "scoped task\n".into(),
             native_args: argv::native_args("test-model", "codex", Some("high"), &cwd),
-            environment: vec![("CODEX_HOME".into(), config.to_string_lossy().into_owned())],
+            environment: vec![
+                ("CODEX_HOME".into(), config.to_string_lossy().into_owned()),
+                (
+                    "MULTIVERSE_STATE_DIR".into(),
+                    runtime.to_string_lossy().into_owned(),
+                ),
+            ],
             clear_auth: vec!["OPENAI_API_KEY".into()],
             command: None,
         };
@@ -7475,7 +7504,7 @@ mod tests {
             format!(
                 "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN && {}",
                 quote(&task.launch.cwd.to_string_lossy()),
-                lane_guard_path_line(&task_dir(&task.launch).join(LANE_GUARD_DIR))
+                lane_guard_path_line(&lane_guard_dir(&task.launch).unwrap())
             )
         );
         assert!(!task_dir(&task.launch).join("launch.sh").exists());
@@ -7484,7 +7513,7 @@ mod tests {
 
     /// `launch.sh` exactly as `write_launch_script` writes it for `line`.
     fn guarded_launch_script(launch: &PreparedLaunch, line: &str) -> String {
-        let guard = task_dir(launch).join(LANE_GUARD_DIR);
+        let guard = lane_guard_dir(launch).unwrap();
         format!("{}\n{line}\n", lane_guard_path_line(&guard))
     }
 
@@ -7564,7 +7593,7 @@ mod tests {
     fn lane_guard_refuses_state_changing_calls_without_running_the_real_binary() {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
-        let guard = sandbox.path().join(LANE_GUARD_DIR);
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
         write_lane_guard(&guard, &binaries).unwrap();
 
         let mut launchctl: Vec<Vec<&str>> = BRIEF_REFUSED
@@ -7628,7 +7657,7 @@ mod tests {
     fn lane_guard_passes_read_only_calls_through_with_argv_intact() {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
-        let guard = sandbox.path().join(LANE_GUARD_DIR);
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
         write_lane_guard(&guard, &binaries).unwrap();
 
         let mut expected = String::new();
@@ -7689,7 +7718,7 @@ mod tests {
     fn lane_guard_regenerates_in_place_and_refuses_a_symlinked_dir() {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, _, _) = guard_recorders(sandbox.path());
-        let guard = sandbox.path().join(LANE_GUARD_DIR);
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
         write_lane_guard(&guard, &binaries).unwrap();
         fs::write(guard.join("launchctl"), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
@@ -7705,7 +7734,7 @@ mod tests {
 
         let target = sandbox.path().join("elsewhere");
         fs::create_dir(&target).unwrap();
-        let linked = sandbox.path().join("linked");
+        let linked = sandbox.path().canonicalize().unwrap().join("linked");
         std::os::unix::fs::symlink(&target, &linked).unwrap();
         let error = write_lane_guard(&linked, &binaries).unwrap_err();
         assert!(
@@ -7722,7 +7751,7 @@ mod tests {
     fn lane_guard_path_line_puts_the_guard_first_on_path() {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, _, _) = guard_recorders(sandbox.path());
-        let guard = sandbox.path().join(LANE_GUARD_DIR);
+        let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
         write_lane_guard(&guard, &binaries).unwrap();
         let line = lane_guard_path_line(&guard);
         let resolved = std::process::Command::new("/bin/sh")
@@ -7789,15 +7818,25 @@ mod tests {
     }
 
     /// Card `20261220-b-b69dd6`: both launch routes write the guard
-    /// (`0700` directory, `0755` wrappers naming `/bin/launchctl`) inside
-    /// the task's own `.multiverse/`, and `launch.sh`'s first line puts it
+    /// (`0700` directory, `0755` wrappers naming `/bin/launchctl`) in
+    /// isolated fleet state, and `launch.sh`'s first line puts it
     /// first on `PATH`. Falsifier: skip `install_lane_guard` in either
     /// route and its half fails.
     #[test]
     fn dispatch_installs_the_lane_guard_on_both_routes() {
         let check_guard = |launch: &PreparedLaunch| {
-            let guard = task_dir(launch).join(LANE_GUARD_DIR);
-            assert!(guard.starts_with(launch.cwd.join(".multiverse")));
+            let guard = lane_guard_dir(launch).unwrap();
+            assert!(!guard.starts_with(&launch.cwd));
+            assert!(guard.starts_with(
+                launch
+                    .environment
+                    .iter()
+                    .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
+                    .unwrap()
+                    .1
+                    .as_str()
+            ));
+            assert!(!task_dir(launch).join(LANE_GUARD_DIR).exists());
             let meta = fs::symlink_metadata(&guard).unwrap();
             assert!(meta.is_dir());
             assert_eq!(meta.permissions().mode() & 0o777, 0o700);
@@ -7835,6 +7874,48 @@ mod tests {
             "{}",
             runs[0].argv[4]
         );
+    }
+
+    #[test]
+    fn lane_guard_missing_or_relative_launch_state_refuses_both_routes() {
+        for command_route in [false, true] {
+            for state in [None, Some("relative-state")] {
+                let (_sandbox, mut store, mut fake) = fixture();
+                store
+                    .launch
+                    .environment
+                    .retain(|(key, _)| key != "MULTIVERSE_STATE_DIR");
+                if let Some(value) = state {
+                    store
+                        .launch
+                        .environment
+                        .push(("MULTIVERSE_STATE_DIR".into(), value.into()));
+                }
+                if command_route {
+                    store.launch.command = Some("wrapper".into());
+                    fake.command_route = true;
+                }
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("lane guard requires an absolute MULTIVERSE_STATE_DIR"),
+                    "{error}"
+                );
+                assert!(fake.called("agent", "start").is_empty());
+                assert!(fake.called("pane", "run").is_empty());
+                assert!(!task_dir(&store.launch).join(LANE_GUARD_DIR).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn lane_guard_namespaces_projects_with_the_same_task_id() {
+        let (_sandbox, store, _fake) = fixture();
+        let first = lane_guard_dir(&store.launch).unwrap();
+        let mut second = store.launch.clone();
+        second.project_root = second.project_root.join("other-project");
+        assert_ne!(first, lane_guard_dir(&second).unwrap());
     }
 
     #[test]
@@ -9471,7 +9552,14 @@ mod tests {
     fn a_grok_dispatch_pre_trusts_the_project_root_and_lane_in_its_own_grok_home() {
         let (sandbox, mut store, mut fake) = grok_fixture();
         let grok_home = sandbox.0.join("grok-home");
-        store.launch.environment = vec![("GROK_HOME".into(), grok_home.to_string_lossy().into())];
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+        store
+            .launch
+            .environment
+            .push(("GROK_HOME".into(), grok_home.to_string_lossy().into()));
         dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         let rendered = fs::read_to_string(grok_home.join("trusted_folders.toml")).unwrap();
         let doc: toml_edit::DocumentMut = rendered.parse().unwrap();
@@ -9552,10 +9640,14 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     fn agy_fixture() -> (Sandbox, Store, Fake) {
         let (sandbox, mut store, mut fake) = fixture();
         store.launch.kind = "antigravity".into();
-        store.launch.environment = vec![(
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+        store.launch.environment.push((
             "HOME".into(),
             sandbox.0.join("home").to_string_lossy().into(),
-        )];
+        ));
         store.launch.cwd = store
             .launch
             .project_root
