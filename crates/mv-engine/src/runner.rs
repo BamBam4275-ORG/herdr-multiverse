@@ -807,8 +807,6 @@ pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), 
 /// The project key is a stable encoding of the absolute root, split into
 /// components so even long paths fit filesystem component limits.
 fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
-    use std::os::unix::ffi::OsStrExt;
-
     let state = launch
         .environment
         .iter()
@@ -821,9 +819,28 @@ fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
                     .into(),
             )
         })?;
+    Ok(lane_guard_task_dir(&state, &launch.project_root, &launch.task_id)?.join(LANE_GUARD_DIR))
+}
+
+/// The task's fleet-state guard directory, shared by installation and cleanup.
+/// Project key components retain dispatch's stable hex encoding.
+pub fn lane_guard_task_dir(state: &Path, project: &Path, task: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let mut parts = Path::new(task).components();
+    if !state.is_absolute()
+        || !project.is_absolute()
+        || !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+        || task.contains('/')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid lane guard path",
+        ));
+    }
     let mut dir = state.join("lane-guard");
-    let key: String = launch
-        .project_root
+    let key: String = project
         .as_os_str()
         .as_bytes()
         .iter()
@@ -832,10 +849,14 @@ fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     for chunk in key.as_bytes().chunks(120) {
         dir.push(std::str::from_utf8(chunk).expect("hex project key"));
     }
-    dir.push("tasks");
-    dir.push(&launch.task_id);
-    dir.push(LANE_GUARD_DIR);
-    Ok(dir)
+    Ok(dir.join("tasks").join(task))
+}
+
+/// Remove only a removed lane's task guard and its empty project parents.
+/// Missing guards are harmless; symlinks in any component are refused.
+pub fn remove_lane_guard(state: &Path, project: &Path, task: &str) -> std::io::Result<bool> {
+    let dir = lane_guard_task_dir(state, project, task)?;
+    mv_core::atomic::remove_dir_tree_nofollow(&dir, &state.join("lane-guard"))
 }
 
 /// Install accidental-call protection outside the lane worktree. Both launch

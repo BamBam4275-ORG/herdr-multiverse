@@ -3140,6 +3140,110 @@ fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes()
     }
 }
 
+/// Guard cleanup follows a successful removal, independent of cache confirmation.
+#[test]
+fn worktrees_prune_removes_only_the_removed_lanes_guard() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
+    worktree_git(&sandbox, &["add", ".gitignore"]);
+    worktree_git(&sandbox, &["commit", "-m", "ignore fixture state"]);
+    let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+    let task = "20261220-builder-9793b3";
+    let lane = worktrees.create(task, "HEAD").unwrap();
+    fs::write(
+        sandbox.project.join(".multiverse/routing.log"),
+        format!("2026-12-20T00:00:00+00:00\tevent=result\ttask={task}\tstatus=done\n"),
+    )
+    .unwrap();
+    let state = sandbox.root.join("runtime");
+    let guard = mv_engine::runner::lane_guard_task_dir(&state, &sandbox.project, task).unwrap();
+    let sibling =
+        mv_engine::runner::lane_guard_task_dir(&state, &sandbox.project, "sibling").unwrap();
+    for path in [&guard, &sibling] {
+        fs::create_dir_all(path.join("guard-bin")).unwrap();
+        fs::write(path.join("guard-bin/wrapper"), "guard").unwrap();
+    }
+    let args = ["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
+    let preview = sandbox.cli(&[args[0], args[1], args[2], "--dry-run"]);
+    assert_code(&preview, 0);
+    assert!(guard.exists());
+    fs::write(lane.path.join("README.md"), "dirty").unwrap();
+    let kept = sandbox.cli(&args);
+    assert_code(&kept, 0);
+    assert!(guard.exists());
+    worktree_git(
+        &sandbox,
+        &[
+            "-C",
+            lane.path.to_str().unwrap(),
+            "checkout",
+            "--",
+            "README.md",
+        ],
+    );
+    let removed = sandbox.cli(&args);
+    assert_code(&removed, 0);
+    assert!(!lane.path.exists(), "{}", stdout(&removed));
+    assert!(
+        stdout(&removed).contains("guard dir removed"),
+        "{}",
+        stdout(&removed)
+    );
+    assert!(!guard.exists());
+    assert_eq!(
+        fs::read_to_string(sibling.join("guard-bin/wrapper")).unwrap(),
+        "guard"
+    );
+    assert!(guard.parent().unwrap().exists());
+}
+
+#[test]
+fn worktrees_prune_warns_and_preserves_symlinked_guards() {
+    // Task, tasks/, project key, lane-guard/, and state itself.
+    for level in ["task", "tasks", "key", "lane-guard", "state"] {
+        let sandbox = Sandbox::new();
+        fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
+        worktree_git(&sandbox, &["add", ".gitignore"]);
+        worktree_git(&sandbox, &["commit", "-m", "ignore fixture state"]);
+        let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+        let task = "20261220-builder-9793b3";
+        let lane = worktrees.create(task, "HEAD").unwrap();
+        fs::write(
+            sandbox.project.join(".multiverse/routing.log"),
+            format!("2026-12-20T00:00:00+00:00\tevent=result\ttask={task}\tstatus=done\n"),
+        )
+        .unwrap();
+        let state = sandbox.root.join("runtime");
+        let guard = mv_engine::runner::lane_guard_task_dir(&state, &sandbox.project, task).unwrap();
+        fs::create_dir_all(guard.join("guard-bin")).unwrap();
+        fs::write(guard.join("guard-bin/wrapper"), "untouched").unwrap();
+        let linked = match level {
+            "task" => guard.clone(),
+            "tasks" => guard.parent().unwrap().to_path_buf(),
+            "key" => guard.parent().unwrap().parent().unwrap().to_path_buf(),
+            "lane-guard" => state.join("lane-guard"),
+            "state" => state.clone(),
+            _ => unreachable!(),
+        };
+        let target = sandbox.root.join("guard-target");
+        fs::rename(&linked, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        let removed = sandbox.cli(&["worktrees", sandbox.project.to_str().unwrap(), "--prune"]);
+        assert_code(&removed, 0);
+        assert!(!lane.path.exists(), "{}", stdout(&removed));
+        assert!(
+            stdout(&removed).contains("warning: guard dir cleanup failed"),
+            "{}",
+            stdout(&removed)
+        );
+        assert!(fs::symlink_metadata(&linked).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_to_string(guard.join("guard-bin/wrapper")).unwrap(),
+            "untouched"
+        );
+    }
+}
+
 /// Card `20261219-b-10d5f3`: a clean, merged lane can still be kept
 /// because its live occupant has not written a terminal status.
 #[test]
