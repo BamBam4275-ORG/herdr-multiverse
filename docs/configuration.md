@@ -1214,8 +1214,10 @@ Codex process per lane, as dispatch starts it with `--no-daemon`. It is not vali
 for a Codex server process shared across sessions.
 It requires the same uid and reads that process's canonical cwd, then rechecks
 the broker's own record and every ancestor record for unchanged pid, parent,
-uid and comm. On Linux it reads `/proc`; on macOS it uses fixed `ps` and
-`lsof` helpers with empty environments and strictly parsed output. That cwd
+uid and comm. On Linux it reads `/proc`; on macOS it uses the fixed `lsof`
+helper (`-FpRuc` for each process, `-Fn` for the cwd) with an empty
+environment and strictly parsed output, because the Codex seatbelt denies
+`/bin/ps`. That cwd
 must be exactly a registered project's `.multiverse/worktrees/<task-id>` root.
 The broker's own cwd must be within that same lane. No Codex ancestor,
 unreadable or changed identity/cwd, a main checkout, a sibling lane, another
@@ -1227,8 +1229,32 @@ No registration, unsafe script, missing host or zero remote capacity exits 3.
 A present `DYLD_*` or `LD_*` variable also refuses at entry. This is detection
 only: a dynamic loader may already have acted before the broker starts.
 
-The broker ignores the caller's environment for config/state selection and
-starts its script with an empty environment plus these values:
+An exec-policy `allow` does not take the broker outside the Codex sandbox,
+which confines queue writes, HOME and the network. So the lane broker only
+files a request in its own lane (`<lane>/.multiverse/heavy-suite/`) and
+waits. The operator or Nexus serves it from outside any lane:
+
+```sh
+multiverse --config /absolute/fleet/config.toml heavy suite-serve [--task ID]
+```
+
+`suite-serve` is one-shot: it serves at most one pending request from a
+registered project's lane, then exits 0. With nothing pending it prints
+`heavy: no pending registered suite request`. It refuses from a lane or with
+`MULTIVERSE_TASK_ID` set. It requires the lane to be a registered worktree on
+`multiverse/<task>`, opens every lane path component without following
+symlinks, ignores malformed or abandoned requests, and takes nothing from the
+request but an id for its result files. The checks, queueing and script
+launch below happen in `suite-serve`. The lane broker streams the sanitized
+output and exits with the relayed code. The registration, host and state
+refusals above also exit 3 early in the lane. A request nobody serves within
+`default_wait` is withdrawn and exits 1. INT/TERM to the waiting broker is
+forwarded to the suite's process group. See
+[architecture](architecture.md#supervised-exit-a-lane-request-served-from-outside)
+for the threat notes.
+
+The lane broker ignores the caller's environment for config/state selection.
+`suite-serve` starts the script with an empty environment plus these values:
 
 | Variable | Source |
 |---|---|
@@ -1237,8 +1263,8 @@ starts its script with an empty environment plus these values:
 | `GIT_CONFIG_NOSYSTEM` / `GIT_CONFIG_GLOBAL` | `1` / `/dev/null` |
 | `MULTIVERSE_HEAVY_HOST` | Trusted `[heavy] build_host` |
 | `MULTIVERSE_HEAVY_MAIN_ROOT` | Canonical configured main checkout |
-| `MULTIVERSE_HEAVY_LANE_ROOT` | Canonical calling Codex session lane root |
-| `MULTIVERSE_TASK_ID` | Calling Codex session lane directory's task id |
+| `MULTIVERSE_HEAVY_LANE_ROOT` | Canonical root of the lane that filed the request |
+| `MULTIVERSE_TASK_ID` | That lane directory's task id |
 | `MULTIVERSE_HEAVY_JOB_ID` | Generated heavy-queue request id |
 
 Fleet queue state for the broker comes only from `[heavy] suite_state_dir`, an

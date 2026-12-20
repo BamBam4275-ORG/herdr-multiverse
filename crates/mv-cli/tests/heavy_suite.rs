@@ -1,5 +1,7 @@
 //! Broker fixtures use private target-directory trees and fake suites/Herdr.
-//! No SSH, model session or operator config is exercised.
+//! No SSH, model session or operator config is exercised. The fake `codex`
+//! parent also plays the outside supervisor: while its broker waits, it runs
+//! `heavy suite-serve` with a clean environment from outside the lane.
 //!
 //! `MV_HEAVY_SUITE_FIXTURE_ROOT` relocates fixtures to a private 0700 root
 //! when the Cargo target tree fails the production broker checks, and
@@ -211,11 +213,49 @@ fn suite_codex_parent() {
         .unwrap();
     std::io::stdout().flush().unwrap();
     let mut child = command_spawn(&mut command);
+    let config = PathBuf::from(std::env::var_os("MV_SUITE_CONFIG").unwrap());
+    let serve = || {
+        let mut serve = Command::new(std::env::var_os("MV_SUITE_BROKER").unwrap());
+        serve
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("MV_SUITE_SERVE_PATH").unwrap_or("/usr/bin:/bin".into()),
+            )
+            .env("HOME", std::env::var_os("MV_SUITE_SERVE_HOME").unwrap())
+            .arg("--config")
+            .arg(&config)
+            .args(["heavy", "suite-serve"])
+            .current_dir(config.parent().unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command_spawn(&mut serve)
+    };
+    let mut server: Option<Child> = None;
+    let serving = std::env::var_os("MV_SUITE_NO_SERVE").is_none();
+    let mut next_serve = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
+            // The supervisor publishes only after releasing its slot.
+            if let Some(mut server) = server.take() {
+                while server.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = server.kill();
+                let _ = server.wait();
+            }
             // Exit directly so the Rust harness emits no payload on the pipes.
             std::process::exit(status.code().unwrap_or(99));
+        }
+        let idle = match server.as_mut() {
+            Some(server) => server.try_wait().unwrap().is_some(),
+            None => true,
+        };
+        if serving && idle && Instant::now() >= next_serve {
+            server = Some(serve());
+            next_serve = Instant::now() + Duration::from_millis(50);
         }
         for (flag, signal) in [(&int, Signal::INT), (&term, Signal::TERM)] {
             if flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -225,6 +265,10 @@ fn suite_codex_parent() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(mut server) = server.take() {
+                let _ = server.kill();
+                let _ = server.wait();
+            }
             panic!("broker fixture exceeded hang guard");
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -391,6 +435,8 @@ impl Fixture {
         )
         .unwrap();
         fixture.script("printf 'main\\n' > \"$MULTIVERSE_HEAVY_MAIN_ROOT/ran\"");
+        fixture.git(&["init", "-q", "-b", "main"]);
+        fixture.git(&["commit", "-q", "--allow-empty", "-m", "fixture"]);
         if !binding_available(
             &fixture.path("multiverse"),
             &fixture.path("config/config.toml"),
@@ -401,6 +447,27 @@ impl Fixture {
     }
     fn path(&self, relative: &str) -> PathBuf {
         self.0.path().canonicalize().unwrap().join(relative)
+    }
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.path("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Heavy Suite",
+                "-c",
+                "user.email=heavy-suite@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-C",
+            ])
+            .arg(self.path("main"))
+            .args(args)
+            .output()
+            .unwrap();
+        code(&output, 0);
     }
     fn config(&self, extra: &str, script: &str) {
         fs::write(self.path("config/config.toml"), format!(
@@ -439,6 +506,7 @@ impl Fixture {
             command
                 .env("MV_SUITE_BROKER", executable)
                 .env("MV_SUITE_CONFIG", config)
+                .env("MV_SUITE_SERVE_HOME", self.path("home"))
                 .current_dir(self.lane("aaaaaa"));
         } else {
             command
@@ -462,11 +530,20 @@ impl Fixture {
     fn snapshot(&self) -> heavy_store::HeavySnapshot {
         heavy_store::snapshot(&self.path("state")).unwrap()
     }
+    /// A registered worktree on `multiverse/<task>`, as dispatch creates.
     fn lane(&self, suffix: &str) -> PathBuf {
-        let path = self.path(&format!(
-            "main/.multiverse/worktrees/20260101-builder-{suffix}"
-        ));
-        private_directory(&path);
+        let task = format!("20260101-builder-{suffix}");
+        let path = self.path(&format!("main/.multiverse/worktrees/{task}"));
+        if !path.exists() {
+            self.git(&[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("multiverse/{task}"),
+                path.to_str().unwrap(),
+            ]);
+        }
         path
     }
 }
@@ -854,7 +931,11 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
             .iter()
             .any(|p| p.waiting.len() == 2)
     });
-    let capped = fixture.suite();
+    let capped = broker_output(command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .current_dir(fixture.lane("cccccc")),
+    ));
     code(&capped, 1); // held/waiting cap
     assert!(
         String::from_utf8_lossy(&capped.stderr)
@@ -935,7 +1016,13 @@ exec /bin/sleep 30
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("/ 1s"), "{text}");
     fs::write(fixture.path("main/admit-next"), "").unwrap();
-    let mut waiter = fixture.spawn();
+    let mut waiter = Running(Some(command_spawn(
+        fixture
+            .command(&["heavy", "suite"])
+            .current_dir(fixture.lane("bbbbbb"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )));
     until(|| remote_pool_waiting(&fixture) == 1);
     until(|| {
         spawn_with_busy_retry(|| fixture.command(&["heavy", "status", "--json"]).output())
@@ -987,7 +1074,7 @@ fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
     let output = command_output(
         fixture
             .command(&["heavy", "suite"])
-            .env("PATH", path_with_stub(&stub)),
+            .env("MV_SUITE_SERVE_PATH", path_with_stub(&stub)),
     );
     let output = broker_output(output);
     code(&output, 1);
@@ -1019,7 +1106,7 @@ fn remote_probe_admits_a_listening_local_port() {
     let output = command_output(
         fixture
             .command(&["heavy", "suite"])
-            .env("PATH", path_with_stub(&stub)),
+            .env("MV_SUITE_SERVE_PATH", path_with_stub(&stub)),
     );
     code(&broker_output(output), 0);
     assert_eq!(
@@ -1724,6 +1811,154 @@ fn loader_variables_refuse_before_any_ticket_or_script() {
         assert!(!fixture.path("state/heavy").exists());
         assert!(!fixture.path("main/ran").exists());
     }
+}
+
+/// Hand-built exchange directory with a live broker lock held by this test.
+fn forged_request(dir: &Path, content: &str) -> fs::File {
+    private_directory(dir);
+    let lock = fs::File::create(dir.join("broker.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    fs::write(dir.join("request"), content).unwrap();
+    lock
+}
+
+fn serve(fixture: &Fixture) -> Output {
+    command_output(&mut fixture.command(&["heavy", "suite-serve"]))
+}
+
+fn exit_record(dir: &Path, id: &str) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(dir.join(format!("{id}.exit"))).unwrap()).unwrap()
+}
+
+#[test]
+fn suite_serve_runs_only_outside_lanes_and_reports_nothing_pending() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let output = serve(&fixture);
+    code(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no pending registered suite request"));
+    let lane = fixture.lane("aaaaaa");
+    let inside = command_output(
+        fixture
+            .command(&["heavy", "suite-serve"])
+            .current_dir(&lane),
+    );
+    code(&inside, 1);
+    assert!(String::from_utf8_lossy(&inside.stderr).contains("cannot run from a dispatched lane"));
+    let tagged = command_output(
+        fixture
+            .command(&["heavy", "suite-serve"])
+            .env("MULTIVERSE_TASK_ID", "20260101-builder-aaaaaa"),
+    );
+    code(&tagged, 1);
+    code(
+        &command_output(&mut fixture.command(&["heavy", "suite-serve", "--task", "../x"])),
+        2,
+    );
+    assert!(!fixture.path("state/heavy").exists());
+    assert!(!fixture.path("main/ran").exists());
+}
+
+#[test]
+fn supervisor_ignores_malformed_symlinked_and_abandoned_requests() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let lane = fixture.lane("aaaaaa");
+    let dir = lane.join(".multiverse/heavy-suite");
+    for content in [
+        "",
+        "abc",
+        "abc\nextra\n",
+        "ABC\n",
+        "../../outside\n",
+        "abc; /bin/sh -c 'exit 9'\n",
+        "--config\n",
+    ] {
+        let _lock = forged_request(&dir, content);
+        code(&serve(&fixture), 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "{content:?}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+    // A request whose broker no longer holds its lock has nobody to answer.
+    drop(forged_request(&dir, "abc-1\n"));
+    code(&serve(&fixture), 0);
+    assert!(!dir.join("abc-1.out").exists());
+    fs::remove_dir_all(&dir).unwrap();
+    // A symlinked exchange directory is never followed.
+    let elsewhere = fixture.path("elsewhere");
+    let _lock = forged_request(&elsewhere, "abc-2\n");
+    symlink(&elsewhere, &dir).unwrap();
+    code(&serve(&fixture), 0);
+    assert!(!elsewhere.join("abc-2.out").exists());
+    assert!(!fixture.path("main/ran").exists());
+    assert!(!fixture.path("state/heavy").exists());
+}
+
+#[test]
+fn supervisor_refuses_unregistered_or_moved_lanes_before_any_ticket() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    // A plain directory where a lane would be, never added as a worktree.
+    let plain = fixture.path("main/.multiverse/worktrees/20260101-builder-dddddd");
+    let dir = plain.join(".multiverse/heavy-suite");
+    let lock = forged_request(&dir, "abc-3\n");
+    code(&serve(&fixture), 0);
+    let record = exit_record(&dir, "abc-3");
+    assert_eq!(record["code"], 3);
+    assert!(record["message"]
+        .as_str()
+        .unwrap()
+        .contains("is not a registered worktree"));
+    drop(lock);
+    // A registered lane that moved off its own branch is refused the same way.
+    let lane = fixture.lane("aaaaaa");
+    let output = Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fixture.path("home"))
+        .arg("-C")
+        .arg(&lane)
+        .args(["checkout", "-q", "-b", "elsewhere"])
+        .output()
+        .unwrap();
+    code(&output, 0);
+    let dir = lane.join(".multiverse/heavy-suite");
+    let _lock = forged_request(&dir, "abc-4\n");
+    code(&serve(&fixture), 0);
+    assert_eq!(exit_record(&dir, "abc-4")["code"], 3);
+    assert!(!fixture.path("main/ran").exists());
+    assert!(!fixture.path("state/heavy").exists());
+}
+
+#[test]
+fn broker_without_a_supervisor_times_out_and_withdraws() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let output = broker_output(command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .env("MV_SUITE_NO_SERVE", "1"),
+    ));
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("timed out after 1s waiting for `multiverse heavy suite-serve`"),
+        "{stderr}"
+    );
+    assert!(!fixture
+        .lane("aaaaaa")
+        .join(".multiverse/heavy-suite")
+        .exists());
+    // The withdrawn request is gone, so a later supervisor runs nothing.
+    let output = serve(&fixture);
+    code(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no pending"));
+    assert!(!fixture.path("main/ran").exists());
+    assert!(!fixture.path("state/heavy").exists());
 }
 
 /// Injected `ExecutableFileBusy` (no real fork, no Linux ETXTBSY): the
