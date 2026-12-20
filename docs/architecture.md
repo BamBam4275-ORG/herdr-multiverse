@@ -349,8 +349,9 @@ shell `path_helper` can discard or reorder the prefix. An unsandboxed same-user
 lane can edit the wrappers. Direct absolute calls bypass the wrappers for
 vendors without active deny rules. Bare-name prefix rules also miss verbs
 after options; the wrapper catches these only when reached through the guarded
-PATH. Guard directories remain in fleet state after task removal; cleanup is
-not part of the runner's lifecycle. See
+PATH. Worktree prune/archive and unrecorded dispatch cleanup remove the
+removed lane's fleet-state guard directory; unsafe cleanup paths are refused
+and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
 

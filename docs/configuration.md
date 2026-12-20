@@ -2249,8 +2249,10 @@ unsandboxed process running as the same user:
   there, but no lane writes. Creation and replacement use held directory
   descriptors with `O_NOFOLLOW|O_DIRECTORY` and inode checks before and after
   publication; symlinks and replaced directories refuse regeneration.
-  It holds three POSIX `sh` wrappers (mode `0755`). Guard directories remain
-  in fleet state after task removal; the runner has no prune hook.
+  It holds three POSIX `sh` wrappers (mode `0755`). Worktree prune/archive
+  and unrecorded dispatch cleanup remove the removed lane's fleet-state guard
+  directory; unsafe cleanup paths are refused and prune reports a warning
+  without failing.
   On the command route, the first line of
   `launch.sh` is `PATH='<guard>'"${PATH:+:$PATH}" && export PATH`, and the
   second line is the launch line that the dispatch preview prints. On the
