@@ -8,8 +8,8 @@
 //! `mv_engine::nexus_seed` (`resolve_passdown`/`PASSDOWN_FILE`/
 //! `WRAP_PROMPT`), and `start`'s own launch path (`commands::start::run`,
 //! called in-process here — never a second `multiverse` process). This
-//! file never touches docker/compose, never runs `sync-public`, never
-//! commits or merges, never prunes a worktree, and never passes `--force`
+//! file never touches docker/compose, never commits or merges, never
+//! prunes a worktree, and never passes `--force`
 //! to a workspace close. A Nexus does the project-specific wrap/bring-up
 //! work — from the prompt `down` delivers, or from the seed `up`'s `start`
 //! call re-renders once Lane A's resume hook sees a pending PASSDOWN.

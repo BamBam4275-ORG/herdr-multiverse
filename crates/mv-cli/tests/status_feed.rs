@@ -1095,7 +1095,7 @@ fn heavy_slots_report_the_live_holder_and_waiters_in_queue_order() {
     let second = mv_state::heavy_store::enqueue(
         &fleet.state,
         "local",
-        heavy_meta("20261206-builder-bbbbbb", "sync-public"),
+        heavy_meta("20261206-builder-bbbbbb", "release-check"),
     )
     .unwrap();
     let before = tree(&fleet.state.join("heavy"));
@@ -1122,7 +1122,7 @@ fn heavy_slots_report_the_live_holder_and_waiters_in_queue_order() {
         let waiter = &local["waiting"][0];
         assert_eq!(waiter["request_id"], second.request_id());
         assert_eq!(waiter["task"], "20261206-builder-bbbbbb");
-        assert_eq!(waiter["label"], "sync-public");
+        assert_eq!(waiter["label"], "release-check");
         assert_eq!(waiter["position"], 1);
         assert!(is_utc_z(&waiter["queued_at"]), "{}", waiter["queued_at"]);
         assert_eq!(local["waiting"].as_array().unwrap().len(), 1);

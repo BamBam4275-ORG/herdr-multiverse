@@ -41,7 +41,6 @@ ROLE_CHECKS = {
         "cargo-test",
         "cargo-build",
         "test-plugin",
-        "test-export",
     ],
     "windows-build": [],
 }
@@ -728,7 +727,6 @@ class RemoteRoleTests(unittest.TestCase):
         )
         (self.repo / "conformance/run_all.py").write_text("print('fixture')\n")
         (self.repo / "scripts/test_plugin.py").write_text("print('fixture')\n")
-        (self.repo / "scripts/release/test_export.py").write_text("print('fixture')\n")
         self.private_names = self.work / "private-names.txt"
         self.private_names.write_text("# fixture\nExampleForbiddenOrchToken\n")
         self._write_shims()
@@ -819,8 +817,6 @@ class RemoteRoleTests(unittest.TestCase):
             "  scripts/test_plugin.py|*/scripts/test_plugin.py)\n"
             '    printf "MV_TEST_PLUGIN_REQUIRE_CLI=%s\\n" '
             '"${MV_TEST_PLUGIN_REQUIRE_CLI-}" >> "$MV_ORCH_TEST_ENV_LOG"\n'
-            "    exit 0 ;;\n"
-            "  scripts/release/test_export.py|*/scripts/release/test_export.py)\n"
             "    exit 0 ;;\n"
             "  *)\n"
             '    printf "python3 shim: unexpected invocation: python3 %s\\n" "$*" >&2\n'
