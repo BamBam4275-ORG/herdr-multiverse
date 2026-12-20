@@ -321,6 +321,30 @@ multiverse heavy run --pool local -- env MV_STATE_SCALE=1 MV_REQUIRE_SCALE_BUDGE
 [scale workload notes](../crates/mv-state/benches/README.md) for fixture sizes,
 ceilings, and shared-host timing limitations.
 
+## Lane safety
+
+Dispatched lanes run vendor CLIs with permission prompts bypassed, so
+anything a lane must never do is enforced at launch rather than trusted to
+the brief. One such rule is that a lane never changes a service manager.
+`mv-engine::runner` writes a per-task guard directory of POSIX `sh`
+wrappers (`launchctl`, `systemctl`, `launchd`) and puts it first on the
+pane's `PATH`, on both launch routes. A wrapper passes read-only queries
+to the real binary, whose absolute path dispatch writes into it. Every
+other call exits 126 without running anything, including any call with
+an empty argument or a domain-only target. `mv-engine::trust::service_manager_never_list`
+adds the state-changing subcommands, bare and by absolute path, to each
+dispatched Claude seat's `--disallowedTools` and to the Grok never list.
+Codex lanes get no extra rule, because Codex reads exec-policy rules only
+from the operator's own rules directory.
+
+The layers overlap but each one has a gap. A direct `/bin/launchctl` call
+skips the `PATH` guard, and Codex lanes have no deny list to catch it.
+The Codex seatbelt was observed to deny `submit` and `bootstrap`;
+`bootout` was not probed. A macOS login shell's `path_helper` moves the
+guard behind `/bin`. A prefix deny rule cannot see a verb that follows an
+option. See [configuration](configuration.md#lane-service-manager-guard)
+for the allow lists and limits.
+
 ## Design decisions we rejected
 
 - **An async (`tokio`) runtime** — see [Runtime model](#runtime-model)

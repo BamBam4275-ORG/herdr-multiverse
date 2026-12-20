@@ -65,7 +65,17 @@ pub const AGENT_KINDS: &[&str] = &[
 /// and `$HOME`. The Oracle accepted this explicitly: the hole is already
 /// open via `python3` and `/bin/rm`, so denying only the polite `Bash(rm *)`
 /// spelling fleet-wide punished writers without closing it.
+///
+/// [`service_manager_never_list`] follows the Oracle's rules (card
+/// `20261220-b-b69dd6`). This list is not yet wired into the Rust
+/// dispatch's grok launch args; the lane's `PATH` guard still applies.
 pub fn grok_never_list(home: &Path) -> Vec<String> {
+    let mut rules = grok_oracle_never_list(home);
+    rules.extend(service_manager_never_list());
+    rules
+}
+
+fn grok_oracle_never_list(home: &Path) -> Vec<String> {
     vec![
         "Bash(git push)".to_string(),
         "Bash(git stash)".to_string(),
@@ -118,6 +128,117 @@ pub fn claude_never_list(home: &Path, directives_root: &Path) -> Vec<String> {
         format!("Edit(/{})", home.join(".gitconfig").display()),
         format!("Edit(/{}/**)", directives_root.display()),
     ]
+}
+
+/// `launchctl` subcommands that change launchd state (card
+/// `20261220-b-b69dd6`). A lane's cleanup once ran `launchctl bootout
+/// gui/<uid>/$D` with `$D` empty, which boots out the whole GUI domain
+/// and logs the operator out. Lanes never legitimately change a service
+/// manager; queries (`print`, `list`, ...) stay allowed.
+pub const LAUNCHCTL_STATE_CHANGING: &[&str] = &[
+    "bootstrap",
+    "bootout",
+    "enable",
+    "disable",
+    "kickstart",
+    "kill",
+    "remove",
+    "load",
+    "unload",
+    "submit",
+    "start",
+    "stop",
+    "setenv",
+    "unsetenv",
+    "config",
+    "reboot",
+    "asuser",
+    "bsexec",
+    "attach",
+    "debug",
+    "limit",
+    "umask",
+];
+
+/// `systemctl` verbs that change systemd state (card `20261220-b-b69dd6`).
+pub const SYSTEMCTL_STATE_CHANGING: &[&str] = &[
+    "start",
+    "stop",
+    "restart",
+    "reload",
+    "try-restart",
+    "reload-or-restart",
+    "try-reload-or-restart",
+    "kill",
+    "clean",
+    "freeze",
+    "thaw",
+    "enable",
+    "disable",
+    "reenable",
+    "preset",
+    "preset-all",
+    "mask",
+    "unmask",
+    "link",
+    "revert",
+    "edit",
+    "set-property",
+    "set-default",
+    "set-environment",
+    "unset-environment",
+    "import-environment",
+    "daemon-reload",
+    "daemon-reexec",
+    "isolate",
+    "reset-failed",
+    "default",
+    "rescue",
+    "emergency",
+    "halt",
+    "poweroff",
+    "reboot",
+    "soft-reboot",
+    "kexec",
+    "exit",
+    "suspend",
+    "hibernate",
+];
+
+/// Names a lane can reach `launchctl` by: bare, and its absolute path.
+const LAUNCHCTL_NAMES: &[&str] = &["launchctl", "/bin/launchctl"];
+
+/// Names a lane can reach `systemctl` by: bare, and both usual absolute paths.
+const SYSTEMCTL_NAMES: &[&str] = &["systemctl", "/usr/bin/systemctl", "/bin/systemctl"];
+
+/// Bash denies for every state-changing service-manager call a dispatched
+/// lane could make (card `20261220-b-b69dd6`): each
+/// [`LAUNCHCTL_STATE_CHANGING`] and [`SYSTEMCTL_STATE_CHANGING`] entry
+/// under every bare and absolute name, plus `launchd` itself. Same
+/// `Bash(<prefix> *)` shape as the existing rules, which both Claude's
+/// `--disallowedTools` and grok's `--deny` accept.
+///
+/// A prefix rule cannot see a verb that follows an option
+/// (`systemctl --user stop x`), an empty argument, or a call through
+/// `sh -c`/`env`; the lane's `PATH` guard (`runner::LANE_GUARD_DIR`)
+/// refuses those by name. Never attach this to a Nexus: the operator or
+/// Nexus starts the heavy-suite service with `launchctl kickstart`.
+pub fn service_manager_never_list() -> Vec<String> {
+    let launchctl = LAUNCHCTL_NAMES
+        .iter()
+        .flat_map(|name| LAUNCHCTL_STATE_CHANGING.iter().map(move |sub| (name, sub)));
+    let systemctl = SYSTEMCTL_NAMES
+        .iter()
+        .flat_map(|name| SYSTEMCTL_STATE_CHANGING.iter().map(move |sub| (name, sub)));
+    let mut rules: Vec<String> = launchctl
+        .chain(systemctl)
+        .map(|(name, sub)| format!("Bash({name} {sub} *)"))
+        .collect();
+    for name in ["launchd", "/sbin/launchd"] {
+        rules.push(format!("Bash({name})"));
+        rules.push(format!("Bash({name} *)"));
+    }
+    rules
 }
 
 /// Herdr command groups present in 0.9.0 (`herdr.py:44-50`). `tool` is
@@ -354,7 +475,8 @@ pub fn claude_orchestrator_launch(
 /// `project_root` is needed only for a reader's worktrees deny. Shared by
 /// every caller that builds a claude seat's launch — an ordinary dispatch
 /// and a council seat alike — so there is exactly one place either could
-/// drift from the other (card `20261105-b-50b425`).
+/// drift from the other (card `20261105-b-50b425`). Every seat also gets
+/// [`service_manager_never_list`] (card `20261220-b-b69dd6`).
 pub fn claude_specialist_launch_args(
     config_dir: &Path,
     home: &Path,
@@ -364,6 +486,7 @@ pub fn claude_specialist_launch_args(
 ) -> Vec<String> {
     let mut rules: Vec<String> = claude_never_list(home, directives_root);
     rules.extend(CLAUDE_SPECIALIST_NEVER_LIST.iter().map(|s| s.to_string()));
+    rules.extend(service_manager_never_list());
     if !claude_config_dir_is_default(config_dir, home) {
         rules.extend(claude_settings_denies(config_dir));
     }
@@ -421,7 +544,7 @@ mod tests {
     fn grok_never_list_matches_the_oracle_verbatim() {
         let home = Path::new("/home/demo");
         assert_eq!(
-            grok_never_list(home),
+            grok_oracle_never_list(home),
             vec![
                 "Bash(git push)",
                 "Bash(git stash)",
@@ -440,6 +563,99 @@ mod tests {
                 "MCPTool(github__*)",
             ]
         );
+    }
+
+    #[test]
+    fn grok_never_list_is_the_oracle_list_then_the_service_manager_denies() {
+        let home = Path::new("/home/demo");
+        let mut expected = grok_oracle_never_list(home);
+        expected.extend(service_manager_never_list());
+        assert_eq!(grok_never_list(home), expected);
+    }
+
+    /// Card `20261220-b-b69dd6`: the incident's own spellings, bare and
+    /// absolute, are denied for every dispatched claude and grok lane.
+    /// Falsifier: drop the `extend(service_manager_never_list())` from
+    /// either list and the matching assertion fails.
+    #[test]
+    fn service_manager_denies_reach_claude_specialists_and_grok() {
+        let home = Path::new("/home/demo");
+        let claude = claude_specialist_launch_args(
+            &home.join(".claude"),
+            home,
+            Path::new("/home/demo/directives"),
+            "task",
+            Path::new("/projects/demo"),
+        );
+        let grok = grok_never_list(home);
+        for rule in [
+            "Bash(launchctl bootout *)",
+            "Bash(launchctl bootstrap *)",
+            "Bash(launchctl remove *)",
+            "Bash(launchctl unload *)",
+            "Bash(launchctl load *)",
+            "Bash(launchctl submit *)",
+            "Bash(launchctl kill *)",
+            "Bash(launchctl kickstart *)",
+            "Bash(launchctl enable *)",
+            "Bash(launchctl disable *)",
+            "Bash(launchctl reboot *)",
+            "Bash(/bin/launchctl bootout *)",
+            "Bash(/bin/launchctl remove *)",
+            "Bash(systemctl stop *)",
+            "Bash(systemctl start *)",
+            "Bash(systemctl restart *)",
+            "Bash(systemctl enable *)",
+            "Bash(systemctl disable *)",
+            "Bash(systemctl mask *)",
+            "Bash(systemctl unmask *)",
+            "Bash(systemctl edit *)",
+            "Bash(systemctl set-environment *)",
+            "Bash(systemctl daemon-reload *)",
+            "Bash(systemctl kill *)",
+            "Bash(/usr/bin/systemctl stop *)",
+            "Bash(/bin/systemctl stop *)",
+            "Bash(launchd)",
+            "Bash(/sbin/launchd *)",
+        ] {
+            assert!(claude.iter().any(|r| r == rule), "claude lacks {rule}");
+            assert!(grok.iter().any(|r| r == rule), "grok lacks {rule}");
+        }
+    }
+
+    /// Read-only queries stay allowed, and the Nexus's own launch never
+    /// carries the service-manager denies (it starts the heavy-suite
+    /// service with `launchctl kickstart`).
+    #[test]
+    fn service_manager_denies_spare_queries_and_the_nexus() {
+        let rules = service_manager_never_list();
+        for query in [
+            "print",
+            "list",
+            "status",
+            "show",
+            "is-active",
+            "cat",
+            "help",
+        ] {
+            assert!(
+                !rules.iter().any(|r| r.contains(&format!(" {query} "))),
+                "{query}"
+            );
+        }
+        let home = Path::new("/home/demo");
+        let launch = claude_orchestrator_launch(
+            "claude",
+            &home.join(".claude"),
+            home,
+            Path::new("/home/demo/directives"),
+        );
+        assert!(!launch.contains("launchctl"), "{launch}");
+        assert!(!launch.contains("systemctl"), "{launch}");
+        for rule in &rules {
+            assert!(rule.starts_with("Bash(") && rule.ends_with(')'), "{rule}");
+            assert!(!rule.contains(':'), "{rule}");
+        }
     }
 
     #[test]
@@ -694,7 +910,9 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains(".multiverse/worktrees")));
         assert_eq!(
             args.len(),
-            3 + claude_never_list(home, directives_root).len() + CLAUDE_SPECIALIST_NEVER_LIST.len()
+            3 + claude_never_list(home, directives_root).len()
+                + CLAUDE_SPECIALIST_NEVER_LIST.len()
+                + service_manager_never_list().len()
         );
     }
 
