@@ -118,10 +118,10 @@ use super::run_herdr;
 use super::workers::GrantReservations;
 use crate::exit::Failure;
 
-// --- a minimal, read-only JSON reader, duplicated from
-// `commands::workers` rather than shared: that module's copy is private
-// to it, and this reader predates `serde_json` becoming a runtime
-// dependency of this crate (card `20261204-b-b04f14`). ---
+// --- a minimal, read-only JSON reader. It predates `serde_json` becoming
+// a runtime dependency of this crate (card `20261204-b-b04f14`);
+// `commands::workers` reads its Herdr listing through this one too, via
+// [`parse_herdr_listing`]. ---
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Json {
@@ -479,10 +479,29 @@ pub(super) fn herdr_binary() -> String {
     "mv-cli-test-herdr-stub-should-never-exist".to_string()
 }
 
+/// A fake Herdr running `body` for every call, at `herdr` in a fresh
+/// directory under this workspace's own `target/fake-herdr/` (ignored by
+/// git, never a shared `/tmp`). The directory goes when the guard drops.
+#[cfg(test)]
+pub(super) fn fake_herdr_in_target(body: &str) -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fake-herdr");
+    std::fs::create_dir_all(&parent).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("mv-cli-")
+        .tempdir_in(&parent)
+        .unwrap();
+    let path = dir.path().join("herdr");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, path)
+}
+
 /// One `herdr agent list` call. `Err` means "could not get a trustworthy
-/// reply" (spawn failure, nonzero exit, non-JSON stdout, or JSON lacking a
-/// `result` object) — every caller renders that as "unreachable", never as
-/// an empty fleet. Carries why, not just that: `cmd_board`'s own "herdr
+/// reply" (spawn failure, nonzero exit, or a reply
+/// [`parse_herdr_listing`] rejects: non-JSON, no `result.agents` array, or
+/// a record without a string `pane_id`) — every caller renders that as
+/// "unreachable", never as an empty fleet. Carries why, not just that: `cmd_board`'s own "herdr
 /// unavailable — showing recorded state unchanged (...)" banner
 /// (`cli.py:8375`) names the actual `DispatchError`, and a caller here
 /// needs that same text to print the matching banner rather than silently
@@ -513,38 +532,126 @@ fn exit_code_text(returncode: i32) -> String {
 }
 
 fn parse_live_agents(stdout: &str) -> Result<Vec<LiveAgent>, String> {
+    Ok(
+        parse_herdr_listing(stdout, HerdrListing::Agents, NeedsCwd::Never)?
+            .into_iter()
+            .map(|record| LiveAgent {
+                pane_id: record.pane_id,
+                name: record.name.unwrap_or_default(),
+                status: record.agent_status.unwrap_or_default(),
+            })
+            .collect(),
+    )
+}
+
+/// Which Herdr listing [`parse_herdr_listing`] reads: its argv words name
+/// it in error text, and its plural is the `result` key holding the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HerdrListing {
+    /// `herdr agent list`, records under `result.agents`.
+    Agents,
+    /// `herdr pane list`, records under `result.panes`.
+    Panes,
+}
+
+impl HerdrListing {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Agents => "agent list",
+            Self::Panes => "pane list",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Panes => "panes",
+        }
+    }
+}
+
+/// Which records of a listing must carry a string `cwd`: the ones whose
+/// working directory the caller decides something from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NeedsCwd {
+    /// The caller never reads `cwd` (the board, `status`).
+    Never,
+    /// Every record (dispatch placement: "is this pane inside the
+    /// project?").
+    Always,
+    /// Only a record with no non-empty string `name` (`workers`: a named
+    /// agent is placed by its name, a nameless one by its `cwd`).
+    WhenUnnamed,
+}
+
+/// One record of a listing [`parse_herdr_listing`] accepted. Only
+/// `pane_id` (and `cwd`, when [`NeedsCwd`] asks for it) is checked; the
+/// other fields are `None` when absent or not a string.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct HerdrRecord {
+    pub(super) pane_id: String,
+    pub(super) name: Option<String>,
+    pub(super) agent_status: Option<String>,
+    pub(super) cwd: Option<String>,
+    pub(super) foreground_cwd: Option<String>,
+}
+
+/// The one reader for a Herdr agent or pane listing's stdout, shared by
+/// the board, `status`, `workers` and dispatch placement so none of them
+/// reads a malformed reply as an empty roster. `Err` says why: stdout is
+/// not JSON, has no `result` object, or no `result.<key>` array; a record
+/// is not an object or has no string `pane_id`; or a record `needs_cwd`
+/// covers has no string `cwd`. Only an explicit empty array is "no
+/// agents"/"no panes".
+pub(super) fn parse_herdr_listing(
+    stdout: &str,
+    listing: HerdrListing,
+    needs_cwd: NeedsCwd,
+) -> Result<Vec<HerdrRecord>, String> {
+    let label = listing.label();
+    let key = listing.key();
     let value = JsonParser::parse(stdout.trim())
-        .ok_or_else(|| "herdr agent list did not print valid JSON".to_string())?;
+        .ok_or_else(|| format!("herdr {label} did not print valid JSON"))?;
     let result = value
         .get("result")
-        .and_then(Json::as_object)
-        .ok_or_else(|| "herdr agent list's reply had no \"result\" object".to_string())?;
-    let agents = result
-        .iter()
-        .find(|(k, _)| k == "agents")
-        .map(|(_, v)| v)
+        .filter(|result| result.as_object().is_some())
+        .ok_or_else(|| format!("herdr {label}'s reply had no \"result\" object"))?;
+    let records = result
+        .get(key)
         .and_then(Json::as_array)
-        .unwrap_or(&[]);
-    Ok(agents
+        .ok_or_else(|| format!("herdr {label}'s reply had no \"{key}\" array"))?;
+    records
         .iter()
-        .map(|agent| LiveAgent {
-            pane_id: agent
-                .get("pane_id")
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            name: agent
-                .get("name")
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            status: agent
-                .get("agent_status")
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_string(),
+        .enumerate()
+        .map(|(index, record)| {
+            if record.as_object().is_none() {
+                return Err(format!("herdr {label}'s {key}[{index}] is not an object"));
+            }
+            let text = |field: &str| record.get(field).and_then(Json::as_str).map(str::to_owned);
+            let pane_id = text("pane_id").ok_or_else(|| {
+                format!("herdr {label}'s {key}[{index}] has no string \"pane_id\"")
+            })?;
+            let name = text("name");
+            let cwd = text("cwd");
+            let needed = match needs_cwd {
+                NeedsCwd::Never => false,
+                NeedsCwd::Always => true,
+                NeedsCwd::WhenUnnamed => name.as_deref().is_none_or(str::is_empty),
+            };
+            if needed && cwd.is_none() {
+                return Err(format!(
+                    "herdr {label}'s {key}[{index}] has no string \"cwd\""
+                ));
+            }
+            Ok(HerdrRecord {
+                pane_id,
+                name,
+                agent_status: text("agent_status"),
+                cwd,
+                foreground_cwd: text("foreground_cwd"),
+            })
         })
-        .collect())
+        .collect()
 }
 
 fn agent_statuses(agents: &[LiveAgent]) -> Vec<mv_state::tasks::LiveAgentStatus> {
@@ -5170,6 +5277,171 @@ esac"#,
         assert_eq!(reconcile, backlog);
         let stamp = mv_core::time::parse_flexible(reconcile.as_deref().unwrap()).unwrap();
         assert!(stamp >= before.replace_nanosecond(0).unwrap() && stamp <= now_utc());
+    }
+
+    /// A project holding one settled-unrecorded task and one stale
+    /// AWAITING dispatch: any reconcile pass appends `event=result` for
+    /// both. Returns the routing log's path and its untouched contents.
+    fn reconcilable_project(root: &Path) -> (PathBuf, String) {
+        let done = "20000101-scout-aaaaaa";
+        let awaiting = "20000101-scout-bbbbbb";
+        let dir = task_dir(root, done);
+        std::fs::write(dir.join("status"), "done").unwrap();
+        std::fs::write(dir.join("result.md"), "Useful result\n").unwrap();
+        let history = format!(
+            "2000-01-01T00:00:00Z\tevent=dispatch\ttask={done}\trole=scout\taccount=seat\tagent=scout\n\
+             2000-01-01T00:01:00Z\tevent=started\ttask={done}\tpane=w1:p1\n\
+             2000-01-01T00:00:00Z\tevent=dispatch\ttask={awaiting}\trole=scout\taccount=seat\n"
+        );
+        let log = root.join(".multiverse/routing.log");
+        std::fs::write(&log, &history).unwrap();
+        (log, history)
+    }
+
+    fn reconciling_source(root: &Path) -> LiveSource {
+        let config = mv_config::load::load_config_str(
+            &format!("[projects.demo]\npath = {:?}\n", root.to_str().unwrap()),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut source = live_source(config, &root.join("state"));
+        source.reconcile = true;
+        source
+    }
+
+    /// Card `20261221-b-31fddd`: a parseable but malformed `agent list` is
+    /// as untrustworthy as a failed one. The board still renders (exit 0)
+    /// with the "herdr unavailable" banner naming the defect, and never
+    /// reconciles against that roster. Revert check: let
+    /// `parse_herdr_listing` default a missing `agents` to `[]`, or keep a
+    /// record without a string `pane_id`, and the routing log gains
+    /// `event=result` lines here.
+    #[test]
+    fn a_malformed_agent_list_marks_herdr_unavailable_and_skips_reconcile() {
+        for (shape, reply, reason) in [
+            ("no-agents", r#"{"result":{}}"#, r#"no "agents" array"#),
+            (
+                "agents-object",
+                r#"{"result":{"agents":{}}}"#,
+                r#"no "agents" array"#,
+            ),
+            (
+                "record-string",
+                r#"{"result":{"agents":["w1:p1"]}}"#,
+                "agents[0] is not an object",
+            ),
+            (
+                "no-pane-id",
+                r#"{"result":{"agents":[{"name":"scout","agent_status":"idle"}]}}"#,
+                r#"agents[0] has no string "pane_id""#,
+            ),
+            (
+                "numeric-pane-id",
+                r#"{"result":{"agents":[{"pane_id":"w1:p2","name":"x"},{"pane_id":7,"name":"scout"}]}}"#,
+                r#"agents[1] has no string "pane_id""#,
+            ),
+        ] {
+            let root = temp_project(&format!("board-malformed-{shape}"));
+            let (log, history) = reconcilable_project(&root);
+            let source = reconciling_source(&root);
+            let (_dir, fake) = fake_herdr_in_target(&format!("printf '%s\\n' '{reply}'"));
+
+            let (header, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+
+            let header = header.unwrap_or_default();
+            assert!(
+                header.contains("herdr unavailable") && header.contains(reason),
+                "{shape}: {header}"
+            );
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), history, "{shape}");
+            assert!(
+                !root.join(".multiverse/orchestrator-pass").exists(),
+                "{shape}"
+            );
+            let BoardView::Project(snapshot) = view else {
+                panic!("{shape}: one project")
+            };
+            assert_eq!(snapshot.project.tasks.len(), 2, "{shape}");
+        }
+    }
+
+    /// The other side of the test above: only an explicit empty array is
+    /// an empty roster, and that one is trusted for reconciliation.
+    #[test]
+    fn an_explicit_empty_agent_list_is_an_empty_roster_and_reconciles() {
+        let root = temp_project("board-empty-agents-array");
+        let (log, history) = reconcilable_project(&root);
+        let source = reconciling_source(&root);
+        let (_dir, fake) = fake_herdr_in_target(r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+
+        let (header, _) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+
+        assert!(
+            !header.unwrap_or_default().contains("herdr unavailable"),
+            "an empty array is a real answer"
+        );
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_ne!(log, history);
+        assert!(
+            log.contains("event=result\ttask=20000101-scout-bbbbbb\tstatus=failed"),
+            "{log}"
+        );
+        assert!(root.join(".multiverse/orchestrator-pass").exists());
+    }
+
+    /// The board reads no `cwd`, so a record without one (as several
+    /// conformance transcripts send) stays readable there; a caller that
+    /// decides from it asks for it and gets a named refusal instead.
+    #[test]
+    fn parse_herdr_listing_requires_cwd_only_where_the_caller_reads_it() {
+        let missing = r#"herdr agent list's agents[0] has no string "cwd""#.to_string();
+        let named = r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"a"}]}}"#;
+        let records = parse_herdr_listing(named, HerdrListing::Agents, NeedsCwd::Never).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].pane_id, "w1:p1");
+        assert_eq!(records[0].cwd, None);
+        assert!(parse_herdr_listing(named, HerdrListing::Agents, NeedsCwd::WhenUnnamed).is_ok());
+        assert_eq!(
+            parse_herdr_listing(named, HerdrListing::Agents, NeedsCwd::Always),
+            Err(missing.clone())
+        );
+        for unnamed in [
+            r#"{"result":{"agents":[{"pane_id":"w1:p1"}]}}"#,
+            r#"{"result":{"agents":[{"pane_id":"w1:p1","name":""}]}}"#,
+            r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"","cwd":3}]}}"#,
+        ] {
+            assert!(parse_herdr_listing(unnamed, HerdrListing::Agents, NeedsCwd::Never).is_ok());
+            assert_eq!(
+                parse_herdr_listing(unnamed, HerdrListing::Agents, NeedsCwd::WhenUnnamed),
+                Err(missing.clone()),
+                "{unnamed}"
+            );
+        }
+        let numeric = r#"{"result":{"panes":[{"pane_id":"w1:p1","cwd":3}]}}"#;
+        assert_eq!(
+            parse_herdr_listing(numeric, HerdrListing::Panes, NeedsCwd::Always),
+            Err(r#"herdr pane list's panes[0] has no string "cwd""#.to_string())
+        );
+        assert_eq!(
+            parse_herdr_listing(
+                r#"{"result":{"panes":[]}}"#,
+                HerdrListing::Panes,
+                NeedsCwd::Always
+            ),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_herdr_listing("not json", HerdrListing::Agents, NeedsCwd::Never),
+            Err("herdr agent list did not print valid JSON".to_string())
+        );
+        assert_eq!(
+            parse_herdr_listing(r#"{"result":[]}"#, HerdrListing::Agents, NeedsCwd::Never),
+            Err(r#"herdr agent list's reply had no "result" object"#.to_string())
+        );
     }
 
     #[test]

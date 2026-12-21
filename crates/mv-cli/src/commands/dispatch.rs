@@ -104,6 +104,7 @@ use mv_engine::mv_herdr::{
 use mv_engine::runner::{self, DispatchStore, Herdr as _, PreparedLaunch, RunnerError};
 use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
+use super::board_data::{parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use super::doctor::state_dir_from_config;
 use crate::exit::{Failure, UNKNOWN};
 
@@ -5326,23 +5327,30 @@ fn drain_request(frozen: &mv_engine::queue::FrozenRequest, config_path: &Path) -
     }
 }
 
-/// One Herdr listing's `result.<key>` records, or `None` when Herdr could
-/// not list them: a failed call, a non-`ok` reply, or a reply with no
-/// `<key>` array. A present, empty array is a real answer and stays `Some`.
-fn herdr_records(command: argv::HerdrCommand, key: &str) -> Option<Vec<serde_json::Value>> {
+/// One Herdr listing's records, read through [`parse_herdr_listing`] with
+/// `cwd` required, or why Herdr could not list them: a failed call, a
+/// non-`ok` reply, or a reply that parser rejects (no `result.<key>` array,
+/// or a record without a string `pane_id` or `cwd`). A present, empty
+/// array is a real answer and stays `Ok`; a malformed record never reads
+/// as "not inside this project".
+fn herdr_records(
+    command: argv::HerdrCommand,
+    listing: HerdrListing,
+) -> Result<Vec<HerdrRecord>, String> {
     let mut herdr = runner::ProcessHerdr;
-    herdr
+    let result = herdr
         .call(&command, Duration::from_secs(10))
-        .ok()
-        .filter(|result| result.ok())
-        .and_then(|result| result.payload)
-        .and_then(|payload| payload["result"][key].as_array().cloned())
+        .map_err(|error| error.to_string())?;
+    if !result.ok() {
+        return Err(result.message());
+    }
+    parse_herdr_listing(&result.stdout, listing, NeedsCwd::Always)
 }
 
 /// Whether a Herdr pane or agent record's working directory is `root` or
 /// inside it.
-fn cwd_inside(record: &serde_json::Value, root: &Path) -> bool {
-    record["cwd"].as_str().is_some_and(|cwd| {
+fn cwd_inside(record: &HerdrRecord, root: &Path) -> bool {
+    record.cwd.as_deref().is_some_and(|cwd| {
         std::fs::canonicalize(cwd)
             .unwrap_or_else(|_| PathBuf::from(cwd))
             .starts_with(root)
@@ -5355,42 +5363,41 @@ fn cwd_inside(record: &serde_json::Value, root: &Path) -> bool {
 /// else in a new workspace named after the project. Never `HERDR_PANE_ID`:
 /// whatever pane ran the trigger is not the project's.
 ///
-/// `None` when either listing fails: an unknown placement is not "no
-/// project pane", and opening a workspace then could start the ticket in
-/// a second workspace beside a live Nexus. Only listings that succeeded
-/// and found no project pane open a new workspace.
-fn drain_pane_placement(project_name: &str, project_root: &Path) -> Option<runner::PanePlacement> {
-    let inside = |record: &serde_json::Value| cwd_inside(record, project_root);
-    let is_nexus = |record: &serde_json::Value| {
-        record["name"].as_str().is_some_and(|name| {
+/// `Err` (why) when either listing fails or is malformed: an unknown
+/// placement is not "no project pane", and opening a workspace then could
+/// start the ticket in a second workspace beside a live Nexus. Only
+/// well-formed listings that found no project pane open a new workspace.
+fn drain_pane_placement(
+    project_name: &str,
+    project_root: &Path,
+) -> Result<runner::PanePlacement, String> {
+    let inside = |record: &HerdrRecord| cwd_inside(record, project_root);
+    let is_nexus = |record: &HerdrRecord| {
+        record.name.as_deref().is_some_and(|name| {
             ["-nexu", "-orch"]
                 .iter()
                 .any(|code| name.contains(&format!("{code}-")) || name.ends_with(code))
         })
     };
-    let pane_of = |record: &serde_json::Value| {
-        record["pane_id"]
-            .as_str()
-            .filter(|pane| !pane.trim().is_empty())
-            .map(str::to_owned)
-    };
-    let agents = herdr_records(argv::agent_list(), "agents")?;
+    let pane_of =
+        |record: &HerdrRecord| (!record.pane_id.trim().is_empty()).then(|| record.pane_id.clone());
+    let agents = herdr_records(argv::agent_list(), HerdrListing::Agents)?;
     if let Some(pane) = agents
         .iter()
         .filter(|&record| inside(record) && is_nexus(record))
         .find_map(pane_of)
     {
-        return Some(runner::PanePlacement::Beside(pane));
+        return Ok(runner::PanePlacement::Beside(pane));
     }
-    let panes = herdr_records(argv::pane_list(None), "panes")?;
+    let panes = herdr_records(argv::pane_list(None), HerdrListing::Panes)?;
     if let Some(pane) = panes
         .iter()
         .filter(|&record| inside(record))
         .find_map(pane_of)
     {
-        return Some(runner::PanePlacement::Beside(pane));
+        return Ok(runner::PanePlacement::Beside(pane));
     }
-    Some(runner::PanePlacement::NewWorkspace {
+    Ok(runner::PanePlacement::NewWorkspace {
         label: project_name.to_string(),
     })
 }
@@ -5476,8 +5483,10 @@ fn discard_unrecorded_leftovers(
         if lane_has_uncommitted_changes(&lane, scaffold)? {
             return Err(format!("lane {task_id} has uncommitted changes"));
         }
-        let panes = herdr_records(argv::pane_list(None), "panes")
-            .ok_or_else(|| format!("herdr could not list panes to check lane {task_id}"))?;
+        let panes =
+            herdr_records(argv::pane_list(None), HerdrListing::Panes).map_err(|reason| {
+                format!("herdr could not list panes to check lane {task_id}: {reason}")
+            })?;
         if panes.iter().any(|pane| cwd_inside(pane, &lane)) {
             return Err(format!("a live pane is inside lane {task_id}"));
         }
@@ -5889,9 +5898,17 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             release_drain_trial(&mut store);
             return StartOutcome::Skip(compact_reason(&error.to_string()));
         }
-        let Some(placement) = drain_pane_placement(&project_name, &project_root) else {
-            release_drain_trial(&mut store);
-            return StartOutcome::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string());
+        let placement = match drain_pane_placement(&project_name, &project_root) {
+            Ok(placement) => placement,
+            Err(reason) => {
+                release_drain_trial(&mut store);
+                eprintln!(
+                    "warning: placement for {} unknown: {}",
+                    ticket.task_id,
+                    compact_reason(&reason)
+                );
+                return StartOutcome::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string());
+            }
         };
         let mut herdr = runner::ProcessHerdr;
         let timing = runner::Timing::for_host();
@@ -18561,5 +18578,130 @@ review_scope = "repo"
         );
         let hinted_without_hint = hinted.replace(&format!("{BUSY_HINT}\n"), "");
         assert_eq!(hinted_without_hint, plain);
+    }
+
+    // --- card 20261221-b-31fddd: malformed Herdr records never place ---
+
+    /// A fake Herdr answering `agent list` and `pane list` with these
+    /// replies, pointed to by `HERDR_BIN_PATH` while the guard lives.
+    fn placement_herdr(agents: &str, panes: &str) -> (tempfile::TempDir, HerdrEnvGuard) {
+        let (dir, fake) = super::super::board_data::fake_herdr_in_target(&format!(
+            "case \"$1 $2\" in\n\
+             'agent list') printf '%s\\n' '{agents}' ;;\n\
+             'pane list') printf '%s\\n' '{panes}' ;;\n\
+             *) exit 1 ;;\n\
+             esac"
+        ));
+        let guard = HerdrEnvGuard::set(&fake);
+        (dir, guard)
+    }
+
+    /// Each malformed listing shape leaves placement unknown (the drain
+    /// keeps the ticket as `placement-unknown`) with the defect named,
+    /// rather than reading a record it cannot place as "not this
+    /// project's" and opening a new workspace. Revert check: drop the
+    /// `NeedsCwd`/`pane_id` checks in `parse_herdr_listing`, or let a
+    /// missing array default to `[]`, and the matching shape returns
+    /// `NewWorkspace`.
+    #[test]
+    fn a_malformed_placement_listing_is_reported_not_a_new_workspace() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let cwd = root.display().to_string();
+        let empty_agents = r#"{"result":{"agents":[]}}"#;
+        let empty_panes = r#"{"result":{"panes":[]}}"#;
+        let nexus_no_cwd = r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"demo-nexu-cl"}]}}"#;
+        let nexus_numeric_cwd =
+            r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"demo-nexu-cl","cwd":7}]}}"#;
+        let nexus_no_pane_id =
+            format!(r#"{{"result":{{"agents":[{{"name":"demo-nexu-cl","cwd":"{cwd}"}}]}}}}"#);
+        let pane_no_cwd = r#"{"result":{"panes":[{"pane_id":"w1:p2"}]}}"#;
+        let pane_numeric_cwd = r#"{"result":{"panes":[{"pane_id":"w1:p2","cwd":false}]}}"#;
+        for (shape, agents, panes, reason) in [
+            (
+                "agent missing cwd",
+                nexus_no_cwd,
+                empty_panes,
+                r#"agents[0] has no string "cwd""#,
+            ),
+            (
+                "agent numeric cwd",
+                nexus_numeric_cwd,
+                empty_panes,
+                r#"agents[0] has no string "cwd""#,
+            ),
+            (
+                "agent missing pane_id",
+                nexus_no_pane_id.as_str(),
+                empty_panes,
+                r#"agents[0] has no string "pane_id""#,
+            ),
+            (
+                "no agents array",
+                r#"{"result":{}}"#,
+                empty_panes,
+                r#"no "agents" array"#,
+            ),
+            (
+                "agents not an array",
+                r#"{"result":{"agents":{}}}"#,
+                empty_panes,
+                r#"no "agents" array"#,
+            ),
+            (
+                "pane missing cwd",
+                empty_agents,
+                pane_no_cwd,
+                r#"panes[0] has no string "cwd""#,
+            ),
+            (
+                "pane wrong-typed cwd",
+                empty_agents,
+                pane_numeric_cwd,
+                r#"panes[0] has no string "cwd""#,
+            ),
+            (
+                "no panes array",
+                empty_agents,
+                r#"{"result":{}}"#,
+                r#"no "panes" array"#,
+            ),
+        ] {
+            let (_dir, _guard) = placement_herdr(agents, panes);
+            let placement = drain_pane_placement("demo", &root);
+            assert!(
+                placement
+                    .as_ref()
+                    .is_err_and(|error| error.contains(reason)),
+                "{shape}: {placement:?}"
+            );
+        }
+    }
+
+    /// Well-formed listings still place: beside the project's Nexus, and
+    /// only explicit empty arrays open a new workspace.
+    #[test]
+    fn well_formed_placement_listings_still_place() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let cwd = root.display().to_string();
+        {
+            let (_dir, _guard) =
+                placement_herdr(r#"{"result":{"agents":[]}}"#, r#"{"result":{"panes":[]}}"#);
+            assert_eq!(
+                drain_pane_placement("demo", &root),
+                Ok(runner::PanePlacement::NewWorkspace {
+                    label: "demo".into()
+                })
+            );
+        }
+        let agents = format!(
+            r#"{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"demo-nexu-cl","cwd":"{cwd}"}}]}}}}"#
+        );
+        let (_dir, _guard) = placement_herdr(&agents, r#"{"result":{"panes":[]}}"#);
+        assert_eq!(
+            drain_pane_placement("demo", &root),
+            Ok(runner::PanePlacement::Beside("w1:p1".into()))
+        );
     }
 }
