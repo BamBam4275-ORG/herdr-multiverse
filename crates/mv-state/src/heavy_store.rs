@@ -3480,17 +3480,97 @@ mod tests {
         let guard_h2 = h2.try_admit(2).unwrap().expect("h2 holds a slot");
         assert!(waiter_a.try_admit(2).unwrap().is_none());
         assert!(waiter_b.try_admit(2).unwrap().is_none());
+        let h1_ticket = h1.path.clone();
         drop(guard_h1);
         drop(h1);
+        // The ticket unlink is synchronous; only the slot's flock can
+        // outlive the drop (see `wait_for_slot_release`).
+        assert!(!h1_ticket.exists(), "h1's ticket outlived its drop");
+        wait_for_slot_release(dir.path(), 0);
         assert!(
             waiter_b.try_admit(2).unwrap().is_none(),
             "b jumped a after one slot freed"
         );
-        assert!(waiter_a.try_admit(2).unwrap().is_some());
+        assert!(
+            waiter_a.try_admit(2).unwrap().is_some(),
+            "a was not admitted to the freed slot"
+        );
+        // a's guard dropped with that statement: slot 0 is free again, but
+        // a is still queued ahead of b.
+        wait_for_slot_release(dir.path(), 0);
         assert!(waiter_b.try_admit(2).unwrap().is_none());
         drop(guard_h2);
         drop(h2);
+        wait_for_slot_release(dir.path(), 1);
         assert!(waiter_b.try_admit(2).unwrap().is_some());
+    }
+
+    /// Bounded wait until no descriptor anywhere still holds slot `index`'s
+    /// lock. A slot's `flock` lasts until the last descriptor to its open
+    /// file description closes, and a child that a concurrent test thread is
+    /// spawning can briefly share this process's descriptors, so the slot
+    /// may stay held for a moment after its guard drops (card
+    /// `20261221-b-712d70`). Production waiters simply poll again.
+    fn wait_for_slot_release(state: &Path, index: u32) {
+        let slot = slot_path_at(state, "local", index);
+        until(
+            || probe_locked(&slot).unwrap() == Some(false),
+            &format!(
+                "{} still locked after its guard and ticket dropped",
+                slot.display()
+            ),
+        );
+    }
+
+    /// Card `20261221-b-712d70`, made deterministic: a second descriptor to a
+    /// released slot's open file description, as a child mid-spawn briefly
+    /// holds, keeps its `flock` after the guard and ticket drop. That is the
+    /// CI failure (the earliest waiter is not admitted), and FIFO order
+    /// still holds once the last descriptor closes.
+    #[test]
+    fn a_released_slot_still_referenced_elsewhere_stays_held_and_fifo_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h1 = queue(dir.path(), "h1");
+        let mut h2 = queue(dir.path(), "h2");
+        let mut waiter_a = queue(dir.path(), "a");
+        let mut waiter_b = queue(dir.path(), "b");
+        let guard_h1 = h1.try_admit(2).unwrap().expect("h1 holds slot 0");
+        let _guard_h2 = h2.try_admit(2).unwrap().expect("h2 holds slot 1");
+        let h1_id = h1.request_id().to_string();
+        let h1_ticket = h1.path.clone();
+        let lingering = guard_h1.file.try_clone().unwrap();
+        drop(guard_h1);
+        drop(h1);
+        // On disk right after the drop: the ticket is gone, slot 0's holder
+        // record is stale but still names h1, and the slot is still locked
+        // through the other descriptor.
+        assert!(!h1_ticket.exists(), "h1's ticket outlived its drop");
+        assert_eq!(live_ticket_files(dir.path()), 3);
+        let holder = parse_holder(&fs::read(holder_path(dir.path(), "local")).unwrap()).unwrap();
+        assert_eq!(holder.request_id, h1_id);
+        assert_eq!(
+            probe_locked(&slot_path(dir.path(), "local")).unwrap(),
+            Some(true)
+        );
+        assert!(waiter_b.try_admit(2).unwrap().is_none(), "b jumped a");
+        assert!(
+            waiter_a.try_admit(2).unwrap().is_none(),
+            "a admitted past a slot another descriptor still locks"
+        );
+        drop(lingering);
+        wait_for_slot_release(dir.path(), 0);
+        assert!(
+            waiter_b.try_admit(2).unwrap().is_none(),
+            "b jumped a after the last descriptor closed"
+        );
+        let _guard_a = waiter_a
+            .try_admit(2)
+            .unwrap()
+            .expect("a takes slot 0 once the last descriptor closes");
+        assert!(
+            waiter_b.try_admit(2).unwrap().is_none(),
+            "b admitted past capacity"
+        );
     }
 
     #[test]
