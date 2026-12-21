@@ -210,6 +210,22 @@ status.
 
 Doctor stays 0/1. Check stays 0/3.
 
+### Damaged-state reader policy
+
+How each singleton or queue-state reader treats an empty, truncated,
+corrupt, future-schema, symlinked, directory, or unreadable file. A
+missing file is always empty and silent; a final line or object without
+a trailing newline is read normally.
+
+| Reader | Policy | Exit |
+|---|---|---|
+| Heavy tickets and holders (`heavy/`) | Fail closed. Never follows a symlink. The snapshot error names the file (`heavy/...`) and never drops a ticket | `heavy` exits 1; board and status render the heavy state as unreadable |
+| Dispatch tickets (`dispatch-queue/tickets/`) | Fail closed. Never follows a symlink. The error names the ticket, or the unreadable `tickets/` directory | `queue` exits 1; board and status render `queue: unreadable`, and `status --json` reports `dispatch_queue: null` |
+| Gauge store (`gauge-state.json`) | Fail open, visibly. Never follows a symlink. Reads as unknown, with a one-line stderr warning that names the file, printed once per process. A read never rewrites the file; the locked writer moves a corrupt file aside, keeping its bytes | Unchanged |
+| Queue telemetry (`dispatch-queue/telemetry.jsonl`) | Fail open, visibly. Never follows a symlink. Skips bad lines; one warning names the file and the line numbers. An unreadable file shows wait and ETA as unknown | Unchanged; `queue` still lists the tickets |
+| Notification outbox (`notify-outbox.jsonl`) | Fail open per line. Skipped line numbers are reported. Before an outbox or claim with damaged lines is rewritten or removed, its bytes are kept at `<file>.corrupt-<stamp>`, with a warning. An unreadable stale claim stays in place | Unchanged |
+| Mail events (`mail/<id>/events`) | Skips each corrupt line, with a warning naming the file and line; good events stay readable. An unknown event name is kept. A symlink, directory, or unreadable file is an error naming the file | No CLI reads mail events today |
+
 ## Prompts, skills, and templates
 
 `mv-engine`'s `build.rs` walks `prompts/` and `templates/` at compile time

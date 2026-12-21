@@ -68,6 +68,11 @@ pub enum StoreError {
     /// A file under `tickets/` that cannot be read as a ticket.
     #[error("corrupt dispatch-queue ticket {}: {reason}", path.display())]
     CorruptTicket { path: PathBuf, reason: String },
+    /// A dispatch-queue path that exists but cannot be read: a directory
+    /// where a file belongs, a symlink (never followed), or a permission
+    /// failure. Names the path; never read as an empty queue.
+    #[error("cannot read dispatch-queue path {}: {source}", path.display())]
+    Unreadable { path: PathBuf, source: io::Error },
     #[error("unsupported dispatch-queue schema version {0}")]
     UnsupportedSchema(u32),
     #[error("invalid dispatch-queue state: {0}")]
@@ -125,6 +130,47 @@ pub struct QueuedTicket {
     /// Position key; lower is earlier.
     pub seq: u64,
     pub ticket: Ticket,
+}
+
+/// One [`QueueStore::read_telemetry_checked`] pass: the events that parsed,
+/// plus the 1-based numbers of lines that did not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetryRead {
+    /// The `telemetry.jsonl` path that was read.
+    pub path: PathBuf,
+    /// Every line that parsed, in file order.
+    pub events: Vec<TelemetryEvent>,
+    /// 1-based line numbers skipped as unparseable: torn, corrupt, not
+    /// UTF-8, or an event kind this build does not know.
+    pub skipped_lines: Vec<usize>,
+}
+
+impl TelemetryRead {
+    /// One-line stderr warning naming the file and skipped lines, or `None`
+    /// when every line parsed.
+    pub fn warning(&self) -> Option<String> {
+        if self.skipped_lines.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = self.skipped_lines.iter().map(usize::to_string).collect();
+        Some(format!(
+            "warning: dispatch-queue telemetry {}: skipped {} unreadable line(s) ({}); wait and ETA figures may be incomplete",
+            self.path.display(),
+            self.skipped_lines.len(),
+            format_line_list(&lines),
+        ))
+    }
+}
+
+/// `line 3` or `lines 3, 7, 9`, capped at five numbers.
+fn format_line_list(lines: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let label = if lines.len() == 1 { "line" } else { "lines" };
+    let mut text = lines[..lines.len().min(SHOWN)].join(", ");
+    if lines.len() > SHOWN {
+        text.push_str(&format!(", +{} more", lines.len() - SHOWN));
+    }
+    format!("{label} {text}")
 }
 
 /// Every queued ticket, in `seq` order.
@@ -304,16 +350,18 @@ impl QueueStore {
 
     /// Lock-free read for `queue`, the board, and `status --json`. Creates
     /// nothing and never waits on `queue.lock`. A missing directory is an
-    /// empty queue; a ticket that does not parse, or whose contents disagree
-    /// with its name, is [`StoreError::CorruptTicket`] naming the file.
+    /// empty queue. Fails closed, naming the file: a ticket that does not
+    /// parse (empty, truncated, corrupt, or a future `schema_version`),
+    /// whose contents disagree with its name, or that is a symlink (never
+    /// followed), a directory, or unreadable is
+    /// [`StoreError::CorruptTicket`]; an unreadable `tickets/` directory is
+    /// [`StoreError::Unreadable`]. One bad ticket never drops silently.
     pub fn snapshot(&self) -> Result<QueueSnapshot, StoreError> {
         let mut waiting = Vec::new();
         for name in list_ticket_names(&tickets_dir(&self.state_dir))? {
-            let bytes = match fs::read(&name.path) {
-                Ok(bytes) => bytes,
-                // Cancelled or picked since the listing.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+            // `None`: cancelled or picked since the listing.
+            let Some(bytes) = read_ticket_bytes(&name.path)? else {
+                continue;
             };
             let ticket = parse_ticket(&bytes).map_err(|error| corrupt(&name.path, error))?;
             if ticket.task_id != name.task_id {
@@ -328,27 +376,51 @@ impl QueueStore {
         Ok(QueueSnapshot { waiting })
     }
 
-    /// Lock-free read of `telemetry.jsonl`. Creates nothing and never
-    /// waits on `queue.lock`. A missing file is empty; a line that does
-    /// not parse is skipped so a display reader cannot turn one bad line
-    /// into an empty queue.
+    /// Lock-free read of `telemetry.jsonl`: [`QueueStore::read_telemetry_checked`]'s
+    /// events alone.
     pub fn read_telemetry(&self) -> Result<Vec<TelemetryEvent>, StoreError> {
-        let text = match fs::read_to_string(telemetry_path(&self.state_dir)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+        Ok(self.read_telemetry_checked()?.events)
+    }
+
+    /// Lock-free read of `telemetry.jsonl`, display-only and failing open.
+    /// Creates nothing and never waits on `queue.lock`. A missing or empty
+    /// file is empty; a final line without a newline is read normally. A
+    /// line that does not parse (torn, corrupt, not UTF-8, or an unknown
+    /// future event kind — there is no per-line schema version) is skipped
+    /// and its number recorded, so a display reader cannot turn one bad
+    /// line into an empty queue and can still say a line was lost. A
+    /// symlink (never followed), a directory, or an unreadable file is
+    /// [`StoreError::Unreadable`] naming it; callers render that as
+    /// degraded, not as a failed command. Never rewrites the file.
+    pub fn read_telemetry_checked(&self) -> Result<TelemetryRead, StoreError> {
+        let path = telemetry_path(&self.state_dir);
+        let bytes = match crate::gauge::read_nofollow(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(TelemetryRead {
+                    path,
+                    ..TelemetryRead::default()
+                })
+            }
+            Err(source) => return Err(StoreError::Unreadable { path, source }),
         };
         let mut events = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
+        let mut skipped_lines = Vec::new();
+        for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let parsed = std::str::from_utf8(line).map(str::trim);
+            if parsed.is_ok_and(str::is_empty) {
                 continue;
             }
-            if let Ok(event) = serde_json::from_str::<TelemetryEvent>(line) {
-                events.push(event);
+            match parsed.ok().and_then(|line| serde_json::from_str(line).ok()) {
+                Some(event) => events.push(event),
+                None => skipped_lines.push(index + 1),
             }
         }
-        Ok(events)
+        Ok(TelemetryRead {
+            path,
+            events,
+            skipped_lines,
+        })
     }
 
     /// Append one line to `telemetry.jsonl` under `queue.lock`. Dropped
@@ -401,10 +473,8 @@ impl QueueStore {
     ) -> Result<Vec<(PathBuf, Vec<u8>)>, StoreError> {
         let mut out = Vec::new();
         for name in list_ticket_names(&tickets_dir(&self.state_dir))? {
-            let bytes = match fs::read(&name.path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+            let Some(bytes) = read_ticket_bytes(&name.path)? else {
+                continue;
             };
             let mut ticket = parse_ticket(&bytes).map_err(|error| corrupt(&name.path, error))?;
             if ticket.project != old {
@@ -483,18 +553,33 @@ fn parse_ticket_name(name: &str) -> Option<(u64, String)> {
     Some((seq.parse().ok()?, task_id.to_string()))
 }
 
+/// One ticket's bytes, never following a symlink. `None` when it vanished
+/// since the listing; a symlink, directory, or unreadable file is
+/// [`StoreError::CorruptTicket`] naming it, so it can never drop silently.
+fn read_ticket_bytes(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match crate::gauge::read_nofollow(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(corrupt(path, error)),
+    }
+}
+
 /// Ticket names in `dir`, sorted by `seq`. Dot-names are staging files and
 /// skipped; any other unrecognized entry is a corrupt ticket. Missing `dir`
-/// is empty.
+/// is empty; an unreadable one is [`StoreError::Unreadable`] naming it.
 fn list_ticket_names(dir: &Path) -> Result<Vec<TicketName>, StoreError> {
+    let unreadable = |source| StoreError::Unreadable {
+        path: dir.to_path_buf(),
+        source,
+    };
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(unreadable(error)),
     };
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.map_err(unreadable)?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') {
@@ -877,6 +962,72 @@ mod tests {
         ));
     }
 
+    // Fail-closed policy for the remaining file states. Revert that fails
+    // it: follow a symlinked ticket, or let a directory/unreadable ticket
+    // surface as an unnamed I/O error (or an empty queue).
+    #[test]
+    fn ticket_file_states_fail_closed_naming_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::gauge::target_tempdir();
+        let store = store(dir.path());
+        queue(&store, "task-a");
+        queue(&store, "task-b");
+        let path = tickets_dir(dir.path()).join("000000000002-task-b.json");
+        let good = fs::read(&path).unwrap();
+
+        // No final newline: a complete ticket still parses.
+        fs::write(&path, good.strip_suffix(b"\n").unwrap()).unwrap();
+        assert_eq!(store.snapshot().unwrap().waiting.len(), 2);
+
+        let expect_named = |case: &str| {
+            let error = store.snapshot().unwrap_err();
+            assert!(
+                matches!(&error, StoreError::CorruptTicket { path: named, .. } if named == &path),
+                "{case}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("000000000002-task-b.json"),
+                "{case}: {error}"
+            );
+        };
+
+        // Symlink to a valid ticket: never followed.
+        let target = dir.path().join("elsewhere.json");
+        fs::write(&target, &good).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        expect_named("symlink");
+        fs::remove_file(&path).unwrap();
+
+        // Directory where a ticket belongs.
+        fs::create_dir(&path).unwrap();
+        expect_named("directory");
+        fs::remove_dir(&path).unwrap();
+
+        // An unreadable tickets/ directory names that directory.
+        let tickets = tickets_dir(dir.path());
+        fs::write(&path, &good).unwrap();
+        if crate::gauge::mode_000_is_readable(dir.path()) {
+            eprintln!(
+                "note: skipping dispatch-queue mode-000 cases; this process reads mode-000 files"
+            );
+            return;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        expect_named("mode 000");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::set_permissions(&tickets, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = store.snapshot().unwrap_err();
+        fs::set_permissions(&tickets, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(&error, StoreError::Unreadable { path: named, .. } if named == &tickets),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("tickets"), "{error}");
+        assert_eq!(store.snapshot().unwrap().waiting.len(), 2);
+    }
+
     // Revert that fails it: remove only the ticket on cancel, or report
     // Removed for an id that was never queued.
     #[test]
@@ -1177,6 +1328,77 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].task_id, "task-a");
         assert_eq!(read[0].wait_seconds, 12);
+    }
+
+    // Display policy: fail open, but say which lines were lost. Revert that
+    // fails it: drop the skipped line numbers, follow a symlink, or turn a
+    // directory/unreadable file into an empty success.
+    #[test]
+    fn telemetry_file_states_fail_open_visibly_and_never_rewrite() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::gauge::target_tempdir();
+        let store = store(dir.path());
+        let path = telemetry_path(dir.path());
+        fs::create_dir_all(queue_dir(dir.path())).unwrap();
+        let good = r#"{"at":"2026-12-09T10:05:00+00:00","task_id":"task-a","project":"alpha","event":"start","wait_seconds":12,"reason":null}"#;
+
+        // Empty: no events, no warning.
+        fs::write(&path, "").unwrap();
+        let read = store.read_telemetry_checked().unwrap();
+        assert!(read.events.is_empty() && read.warning().is_none());
+
+        // No final newline: the last complete line is read.
+        fs::write(&path, good).unwrap();
+        let read = store.read_telemetry_checked().unwrap();
+        assert_eq!(read.events.len(), 1);
+        assert_eq!(read.warning(), None);
+
+        // Corrupt, torn, non-UTF-8, and future-kind lines among good ones.
+        let future = good.replace("\"start\"", "\"pause\"");
+        let mut bytes = format!("{good}\n{{not json}}\n{future}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        bytes.extend_from_slice(format!("{good}\n{{\"at\":\"2026").as_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let read = store.read_telemetry_checked().unwrap();
+        assert_eq!(read.events.len(), 2, "good lines stay readable");
+        assert_eq!(read.skipped_lines, [2, 3, 4, 6]);
+        let warning = read.warning().unwrap();
+        assert!(warning.contains(&path.display().to_string()), "{warning}");
+        assert!(warning.contains("lines 2, 3, 4, 6"), "{warning}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "a read never rewrites");
+
+        let expect_unreadable = |case: &str| {
+            let error = store.read_telemetry_checked().unwrap_err();
+            assert!(
+                matches!(&error, StoreError::Unreadable { path: named, .. } if named == &path),
+                "{case}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("telemetry.jsonl"),
+                "{case}: {error}"
+            );
+        };
+
+        // Symlink: never followed.
+        let target = dir.path().join("elsewhere.jsonl");
+        fs::write(&target, good).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        expect_unreadable("symlink");
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        expect_unreadable("directory");
+        fs::remove_dir(&path).unwrap();
+
+        if crate::gauge::mode_000_is_readable(dir.path()) {
+            eprintln!("note: skipping telemetry mode-000 case; this process reads mode-000 files");
+            return;
+        }
+        fs::write(&path, good).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        expect_unreadable("mode 000");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     // Revert that fails it: drop the 0700/0600 modes from directory or

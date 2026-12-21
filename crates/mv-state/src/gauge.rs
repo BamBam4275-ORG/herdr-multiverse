@@ -129,7 +129,7 @@ fn lock_path(path: &Path) -> PathBuf {
 /// Suffix for a quarantined corrupt store: `<UTC YYYYMMDDTHHMMSSZ>`, plus a
 /// `-<n>` counter when an earlier quarantine already took that second, so a
 /// rename never replaces an earlier quarantined file.
-fn quarantine_path(path: &Path, now: time::OffsetDateTime) -> PathBuf {
+pub(crate) fn quarantine_path(path: &Path, now: time::OffsetDateTime) -> PathBuf {
     let now = now.to_offset(time::UtcOffset::UTC);
     let stamp = format!(
         "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
@@ -175,14 +175,90 @@ fn read_or_quarantine(path: &Path) -> Result<GaugeMap, support::StoreError> {
     Ok(GaugeMap::new())
 }
 
-/// Load the gauge store, failing open (empty map) on a missing or
-/// unparseable file.
-pub fn load(config_dir: &Path) -> GaugeMap {
+/// Read `path` without following a symlink at its final component. A
+/// symlink is `ELOOP`, a directory fails at `read` (`EISDIR`), and a
+/// missing file keeps [`io::ErrorKind::NotFound`] so callers can tell
+/// "absent" from "damaged". Shared by this crate's tolerant display readers.
+pub(crate) fn read_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut bytes = Vec::new();
+    fs::File::from(fd).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// One [`read`] of the gauge store: the map a display reader uses, plus a
+/// one-line warning naming the file when it exists but could not be used.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GaugeRead {
+    /// Every readable pool's gauge; empty when the store is missing or
+    /// damaged.
+    pub map: GaugeMap,
+    /// `None` for a missing or healthy store; otherwise why the store was
+    /// ignored, naming the file.
+    pub warning: Option<String>,
+}
+
+/// Read the gauge store for display, failing open. A missing file is an
+/// empty map with no warning. An empty, unparseable, or wrongly typed file
+/// (there is no `schema_version`; an unknown field inside an entry is kept
+/// in [`GaugeEntry::extra`], but an entry that is not an object fails), a
+/// symlink (never followed), a directory, or an unreadable file is an empty
+/// map plus a warning naming the file. Never rewrites, renames, or deletes
+/// anything: quarantine belongs to the locked writer ([`with_locked`]).
+pub fn read(config_dir: &Path) -> GaugeRead {
     let path = store_path(config_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return GaugeMap::new();
+    let bytes = match read_nofollow(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return GaugeRead::default(),
+        Err(err) => {
+            return GaugeRead {
+                map: GaugeMap::new(),
+                warning: Some(format!(
+                    "warning: gauge store {} is unreadable ({err}); quota gauges show as unknown",
+                    path.display()
+                )),
+            }
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_slice(&bytes) {
+        Ok(map) => GaugeRead { map, warning: None },
+        Err(err) => GaugeRead {
+            map: GaugeMap::new(),
+            warning: Some(format!(
+                "warning: gauge store {} did not parse ({err}); quota gauges show as unknown",
+                path.display()
+            )),
+        },
+    }
+}
+
+/// Paths whose damaged-gauge warning this process already printed, so a
+/// polling reader (`board --watch`, a dispatch drain) warns once, not per
+/// frame.
+static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Load the gauge store, failing open (empty map) on a missing or damaged
+/// file — but visibly: a damaged store prints [`read`]'s one-line warning
+/// on stderr, once per process per store. The file is left as found.
+pub fn load(config_dir: &Path) -> GaugeMap {
+    let GaugeRead { map, warning } = read(config_dir);
+    if let Some(warning) = warning {
+        let first = WARNED
+            .lock()
+            .map(|mut warned| warned.insert(store_path(config_dir)))
+            .unwrap_or(true);
+        if first {
+            eprintln!("{warning}");
+        }
+    }
+    map
 }
 
 /// Persist the gauge store atomically, under the store's advisory lock.
@@ -214,9 +290,112 @@ pub fn with_locked<T>(
     Ok(result)
 }
 
+/// A temporary state directory inside this worktree's `target/`, never the
+/// system temp dir, for the damaged-state reader matrices.
+#[cfg(test)]
+pub(crate) fn target_tempdir() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mv-state-reader-tests");
+    fs::create_dir_all(&base).unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
+/// Whether this process can still read a mode-000 file (root, or a
+/// sandbox that ignores modes). Mode-000 cases skip with a note when so.
+#[cfg(test)]
+pub(crate) fn mode_000_is_readable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = dir.join(".mode-000-probe");
+    fs::write(&probe, b"x").unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read(&probe).is_ok();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&probe).unwrap();
+    readable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Display policy: every damaged store reads as empty with a warning
+    /// naming the file, and the read leaves the bytes exactly as found.
+    #[test]
+    fn damaged_store_matrix_fails_open_visibly_and_never_rewrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let good =
+            br#"{"claude": {"percent_left": 40, "observed_at": "2026-12-01T00:00:00+00:00"}}"#;
+
+        // Missing: empty, silent.
+        let dir = target_tempdir();
+        assert_eq!(read(dir.path()), GaugeRead::default());
+
+        // No final newline: a complete object is accepted.
+        fs::write(store_path(dir.path()), good).unwrap();
+        let healthy = read(dir.path());
+        assert_eq!(healthy.warning, None);
+        assert_eq!(healthy.map["claude"].percent_left, Some(40.0));
+
+        let path = store_path(dir.path());
+        for (case, bytes) in [
+            ("empty", &b""[..]),
+            ("corrupt", &b"{\"claude\": {\"percent_left\": 4"[..]),
+            // No schema_version exists; a future-shaped file whose top-level
+            // value is not a pool entry fails the whole parse.
+            (
+                "future schema",
+                &br#"{"schema_version": 2, "pools": {}}"#[..],
+            ),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let got = read(dir.path());
+            assert!(got.map.is_empty(), "{case}");
+            let warning = got.warning.unwrap_or_else(|| panic!("{case}: no warning"));
+            assert!(
+                warning.contains(&path.display().to_string()),
+                "{case}: {warning}"
+            );
+            assert!(warning.contains("unknown"), "{case}: {warning}");
+            assert!(load(dir.path()).is_empty(), "{case}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                bytes,
+                "{case}: read rewrote the store"
+            );
+        }
+
+        // Symlink to a healthy store: never followed.
+        fs::remove_file(&path).unwrap();
+        let target = dir.path().join("elsewhere.json");
+        fs::write(&target, good).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let got = read(dir.path());
+        assert!(got.map.is_empty(), "symlink");
+        assert!(got.warning.unwrap().contains("unreadable"), "symlink");
+        assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), good);
+        fs::remove_file(&path).unwrap();
+
+        // Directory.
+        fs::create_dir(&path).unwrap();
+        let got = read(dir.path());
+        assert!(got.map.is_empty(), "directory");
+        assert!(got.warning.unwrap().contains("unreadable"), "directory");
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+
+        // Mode 000.
+        if mode_000_is_readable(dir.path()) {
+            eprintln!("note: skipping gauge mode-000 case; this process reads mode-000 files");
+            return;
+        }
+        fs::write(&path, good).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = read(dir.path());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(got.map.is_empty(), "mode 000");
+        assert!(got.warning.unwrap().contains("unreadable"), "mode 000");
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
 
     #[test]
     fn missing_store_loads_as_empty_not_an_error() {

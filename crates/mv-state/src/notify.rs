@@ -433,20 +433,99 @@ pub struct QueuedNotification {
     pub episode_state: Option<String>,
 }
 
+/// One [`load_outbox_checked`] pass over an outbox or claim file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxRead {
+    /// The file that was read.
+    pub path: PathBuf,
+    /// Every line that parsed, in file order.
+    pub records: Vec<QueuedNotification>,
+    /// 1-based numbers of non-blank lines skipped as unparseable.
+    pub skipped_lines: Vec<usize>,
+}
+
+impl OutboxRead {
+    /// One-line warning naming the file and its skipped lines, or `None`
+    /// when every line parsed.
+    pub fn warning(&self) -> Option<String> {
+        if self.skipped_lines.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = self.skipped_lines.iter().map(usize::to_string).collect();
+        Some(format!(
+            "warning: notify outbox {}: skipped {} unreadable line(s) ({} {})",
+            self.path.display(),
+            lines.len(),
+            if lines.len() == 1 { "line" } else { "lines" },
+            lines.join(", "),
+        ))
+    }
+}
+
 /// Read every line of `path` as a [`QueuedNotification`], skipping (not
 /// failing on) a line that does not parse — `cca0c1e`: an unparsable
-/// outbox line must not corrupt or abort loading the rest.
-pub fn load_outbox(path: &Path) -> io::Result<Vec<QueuedNotification>> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+/// outbox line must not corrupt or abort loading the rest — but recording
+/// its number. A missing or empty file is empty; a final line without a
+/// newline is read normally. There is no per-line schema version: a
+/// record with an unknown extra field still parses (that field is not
+/// kept), and a record whose known fields do not fit is skipped. A
+/// symlink is followed, like the writers' own open; a directory or an
+/// unreadable file is an error naming the file.
+pub fn load_outbox_checked(path: &Path) -> io::Result<OutboxRead> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(OutboxRead {
+                path: path.to_path_buf(),
+                ..OutboxRead::default()
+            })
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("notify outbox {}: {e}", path.display()),
+            ))
+        }
     };
-    Ok(text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<QueuedNotification>(l).ok())
-        .collect())
+    let mut records = Vec::new();
+    let mut skipped_lines = Vec::new();
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match std::str::from_utf8(line)
+            .ok()
+            .and_then(|line| serde_json::from_str::<QueuedNotification>(line).ok())
+        {
+            Some(record) => records.push(record),
+            None => skipped_lines.push(index + 1),
+        }
+    }
+    Ok(OutboxRead {
+        path: path.to_path_buf(),
+        records,
+        skipped_lines,
+    })
+}
+
+/// [`load_outbox_checked`]'s records alone.
+pub fn load_outbox(path: &Path) -> io::Result<Vec<QueuedNotification>> {
+    Ok(load_outbox_checked(path)?.records)
+}
+
+/// Before a writer rewrites or removes an outbox or claim file whose read
+/// skipped lines, keep its exact bytes at `<path>.corrupt-<stamp>` (`0600`,
+/// never replacing an earlier copy) and print [`OutboxRead::warning`]
+/// naming that copy, so a damaged line is never silently dropped. An error
+/// here refuses the rewrite.
+fn preserve_damaged_outbox(read: &OutboxRead) -> io::Result<()> {
+    let Some(warning) = read.warning() else {
+        return Ok(());
+    };
+    let copy = crate::gauge::quarantine_path(&read.path, mv_core::time::now_utc());
+    support::atomic_write(&copy, &fs::read(&read.path)?, 0o600)?;
+    eprintln!("{warning}; kept its bytes at {}", copy.display());
+    Ok(())
 }
 
 /// `json.dumps(record, sort_keys=True)`'s own default separators when
@@ -1228,7 +1307,9 @@ pub fn save_outbox(path: &Path, records: &[QueuedNotification]) -> io::Result<()
 pub fn enqueue(path: &Path, record: QueuedNotification) -> Result<(), NotifyError> {
     let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let _guard = acquire_rate_lock(state_dir)?;
-    let mut records = load_outbox(path)?;
+    let read = load_outbox_checked(path)?;
+    preserve_damaged_outbox(&read)?;
+    let mut records = read.records;
     records.push(record);
     save_outbox(path, &records)?;
     Ok(())
@@ -1310,10 +1391,19 @@ pub fn reclaim_stale_claims(
             continue;
         }
         let claimed_path = entry.path();
-        if let Ok(records) = load_outbox(&claimed_path) {
-            reclaimed.extend(records);
+        // Remove a stale claim only once its records (and any damaged
+        // bytes) are safe; an unreadable claim stays for the operator.
+        let read = load_outbox_checked(&claimed_path)
+            .and_then(|read| preserve_damaged_outbox(&read).map(|()| read));
+        match read {
+            Ok(read) => {
+                reclaimed.extend(read.records);
+                let _ = fs::remove_file(&claimed_path);
+            }
+            Err(error) => {
+                eprintln!("warning: {error}; left the stale claim in place");
+            }
         }
-        let _ = fs::remove_file(&claimed_path);
     }
     Ok(reclaimed)
 }
@@ -1481,7 +1571,9 @@ pub fn flush(
     let mut records = reclaim_stale_claims(&outbox, std::time::SystemTime::now())?;
     let claim = claim_outbox(&outbox)?;
     if let Some(path) = &claim {
-        records.extend(load_outbox(path)?);
+        let read = load_outbox_checked(path)?;
+        preserve_damaged_outbox(&read)?;
+        records.extend(read.records);
     }
     let collapsed = collapse_down_recovered_pairs(records);
     let mut results = Vec::new();
@@ -2281,6 +2373,133 @@ mod tests {
         let records = load_outbox(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "ok");
+    }
+
+    fn corrupt_copies(dir: &Path, stem: &str) -> Vec<PathBuf> {
+        let prefix = format!("{stem}.corrupt-");
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Card `20261221-b-52f062`: the outbox reader fails open per line but
+    /// names what it skipped, and an enqueue never drops a damaged line
+    /// without keeping its bytes. Revert that fails it: drop the line
+    /// numbers, or rewrite the outbox without the `.corrupt-` copy.
+    #[test]
+    fn outbox_matrix_names_damage_and_enqueue_keeps_damaged_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::gauge::target_tempdir();
+        let path = dir.path().join("notify-outbox.jsonl");
+        let good = serde_json::to_string(&sample("demo-app", "ok")).unwrap();
+
+        // Empty, and no final newline.
+        fs::write(&path, "").unwrap();
+        let read = load_outbox_checked(&path).unwrap();
+        assert!(read.records.is_empty() && read.warning().is_none());
+        fs::write(&path, &good).unwrap();
+        assert_eq!(load_outbox_checked(&path).unwrap().records.len(), 1);
+
+        // Corrupt, non-UTF-8, wrongly typed, and a future extra field.
+        let mut future: serde_json::Value = serde_json::from_str(&good).unwrap();
+        future["schema_version"] = serde_json::json!(2);
+        let mut typed: serde_json::Value = serde_json::from_str(&good).unwrap();
+        typed["title"] = serde_json::json!(7);
+        let mut bytes = format!("{good}\nnot json\n{typed}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\n");
+        bytes.extend_from_slice(format!("{future}\n").as_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let read = load_outbox_checked(&path).unwrap();
+        assert_eq!(read.records.len(), 2, "future extra fields still parse");
+        assert_eq!(read.skipped_lines, [2, 3, 4]);
+        let warning = read.warning().unwrap();
+        assert!(warning.contains(&path.display().to_string()), "{warning}");
+        assert!(warning.contains("lines 2, 3, 4"), "{warning}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "a read never rewrites");
+
+        enqueue(&path, sample("demo-app", "new")).unwrap();
+        let copies = corrupt_copies(dir.path(), "notify-outbox.jsonl");
+        assert_eq!(copies.len(), 1);
+        assert_eq!(fs::read(&copies[0]).unwrap(), bytes, "damaged bytes kept");
+        assert_eq!(
+            fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(load_outbox(&path).unwrap().len(), 3);
+        // A clean outbox makes no further copy.
+        enqueue(&path, sample("demo-app", "newer")).unwrap();
+        assert_eq!(corrupt_copies(dir.path(), "notify-outbox.jsonl"), copies);
+
+        // Symlink: followed, like the writers' own open.
+        let elsewhere = dir.path().join("elsewhere.jsonl");
+        fs::write(&elsewhere, format!("{good}\n")).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert_eq!(load_outbox_checked(&path).unwrap().records.len(), 1);
+        fs::remove_file(&path).unwrap();
+
+        // Directory: an error naming the file, and enqueue refuses.
+        fs::create_dir(&path).unwrap();
+        let error = load_outbox_checked(&path).unwrap_err();
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+        assert!(enqueue(&path, sample("demo-app", "x")).is_err());
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+
+        if crate::gauge::mode_000_is_readable(dir.path()) {
+            eprintln!(
+                "note: skipping notify-outbox mode-000 case; this process reads mode-000 files"
+            );
+            return;
+        }
+        fs::write(&path, format!("{good}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = load_outbox_checked(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+        assert!(enqueue(&path, sample("demo-app", "x")).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{good}\n"));
+    }
+
+    /// Card `20261221-b-52f062`: a stale claim is removed only once its
+    /// records and damaged bytes are safe; an unreadable one stays. Revert
+    /// that fails it: remove the claim unconditionally after a failed load.
+    #[test]
+    fn reclaim_keeps_damaged_bytes_and_leaves_an_unreadable_claim() {
+        let dir = crate::gauge::target_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let later = std::time::SystemTime::now() + STALE_CLAIM_AFTER + Duration::from_secs(60);
+        let good = serde_json::to_string(&sample("demo-app", "ok")).unwrap();
+
+        let damaged = claim_path(&outbox, 101);
+        let bytes = format!("{good}\n{{torn");
+        fs::write(&damaged, &bytes).unwrap();
+        let unreadable = claim_path(&outbox, 102);
+        fs::create_dir(&unreadable).unwrap();
+
+        let reclaimed = reclaim_stale_claims(&outbox, later).unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert!(!damaged.exists(), "a readable stale claim is consumed");
+        let copies = corrupt_copies(dir.path(), "notify-outbox.jsonl.101.claimed");
+        assert_eq!(copies.len(), 1);
+        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), bytes);
+        assert!(unreadable.is_dir(), "an unreadable claim is left in place");
     }
 
     #[test]

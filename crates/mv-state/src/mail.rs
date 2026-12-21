@@ -473,13 +473,92 @@ fn parse_event_line(line: &str) -> Option<MailEventRecord> {
     })
 }
 
+/// One [`read_events_checked`] pass over a message's `events` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailEventsRead {
+    /// The `events` path that was read.
+    pub path: PathBuf,
+    /// Every readable event, in file order.
+    pub events: Vec<MailEventRecord>,
+    /// 1-based numbers of non-blank lines skipped as torn or corrupt
+    /// (no timestamp, no `event=` field, or not UTF-8).
+    pub skipped_lines: Vec<usize>,
+}
+
+impl MailEventsRead {
+    /// One stderr warning per skipped line, naming the file and the line.
+    pub fn warnings(&self) -> Vec<String> {
+        self.skipped_lines
+            .iter()
+            .map(|line| {
+                format!(
+                    "warning: mail events {} line {line}: unreadable event skipped",
+                    self.path.display()
+                )
+            })
+            .collect()
+    }
+}
+
+/// `read_events` with its damage reported rather than hidden. A missing or
+/// empty file is no events; a final line without a newline is read
+/// normally. A torn or corrupt line is skipped and its number recorded, so
+/// the good events around it stay readable. An unknown event name (a
+/// future writer's) is kept as a string, not damage — there is no
+/// per-line schema version. A symlink (never followed), a directory, or
+/// an unreadable file is an error naming the file. Never rewrites it.
+pub fn read_events_checked(message_dir: &Path) -> io::Result<MailEventsRead> {
+    let path = message_dir.join("events");
+    let bytes = match crate::gauge::read_nofollow(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(MailEventsRead {
+                path,
+                ..MailEventsRead::default()
+            })
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("mail events {}: {error}", path.display()),
+            ))
+        }
+    };
+    let mut events = Vec::new();
+    let mut skipped_lines = Vec::new();
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match std::str::from_utf8(line).ok().and_then(parse_event_line) {
+            Some(event) => events.push(event),
+            None => skipped_lines.push(index + 1),
+        }
+    }
+    Ok(MailEventsRead {
+        path,
+        events,
+        skipped_lines,
+    })
+}
+
 /// `read_events` (`mail.py:486-492`): every readable event in
 /// `message_dir/events`, in file order. A missing file reads as no events.
+/// Tolerant but visible: each skipped line, and an unreadable file, prints
+/// a warning naming the file (see [`read_events_checked`]).
 pub fn read_events(message_dir: &Path) -> Vec<MailEventRecord> {
-    let Ok(text) = fs::read_to_string(message_dir.join("events")) else {
-        return Vec::new();
-    };
-    text.lines().filter_map(parse_event_line).collect()
+    match read_events_checked(message_dir) {
+        Ok(read) => {
+            for warning in read.warnings() {
+                eprintln!("{warning}");
+            }
+            read.events
+        }
+        Err(error) => {
+            eprintln!("warning: {error}; no events read");
+            Vec::new()
+        }
+    }
 }
 
 /// `read_status` (`mail.py:538-547`): the message's own `status`, or `None`
@@ -1226,6 +1305,81 @@ mod tests {
             Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound
         ));
         assert!(!missing.exists());
+    }
+
+    /// Card `20261221-b-52f062`: damaged event lines are skipped and named,
+    /// good events stay readable, and an unreadable file is an error naming
+    /// it. Revert that fails it: drop the skipped line numbers, read a
+    /// non-UTF-8 line as an unreadable file, or follow a symlink.
+    #[test]
+    fn read_events_checked_matrix_skips_and_names_damage() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::gauge::target_tempdir();
+        let path = dir.path().join("events");
+        let good = "2026-12-18T00:00:00Z\tevent=delivered\tpane=w1";
+
+        // Missing and empty: no events, no damage.
+        assert_eq!(read_events_checked(dir.path()).unwrap().events, []);
+        fs::write(&path, "").unwrap();
+        let read = read_events_checked(dir.path()).unwrap();
+        assert!(read.events.is_empty() && read.skipped_lines.is_empty());
+
+        // No final newline: the last complete event is read.
+        fs::write(&path, good).unwrap();
+        assert_eq!(read_events_checked(dir.path()).unwrap().events.len(), 1);
+
+        // Corrupt, non-UTF-8, torn, and a future event name among good lines.
+        let mut bytes = format!("{good}\nno-event-field\n\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\tevent=delivered\n");
+        bytes.extend_from_slice(b"2026-12-18T00:00:01Z\tevent=escalated\n");
+        bytes.extend_from_slice(format!("{good}\n2026-12-18T00:00:02Z\tev").as_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let read = read_events_checked(dir.path()).unwrap();
+        let names: Vec<&str> = read.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["delivered", "escalated", "delivered"]);
+        assert_eq!(read.skipped_lines, [2, 4, 7], "blank line 3 is not damage");
+        let warnings = read.warnings();
+        assert_eq!(warnings.len(), 3);
+        assert!(
+            warnings[0].contains(&path.display().to_string()),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("line 2"), "{warnings:?}");
+        assert_eq!(read_events(dir.path()).len(), 3);
+        assert_eq!(fs::read(&path).unwrap(), bytes, "a read never rewrites");
+
+        // Symlink (never followed), directory, and mode 000 name the file.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, good).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let error = read_events_checked(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("events"), "symlink: {error}");
+        assert!(read_events(dir.path()).is_empty());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = read_events_checked(dir.path()).unwrap_err();
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "directory: {error}"
+        );
+        fs::remove_dir(&path).unwrap();
+
+        if crate::gauge::mode_000_is_readable(dir.path()) {
+            eprintln!(
+                "note: skipping mail-events mode-000 case; this process reads mode-000 files"
+            );
+            return;
+        }
+        fs::write(&path, good).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = read_events_checked(dir.path()).unwrap_err();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "mode 000: {error}"
+        );
     }
 
     #[test]

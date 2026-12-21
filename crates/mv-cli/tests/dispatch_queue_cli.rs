@@ -412,3 +412,81 @@ fn cancel_of_a_healthy_ticket_succeeds_while_a_corrupt_sibling_exists() {
     assert_code(&second, 0);
     assert!(!corrupt.exists());
 }
+
+/// Card `20261221-b-52f062` policy: a damaged ticket fails `queue` closed
+/// (exit 1, naming the file, never dropping the ticket), while `status`
+/// renders the same queue as unreadable and still exits 0. Revert: skip a
+/// bad ticket, follow a symlinked one, or let `status` fail on it.
+#[test]
+fn a_damaged_ticket_fails_queue_closed_while_status_degrades() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    let tickets = tickets_dir(&sandbox.root.join("runtime"));
+    let name = "000000000002-20261209-builder-ffffff.json";
+    let damaged = tickets.join(name);
+    let good = fs::read(tickets.join(format!("000000000001-{TASK_A}.json"))).unwrap();
+    let elsewhere = sandbox.root.join("elsewhere.json");
+    fs::write(&elsewhere, &good).unwrap();
+
+    for case in ["corrupt", "symlink", "directory"] {
+        match case {
+            "corrupt" => fs::write(&damaged, "{").unwrap(),
+            "symlink" => std::os::unix::fs::symlink(&elsewhere, &damaged).unwrap(),
+            _ => fs::create_dir(&damaged).unwrap(),
+        }
+        for args in [&["queue"][..], &["queue", "--json"][..]] {
+            let output = cli(&sandbox, args);
+            assert_code(&output, 1);
+            assert!(
+                stderr(&output).contains(name),
+                "{case}: {}",
+                stderr(&output)
+            );
+            assert_eq!(stdout(&output), "", "{case}: no partial listing");
+        }
+        let status = cli(&sandbox, &["status", "--json"]);
+        assert_code(&status, 0);
+        assert_eq!(parse_json(&status)["fleet"]["dispatch_queue"], Value::Null);
+        assert!(damaged.symlink_metadata().is_ok(), "{case}: left in place");
+        if case == "directory" {
+            fs::remove_dir(&damaged).unwrap();
+        } else {
+            fs::remove_file(&damaged).unwrap();
+        }
+    }
+}
+
+/// Card `20261221-b-52f062` policy: telemetry is display-only, so a damaged
+/// line or an unreadable file prints one warning naming the file, the
+/// listing still prints, the exit stays 0, and the file is left as found.
+#[test]
+fn damaged_telemetry_warns_once_and_keeps_queue_exit_0() {
+    let sandbox = Sandbox::new();
+    enqueue(&sandbox, TASK_A, "sandbox", "builder", "fleet");
+    append_start(&sandbox, "sandbox", 5);
+    let path = telemetry_path(&sandbox.root.join("runtime"));
+    let bytes = fs::read(&path).unwrap();
+    let mut damaged = bytes.clone();
+    damaged.extend_from_slice(b"{not json}\n");
+    fs::write(&path, &damaged).unwrap();
+    let line = bytes.iter().filter(|byte| **byte == b'\n').count() + 1;
+
+    let output = cli(&sandbox, &["queue"]);
+    assert_code(&output, 0);
+    assert!(stdout(&output).contains(TASK_A), "{}", stdout(&output));
+    let warning = stderr(&output);
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.contains("telemetry.jsonl"), "{warning}");
+    assert!(warning.contains(&format!("line {line}")), "{warning}");
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let output = cli(&sandbox, &["queue", "--json"]);
+    assert_code(&output, 0);
+    assert_eq!(parse_json(&output)["waiting"][0]["task_id"], TASK_A);
+    let warning = stderr(&output);
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.contains("telemetry.jsonl"), "{warning}");
+    assert!(path.is_dir());
+}

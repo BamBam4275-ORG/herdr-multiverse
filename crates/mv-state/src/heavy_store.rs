@@ -94,6 +94,12 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("unsupported heavy-slot schema version {0}")]
     UnsupportedSchema(u32),
+    /// A ticket or holder record that exists but is not a valid record:
+    /// empty, truncated, corrupt, a future `schema_version`, or contents
+    /// that disagree with its name. `path` is relative to the state dir
+    /// (`heavy/...`), matching the I/O errors' own naming.
+    #[error("corrupt heavy-slot record {}: {reason}", path.display())]
+    CorruptRecord { path: PathBuf, reason: String },
     #[error("invalid heavy-slot state: {0}")]
     Invalid(String),
     #[error("project {project} pool {pool} is busy: held {held}/{held_cap}, waiting {waiting}/{waiting_cap} (per-project cap); adjust it with `multiverse heavy grant {project} --slots N --pool {pool} --for 1h` (N=1..=4, replaces any active grant)")]
@@ -786,7 +792,7 @@ impl Ticket {
                 let Some(bytes) = dir.read(&ticket.name)? else {
                     continue;
                 };
-                let record = parse_ticket(&bytes)?;
+                let record = parse_ticket(&bytes, self.pool(), &ticket.name)?;
                 if let Some(project) = record.project {
                     let limit = match limits.get(&project) {
                         Some(limit) => *limit,
@@ -1061,8 +1067,11 @@ pub fn project_pools(
 /// parsed, live or dead, so a malformed one is an error, never an empty
 /// pool. Every existing holder record (`<pool>.holder.json` and
 /// `<pool>.holder-<k>.json`) is parsed whether or not its slot is locked,
-/// so a malformed one is an error. The result may be stale at once; never
-/// admit on it.
+/// so a malformed one is an error. Fails closed, naming the file: a record
+/// that is empty, truncated, corrupt, or a future `schema_version` is
+/// [`StoreError::CorruptRecord`]; a symlink (never followed), a directory,
+/// or an unreadable record is an I/O error naming `heavy/...`. The result
+/// may be stale at once; never admit on it.
 pub fn snapshot(state_dir: &Path) -> Result<HeavySnapshot, StoreError> {
     let Some(mut queue) = Queue::open(state_dir, false)? else {
         return Ok(HeavySnapshot::default());
@@ -1102,9 +1111,12 @@ fn snapshot_pool(
         let Some(bytes) = dir.read(&entry.name)? else {
             continue;
         };
-        let record = parse_ticket(&bytes)?;
+        let record = parse_ticket(&bytes, pool, &entry.name)?;
         if record.request_id != entry.request_id || record.pool != pool {
-            return Err(invalid("ticket name does not match its contents"));
+            return Err(corrupt_record(
+                ticket_record_path(pool, &entry.name),
+                "ticket name does not match its contents",
+            ));
         }
         if probe_file(dir.open_file(&entry.name, false)?)? == Some(true) {
             live.push(record);
@@ -1187,9 +1199,12 @@ fn live_project_counts(
         let Some(bytes) = dir.read(&ticket.name)? else {
             continue;
         };
-        let record = parse_ticket(&bytes)?;
+        let record = parse_ticket(&bytes, pool, &ticket.name)?;
         if record.pool != pool || record.request_id != ticket.request_id {
-            return Err(invalid("ticket name does not match its contents"));
+            return Err(corrupt_record(
+                ticket_record_path(pool, &ticket.name),
+                "ticket name does not match its contents",
+            ));
         }
         if let Some(project) = record.project {
             let count = counts.entry(project).or_default();
@@ -1505,11 +1520,19 @@ fn probe_file(file: Option<File>) -> Result<Option<bool>, StoreError> {
     }
 }
 
+/// A holder record, failing closed: anything but a valid record is
+/// [`StoreError::CorruptRecord`] naming `heavy/<name>`.
 fn read_holder(root: &QueueDir, name: &str) -> Result<Option<HolderRecord>, StoreError> {
     let Some(bytes) = root.read(name)? else {
         return Ok(None);
     };
-    let holder: HolderRecord = serde_json::from_slice(&bytes)?;
+    parse_holder(&bytes)
+        .map(Some)
+        .map_err(|error| corrupt_record(Path::new("heavy").join(name), error))
+}
+
+fn parse_holder(bytes: &[u8]) -> Result<HolderRecord, StoreError> {
+    let holder: HolderRecord = serde_json::from_slice(bytes)?;
     if holder.schema_version != SCHEMA_VERSION {
         return Err(StoreError::UnsupportedSchema(holder.schema_version));
     }
@@ -1531,7 +1554,7 @@ fn read_holder(root: &QueueDir, name: &str) -> Result<Option<HolderRecord>, Stor
     {
         return Err(invalid("invalid holder record"));
     }
-    Ok(Some(holder))
+    Ok(holder)
 }
 
 fn holder_bytes(holder: &HolderRecord) -> Result<Vec<u8>, StoreError> {
@@ -1545,10 +1568,25 @@ fn bad_text(text: &str) -> bool {
     text.trim().is_empty() || text.chars().any(char::is_control)
 }
 
-fn parse_ticket(bytes: &[u8]) -> Result<TicketRecord, StoreError> {
-    let record: TicketRecord = serde_json::from_slice(bytes)?;
-    validate_ticket(&record)?;
-    Ok(record)
+/// A ticket record, failing closed: anything but a valid record is
+/// [`StoreError::CorruptRecord`] naming `heavy/tickets/<pool>/<name>`.
+fn parse_ticket(bytes: &[u8], pool: &str, name: &str) -> Result<TicketRecord, StoreError> {
+    serde_json::from_slice(bytes)
+        .map_err(StoreError::from)
+        .and_then(|record: TicketRecord| validate_ticket(&record).map(|()| record))
+        .map_err(|error| corrupt_record(ticket_record_path(pool, name), error))
+}
+
+/// `heavy/tickets/<pool>/<name>`, relative to the state dir.
+fn ticket_record_path(pool: &str, name: &str) -> PathBuf {
+    Path::new("heavy").join("tickets").join(pool).join(name)
+}
+
+fn corrupt_record(path: PathBuf, reason: impl std::fmt::Display) -> StoreError {
+    StoreError::CorruptRecord {
+        path,
+        reason: reason.to_string(),
+    }
 }
 
 fn validate_ticket(record: &TicketRecord) -> Result<(), StoreError> {
@@ -2843,6 +2881,115 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::write(tickets_dir(dir.path(), "local").join("garbage"), "").unwrap();
         assert!(snapshot(dir.path()).is_err());
+    }
+
+    /// Card `20261221-b-52f062` fail-closed matrix: every damaged ticket or
+    /// holder state is a snapshot error naming the file, never an empty
+    /// pool, and the snapshot leaves the file as found.
+    #[test]
+    fn damaged_ticket_and_holder_states_fail_closed_naming_the_file() {
+        let dir = crate::gauge::target_tempdir();
+        let state = dir.path();
+        let mut held = queue(state, "held");
+        let guard = held.try_admit(1).unwrap().expect("first ticket admits");
+        let a = queue(state, "a");
+        let ticket_bytes = fs::read(&a.path).unwrap();
+        let holder = holder_path(state, "local");
+        let holder_bytes = fs::read(&holder).unwrap();
+        let ticket_name = a.path.file_name().unwrap().to_str().unwrap().to_string();
+
+        // No final newline: complete records still parse.
+        fs::write(&a.path, ticket_bytes.strip_suffix(b"\n").unwrap()).unwrap();
+        fs::write(&holder, holder_bytes.strip_suffix(b"\n").unwrap()).unwrap();
+        let pool = &snapshot(state).unwrap().pools[0];
+        assert_eq!(pool.waiting.len(), 1);
+        assert_eq!(pool.holders.len(), 1);
+        fs::write(&holder, &holder_bytes).unwrap();
+
+        let expect_named = |case: &str, named: &str| {
+            let error = snapshot(state).unwrap_err();
+            assert!(error.to_string().contains(named), "{case}: {error}");
+        };
+        let mut future_ticket: serde_json::Value = serde_json::from_slice(&ticket_bytes).unwrap();
+        future_ticket["schema_version"] = serde_json::json!(2);
+        let mut future_holder: serde_json::Value = serde_json::from_slice(&holder_bytes).unwrap();
+        future_holder["schema_version"] = serde_json::json!(2);
+        for (case, ticket, holder_text) in [
+            ("empty", String::new(), String::new()),
+            (
+                "corrupt",
+                "{\"schema_version\": 1,".to_string(),
+                "{\"pid\":".to_string(),
+            ),
+            (
+                "future schema",
+                future_ticket.to_string(),
+                future_holder.to_string(),
+            ),
+        ] {
+            // Same inode, so `a` keeps its lock and stays a live ticket.
+            fs::write(&a.path, &ticket).unwrap();
+            let error = snapshot(state).unwrap_err();
+            assert!(
+                matches!(&error, StoreError::CorruptRecord { path, .. }
+                    if path == &Path::new("heavy/tickets/local").join(&ticket_name)),
+                "{case}: {error:?}"
+            );
+            assert_eq!(fs::read(&a.path).unwrap(), ticket.as_bytes(), "{case}");
+            fs::write(&a.path, &ticket_bytes).unwrap();
+
+            fs::write(&holder, &holder_text).unwrap();
+            let error = snapshot(state).unwrap_err();
+            assert!(
+                matches!(&error, StoreError::CorruptRecord { path, .. }
+                    if path == Path::new("heavy/local.holder.json")),
+                "{case}: {error:?}"
+            );
+            assert_eq!(fs::read(&holder).unwrap(), holder_text.as_bytes(), "{case}");
+            fs::write(&holder, &holder_bytes).unwrap();
+        }
+        assert_eq!(snapshot(state).unwrap().pools[0].waiting.len(), 1);
+
+        // Symlink and directory where a record belongs.
+        let elsewhere = state.join("elsewhere.json");
+        for (path, named, good) in [
+            (a.path.clone(), ticket_name.as_str(), &ticket_bytes),
+            (holder.clone(), "local.holder.json", &holder_bytes),
+        ] {
+            fs::write(&elsewhere, good).unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+            expect_named("symlink", named);
+            assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            expect_named("directory", named);
+            fs::remove_dir(&path).unwrap();
+            fs::write(&path, good).unwrap();
+        }
+        // The replaced ticket file is no longer `a`'s locked inode.
+        drop(a);
+        let a = queue(state, "a2");
+        let ticket_name = a.path.file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(snapshot(state).unwrap().pools[0].waiting.len(), 1);
+
+        if crate::gauge::mode_000_is_readable(state) {
+            eprintln!(
+                "note: skipping heavy-store mode-000 cases; this process reads mode-000 files"
+            );
+            drop((a, guard, held));
+            return;
+        }
+        for (path, named) in [
+            (a.path.clone(), ticket_name.as_str()),
+            (holder.clone(), "local.holder.json"),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = snapshot(state).unwrap_err();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(error.to_string().contains(named), "mode 000: {error}");
+        }
+        drop((a, guard, held));
     }
 
     #[test]
