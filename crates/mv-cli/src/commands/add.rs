@@ -506,9 +506,124 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
+// Shared by the add/new byte-preservation tests. Keep the expected block
+// independent of the writer and its preview so a mutation cannot bless itself.
+#[cfg(test)]
+pub(super) const REGISTRATION_FIXTURE: &str = r#"# Operator's hand-formatted config
+max_concurrent  =  3 # keep spacing
+notes = { "z key" = 'last', first = [ 2, 1 ] } # inline table
+
+[[registration_notes]] # array of tables
+message = 'first'
+
+[[registration_notes]]
+message = "second" # keep order
+
+[roles.scout.models]
+codex = "m"
+
+[projects."old.repo"] # quoted existing key
+path  =  '/home/op/old.repo' # literal string
+
+[accounts."seat"]
+pool = "codex:a" # unusual field order
+config_dir = "/home/op/codex"
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+# trailing operator comment
+"#;
+
+#[cfg(test)]
+pub(super) fn registration_expected(before: &str, path: &Path, seat: bool) -> String {
+    let marker = "\n[accounts.\"seat\"]";
+    let (head, tail) = before.split_once(marker).unwrap();
+    let pin = if seat { "seat = \"seat\"\n" } else { "" };
+    format!(
+        "{head}\n[projects.\"new.repo\"]\npath = \"{}\"\n{pin}\n[projects.\"new.repo\".chains]\n\
+# Recommended set: critic off builder's vendor, artisan off the house vendor (builder's lead), read-only roles on the cheap seat first, local only last in scout and archivist.\n\
+scout = [\"seat\"]\n{marker}{tail}",
+        path.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_preserves_combined_fixture_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, REGISTRATION_FIXTURE).unwrap();
+        let config = mv_config::load::load_config(&path).unwrap();
+        let project = Path::new("/home/op/new.repo");
+        register(&path, &config, project, "new.repo", Some("seat"), false).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            registration_expected(REGISTRATION_FIXTURE, project, true).as_bytes()
+        );
+    }
+
+    #[test]
+    fn register_normalizes_crlf_to_lf_without_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = REGISTRATION_FIXTURE.replace('\n', "\r\n");
+        std::fs::write(&path, &before).unwrap();
+        let config = mv_config::load::load_config(&path).unwrap();
+        let project = Path::new("/home/op/new.repo");
+        register(&path, &config, project, "new.repo", None, false).unwrap();
+        // Pin today's toml_edit policy: CRLF becomes LF across the entire
+        // document. Apart from that normalization, only the block is added.
+        let expected = registration_expected(REGISTRATION_FIXTURE, project, false);
+        assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
+    fn register_refuses_unreadable_or_malformed_live_config_without_writes() {
+        // A valid caller snapshot must never authorize replacement of a bad
+        // live file. Exercise register's own reread, bypassing run's precheck.
+        for (label, before, code) in [
+            (
+                "malformed",
+                Some(b"# keep\n[broken\n".as_slice()),
+                NEEDS_CONFIG,
+            ),
+            (
+                "non-utf8",
+                Some(b"# keep \xff\n".as_slice()),
+                crate::exit::ERROR,
+            ),
+            ("missing", None, crate::exit::ERROR),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let config = mv_config::load::load_config_str(REGISTRATION_FIXTURE, &path).unwrap();
+            if let Some(before) = before {
+                std::fs::write(&path, before).unwrap();
+            }
+            let error = register(
+                &path,
+                &config,
+                Path::new("/home/op/new.repo"),
+                "new.repo",
+                None,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), code, "{label}: {error}");
+            if let Some(before) = before {
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{label}");
+            } else {
+                assert!(!path.exists(), "missing config must not be created");
+            }
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                usize::from(before.is_some()),
+                "no temporary writer files: {label}"
+            );
+        }
+    }
 
     #[test]
     fn add_waits_for_config_sidecar_then_loads_the_latest_config() {
@@ -677,7 +792,7 @@ codex = \"m\"
         assert_eq!(final_contents, format!("{toml}{block}").as_bytes());
     }
 
-    /// `new --yes` passes `register` an unresolved config path. A
+    /// The shared writer also accepts an unresolved config path. A
     /// `config.toml` that is a symlink (for example into a dotfiles
     /// repo) must stay a symlink after the atomic write, with the new
     /// block written into the link's target.
@@ -690,13 +805,21 @@ codex = \"m\"
         let dotfiles = dir.path().join("dotfiles");
         std::fs::create_dir(&dotfiles).unwrap();
         let target = dotfiles.join("config.toml");
-        let toml = "# comment\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n\n[roles.scout]\n[roles.scout.models]\ncodex = \"m\"\n";
+        let toml = REGISTRATION_FIXTURE;
         std::fs::write(&target, toml).unwrap();
         let link = dir.path().join("config.toml");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let config = mv_config::load::load_config_str(toml, &link).unwrap();
 
-        let block = register(&link, &config, &project_dir, "newrepo", None, false).unwrap();
+        register(
+            &link,
+            &config,
+            &project_dir,
+            "new.repo",
+            Some("seat"),
+            false,
+        )
+        .unwrap();
 
         assert!(
             std::fs::symlink_metadata(&link)
@@ -707,7 +830,7 @@ codex = \"m\"
         );
         assert_eq!(
             std::fs::read(&target).unwrap(),
-            format!("{toml}{block}").as_bytes(),
+            registration_expected(toml, &project_dir, true).as_bytes(),
             "the new block must land in the symlink's target"
         );
     }
