@@ -283,7 +283,8 @@ fn normalize_reason(raw: Option<&str>) -> Result<String, Failure> {
 /// `--card`: resolves an exact card id or unique prefix against the project's
 /// backlog and verifies that the card is currently open.
 fn resolve_open_card(project_root: &Path, token: &str) -> Result<String, Failure> {
-    let items = backlog::read_items(project_root, false);
+    let items = backlog::read_items_checked(project_root, false)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
     let ids: Vec<&str> = items.iter().map(|item| item.item.as_str()).collect();
     let id =
         backlog::resolve_item_id(ids, token).map_err(|e| Failure::ItemLookup(e.to_string()))?;
@@ -703,7 +704,8 @@ fn notice_text_for_reason(reason: &str) -> String {
 ///    withholds when none exists.
 fn resolve_notice_text(grant: &Grant, project_root: &Path) -> Result<String, Withheld> {
     if let Some(card_id) = grant.card.as_deref() {
-        let item = backlog::read_items(project_root, false)
+        let item = backlog::read_items_checked(project_root, false)
+            .map_err(|error| Withheld::HistoryUnreadable(error.to_string()))?
             .into_iter()
             .find(|item| item.item == card_id);
         return match item {
@@ -727,7 +729,7 @@ fn resolve_notice_text(grant: &Grant, project_root: &Path) -> Result<String, Wit
     if has_custom_reason(grant) {
         return Ok(notice_text_for_reason(&grant.reason));
     }
-    top_ready_card(project_root)
+    top_ready_card(project_root)?
         .map(|card| notice_text(&card))
         .ok_or(Withheld::NoReadyCard)
 }
@@ -742,8 +744,9 @@ fn mail_id(grant_id: &str) -> String {
 /// The project's top READY card: open (not asked, not done), not already
 /// linked to a dispatched task, by `backlog list`'s `(priority,
 /// created_at)` order.
-fn top_ready_card(project_root: &Path) -> Option<BacklogItem> {
-    let mut items: Vec<BacklogItem> = backlog::read_items(project_root, false)
+fn top_ready_card(project_root: &Path) -> Result<Option<BacklogItem>, Withheld> {
+    let mut items: Vec<BacklogItem> = backlog::read_items_checked(project_root, false)
+        .map_err(|error| Withheld::HistoryUnreadable(error.to_string()))?
         .into_iter()
         .filter(|item| item.is_open() && item.task_id.is_empty())
         .collect();
@@ -751,12 +754,13 @@ fn top_ready_card(project_root: &Path) -> Option<BacklogItem> {
         (a.priority.as_str(), a.created_at.as_str())
             .cmp(&(b.priority.as_str(), b.created_at.as_str()))
     });
-    items.into_iter().next()
+    Ok(items.into_iter().next())
 }
 
 /// Why no notice was attempted this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Withheld {
+    HistoryUnreadable(String),
     Halted(String),
     NoReadyCard,
     CardNotOpen { id: String, state: Option<String> },
@@ -806,6 +810,10 @@ impl NoticeReport {
     fn lines(&self, grant_id: &str) -> Vec<String> {
         let retry = format!("`multiverse grant --notify {grant_id}`");
         match self {
+            NoticeReport::Withheld(Withheld::HistoryUnreadable(error)) => vec![format!(
+                "notices withheld: {}; retry with {retry}",
+                sanitize_title(error)
+            )],
             NoticeReport::Withheld(Withheld::Halted(halt)) => vec![format!(
                 "notices withheld: {}; retry with {retry} once the halt is cleared",
                 sanitize_title(halt)
@@ -1456,10 +1464,47 @@ mod tests {
     // -- notices --------------------------------------------------------
 
     #[test]
+    fn grant_card_readers_refuse_unreadable_history_and_withhold_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let error = resolve_open_card(&root, "20261221-b-aaaaaa").unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(
+            error.to_string().contains(&log.display().to_string()),
+            "{error}"
+        );
+        let state = tempfile::tempdir().unwrap();
+        for card in [None, Some("20261221-b-aaaaaa")] {
+            let id = if card.is_some() { "g-card" } else { "g-ready" };
+            let grant = create_grant_with(state.path(), id, "demo", DEFAULT_REASON, card, None);
+            let notice = resolve_notice_text(&grant, &root);
+            let Err(Withheld::HistoryUnreadable(error)) = &notice else {
+                panic!("expected unreadable history: {notice:?}");
+            };
+            assert!(error.contains(&log.display().to_string()));
+            let report = deliver_notices(
+                state.path(),
+                id,
+                None,
+                notice,
+                |_, _| panic!("mail must be withheld"),
+                |_| panic!("nudge must be withheld"),
+            )
+            .unwrap();
+            assert!(report
+                .lines(id)
+                .join("\n")
+                .contains("routing history unreadable"));
+        }
+    }
+
+    #[test]
     fn top_ready_card_skips_linked_asked_and_done_and_orders_by_priority() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert!(top_ready_card(root).is_none());
+        assert!(top_ready_card(root).unwrap().is_none());
         let add = |title: &str, priority: &str| {
             backlog::add(root, title, "demo", "", None, None, None, priority, None).unwrap()
         };
@@ -1467,9 +1512,9 @@ mod tests {
         let linked = add("linked", "P1");
         backlog::link_task(root, &linked.item, "20260101-builder-aaaaaa", None).unwrap();
         let top = add("top", "P2");
-        assert_eq!(top_ready_card(root).unwrap().item, top.item);
+        assert_eq!(top_ready_card(root).unwrap().unwrap().item, top.item);
         backlog::done(root, &top.item, "test", None).unwrap();
-        assert_eq!(top_ready_card(root).unwrap().item, low.item);
+        assert_eq!(top_ready_card(root).unwrap().unwrap().item, low.item);
     }
 
     #[test]

@@ -803,6 +803,10 @@ fn with_project_lock<T>(
 /// guarantee, the same posture `read_items` has in the Python original.
 /// Independent of wall-clock time: overdue is a badge computed later
 /// from a caller-supplied `today`, never inside this fold.
+/// Remaining production callers: `tasks::close_merged_backlog_links` (an
+/// empty backlog authorizes no closes), and mv-cli's backlog listing (guarded
+/// by `check_history`; its second read still has a display-only swap window).
+/// Cross-crate test fixtures also use this compatibility reader.
 pub fn read_items(project_root: &Path, open_only: bool) -> Vec<BacklogItem> {
     read_items_checked(project_root, open_only).unwrap_or_default()
 }

@@ -10,7 +10,7 @@ use mv_engine::mv_herdr::envelope::AgentState;
 use mv_engine::{breaker, limits, seatstate, selector, usage};
 use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::nudge_memory;
-use mv_state::tasks::{sweep_tasks, SUPERSEDED_MERGED, SUPERSEDED_REDISPATCHED};
+use mv_state::tasks::{sweep_tasks_checked, SUPERSEDED_MERGED, SUPERSEDED_REDISPATCHED};
 
 use super::doctor::{project_path, state_dir_from_config};
 use super::workers::GrantReservations;
@@ -1086,7 +1086,7 @@ impl AccountsSource for LiveConfig {
         // snapshot stranded panes fail-open *before* the breaker closes.
         // An unreachable Herdr (or a forbidden real-binary fallback) means
         // nothing is snapshotted, matching `listing.ok` being false.
-        let exempted = snapshot_stranded_panes(&self.config, pool);
+        let exempted = snapshot_stranded_panes(&self.config, pool)?;
         breaker::manual_reset(&self.state_dir, pool)
             .map_err(|error| Failure::Operation(error.to_string()))?;
         let mut lines = reset_confirmation(pool, &status);
@@ -2467,17 +2467,32 @@ fn reset_confirmation(pool: &str, status: &breaker::BreakerStatus) -> Vec<String
 /// `record_stranded_banner_at_reset`). An unreachable Herdr is the same
 /// no-op Python takes when `listing.ok` is false. Returns
 /// `{project}:{pane}` labels, sorted, for the exemption line.
-fn snapshot_stranded_panes(config: &Config, pool: &str) -> Vec<String> {
+fn snapshot_stranded_panes(config: &Config, pool: &str) -> Result<Vec<String>, Failure> {
+    // Validate the whole snapshot before recording any exemptions or resetting
+    // the breaker. An unreadable project cannot safely look empty.
+    let mut histories = Vec::new();
+    for name in &config.project_order {
+        let Some(project) = config.projects.get(name) else {
+            continue;
+        };
+        let Some(raw) = project.path.value() else {
+            continue;
+        };
+        let root = Path::new(raw);
+        let tasks = sweep_tasks_checked(root)
+            .map_err(|error| Failure::Operation(format!("project {:?}: {error}", project.name)))?;
+        histories.push((project, root, tasks));
+    }
     let Ok(listing) = mv_engine::mv_herdr::run::run(
         &mv_engine::mv_herdr::argv::agent_list(),
         Some(std::time::Duration::from_secs_f64(
             mv_engine::mv_herdr::argv::LISTING_TIMEOUT_SECONDS,
         )),
     ) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if !listing.ok() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Some(agents) = listing
         .payload
@@ -2486,7 +2501,7 @@ fn snapshot_stranded_panes(config: &Config, pool: &str) -> Vec<String> {
         .and_then(|result| result.get("agents"))
         .and_then(|agents| agents.as_array())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     let mut live_panes: Vec<String> = Vec::new();
@@ -2506,15 +2521,8 @@ fn snapshot_stranded_panes(config: &Config, pool: &str) -> Vec<String> {
     }
 
     let mut exempted: Vec<String> = Vec::new();
-    for name in &config.project_order {
-        let Some(project) = config.projects.get(name) else {
-            continue;
-        };
-        let Some(root) = project.path.value() else {
-            continue;
-        };
-        let root = Path::new(root);
-        for task in sweep_tasks(root) {
+    for (project, root, tasks) in histories {
+        for task in tasks {
             let Some(account_name) = task.account.as_deref() else {
                 continue;
             };
@@ -2562,7 +2570,7 @@ fn snapshot_stranded_panes(config: &Config, pool: &str) -> Vec<String> {
         }
     }
     exempted.sort();
-    exempted
+    Ok(exempted)
 }
 
 /// `accounts lend <seat> <state>`'s `state` positional: validated here,
@@ -6468,6 +6476,30 @@ path = {:?}
             )),
             "{memory}"
         );
+    }
+
+    #[test]
+    fn reset_refuses_unreadable_history_and_preserves_breaker_and_memory() {
+        let _guard = HerdrEnvGuard::unreachable();
+        let state = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let live = project_with_parked_task(state.path(), &root);
+        live.trip("codex:solo", Some("budget"), None).unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let error = live.reset("codex:solo").unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(
+            error.to_string().contains(&log.display().to_string()),
+            "{error}"
+        );
+        assert!(breaker::pool_status(state.path(), "codex:solo").open);
+        assert!(!root
+            .join(".multiverse")
+            .join(nudge_memory::STRANDED_TRIP_MEMORY_FILENAME)
+            .exists());
     }
 
     #[test]

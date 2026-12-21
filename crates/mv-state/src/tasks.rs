@@ -406,12 +406,13 @@ pub struct OutcomeTargets {
 /// outcome fields. Only meaningful as a snapshot: a concurrent writer can
 /// invalidate it before a caller acts on it, the same caveat
 /// `accounts._outcome_targets` states for itself.
-pub fn outcome_targets(root: &Path, task: &str) -> OutcomeTargets {
+pub fn outcome_targets(
+    root: &Path,
+    task: &str,
+) -> Result<OutcomeTargets, crate::log::HistoryUnreadable> {
     let mut out = OutcomeTargets::default();
-    let log_path = ProjectLog::new(root).path().to_path_buf();
-    let Ok(recs) = index_records(&log_path, Selector::Tasks) else {
-        return out;
-    };
+    let (_, snapshot) = crate::log::read_history_for_root(root)?;
+    let recs = snapshot.records(Selector::Tasks);
     for rec in &recs {
         let Ok(parsed) = rec.parse() else { continue };
         if parsed.fields.get("task").map(String::as_str) != Some(task) {
@@ -443,17 +444,18 @@ pub fn outcome_targets(root: &Path, task: &str) -> OutcomeTargets {
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// Every ordinal `task` already has an `event=acknowledged` record for
 /// (`accounts._acknowledged_targets`).
-fn acknowledged_targets(root: &Path, task: &str) -> BTreeSet<u64> {
+fn acknowledged_targets(
+    root: &Path,
+    task: &str,
+) -> Result<BTreeSet<u64>, crate::log::HistoryUnreadable> {
     let mut out = BTreeSet::new();
-    let log_path = ProjectLog::new(root).path().to_path_buf();
-    let Ok(recs) = index_records(&log_path, Selector::Tasks) else {
-        return out;
-    };
+    let (_, snapshot) = crate::log::read_history_for_root(root)?;
+    let recs = snapshot.records(Selector::Tasks);
     for rec in &recs {
         let Ok(parsed) = rec.parse() else { continue };
         if parsed.fields.get("task").map(String::as_str) != Some(task) {
@@ -470,7 +472,7 @@ fn acknowledged_targets(root: &Path, task: &str) -> BTreeSet<u64> {
             out.insert(target);
         }
     }
-    out
+    Ok(out)
 }
 
 /// `task`'s outcome record at line `ordinal`'s own `status`/`state` fields,
@@ -614,6 +616,8 @@ pub enum SupersedeError {
     #[error("{0}")]
     Conflicting(Box<ConflictingSupersede>),
     #[error(transparent)]
+    HistoryUnreadable(#[from] crate::log::HistoryUnreadable),
+    #[error(transparent)]
     Log(#[from] LogError),
 }
 
@@ -648,7 +652,7 @@ pub fn append_supersede_if_absent(
 
     let log = ProjectLog::new(root);
     let lock = log.lock()?;
-    let targets = outcome_targets(root, task);
+    let targets = outcome_targets(root, task)?;
     if !targets.targetable.contains(&supersedes) {
         return Err(SupersedeError::UnknownTarget {
             task: task.to_string(),
@@ -711,6 +715,8 @@ pub enum AcknowledgeError {
     #[error("{0}")]
     InvalidField(String),
     #[error(transparent)]
+    HistoryUnreadable(#[from] crate::log::HistoryUnreadable),
+    #[error(transparent)]
     Log(#[from] LogError),
 }
 
@@ -728,7 +734,7 @@ pub fn append_acknowledge_if_absent(
     validate_log_field("--acknowledge", task).map_err(AcknowledgeError::InvalidField)?;
     let log = ProjectLog::new(root);
     let lock = log.lock()?;
-    let targets = outcome_targets(root, task);
+    let targets = outcome_targets(root, task)?;
     if !targets.targetable.contains(&acknowledges) {
         return Err(AcknowledgeError::UnknownTarget {
             task: task.to_string(),
@@ -736,7 +742,7 @@ pub fn append_acknowledge_if_absent(
             listing: known_lines_listing(&targets.when_by_ordinal),
         });
     }
-    if acknowledged_targets(root, task).contains(&acknowledges) {
+    if acknowledged_targets(root, task)?.contains(&acknowledges) {
         return Ok(false);
     }
     let moment = when.unwrap_or_else(now_utc);
@@ -1267,8 +1273,10 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
 /// own liveness: a live agent only reads as "this project's own" when
 /// both the pane *and* the name currently match what the log says
 /// belongs there.
-pub fn current_pane_agents(root: &Path) -> HashMap<String, HashSet<String>> {
-    current_pane_agents_from(&sweep_tasks(root))
+pub fn current_pane_agents(
+    root: &Path,
+) -> Result<HashMap<String, HashSet<String>>, crate::log::HistoryUnreadable> {
+    Ok(current_pane_agents_from(&sweep_tasks_checked(root)?))
 }
 
 /// Like [`current_pane_agents`], folding an already-loaded [`SweepTask`]
@@ -1311,7 +1319,7 @@ mod current_pane_agents_tests {
 2026-11-18T00:00:01+00:00\tevent=started\ttask=20261118-builder-aaaaaa\tpane=w1:p1\n\
 2026-11-18T00:30:00+00:00\tevent=result\ttask=20261118-builder-aaaaaa\tstatus=done\tstate=reconciled\trevisions=0\tpane=w1:p1\n";
         std::fs::write(root.join(".multiverse/routing.log"), log).unwrap();
-        let panes = current_pane_agents(&root);
+        let panes = current_pane_agents(&root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let agents = panes.get("w1:p1").expect("pane recorded");
         assert!(agents.contains("lane-new"), "{panes:?}");
@@ -1320,9 +1328,14 @@ mod current_pane_agents_tests {
 }
 
 /// Every task `root`'s routing log knows about, joined with each one's own
-/// status file. Compatibility reader for advisory callers: a missing or
-/// unreadable log is empty. Admission and lifecycle gates must use
-/// [`sweep_tasks_checked`] instead.
+/// status file. Compatibility reader: a missing or unreadable log is empty.
+/// Admission and reporting callers must use [`sweep_tasks_checked`] instead.
+///
+/// Remaining production callers are conservative empty-work adapters:
+/// `reconcile_project`, `reconcile_project_inner`'s stale pass,
+/// `sweep_project_with_live`, `close_stranded`, and `reclaimable_panes`.
+/// Empty tasks authorize no records, expiries, or pane closes in these
+/// adapters. Cross-crate test fixtures also use this compatibility reader.
 pub fn sweep_tasks(root: &Path) -> Vec<SweepTask> {
     sweep_tasks_checked(root).unwrap_or_default()
 }
@@ -4914,10 +4927,41 @@ mod tests {
     }
 
     #[test]
+    fn outcome_and_acknowledgement_readers_refuse_unreadable_history() {
+        let dir = temp_dir("unreadable-outcomes");
+        let root = dir.canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        assert_eq!(outcome_targets(&root, "task").unwrap_err().path, log);
+        assert_eq!(acknowledged_targets(&root, "task").unwrap_err().path, log);
+        let supersede =
+            append_supersede_if_absent(&root, "task", 1, "done", "done", "evidence", 0, None)
+                .unwrap_err();
+        assert!(matches!(&supersede, SupersedeError::HistoryUnreadable(_)));
+        assert!(supersede.to_string().contains(&log.display().to_string()));
+        let acknowledge = append_acknowledge_if_absent(&root, "task", 1, None).unwrap_err();
+        assert!(matches!(
+            &acknowledge,
+            AcknowledgeError::HistoryUnreadable(_)
+        ));
+        assert!(acknowledge.to_string().contains(&log.display().to_string()));
+        assert!(log.is_dir());
+    }
+
+    #[test]
+    fn current_pane_agents_refuses_unreadable_history() {
+        let dir = temp_dir("unreadable-pane-agents");
+        let root = dir.canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        assert_eq!(current_pane_agents(&root).unwrap_err().path, log);
+    }
+
+    #[test]
     fn outcome_targets_finds_a_result_line_by_its_raw_ordinal() {
         let dir = temp_dir("outcome-targets");
         write_result(&dir, "20261101-fixer-aaaaaa", "done", "merged");
-        let targets = outcome_targets(&dir, "20261101-fixer-aaaaaa");
+        let targets = outcome_targets(&dir, "20261101-fixer-aaaaaa").unwrap();
         assert_eq!(targets.targetable, BTreeSet::from([1]));
         assert!(targets.applied.is_empty());
         assert_eq!(
@@ -5042,7 +5086,7 @@ mod tests {
         )
         .unwrap();
         assert!(appended);
-        let targets = outcome_targets(&dir, "20261101-fixer-dddddd");
+        let targets = outcome_targets(&dir, "20261101-fixer-dddddd").unwrap();
         assert_eq!(
             targets.applied.get(&1).unwrap(),
             &("blocked".to_string(), "reconciled-by-merge".to_string())
@@ -8229,7 +8273,7 @@ mod tests {
              2026-01-02T00:01:00+00:00\tevent=started\ttask=20260101-fixer-aaaaaa\t\
              pane=w2:p2\n",
         );
-        let panes = current_pane_agents(&root);
+        let panes = current_pane_agents(&root).unwrap();
         assert!(!panes.contains_key("w1:p1"), "{panes:?}");
         assert!(panes.contains_key("w2:p2"), "{panes:?}");
     }
@@ -8237,7 +8281,7 @@ mod tests {
     #[test]
     fn current_pane_agents_is_empty_for_a_project_with_no_routing_log() {
         let root = temp_dir("current-pane-agents-no-log");
-        assert!(current_pane_agents(&root).is_empty());
+        assert!(current_pane_agents(&root).unwrap().is_empty());
     }
 
     #[test]
@@ -9122,7 +9166,7 @@ mod tests {
         let root = temp_dir("current-pane-agents-from");
         let _ids = seed_unrecorded_candidates(&root, 6);
         let mut tasks = sweep_tasks(&root);
-        let expected_before = current_pane_agents(&root);
+        let expected_before = current_pane_agents(&root).unwrap();
         assert_eq!(current_pane_agents_from(&tasks), expected_before);
 
         let empty = HashMap::new();
@@ -9142,7 +9186,10 @@ mod tests {
             &mut tasks,
         );
         assert_eq!(outcome.recorded.len(), 6);
-        assert_eq!(current_pane_agents_from(&tasks), current_pane_agents(&root));
+        assert_eq!(
+            current_pane_agents_from(&tasks),
+            current_pane_agents(&root).unwrap()
+        );
         assert_eq!(current_pane_agents_from(&tasks), expected_before);
     }
 

@@ -90,11 +90,12 @@ pub(super) fn configured_projects(config: &Config) -> Vec<(&Project, PathBuf)> {
 }
 
 /// Shared cap snapshot over the board's already-fetched live agents.
+/// Return history failures for the frame to display, never on stderr.
 pub(super) fn cap_counts(
     config: &Config,
     agents: &[LiveAgent],
     now: time::OffsetDateTime,
-) -> HashMap<String, u32> {
+) -> Result<Option<HashMap<String, u32>>, mv_state::log::HistoryUnreadable> {
     let agents: Vec<_> = agents
         .iter()
         .map(|agent| {
@@ -103,12 +104,11 @@ pub(super) fn cap_counts(
             })
         })
         .collect();
-    mv_engine::seatstate::cap_counts_from_payload(
+    mv_engine::seatstate::cap_counts_from_payload_checked(
         config,
         &serde_json::json!({"result": {"agents": agents}}),
         now,
     )
-    .unwrap_or_default()
 }
 
 /// Informational session total for the status feed, never cap admission.
@@ -139,7 +139,11 @@ pub(super) struct WorkerCounts {
     pub(super) working: u32,
 }
 
-pub(super) fn worker_counts(config: &Config, agents: &[LiveAgent]) -> WorkerCounts {
+/// Return history failures for display readers; no warning is printed.
+pub(super) fn worker_counts(
+    config: &Config,
+    agents: &[LiveAgent],
+) -> Result<WorkerCounts, mv_state::log::HistoryUnreadable> {
     let mut live_statuses = HashMap::new();
     let mut working = HashMap::new();
     for agent in agents {
@@ -158,22 +162,10 @@ pub(super) fn worker_counts(config: &Config, agents: &[LiveAgent]) -> WorkerCoun
             }
         }
     }
-    let counts = super::dispatch::fleet_open_counts(config, "", Some(&live_statuses)).and_then(
-        |(live, _)| {
-            super::dispatch::fleet_working_count(config, &working)
-                .map(|working| WorkerCounts { live, working })
-        },
-    );
-    match counts {
-        Ok(counts) => counts,
-        Err(error) => {
-            eprintln!("warning: {error}");
-            WorkerCounts {
-                live: 0,
-                working: 0,
-            }
-        }
-    }
+    super::dispatch::fleet_open_counts(config, "", Some(&live_statuses)).and_then(|(live, _)| {
+        super::dispatch::fleet_working_count(config, &working)
+            .map(|working| WorkerCounts { live, working })
+    })
 }
 
 /// Whether `agent_name` is a live Nexus pane for `project`.
