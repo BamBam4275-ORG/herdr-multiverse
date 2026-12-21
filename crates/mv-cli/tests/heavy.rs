@@ -133,7 +133,7 @@ impl Sandbox {
         let started = self.path(&format!("{name}-started"));
         let release = self.path(&format!("{name}-release"));
         let gate = Gate { release, running: self.spawn_in(&["heavy", "run", "--pool", pool, "--label", name, "--", "sh", "-c",
-            "printf '%s' $$ > \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); [ \"$n\" -lt \"$HANG_GUARD_POLLS\" ] || exit 98; sleep 0.02; done",
+            "printf '%s' $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); [ \"$n\" -lt \"$HANG_GUARD_POLLS\" ] || exit 98; sleep 0.02; done",
             "gate", started.to_str().unwrap(), self.path(&format!("{name}-release")).to_str().unwrap()], relative) };
         until(|| started.exists());
         gate
@@ -539,7 +539,7 @@ fn an_orphaned_slot_names_its_last_admission_and_process_group() {
     let release = sandbox.path("orphan-release");
     let signalled = sandbox.path("orphan-signalled");
     let script = "trap 'echo signalled >> \"$3\"' HUP INT QUIT USR1 USR2 TERM ALRM; \
-        printf '%s' $$ > \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); \
+        printf '%s' $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); \
         [ \"$n\" -lt \"$HANG_GUARD_POLLS\" ] || exit 98; sleep 0.02; done";
     let task = "20261221-builder-abcdef";
     let wrapper = sandbox.spawn_command(
@@ -690,7 +690,7 @@ fn killing_the_wrapped_child_releases_the_slot() {
         "--",
         "sh",
         "-c",
-        "printf '%s' $$ > \"$1\"; exec sleep 30",
+        "printf '%s' $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec sleep 30",
         "child",
         pid_path.to_str().unwrap(),
     ]);
@@ -937,7 +937,7 @@ fn ctrl_c_and_sigterm_to_wrapper_stop_child_and_release_slot() {
             "--",
             "sh",
             "-c",
-            "printf '%s' $$ > \"$1\"; exec sleep 30",
+            "printf '%s' $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec sleep 30",
             "child",
             pid_path.to_str().unwrap(),
         ]);
