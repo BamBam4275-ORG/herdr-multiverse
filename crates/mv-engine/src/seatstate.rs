@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use mv_config::load::{Account, Config, SeatProvider};
 use mv_config::roles::Role;
+use mv_herdr::listing::{parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use mv_state::breaker_store::StoreError;
 use mv_state::seatstate_store::{self, SeatEntry};
 
@@ -105,8 +106,9 @@ pub fn cap_counts_from_payload(
     payload: &serde_json::Value,
     now: time::OffsetDateTime,
 ) -> Option<HashMap<String, u32>> {
-    payload["result"]["agents"].as_array()?;
-    let statuses = agent_status_by_name(payload);
+    let agents =
+        parse_herdr_listing(&payload.to_string(), HerdrListing::Agents, NeedsCwd::Never).ok()?;
+    let statuses = agent_status_by_name(&agents);
     let latest = latest_cap_tasks(config);
     let mut counts = working_cap_counts(&statuses, &latest, config);
     for (short, count) in startup_cap_counts(config, &statuses, &latest, now) {
@@ -129,22 +131,19 @@ fn is_open_agent_status(status: &str) -> bool {
     matches!(status, "working" | "blocked")
 }
 
-fn agent_status_by_name(payload: &serde_json::Value) -> HashMap<String, String> {
+fn agent_status_by_name(agents: &[HerdrRecord]) -> HashMap<String, String> {
     let mut statuses = HashMap::new();
-    let Some(agents) = payload["result"]["agents"].as_array() else {
-        return statuses;
-    };
     for agent in agents {
-        let Some(status) = agent["agent_status"].as_str() else {
+        let Some(status) = agent.agent_status.as_deref() else {
             continue;
         };
-        if let Some(name) = agent["name"].as_str().filter(|name| !name.is_empty()) {
+        if let Some(name) = agent.name.as_deref().filter(|name| !name.is_empty()) {
             statuses.insert(name.to_string(), status.to_string());
         }
         // Pane-only history rows look this map up by `task.pane` when
         // `task.agent` is None (`live_status_for_task`).
-        if let Some(pane) = agent["pane_id"].as_str().filter(|pane| !pane.is_empty()) {
-            statuses.insert(pane.to_string(), status.to_string());
+        if !agent.pane_id.is_empty() {
+            statuses.insert(agent.pane_id.clone(), status.to_string());
         }
     }
     statuses
@@ -820,7 +819,7 @@ mod tests {
             Some(0)
         );
         assert_eq!(count(&serde_json::json!({"result": {}}), boundary), None);
-        let working = serde_json::json!({"result": {"agents": [{"name": "demo-builder-se", "agent_status": "working"}]}});
+        let working = serde_json::json!({"result": {"agents": [{"pane_id": "w1:p1", "name": "demo-builder-se", "agent_status": "working"}]}});
         assert_eq!(
             count(&working, boundary),
             Some(1),
@@ -843,7 +842,7 @@ mod tests {
         let config = mv_config::load::load_config_str(&format!(
             "[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\n[projects.demo]\npath = '{}'\n", root.path().display()
         ), &root.path().join("config.toml")).unwrap();
-        let payload = serde_json::json!({"result": {"agents": [{"name": "demo-builder-se", "agent_status": "working"}]}});
+        let payload = serde_json::json!({"result": {"agents": [{"pane_id": "w1:p1", "name": "demo-builder-se", "agent_status": "working"}]}});
         for (older, newer, expected) in [("nexus", "builder", 1), ("builder", "nexus", 0)] {
             // Reverse task-id order: append order, not id sorting, decides.
             std::fs::write(root.path().join(".multiverse/routing.log"), format!(
