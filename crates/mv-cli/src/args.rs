@@ -16,6 +16,9 @@ pub const WORKER_ROLES: &[&str] = &[
     "watcher",
 ];
 
+/// Shared `after_help` for the commands that edit `config.toml` in place.
+const CONFIG_EDIT_LINE_ENDINGS: &str = "Config edits preserve CRLF or LF line endings; a config file that mixes CRLF and LF is refused with exit 3.";
+
 fn flag(name: &'static str, help: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
@@ -223,6 +226,7 @@ pub fn command() -> Command {
                 .subcommand(
                     Command::new("rename")
                         .about("Rename a registered project (and optionally move its repo directory)")
+                        .after_help(CONFIG_EDIT_LINE_ENDINGS)
                         .arg(positional("old", true, "Current registered project name"))
                         .arg(positional("new", true, "New project name"))
                         .arg(value(
@@ -245,6 +249,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("add").about("Register an existing project")
+                .after_help(CONFIG_EDIT_LINE_ENDINGS)
                 .arg(positional("path", true, "Project directory"))
                 .arg(value("name", "NAME", "Configured project name"))
                 .arg(value("seat", "SEAT", "Pin the project to this configured seat (writes seat = \"SEAT\")"))
@@ -252,6 +257,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("new").about("Create, register, and start a project")
+                .after_help(CONFIG_EDIT_LINE_ENDINGS)
                 .arg(positional("name", true, "New project name"))
                 .arg(value("path", "PATH", "New project directory"))
                 .arg(value("seat", "SEAT", "Pin the project to this configured seat (writes seat = \"SEAT\")"))
@@ -260,6 +266,7 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("onboard")
                 .about("Interactive first-run setup: write config, seats, chains, models, and the first project")
+                .after_help(CONFIG_EDIT_LINE_ENDINGS)
                 .arg(flag(
                     "non-interactive",
                     "Apply recommended defaults without prompting",
@@ -397,7 +404,9 @@ pub fn command() -> Command {
                     .arg(value("until", "TIMESTAMP", "Directive expiration time")))
                 .subcommand(Command::new("show").about("Show project directives").arg(projects())),
         )
-        .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only").arg(json()).arg(read_only()))
+        .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only")
+            .after_help("A failed or malformed Herdr `agent list` reply renders unknown (`?`) counts, never zero.")
+            .arg(json()).arg(read_only()))
         .subcommand(queue())
         .subcommand(heavy())
         .subcommand(grant())
@@ -406,10 +415,11 @@ pub fn command() -> Command {
                 .subcommand(
                     Command::new("migrate")
                         .about("Rewrite retired role keys to their current names in place")
+                        .after_help("--backup is required to write; without it (and without --dry-run) the command exits 1. Before the first write, every changed config, project roster, and backup path is preflighted; symlinks, file modes, and CRLF/LF endings are preserved, and a changed file mixing CRLF and LF exits 3. A reported write error triggers a rollback attempt. There is no transaction journal: a crash between files can leave a partial migration, recovered from that run's backups (docs/configuration.md, Migrations).")
                         .arg(dry_run())
                         .arg(flag(
                             "backup",
-                            "Write a timestamped backup, then migrate in place",
+                            "Required to write: back up each changed file with a timestamp, then migrate it in place",
                         )),
                 ),
         )
@@ -631,6 +641,7 @@ fn parse_board_limit(value: &str) -> Result<BoardLimitArg, String> {
 fn board() -> Command {
     Command::new("board")
         .about("Show the task board")
+        .after_help("A failed or malformed Herdr `agent list` reply shows a \"herdr unavailable\" banner with the reason, renders recorded state unchanged, and skips reconciliation.")
         .arg(projects())
         .arg(flag("all", "Show all projects"))
         .arg(flag("here", "Show the current project"))
@@ -865,11 +876,15 @@ fn activity() -> Command {
         )
 }
 
+/// Shared `after_help` for the backlog commands that write a `--role`.
+const BACKLOG_ROLE_HELP: &str = "--role takes a current worker role name; a retired role name is rejected before anything is written, naming its replacement.";
+
 fn backlog() -> Command {
     group("backlog", "Manage durable project backlog cards")
         .subcommand(
             Command::new("add")
                 .about("Add a backlog card")
+                .after_help(BACKLOG_ROLE_HELP)
                 .arg(positional("title", true, "Card title").num_args(1..))
                 .arg(value("why", "TEXT", "Evidence and cost of the issue"))
                 .arg(value("due", "DATE", "Due date"))
@@ -946,6 +961,7 @@ fn backlog() -> Command {
         .subcommand(
             Command::new("ask")
                 .about("Record a question for the operator")
+                .after_help(BACKLOG_ROLE_HELP)
                 .arg(positional("question", true, "Question").num_args(1..))
                 .arg(repeat(
                     "option",

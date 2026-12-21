@@ -19,7 +19,10 @@ plugin checkout. Herdr provides two directories to every plugin action:
   roster surface that does exist.
 - `HERDR_PLUGIN_STATE_DIR` — runtime state: locks, caches, directives, and
   anything the binary needs to persist between invocations that isn't meant
-  to be hand-edited. One such cache is `release-check`, written by
+  to be hand-edited. The fleet sweep lock, `sweep.lock`, is opened without
+  following symlinks and its descriptor set to mode `0600`; a symlinked
+  `sweep.lock` is refused rather than truncating or overwriting its target.
+  One cache is `release-check`, written by
   `multiverse check`: one `<unix seconds>\t<tag>` line for its
   newer-release lookup (`-` when there is no release tag, `?` after a
   failed lookup). `check` reuses it for 24 hours, or 1 hour after a failed
