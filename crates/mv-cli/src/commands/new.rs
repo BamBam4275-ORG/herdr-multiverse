@@ -282,30 +282,59 @@ codex = \"m\"
         use super::super::add::{registration_expected, REGISTRATION_FIXTURE};
         let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
         for command in ["add", "new"] {
-            for before in [
-                REGISTRATION_FIXTURE.to_owned(),
-                REGISTRATION_FIXTURE.replace('\n', "\r\n"),
+            for (label, before) in [
+                ("lf", REGISTRATION_FIXTURE.to_owned()),
+                ("crlf", REGISTRATION_FIXTURE.replace('\n', "\r\n")),
+                ("mixed", REGISTRATION_FIXTURE.replacen('\n', "\r\n", 1)),
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let config = dir.path().join("config.toml");
                 let project = dir.path().join("new.repo");
-                std::fs::write(&config, before).unwrap();
+                std::fs::write(&config, &before).unwrap();
                 if command == "add" {
                     init_git_repo(&project);
                 }
                 let args = registration_args(command, &config, &project);
                 let args = args.subcommand_matches(command).unwrap();
-                if command == "new" {
-                    run(args).unwrap();
-                    assert!(has_commits(&project), "new must finish git initialization");
+                let result = if command == "new" {
+                    run(args)
                 } else {
-                    super::super::add::run(args).unwrap();
+                    super::super::add::run(args)
+                };
+                if label == "mixed" {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code(), crate::exit::NEEDS_CONFIG, "{command}");
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("mixes CRLF and LF line endings"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains("convert the file to one style and re-run"),
+                        "{message}"
+                    );
+                    assert_eq!(
+                        std::fs::read(&config).unwrap(),
+                        before.as_bytes(),
+                        "{command}"
+                    );
+                    continue;
+                }
+                result.unwrap();
+                if command == "new" {
+                    assert!(has_commits(&project), "new must finish git initialization");
                 }
                 let canonical = std::fs::canonicalize(&project).unwrap();
+                let expected = registration_expected(REGISTRATION_FIXTURE, &canonical, true);
+                let expected = if label == "crlf" {
+                    expected.replace('\n', "\r\n")
+                } else {
+                    expected
+                };
                 assert_eq!(
                     std::fs::read(&config).unwrap(),
-                    registration_expected(REGISTRATION_FIXTURE, &canonical, true).as_bytes(),
-                    "{command}"
+                    expected.as_bytes(),
+                    "{command}: {label}"
                 );
             }
         }

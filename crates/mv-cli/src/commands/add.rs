@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn register_normalizes_crlf_to_lf_without_other_changes() {
+    fn register_preserves_crlf_without_other_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let before = REGISTRATION_FIXTURE.replace('\n', "\r\n");
@@ -578,10 +578,39 @@ mod tests {
         let config = mv_config::load::load_config(&path).unwrap();
         let project = Path::new("/home/op/new.repo");
         register(&path, &config, project, "new.repo", None, false).unwrap();
-        // Pin today's toml_edit policy: CRLF becomes LF across the entire
-        // document. Apart from that normalization, only the block is added.
-        let expected = registration_expected(REGISTRATION_FIXTURE, project, false);
+        let expected =
+            registration_expected(REGISTRATION_FIXTURE, project, false).replace('\n', "\r\n");
         assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
+    fn register_refuses_mixed_line_endings_without_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = REGISTRATION_FIXTURE.replacen('\n', "\r\n", 1);
+        std::fs::write(&path, &before).unwrap();
+        let config = mv_config::load::load_config(&path).unwrap();
+        let error = register(
+            &path,
+            &config,
+            Path::new("/home/op/new.repo"),
+            "new.repo",
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), NEEDS_CONFIG);
+        let message = error.to_string();
+        assert!(
+            message.contains("mixes CRLF and LF line endings"),
+            "{message}"
+        );
+        assert!(
+            message.contains("convert the file to one style and re-run"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before.as_bytes());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
