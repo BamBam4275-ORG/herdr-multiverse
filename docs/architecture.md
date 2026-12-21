@@ -80,11 +80,47 @@ Mail `events` and dispatch-queue `telemetry.jsonl` use the routing log's
 shared append recovery. Mail holds `events.lock` and syncs all file metadata;
 telemetry holds `queue.lock` and uses `sync_data`. A failed write or sync
 truncates the attempted append back to its starting offset. Before appending,
-an unterminated tail is copied to a synced `0600` `<file>.torn-<timestamp>`
-sidecar, then removed from the source, with one stderr warning. If preserving
-the fragment fails, the append is refused and the source bytes are unchanged.
-Readers retain their tolerant, silent handling of damaged lines. Telemetry
-errors remain warnings to queue operations, so a committed ticket survives.
+an unterminated checksummed `v=1` routing record or a complete telemetry
+JSON object is completed with a newline before appending. Every unterminated
+legacy routing or mail-event TSV tail is quarantined, even when its prefix
+looks readable: checksum-free TSV cannot prove that later fields were not
+lost. Unknown routing schemas are quarantined too. Quarantine writes the
+exact fragment to a mode `0600` temporary file in the same directory, syncs
+it, atomically publishes a `<file>.torn-<timestamp>` hard link without replacing
+an existing sidecar, and syncs the parent directory before truncating and
+syncing the source. Temporary files are removed best effort on failure. If
+publication or the directory sync fails, the source stays unchanged and the
+append is refused; an already published sidecar may remain as duplicate
+evidence. Successful quarantine emits one stderr warning. The next record
+always starts on a fresh line.
+Telemetry errors remain warnings to queue operations, so a committed ticket
+survives. The routing log, its index and its lock are opened with
+`O_NOFOLLOW`, so a symlinked `routing.log` is never appended through.
+
+Routing-log readers decode a `\r\n` line as its `\n` equivalent. The sidecar
+index normalizes all metadata fields, including `seq`, while preserving the
+source bytes, byte offsets and index format. A fingerprint revision rejects
+caches made by the earlier CRLF parser before allocating a sequence. A versioned record
+whose `v` is an integer above 1 comes from a newer schema. Readers skip it
+without failing, and its `seq` still counts toward the next sequence. The
+other damaged lines (a bad checksum, invalid UTF-8, a torn tail) are skipped
+the same way, so the good records around them stay usable. `tasks` and
+`backlog list` name each skipped line on stderr
+(`warning: routing log <path> line <n>: ...`) and word newer-schema records
+differently from damage. The board counts both in its header. A
+`routing.log` that exists but cannot be read is never treated as an empty
+history. A scoped `tasks --reconcile` exits 1 immediately. A fleet pass
+(outside-project cwd, hub cwd, or several named projects) names each failed
+project on stderr, skips its reconciliation and queued starts, continues the
+healthy projects, then exits 1. Unreadable histories include a directory, a
+symlink (refused without being followed,
+whatever its target), another non-regular file, or a failed open such as
+mode 000. `tasks`, `tasks --reconcile`, `backlog list` and backlog item
+lookup fail with exit 1 and `routing history unreadable: <path>: <reason>`,
+as `activity` already does. The board still renders (exit 0) with that line
+plus `reconcile skipped` in its header and does not reconcile that project,
+the same posture as `herdr unavailable`. A missing `routing.log` is still a
+project with no history.
 
 ## Commands
 

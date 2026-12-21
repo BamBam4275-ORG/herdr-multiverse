@@ -2061,6 +2061,63 @@ mod tests {
         assert_eq!(items[0].item, good.item);
     }
 
+    /// Card `20261221-b-75433e`: a CRLF item, a damaged line and a
+    /// newer-schema record between good items leave every good item
+    /// listed; a complete item left without its newline survives the next
+    /// `add`, which starts on a fresh line.
+    #[test]
+    fn read_items_keeps_good_items_around_damage_and_completes_an_unterminated_one() {
+        let project = TempProject::in_target();
+        let first = add(
+            &project.0, "first", "example", "", None, None, None, "P2", None,
+        )
+        .unwrap();
+        let second = add(
+            &project.0, "second", "example", "", None, None, None, "P2", None,
+        )
+        .unwrap();
+        let path = project.log().path().to_path_buf();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let crlf = format!("{}\r", lines[0]);
+        let damaged = format!(
+            "{WHEN}\tv=1\tseq=900\tevent=backlog\titem=20260910-b-deadbe\tstate=open\tcrc32=00000000"
+        );
+        let future =
+            format!("{WHEN}\tv=2\tseq=901\tevent=backlog\titem=20260910-b-f00000\tcrc32=00000000");
+        lines[0] = &crlf;
+        lines.insert(1, &damaged);
+        lines.insert(2, &future);
+        // The last item is complete but has lost its newline.
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let ids: Vec<_> = read_items(&project.0, false)
+            .into_iter()
+            .map(|item| item.item)
+            .collect();
+        assert_eq!(ids, [first.item.clone(), second.item.clone()]);
+
+        let third = add(
+            &project.0, "third", "example", "", None, None, None, "P2", None,
+        )
+        .unwrap();
+        let ids: Vec<_> = read_items(&project.0, false)
+            .into_iter()
+            .map(|item| item.item)
+            .collect();
+        assert_eq!(ids, [first.item, second.item, third.item]);
+        let dir = path.parent().unwrap();
+        assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".torn-")));
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.ends_with('\n'));
+        assert_eq!(after.lines().count(), 5);
+    }
+
     #[test]
     fn read_items_skips_an_asked_item_with_an_invalid_recommendation() {
         for recommendation in [0, 3] {

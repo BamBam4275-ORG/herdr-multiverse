@@ -2955,11 +2955,22 @@ pub fn clear_routing_retry(state_dir: &Path, project: &str) -> std::io::Result<b
 /// How many of `records` fail to parse — the lines every board/status
 /// reader drops with `filter_map(|r| r.parse().ok())`. A legacy line only
 /// fails on invalid UTF-8; a versioned one also on a bad envelope or
-/// checksum. Zero for a healthy log.
+/// checksum, or a newer schema version (also counted on its own by
+/// [`count_future_version_records`]). Zero for a healthy log.
 pub fn count_damaged_records(records: &[IndexedRecord]) -> usize {
     records
         .iter()
         .filter(|record| record.parse().is_err())
+        .count()
+}
+
+/// How many of `records` are versioned records from a newer schema
+/// (`v=2` and above): skipped by every fold here like damage, but history
+/// this build cannot read rather than history that was lost.
+pub fn count_future_version_records(records: &[IndexedRecord]) -> usize {
+    records
+        .iter()
+        .filter(|record| record.parse().is_err_and(|damaged| damaged.future_version))
         .count()
 }
 
@@ -6433,6 +6444,41 @@ mod tests {
         assert!(clear_routing_retry(&state, "sandbox").unwrap());
         assert_eq!(read_routing_retry(&state, "sandbox"), None);
         assert!(!routing_retry_path(&state, "sandbox").exists());
+    }
+
+    /// Card `20261221-b-75433e`: good records on both sides of a damaged
+    /// line, a newer-schema record and a CRLF line all survive the task
+    /// fold; the skipped lines are counted apart, and the next sequence
+    /// stays above the newer record's.
+    #[test]
+    fn task_fold_keeps_good_records_around_damaged_future_and_crlf_lines() {
+        let project = crate::log::tests::TempProject::in_target();
+        let log = project.log();
+        let when = crate::log::tests::WHEN;
+        let damaged = crate::log::encode_versioned(when, 1, "update", &[("project", "p")])
+            .unwrap()
+            .replace("project=p", "project=q");
+        let text = format!(
+            "{when}\tevent=dispatch\ttask=t1\tbranch=main\trole=builder\n\
+             {damaged}\n\
+             {when}\tv=2\tseq=50\tevent=update\tcrc32=00000000\n\
+             {when}\tevent=dispatch\ttask=t2\tbranch=main\trole=builder\r\n"
+        );
+        std::fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        std::fs::write(log.path(), text).unwrap();
+
+        let mut ids: Vec<_> = sweep_tasks(&project.0)
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["t1", "t2"]);
+        let all = index_records(log.path(), Selector::All).unwrap();
+        assert_eq!(count_damaged_records(&all), 2);
+        assert_eq!(count_future_version_records(&all), 1);
+        assert_eq!(damaged_routing_lines(&project.0), 2);
+        let next = log.append_versioned(when, "update", &[]).unwrap();
+        assert_eq!(next.seq, Some(51));
     }
 
     #[test]

@@ -701,7 +701,12 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
 /// body, wired to the real [`HerdrAgents`] pane source. See `run_with`'s
 /// own doc comment for why the split exists.
 pub fn run(args: &ArgMatches) -> Result<(), Failure> {
-    run_with(args, &mut HerdrAgents)?;
+    let result = run_with(args, &mut HerdrAgents);
+    // A fleet pass reports unreadable projects while continuing the healthy
+    // projects. Its queue drain must still run before returning exit 1.
+    if !matches!(result, Ok(()) | Err(Failure::Reported(1))) {
+        return result;
+    }
     // Card `20261220-b-0c58c5`: name an unserved registered-suite request
     // and the host-job start command. Read-only, so `--read-only` too.
     if args.get_flag("reconcile") {
@@ -730,13 +735,15 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
         {
             if config_path.is_file() {
                 let scope = reconcile_scope(args);
-                for line in super::dispatch::drain_queue(&config_path, scope.as_deref()) {
+                for line in
+                    super::dispatch::drain_queue_for_reconcile(&config_path, scope.as_deref())
+                {
                     println!("{line}");
                 }
             }
         }
     }
-    Ok(())
+    result
 }
 
 /// The projects a successful `tasks --reconcile` ran for, which scope the
@@ -850,14 +857,27 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
         if reconcile && !read_only_mode(args) {
             sync_seat_outages_if_hub_in_scope(&config, &names, args);
         }
+        let mut failed = false;
         for project in &resolved {
             match project_path(project) {
-                Some(root) => list(root, Some(&project.name), args, agents, Some(&config))?,
+                Some(root) => {
+                    if let Err(error) = list(root, Some(&project.name), args, agents, Some(&config))
+                    {
+                        if !reconcile || resolved.len() == 1 {
+                            return Err(error);
+                        }
+                        eprintln!("{}: {error}", project.name);
+                        failed = true;
+                    }
+                }
                 None => {
                     println!("\n{}", project.name);
                     println!("    (path not yet configured)");
                 }
             }
+        }
+        if failed {
+            return Err(Failure::Reported(1));
         }
         return Ok(());
     }
@@ -891,14 +911,6 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
     // present (card `20261102-b-2691da`) — does the walk still apply.
     if let Ok(root) = current_project_root(args) {
         return list(&root, None, args, agents, None);
-    }
-    if reconcile {
-        return Err(Failure::Config(
-            "no project named, and cwd is outside every configured project: refusing to \
-             --reconcile the whole fleet silently. Name the project(s) to reconcile, or run \
-             this from inside one."
-                .to_string(),
-        ));
     }
     if close_stranded {
         return Err(Failure::Config(
@@ -1101,16 +1113,29 @@ fn list_configured_projects(
     args: &ArgMatches,
     agents: &mut impl AgentPanes,
 ) -> Result<(), Failure> {
+    let mut failed = false;
     for (name, project) in projects_in_declaration_order(config) {
         match project_path(project) {
-            Some(root) => list(root, Some(name), args, agents, Some(config))?,
+            Some(root) => {
+                if let Err(error) = list(root, Some(name), args, agents, Some(config)) {
+                    if !args.get_flag("reconcile") || config.projects.len() == 1 {
+                        return Err(error);
+                    }
+                    eprintln!("{name}: {error}");
+                    failed = true;
+                }
+            }
             None => {
                 println!("\n{name}");
                 println!("    (path not yet configured)");
             }
         }
     }
-    Ok(())
+    if failed {
+        Err(Failure::Reported(1))
+    } else {
+        Ok(())
+    }
 }
 
 /// Every row `list` would print for `root`, plus how many need attention —
@@ -1422,6 +1447,19 @@ impl<A: AgentPanes> AgentPanes for ObservedAgents<'_, A> {
     }
 }
 
+/// Fail with exit 1 naming `root`'s routing log when it exists but cannot
+/// be read (a directory, a symlink, mode 000, ...), matching `activity`'s
+/// posture; otherwise warn on stderr for every line the history folds
+/// skip (damaged, or from a newer schema), naming the file and line.
+fn report_history(root: &Path) -> Result<(), Failure> {
+    let warnings = mv_state::log::check_history(root)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
 fn list(
     root: &Path,
     project_name: Option<&str>,
@@ -1429,6 +1467,10 @@ fn list(
     agents: &mut impl AgentPanes,
     config: Option<&mv_config::load::Config>,
 ) -> Result<(), Failure> {
+    // An unreadable routing log must not list, or reconcile, as a project
+    // with no history: fail naming the file before any fold or write. Each
+    // line the folds below skip is named on stderr instead.
+    report_history(root)?;
     let live = agents.list_checked();
     let read_only = read_only_mode(args);
     let explicit_reconcile = args.get_flag("reconcile");
@@ -5546,6 +5588,71 @@ mod tests {
             Some(AgentState::Working)
         );
         assert_eq!(agents.probes, 1);
+    }
+
+    /// Card `20261221-b-75433e`: a routing log that exists but cannot be
+    /// read (a directory, a symlink to a file or a directory, mode 000)
+    /// fails `tasks` and `tasks --reconcile` with exit 1 naming the file,
+    /// before any Herdr probe or write — never the empty listing a project
+    /// with no history would print.
+    #[test]
+    fn unreadable_routing_history_fails_tasks_and_reconcile_naming_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/mv-cli-tests")
+            .join(format!("unreadable-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".multiverse")).unwrap();
+        let root = TempDir(base);
+        let log = root.join(".multiverse/routing.log");
+        let target = root.join("elsewhere.log");
+        std::fs::write(
+            &target,
+            "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask=20261101-fixer-aaaaaa\tbranch=\trole=explorer\n",
+        )
+        .unwrap();
+        let target_before = std::fs::read(&target).unwrap();
+        let other_dir = root.join("elsewhere");
+        std::fs::create_dir(&other_dir).unwrap();
+        for shape in [
+            "directory",
+            "symlink-to-file",
+            "symlink-to-directory",
+            "mode-000",
+        ] {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_dir(&log);
+            match shape {
+                "directory" => std::fs::create_dir(&log).unwrap(),
+                "symlink-to-file" => std::os::unix::fs::symlink(&target, &log).unwrap(),
+                "symlink-to-directory" => std::os::unix::fs::symlink(&other_dir, &log).unwrap(),
+                _ => {
+                    std::fs::copy(&target, &log).unwrap();
+                    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+                    if std::fs::File::open(&log).is_ok() {
+                        eprintln!("skipping mode-000 case: running with read override");
+                        continue;
+                    }
+                }
+            }
+            for words in [&["tasks"][..], &["tasks", "--reconcile"][..]] {
+                let args = matches(words);
+                let mut agents = FakeAgents::new(&[]);
+                let failure = list(&root, None, &args, &mut agents, None).unwrap_err();
+                assert_eq!(failure.code(), 1, "{shape} {words:?}");
+                let Failure::Operation(message) = &failure else {
+                    panic!("{shape} {words:?}: {failure:?}");
+                };
+                assert!(
+                    message.contains("routing history unreadable")
+                        && message.contains(&log.display().to_string()),
+                    "{shape} {words:?}: {message}"
+                );
+                assert_eq!(agents.probes, 0, "{shape}: failed before probing Herdr");
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), target_before, "{shape}");
+        }
+        let _ = std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600));
     }
 
     #[test]

@@ -2745,6 +2745,74 @@ mod tests {
         assert!(matches!(err, ActivityError::DamagedRecord(_)));
     }
 
+    /// Card `20261221-b-75433e`: messages on both sides of a damaged line
+    /// and a newer-schema record stay in the inbox, a CRLF message reads as
+    /// its LF form, and a complete message left without its newline
+    /// survives the next send.
+    #[test]
+    fn inbox_keeps_messages_around_damaged_future_and_crlf_lines() {
+        let project = crate::log::tests::TempProject::in_target();
+        let recipient = log_in(&project.0, "example");
+        for (id, body) in [("a", "one"), ("b", "two")] {
+            send_message(
+                &recipient,
+                id,
+                "multiverse",
+                "example",
+                body,
+                false,
+                None,
+                true,
+                &no_redact,
+            )
+            .unwrap();
+        }
+        let path = recipient.log_path().to_path_buf();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let rewritten = format!(
+            "{}\r\n\
+             2026-11-02T12:00:00+00:00\tv=1\tseq=7\tevent=message\tid=x\tcrc32=00000000\n\
+             2026-11-02T12:00:00+00:00\tv=2\tseq=8\tevent=message\tid=y\tcrc32=00000000\n\
+             {}",
+            lines[0], lines[1]
+        );
+        fs::write(&path, rewritten).unwrap();
+        let bodies = |log: &ProjectLog| -> Vec<String> {
+            log.inbox_messages()
+                .unwrap()
+                .into_iter()
+                .map(|message| message.body)
+                .collect()
+        };
+        assert_eq!(bodies(&recipient), ["one", "two"]);
+
+        send_message(
+            &recipient,
+            "c",
+            "multiverse",
+            "example",
+            "three",
+            false,
+            None,
+            true,
+            &no_redact,
+        )
+        .unwrap();
+        assert_eq!(bodies(&recipient), ["one", "two", "three"]);
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.ends_with('\n'));
+        assert_eq!(after.lines().count(), 5);
+        assert!(fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".torn-")));
+    }
+
     #[test]
     fn send_then_read_inbox_round_trips_the_message() {
         let dir = tempdir().unwrap();

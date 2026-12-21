@@ -5147,6 +5147,22 @@ fn queued_brief(store: &mut RealDispatchStore, role_display: &str) -> Result<Str
 /// [`drain_lines`]: `None` (sweep, or the hub's widened reconcile) for the
 /// whole fleet, else the projects the triggering command was run for.
 pub(super) fn drain_queue(config_path: &Path, scope: Option<&[String]>) -> Vec<String> {
+    drain_queue_checked(config_path, scope, false)
+}
+
+/// Reconcile skips unreadable project histories before any ticket cleanup.
+pub(super) fn drain_queue_for_reconcile(
+    config_path: &Path,
+    scope: Option<&[String]>,
+) -> Vec<String> {
+    drain_queue_checked(config_path, scope, true)
+}
+
+fn drain_queue_checked(
+    config_path: &Path,
+    scope: Option<&[String]>,
+    check_history: bool,
+) -> Vec<String> {
     let state_dir = state_dir_from_config(config_path);
     let store = mv_state::queue_store::QueueStore::new(&state_dir);
     match store.snapshot() {
@@ -5170,6 +5186,7 @@ pub(super) fn drain_queue(config_path: &Path, scope: Option<&[String]>) -> Vec<S
         round_robin: config.queue.round_robin,
     };
     let mut host = RealDrainHost {
+        check_history,
         config,
         config_path: config_path.to_path_buf(),
         state_dir,
@@ -5594,6 +5611,7 @@ fn lane_git(project_root: &Path, args: &[&str]) -> Result<(), String> {
 
 /// The fleet [`mv_engine::queue::drain`] starts queued work on.
 struct RealDrainHost {
+    check_history: bool,
     config: Config,
     config_path: PathBuf,
     state_dir: PathBuf,
@@ -5625,6 +5643,20 @@ fn release_drain_trial(store: &mut RealDispatchStore) {
 }
 
 impl RealDrainHost {
+    fn unreadable_history(&self, ticket: &mv_state::queue_store::Ticket) -> Option<String> {
+        if !self.check_history {
+            return None;
+        }
+        let root = self
+            .config
+            .projects
+            .get(&ticket.project)
+            .and_then(canonical_project_root)?;
+        mv_state::log::check_history(&root)
+            .err()
+            .map(|error| error.to_string())
+    }
+
     /// This round's live statuses, from one [`live_agent_listing_fresh`].
     /// A failed listing is `None`, so occupancy stays conservative.
     fn round_live_statuses(&mut self) -> Option<HashMap<String, String>> {
@@ -5769,6 +5801,9 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     }
 
     fn already_started(&mut self, ticket: &mv_state::queue_store::Ticket) -> bool {
+        if self.unreadable_history(ticket).is_some() {
+            return false;
+        }
         self.config
             .projects
             .get(&ticket.project)
@@ -5777,6 +5812,10 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     }
 
     fn probe(&mut self, ticket: &mv_state::queue_store::Ticket) -> mv_engine::queue::Probe {
+        if let Some(error) = self.unreadable_history(ticket) {
+            return mv_engine::queue::Probe::Skip(error);
+        }
+
         if let Some(reason) = mv_state::halt::project_halt_refusal(&self.state_dir, &ticket.project)
         {
             return mv_engine::queue::Probe::Skip(reason);
@@ -5843,6 +5882,9 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         ticket: &mv_state::queue_store::Ticket,
     ) -> mv_engine::queue::StartOutcome<DrainStarted> {
         use mv_engine::queue::StartOutcome;
+        if let Some(error) = self.unreadable_history(ticket) {
+            return StartOutcome::Skip(error);
+        }
         if let Some(reason) = self.drop_reason(ticket) {
             return StartOutcome::Drop(reason);
         }
@@ -11952,6 +11994,7 @@ review_scope = "repo"
         }
 
         let mut host = RealDrainHost {
+            check_history: false,
             config: config.clone(),
             config_path: config_path.clone(),
             state_dir: state_dir.clone(),
@@ -12055,6 +12098,7 @@ review_scope = "repo"
         }
 
         let mut host = RealDrainHost {
+            check_history: false,
             config,
             config_path,
             state_dir,
