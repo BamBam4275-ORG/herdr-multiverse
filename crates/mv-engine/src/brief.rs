@@ -591,6 +591,9 @@ pub fn render_reviewer_result_template(
 /// Failure loading or assembling a brief from a prior task's `revise` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FromReviseError {
+    /// Routing history could not establish the original writer lane.
+    #[error(transparent)]
+    RoutingHistoryUnreadable(#[from] mv_state::log::HistoryUnreadable),
     /// The supplied `--from-revise` task id failed identifier validation.
     #[error("--from-revise {0:?}: invalid task id")]
     InvalidTaskId(String),
@@ -724,7 +727,7 @@ pub fn load_from_revise(project_root: &Path, task_id: &str) -> Result<FromRevise
 
     let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
 
-    let recorded_task = mv_state::tasks::sweep_tasks(&root)
+    let recorded_task = mv_state::tasks::sweep_tasks_checked(&root)?
         .into_iter()
         .find(|t| t.task_id == task_id);
 
@@ -1259,6 +1262,23 @@ mod tests {
             Some(mv_config::roles::Role::Builder)
         );
         assert_eq!(extract_brief_role("## Goal\nRole: Builder\n"), None);
+    }
+
+    #[test]
+    fn load_from_revise_refuses_unreadable_history() {
+        let root = tempfile::tempdir().unwrap();
+        let task_id = "20261221-builder-aaaaaa";
+        let task = root.path().join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::write(task.join("brief.md"), "## Goal\nOriginal goal\n").unwrap();
+        std::fs::write(task.join("revise"), "Widen the scope\n").unwrap();
+        assert!(load_from_revise(root.path(), task_id).is_ok());
+        std::fs::create_dir(root.path().join(".multiverse/routing.log")).unwrap();
+        let error = load_from_revise(root.path(), task_id).unwrap_err();
+        assert!(matches!(
+            error,
+            FromReviseError::RoutingHistoryUnreadable(_)
+        ));
     }
 
     #[test]

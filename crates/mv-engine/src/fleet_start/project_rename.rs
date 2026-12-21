@@ -91,6 +91,12 @@ pub struct RenameRequest {
 /// operational refusals / rollback failures to exit 1.
 #[derive(Debug, thiserror::Error)]
 pub enum RenameError {
+    /// Unknown routing history cannot establish that a project is stopped.
+    #[error("cannot verify project {project:?}: {error}; refusing rename")]
+    RoutingHistoryUnreadable {
+        project: String,
+        error: mv_state::log::HistoryUnreadable,
+    },
     #[error("{0}")]
     Config(String),
     #[error("{0}")]
@@ -688,7 +694,12 @@ pub fn find_running_lanes(
 
     if let Some(root) = project_root {
         if root.exists() {
-            for task in tasks::sweep_tasks(root) {
+            for task in tasks::sweep_tasks_checked(root).map_err(|error| {
+                RenameError::RoutingHistoryUnreadable {
+                    project: project_name.to_string(),
+                    error,
+                }
+            })? {
                 let is_terminal = task.recorded || task.file_status.is_some();
                 if is_terminal {
                     if let Some(pane) = task.pane {
@@ -2349,6 +2360,26 @@ esac
         // Control: the same fixture renames when the listing works.
         let (_tmp, req) = lane_fixture();
         execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+    }
+
+    #[test]
+    fn rename_refuses_unreadable_routing_history_without_mutation() {
+        for dry_run in [false, true] {
+            let (tmp, mut request) = lane_fixture();
+            request.dry_run = dry_run;
+            let log = tmp.path().join("alpha/.multiverse/routing.log");
+            fs::create_dir_all(&log).unwrap();
+            let before = fs::read(&request.config_path).unwrap();
+            let mut herdr = FakeHerdr::empty();
+            let error = execute_rename(&request, &mut herdr).unwrap_err();
+            assert!(
+                matches!(&error, RenameError::RoutingHistoryUnreadable { project, error } if project == "alpha" && error.path == log)
+            );
+            assert!(error.to_string().contains("routing history unreadable"));
+            assert_eq!(fs::read(&request.config_path).unwrap(), before);
+            assert!(herdr.renamed.is_empty());
+            assert!(herdr.agent_renamed.is_empty());
+        }
     }
 
     #[test]

@@ -433,7 +433,7 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
 
 #[cfg(test)]
 fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
-    mv_engine::seatstate::latest_cap_tasks(config)
+    mv_engine::seatstate::latest_cap_tasks(config).unwrap()
 }
 
 #[cfg(test)]
@@ -454,23 +454,34 @@ fn live_seat_counts(
         .collect()
 }
 
+fn history_error(project: &str, error: mv_state::log::HistoryUnreadable) -> EngineError {
+    EngineError::Refused(format!("project {project:?}: {error}"))
+}
+
 /// One listing, folded through the fleet's shared cap snapshot.
 fn live_open_counts(
     config: &Config,
     herdr: &mut impl runner::Herdr,
-) -> Option<HashMap<String, u32>> {
-    let result = herdr
-        .call(&argv::agent_list(), Duration::from_secs(10))
-        .ok()?;
+) -> Result<Option<HashMap<String, u32>>, mv_state::log::HistoryUnreadable> {
+    mv_engine::seatstate::latest_cap_tasks(config)?;
+    let Ok(result) = herdr.call(&argv::agent_list(), Duration::from_secs(10)) else {
+        return Ok(None);
+    };
     if !result.ok() {
-        return None;
+        return Ok(None);
     }
-    let by_short = mv_engine::seatstate::cap_counts_from_payload(
+    let Some(payload) = result.payload.as_ref() else {
+        return Ok(None);
+    };
+    let Some(by_short) = mv_engine::seatstate::cap_counts_from_payload_checked(
         config,
-        result.payload.as_ref()?,
+        payload,
         time::OffsetDateTime::now_utc(),
-    )?;
-    Some(
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
         config
             .accounts
             .values()
@@ -480,7 +491,7 @@ fn live_open_counts(
                     .map(|count| (account.name.clone(), *count))
             })
             .collect(),
-    )
+    ))
 }
 
 /// One chain entry's config, joined with the live seatstate reads
@@ -579,14 +590,18 @@ fn limited_seats(
     project_root: &Path,
     names: &[String],
     live_counts: &Option<HashMap<String, u32>>,
-) -> Vec<selector::Seat> {
+) -> Result<Vec<selector::Seat>, EngineError> {
     let placement = config.placement(project_name);
     let project_lanes = if placement.seat_caps.is_empty() {
         std::collections::BTreeMap::new()
     } else {
-        super::dispatch::project_seat_lanes(config, &mv_state::tasks::sweep_tasks(project_root))
+        super::dispatch::project_seat_lanes(
+            config,
+            &mv_state::tasks::sweep_tasks_checked(project_root)
+                .map_err(|error| history_error(project_name, error))?,
+        )
     };
-    names
+    Ok(names
         .iter()
         .map(|name| {
             let mut seat = seat_from_account(
@@ -603,7 +618,7 @@ fn limited_seats(
             );
             seat
         })
-        .collect()
+        .collect())
 }
 
 /// Account `model`, else `[roles.council.models.<kind>]`. `[roles.council]`
@@ -871,6 +886,8 @@ impl RealEngine {
         let live_counts =
             any_seat_limited(&config, &config_dir, chain_names.iter().map(String::as_str))
                 .then(|| live_open_counts(&config, &mut runner::ProcessHerdr))
+                .transpose()
+                .map_err(|error| history_error(&project_name, error))?
                 .flatten();
         let seats = limited_seats(
             &config,
@@ -879,7 +896,7 @@ impl RealEngine {
             &project_root,
             &chain_names,
             &live_counts,
-        );
+        )?;
 
         let role_settings = config.roles.get(&Role::Council);
         let on_exhausted = role_settings
@@ -972,7 +989,10 @@ impl RealEngine {
         // account-independent (purely a property of `project_root`), so
         // one check here is equivalent to Python's per-seat repeats of the
         // same answer.
-        let unclosed = engine_dispatch::unclosed_answered_items(&resolved.project_root);
+        let unclosed =
+            engine_dispatch::unclosed_answered_items(&resolved.project_root).map_err(|error| {
+                EngineError::Refused(format!("project {:?}: {error}", resolved.project_name))
+            })?;
         if !unclosed.is_empty() {
             return Err(EngineError::NeedsConfig(
                 engine_dispatch::answered_items_unclosed_message(&resolved.project_name, &unclosed),
@@ -1007,25 +1027,27 @@ fn fleet_capacity_inputs(
     config: &Config,
     project_name: &str,
     project_root: &Path,
-) -> engine_dispatch::FleetCapacityInputs {
+) -> Result<engine_dispatch::FleetCapacityInputs, EngineError> {
     let live_statuses = super::dispatch::live_agent_statuses();
     let snapshot =
-        super::dispatch::fleet_capacity_snapshot(config, project_name, live_statuses.as_ref());
+        super::dispatch::fleet_capacity_snapshot(config, project_name, live_statuses.as_ref())
+            .map_err(|error| history_error(project_name, error))?;
     let project = &config.projects[project_name];
-    engine_dispatch::FleetCapacityInputs {
+    Ok(engine_dispatch::FleetCapacityInputs {
         max_concurrent: config.max_concurrent,
         fleet_open: snapshot.occupied.total(),
         project_open: super::dispatch::live_project_open(
             project_root,
             config,
             live_statuses.as_ref(),
-        ),
+        )
+        .map_err(|error| history_error(project_name, error))?,
         project_min_slots: project.min_slots,
         project_max_slots: project.max_slots,
         other_floor_gaps: snapshot.other_floor_gaps,
         occupied: snapshot.occupied,
         batch_count: council.councillors.iter().filter(|c| !c.skipped).count() as u32,
-    }
+    })
 }
 
 /// One convene's capacity admission, under the fleet lock (card
@@ -1045,7 +1067,7 @@ fn check_council_capacity(
     project_name: &str,
     project_root: &Path,
 ) -> Result<(), EngineError> {
-    let capacity = fleet_capacity_inputs(council, config, project_name, project_root);
+    let capacity = fleet_capacity_inputs(council, config, project_name, project_root)?;
     let placement = config.placement(project_name);
     let Some(max_lanes) = placement.max_lanes else {
         return council::capacity_or_raise(council, capacity)
@@ -1053,7 +1075,8 @@ fn check_council_capacity(
     };
     let own = engine_dispatch::own_queue_capacity_inputs(
         &capacity,
-        super::dispatch::project_worker_lanes(project_root),
+        super::dispatch::project_worker_lanes(project_root)
+            .map_err(|error| history_error(project_name, error))?,
         max_lanes,
     );
     council::capacity_or_raise(council, own).map_err(|e| {
@@ -1155,6 +1178,8 @@ impl Engine for RealEngine {
                 let live_counts =
                     any_seat_limited(config, config_dir, active.iter().map(String::as_str))
                         .then(|| live_open_counts(config, &mut runner::ProcessHerdr))
+                        .transpose()
+                        .map_err(|error| history_error(project_name, error))?
                         .flatten();
                 council::recheck_seat_caps(council, config_dir, live_counts.as_ref())
                     .map_err(|e| EngineError::TooSmallRoster(e.to_string()))?;
@@ -1171,7 +1196,7 @@ impl Engine for RealEngine {
                     project_root,
                     &active,
                     &live_counts,
-                );
+                )?;
                 if live_counts.is_none() {
                     for seat in &mut seats {
                         if seat.open_count.is_none() {
@@ -1226,6 +1251,27 @@ mod tests {
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn council_seat_caps_refuse_unreadable_project_history() {
+        let root = tempfile::tempdir().unwrap();
+        let config = load::load_config_str(&format!(
+            "[projects.demo]\npath = {:?}\n[projects.demo.seat_caps]\nseat = 1\n[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\n", root.path().to_string_lossy()
+        ), &root.path().join("config.toml")).unwrap();
+        std::fs::create_dir_all(root.path().join(".multiverse/routing.log")).unwrap();
+        let error = limited_seats(
+            &config,
+            root.path(),
+            "demo",
+            root.path(),
+            &["seat".to_string()],
+            &None,
+        )
+        .unwrap_err();
+        assert!(matches!(&error, EngineError::Refused(_)));
+        assert!(error.to_string().contains("routing history unreadable"));
+        assert!(error.to_string().contains("demo"));
+    }
 
     /// Backlog `20261108-b-49556b`: `RealEngine::resolve` (`council.rs`
     /// line ~730) reads `mv_config::load::config_state_dir_from_env`
@@ -2022,8 +2068,9 @@ mod tests {
             }
         }
 
-        let counts =
-            live_open_counts(&config, &mut FakeList).expect("a successful reply must be Some");
+        let counts = live_open_counts(&config, &mut FakeList)
+            .unwrap()
+            .expect("a successful reply must be Some");
         assert_eq!(
             counts.get("claude-a").copied(),
             Some(1),
@@ -2098,8 +2145,9 @@ mod tests {
             }
         }
 
-        let counts =
-            live_open_counts(&config, &mut FakeList).expect("a successful reply must be Some");
+        let counts = live_open_counts(&config, &mut FakeList)
+            .unwrap()
+            .expect("a successful reply must be Some");
         assert_eq!(
             counts.get("new-seat").copied(),
             Some(1),
@@ -2203,7 +2251,9 @@ mod tests {
                 })
             }
         }
-        let counts = live_open_counts(&config, &mut FakeSuffixed).expect("listing ok");
+        let counts = live_open_counts(&config, &mut FakeSuffixed)
+            .unwrap()
+            .expect("listing ok");
         assert_eq!(
             counts.get("new-seat").copied(),
             Some(1),
@@ -2241,7 +2291,9 @@ mod tests {
                 })
             }
         }
-        let counts = live_open_counts(&config, &mut FakeUnknown).expect("listing ok");
+        let counts = live_open_counts(&config, &mut FakeUnknown)
+            .unwrap()
+            .expect("listing ok");
         assert_eq!(
             counts.get("new-seat"),
             None,
@@ -2264,7 +2316,7 @@ mod tests {
                 Err(mv_engine::runner::RunnerError::Refused("down".into()))
             }
         }
-        assert!(live_open_counts(&config, &mut FakeFails).is_none());
+        assert!(live_open_counts(&config, &mut FakeFails).unwrap().is_none());
     }
 
     /// Critic-grok3 row 5: `recheck_seat_caps` looks up account **name**.
@@ -2332,7 +2384,9 @@ mod tests {
             }
         }
 
-        let counts = live_open_counts(&config, &mut FakeList).expect("listing ok");
+        let counts = live_open_counts(&config, &mut FakeList)
+            .unwrap()
+            .expect("listing ok");
         let mut seated = council::Council {
             question: "q".into(),
             councillors: vec![
@@ -2796,7 +2850,7 @@ mod tests {
         let _guard = HerdrEnvGuard::set(&script);
 
         let council = one_seat_council();
-        let inputs = fleet_capacity_inputs(&council, &config, "here", &root);
+        let inputs = fleet_capacity_inputs(&council, &config, "here", &root).unwrap();
         assert_eq!(
             inputs.fleet_open, 0,
             "a live listing that says nothing about the stranded task's account must free its slot"
@@ -2819,7 +2873,7 @@ mod tests {
         let _guard = HerdrEnvGuard::unreachable();
 
         let council = one_seat_council();
-        let inputs = fleet_capacity_inputs(&council, &config, "here", &root);
+        let inputs = fleet_capacity_inputs(&council, &config, "here", &root).unwrap();
         assert_eq!(
             inputs.fleet_open, 1,
             "a failed live listing must keep counting the stranded task conservatively"
@@ -2843,7 +2897,7 @@ mod tests {
 
         crate::commands::dispatch::reset_fleet_histories_reads();
         let council = one_seat_council();
-        let _inputs = fleet_capacity_inputs(&council, &config, "here", &root);
+        let _inputs = fleet_capacity_inputs(&council, &config, "here", &root).unwrap();
         assert_eq!(
             crate::commands::dispatch::fleet_histories_reads(),
             1,
@@ -2974,8 +3028,9 @@ mod tests {
             }
         }
 
-        let counts =
-            live_open_counts(&config, &mut FakeList).expect("a successful reply must be Some");
+        let counts = live_open_counts(&config, &mut FakeList)
+            .unwrap()
+            .expect("a successful reply must be Some");
         assert_eq!(
             counts.get("claude-a").copied(),
             Some(1),

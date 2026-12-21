@@ -2707,7 +2707,8 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
 
         let live_statuses = live_statuses_from(&agents);
         let (dispatch_open, _) =
-            crate::commands::dispatch::fleet_open_counts(&config, "", Some(&live_statuses));
+            crate::commands::dispatch::fleet_open_counts(&config, "", Some(&live_statuses))
+                .unwrap();
 
         let text = render(&config, Some(&agents));
         let workers_line = text
@@ -2834,6 +2835,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
                 "",
                 Some(&live_statuses_from(&agents))
             )
+            .unwrap()
             .0,
             5
         );
@@ -2933,7 +2935,8 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
             &config,
             "",
             Some(&live_statuses_from(&agents)),
-        );
+        )
+        .unwrap();
         assert_eq!(workers_open, dispatch_open, "{text}");
         assert_eq!(workers_open, 4, "{text}");
         assert!(text.contains("workers 4/4"), "{text}");
@@ -3007,7 +3010,8 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
 
         let live_statuses = live_statuses_from(&agents);
         let (dispatch_open, _) =
-            crate::commands::dispatch::fleet_open_counts(&config, "", Some(&live_statuses));
+            crate::commands::dispatch::fleet_open_counts(&config, "", Some(&live_statuses))
+                .unwrap();
         assert_eq!(
             dispatch_open, 0,
             "a stranded task's pane is gone from Herdr's own listing; it must not hold a fleet slot"

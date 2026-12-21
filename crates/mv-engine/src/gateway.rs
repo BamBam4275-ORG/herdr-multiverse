@@ -57,16 +57,29 @@ fn read_text(files: &impl SecureFiles, path: &Path) -> io::Result<String> {
 /// Scans every record rather than stopping at the first match, so a
 /// fix/retry round's later dispatch line — same `task_id`, a fresh `branch=`
 /// — wins, matching `tasks.read_log`'s own last-dispatch-wins field merge.
-/// Falls back to `task_id` when the log is unreadable, has no dispatch
+/// Falls back to `task_id` when the log is missing, has no dispatch
 /// record for `task_id`, `branch=` is empty or lacks the branch prefix (the
 /// ordinary, non-`--into` case), or names something that does not pass
 /// `task_id` validation itself — `gateway.py`'s own `_lane_paths` treats any
 /// of these as "nothing to fall back to", not as the fallback itself.
-fn lane_task_id(files: &impl SecureFiles, task_id: &str) -> String {
-    let Ok(log) = read_text(files, Path::new(".multiverse/mail/routing.log"))
-        .or_else(|_| read_text(files, Path::new(".multiverse/routing.log")))
-    else {
-        return task_id.to_string();
+fn lane_task_id(files: &impl SecureFiles, task_id: &str) -> Result<String, Refusal> {
+    let mut log = None;
+    for path in [".multiverse/mail/routing.log", ".multiverse/routing.log"] {
+        match read_text(files, Path::new(path)) {
+            Ok(text) => {
+                log = Some(text);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Refusal(format!(
+                    "routing history unreadable: {path}: {error}"
+                )))
+            }
+        }
+    }
+    let Some(log) = log else {
+        return Ok(task_id.to_string());
     };
     let mut branch = String::new();
     for line in log.lines() {
@@ -81,10 +94,10 @@ fn lane_task_id(files: &impl SecureFiles, task_id: &str) -> String {
         }
         branch = record.fields.get("branch").cloned().unwrap_or_default();
     }
-    match branch.strip_prefix("multiverse/") {
+    Ok(match branch.strip_prefix("multiverse/") {
         Some(owner) if mv_state::paths::is_valid_task_id(owner) => owner.to_string(),
         _ => task_id.to_string(),
-    }
+    })
 }
 
 /// Root status is authoritative even when unrecognized, nonterminal, unsafe,
@@ -104,7 +117,7 @@ pub fn read_result(
         Ok(text) => (root, text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let lane = Path::new(".multiverse/worktrees")
-                .join(lane_task_id(files, task_id))
+                .join(lane_task_id(files, task_id)?)
                 .join(".multiverse/tasks")
                 .join(task_id);
             let status = read_text(files, &lane.join("status"))
@@ -456,6 +469,29 @@ mod tests {
         }
         files.unsafe_file(root().join("status"));
         assert!(read_result(&files, ID, &redact).is_err());
+    }
+
+    #[test]
+    fn result_lane_fallback_refuses_unreadable_history_in_either_layout() {
+        for log in [".multiverse/mail/routing.log", ".multiverse/routing.log"] {
+            let mut files = Files::default();
+            files.text(lane().join("status"), "done");
+            files.text(lane().join("result.md"), "must not be delivered");
+            files.unsafe_file(log);
+            // A denied mail log must not be hidden by a readable legacy log.
+            if log.contains("/mail/") {
+                files.text(".multiverse/routing.log", "");
+            }
+            let error = read_result(&files, ID, &redact).unwrap_err();
+            assert!(error.0.contains("routing history unreadable"));
+            assert!(error.0.contains(log));
+            assert!(error.0.contains("unsafe file"));
+            assert!(!files
+                .opened
+                .borrow()
+                .iter()
+                .any(|path| path.starts_with(".multiverse/worktrees")));
+        }
     }
 
     #[test]

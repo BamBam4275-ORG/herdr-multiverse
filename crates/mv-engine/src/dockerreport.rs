@@ -651,6 +651,7 @@ pub fn report_for_sweep_with(
     let Some(docker_context) = normalized_context(config.docker.context.as_deref()) else {
         return not_configured_host_report();
     };
+    let mut history_notes = Vec::new();
     let owners = config
         .projects
         .values()
@@ -662,7 +663,14 @@ pub fn report_for_sweep_with(
                 .map(|root| (project.name.as_str(), Path::new(root)))
         })
         .flat_map(|(name, root)| {
-            mv_state::tasks::sweep_tasks(root)
+            let tasks = match mv_state::tasks::sweep_tasks_checked(root) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    history_notes.push(format!("warning: project {name:?}: {error}"));
+                    Vec::new()
+                }
+            };
+            tasks
                 .into_iter()
                 .filter(|task| !task.recorded)
                 .map(move |task| format!("{name}/{}", task.task_id))
@@ -674,11 +682,14 @@ pub fn report_for_sweep_with(
         .and_then(|project| project.path.value())
         .filter(|root| !root.is_empty())
     {
-        if let Some(report) = cached_report(Path::new(root), now, &owners, docker_context) {
+        if let Some(mut report) = cached_report(Path::new(root), now, &owners, docker_context) {
+            report.lines.extend(history_notes);
             return report;
         }
     }
-    report_with_context(now, Some(&owners), Some(docker_context), probe)
+    let mut report = report_with_context(now, Some(&owners), Some(docker_context), probe);
+    report.lines.extend(history_notes);
+    report
 }
 
 /// Reads the hub project's `.multiverse/dockerreport-cache.json`, which is
@@ -1411,6 +1422,31 @@ mod host_tests {
                 "docker: stopped container old (2 hr) unlabeled (as of 10 min ago)",
                 "docker: images 1GB reclaimable, build cache unknown reclaimable (as of 10 min ago)",
             ]
+        );
+    }
+
+    #[test]
+    fn sweep_report_names_unreadable_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.demo]\npath = {:?}\n[docker]\ncontext = 'test'\n",
+                dir.path().to_string_lossy()
+            ),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let report = report_for_sweep_with(&config, now(), &mut |_, _| None);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("routing history unreadable")
+                    && line.contains(log.to_str().unwrap())
+                    && line.contains("demo")),
+            "{report:?}"
         );
     }
 

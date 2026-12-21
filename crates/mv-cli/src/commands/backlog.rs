@@ -58,9 +58,7 @@ fn fail_terminal(e: BacklogError) -> Failure {
 /// 1 naming the file instead of reading as an empty backlog — where every
 /// token would otherwise resolve to "no such item".
 fn read_items_checked(root: &Path) -> Result<Vec<BacklogItem>, Failure> {
-    mv_state::log::probe_history_for_root(root)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
-    Ok(backlog::read_items(root, false))
+    backlog::read_items_checked(root, false).map_err(|error| Failure::Operation(error.to_string()))
 }
 
 /// Token resolution only ever fails with `UnknownItem`/`AmbiguousItem`

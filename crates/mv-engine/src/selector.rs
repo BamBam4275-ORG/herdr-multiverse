@@ -2184,20 +2184,61 @@ pub fn select_or_wait_with_quota_preference_and_grants(
     breaker: &dyn BreakerQuery,
     mut chain: impl FnMut() -> Vec<Seat>,
     opts: WaitOptions,
-    mut now: impl FnMut() -> Instant,
+    now: impl FnMut() -> Instant,
     quota: &dyn Fn() -> Option<QuotaSnapshot>,
     preference: Option<&SeatPreference>,
     grant_rules: Option<&GrantSelectorRules>,
 ) -> Result<Selection, WaitError> {
+    match select_or_wait_checked_with_quota_preference_and_grants(
+        params,
+        breaker,
+        || Ok::<_, std::convert::Infallible>(chain()),
+        opts,
+        now,
+        quota,
+        preference,
+        grant_rules,
+    ) {
+        Ok(selection) => Ok(selection),
+        Err(CheckedWaitError::Wait(error)) => Err(error),
+        Err(CheckedWaitError::Source(never)) => match never {},
+    }
+}
+
+/// A failed live chain read is distinct from selector exhaustion or timeout.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckedWaitError<E> {
+    /// The source could not establish current seat occupancy.
+    #[error("seat source failed: {0}")]
+    Source(E),
+    /// Selection failed or the wait budget expired.
+    #[error(transparent)]
+    Wait(#[from] WaitError),
+}
+
+/// Fallible live chain polling. Source errors return before quota, breaker
+/// claims, selection or sleeping; all ordinary wait behavior is shared with
+/// [`select_or_wait_with_quota_preference_and_grants`].
+#[allow(clippy::too_many_arguments)]
+pub fn select_or_wait_checked_with_quota_preference_and_grants<E>(
+    params: &SelectParams,
+    breaker: &dyn BreakerQuery,
+    mut chain: impl FnMut() -> Result<Vec<Seat>, E>,
+    opts: WaitOptions,
+    mut now: impl FnMut() -> Instant,
+    quota: &dyn Fn() -> Option<QuotaSnapshot>,
+    preference: Option<&SeatPreference>,
+    grant_rules: Option<&GrantSelectorRules>,
+) -> Result<Selection, CheckedWaitError<E>> {
     if let Some(timeout) = opts.timeout {
         if !timeout.is_finite() || timeout < 0.0 {
-            return Err(WaitError::InvalidTimeout(timeout));
+            return Err(WaitError::InvalidTimeout(timeout).into());
         }
     }
 
     let mut waited = 0.0_f64;
     loop {
-        let current_chain = chain();
+        let current_chain = chain().map_err(CheckedWaitError::Source)?;
         match select_with_quota_preference_and_grants(
             &current_chain,
             params,
@@ -2210,14 +2251,15 @@ pub fn select_or_wait_with_quota_preference_and_grants(
             Ok(selection) => return Ok(selection),
             Err(err) => {
                 if !should_keep_waiting(&err) {
-                    return Err(WaitError::ChainExhausted(err));
+                    return Err(WaitError::ChainExhausted(err).into());
                 }
                 if let Some(timeout) = opts.timeout {
                     if waited >= timeout {
                         return Err(WaitError::TimedOut {
                             error: err,
                             waited_secs: waited,
-                        });
+                        }
+                        .into());
                     }
                 }
                 (opts.on_wait)(&wait_message(&err, opts.poll_interval, waited));
@@ -3633,6 +3675,69 @@ mod tests {
         fn sleep(&mut self, duration: Duration) {
             self.calls.push(duration);
         }
+    }
+
+    #[test]
+    fn checked_wait_stops_on_second_poll_source_error() {
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut polls = 0;
+        let error = select_or_wait_checked_with_quota_preference_and_grants(
+            &params(&[], FallbackPolicy::Queue),
+            &FakeBreaker::new(),
+            || {
+                polls += 1;
+                if polls > 1 {
+                    return Err("unreadable history");
+                }
+                let mut full = seat("full", "pool");
+                full.cap = Some(1);
+                full.open_count = Some(1);
+                Ok(vec![full])
+            },
+            WaitOptions {
+                timeout: Some(20.0),
+                poll_interval: 1.0,
+                sleeper: &mut sleeper,
+                on_wait: &mut |_| {},
+            },
+            Instant::now,
+            &|| None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CheckedWaitError::Source("unreadable history")
+        ));
+        assert_eq!(polls, 2);
+        assert_eq!(sleeper.calls, [Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn checked_wait_stops_on_first_poll_source_error() {
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let error = select_or_wait_checked_with_quota_preference_and_grants(
+            &params(&[], FallbackPolicy::Queue),
+            &FakeBreaker::new(),
+            || Err("unreadable history"),
+            WaitOptions {
+                timeout: Some(20.0),
+                poll_interval: 1.0,
+                sleeper: &mut sleeper,
+                on_wait: &mut |_| panic!("must not wait"),
+            },
+            || panic!("must not select"),
+            &|| panic!("must not read quota"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CheckedWaitError::Source("unreadable history")
+        ));
+        assert!(sleeper.calls.is_empty());
     }
 
     #[test]
