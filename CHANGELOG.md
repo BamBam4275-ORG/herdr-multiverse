@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.68] - 2026-12-21
+
+### Fixed
+
+- CLI: a damaged `gauge-state.json` or dispatch-queue `telemetry.jsonl` no
+  longer reads as an empty, healthy store. `status --json` adds
+  `fleet.degraded` (`gauge_store`: `"unparseable"` / `"unreadable"`;
+  `damaged_telemetry_lines`: the skipped count, or `null` when unreadable),
+  absent when both are healthy. Plain `status` prints one `degraded:` line
+  per damaged file naming it, and `board` shows the gauge-store line in its
+  header instead of writing the warning to stderr under `--watch`.
+- CLI: plain `status` sanitizes terminal controls in every untrusted field
+  (project and seat names, the history error, borrowed Critic tasks, the
+  GitHub label with its error or target, the retry stamp, the queue line,
+  and project halt lines), showing embedded field newlines as visible `\n`
+  escapes. `status --json` is unchanged.
+- CLI: a `routing.log` that is not valid UTF-8 now reads as unknown mail
+  (`status --json` `unread_mail: null`, board MAIL `mail unreadable`) instead
+  of an empty inbox when the project has no mail cursor.
+- CLI: Fleet worker counts and dispatch capacity checks now build worker and
+  Nexus name indexes once per count, avoiding a full configuration scan for
+  each live agent name or pane ID.
+- Notify outbox rewrites preserve unknown fields from newer writers, including
+  nested values, while keeping the existing format for records without extras.
+
 ## [0.1.67] - 2026-12-21
 
 ### Fixed
