@@ -250,11 +250,20 @@ impl LogSnapshot {
             }
             Err(error) => return Err(error),
         };
+        Self::read_open(&mut file, path)
+    }
+
+    /// [`LogSnapshot::read`] for a descriptor the caller already opened
+    /// (and vetted): `fstat` it, then read it. `path` only names the file
+    /// for a test hook; it is never opened again.
+    pub fn read_open(file: &mut File, path: &Path) -> io::Result<Self> {
         let key = FileKey::from_metadata(&file.metadata()?);
         #[cfg(test)]
         if let Some(hook) = BETWEEN_STAT_AND_READ.with(|slot| slot.borrow_mut().take()) {
             hook(path);
         }
+        #[cfg(not(test))]
+        let _ = path;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let key = if bytes.len() as u64 == key.len {

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use mv_core::time::{format_seconds_utc, now_utc};
 use mv_herdr::envelope::AgentState;
+use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_herdr::{argv, run};
 use time::OffsetDateTime;
 
@@ -911,6 +912,28 @@ pub trait AgentPanes {
     }
 }
 
+/// An `agent list` reply's records through mv-herdr's strict
+/// [`parse_herdr_listing`], the reader the board, `status` and dispatch
+/// share. `Err` names why the reply is malformed (not JSON, no `result`
+/// object or `result.agents` array, a record that is not an object or has
+/// no string `pane_id`) so a sweep never reconciles against a roster the
+/// reply did not actually give.
+pub fn checked_live_agents(stdout: &str) -> Result<Vec<LiveAgentStatus>, String> {
+    Ok(
+        parse_herdr_listing(stdout, HerdrListing::Agents, NeedsCwd::Never)?
+            .into_iter()
+            .map(|record| LiveAgentStatus {
+                pane_id: record.pane_id,
+                name: record.name,
+                status: record
+                    .agent_status
+                    .as_deref()
+                    .and_then(|status| status.parse::<AgentState>().ok()),
+            })
+            .collect(),
+    )
+}
+
 /// The real [`AgentPanes`] implementation, talking to Herdr over the
 /// `run::run`/`argv` subprocess helpers. Unit-less marker type: all state
 /// lives in the Herdr process itself, not here.
@@ -944,10 +967,13 @@ impl AgentPanes for HerdrAgents {
         run::run(&argv::pane_close(pane_id), None).is_ok_and(|result| result.ok())
     }
 
-    /// A subprocess failure, or a zero-exit reply Herdr itself marked
-    /// failed (`CommandResult::ok` false), is a probe failure (`None`) —
-    /// never "zero agents". Only a reply Herdr itself calls OK, whose
-    /// JSON genuinely lists zero (or N) agents, is "confirmed empty".
+    /// A subprocess failure, a zero-exit reply Herdr itself marked failed
+    /// (`CommandResult::ok` false), or a reply [`checked_live_agents`]
+    /// refuses as malformed is a probe failure (`None`) — never "zero
+    /// agents". A malformed reply also prints one stderr warning naming
+    /// why. Only a well-formed reply Herdr itself calls OK, whose
+    /// `result.agents` array genuinely lists zero (or N) agents, is
+    /// "confirmed empty".
     fn list_checked(&mut self) -> Option<Vec<LiveAgentStatus>> {
         let Ok(result) = run::run(&argv::agent_list(), None) else {
             return None;
@@ -955,31 +981,13 @@ impl AgentPanes for HerdrAgents {
         if !result.ok() {
             return None;
         }
-        let agents = result
-            .payload
-            .as_ref()
-            .and_then(|payload| payload["result"]["agents"].as_array());
-        Some(
-            agents
-                .map(|agents| {
-                    agents
-                        .iter()
-                        .filter_map(|agent| {
-                            let pane_id = agent["pane_id"].as_str()?.to_string();
-                            let name = agent["name"].as_str().map(str::to_owned);
-                            let status = agent["agent_status"]
-                                .as_str()
-                                .and_then(|s| s.parse::<AgentState>().ok());
-                            Some(LiveAgentStatus {
-                                pane_id,
-                                name,
-                                status,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
+        match checked_live_agents(&result.stdout) {
+            Ok(agents) => Some(agents),
+            Err(reason) => {
+                eprintln!("warning: herdr listing unavailable: {reason}");
+                None
+            }
+        }
     }
 
     fn read_visible(&mut self, pane_id: &str) -> Option<String> {
@@ -1315,10 +1323,9 @@ mod current_pane_agents_tests {
 /// status file. A missing or unreadable log is "no history for any task",
 /// the same fail-open posture [`read_status`] already takes for one file.
 pub fn sweep_tasks(root: &Path) -> Vec<SweepTask> {
-    let records = crate::log::routing_log_path_for_root(root)
-        .and_then(|log_path| read_task_index_records(&log_path))
-        .unwrap_or_default();
-    sweep_tasks_from(root, &records)
+    crate::log::read_history_for_root(root)
+        .map(|(_, snapshot)| sweep_tasks_from(root, &snapshot.records(Selector::Tasks)))
+        .unwrap_or_default()
 }
 
 /// Like [`sweep_tasks`], folding an already-loaded task-selector snapshot
@@ -2530,7 +2537,33 @@ pub fn sweep_project_with_live(
     live: Option<&[LiveAgentStatus]>,
     agents: &mut impl AgentPanes,
 ) -> (SweepReport, Vec<SweepTask>) {
-    let mut tasks = sweep_tasks(root);
+    sweep_project_from_tasks(
+        root,
+        sweep_tasks(root),
+        dry_run,
+        lease_minutes,
+        lease_overrides,
+        now,
+        sleep_minutes,
+        live,
+        agents,
+    )
+}
+
+/// [`sweep_project_with_live`] using tasks folded from the caller's checked
+/// routing-history snapshot. Fresh write-time concurrency checks still run.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_project_from_tasks(
+    root: &Path,
+    mut tasks: Vec<SweepTask>,
+    dry_run: bool,
+    lease_minutes: u32,
+    lease_overrides: &HashMap<String, u32>,
+    now: OffsetDateTime,
+    sleep_minutes: i64,
+    live: Option<&[LiveAgentStatus]>,
+    agents: &mut impl AgentPanes,
+) -> (SweepReport, Vec<SweepTask>) {
     let in_progress_before = tasks.iter().filter(|task| !task.recorded).count();
     // Snapshot of which ids `in_progress_before` actually counted, taken
     // before `auto_supersede` mutates `tasks` in place below — a task
@@ -3500,8 +3533,20 @@ pub fn close_merged_backlog_links(
     tasks: &[SweepTask],
     apply: bool,
 ) -> Vec<(String, String, bool)> {
-    let linked: Vec<_> = backlog::read_items(root, false)
-        .into_iter()
+    close_merged_backlog_links_from_items(root, tasks, &backlog::read_items(root, false), apply)
+}
+
+/// [`close_merged_backlog_links`] using backlog items folded from the
+/// caller's checked history snapshot. Applying a close still uses the
+/// backlog writer's fresh locked checks.
+pub fn close_merged_backlog_links_from_items(
+    root: &Path,
+    tasks: &[SweepTask],
+    items: &[backlog::BacklogItem],
+    apply: bool,
+) -> Vec<(String, String, bool)> {
+    let linked: Vec<_> = items
+        .iter()
         .filter(|item| !item.task_id.is_empty() && item.state != "done")
         .collect();
     if linked.is_empty() {

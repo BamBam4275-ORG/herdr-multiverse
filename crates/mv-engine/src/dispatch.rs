@@ -26,6 +26,8 @@ use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
+use mv_state::log::HistoryUnreadable;
+
 use crate::selector::{
     self, BreakerQuery, ChainExhaustedError, FallbackPolicy, QuotaFloors, Seat, Selection,
     WaitError,
@@ -293,9 +295,14 @@ impl LoggedDispatch {
 /// ported — `mv-state::log` parses the file). A reviewed task is always looked
 /// up in *its own* project's log, never another project's.
 pub trait RoutingLookup {
-    /// `project`'s own routing-log entry for `task_id`, or `None` if it
-    /// was never dispatched there.
-    fn dispatch_for_task(&self, project: &str, task_id: &str) -> Option<LoggedDispatch>;
+    /// `project`'s own routing-log entry for `task_id`, or `Ok(None)` if it
+    /// was never dispatched there. A log that exists but cannot be read is
+    /// [`HistoryUnreadable`], never "not found".
+    fn dispatch_for_task(
+        &self,
+        project: &str,
+        task_id: &str,
+    ) -> Result<Option<LoggedDispatch>, HistoryUnreadable>;
 }
 
 /// Read-only [`RoutingLookup`] backed directly by one project's
@@ -306,16 +313,22 @@ pub struct ProjectLogRouting<'a> {
 }
 
 impl RoutingLookup for ProjectLogRouting<'_> {
-    fn dispatch_for_task(&self, project: &str, task_id: &str) -> Option<LoggedDispatch> {
+    fn dispatch_for_task(
+        &self,
+        project: &str,
+        task_id: &str,
+    ) -> Result<Option<LoggedDispatch>, HistoryUnreadable> {
         if project != self.project {
-            return None;
+            return Ok(None);
         }
-        let record = mv_state::log::latest_dispatch_record(self.root, task_id)?;
-        Some(LoggedDispatch {
+        let Some(record) = mv_state::log::latest_dispatch_record(self.root, task_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(LoggedDispatch {
             account: record.fields.get("account").cloned(),
             branch: record.fields.get("branch").cloned(),
             into: record.fields.get("into").cloned(),
-        })
+        }))
     }
 }
 
@@ -344,18 +357,19 @@ impl ResolvedReviewTarget {
 
 /// Follow a task's routing-log dispatch record (`branch=multiverse/<id>` or
 /// `into=<id>`) to its owning lane task id, resolving multi-round fix chains
-/// while guarding against cycles.
+/// while guarding against cycles. An unreadable log is an error, never a
+/// chain that silently stops at `task_id`.
 pub fn resolve_reviewing_lane(
     project: &str,
     task_id: &str,
     routing: &dyn RoutingLookup,
-) -> ResolvedReviewTarget {
+) -> Result<ResolvedReviewTarget, HistoryUnreadable> {
     let mut current = task_id.to_string();
     let mut chain = vec![current.clone()];
     let mut visited = std::collections::HashSet::new();
     visited.insert(current.clone());
 
-    while let Some(logged) = routing.dispatch_for_task(project, &current) {
+    while let Some(logged) = routing.dispatch_for_task(project, &current)? {
         let Some(next) = logged.adopted_lane_target() else {
             break;
         };
@@ -366,15 +380,18 @@ pub fn resolve_reviewing_lane(
         chain.push(current.clone());
     }
 
-    ResolvedReviewTarget {
+    Ok(ResolvedReviewTarget {
         requested_task_id: task_id.to_string(),
         lane_task_id: current,
         chain,
-    }
+    })
 }
 
 /// Resolve `task_id` directly against `project_root/.multiverse/routing.log`.
-pub fn resolve_reviewing_lane_in_root(project_root: &Path, task_id: &str) -> ResolvedReviewTarget {
+pub fn resolve_reviewing_lane_in_root(
+    project_root: &Path,
+    task_id: &str,
+) -> Result<ResolvedReviewTarget, HistoryUnreadable> {
     let routing = ProjectLogRouting {
         project: "",
         root: project_root,
@@ -407,7 +424,8 @@ pub fn reviewing_lane_diff(
     task_id: &str,
     max_lines: u32,
 ) -> Result<(ResolvedReviewTarget, crate::lane_diff::LaneDiff), String> {
-    let target = resolve_reviewing_lane_in_root(project_root, task_id);
+    let target = resolve_reviewing_lane_in_root(project_root, task_id)
+        .map_err(|error| format!("--reviewing {task_id:?}: {error}"))?;
     let diff = crate::lane_diff::lane_diff(project_root, &target.lane_task_id, max_lines)
         .map_err(|err| format_reviewing_lane_error(&target, &err))?;
     Ok((target, diff))
@@ -424,12 +442,12 @@ pub fn author_vendor(
     routing: &dyn RoutingLookup,
     accounts: &dyn AccountLookup,
 ) -> Result<String, DispatchError> {
-    let logged = routing.dispatch_for_task(project, task_id).ok_or_else(|| {
-        DispatchError::UnknownReviewedTask {
+    let logged = routing
+        .dispatch_for_task(project, task_id)?
+        .ok_or_else(|| DispatchError::UnknownReviewedTask {
             task_id: task_id.to_string(),
             project: project.to_string(),
-        }
-    })?;
+        })?;
     if let Some(account) = logged.account.filter(|a| !a.is_empty()) {
         return accounts.vendor_of_account(&account).ok_or_else(|| {
             DispatchError::ReviewedTaskAccountGone {
@@ -438,9 +456,9 @@ pub fn author_vendor(
             }
         });
     }
-    let target = resolve_reviewing_lane(project, task_id, routing);
+    let target = resolve_reviewing_lane(project, task_id, routing)?;
     for hop in target.chain.iter().skip(1) {
-        let Some(hop_logged) = routing.dispatch_for_task(project, hop) else {
+        let Some(hop_logged) = routing.dispatch_for_task(project, hop)? else {
             continue;
         };
         if let Some(account) = hop_logged.account.filter(|a| !a.is_empty()) {
@@ -483,16 +501,16 @@ pub fn author_exclusions(
     let mut seen = std::collections::HashSet::new();
 
     for task_id in reviewing {
-        if routing.dispatch_for_task(project, task_id).is_none() {
+        if routing.dispatch_for_task(project, task_id)?.is_none() {
             return Err(DispatchError::UnknownReviewedTask {
                 task_id: task_id.to_string(),
                 project: project.to_string(),
             });
         }
-        let target = resolve_reviewing_lane(project, task_id, routing);
+        let target = resolve_reviewing_lane(project, task_id, routing)?;
         let mut found_any = false;
         for hop in &target.chain {
-            let Some(logged) = routing.dispatch_for_task(project, hop) else {
+            let Some(logged) = routing.dispatch_for_task(project, hop)? else {
                 continue;
             };
             let Some(account) = logged.account.filter(|a| !a.is_empty()) else {
@@ -1568,6 +1586,11 @@ pub enum DispatchError {
     #[error("task {task_id:?} was never dispatched in project {project:?}'s routing log")]
     UnknownReviewedTask { task_id: String, project: String },
 
+    /// The project's routing log exists but cannot be read, so a reviewed
+    /// task's dispatch record can be neither found nor ruled out.
+    #[error(transparent)]
+    RoutingHistoryUnreadable(#[from] HistoryUnreadable),
+
     /// The reviewed task's routing-log entry has no recorded account to
     /// resolve a vendor from.
     #[error("task {task_id:?}'s routing-log entry has no recorded account")]
@@ -2078,21 +2101,21 @@ pub fn plan_dispatch_with_quota_and_grants(
 }
 
 /// Historical routing records retain both the old and current role names.
-/// Missing logs are empty; unreadable logs must not fabricate an unused budget.
+/// Missing logs are empty; unreadable logs (a directory, a symlink, a failed
+/// open: [`mv_state::log::read_history`]'s refusals) must not fabricate an
+/// unused budget. A damaged line is skipped, as every fold skips it.
 pub fn recent_reviewer_dispatch_count(
     root: &std::path::Path,
     now: time::OffsetDateTime,
 ) -> std::io::Result<usize> {
     let path = mv_state::log::ProjectLog::new(root);
-    let text = match std::fs::read_to_string(path.path()) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
+    let snapshot = mv_state::log::read_history(path.path())
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
     let since = now - time::Duration::hours(24);
-    Ok(text
-        .lines()
-        .filter_map(|line| mv_state::log::parse(line).ok())
+    Ok(snapshot
+        .records(mv_state::index::Selector::Tasks)
+        .iter()
+        .filter_map(|record| record.parse().ok())
         .filter(|record| record.event() == "dispatch")
         .filter(|record| {
             record
@@ -2223,10 +2246,15 @@ mod tests {
     }
 
     impl RoutingLookup for FakeRouting {
-        fn dispatch_for_task(&self, project: &str, task_id: &str) -> Option<LoggedDispatch> {
-            self.entries
+        fn dispatch_for_task(
+            &self,
+            project: &str,
+            task_id: &str,
+        ) -> Result<Option<LoggedDispatch>, HistoryUnreadable> {
+            Ok(self
+                .entries
                 .get(&(project.to_string(), task_id.to_string()))
-                .cloned()
+                .cloned())
         }
     }
 
@@ -2253,9 +2281,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recent_reviewer_dispatch_count(dir.path(), now).unwrap(), 2);
+        let saved = dir.path().join(".multiverse/saved.log");
+        std::fs::rename(log.path(), &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, log.path()).unwrap();
+        let error = recent_reviewer_dispatch_count(dir.path(), now).unwrap_err();
+        assert!(error.to_string().contains("is a symlink"), "{error}");
         std::fs::remove_file(log.path()).unwrap();
         std::fs::create_dir(log.path()).unwrap();
         assert!(recent_reviewer_dispatch_count(dir.path(), now).is_err());
+    }
+
+    /// Card `20261221-b-1996b4`: an unreadable routing log is an error on
+    /// every routing lookup, never "this task was never dispatched" (which
+    /// would let a Critic dispatch report an unknown task, or a review
+    /// chain stop at the fix round and diff the wrong lane). Revert check:
+    /// fold the lookup's error back to `None` in `ProjectLogRouting` and
+    /// `author_vendor` returns `UnknownReviewedTask` here.
+    #[test]
+    fn routing_lookups_refuse_unreadable_history_instead_of_not_found() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mv-engine-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(&base).unwrap();
+        let log = dir.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let routing = ProjectLogRouting {
+            project: "example",
+            root: dir.path(),
+        };
+        let task = "20261221-builder-aaaaaa";
+        let error = routing.dispatch_for_task("example", task).unwrap_err();
+        assert_eq!(error.path, log);
+        assert!(error.reason.contains("is a directory"), "{error}");
+        // Another project's lookup never reads this log at all.
+        assert_eq!(routing.dispatch_for_task("elsewhere", task), Ok(None));
+
+        let accounts = fake_accounts();
+        let error = author_vendor("example", task, &routing, &accounts).unwrap_err();
+        assert!(
+            matches!(error, DispatchError::RoutingHistoryUnreadable(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("routing history unreadable"));
+        let error = author_exclusions("example", &[task.to_string()], &[], &routing, &accounts)
+            .unwrap_err();
+        assert!(
+            matches!(error, DispatchError::RoutingHistoryUnreadable(_)),
+            "{error:?}"
+        );
+        assert!(resolve_reviewing_lane_in_root(dir.path(), task).is_err());
+        let error = reviewing_lane_diff(dir.path(), task, 10).unwrap_err();
+        assert!(error.contains("routing history unreadable"), "{error}");
     }
 
     #[test]
@@ -4163,7 +4238,7 @@ mod tests {
         );
 
         // Cycles terminate safely.
-        let cyc = resolve_reviewing_lane("example", cyc_a, &routing);
+        let cyc = resolve_reviewing_lane("example", cyc_a, &routing).unwrap();
         assert_eq!(cyc.chain, vec![cyc_a.to_string(), cyc_b.to_string()]);
     }
 

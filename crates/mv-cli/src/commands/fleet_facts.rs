@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mv_config::load::{Config, Project};
-use mv_state::activity::{self, ActivityError, CloseRecord, MessageRecord, ProjectLog};
+use mv_state::activity::{self, ActivityError, CloseRecord, MessageRecord};
 
 /// Marker that a cached activity fold could not be trusted — a damaged
 /// `event=update`/`event=close` (owed-asks) or `event=message` (inbox).
@@ -242,27 +242,9 @@ pub(super) enum MailState {
     Unreadable,
 }
 
-pub(super) fn mail_state(project: &Project, root: &Path) -> MailState {
-    let log = ProjectLog::open_with_aliases(project.name.clone(), &project.previous_names, root);
-    match activity::read_cursor(&root.join(".multiverse"), &log) {
-        Err(ActivityError::CursorAheadOfLog { cursor, high_water }) => {
-            MailState::CursorAhead { cursor, high_water }
-        }
-        Err(_) => MailState::Unreadable,
-        Ok(cursor) => MailState::Unread(
-            log.inbox_messages()
-                .unwrap_or_default()
-                .iter()
-                .filter(|m| m.seq > cursor)
-                .count() as u32,
-        ),
-    }
-}
-
-/// [`mail_state`] against already-folded inbox bytes and high-water, so the
-/// board does not re-read `routing.log`. The cursor file is still read;
-/// it is not log-derived. A damaged inbox fold is unread 0, matching
-/// `inbox_messages().unwrap_or_default()`.
+/// Read unread mail from the caller's inbox snapshot and high-water mark
+/// without re-reading `routing.log`. The cursor sidecar is still read;
+/// it is not log-derived. Callers supply an empty inbox for a damaged fold.
 pub(super) fn mail_state_from(root: &Path, inbox: &[MessageRecord], high_water: u64) -> MailState {
     match read_cursor_number(&root.join(".multiverse")) {
         Err(_) => MailState::Unreadable,
@@ -343,70 +325,11 @@ pub(super) struct OwedAsk {
     pub(super) when: String,
 }
 
-/// Every owed ask across `view`, oldest first. Replies are collected from
-/// every configured project, not only `view`, since an answer lands in the
-/// asker's log.
-pub(super) fn owed_asks(config: &Config, view: &[Project]) -> Vec<OwedAsk> {
-    let all_projects: Vec<(&Project, PathBuf)> = configured_projects(config);
-    let view_names: HashSet<String> = view.iter().map(|p| p.name.clone()).collect();
-    let canonical = |name: &str| -> String {
-        config
-            .canonical_project_name(name)
-            .unwrap_or(name)
-            .to_string()
-    };
-    let mut replied: HashSet<(String, String, u64)> = HashSet::new();
-    for (project, root) in &all_projects {
-        let log =
-            ProjectLog::open_with_aliases(project.name.clone(), &project.previous_names, root);
-        if let Ok(messages) = log.inbox_messages() {
-            for message in messages {
-                if let Some(re_seq) = message.reply_to {
-                    replied.insert((
-                        canonical(&message.from_project),
-                        project.name.clone(),
-                        re_seq,
-                    ));
-                }
-            }
-        }
-    }
-    let mut owed = Vec::new();
-    for (project, root) in &all_projects {
-        if !view_names.contains(&project.name) {
-            continue;
-        }
-        let log =
-            ProjectLog::open_with_aliases(project.name.clone(), &project.previous_names, root);
-        let Ok(messages) = log.inbox_messages() else {
-            continue;
-        };
-        for message in messages {
-            if !message.ask {
-                continue;
-            }
-            if activity::is_closed(&log, message.seq).unwrap_or(false) {
-                continue;
-            }
-            let from_canonical = canonical(&message.from_project);
-            if replied.contains(&(project.name.clone(), from_canonical.clone(), message.seq)) {
-                continue;
-            }
-            owed.push(OwedAsk {
-                project: project.name.clone(),
-                from_project: from_canonical,
-                seq: message.seq,
-                when: message.when.clone(),
-            });
-        }
-    }
-    owed.sort_by(|a, b| a.when.cmp(&b.when));
-    owed
-}
-
-/// [`owed_asks`] from cached inbox/closes folds. A damaged `closes` fold
-/// is still-owed (`is_closed(..).unwrap_or(false)`). A damaged `inbox`
-/// fold skips that project, matching `if let Ok(messages) = log.inbox_messages()`.
+/// Every owed ask across `view`, oldest first, using the caller's inbox
+/// and closes snapshots without re-reading `routing.log`. Replies are
+/// collected from every supplied project fold, not only `view`, since an
+/// answer lands in the asker's log. A damaged closes fold leaves asks owed;
+/// a damaged inbox fold skips that project's messages.
 pub(super) fn owed_asks_from(
     config: &Config,
     view: &[Project],

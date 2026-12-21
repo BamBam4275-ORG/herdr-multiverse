@@ -157,6 +157,17 @@
 //! `<state>/routing-retry/<project>.json` (atomic
 //! write) until a later pass with a listing appends cleanly and clears it.
 //! See `degraded_notes`. Exit codes are unchanged.
+//!
+//! A malformed `agent list` reply (no `result.agents` array, a record that
+//! is not an object or has no string `pane_id`) is a failed listing too:
+//! [`mv_state::tasks::checked_live_agents`] reads it through mv-herdr's
+//! strict parser and names the reason on stderr. Without a listing the
+//! tick drains nothing (`queue: N waiting; drain skipped ...`) and the
+//! next tick retries. A project whose `routing.log` exists but cannot be
+//! read prints `<project>: degraded: routing history unreadable: <path>:
+//! <reason>; reconcile skipped` in place of its summary line and is
+//! skipped; the drain leaves that project's tickets queued, and the other
+//! projects are swept as usual.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -174,7 +185,8 @@ use mv_engine::runner::{
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::tasks::{
-    close_merged_backlog_links, lane_task_id, AgentPanes, HerdrAgents, LiveAgentStatus, SweepTask,
+    close_merged_backlog_links_from_items, lane_task_id, AgentPanes, HerdrAgents, LiveAgentStatus,
+    SweepTask,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -441,6 +453,25 @@ fn dirty_done_notes(
             ))
         })
         .collect()
+}
+
+/// A project whose routing history cannot be read: the board's own
+/// wording, in place of the summary line a pass would have printed.
+fn unreadable_history_line(project: &str, error: &mv_state::log::HistoryUnreadable) -> String {
+    format!("{project}: degraded: {error}; reconcile skipped")
+}
+
+/// The queue line for a tick that had no trustworthy Herdr listing, so it
+/// drained nothing: `None` when no ticket waits (or the store cannot be
+/// read, which the next drain reports itself), so a quiet queue stays
+/// quiet.
+fn drain_skipped_line(state_dir: &Path) -> Option<String> {
+    let snapshot = mv_state::queue_store::QueueStore::new(state_dir)
+        .snapshot()
+        .ok()?;
+    let waiting = snapshot.waiting.len();
+    (waiting > 0)
+        .then(|| format!("queue: {waiting} waiting; drain skipped (herdr listing unavailable)"))
 }
 
 /// `"1 outcome"` / `"2 outcomes"`.
@@ -2807,6 +2838,14 @@ fn quota_pending(
     }
 }
 
+#[cfg(test)]
+type SweepObserver = Box<dyn FnOnce(&mv_state::tasks::SweepReport, &[String])>;
+
+#[cfg(test)]
+thread_local! {
+    static SWEEP_OBSERVER: std::cell::RefCell<Option<SweepObserver>> = const { std::cell::RefCell::new(None) };
+}
+
 fn run_with(
     args: &ArgMatches,
     agents: &mut impl AgentPanes,
@@ -2905,9 +2944,32 @@ fn run_with(
                 .map(|path| (p.name.clone(), path.to_path_buf(), p.previous_names.clone()))
         })
         .collect();
-    // One pass over every routing.log for unlinked-reply detection, not
-    // one per holder × peer × open ask.
-    let mail_index = mv_state::activity::MailIndex::load_with_aliases(&all_project_roots);
+    // One checked history read per configured project, shared by task and
+    // mail decisions. A failed peer read disables unlinked-reply detection.
+    let histories: HashMap<_, _> = all_project_roots
+        .iter()
+        .map(|(name, root, _)| {
+            (
+                name.clone(),
+                mv_state::log::read_history_for_root(root).map(|(_, snapshot)| snapshot),
+            )
+        })
+        .collect();
+    let mail_index = if histories.values().any(Result::is_err) {
+        None
+    } else {
+        mv_state::activity::MailIndex::from_snapshots(all_project_roots.iter().map(
+            |(name, root, aliases)| {
+                (
+                    name.as_str(),
+                    root.as_path(),
+                    aliases.as_slice(),
+                    histories[name].as_ref().unwrap(),
+                )
+            },
+        ))
+        .ok()
+    };
 
     // Python takes one `process_cwd_snapshot()` before the per-project
     // loop (`cli.py:12657`) and reuses it; tests inject a snapshot so the
@@ -2971,8 +3033,25 @@ fn run_with(
             // to sweep; `doctor` already flags this project separately.
             continue;
         };
-        let (report, tasks) = mv_state::tasks::sweep_project_with_live(
+        // A routing log that exists but cannot be read must never fold as
+        // a project with no history: name it, skip this project's whole
+        // pass (reconcile, reclaim, nudges, backlog close), and go on with
+        // the rest of the fleet. The drain below checks each ticket's
+        // project the same way, so its queued starts wait too.
+        let snapshot = match &histories[&project.name] {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                println!("{}", unreadable_history_line(&project.name, error));
+                continue;
+            }
+        };
+        let tasks = mv_state::tasks::sweep_tasks_from(
             path,
+            &snapshot.records(mv_state::index::Selector::Tasks),
+        );
+        let (report, tasks) = mv_state::tasks::sweep_project_from_tasks(
+            path,
+            tasks,
             dry_run,
             lease_minutes,
             &overrides,
@@ -3155,12 +3234,43 @@ fn run_with(
         // case) reuses `tasks` as Python's in-place `found` would. See
         // `tasks_snapshot_needs_reread`'s own doc comment for the nudge
         // leg's write, folded into this condition too.
-        let tasks_snapshot = if tasks_snapshot_needs_reread(&report, &nudges) {
-            mv_state::tasks::sweep_tasks(path)
-        } else {
-            tasks.clone()
-        };
-        let merged_backlog = close_merged_backlog_links(path, &tasks_snapshot, !dry_run);
+        let (tasks_snapshot, backlog_items) =
+            if !dry_run && tasks_snapshot_needs_reread(&report, &nudges) {
+                match mv_state::log::read_history_for_root(path) {
+                    Ok((_, snapshot)) => (
+                        mv_state::tasks::sweep_tasks_from(
+                            path,
+                            &snapshot.records(mv_state::index::Selector::Tasks),
+                        ),
+                        mv_state::backlog::read_items_from(
+                            &snapshot
+                                .records(mv_state::index::Selector::All)
+                                .iter()
+                                .filter_map(|record| record.parse().ok())
+                                .collect::<Vec<_>>(),
+                            false,
+                        ),
+                    ),
+                    Err(error) => {
+                        println!("{}", unreadable_history_line(&project.name, &error));
+                        continue;
+                    }
+                }
+            } else {
+                (
+                    tasks.clone(),
+                    mv_state::backlog::read_items_from(
+                        &snapshot
+                            .records(mv_state::index::Selector::All)
+                            .iter()
+                            .filter_map(|record| record.parse().ok())
+                            .collect::<Vec<_>>(),
+                        false,
+                    ),
+                )
+            };
+        let merged_backlog =
+            close_merged_backlog_links_from_items(path, &tasks_snapshot, &backlog_items, !dry_run);
         if !merged_backlog.is_empty() {
             let label = if dry_run { "would close" } else { "closed" };
             let named: Vec<String> = merged_backlog
@@ -3184,7 +3294,7 @@ fn run_with(
         // have already answered in words. Best-effort, like every other
         // leg in this loop — an unreadable log anywhere in the fleet
         // skips this one project's line rather than failing the pass.
-        if let Ok(index) = &mail_index {
+        if let Some(index) = &mail_index {
             let unlinked = mv_state::activity::find_unlinked_replies_indexed(&project.name, index);
             let (matched, possible): (Vec<_>, Vec<_>) =
                 unlinked.into_iter().partition(|item| item.references_ask);
@@ -3226,7 +3336,7 @@ fn run_with(
                 notes.push(format!("possibly answered by {}", named.join(", ")));
             }
         }
-        if let Some(behind) = mv_state::activity::mail_cursor_behind(path) {
+        if let Some(behind) = mv_state::activity::mail_cursor_behind_from_snapshot(path, snapshot) {
             notes.push(format!("mail cursor behind by {behind}"));
         }
         for note in lane_process_notes(
@@ -3236,6 +3346,10 @@ fn run_with(
             live.as_deref(),
         ) {
             notes.push(note);
+        }
+        #[cfg(test)]
+        if let Some(observe) = SWEEP_OBSERVER.with(|slot| slot.borrow_mut().take()) {
+            observe(&report, &notes);
         }
         println!("{}", project_summary_line(&project.name, &report, &notes));
         for task in &tasks_snapshot {
@@ -3359,9 +3473,16 @@ fn run_with(
     // An empty queue is a no-op with no output; a halt, read-only mode, or
     // an unreachable Herdr starts nothing and keeps every ticket. A sweep
     // is the fleet's own pass, so its output is unscoped: every ticket's
-    // line, each naming its project.
+    // line, each naming its project. A ticket whose project history is
+    // unreadable stays queued, named. Without a trustworthy listing (a
+    // failed or malformed `agent list`) this tick makes no drain decision
+    // at all; the next tick retries.
     if !dry_run {
-        for line in super::dispatch::drain_queue(&config_path, None) {
+        if live.is_some() {
+            for line in super::dispatch::drain_queue_for_reconcile(&config_path, None) {
+                println!("{line}");
+            }
+        } else if let Some(line) = drain_skipped_line(&state_dir) {
             println!("{line}");
         }
     }
@@ -3519,7 +3640,7 @@ mod tests {
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use mv_herdr::argv::HerdrCommand;
     use mv_herdr::envelope::CommandResult;
-    use mv_state::tasks::LiveAgent;
+    use mv_state::tasks::{close_merged_backlog_links, LiveAgent};
     use serde_json::json;
     use std::time::Duration;
 
@@ -4051,6 +4172,98 @@ mod tests {
 
     fn load_sandbox(config_path: &std::path::Path) -> mv_config::load::Config {
         mv_config::load::load_config(config_path).unwrap()
+    }
+
+    #[test]
+    fn sweep_uses_checked_task_and_mail_snapshots_after_a_log_swap() {
+        struct SwapAgents {
+            log: PathBuf,
+            replacement: &'static str,
+            swapped: bool,
+        }
+        impl AgentPanes for SwapAgents {
+            fn list(&mut self) -> Vec<LiveAgent> {
+                if !self.swapped {
+                    self.swapped = true;
+                    std::fs::remove_file(&self.log).unwrap();
+                    if self.replacement == "symlink" {
+                        let other = self.log.with_extension("other");
+                        std::fs::write(&other, "").unwrap();
+                        std::os::unix::fs::symlink(other, &self.log).unwrap();
+                    } else {
+                        assert!(std::process::Command::new("mkfifo")
+                            .arg(&self.log)
+                            .status()
+                            .unwrap()
+                            .success());
+                    }
+                }
+                Vec::new()
+            }
+            fn close(&mut self, _: &str) -> bool {
+                panic!("no live pane to close")
+            }
+        }
+        for replacement in ["symlink", "fifo"] {
+            let _state = StateDirEnvGuard::new();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            let task = "20261221-scout-aaaaaa";
+            let task_dir = root.join(".multiverse/tasks").join(task);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(task_dir.join("status"), "done").unwrap();
+            std::fs::write(task_dir.join("result.md"), "settled").unwrap();
+            let log = root.join(".multiverse/routing.log");
+            std::fs::write(
+                &log,
+                format!("2026-12-21T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\n"),
+            )
+            .unwrap();
+            let activity = mv_state::activity::ProjectLog::open("sandbox", &root);
+            mv_state::activity::send_message(
+                &activity,
+                "ask",
+                "peer",
+                "sandbox",
+                "question",
+                true,
+                None,
+                true,
+                &str::to_string,
+            )
+            .unwrap();
+            mv_state::activity::write_marker(&root.join(".multiverse"), 1).unwrap();
+            let config = write_sandbox_config(&dir.path().join("config"), &root);
+            let mut agents = SwapAgents {
+                log,
+                replacement,
+                swapped: false,
+            };
+            let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let saw = observed.clone();
+            SWEEP_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |report, notes| {
+                    assert_eq!(report.in_progress_before, 1);
+                    assert_eq!(report.recorded, 1);
+                    assert!(
+                        notes.iter().any(|note| note == "mail cursor behind by 1"),
+                        "{notes:?}"
+                    );
+                    saw.set(true);
+                }))
+            });
+            run_with(
+                &matches(&["sweep", "--dry-run", "--config", config.to_str().unwrap()]),
+                &mut agents,
+                &mut NullHerdr,
+            )
+            .unwrap();
+            assert!(agents.swapped);
+            assert!(
+                observed.get(),
+                "project was swept from its original history"
+            );
+        }
     }
 
     #[test]

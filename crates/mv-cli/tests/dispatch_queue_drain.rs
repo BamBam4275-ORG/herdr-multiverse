@@ -1854,3 +1854,96 @@ fn drain_warns_to_cancel_a_corrupt_ticket() {
     assert!(path.exists(), "drain must not remove the corrupt ticket");
     assert!(started_pane(&sandbox.project, task).is_none());
 }
+
+/// A failed worktree preparation replaces the log after admission. The
+/// queue's failure cleanup must leave the half-created lane and ticket
+/// intact, and must not wait for a FIFO writer.
+#[test]
+fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    for replacement in ["symlink", "fifo"] {
+        let sandbox = Sandbox::new();
+        configure(&sandbox, 1, "", "");
+        ignore_task_state(&sandbox);
+        fill_fleet(&sandbox, 1);
+        let task = queued_task(&dispatch(
+            &sandbox,
+            &[
+                "Build the local project",
+                "--role",
+                "builder",
+                "--scope",
+                "README.md",
+                "--yes",
+            ],
+        ));
+        free_fleet(&sandbox);
+        let other = sandbox.root.join("unrelated.log");
+        fs::write(&other, "unrelated history\n").unwrap();
+        let log = sandbox.project.join(".multiverse/routing.log");
+        let replace = if replacement == "symlink" {
+            format!("ln -s '{}' '{}'", other.display(), log.display())
+        } else {
+            format!("mkfifo '{}'", log.display())
+        };
+        let hook = sandbox.project.join(".git/hooks/post-checkout");
+        fs::write(&hook, format!(
+            "#!/bin/sh\ncase \"$PWD\" in\n */.multiverse/worktrees/*)\n {replace} || exit 2\n exit 1\n ;;\nesac\nexit 0\n"
+        )).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = KillOnDrop::new(
+            sandbox
+                .command(env!("CARGO_BIN_EXE_multiverse"))
+                .args(["sweep"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !child.has_exited() {
+            assert!(
+                Instant::now() < deadline,
+                "{replacement}: cleanup blocked on replaced history"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_code(&output, 0);
+        assert_eq!(
+            waiting(&sandbox).as_slice(),
+            std::slice::from_ref(&task),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(
+            sandbox
+                .project
+                .join(".multiverse/worktrees")
+                .join(&task)
+                .exists(),
+            "{replacement}: {}",
+            stderr(&output)
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), "unrelated history\n");
+        assert!(
+            stdout(&output).contains("routing log could not be read to prove the task unrecorded"),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let agents: Value =
+            serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
+        assert!(!agents["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("buil"))));
+    }
+}

@@ -1080,11 +1080,9 @@ impl ProjectLog {
         let log_path = self
             .resolved_mail_dir()?
             .join(crate::log::ROUTING_LOG_FILENAME);
-        match fs::read_to_string(&log_path) {
-            Ok(text) => Ok(text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e),
-        }
+        let snapshot = crate::log::read_history(&log_path).map_err(io::Error::other)?;
+        String::from_utf8(snapshot.bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     /// Every line that decodes as a valid `v=1` envelope, in file order.
@@ -2219,17 +2217,28 @@ pub fn replay_upgrade_activity(
 /// swallowed as `None` rather than raised a second time — the same
 /// diagnostic posture as Python's `ActivityReadError` handling here.
 pub fn mail_cursor_behind(project_root: &Path) -> Option<u64> {
+    let (_, snapshot) = crate::log::read_history_for_root(project_root).ok()?;
+    mail_cursor_behind_from_snapshot(project_root, &snapshot)
+}
+
+/// [`mail_cursor_behind`] using the caller's checked history snapshot.
+/// Only the cursor and last-seen sidecars are read from disk.
+pub fn mail_cursor_behind_from_snapshot(
+    project_root: &Path,
+    snapshot: &crate::index::LogSnapshot,
+) -> Option<u64> {
     let state_dir = project_root.join(".multiverse");
     let (marker_seq, _) = read_marker(&state_dir)?;
-    let log = ProjectLog::open("", project_root);
-    let cursor = match read_cursor(&state_dir, &log) {
-        Ok(cursor) => cursor,
+    let text = std::str::from_utf8(&snapshot.bytes).ok()?;
+    let cursor = match fs::read_to_string(state_dir.join("activity.cursor")) {
+        Ok(text) => text.trim().parse::<u64>().ok()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
         Err(_) => return None,
     };
-    let envelopes = match log.envelopes() {
-        Ok(envelopes) => envelopes,
-        Err(_) => return None,
-    };
+    if cursor > ProjectLog::high_water_seq_from_text(text) {
+        return None;
+    }
+    let envelopes = envelopes_from_text(text);
     let seen_message_seq = envelopes
         .iter()
         .filter_map(|env| match classify_message(env) {
@@ -2405,16 +2414,44 @@ impl MailIndex {
     pub fn load_with_aliases(
         all_projects: &[(String, PathBuf, Vec<String>)],
     ) -> Result<Self, ActivityError> {
+        let snapshots = all_projects
+            .iter()
+            .map(|(name, root, previous)| {
+                let (_, snapshot) =
+                    crate::log::read_history_for_root(root).map_err(io::Error::other)?;
+                Ok((name, root, previous.as_slice(), snapshot))
+            })
+            .collect::<Result<Vec<_>, ActivityError>>()?;
+        Self::from_snapshots(snapshots.iter().map(|(name, root, previous, snapshot)| {
+            (name.as_str(), root.as_path(), *previous, snapshot)
+        }))
+    }
+
+    /// Fold each project's already-checked history, including its historical
+    /// aliases, without reopening any routing log. A damaged message fails
+    /// the index; damaged close records are skipped as in [`Self::load`].
+    pub fn from_snapshots<'a>(
+        projects: impl IntoIterator<
+            Item = (
+                &'a str,
+                &'a Path,
+                &'a [String],
+                &'a crate::index::LogSnapshot,
+            ),
+        >,
+    ) -> Result<Self, ActivityError> {
         let mut inboxes = HashMap::new();
         let mut closed = HashMap::new();
         let mut aliases = HashMap::new();
-        for (name, root, prev_names) in all_projects {
-            let log = ProjectLog::open_with_aliases(name.clone(), prev_names, root);
-            let (inbox, closes) = log.inbox_and_closes()?;
-            inboxes.insert(name.clone(), inbox);
-            closed.insert(name.clone(), closes);
+        for (name, root, prev_names, snapshot) in projects {
+            let log = ProjectLog::open_with_aliases(name, prev_names, root);
+            let text = std::str::from_utf8(&snapshot.bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (inbox, closes) = log.inbox_and_closes_from_text(text)?;
+            inboxes.insert(name.to_string(), inbox);
+            closed.insert(name.to_string(), closes);
             for prev in prev_names {
-                aliases.insert(prev.clone(), name.clone());
+                aliases.insert(prev.clone(), name.to_string());
             }
         }
         Ok(Self {
@@ -2474,7 +2511,7 @@ pub fn find_unlinked_replies_indexed(holder_name: &str, index: &MailIndex) -> Ve
             if let Some(re_seq) = message.reply_to {
                 replied.insert((
                     index.canonical(&message.from_project).to_string(),
-                    name.clone(),
+                    name.to_string(),
                     re_seq,
                 ));
             }
@@ -4398,6 +4435,69 @@ mod tests {
     }
 
     // -- `mail_cursor_behind` (card `20261021-fixer-23c807` cause (e)) ----
+
+    #[test]
+    fn snapshot_mail_readers_keep_aliases_and_close_rechecks_refuse_replacements() {
+        use std::io::{Read, Write};
+        for replacement in ["symlink", "fifo"] {
+            let dir = tempdir().unwrap();
+            let log = log_in(dir.path(), "old");
+            send_message(
+                &log, "ask", "peer", "old", "question", true, None, true, &no_redact,
+            )
+            .unwrap();
+            let aliases = vec!["old".to_string()];
+            let projects = vec![("new".to_string(), dir.path().to_path_buf(), aliases.clone())];
+            let loaded = MailIndex::load_with_aliases(&projects).unwrap();
+            let (_, snapshot) = crate::log::read_history_for_root(dir.path()).unwrap();
+            write_marker(&dir.path().join(".multiverse"), 1).unwrap();
+            assert_eq!(mail_cursor_behind(dir.path()), Some(1));
+            fs::remove_file(log.log_path()).unwrap();
+            let mut fifo = if replacement == "fifo" {
+                assert!(std::process::Command::new("mkfifo")
+                    .arg(log.log_path())
+                    .status()
+                    .unwrap()
+                    .success());
+                let fd = rustix::fs::open(
+                    log.log_path(),
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                )
+                .unwrap();
+                let mut file = File::from(fd);
+                file.write_all(b"unconsumed\n").unwrap();
+                Some(file)
+            } else {
+                let other = dir.path().join("other.log");
+                fs::write(&other, &snapshot.bytes).unwrap();
+                std::os::unix::fs::symlink(other, log.log_path()).unwrap();
+                None
+            };
+            let index =
+                MailIndex::from_snapshots([("new", dir.path(), aliases.as_slice(), &snapshot)])
+                    .unwrap();
+            assert_eq!(index.inboxes, loaded.inboxes);
+            assert_eq!(index.closed, loaded.closed);
+            assert_eq!(index.canonical("old"), "new");
+            assert_eq!(
+                mail_cursor_behind_from_snapshot(dir.path(), &snapshot),
+                Some(1)
+            );
+            let renamed = ProjectLog::open_with_aliases("new", &aliases, dir.path());
+            assert!(close_ask(&renamed, 1, "declined", &no_redact).is_err());
+            if let Some(file) = fifo.as_mut() {
+                let mut bytes = [0; 64];
+                let read = file.read(&mut bytes).unwrap();
+                assert_eq!(&bytes[..read], b"unconsumed\n");
+            } else {
+                assert_eq!(
+                    fs::read(dir.path().join("other.log")).unwrap(),
+                    snapshot.bytes
+                );
+            }
+        }
+    }
 
     #[test]
     fn mail_cursor_behind_is_none_before_anything_has_ever_looked() {

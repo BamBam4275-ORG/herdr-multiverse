@@ -863,32 +863,52 @@ pub struct HistoryUnreadable {
     pub reason: String,
 }
 
-/// Whether `path` can be read as routing history, without reading it:
-/// `Ok(true)` for a regular file that opens, `Ok(false)` for a missing log
-/// (a project with no history yet). A symlink at `path` is refused without
-/// being followed, as is a directory or any other non-regular file, and a
-/// failed open (mode 000, ...) is refused too.
-pub fn probe_history(path: &Path) -> Result<bool, HistoryUnreadable> {
+/// Open `path` once as routing history: `Ok(None)` for a missing log,
+/// else the vetted descriptor every later read goes through. The open
+/// refuses a symlink at `path` without following it (`O_NOFOLLOW`), and
+/// `O_NONBLOCK` keeps a FIFO from stalling it; `fstat` on the opened
+/// descriptor then refuses a directory or any other non-regular file. A
+/// failed open (mode 000, ...) is refused too. Checking the descriptor
+/// rather than the path leaves no window for a swap between the check and
+/// the read.
+fn open_history(path: &Path) -> Result<Option<File>, HistoryUnreadable> {
     let unreadable = |reason: String| HistoryUnreadable {
         path: path.to_path_buf(),
         reason,
     };
-    let file_type = match fs::symlink_metadata(path) {
-        Ok(meta) => meta.file_type(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(unreadable(error.to_string())),
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => {
+            return Err(unreadable("is a symlink; refusing to follow it".into()));
+        }
+        Err(errno) => return Err(unreadable(io::Error::from(errno).to_string())),
     };
-    if file_type.is_symlink() {
-        return Err(unreadable("is a symlink; refusing to follow it".into()));
-    }
+    let file = File::from(fd);
+    let file_type = file
+        .metadata()
+        .map_err(|error| unreadable(error.to_string()))?
+        .file_type();
     if file_type.is_dir() {
         return Err(unreadable("is a directory".into()));
     }
     if !file_type.is_file() {
         return Err(unreadable("is not a regular file".into()));
     }
-    File::open(path).map_err(|error| unreadable(error.to_string()))?;
-    Ok(true)
+    Ok(Some(file))
+}
+
+/// Whether `path` can be read as routing history, without reading it:
+/// `Ok(true)` for a regular file that opens, `Ok(false)` for a missing log
+/// (a project with no history yet). A symlink at `path` is refused without
+/// being followed, as is a directory or any other non-regular file, and a
+/// failed open (mode 000, ...) is refused too.
+pub fn probe_history(path: &Path) -> Result<bool, HistoryUnreadable> {
+    Ok(open_history(path)?.is_some())
 }
 
 /// [`probe_history`] for `project_root`'s own routing log.
@@ -907,16 +927,30 @@ fn history_path_for_root(project_root: &Path) -> Result<PathBuf, HistoryUnreadab
 /// unreadable log apart from an empty one: [`probe_history`]'s refusals,
 /// else the bytes. A missing log is an empty snapshot.
 pub fn read_history(path: &Path) -> Result<index::LogSnapshot, HistoryUnreadable> {
-    if !probe_history(path)? {
+    let Some(mut file) = open_history(path)? else {
         return Ok(index::LogSnapshot {
             key: None,
             bytes: Vec::new(),
         });
+    };
+    #[cfg(test)]
+    if let Some(hook) = AFTER_HISTORY_OPEN.with(|slot| slot.borrow_mut().take()) {
+        hook(path);
     }
-    index::LogSnapshot::read(path).map_err(|error| HistoryUnreadable {
+    index::LogSnapshot::read_open(&mut file, path).map_err(|error| HistoryUnreadable {
         path: path.to_path_buf(),
         reason: error.to_string(),
     })
+}
+
+#[cfg(test)]
+type HistoryOpenHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in [`read_history`] after the descriptor is vetted and
+    /// before it is read, so a test can swap the path in that window.
+    static AFTER_HISTORY_OPEN: RefCell<Option<HistoryOpenHook>> = const { RefCell::new(None) };
 }
 
 /// [`read_history`] for `project_root`'s own routing log, resolving the
@@ -963,18 +997,24 @@ pub fn check_history(project_root: &Path) -> Result<Vec<String>, HistoryUnreadab
 }
 
 /// Read the newest `event=dispatch` record for `task_id` from
-/// `project_root`'s `routing.log` without creating an index or
-/// writing anything to disk. Returns `None` when the log is absent,
-/// unreadable, or contains no dispatch record for `task_id`.
-pub fn latest_dispatch_record(project_root: &Path, task_id: &str) -> Option<LogRecord> {
-    let path = routing_log_path_for_root(project_root).ok()?;
-    let log = fs::read_to_string(path).ok()?;
-    log.lines()
-        .filter_map(|line| parse(line).ok())
+/// `project_root`'s `routing.log` through [`read_history_for_root`],
+/// without creating an index or writing anything to disk. `Ok(None)` when
+/// the log is absent or has no dispatch record for `task_id` (a damaged
+/// line is skipped like every fold skips it); [`HistoryUnreadable`] when
+/// the log exists but cannot be read, never "not found".
+pub fn latest_dispatch_record(
+    project_root: &Path,
+    task_id: &str,
+) -> Result<Option<LogRecord>, HistoryUnreadable> {
+    let (_, snapshot) = read_history_for_root(project_root)?;
+    Ok(snapshot
+        .records(Selector::Tasks)
+        .iter()
+        .filter_map(|record| record.parse().ok())
         .rfind(|record| {
             record.event() == "dispatch"
                 && record.fields.get("task").is_some_and(|id| id == task_id)
-        })
+        }))
 }
 
 // Lifetime adapter: retain the shared guard until the last project guard drops,
@@ -1986,7 +2026,10 @@ pub(crate) mod tests {
     #[test]
     fn latest_dispatch_record_returns_newest_dispatch_without_creating_index() {
         let project = TempProject::new();
-        assert!(latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").is_none());
+        assert_eq!(
+            latest_dispatch_record(&project.0, "20261204-builder-aaaaaa"),
+            Ok(None)
+        );
 
         let state_dir = project.0.join(".multiverse");
         fs::create_dir_all(&state_dir).unwrap();
@@ -1999,22 +2042,54 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let orig = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").unwrap();
+        let orig = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa")
+            .unwrap()
+            .unwrap();
         assert_eq!(orig.fields.get("account").map(String::as_str), Some("new"));
         assert_eq!(
             orig.fields.get("branch").map(String::as_str),
             Some("multiverse/20261204-builder-aaaaaa")
         );
 
-        let fix = latest_dispatch_record(&project.0, "20261204-builder-bbbbbb").unwrap();
+        let fix = latest_dispatch_record(&project.0, "20261204-builder-bbbbbb")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             fix.fields.get("branch").map(String::as_str),
             Some("multiverse/20261204-builder-aaaaaa")
         );
 
-        assert!(latest_dispatch_record(&project.0, "20261204-builder-cccccc").is_none());
+        assert_eq!(
+            latest_dispatch_record(&project.0, "20261204-builder-cccccc"),
+            Ok(None)
+        );
         // Read-only lookup must not create routing.idx or any lock file.
         assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 1);
+    }
+
+    /// Revert check: fold an unreadable log back to `None` (the old
+    /// `fs::read_to_string(..).ok()?`) and the lookup reads "never
+    /// dispatched" for a log that holds the record behind a refusal.
+    #[test]
+    fn latest_dispatch_record_refuses_unreadable_history_instead_of_not_found() {
+        let project = TempProject::in_target();
+        let state_dir = project.0.join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        let target = state_dir.join("elsewhere.log");
+        fs::write(
+            &target,
+            "2026-12-04T00:00:00Z\tevent=dispatch\ttask=20261204-builder-aaaaaa\taccount=a\n",
+        )
+        .unwrap();
+        let log = state_dir.join("routing.log");
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        let error = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").unwrap_err();
+        assert_eq!(error.path, log);
+        assert!(error.reason.contains("is a symlink"), "{error}");
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+        let error = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").unwrap_err();
+        assert!(error.reason.contains("is a directory"), "{error}");
     }
 
     #[test]
@@ -2991,6 +3066,57 @@ pub(crate) mod tests {
             );
         }
         let _ = fs::set_permissions(log.path(), fs::Permissions::from_mode(0o600));
+    }
+
+    /// The probe and the read are one open: a symlink swapped in after
+    /// the descriptor is vetted is never followed, and the bytes come from
+    /// the file that was checked. Revert check: probe the path, then
+    /// reopen it by name to read (the old `probe_history` followed by
+    /// `LogSnapshot::read(path)`), and the swapped-in target's record is
+    /// what this read returns.
+    #[test]
+    fn read_history_reads_the_vetted_descriptor_not_a_swapped_in_symlink() {
+        let project = TempProject::in_target();
+        let log = project.log();
+        let dir = log.path().parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let original = format!("{}\n", result_line("t1"));
+        fs::write(log.path(), &original).unwrap();
+        let target = dir.join("elsewhere.log");
+        fs::write(&target, format!("{}\n", result_line("t2"))).unwrap();
+        let swap_target = target.clone();
+        AFTER_HISTORY_OPEN.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |path: &Path| {
+                let staged = path.with_extension("swap");
+                std::os::unix::fs::symlink(&swap_target, &staged).unwrap();
+                fs::rename(&staged, path).unwrap();
+            }));
+        });
+        let snapshot = read_history(log.path()).unwrap();
+        assert_eq!(snapshot.bytes, original.as_bytes());
+        assert!(fs::symlink_metadata(log.path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // The swapped-in symlink is refused by the next read, unfollowed.
+        let error = read_history(log.path()).unwrap_err();
+        assert!(error.reason.contains("is a symlink"), "{error}");
+    }
+
+    /// A FIFO at `routing.log` is refused as non-regular without the open
+    /// blocking on a writer that never comes.
+    #[test]
+    fn read_history_refuses_a_fifo_without_blocking() {
+        let project = TempProject::in_target();
+        let log = project.log();
+        fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(log.path())
+            .status()
+            .unwrap()
+            .success());
+        let error = read_history(log.path()).unwrap_err();
+        assert!(error.reason.contains("not a regular file"), "{error}");
     }
 
     #[test]
