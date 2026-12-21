@@ -1831,7 +1831,7 @@ mod tests {
         let runtime = sandbox.0.join("runtime");
         fs::create_dir(&config).unwrap();
         fs::create_dir(&runtime).unwrap();
-        fs::write(
+        crate::usage::test_scripts::write_script(
             &script,
             format!(
                 "#!/bin/sh\nexport HERDR_BIN_PATH={}\nexport MV_FAKE_HERDR_STATE={}\nexport HOME={}\nexport HERDR_PLUGIN_CONFIG_DIR={}\nexport HERDR_PLUGIN_STATE_DIR={}\nexec {} \"$@\"\n",
@@ -1842,9 +1842,8 @@ mod tests {
                 quote(&runtime.to_string_lossy()),
                 quote(&fake_binary().to_string_lossy()),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let task_id = format!("20261102-council-{name}");
         let cwd = sandbox.0.join("writer's lane");
         let launch = runner::PreparedLaunch {

@@ -6039,10 +6039,9 @@ mod tests {
         fs::create_dir(&runtime).unwrap();
         // The wrapper exports isolated state/HOME for the real fake executable.
         // Process-global environment is never changed by parallel unit tests.
-        fs::write(&script, format!("#!/bin/sh\nexport HERDR_BIN_PATH={}\nexport MV_FAKE_HERDR_STATE={}\nexport HOME={}\nexport HERDR_PLUGIN_CONFIG_DIR={}\nexport HERDR_PLUGIN_STATE_DIR={}\nexec {} \"$@\"\n",
+        crate::usage::test_scripts::write_script(&script, format!("#!/bin/sh\nexport HERDR_BIN_PATH={}\nexport MV_FAKE_HERDR_STATE={}\nexport HOME={}\nexport HERDR_PLUGIN_CONFIG_DIR={}\nexport HERDR_PLUGIN_STATE_DIR={}\nexec {} \"$@\"\n",
             quote(&fake_binary().to_string_lossy()), quote(&state.to_string_lossy()), quote(&sandbox.0.to_string_lossy()),
-            quote(&config.to_string_lossy()), quote(&runtime.to_string_lossy()), quote(&fake_binary().to_string_lossy()))).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            quote(&config.to_string_lossy()), quote(&runtime.to_string_lossy()), quote(&fake_binary().to_string_lossy())), 0o700);
         let cwd = sandbox.0.join("writer's lane");
         let launch = PreparedLaunch {
             project_root: sandbox.0.clone(),
@@ -7633,16 +7632,15 @@ mod tests {
         for name in ["launchctl", "systemctl"] {
             let log = dir.join(format!("{name}.log"));
             let fake = dir.join(format!("fake-{name}"));
-            fs::write(
+            crate::usage::test_scripts::write_script(
                 &fake,
                 format!(
                     "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done >> {log}\n\
                      printf '\\n' >> {log}\n",
                     log = quote(&log.to_string_lossy())
                 ),
-            )
-            .unwrap();
-            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
             paths.push((fake, log));
         }
         let (systemctl, systemctl_log) = paths.pop().unwrap();
@@ -7660,12 +7658,16 @@ mod tests {
     /// Runs one generated wrapper by its own shebang with `PATH` holding
     /// only the guard directory, so nothing can reach a real binary.
     fn run_guard(guard: &Path, name: &str, args: &[&str]) -> std::process::Output {
-        std::process::Command::new(guard.join(name))
-            .args(args)
-            .env_clear()
-            .env("PATH", guard)
-            .output()
-            .unwrap()
+        // These wrappers come from the production generator; retry their
+        // direct exec without changing the bytes under test.
+        crate::usage::test_scripts::retry_etxtbsy(|| {
+            std::process::Command::new(guard.join(name))
+                .args(args)
+                .env_clear()
+                .env("PATH", guard)
+                .output()
+        })
+        .unwrap()
     }
 
     /// The brief's own state-changing list, for both tools: every entry

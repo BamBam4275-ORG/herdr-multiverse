@@ -552,10 +552,7 @@ mod tests {
             std::process::id(),
             unique_suffix()
         ));
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
+        crate::usage::test_scripts::write_script(&path, format!("#!/bin/sh\n{body}\n"), 0o755);
         path
     }
 
@@ -689,7 +686,7 @@ mod tests {
     ) -> std::path::PathBuf {
         let counter = dir.join("count");
         let script = dir.join("herdr");
-        std::fs::write(
+        crate::usage::test_scripts::write_script(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -704,11 +701,8 @@ mod tests {
                  fi\n",
                 counter = counter.display(),
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+            0o755,
+        );
         script
     }
 

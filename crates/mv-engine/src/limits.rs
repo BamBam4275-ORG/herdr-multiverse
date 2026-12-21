@@ -2228,7 +2228,7 @@ mod tests {
     #[cfg(unix)]
     mod codex_probe_tests {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
+        use crate::usage::test_scripts::write_script;
 
         fn chatgpt_account_config(config_dir: &Path, extra: &str) -> mv_config::load::Config {
             let content = format!(
@@ -2250,12 +2250,11 @@ mod tests {
         fn write_fake_codex(dir: &Path) -> std::path::PathBuf {
             std::fs::create_dir_all(dir).unwrap();
             let script = dir.join("fake-codex.sh");
-            std::fs::write(
+            write_script(
                 &script,
                 "#!/bin/sh\necho called >> \"$CODEX_HOME/probe-calls\"\nexit 0\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
             script
         }
 
