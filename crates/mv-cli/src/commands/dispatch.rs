@@ -8939,16 +8939,19 @@ mod tests {
     #[test]
     fn capacity_readers_refuse_unreadable_project_history() {
         let root = tempfile::tempdir().unwrap();
+        // The capacity reader canonicalizes project roots; on macOS the
+        // tempdir sits under the /var -> /private/var symlink.
+        let root_path = root.path().canonicalize().unwrap();
         let config = load::load_config_str(
             &format!(
                 "[projects.demo]\npath = {:?}\n",
-                root.path().to_string_lossy()
+                root_path.to_string_lossy()
             ),
-            &root.path().join("config.toml"),
+            &root_path.join("config.toml"),
         )
         .unwrap();
         assert_eq!(live_project_open(root.path(), &config, None).unwrap(), 0);
-        let log = root.path().join(".multiverse/routing.log");
+        let log = root_path.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let error = fleet_capacity_snapshot(&config, "demo", None).unwrap_err();
         assert_eq!(error.path, log);
