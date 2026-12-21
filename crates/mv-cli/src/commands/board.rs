@@ -248,11 +248,40 @@ fn render_view(view: &BoardView, options: &RenderOptions, by_project: bool) -> V
         BoardView::Project(snapshot) => render::render(snapshot, options),
         BoardView::Fleet(snapshot) if by_project => render::render_by_project(snapshot, options),
         BoardView::Fleet(snapshot) => render::render_merged(snapshot, options),
-        BoardView::Message(lines) => lines
-            .iter()
-            .map(|line| mv_board::layout::sanitize_field(line))
-            .collect(),
+        BoardView::Message(lines) => too_small(options).unwrap_or_else(|| {
+            lines
+                .iter()
+                .map(|line| {
+                    mv_board::layout::truncate(
+                        &mv_board::layout::sanitize_field(line),
+                        options.width,
+                    )
+                })
+                .collect()
+        }),
     }
+}
+
+/// `Some` exactly when `options` leave no room for a board: one
+/// [`render::TOO_SMALL`] line clipped to the width — the same rule
+/// `mv_board::render`'s renderers apply, so a [`BoardView::Message`] and a
+/// scope header follow it too instead of overflowing a narrow terminal.
+fn too_small(options: &RenderOptions) -> Option<Vec<String>> {
+    let short = options
+        .height
+        .is_some_and(|rows| rows < render::MIN_BOARD_HEIGHT);
+    (options.width < render::MIN_BOARD_WIDTH || short)
+        .then(|| vec![mv_board::layout::truncate(render::TOO_SMALL, options.width)])
+}
+
+/// A scope header's lines, sanitized and each clipped to `width`. A
+/// multi-line header (a banner above the scope line) splits so every
+/// line is clipped on its own.
+fn header_lines(header: &str, width: usize) -> Vec<String> {
+    mv_board::layout::sanitize_multiline(header)
+        .split('\n')
+        .map(|line| mv_board::layout::truncate(line, width))
+        .collect()
 }
 
 /// Entry point for `multiverse board`, wired to the real
@@ -464,10 +493,12 @@ fn run_with_io(
         };
         let (header, view) = source.snapshot(&scope)?;
         let fingerprint = source.fingerprint(&view);
+        // Below the board minimum the frame is the renderers' single
+        // `TOO_SMALL` line, with no header above it.
         let mut lines: Vec<String> = header
-            .into_iter()
-            .map(|h| mv_board::layout::sanitize_multiline(&h))
-            .collect();
+            .filter(|_| too_small(&options).is_none())
+            .map(|h| header_lines(&h, options.width))
+            .unwrap_or_default();
         lines.extend(render_view(&view, &options, args.get_flag("by-project")));
         if want_ascii(args) {
             for line in &mut lines {
@@ -825,6 +856,124 @@ mod tests {
             &LiveWatch::default()
         )
         .is_ok());
+    }
+
+    /// A source that prepends a scope header, as `board_data::LiveSource`
+    /// does for `--all`/`--here`/named scopes.
+    #[derive(Clone, Copy)]
+    struct Headed(&'static str, fn() -> BoardView);
+    impl BoardDataSource for Headed {
+        fn snapshot(&self, _scope: &BoardScope) -> Result<(Option<String>, BoardView), Failure> {
+            Ok((Some(self.0.to_owned()), (self.1)()))
+        }
+    }
+
+    fn one_shot_lines(source: Headed, width: usize) -> Vec<String> {
+        let mut output = Vec::new();
+        run_with_io(
+            &matches(&["board", "--color", "never"]),
+            source,
+            &LiveWatch::default(),
+            false,
+            false,
+            move || width,
+            || 24,
+            &mut output,
+        )
+        .unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const NARROW_WIDTHS: [usize; 5] = [0, 1, 9, 10, 500];
+
+    /// `s` clipped to `width` as the board prints it: ASCII glyphs when the
+    /// test environment's `NO_COLOR`/`TERM=dumb` request them.
+    fn shown(s: &str, width: usize) -> String {
+        let clipped = mv_board::layout::truncate(s, width);
+        if mv_board::layout::ascii_requested() {
+            mv_board::layout::to_ascii_plain(&clipped)
+        } else {
+            clipped
+        }
+    }
+
+    #[test]
+    fn header_and_message_lines_clip_to_the_terminal_width() {
+        use mv_board::layout::cell_width;
+        const HEADER: &str = "fleet: all 3 projects";
+        const LONG: &str = "no active projects — start one with multiverse dispatch";
+        let source = Headed(HEADER, || {
+            BoardView::Message(vec!["no active projects".into(), LONG.into()])
+        });
+        for width in NARROW_WIDTHS {
+            let lines = one_shot_lines(source, width);
+            for line in &lines {
+                assert!(cell_width(line) <= width, "width {width}: {line:?}");
+            }
+            if width < render::MIN_BOARD_WIDTH {
+                assert_eq!(
+                    lines,
+                    vec![shown(render::TOO_SMALL, width)],
+                    "width {width}"
+                );
+            } else {
+                assert_eq!(
+                    lines,
+                    vec![
+                        shown(HEADER, width),
+                        shown("no active projects", width),
+                        shown(LONG, width),
+                    ],
+                    "width {width}"
+                );
+            }
+        }
+        assert_eq!(one_shot_lines(source, 10)[0], shown("fleet: al…", 10));
+        assert_eq!(
+            one_shot_lines(source, 500),
+            [HEADER, "no active projects", LONG].map(|line| shown(line, 500))
+        );
+    }
+
+    #[test]
+    fn a_multi_line_header_clips_each_line_above_a_project_board() {
+        use mv_board::layout::cell_width;
+        const BANNER: &str = "warning: config reloaded from a much longer path";
+        const SCOPE: &str = "here: demo";
+        let source = Headed(
+            "warning: config reloaded from a much longer path\nhere: demo",
+            || {
+                BoardView::Project(ProjectRenderSnapshot {
+                    project: empty_project(),
+                    fleet_health: FleetHealth::default(),
+                })
+            },
+        );
+        for width in NARROW_WIDTHS {
+            let lines = one_shot_lines(source, width);
+            for line in &lines {
+                assert!(cell_width(line) <= width, "width {width}: {line:?}");
+            }
+            if width < render::MIN_BOARD_WIDTH {
+                assert_eq!(
+                    lines,
+                    vec![shown(render::TOO_SMALL, width)],
+                    "width {width}"
+                );
+            } else {
+                assert_eq!(
+                    lines[..2],
+                    [shown(BANNER, width), shown(SCOPE, width)],
+                    "width {width}"
+                );
+                assert!(lines.len() > 2, "width {width}: board missing");
+            }
+        }
+        assert_eq!(one_shot_lines(source, 500)[..2], [BANNER, SCOPE]);
     }
 
     #[test]

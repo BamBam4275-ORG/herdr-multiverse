@@ -228,14 +228,28 @@ fn a_failed_append_leaves_a_retry_marker_the_next_clean_sweep_clears() {
     assert!(degraded["retry_since"].is_string(), "{doc}");
     assert!(project_json(&doc, "recipient").get("degraded").is_none());
 
+    // A wide COLUMNS so the assertion checks the banner's content, not the
+    // 80-column off-tty fallback that clips it (card 20261221-b-26235b).
+    let banner = format!("sandbox: routing retry pending since {since} (1 outcome not recorded)");
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("COLUMNS", "200")
+        .args(["board", "--no-reconcile"])
+        .output()
+        .expect("run built multiverse binary");
+    assert_code(&output, 0);
+    let board = stdout(&output);
+    assert!(board.lines().any(|line| line == banner), "{board}");
+
+    // The trade-off: at the fallback width the same banner is clipped to
+    // exactly 80 display columns.
     let output = sandbox.cli(&["board", "--no-reconcile"]);
     assert_code(&output, 0);
     let board = stdout(&output);
-    assert!(
-        board.lines().any(|line| line
-            == format!("sandbox: routing retry pending since {since} (1 outcome not recorded)")),
-        "{board}"
-    );
+    let clipped = mv_board::layout::truncate(&banner, 80);
+    assert!(banner.len() > 80 && clipped != banner, "{banner}");
+    assert_eq!(mv_board::layout::cell_width(&clipped), 80);
+    assert!(board.lines().any(|line| line == clipped), "{board}");
 
     // A dry run names the pending retry and leaves the marker alone.
     let output = sandbox.cli(&["sweep", "--dry-run"]);
