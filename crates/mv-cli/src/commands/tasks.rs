@@ -548,7 +548,8 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
         )));
     }
     let root = resolve_single_project(args, "--supersede", "corrects one record in")?;
-    let targets = mv_state::tasks::outcome_targets(&root, &task);
+    let targets = mv_state::tasks::outcome_targets(&root, &task)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
     let supersedes_ord = u64::try_from(supersedes)
         .ok()
         .filter(|ord| targets.targetable.contains(ord));
@@ -685,7 +686,8 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
     }
 
     let root = resolve_single_project(args, "--acknowledge", "marks one record in")?;
-    let targets = mv_state::tasks::outcome_targets(&root, &task);
+    let targets = mv_state::tasks::outcome_targets(&root, &task)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
     let acknowledges_ord = u64::try_from(acknowledges)
         .ok()
         .filter(|ord| targets.targetable.contains(ord));
@@ -1002,7 +1004,9 @@ fn inspect_pane(
         let Some(root) = project_path(project) else {
             continue;
         };
-        for task in mv_state::tasks::sweep_tasks(root) {
+        let tasks = mv_state::tasks::sweep_tasks_checked(root)
+            .map_err(|error| Failure::Operation(format!("project {:?}: {error}", project.name)))?;
+        for task in tasks {
             if task.pane.as_deref() == Some(selector) || task.agent.as_deref() == Some(selector) {
                 matches.push((project.name.clone(), root.to_path_buf(), task));
             }
@@ -1028,7 +1032,8 @@ fn inspect_pane(
         .status
         .or(task.file_status)
         .map_or(state, TaskStatus::as_str);
-    let cards: Vec<_> = mv_state::backlog::read_items(&root, false)
+    let cards: Vec<_> = mv_state::backlog::read_items_checked(&root, false)
+        .map_err(|error| Failure::Operation(error.to_string()))?
         .into_iter()
         .filter(|item| item.task_id == task.task_id)
         .map(|item| item.item)
@@ -1313,9 +1318,18 @@ fn build_rows(
         {
             let tasks = match sweep {
                 Some(tasks) => tasks,
-                None => loaded_sweep
-                    .get_or_insert_with(|| mv_state::tasks::sweep_tasks(root))
-                    .as_slice(),
+                None => {
+                    if loaded_sweep.is_none() {
+                        match mv_state::tasks::sweep_tasks_checked(root) {
+                            Ok(tasks) => loaded_sweep = Some(tasks),
+                            Err(error) => {
+                                println!("  {error}");
+                                return (Vec::new(), 0);
+                            }
+                        }
+                    }
+                    loaded_sweep.as_deref().expect("loaded above")
+                }
             };
             tasks
                 .iter()
@@ -1586,7 +1600,10 @@ fn list(
     };
 
     let mut sweep_tasks = if !read_only && !no_reconcile {
-        Some(mv_state::tasks::sweep_tasks(root))
+        Some(
+            mv_state::tasks::sweep_tasks_checked(root)
+                .map_err(|error| Failure::Operation(error.to_string()))?,
+        )
     } else {
         None
     };
@@ -1626,7 +1643,8 @@ fn list(
     // no dispatched tasks *and* no open backlog — it never prints
     // "no tasks found". Open backlog is a section of this listing, not a
     // fake task row. Found via `conformance/diff_fuzz.py` seed 9000.
-    let mut open_items = mv_state::backlog::read_items(root, true);
+    let mut open_items = mv_state::backlog::read_items_checked(root, true)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
     sort_open_backlog(&mut open_items);
 
     if !rows.is_empty() || !open_items.is_empty() || !merged_backlog.is_empty() {
@@ -1808,7 +1826,13 @@ fn reclaimable_and_report(
     // the task snapshot is needed whenever there is any candidate or stale
     // entry at all.
     let lane_tasks = if !candidates.is_empty() || !stale.is_empty() {
-        mv_state::tasks::sweep_tasks(root)
+        match mv_state::tasks::sweep_tasks_checked(root) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                println!("  {error}");
+                return;
+            }
+        }
     } else {
         Vec::new()
     };
@@ -2021,7 +2045,13 @@ fn redeliver_trust_dialogs_and_report(
     live: Option<&[LiveAgentStatus]>,
     apply: bool,
 ) {
-    let tasks = mv_state::tasks::sweep_tasks(root);
+    let tasks = match mv_state::tasks::sweep_tasks_checked(root) {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            println!("  {error}");
+            return;
+        }
+    };
     let only_task = args.get_one::<String>("task").map(String::as_str);
     let mut herdr = mv_engine::runner::ProcessHerdr;
     let actions = super::sweep::redeliver_cleared_trust_dialogs(
@@ -2095,7 +2125,13 @@ fn reconcile_and_report(
     } else {
         let outcome = mv_state::tasks::reconcile_project(root, req, &mut observed);
         print_report(&outcome);
-        mv_state::tasks::current_pane_agents(root)
+        match mv_state::tasks::current_pane_agents(root) {
+            Ok(panes) => panes,
+            Err(error) => {
+                println!("  {error}");
+                return;
+            }
+        }
     };
     report_orphan_panes(sweep.project_name, config, live, &current_panes);
 }
@@ -3072,6 +3108,25 @@ mod tests {
         let config_str = config_path.to_str().unwrap();
         full.push(config_str);
         matches(&full)
+    }
+
+    #[test]
+    fn inspect_pane_reports_unreadable_history_instead_of_no_match() {
+        let _guard = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let config = write_config(&root, &root, "demo");
+        let args = matches_cfg(&["tasks", "--for-pane", "w1:p1"], &config);
+        let mut agents = FakeAgents::new(&[]);
+        let error = inspect_pane(&args, "w1:p1", &mut agents).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(
+            error.to_string().contains(&log.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(agents.probes, 0);
     }
 
     fn write_result(root: &Path, task: &str) {

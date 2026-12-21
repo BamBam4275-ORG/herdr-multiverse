@@ -195,7 +195,8 @@ pub fn resolve_context(pane: Option<&str>, cwd: &Path) -> Result<ScratchContext>
     }
     // A lane can be redispatched to a new task while an old scratch pane
     // lingers; take the latest dispatch so a superseded task can't claim it.
-    let task = crate::tasks::sweep_tasks(project)
+    let task = crate::tasks::sweep_tasks_checked(project)
+        .map_err(|error| ScratchError::Refused(error.to_string()))?
         .into_iter()
         .filter(|task| task.pane.as_deref() == Some(pane) && task.branch == branch)
         .max_by_key(|task| task.dispatch_ordinal)
@@ -457,6 +458,23 @@ mod tests {
             self.closed = true;
             Ok(())
         }
+    }
+
+    #[test]
+    fn resolve_context_refuses_unreadable_history_for_a_registered_lane() {
+        let repo = TempRepo::new();
+        let worktrees = crate::worktrees::Worktrees::new(&repo.0).unwrap();
+        let lane = worktrees.create("20261221-builder-aaaaaa", "HEAD").unwrap();
+        let root = repo.0.canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let error = resolve_context(Some("w1:p1"), &lane.path).unwrap_err();
+        assert!(matches!(&error, ScratchError::Refused(_)));
+        assert!(
+            error.to_string().contains(&log.display().to_string()),
+            "{error}"
+        );
+        assert!(!lane.path.join(".multiverse/tasks").exists());
     }
 
     #[test]

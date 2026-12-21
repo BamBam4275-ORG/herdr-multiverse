@@ -25,7 +25,9 @@ use mv_engine::nexus_seed::{
 };
 use mv_engine::runner::{Herdr, ProcessHerdr};
 use mv_engine::selector;
-use mv_state::tasks::{sweep_tasks, SweepTask};
+#[cfg(test)]
+use mv_state::tasks::sweep_tasks;
+use mv_state::tasks::{sweep_tasks_checked, SweepTask};
 
 use super::doctor::{project_path, resolve_config_path, state_dir_from_config};
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
@@ -44,11 +46,14 @@ struct LiveAgentRef<'a> {
 /// is not yet RECORDED — the same `needs_live` gate Python's `cmd_check`
 /// uses before asking Herdr (`cli.py:10638-10669`). A recorded task
 /// cannot still be the live agent behind an open count.
-fn needs_live_open_counts(config: &Config) -> bool {
-    config.projects.values().any(|project| {
-        project_path(project)
-            .is_some_and(|path| sweep_tasks(path).iter().any(|task| !task.recorded))
-    })
+fn needs_live_open_counts(config: &Config) -> Result<bool, mv_state::log::HistoryUnreadable> {
+    let mut needed = false;
+    for project in config.projects.values() {
+        if let Some(path) = project_path(project) {
+            needed |= sweep_tasks_checked(path)?.iter().any(|task| !task.recorded);
+        }
+    }
+    Ok(needed)
 }
 
 /// Per-project counts of currently open dispatched agents, matching
@@ -60,7 +65,10 @@ fn needs_live_open_counts(config: &Config) -> bool {
 /// cwd against each project's `.multiverse/worktrees` tree, then the
 /// project root. A name absent from every log is not attributed to any
 /// project unless its pane matches a pane-only row.
-fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap<String, u32> {
+fn project_open_agents(
+    config: &Config,
+    agents: &[LiveAgentRef<'_>],
+) -> Result<BTreeMap<String, u32>, mv_state::log::HistoryUnreadable> {
     let mut counts: BTreeMap<String, u32> = config
         .projects
         .keys()
@@ -75,7 +83,7 @@ fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap
         let Some(path) = project_path(project) else {
             continue;
         };
-        for task in sweep_tasks(path) {
+        for task in sweep_tasks_checked(path)? {
             if let Some(key) = super::dispatch::occupancy_join_key(&task) {
                 logged_keys
                     .entry(key.to_string())
@@ -113,7 +121,7 @@ fn project_open_agents(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeMap
             *counts.entry(project.clone()).or_insert(0) += 1;
         }
     }
-    counts
+    Ok(counts)
 }
 
 struct OpenSnapshot {
@@ -179,13 +187,17 @@ fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
                 .or_else(|| agent["cwd"].as_str()),
         })
         .collect();
-    let by_short =
-        mv_engine::seatstate::cap_counts_from_payload(config, payload, mv_core::time::now_utc())
-            .ok_or("missing agents array")?
-            .into_iter()
-            .collect();
+    let by_short = mv_engine::seatstate::cap_counts_from_payload_checked(
+        config,
+        payload,
+        mv_core::time::now_utc(),
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or("missing agents array")?
+    .into_iter()
+    .collect();
     Ok(OpenSnapshot {
-        counts: project_open_agents(config, &refs),
+        counts: project_open_agents(config, &refs).map_err(|error| error.to_string())?,
         by_short,
         panes: agents
             .iter()
@@ -1541,11 +1553,22 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     // slots — Python's cmd_check uses AccountSelector's cached listing for
     // caps plus a second listing for project_open_agents when a log still
     // holds an unrecorded task. Sharing one listing never exceeds that.
-    let needs_listing = needs_live_open_counts(&config) || any_capped_seat(&config, &state_dir);
+    let history_needs_live = needs_live_open_counts(&config);
+    let history_unreadable = history_needs_live.is_err();
+    let needs_listing = match history_needs_live {
+        Ok(needed) => needed || any_capped_seat(&config, &state_dir),
+        Err(error) => {
+            blocks.push(error.to_string());
+            unresolved = true;
+            false
+        }
+    };
     let any_manual_start = config.projects.values().any(|project| !project.autostart);
     let mut live_panes = None;
     let mut live_nexus: Option<BTreeSet<String>> = None;
-    let (open_counts, live_by_short) = if needs_listing {
+    let (open_counts, live_by_short) = if history_unreadable {
+        (None, None)
+    } else if needs_listing {
         match fetch_live_open_counts(&config) {
             Ok(snapshot) => {
                 live_panes = Some(snapshot.panes);
@@ -1720,7 +1743,14 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             continue;
         };
         blocks.extend(project_advisories(&project.name, root));
-        let tasks = sweep_tasks(root);
+        let tasks = match sweep_tasks_checked(root) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                blocks.push(format!("project {:?}: {error}", project.name));
+                unresolved = true;
+                continue;
+            }
+        };
         blocks.extend(unrecorded_note(&project.name, &tasks));
         if let Some(panes) = &live_panes {
             let awaiting = tasks
@@ -2038,6 +2068,17 @@ mod tests {
     }
 
     #[test]
+    fn open_count_readers_report_unreadable_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let config = two_project_config(&root, &root);
+        assert_eq!(needs_live_open_counts(&config).unwrap_err().path, log);
+        assert_eq!(project_open_agents(&config, &[]).unwrap_err().path, log);
+    }
+
+    #[test]
     fn needs_live_is_false_when_no_task_log_exists() {
         let dir = tempfile::tempdir().unwrap();
         let sandbox = dir.path().join("sandbox");
@@ -2045,7 +2086,7 @@ mod tests {
         fs::create_dir_all(&sandbox).unwrap();
         fs::create_dir_all(&other).unwrap();
         let config = two_project_config(&sandbox, &other);
-        assert!(!needs_live_open_counts(&config));
+        assert!(!needs_live_open_counts(&config).unwrap());
     }
 
     #[test]
@@ -2057,7 +2098,7 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         write_unrecorded(&sandbox, "sandbox-buil-st");
         let config = two_project_config(&sandbox, &other);
-        assert!(needs_live_open_counts(&config));
+        assert!(needs_live_open_counts(&config).unwrap());
     }
 
     #[test]
@@ -2074,7 +2115,7 @@ mod tests {
             pane: None,
             cwd: None,
         }];
-        let counts = project_open_agents(&config, &agents);
+        let counts = project_open_agents(&config, &agents).unwrap();
         assert_eq!(counts.get("sandbox").copied(), Some(1));
         assert_eq!(counts.get("other").copied(), Some(0));
     }
@@ -2093,7 +2134,7 @@ mod tests {
             pane: None,
             cwd: Some(sandbox.to_str().unwrap()),
         }];
-        let counts = project_open_agents(&config, &agents);
+        let counts = project_open_agents(&config, &agents).unwrap();
         assert_eq!(counts.get("sandbox").copied(), Some(0));
     }
 
@@ -2111,7 +2152,7 @@ mod tests {
             pane: None,
             cwd: Some(&cwd),
         }];
-        let counts = project_open_agents(&config, &agents);
+        let counts = project_open_agents(&config, &agents).unwrap();
         assert_eq!(counts.get("sandbox").copied(), Some(1));
         assert_eq!(counts.get("other").copied(), Some(0));
     }
@@ -2144,7 +2185,7 @@ mod tests {
             pane: Some("w1:p9"),
             cwd: None,
         }];
-        let counts = project_open_agents(&config, &agents);
+        let counts = project_open_agents(&config, &agents).unwrap();
         assert_eq!(counts.get("sandbox").copied(), Some(1));
         assert_eq!(counts.get("other").copied(), Some(0));
     }

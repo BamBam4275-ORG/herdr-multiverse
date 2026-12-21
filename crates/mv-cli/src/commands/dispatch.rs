@@ -929,7 +929,18 @@ fn record_dispatch_backlog_links(
     if candidates.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let items = mv_state::backlog::read_items(project_root, false);
+    let items = match mv_state::backlog::read_items_checked(project_root, false) {
+        Ok(items) => items,
+        Err(error) => {
+            return (
+                Vec::new(),
+                candidates
+                    .into_iter()
+                    .map(|id| (id, error.to_string()))
+                    .collect(),
+            )
+        }
+    };
     let known: HashSet<&str> = items.iter().map(|item| item.item.as_str()).collect();
     let mut linked = Vec::new();
     let mut failures = Vec::new();
@@ -2061,18 +2072,31 @@ pub(super) fn fleet_histories_reads() -> u32 {
     FLEET_HISTORIES_READS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    static ENQUEUE_HISTORY_SWAP: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 type FleetHistories = Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)>;
 
-/// Every resolvable project's task history, once per distinct root — two
+/// Every configured project's task history, once per distinct root — two
 /// config entries naming the same checkout must not count its lanes twice.
 fn fleet_histories(config: &Config) -> Result<FleetHistories, mv_state::log::HistoryUnreadable> {
     #[cfg(test)]
     FLEET_HISTORIES_READS.with(|count| count.set(count.get() + 1));
     let mut histories: Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)> = Vec::new();
     for project in config.projects.values() {
-        let Some(root) = canonical_project_root(project) else {
+        let Some(raw) = project.path.value() else {
             continue;
         };
+        let root =
+            std::fs::canonicalize(raw).map_err(|error| mv_state::log::HistoryUnreadable {
+                path: PathBuf::from(raw),
+                reason: format!(
+                    "project {:?}: cannot resolve project path: {error}",
+                    project.name
+                ),
+            })?;
         if histories.iter().any(|(seen, _)| *seen == root) {
             continue;
         }
@@ -5087,7 +5111,15 @@ impl Engine for RealEngine {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let title = resolved_title(request.title.as_deref(), &task_text)?;
-        let backlog = mv_state::backlog::read_items(&project_root, false);
+        #[cfg(test)]
+        ENQUEUE_HISTORY_SWAP.with(|slot| {
+            if let Some(log) = slot.borrow_mut().take() {
+                std::fs::remove_file(&log).unwrap();
+                std::fs::create_dir(&log).unwrap();
+            }
+        });
+        let backlog = mv_state::backlog::read_items_checked(&project_root, false)
+            .map_err(|error| EngineError::Refused(error.to_string()))?;
         let card = item_id_candidates(&task_text)
             .into_iter()
             .find(|id| backlog.iter().any(|item| &item.item == id))
@@ -5803,7 +5835,10 @@ impl RealDrainHost {
             return None;
         }
         let root = canonical_project_root(project)?;
-        mv_state::backlog::read_items(&root, false)
+        // An unreadable history cannot prove a card closed. Keep the ticket;
+        // planning and final admission must still pass their checked reads.
+        mv_state::backlog::read_items_checked(&root, false)
+            .ok()?
             .into_iter()
             .find(|item| item.item == ticket.card)
             .filter(|item| item.state == "done")
@@ -7155,7 +7190,13 @@ fn reclaim_stale_panes(
     let Some(live_now) = agents.list_checked() else {
         return (0, 0);
     };
-    let tasks = mv_state::tasks::sweep_tasks(root);
+    let tasks = match mv_state::tasks::sweep_tasks_checked(root) {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            eprintln!("{error}");
+            return (0, 0);
+        }
+    };
     let mut reclaimed = 0;
     let mut kept_waiting = 0;
     for candidate in &candidates {
@@ -7505,11 +7546,12 @@ fn supersede_collision_predecessor(
     // A failed probe is "nothing known live", never "nothing is live" —
     // same posture `AgentPanes::list_checked`'s own doc comment requires.
     // Mirrors Python's own `if live_agents is None: return None`.
-    let Some(live) = agents.list_checked() else {
+    let live = agents.list_checked();
+    let tasks = mv_state::tasks::sweep_tasks_checked(root)
+        .map_err(|error| RunnerError::Refused(error.to_string()))?;
+    let Some(live) = live else {
         return Ok(());
     };
-
-    let tasks = mv_state::tasks::sweep_tasks(root);
     let by_id: HashMap<&str, &mv_state::tasks::SweepTask> = tasks
         .iter()
         .map(|task| (task.task_id.as_str(), task))
@@ -7742,7 +7784,8 @@ impl mv_state::worktrees::LaneObserver for ReclaimingLaneObserver<'_> {
         force: bool,
     ) -> Result<(), mv_state::worktrees::WorktreeError> {
         let mut agents = mv_state::tasks::HerdrAgents;
-        let tasks = mv_state::tasks::sweep_tasks(self.project);
+        let tasks = mv_state::tasks::sweep_tasks_checked(self.project)
+            .map_err(|error| mv_state::worktrees::WorktreeError::Refused(error.to_string()))?;
         engine_dispatch::reclaim_into_lane(
             self.project,
             &lane.task,
@@ -9008,6 +9051,25 @@ mod tests {
     }
 
     #[test]
+    fn fleet_histories_refuses_an_unavailable_project_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("unmounted");
+        let config = load::load_config_str(
+            &format!(
+                "[projects.unmounted]\npath = {:?}\n",
+                missing.to_string_lossy()
+            ),
+            &root.join("config.toml"),
+        )
+        .unwrap();
+        let error = fleet_histories(&config).unwrap_err();
+        assert_eq!(error.path, missing);
+        assert!(error.to_string().contains("unmounted"));
+        assert!(error.reason.contains("cannot resolve project path"));
+    }
+
+    #[test]
     fn lane_env_open_refuses_symlink_directory_fifo_and_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lane.env");
@@ -9525,6 +9587,21 @@ mod tests {
     }
 
     #[test]
+    fn record_dispatch_backlog_links_reports_unreadable_history_without_linking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let (linked, failures) =
+            record_dispatch_backlog_links(&root, "20261221-b-aaaaaa", "20261221-builder-bbbbbb");
+        assert!(linked.is_empty());
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "20261221-b-aaaaaa");
+        assert!(failures[0].1.contains(&log.display().to_string()));
+        assert!(log.is_dir());
+    }
+
+    #[test]
     fn record_dispatch_backlog_links_only_links_a_goal_that_is_exactly_a_known_id() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
@@ -9879,6 +9956,46 @@ mod tests {
             "a reused pane under an unrelated agent must never be closed: {:?}",
             agents.closed
         );
+    }
+
+    #[test]
+    fn reclaim_stale_panes_keeps_panes_when_history_becomes_unreadable() {
+        struct SwapAgents {
+            log: PathBuf,
+            calls: usize,
+        }
+        impl mv_state::tasks::AgentPanes for SwapAgents {
+            fn list(&mut self) -> Vec<mv_state::tasks::LiveAgent> {
+                panic!("checked listing only")
+            }
+            fn list_checked(&mut self) -> Option<Vec<mv_state::tasks::LiveAgentStatus>> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    std::fs::remove_file(&self.log).unwrap();
+                    std::fs::create_dir(&self.log).unwrap();
+                }
+                Some(vec![FakeFleetAgents::idle("w1:p1", "mv-builder-a")])
+            }
+            fn close(&mut self, _: &str) -> bool {
+                panic!("history unreadable")
+            }
+            fn pane_label(&mut self, _: &str) -> Option<String> {
+                Some("builder · 20260101-builder-aaaaaa".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_routing_log(&root,
+            "2026-01-01T00:00:00Z\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=mv-builder-a\tbranch=main\trole=builder\n\
+             2026-01-01T00:01:00Z\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n");
+        let config = load::load_config_str("", &root.join("config.toml")).unwrap();
+        let mut agents = SwapAgents {
+            log: root.join(".multiverse/routing.log"),
+            calls: 0,
+        };
+        assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 0));
+        assert_eq!(agents.calls, 2);
+        assert!(agents.log.is_dir());
     }
 
     /// The safe case the pass above exists for: the task's own dispatched
@@ -15521,6 +15638,45 @@ review_scope = "repo"
         }
     }
 
+    #[test]
+    fn supersede_collision_predecessor_refuses_history_swapped_after_check() {
+        struct SwapAgents {
+            log: PathBuf,
+        }
+        impl mv_state::tasks::AgentPanes for SwapAgents {
+            fn list(&mut self) -> Vec<mv_state::tasks::LiveAgent> {
+                panic!("use checked listing")
+            }
+            fn list_checked(&mut self) -> Option<Vec<mv_state::tasks::LiveAgentStatus>> {
+                std::fs::remove_file(&self.log).unwrap();
+                std::fs::create_dir(&self.log).unwrap();
+                Some(vec![idle_live_agent()])
+            }
+            fn close(&mut self, _: &str) -> bool {
+                panic!("unreadable history must never close a pane")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_routing_log(&root, idle_predecessor_log());
+        mv_state::log::check_history(&root).unwrap();
+        let log = root.join(".multiverse/routing.log");
+        let mut agents = SwapAgents { log: log.clone() };
+        let error = supersede_collision_predecessor(
+            &root,
+            "20260101-builder-aaaaaa-2",
+            "20260101-builder-aaaaaa",
+            &mut agents,
+        )
+        .unwrap_err();
+        assert!(matches!(&error, RunnerError::Refused(_)));
+        assert!(
+            error.to_string().contains(&log.display().to_string()),
+            "{error}"
+        );
+        assert!(log.is_dir());
+    }
+
     /// (d): the clean case — a RECORDED, idle, live predecessor is
     /// superseded and its pane closed, mirroring Python's
     /// `runner.supersede_open_redispatch` in the ordinary case.
@@ -17415,11 +17571,17 @@ review_scope = "repo"
     fn final_admission_refuses_foreign_history_for_off_pin_and_capped_seats() {
         let script = write_fake_herdr_agents("[]");
         let guard = StateDirEnvGuard::with_herdr(&script);
-        for capped in [false, true] {
+        for (capped, unavailable) in [(false, false), (true, false), (false, true), (true, true)] {
             let repo = tempfile::tempdir().unwrap();
             let project = std::fs::canonicalize(repo.path()).unwrap();
             init_git_project(&project);
             let foreign = tempfile::tempdir().unwrap();
+            let foreign_root = foreign.path().canonicalize().unwrap();
+            let foreign_root = if unavailable {
+                foreign_root.join("unmounted")
+            } else {
+                foreign_root
+            };
             let cfg = tempfile::tempdir().unwrap();
             let config_path = write_grant_test_config(
                 cfg.path(),
@@ -17429,7 +17591,7 @@ review_scope = "repo"
                      [projects.demo.chains]\nscout = [\"seat-a\"]\n\
                      [projects.shared]\npath = '{}'\n",
                     project.display(),
-                    foreign.path().display(),
+                    foreign_root.display(),
                 ),
                 &format!(
                     "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\n\
@@ -17458,20 +17620,134 @@ review_scope = "repo"
                 false,
             );
             store.no_reconcile = true;
-            let log = foreign
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join(".multiverse/routing.log");
-            std::fs::create_dir_all(&log).unwrap();
+            let expected = if unavailable {
+                foreign_root
+            } else {
+                let log = foreign_root.join(".multiverse/routing.log");
+                std::fs::create_dir_all(&log).unwrap();
+                log
+            };
             let _lock = store.lock_fleet().unwrap();
             let error = store.recheck_admission().unwrap_err().to_string();
             assert!(
                 error.contains("while dispatching to \"demo\": routing history unreadable: "),
                 "{error}"
             );
-            assert!(error.contains(log.to_str().unwrap()), "{error}");
+            assert!(error.contains(expected.to_str().unwrap()), "{error}");
         }
+    }
+
+    #[test]
+    fn drop_reason_keeps_a_ticket_when_its_card_history_is_unreadable() {
+        let _guard = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let config_path = root.join("config.toml");
+        let config = load::load_config_str(
+            &format!("[projects.demo]\npath = {:?}\n", root.to_string_lossy()),
+            &config_path,
+        )
+        .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let queue = mv_state::queue_store::QueueStore::new(state.path());
+        enqueue_fleet_scout(&queue, "20261221-scout-aaaaaa", &root, &config_path);
+        let mut ticket = queue.snapshot().unwrap().waiting.remove(0).ticket;
+        ticket.card = "20261221-b-aaaaaa".into();
+        let host = RealDrainHost {
+            check_history: true,
+            config,
+            config_path,
+            state_dir: state.path().to_path_buf(),
+            started_this_drain: vec![],
+            round_listing: None,
+            round_histories: None,
+        };
+        assert_eq!(host.drop_reason(&ticket), None);
+        assert_eq!(queue.snapshot().unwrap().waiting.len(), 1);
+        assert!(host
+            .unreadable_history(&ticket)
+            .unwrap()
+            .contains(&log.display().to_string()));
+    }
+
+    #[test]
+    fn enqueue_refuses_history_swapped_after_resolution_without_writing_a_ticket() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = repo.path().canonicalize().unwrap();
+        init_git_project(&project);
+        write_routing_log(&project, "");
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let log = project.join(".multiverse/routing.log");
+        let request = grant_dispatch_request(&project, &config_path, "scout", false);
+        ENQUEUE_HISTORY_SWAP.with(|slot| *slot.borrow_mut() = Some(log.clone()));
+        let result = RealEngine.enqueue(&request);
+        let pending = ENQUEUE_HISTORY_SWAP.with(|slot| slot.borrow_mut().take());
+        assert!(
+            pending.is_none(),
+            "enqueue must reach the later history read: {result:?}"
+        );
+        let error = match result {
+            Err(EngineError::Refused(error)) => error,
+            other => panic!("expected history refusal: {other:?}"),
+        };
+        assert!(error.contains(&log.display().to_string()), "{error}");
+        let queue = mv_state::queue_store::QueueStore::new(guard._dir.path());
+        assert!(queue.snapshot().unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn on_pin_own_queue_ignores_an_unavailable_foreign_project() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = repo.path().canonicalize().unwrap();
+        init_git_project(&project);
+        let cfg = tempfile::tempdir().unwrap();
+        let foreign = cfg.path().canonicalize().unwrap().join("unmounted");
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\nseat = \"seat-a\"\nmax_lanes = 2\n\
+                [projects.demo.chains]\nscout = [\"seat-a\"]\n\
+                [projects.shared]\npath = '{}'\n",
+                project.display(),
+                foreign.display()
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            guard._dir.path().to_path_buf(),
+            "demo".into(),
+            project,
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261221-scout-bbbbbb".into(),
+            "work".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        let _lock = store.lock_fleet().unwrap();
+        store.recheck_admission().unwrap();
     }
 
     #[test]

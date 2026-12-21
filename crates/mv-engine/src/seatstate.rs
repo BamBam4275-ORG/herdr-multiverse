@@ -177,9 +177,14 @@ pub fn latest_cap_tasks(
         let Some(raw) = project.path.value() else {
             continue;
         };
-        let Ok(root) = std::fs::canonicalize(raw) else {
-            continue;
-        };
+        let root =
+            std::fs::canonicalize(raw).map_err(|error| mv_state::log::HistoryUnreadable {
+                path: std::path::PathBuf::from(raw),
+                reason: format!(
+                    "project {:?}: cannot resolve project path: {error}",
+                    project.name
+                ),
+            })?;
         let mut tasks = mv_state::tasks::sweep_tasks_checked(&root).map_err(|mut error| {
             error.reason = format!("project {:?}: {}", project.name, error.reason);
             error
@@ -866,6 +871,25 @@ mod tests {
         assert!(
             cap_counts_from_payload(&config, &payload, time::OffsetDateTime::UNIX_EPOCH).is_none()
         );
+    }
+
+    #[test]
+    fn latest_cap_tasks_refuses_an_unavailable_project_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("unmounted");
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.unmounted]\npath = {:?}\n",
+                missing.to_string_lossy()
+            ),
+            &root.join("config.toml"),
+        )
+        .unwrap();
+        let error = latest_cap_tasks(&config).unwrap_err();
+        assert_eq!(error.path, missing);
+        assert!(error.to_string().contains("unmounted"));
+        assert!(error.reason.contains("cannot resolve project path"));
     }
 
     #[test]

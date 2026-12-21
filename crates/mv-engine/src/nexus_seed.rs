@@ -174,7 +174,18 @@ fn title_leads_with_handoff(title: &str) -> bool {
 /// file is checked second (existence checked, never assumed), an explicit
 /// "there is none" third.
 pub fn resolve_handoff(repository: &Path) -> Handoff {
-    let candidates: Vec<_> = backlog::read_items(repository, true)
+    resolve_handoff_with_note(repository, |note| eprintln!("{note}"))
+}
+
+fn resolve_handoff_with_note(repository: &Path, mut note: impl FnMut(String)) -> Handoff {
+    let items = match backlog::read_items_checked(repository, true) {
+        Ok(items) => items,
+        Err(error) => {
+            note(format!("{error}; handoff could not be determined"));
+            return Handoff::None;
+        }
+    };
+    let candidates: Vec<_> = items
         .into_iter()
         .filter(|item| mentions_handoff(&item.title) || mentions_handoff(&item.why))
         .collect();
@@ -331,6 +342,7 @@ pub fn capture_upgrade_recovery(
     repository: &Path,
     snapshot: &mut mv_state::lifecycle::ProjectSnapshot,
 ) -> io::Result<()> {
+    let items = backlog::read_items_checked(repository, true).map_err(io::Error::other)?;
     let history = repository.join(".multiverse");
     if fs::symlink_metadata(&history).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(io::Error::other(
@@ -365,7 +377,7 @@ pub fn capture_upgrade_recovery(
         },
         None => mail,
     });
-    for item in backlog::read_items(repository, true) {
+    for item in items {
         for annotation in item.annotations {
             if annotation.note.starts_with("Restart after upgrade:") {
                 let note = mv_state::lifecycle::RestartNoteRef {
@@ -1418,6 +1430,43 @@ mod tests {
     }
 
     #[test]
+    fn capture_upgrade_recovery_refuses_unreadable_history_without_mutating_snapshot() {
+        use mv_state::lifecycle::{PassdownRef, PassdownState, ProdStopState, ProjectSnapshot};
+        let dir = TempDir::new();
+        let root = dir.0.canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let mut snapshot = ProjectSnapshot {
+            name: "demo".into(),
+            previous_names: vec![],
+            path: root.display().to_string(),
+            hub: false,
+            was_open: true,
+            close_order: 0,
+            next_steps: vec![],
+            passdown: PassdownRef {
+                state: PassdownState::Pending,
+                path: PASSDOWN_FILE.into(),
+            },
+            restart_notes: vec![],
+            pending_asks: vec![],
+            pending_mail: None,
+            prod_stop: ProdStopState::default(),
+            failure: None,
+            rescue_reports: vec![],
+            rescue_conflicts: vec![],
+        };
+        let before = serde_json::to_value(&snapshot).unwrap();
+        let error = capture_upgrade_recovery(&root, &mut snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains(&log.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(serde_json::to_value(&snapshot).unwrap(), before);
+        assert!(!root.join(UPGRADE_RECOVERY_FILE).exists());
+    }
+
+    #[test]
     fn upgrade_recovery_survives_a_rename_during_the_upgrade() {
         use mv_state::lifecycle::{PassdownRef, PassdownState, ProdStopState, ProjectSnapshot};
         let dir = TempDir::new();
@@ -1728,6 +1777,23 @@ mod tests {
 
     // --- resolve_handoff: fixtures shaped like the real 2026-11-01 cutover
     // cards (card `20261102-b-0d8483`) --------------------------------------
+
+    #[test]
+    fn resolve_handoff_reports_unreadable_history() {
+        let dir = TempDir::new();
+        let root = dir.0.canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let mut notes = Vec::new();
+        assert_eq!(
+            resolve_handoff_with_note(&root, |note| notes.push(note)),
+            Handoff::None
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("routing history unreadable"));
+        assert!(notes[0].contains(&log.display().to_string()));
+        assert!(notes[0].contains("handoff could not be determined"));
+    }
 
     #[test]
     fn resolve_handoff_picks_the_backlog_card_whose_title_mentions_handoff() {
