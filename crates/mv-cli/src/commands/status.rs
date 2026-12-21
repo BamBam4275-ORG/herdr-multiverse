@@ -86,6 +86,22 @@
 //! `fleet.own_queues[].used`. Never the `0` or `[]` an empty fold would
 //! give. The `error` key is absent for a readable history, so existing
 //! documents are unchanged; plain `status` prints it as a `degraded:` line.
+//! A `routing.log` that is not UTF-8 is likewise unknown mail:
+//! `unread_mail` is `null`, never the `0` a missing cursor would count
+//! over an empty inbox (card `20261221-b-558966`).
+//!
+//! `fleet.degraded` (card `20261221-b-35c372`) is the fleet-level
+//! counterpart for damaged fleet state files, added only when one is
+//! damaged and absent otherwise: `gauge_store` (`"unparseable"` or
+//! `"unreadable"` when `gauge-state.json` exists but was ignored, so seat
+//! `usage` reads as unknown; `null` otherwise) and
+//! `damaged_telemetry_lines` (dispatch-queue `telemetry.jsonl` lines the
+//! wait roll-up skipped; `0` when none, `null` when the file cannot be read
+//! at all). Both stores are read through their checked readers
+//! (`mv_state::gauge::read`, `QueueStore::read_telemetry_checked`), once per
+//! collection, and nothing is printed on stderr. Plain `status` prints one
+//! `degraded:` line per damaged file, naming it and, for telemetry, the
+//! skipped-line count.
 //!
 //! No-secrets rule (§5): the document carries names, counts, percentages,
 //! enums and UTC timestamps only. No path, URL, host, credential, account
@@ -110,7 +126,7 @@ use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_engine::breaker;
 use mv_engine::queue::{status_view, wait_seconds_since, QueueStatusView};
-use mv_state::gauge::{GaugeEntry, GaugeMap};
+use mv_state::gauge::{GaugeEntry, GaugeMap, GaugeRead};
 use mv_state::github_freshness::{self, GithubFreshness};
 use mv_state::grant_store;
 use mv_state::heavy_store;
@@ -204,6 +220,27 @@ struct Fleet {
     /// unreadable, never an empty object. An empty queue is
     /// `{ waiting: 0, by_project: [] }`.
     dispatch_queue: Option<QueueStatusView>,
+    /// Damaged fleet state files (card `20261221-b-35c372`); the key is
+    /// absent when every one is healthy or missing, so existing documents
+    /// are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degraded: Option<FleetDegraded>,
+}
+
+/// A fleet state file exists but could not be (fully) used, so the fields
+/// it feeds read as unknown or incomplete. Fixed enums and counts only —
+/// never a path or error text (the no-secrets rule).
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct FleetDegraded {
+    /// `gauge-state.json` was ignored: `"unparseable"` (empty, corrupt or
+    /// wrongly typed) or `"unreadable"` (a symlink, a directory, or a failed
+    /// read). Every seat `usage` it would feed is then `null`. `null` for a
+    /// healthy or missing store.
+    gauge_store: Option<&'static str>,
+    /// Dispatch-queue `telemetry.jsonl` lines skipped as unparseable, so
+    /// `dispatch_queue` wait figures may be incomplete; `0` when none,
+    /// `null` when the file cannot be read at all.
+    damaged_telemetry_lines: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -494,6 +531,10 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
             "{}",
             render_text(&projects, queue_text_line(&state_dir, now).as_deref(), now,)
         );
+        let telemetry = queue_store::QueueStore::new(&state_dir).read_telemetry_checked();
+        for line in fleet_degraded_text_lines(&mv_state::gauge::read(&state_dir), &telemetry) {
+            println!("{line}");
+        }
         return Ok(());
     }
     let state_dir = state_dir_from_config(&path);
@@ -634,6 +675,65 @@ fn queue_text_line(state_dir: &Path, now: OffsetDateTime) -> Option<String> {
         }
         Err(error) => Some(super::queue::unreadable_queue_line(&error)),
     }
+}
+
+/// Plain `status`'s fleet `degraded:` lines (card `20261221-b-35c372`):
+/// one for a damaged gauge store and one for dispatch-queue telemetry with
+/// skipped lines or that cannot be read, each naming its file, through
+/// [`sanitize_field`]. Empty when both are healthy or missing, so today's
+/// output is unchanged. `--json` carries the same facts in
+/// [`FleetDegraded`].
+fn fleet_degraded_text_lines(
+    gauge: &GaugeRead,
+    telemetry: &Result<queue_store::TelemetryRead, queue_store::StoreError>,
+) -> Vec<String> {
+    let telemetry_line = match telemetry {
+        Ok(read) => read.warning().map(|warning| {
+            format!(
+                "degraded: {}",
+                warning.strip_prefix("warning: ").unwrap_or(&warning)
+            )
+        }),
+        Err(error) => Some(format!(
+            "degraded: {error}; wait and ETA figures may be incomplete"
+        )),
+    };
+    gauge
+        .warning
+        .as_deref()
+        .map(super::board_data::gauge_degraded_line)
+        .into_iter()
+        .chain(telemetry_line)
+        .map(|line| sanitize_field(&line))
+        .collect()
+}
+
+/// `fleet.degraded`: `None` when the gauge store and the telemetry file are
+/// both healthy or missing, so the key is absent.
+fn fleet_degraded(
+    gauge: &GaugeRead,
+    telemetry: &Result<queue_store::TelemetryRead, queue_store::StoreError>,
+) -> Option<FleetDegraded> {
+    // `gauge::read`'s two warnings: "... did not parse (...)" for bytes
+    // that are not a gauge map, "... is unreadable (...)" otherwise.
+    let gauge_store = gauge.warning.as_deref().map(|warning| {
+        if warning.contains(" did not parse (") {
+            "unparseable"
+        } else {
+            "unreadable"
+        }
+    });
+    let damaged_telemetry_lines = telemetry
+        .as_ref()
+        .ok()
+        .map(|read| read.skipped_lines.len() as u32);
+    if gauge_store.is_none() && damaged_telemetry_lines == Some(0) {
+        return None;
+    }
+    Some(FleetDegraded {
+        gauge_store,
+        damaged_telemetry_lines,
+    })
 }
 
 fn compact_wait(seconds: u64) -> String {
@@ -802,7 +902,11 @@ fn history_snapshot<'a>(histories: &'a Histories, project: &Project) -> Option<&
     histories.get(&project.name)?.as_ref().ok()
 }
 
-fn project_mail_fold(project: &Project, snapshot: &LogSnapshot) -> (ProjectMailFold, u64) {
+/// The project's inbox and closes folds, plus the log's highest mail
+/// `seq`; `None` when `routing.log` is not UTF-8 and no `seq` could be
+/// read, so the caller reports unknown mail rather than counting a
+/// cursor against an empty inbox (card `20261221-b-558966`).
+fn project_mail_fold(project: &Project, snapshot: &LogSnapshot) -> (ProjectMailFold, Option<u64>) {
     let log = mv_state::activity::ProjectLog::open_with_aliases(
         &project.name,
         &project.previous_names,
@@ -816,9 +920,11 @@ fn project_mail_fold(project: &Project, snapshot: &LogSnapshot) -> (ProjectMailF
             mv_state::activity::ProjectLog::own_updates_and_closes_from_text(text)
                 .map(|(_, closes)| closes)
                 .map_err(|_| DamagedFold),
-            mv_state::activity::ProjectLog::high_water_seq_from_text(text),
+            Some(mv_state::activity::ProjectLog::high_water_seq_from_text(
+                text,
+            )),
         ),
-        Err(_) => (Err(DamagedFold), Err(DamagedFold), 0),
+        Err(_) => (Err(DamagedFold), Err(DamagedFold), None),
     };
     (ProjectMailFold { inbox, closes }, high_water)
 }
@@ -900,6 +1006,14 @@ fn build_from_histories(
             })
             .count() as u32
     });
+    // One checked read of each display store per collection; a damaged
+    // one is reported in `fleet.degraded`, never on stderr.
+    let gauge = mv_state::gauge::read(state_dir);
+    let telemetry = queue_store::QueueStore::new(state_dir).read_telemetry_checked();
+    let telemetry_events: &[queue_store::TelemetryEvent] = match &telemetry {
+        Ok(read) => &read.events,
+        Err(_) => &[],
+    };
     StatusDoc {
         schema_version: SCHEMA_VERSION,
         kind: KIND,
@@ -919,9 +1033,10 @@ fn build_from_histories(
             heavy_slots: heavy_slots(config, state_dir, now),
             grants: grants(state_dir, now),
             own_queues: own_queues(config, histories),
-            dispatch_queue: dispatch_queue(state_dir, now),
+            dispatch_queue: dispatch_queue(state_dir, telemetry_events, now),
+            degraded: fleet_degraded(&gauge, &telemetry),
         },
-        seats: seats(config, state_dir, agents, now),
+        seats: seats(config, state_dir, &gauge.map, agents, now),
         projects: {
             let mut list = projects_from_histories(config, agents, histories);
             attach_github(&mut list, state_dir);
@@ -1196,10 +1311,10 @@ fn breaker_view(status: &breaker::BreakerStatus) -> Breaker {
 fn seats(
     config: &Config,
     state_dir: &Path,
+    gauges: &GaugeMap,
     agents: Option<&[LiveAgent]>,
     now: OffsetDateTime,
 ) -> Vec<Seat> {
-    let gauges = mv_state::gauge::load(state_dir);
     let fleet_prefer = mv_engine::selector::load_fleet_prefer(state_dir);
     let mut accounts: Vec<&Account> = config.accounts.values().collect();
     accounts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1228,12 +1343,16 @@ fn seats(
                 name: account.name.clone(),
                 vendor: account.vendor.clone(),
                 pool: account.pool.clone(),
-                usage: usage(account, &gauges, now),
+                usage: usage(account, gauges, now),
                 open: agents.map(|live| seat_open_count(live, &account.short)),
                 cap: mv_engine::seatstate::get_cap(state_dir, &account.name),
                 preferred,
                 available,
-                breaker: breaker_view(&breaker::pool_status(state_dir, &account.pool)),
+                breaker: breaker_view(&super::board_data::pool_status_with_gauges(
+                    state_dir,
+                    &account.pool,
+                    gauges,
+                )),
                 max_lanes: config.seat_max_lanes(&account.name),
                 effective_cap: mv_engine::dispatch::seat_limit(
                     mv_engine::seatstate::get_cap(state_dir, &account.name),
@@ -1680,14 +1799,17 @@ fn borrowed_critic_tasks_from(snapshot: Option<&LogSnapshot>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `fleet.dispatch_queue`: live tickets plus slice 4 wait roll-up.
-/// `None` only when the store is unreadable (`null`, never an empty
-/// `{ waiting: 0 }` object).
-fn dispatch_queue(state_dir: &Path, now: OffsetDateTime) -> Option<QueueStatusView> {
-    let store = queue_store::QueueStore::new(state_dir);
-    let snapshot = store.snapshot().ok()?;
-    let telemetry = store.read_telemetry().unwrap_or_default();
-    Some(status_view(&snapshot, &telemetry, now))
+/// `fleet.dispatch_queue`: live tickets plus slice 4 wait roll-up over
+/// the `telemetry` events the collection's one checked read parsed (its
+/// skipped lines are reported in `fleet.degraded`). `None` only when the
+/// store is unreadable (`null`, never an empty `{ waiting: 0 }` object).
+fn dispatch_queue(
+    state_dir: &Path,
+    telemetry: &[queue_store::TelemetryEvent],
+    now: OffsetDateTime,
+) -> Option<QueueStatusView> {
+    let snapshot = queue_store::QueueStore::new(state_dir).snapshot().ok()?;
+    Some(status_view(&snapshot, telemetry, now))
 }
 
 /// §4c `fleet.own_queues`, in declaration order.
@@ -1777,7 +1899,13 @@ fn project_status(
     status.owed_replies = Some(owed.get(&project.name).copied().unwrap_or(0));
     let snapshot = history_snapshot(histories, project).unwrap();
     let (mail, high_water) = project_mail_fold(project, snapshot);
-    status.unread_mail = match mail_state_from(root, &mail.inbox.unwrap_or_default(), high_water) {
+    // A log that is not UTF-8 has no readable mail at all: unknown, never
+    // the `0` a missing cursor would count over the empty fold.
+    let mail_state = match high_water {
+        Some(high_water) => mail_state_from(root, &mail.inbox.unwrap_or_default(), high_water),
+        None => MailState::Unreadable,
+    };
+    status.unread_mail = match mail_state {
         MailState::Unread(count) => Some(count),
         MailState::CursorAhead { .. } | MailState::Unreadable => None,
     };
@@ -4100,5 +4228,179 @@ max_lanes = 2
         assert_clean(&line);
         assert!(!line.contains('\n'), "{line:?}");
         assert_eq!(line, "halted project sandbox\\nX : maintenance\\nX ");
+    }
+
+    /// Card `20261221-b-35c372`: a damaged gauge store and telemetry lines
+    /// that do not parse become `fleet.degraded` (fixed enums and counts,
+    /// never a path) and one plain `degraded:` line each, naming the file
+    /// and the skipped count; a healthy fleet has neither, and a file that
+    /// cannot be read at all is `"unreadable"` / `null`. Revert check: read
+    /// through `gauge::load` and `read_telemetry().unwrap_or_default()`
+    /// again and both damaged stores read as a healthy, empty fleet.
+    #[test]
+    fn damaged_gauge_and_telemetry_are_fleet_degraded_in_json_and_plain_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let config = empty_config(state);
+        let now = time::macros::datetime!(2026-12-08 00:02:00 UTC);
+        let plain = |state: &Path| {
+            fleet_degraded_text_lines(
+                &mv_state::gauge::read(state),
+                &queue_store::QueueStore::new(state).read_telemetry_checked(),
+            )
+        };
+
+        let healthy = build(&config, state, None, now, |_| panic!("Herdr is down"));
+        assert!(healthy.fleet.degraded.is_none());
+        let healthy_json = encode(&healthy).unwrap();
+        assert!(!healthy_json.contains("degraded"), "{healthy_json}");
+        assert!(plain(state).is_empty());
+
+        let start = |task_id: &str, wait_seconds| {
+            serde_json::to_string(&queue_store::TelemetryEvent {
+                at: "2026-12-08T00:01:00Z".into(),
+                task_id: task_id.into(),
+                project: "local".into(),
+                event: queue_store::TelemetryKind::Start,
+                wait_seconds,
+                reason: None,
+            })
+            .unwrap()
+        };
+        let telemetry = queue_store::telemetry_path(state);
+        std::fs::create_dir_all(telemetry.parent().unwrap()).unwrap();
+        std::fs::write(
+            &telemetry,
+            format!(
+                "{}\n{{torn\n{}\n",
+                start("20261209-builder-zzzzzz", 10),
+                start("20261209-builder-yyyyyy", 50)
+            ),
+        )
+        .unwrap();
+        let gauge = mv_state::gauge::store_path(state);
+        std::fs::write(&gauge, "{not json").unwrap();
+
+        let damaged = build(&config, state, None, now, |_| panic!("Herdr is down"));
+        assert_eq!(
+            damaged.fleet.degraded,
+            Some(FleetDegraded {
+                gauge_store: Some("unparseable"),
+                damaged_telemetry_lines: Some(1),
+            })
+        );
+        assert!(
+            damaged.fleet.dispatch_queue.is_some(),
+            "skipped telemetry lines never null the queue"
+        );
+        let json = encode(&damaged).unwrap();
+        assert!(
+            json.contains(
+                "\"degraded\":{\"gauge_store\":\"unparseable\",\"damaged_telemetry_lines\":1}"
+            ),
+            "{json}"
+        );
+        assert!(
+            !json.contains("gauge-state.json") && !json.contains("telemetry.jsonl"),
+            "no path in the feed: {json}"
+        );
+        let lines = plain(state);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!(
+                "degraded: gauge store {} did not parse (",
+                gauge.display()
+            )),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with("; quota gauges show as unknown"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "degraded: dispatch-queue telemetry {}: skipped 1 unreadable line(s) (line 2); \
+                 wait and ETA figures may be incomplete",
+                telemetry.display()
+            )
+        );
+
+        // A file that cannot be read at all: `"unreadable"` and `null`.
+        std::fs::remove_file(&gauge).unwrap();
+        std::fs::create_dir(&gauge).unwrap();
+        std::fs::remove_file(&telemetry).unwrap();
+        std::fs::create_dir(&telemetry).unwrap();
+        let unreadable = build(&config, state, None, now, |_| panic!("Herdr is down"));
+        assert_eq!(
+            unreadable.fleet.degraded,
+            Some(FleetDegraded {
+                gauge_store: Some("unreadable"),
+                damaged_telemetry_lines: None,
+            })
+        );
+        let json = encode(&unreadable).unwrap();
+        assert!(
+            json.contains(
+                "\"degraded\":{\"gauge_store\":\"unreadable\",\"damaged_telemetry_lines\":null}"
+            ),
+            "{json}"
+        );
+        let lines = plain(state);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(" is unreadable ("), "{lines:?}");
+        assert!(
+            lines[1].starts_with(&format!(
+                "degraded: cannot read dispatch-queue path {}: ",
+                telemetry.display()
+            )),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].ends_with("; wait and ETA figures may be incomplete"),
+            "{lines:?}"
+        );
+
+        // The named file is untrusted text: one sanitized line each.
+        let dirty = dir.path().join(format!("state{DIRTY}"));
+        std::fs::create_dir_all(&dirty).unwrap();
+        std::fs::write(mv_state::gauge::store_path(&dirty), "[").unwrap();
+        let lines = plain(&dirty);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_clean(&lines[0]);
+        assert!(!lines[0].contains('\n'), "{lines:?}");
+    }
+
+    /// Card `20261221-b-558966`: a regular `routing.log` holding one
+    /// non-UTF-8 byte, with no cursor, is unknown mail (`unread_mail:
+    /// null`), not an empty inbox; the history is still readable, so there
+    /// is no `error`. Revert check: fold it to high-water `0` again and
+    /// `unread_mail` reads `0`.
+    #[test]
+    fn non_utf8_routing_log_without_a_cursor_is_null_unread_mail_not_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let root = PathBuf::from(config.projects["alpha"].path.value().unwrap());
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let line = "2026-12-21T00:00:00Z\tevent=dispatch\ttask=20261221-scout-aaaaaa\trole=scout\taccount=seat-one\n";
+        std::fs::write(&log, line).unwrap();
+        assert!(!root.join(".multiverse/activity.cursor").exists());
+        let now = time::macros::datetime!(2026-12-21 00:05:00 UTC);
+        let project = || {
+            let doc = build(&config, dir.path(), None, now, |_| None);
+            serde_json::to_value(doc).unwrap()["projects"][0].clone()
+        };
+
+        let healthy = project();
+        assert_eq!(healthy["unread_mail"], 0, "{healthy}");
+
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.extend_from_slice(b"2026-12-21T00:00:01Z\tevent=note\tbody=\xff\n");
+        std::fs::write(&log, bytes).unwrap();
+        let damaged = project();
+        assert!(damaged["unread_mail"].is_null(), "{damaged}");
+        assert!(damaged.get("error").is_none(), "{damaged}");
+        assert_eq!(damaged["owed_replies"], 0, "{damaged}");
     }
 }

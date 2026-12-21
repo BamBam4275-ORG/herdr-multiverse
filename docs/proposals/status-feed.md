@@ -253,8 +253,22 @@ a routing retry marker, with `damaged_routing_lines: null`,
 `unrecorded_outcomes: 0`, and `retry_since: null` when no marker exists.
 Config placement, Nexus liveness, cycle sidecars, and healthy siblings
 remain available. A valid cursor ahead of readable history or an unreadable
-cursor also makes `unread_mail` null; a placeholder project path keeps its
+cursor also makes `unread_mail` null, as does a readable `routing.log` that
+is not UTF-8 (no mail `seq` can be read from it, so a missing cursor must
+not count as an empty inbox); a placeholder project path keeps its
 history counts and `seat_lanes` null.
+
+Damaged fleet state files are reported the same way at fleet level (card
+`20261221-b-35c372`). `<state>/gauge-state.json` and the dispatch queue's
+`telemetry.jsonl` are each read once per collection through their checked
+readers, which never print on stderr. When either is damaged, `fleet.degraded`
+says so with fixed enums and counts: `gauge_store` is `"unparseable"` or
+`"unreadable"` (and every `seats[].usage` is `null`), and
+`damaged_telemetry_lines` is the number of skipped lines (`null` when the
+file cannot be read; the wait roll-up uses the lines that parsed). The key is
+absent when both are healthy or missing. Plain `status` prints one
+`degraded:` line per damaged file, naming it and the skipped-line count, and
+the board prints the gauge-store line in its header.
 
 
 ### Freshness and staleness rules
@@ -437,6 +451,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 |---|---|
 | `fleet.own_queues[]` | One entry per `queue = "own"` project, in declaration order: its open worker lanes (`used`, or `null` for unreadable history) against its `max_lanes`, and its pinned `seat` or `null`. These lanes never count toward `fleet.max_concurrent`. `[]` when no project has its own queue |
 | `fleet.dispatch_queue` | Live fleet dispatch-queue tickets: `waiting` is the live ticket count; `by_project` is one entry per project that currently has tickets (name order), with that project's live `waiting` and `wait_seconds_p50` / `wait_seconds_max` from live waits plus telemetry start events (nearest-rank median, same roll-up as `multiverse queue --json`). `null` only when the store is unreadable (same unknown-store convention as `fleet.grants` / `fleet.heavy_slots`); an empty queue is `{ "waiting": 0, "by_project": [] }`. The readable object shape is unchanged. Additive; `schema_version` stays 1. A state-file fact, so `producer.herdr_ok: false` does not null it. Plain `status` (not `--json`) prints `queue: unreadable (corrupt ticket <file>); multiverse queue cancel <id>` when the store is unreadable, so that case does not look like an empty queue |
+| `fleet.degraded` | Present only when a fleet state file is damaged; absent otherwise, so existing documents are unchanged. `gauge_store`: `"unparseable"` (empty, corrupt or wrongly typed) or `"unreadable"` (a symlink, a directory, or a failed read) when `gauge-state.json` exists but was ignored, `null` for a healthy or missing store. `damaged_telemetry_lines`: dispatch-queue `telemetry.jsonl` lines skipped as unparseable (`0` when none, `null` when the file cannot be read). No path or error text. Additive; `schema_version` stays 1 |
 | `seats[].max_lanes` | `[seats.<seat>] max_lanes`, the operator ceiling; `null` when unset |
 | `seats[].effective_cap` | The cap dispatch enforces across every project: the lower of `cap` (the `accounts limit` state cap) and `max_lanes`; `null` when neither is set. Compare it with `seats[].open` for used/cap |
 | `projects[].seat` | The project's seat pin, or `null` |

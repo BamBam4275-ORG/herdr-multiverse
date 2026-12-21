@@ -21,7 +21,13 @@
 //! frame's own reconcile append failed, else `<name>: routing retry pending
 //! since <stamp> (N outcomes not recorded)` while sweep's retry marker is
 //! present, and `<name>: N damaged routing lines skipped` when the log holds
-//! lines every fold dropped. A healthy fleet adds no line.
+//! lines every fold dropped. A healthy fleet adds no line. A damaged
+//! `gauge-state.json` adds one fleet line, `degraded: gauge store <file> ...;
+//! quota gauges show as unknown` (card `20261221-b-35c372`), read through
+//! the non-printing `mv_state::gauge::read` once per poll and never written
+//! to stderr, which `board --watch` would overdraw. A `routing.log` that is
+//! not UTF-8 reads as `mail unreadable` on the MAIL card, never an empty
+//! inbox (card `20261221-b-558966`).
 //!
 //! Remaining resolution details:
 //!
@@ -725,10 +731,39 @@ fn claude_transcript_parse_count() -> u32 {
     CLAUDE_TRANSCRIPT_PARSES.with(std::cell::Cell::get)
 }
 
-fn load_gauges(state_dir: &Path) -> mv_state::gauge::GaugeMap {
+/// One poll's gauge-store read. [`mv_state::gauge::read`], not `load`: a
+/// damaged store comes back as a warning the frame renders in its header
+/// ([`gauge_degraded_line`]) instead of a line on stderr.
+fn load_gauges(state_dir: &Path) -> mv_state::gauge::GaugeRead {
     #[cfg(test)]
     GAUGE_LOADS.with(|count| count.set(count.get() + 1));
-    mv_state::gauge::load(state_dir)
+    mv_state::gauge::read(state_dir)
+}
+
+/// A damaged gauge store's one display line, shared by the board header
+/// and plain `status`: [`mv_state::gauge::read`]'s warning (it names the
+/// file and why it was ignored) as a `degraded:` line. Callers sanitize.
+pub(super) fn gauge_degraded_line(warning: &str) -> String {
+    format!(
+        "degraded: {}",
+        warning.strip_prefix("warning: ").unwrap_or(warning)
+    )
+}
+
+/// [`breaker::pool_status`] against a gauge map this poll already read.
+/// `pool_status` re-reads the store through `mv_state::gauge::load`, which
+/// prints a damaged store's warning on stderr; the board and `status`
+/// report that store in their own output instead (card
+/// `20261221-b-35c372`). Same entry, gauge, and clock as `pool_status`.
+pub(super) fn pool_status_with_gauges(
+    state_dir: &Path,
+    pool: &str,
+    gauges: &mv_state::gauge::GaugeMap,
+) -> breaker::BreakerStatus {
+    let now = OffsetDateTime::now_utc();
+    let entries = mv_state::breaker_store::load(state_dir);
+    let gauge = gauges.get(pool).and_then(breaker::gauge_reading_from_entry);
+    breaker::read_status(entries.get(pool), gauge.as_ref(), now)
 }
 
 /// Log-derived folds for one project. Bytes of `routing.log` are dropped
@@ -743,7 +778,10 @@ struct ProjectEntry {
     backlog: Vec<BacklogItem>,
     inbox: Result<Vec<MessageRecord>, DamagedFold>,
     closes: Result<Vec<CloseRecord>, DamagedFold>,
-    high_water: u64,
+    /// The log's highest mail `seq`; `None` when `routing.log` is not
+    /// UTF-8 and no `seq` could be read, so MAIL shows `mail unreadable`
+    /// rather than an empty inbox (card `20261221-b-558966`).
+    high_water: Option<u64>,
     /// Routing lines every fold above skipped because they failed to
     /// parse — shown in the board header so an incomplete history is
     /// labelled as such (card `20261218-b-79595e`). Newer-schema records
@@ -886,9 +924,11 @@ fn load_project_entry(project: &Project, root: &Path, now: Instant, poll: u64) -
             mv_state::activity::ProjectLog::own_updates_and_closes_from_text(text)
                 .map(|(_, closes)| closes)
                 .map_err(|_| DamagedFold),
-            mv_state::activity::ProjectLog::high_water_seq_from_text(text),
+            Some(mv_state::activity::ProjectLog::high_water_seq_from_text(
+                text,
+            )),
         ),
-        Err(_) => (Err(DamagedFold), Err(DamagedFold), 0),
+        Err(_) => (Err(DamagedFold), Err(DamagedFold), None),
     };
     ProjectEntry {
         key: snapshot.key,
@@ -1119,7 +1159,7 @@ impl LiveSource {
         as_of: &str,
         now: OffsetDateTime,
     ) -> AccountSnapshot {
-        let gauges = load_gauges(&self.state_dir);
+        let gauges = load_gauges(&self.state_dir).map;
         let mut poll_tokens = HashMap::new();
         let counts = agents.map(|list| super::fleet_facts::cap_counts(&self.config, list, now));
         self.account_snapshot_with(
@@ -1141,7 +1181,7 @@ impl LiveSource {
         gauges: &mv_state::gauge::GaugeMap,
         poll_tokens: &mut HashMap<Tokens24hKey, Option<String>>,
     ) -> AccountSnapshot {
-        let status = breaker::pool_status(&self.state_dir, &account.pool);
+        let status = pool_status_with_gauges(&self.state_dir, &account.pool, gauges);
         // Both cap and lend are seat-state, written by `accounts limit`/
         // `accounts lend` keyed by the account's own config name.
         // The shared cap snapshot uses account shorts for its count keys;
@@ -1427,12 +1467,26 @@ impl LiveSource {
         }
     }
 
+    #[cfg(test)]
     fn fleet_health(
         &self,
         view: &[Project],
         agents: Option<&[LiveAgent]>,
         now: OffsetDateTime,
     ) -> FleetHealth {
+        self.fleet_health_and_gauge_warning(view, agents, now).0
+    }
+
+    /// The ACCOUNTS/SEATS/MAIL/... fleet health for one poll, plus the
+    /// damaged gauge store's warning from that poll's one
+    /// [`load_gauges`] read (`None` for a healthy or missing store, or when
+    /// no account is configured and the store is not read at all).
+    fn fleet_health_and_gauge_warning(
+        &self,
+        view: &[Project],
+        agents: Option<&[LiveAgent]>,
+        now: OffsetDateTime,
+    ) -> (FleetHealth, Option<String>) {
         let as_of = clock_hhmm(now);
         let mut accounts: Vec<&Account> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1447,7 +1501,10 @@ impl LiveSource {
         } else {
             Some(GrantReservations::default())
         };
-        let gauges = if accounts.is_empty() {
+        let mv_state::gauge::GaugeRead {
+            map: gauges,
+            warning: gauge_warning,
+        } = if accounts.is_empty() {
             Default::default()
         } else {
             load_gauges(&self.state_dir)
@@ -1480,7 +1537,7 @@ impl LiveSource {
         let (cycling, parked) = cycling_and_parked(&self.config, view, agents);
         let cycling_names: HashSet<String> = cycling.iter().map(|p| p.name.clone()).collect();
         let herdr_ok = agents.is_some();
-        FleetHealth {
+        let health = FleetHealth {
             accounts,
             // `running` is only knowable once Herdr answered; `capacity` is
             // config and stays known even when it did not (matches
@@ -1494,7 +1551,8 @@ impl LiveSource {
             last_cycle: self.last_cycle_entries(view, &cycling_names, &parked, herdr_ok, now),
             grants: grants_snapshot(reservations.as_ref(), now),
             review: self.review_entries(view),
-        }
+        };
+        (health, gauge_warning)
     }
 
     /// The REVIEW card: each project in view pinned to one seat, or with
@@ -1576,7 +1634,11 @@ impl LiveSource {
                 let dormant = herdr_ok && !project.autostart && offline;
                 let fold = self.project_fold(project, &root);
                 let inbox = fold.inbox.as_deref().unwrap_or(&[]);
-                match mail_state_from(&root, inbox, fold.high_water) {
+                let mail = match fold.high_water {
+                    Some(high_water) => mail_state_from(&root, inbox, high_water),
+                    None => MailState::Unreadable,
+                };
+                match mail {
                     MailState::CursorAhead { cursor, high_water } => MailEntry {
                         project: format!("⚠ {label}"),
                         unread: 0,
@@ -1908,7 +1970,8 @@ impl LiveSource {
                         }
                     }
                 }
-                let fleet_health = self.fleet_health(&projects, agents.as_deref(), now);
+                let (fleet_health, gauge_warning) =
+                    self.fleet_health_and_gauge_warning(&projects, agents.as_deref(), now);
                 let view = if projects.len() == 1 {
                     BoardView::Project(BoardSnapshot {
                         project: self.project_snapshot(
@@ -1932,8 +1995,11 @@ impl LiveSource {
                 };
                 // Card `20261218-b-79595e`: per-project degraded state joins
                 // the Herdr banner in the header's warning area.
+                // Card `20261221-b-35c372`: a damaged gauge store is one
+                // fleet line here, never stderr under the alternate screen.
                 let mut warnings: Vec<String> = banner
                     .into_iter()
+                    .chain(gauge_warning.as_deref().map(gauge_degraded_line))
                     .map(|line| mv_board::layout::sanitize_field(&line))
                     .collect();
                 warnings.extend(self.degraded_lines(&projects, &reconcile_failed));
@@ -8759,5 +8825,166 @@ esac"#,
             "snapshot and render of 5000 tasks took {:?}",
             started.elapsed()
         );
+    }
+
+    /// Card `20261221-b-35c372`: one project with one seat, whose state dir
+    /// holds `gauge` as `gauge-state.json` when `Some`. Returns one frame's
+    /// header, how many gauge reads that poll made, and the store path.
+    fn gauge_frame_header(tag: &str, gauge: Option<&[u8]>) -> (String, u32, PathBuf) {
+        let root = target_project(tag);
+        let project = root.join("demo");
+        std::fs::create_dir_all(project.join(".multiverse")).unwrap();
+        std::fs::write(project.join(".multiverse/routing.log"), "").unwrap();
+        let codex_home = root.join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = mv_state::gauge::store_path(&state_dir);
+        if let Some(bytes) = gauge {
+            std::fs::write(&store, bytes).unwrap();
+        }
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.demo]\npath = {:?}\n\n\
+                 [accounts.codex-a]\nkind = \"codex\"\nvendor = \"codex\"\nshort = \"cx\"\npool = \"codex:a\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\n",
+                project.to_str().unwrap(),
+                codex_home.to_str().unwrap(),
+            ),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut source = live_source(config, &state_dir);
+        source.read_only = true;
+        let (_fake_dir, fake) = fake_herdr_in_target(r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+        let _herdr = HerdrEnvGuard::set(&fake);
+        reset_gauge_load_count();
+        let (header, _) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+        (header.unwrap_or_default(), gauge_load_count(), store)
+    }
+
+    /// Card `20261221-b-35c372`: a damaged `gauge-state.json` is one
+    /// sanitized `degraded:` header line naming the file, from the poll's
+    /// single gauge read; a missing store adds none. Revert check: read
+    /// through `gauge::load` in `load_gauges` again and the line is gone.
+    #[test]
+    fn damaged_gauge_store_is_one_header_line_from_one_read_per_poll() {
+        let (healthy, reads, _) = gauge_frame_header("gauge-missing", None);
+        assert_eq!(reads, 1, "one gauge read per poll");
+        assert!(!healthy.contains("gauge store"), "{healthy}");
+
+        let (header, reads, store) = gauge_frame_header("gauge-damaged", Some(b"{not json"));
+        assert_eq!(reads, 1, "still one gauge read per poll when damaged");
+        let lines: Vec<&str> = header
+            .lines()
+            .filter(|line| line.contains("gauge store"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{header}");
+        assert!(
+            lines[0].starts_with(&format!(
+                "degraded: gauge store {} did not parse (",
+                store.display()
+            )),
+            "{header}"
+        );
+        assert!(
+            lines[0].ends_with("; quota gauges show as unknown"),
+            "{header}"
+        );
+        assert_eq!(lines[0], mv_board::layout::sanitize_field(lines[0]));
+    }
+
+    /// Card `20261221-b-35c372`: `board --watch` draws in the alternate
+    /// screen, so a frame over a damaged gauge store prints nothing on
+    /// stderr — neither from `load_gauges` nor from the breaker view
+    /// (`breaker::pool_status` re-reads the store through the printing
+    /// `gauge::load`). libtest captures `eprintln!`, so the frame runs in a
+    /// child copy of this test binary with `--nocapture`, and the parent
+    /// reads the child's real stderr. Revert check: put
+    /// `breaker::pool_status` back in `account_snapshot_with` and the
+    /// child's stderr carries the gauge warning.
+    #[test]
+    fn board_frame_over_a_damaged_gauge_store_writes_nothing_to_stderr() {
+        const CHILD: &str = "MV_CLI_BOARD_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (header, _, _) = gauge_frame_header("gauge-stderr-child", Some(b"[1, 2"));
+            assert!(header.contains("degraded: gauge store "), "{header}");
+            return;
+        }
+        let path = module_path!();
+        let name = format!(
+            "{}::board_frame_over_a_damaged_gauge_store_writes_nothing_to_stderr",
+            path.split_once("::").map_or(path, |(_, rest)| rest)
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child must have run exactly this test:\n{stdout}"
+        );
+        assert!(stderr.is_empty(), "board wrote to stderr:\n{stderr}");
+    }
+
+    /// Card `20261221-b-558966`: a `routing.log` that is not UTF-8, with no
+    /// cursor, is `mail unreadable` on the MAIL card, never an empty inbox;
+    /// a UTF-8 sibling with no cursor still reads normally. Revert check:
+    /// fold the non-UTF-8 log to high-water `0` again and `bad` reads as
+    /// `offline (no live Nexus)` with 0 unread.
+    #[test]
+    fn non_utf8_routing_log_without_a_cursor_is_mail_unreadable_not_empty() {
+        let root = target_project("mail-non-utf8");
+        let good = root.join("good");
+        let bad = root.join("bad");
+        let line = "2026-12-21T00:00:00Z\tevent=dispatch\ttask=20261221-scout-aaaaaa\trole=scout\taccount=seat\n";
+        for dir in [&good, &bad] {
+            std::fs::create_dir_all(dir.join(".multiverse")).unwrap();
+        }
+        std::fs::write(good.join(".multiverse/routing.log"), line).unwrap();
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.extend_from_slice(b"2026-12-21T00:00:01Z\tevent=note\tbody=\xff\n");
+        std::fs::write(bad.join(".multiverse/routing.log"), bytes).unwrap();
+        for dir in [&good, &bad] {
+            assert!(!dir.join(".multiverse/activity.cursor").exists());
+        }
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.bad]\npath = {:?}\n[projects.good]\npath = {:?}\n",
+                bad.to_str().unwrap(),
+                good.to_str().unwrap(),
+            ),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let source = live_source(config, &root.join("state"));
+        let view = projects_in_declaration_order(&source.config);
+        let health = source.fleet_health(&view, None, now_utc());
+        let entry = |project: &str| {
+            health
+                .mail
+                .iter()
+                .find(|entry| entry.project == project)
+                .unwrap_or_else(|| panic!("{project}: {:?}", health.mail))
+        };
+        assert_eq!(
+            entry("good").last_look_age.as_deref(),
+            Some("offline (no live Nexus)")
+        );
+        assert_eq!(
+            entry("bad").last_look_age.as_deref(),
+            Some("mail unreadable")
+        );
+        assert_eq!(entry("bad").unread, 0);
     }
 }
