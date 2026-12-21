@@ -9,6 +9,74 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.67] - 2026-12-21
+
+### Fixed
+
+- Board: a terminal narrower than 10 columns or shorter than 3 rows now
+  renders a single `terminal too small` line (clipped to the width, so empty
+  at width 0) instead of border fragments, and the account, status and
+  column renderers emit nothing at width 0. `board --watch` requests a fresh
+  render immediately on resize and never repaints the old-size frame.
+- Board and `workers`: large fleets no longer pay per-task scans of the live
+  agent list or per-agent rescans of configured worker and Nexus names.
+- CLI: an unreadable `routing.log` no longer reads as an empty history in
+  `sweep`, `status` or dispatch's routing lookups. `sweep` prints
+  `<project>: degraded: routing history unreadable: <path>: <reason>;
+  reconcile skipped` for that project, skips its pass, keeps its queued
+  tickets waiting, and sweeps the rest of the fleet. `status --json` gives
+  the project an `error` string naming `.multiverse/routing.log` and nulls
+  its history fields (`lanes`, `owed_replies`, `unread_mail`, `p1_open`,
+  `seat_lanes`, `borrowed_critics`, `degraded.damaged_routing_lines`,
+  `fleet.own_queues[].used`). Plain `status` prints it as a `degraded:`
+  line. `--reviewing` lane resolution, the Critic author-vendor exclusion,
+  and the reviewer budget refuse instead of reading the task as never
+  dispatched.
+- State: the routing-history check opens `routing.log` once with
+  `O_NOFOLLOW` (non-blocking, so a FIFO cannot stall it), `fstat`s that
+  descriptor, and reads the same descriptor. A path swapped in after the
+  check is never followed.
+- CLI: `sweep` reads Herdr's `agent list` through the strict listing parser
+  that `board`, `status` and dispatch already use. A malformed reply (no
+  `result.agents` array, or a record that is not an object or has no
+  string `pane_id`) is a failed listing, not an empty roster. That tick
+  makes no reconcile or queue-drain decision. It prints the reason on
+  stderr and `queue: N waiting; drain skipped (herdr listing unavailable)`
+  when tickets wait, and the next tick retries.
+- Sweep and status now share one checked routing-history snapshot per project
+  across task, mail, placement and degraded-state reads. Cleanup refuses
+  symlink and FIFO history, unreadable dispatch lookups exit 1, and status
+  emits `degraded.damaged_routing_lines: null` even without a retry marker.
+- Sweep dry runs reuse their checked task and backlog snapshots even when
+  reconciliation reports would-be writes, so a later log replacement
+  cannot redirect backlog reads or block the preview on a FIFO.
+- Plugin scripts: while the test guard `MV_TEST_FORBID_REAL_HERDR` is set,
+  `scripts/open-dashboard.sh` refuses (exit 3) to fall back to a bare `herdr`
+  on PATH, and the rehearsal scripts refuse a caller-supplied fake Herdr that
+  does not resolve inside the checkout. A real install still finds Herdr
+  through `HERDR_BIN_PATH` or PATH as before.
+- `scripts/rehearsal/live_smoke.sh` now requires `MV_LIVE_SMOKE=1` plus
+  `--confirm-real-herdr`, refuses under the test guard, and gives the seat a
+  throwaway Claude config dir unless `--real-claude-config` is passed.
+- Cutover and parity rehearsals keep a configured project path containing
+  spaces as one project instead of splitting it; the parity scripts no longer
+  rely on BSD-only `sed -i ''`, and no longer hide a failed report helper or
+  setup step behind a pipeline.
+- `scripts/reconcile-event.sh` serializes its per-task debounce stamp with an
+  atomic lock, so concurrent events for one task reconcile once.
+- Board: the scope header and message lines (such as `no active projects`)
+  are now clipped to the terminal width like the rest of the board, each
+  line of a multi-line header separately. Below 10 columns or 3 rows the
+  board prints only the single `terminal too small` line, with no header
+  above it.
+- Heavy queue readers accept unknown fields in holder, ticket, and grant
+  records so additive fields do not break binaries sharing a schema version.
+  Unsupported ticket and holder schema versions and invalid known fields
+  remain errors; readers leave foreign record contents unchanged.
+- CLI: sanitize terminal controls in board messages and plain workers and tasks
+  output, showing embedded field newlines as visible `\n` escapes while keeping
+  ordinary output and JSON unchanged.
+
 ## [0.1.66] - 2026-12-21
 
 ### Fixed
