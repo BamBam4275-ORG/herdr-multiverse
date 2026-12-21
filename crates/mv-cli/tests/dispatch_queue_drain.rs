@@ -1974,13 +1974,153 @@ fn direct_dispatch_refuses_unreadable_history_in_any_project() {
             let output = dispatch(&sandbox, &args);
             assert_code(&output, 1);
             let error = stderr(&output);
-            assert!(error.contains("routing history unreadable"), "{error}");
+            let refusal = error
+                .lines()
+                .find(|line| line.contains("routing history unreadable"))
+                .unwrap_or_else(|| panic!("missing history refusal: {error}"));
+            let prefix = if shared {
+                "while dispatching to \"local\": routing history unreadable: "
+            } else {
+                "project \"local\": routing history unreadable: "
+            };
+            assert!(refusal.starts_with(prefix), "{error}");
             assert!(error.contains(log.to_str().unwrap()), "{error}");
             assert!(error.contains(project), "{error}");
             assert!(log.is_dir());
             assert!(waiting(&sandbox).is_empty());
         }
     }
+}
+
+/// Own queues need their own history, but uncapped on-pin seats do not
+/// consume fleet occupancy at either planning or final admission.
+#[test]
+fn own_queue_on_pin_dispatch_ignores_unreadable_foreign_history() {
+    for dry_run in [false, true] {
+        let sandbox = Sandbox::new();
+        configure(&sandbox, 1, "", "max_lanes = 2\nseat = \"seat-a\"");
+        let log = sandbox.recipient.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let mut args = vec!["Inspect this isolated project", "--role", "scout", "--yes"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let output = dispatch(&sandbox, &args);
+        assert_code(&output, 0);
+        assert!(waiting(&sandbox).is_empty(), "{}", stdout(&output));
+        if !dry_run {
+            assert!(routing_log(&sandbox.project).contains("event=started"));
+        }
+        assert!(log.is_dir());
+    }
+}
+
+#[test]
+fn own_queue_on_pin_dispatch_refuses_unreadable_own_history() {
+    for dry_run in [false, true] {
+        let sandbox = Sandbox::new();
+        configure(&sandbox, 1, "", "max_lanes = 2\nseat = \"seat-a\"");
+        let log = sandbox.project.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let mut args = vec!["Inspect this isolated project", "--role", "scout", "--yes"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let output = dispatch(&sandbox, &args);
+        assert_code(&output, 1);
+        assert!(
+            stderr(&output).starts_with("project \"local\": routing history unreadable: "),
+            "{}",
+            stderr(&output)
+        );
+        assert!(log.is_dir());
+        assert!(waiting(&sandbox).is_empty());
+    }
+}
+
+#[test]
+fn own_queue_off_pin_dispatch_refuses_unreadable_foreign_history() {
+    for dry_run in [false, true] {
+        let sandbox = Sandbox::new();
+        configure(
+            &sandbox,
+            10,
+            "",
+            "max_lanes = 2\nseat = \"seat-a\"\nborrow_critic = true",
+        );
+        let log = sandbox.recipient.join(".multiverse/routing.log");
+        fs::create_dir_all(&log).unwrap();
+        let mut args = vec![
+            "Review this isolated project",
+            "--role",
+            "critic",
+            "--exclude-vendor",
+            "vendor-a",
+            "--yes",
+        ];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let output = dispatch(&sandbox, &args);
+        assert_code(&output, 1);
+        assert!(
+            stderr(&output)
+                .contains("while dispatching to \"local\": routing history unreadable: "),
+            "{}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).contains(log.to_str().unwrap()));
+        assert!(waiting(&sandbox).is_empty());
+    }
+}
+
+#[test]
+fn own_queue_on_pin_seat_cap_refuses_unreadable_foreign_history() {
+    let sandbox = Sandbox::new();
+    configure(
+        &sandbox,
+        10,
+        "[seats.seat-a]\nmax_lanes = 2",
+        "max_lanes = 2\nseat = \"seat-a\"",
+    );
+    let log = sandbox.recipient.join(".multiverse/routing.log");
+    fs::create_dir_all(&log).unwrap();
+    let output = scout(&sandbox, "Inspect this isolated project");
+    assert_code(&output, 1);
+    assert!(
+        stderr(&output).contains("while dispatching to \"local\": routing history unreadable: "),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains(log.to_str().unwrap()));
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// A failed fleet snapshot must not block an eligible own-queue ticket.
+#[test]
+fn own_queue_drain_starts_next_to_unreadable_foreign_history() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "max_lanes = 1\nseat = \"seat-a\"");
+    running_lane(
+        &sandbox.project,
+        "local",
+        "20261221-scout-aaaaaa",
+        "local-scou-sa",
+    );
+    let task = queued_task(&scout(&sandbox, "Inspect this isolated project"));
+    fs::remove_file(sandbox.project.join(".multiverse/routing.log")).unwrap();
+    let log = sandbox.recipient.join(".multiverse/routing.log");
+    fs::create_dir_all(&log).unwrap();
+
+    let output = reconcile(&sandbox);
+    assert!(
+        started_pane(&sandbox.project, &task).is_some(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+    assert!(log.is_dir());
 }
 
 #[test]
