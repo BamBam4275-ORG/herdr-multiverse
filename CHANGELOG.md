@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.63] - 2026-12-21
+
+### Changed
+
+- Prompts: the Builder and Scout role prompts now say where to put the fake
+  Herdr binary for `HERDR_BIN_PATH` — inside the lane's own worktree (e.g.
+  `"$PWD/target/fake-herdr/herdr"`, git-ignored), never under `/tmp` or
+  another shared directory — and that `multiverse heavy run` itself does not
+  reach Herdr and needs no fake.
+
+### Fixed
+
+- Dispatch: a plain `dispatch` that fails before its routing-log record
+  rolls back its task directory and fresh writer lane, branch and base ref.
+  Lane cleanup exempts only this attempt's exact, unchanged brief, input
+  copies, cited-result copies and generated lane ignore marker. Any other
+  tracked, staged, untracked or ignored file, including other `.multiverse/`
+  state, keeps the lane with a warning. Commits, live panes, failed Git checks
+  and unavailable pane listings also keep the lane. An unreadable routing log
+  keeps all artifacts, including queued readers' and adopted lanes' task
+  and input directories before or after a failed start, and retains the
+  queue ticket with a reason. Recorded failed starts remain unchanged.
+  Queue drain uses the same lane
+  checks and retains earlier lanes whose files it cannot prove it owns.
+
 ## [0.1.62] - 2026-12-20
 
 ### Changed
