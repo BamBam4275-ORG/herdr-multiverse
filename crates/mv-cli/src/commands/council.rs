@@ -455,7 +455,7 @@ fn live_seat_counts(
 }
 
 fn history_error(project: &str, error: mv_state::log::HistoryUnreadable) -> EngineError {
-    EngineError::Refused(format!("project {project:?}: {error}"))
+    EngineError::Refused(super::dispatch::routing_history_refusal(project, error))
 }
 
 /// One listing, folded through the fleet's shared cap snapshot.
@@ -1272,8 +1272,43 @@ mod tests {
             EngineError::Refused(message) => message,
             other => panic!("expected Refused, got {other:?}"),
         };
-        assert!(message.contains("routing history unreadable"), "{message}");
+        assert!(
+            message.starts_with("project \"demo\": routing history unreadable: "),
+            "{message}"
+        );
         assert!(message.contains("demo"), "{message}");
+    }
+
+    #[test]
+    fn council_foreign_history_refusal_names_dispatch_context() {
+        let root = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let config = load::load_config_str(
+            &format!(
+                "[projects.local]\npath = {:?}\n[projects.shared]\npath = {:?}\n",
+                root.path().to_string_lossy(),
+                foreign.path().to_string_lossy(),
+            ),
+            &root.path().join("config.toml"),
+        )
+        .unwrap();
+        let log = foreign
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let error =
+            super::super::dispatch::fleet_capacity_snapshot(&config, "local", None).unwrap_err();
+        let EngineError::Refused(message) = history_error("local", error) else {
+            panic!("expected history refusal");
+        };
+        assert!(
+            message.starts_with("while dispatching to \"local\": routing history unreadable: "),
+            "{message}"
+        );
+        assert!(message.contains(log.to_str().unwrap()), "{message}");
+        assert!(message.contains("project \"shared\":"), "{message}");
     }
 
     /// Backlog `20261108-b-49556b`: `RealEngine::resolve` (`council.rs`

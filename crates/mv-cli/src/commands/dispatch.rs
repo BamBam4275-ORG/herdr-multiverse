@@ -2061,11 +2061,11 @@ pub(super) fn fleet_histories_reads() -> u32 {
     FLEET_HISTORIES_READS.with(std::cell::Cell::get)
 }
 
+type FleetHistories = Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)>;
+
 /// Every resolvable project's task history, once per distinct root — two
 /// config entries naming the same checkout must not count its lanes twice.
-fn fleet_histories(
-    config: &Config,
-) -> Result<Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)>, mv_state::log::HistoryUnreadable> {
+fn fleet_histories(config: &Config) -> Result<FleetHistories, mv_state::log::HistoryUnreadable> {
     #[cfg(test)]
     FLEET_HISTORIES_READS.with(|count| count.set(count.get() + 1));
     let mut histories: Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)> = Vec::new();
@@ -3020,6 +3020,20 @@ fn load_grants_for_plan(
     load_grants_for_plan_with_warn(state_dir, warned, |msg| eprintln!("{msg}"))
 }
 
+/// Fleet readers annotate the culprit in `reason`; local readers leave it bare.
+pub(super) fn routing_history_refusal(
+    project: &str,
+    error: mv_state::log::HistoryUnreadable,
+) -> String {
+    if error.reason.starts_with("project ")
+        && !error.reason.starts_with(&format!("project {project:?}: "))
+    {
+        format!("while dispatching to {project:?}: {error}")
+    } else {
+        format!("project {project:?}: {error}")
+    }
+}
+
 fn to_engine_error(
     error: engine_dispatch::DispatchError,
     role_display: &str,
@@ -3054,8 +3068,8 @@ fn to_engine_error(
         | engine_dispatch::DispatchError::SeatPinExcluded { .. }) => {
             EngineError::Refused(pin.to_string())
         }
-        history @ engine_dispatch::DispatchError::RoutingHistoryUnreadable(_) => {
-            EngineError::Refused(format!("project {project:?}: {history}"))
+        engine_dispatch::DispatchError::RoutingHistoryUnreadable(history) => {
+            EngineError::Refused(routing_history_refusal(project, history))
         }
         // A fleet-cap refusal already leads with the `workers N/CAP` count
         // in `DispatchError`'s own `Display` (card `20261122-b-8a6be8`).
@@ -4129,33 +4143,42 @@ impl RealEngine {
         // count would refuse.
         let round_live = round_listing
             .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
-        let fleet_capacity = || {
-            let snapshot = fleet_capacity_snapshot(&config, &project_name, round_live.as_ref())?;
+        let project_capacity = || {
             Ok::<_, mv_state::log::HistoryUnreadable>(engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
-                fleet_open: snapshot.occupied.total(),
+                fleet_open: 0,
                 project_open: live_project_open(&project_root, &config, round_live.as_ref())?,
                 project_min_slots: project.min_slots,
                 project_max_slots: project.max_slots,
+                other_floor_gaps: Vec::new(),
+                occupied: engine_dispatch::OccupiedList::default(),
+                batch_count: 1,
+            })
+        };
+        let fleet_capacity = || {
+            let inputs = project_capacity()?;
+            let snapshot = fleet_capacity_snapshot(&config, &project_name, round_live.as_ref())?;
+            Ok::<_, mv_state::log::HistoryUnreadable>(engine_dispatch::FleetCapacityInputs {
+                fleet_open: snapshot.occupied.total(),
                 other_floor_gaps: snapshot.other_floor_gaps,
                 occupied: snapshot.occupied,
-                batch_count: 1,
+                ..inputs
             })
         };
         let mut capacity_source = || {
             if ignore_capacity {
                 return Ok(mv_engine::queue::unbounded_capacity_inputs());
             }
-            let mut inputs = fleet_capacity()?;
             // Card 20261207-b-540d0a: an own queue checks its own lanes
             // against its own `max_lanes`, never the fleet's count.
             if let Some(max_lanes) = placement.max_lanes {
                 return Ok(engine_dispatch::own_queue_capacity_inputs(
-                    &inputs,
+                    &project_capacity()?,
                     project_worker_lanes(&project_root)?,
                     max_lanes,
                 ));
             }
+            let mut inputs = fleet_capacity()?;
             // Card 20261116-b-8b5b22: the conservative count above already
             // matches today's behavior and costs no Herdr round trip — pay
             // for a live `agent list` only when that conservative count
@@ -5248,7 +5271,7 @@ fn drain_queue_checked(
         state_dir,
         started_this_drain: Vec::new(),
         round_listing: None,
-        round_histories: Vec::new(),
+        round_histories: None,
     };
     let report = match mv_engine::queue::drain(&store, settings, &mut host) {
         Ok(report) => report,
@@ -5682,9 +5705,9 @@ struct RealDrainHost {
     /// first listing; `Some(Err)` is a failed listing that already ended
     /// the round as blocked, kept so a later count still fails closed.
     round_listing: Option<Result<CommandResult, AgentListError>>,
-    /// Checked once before probing; fairness uses this snapshot, never an
-    /// empty fallback on a failed read. Admission still re-reads under lock.
-    round_histories: Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)>,
+    /// Checked lazily for fleet fairness, so a foreign history cannot block
+    /// an own-queue ticket. Admission still re-reads under lock.
+    round_histories: Option<Result<FleetHistories, mv_state::log::HistoryUnreadable>>,
 }
 
 /// A drained ticket started and countable, waiting for its prompt.
@@ -5853,19 +5876,11 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
 
     fn begin_round(&mut self) -> Option<String> {
         self.round_listing = None;
+        self.round_histories = None;
         match live_agent_listing_fresh() {
             Ok(result) => {
                 self.round_listing = Some(Ok(result));
-                match fleet_histories(&self.config) {
-                    Ok(histories) => {
-                        self.round_histories = histories;
-                        None
-                    }
-                    Err(error) => {
-                        self.round_histories.clear();
-                        Some(error.to_string())
-                    }
-                }
+                None
             }
             Err(kind) => {
                 self.round_listing = Some(Err(kind));
@@ -5922,8 +5937,15 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             return 0;
         };
         let live = self.round_live_statuses();
-        let Some((_, tasks)) = self.round_histories.iter().find(|(seen, _)| *seen == root) else {
-            // Only unresolved projects are absent after a successful begin_round.
+        let histories = self
+            .round_histories
+            .get_or_insert_with(|| fleet_histories(&self.config));
+        let Ok(histories) = histories else {
+            // Unknown fleet history never gives a project fairness headroom.
+            return u32::MAX;
+        };
+        let Some((_, tasks)) = histories.iter().find(|(seen, _)| *seen == root) else {
+            // Only unresolved projects are absent after a successful read.
             return 0;
         };
         let occupied = fleet_worker_occupancy_from_tagged(
@@ -7931,13 +7953,10 @@ impl DispatchStore for RealDispatchStore {
             self.role.config_key(),
             now_unix,
         );
-        let snapshot =
-            fleet_capacity_snapshot(&self.config, &self.project_name, live_statuses.as_ref())
-                .map_err(|error| RunnerError::Refused(error.to_string()))?;
         let project = &self.config.projects[&self.project_name];
         let mut capacity = engine_dispatch::FleetCapacityInputs {
             max_concurrent: self.config.max_concurrent,
-            fleet_open: snapshot.occupied.total(),
+            fleet_open: 0,
             project_open: live_project_open(
                 &self.project_root,
                 &self.config,
@@ -7948,15 +7967,25 @@ impl DispatchStore for RealDispatchStore {
             })?,
             project_min_slots: project.min_slots,
             project_max_slots: project.max_slots,
-            other_floor_gaps: snapshot.other_floor_gaps,
-            occupied: snapshot.occupied,
+            other_floor_gaps: Vec::new(),
+            occupied: engine_dispatch::OccupiedList::default(),
             batch_count: 1,
         };
+        let off_pin = placement.is_own_queue()
+            && seat_is_off_pin(&self.config, &self.project_name, &self.account.name);
+        if !placement.is_own_queue() || off_pin {
+            let snapshot =
+                fleet_capacity_snapshot(&self.config, &self.project_name, live_statuses.as_ref())
+                    .map_err(|error| {
+                    RunnerError::Refused(routing_history_refusal(&self.project_name, error))
+                })?;
+            capacity.fleet_open = snapshot.occupied.total();
+            capacity.other_floor_gaps = snapshot.other_floor_gaps;
+            capacity.occupied = snapshot.occupied;
+        }
         // The same off-pin fleet gate plan time applied, against this live
         // count: kept before the own-queue substitution below replaces it.
-        let off_pin_fleet = (placement.is_own_queue()
-            && seat_is_off_pin(&self.config, &self.project_name, &self.account.name))
-        .then(|| capacity.clone());
+        let off_pin_fleet = off_pin.then(|| capacity.clone());
         // Card 20261207-b-540d0a: the same own-queue substitution plan
         // time made — its own lanes against its hard `max_lanes`; grants
         // may authorize a role but cannot bypass this limit.
@@ -8024,20 +8053,31 @@ impl DispatchStore for RealDispatchStore {
         }
 
         let quota = dispatch_quota_snapshot(&self.config, &self.config_dir);
-        let live_counts = listing
-            .as_ref()
-            .ok()
-            .filter(|_| live_statuses.is_some())
-            .map(|result| open_counts_from_listing(&self.config, result))
-            .transpose()
-            .map_err(|error| RunnerError::Refused(error.to_string()))?;
         let mut seat = seat_from_account(
             &self.account,
             &self.config_dir,
-            &live_counts,
+            &None,
             &quota,
             self.config.seat_max_lanes(&self.account.name),
         );
+        let live_counts = if quota.effective_cap(&self.account.pool, seat.cap).is_some() {
+            // Seats are shared even by own queues. Keep cap history fleet-wide,
+            // including when Herdr cannot supply a usable live listing.
+            mv_engine::seatstate::latest_cap_tasks(&self.config).map_err(|error| {
+                RunnerError::Refused(routing_history_refusal(&self.project_name, error))
+            })?;
+            listing
+                .as_ref()
+                .ok()
+                .filter(|_| live_statuses.is_some())
+                .map(|result| open_counts_from_listing(&self.config, result))
+                .transpose()
+                .map_err(|error| {
+                    RunnerError::Refused(routing_history_refusal(&self.project_name, error))
+                })?
+        } else {
+            None
+        };
         if quota.effective_cap(&self.account.pool, seat.cap).is_some() {
             seat.open_count = live_counts
                 .as_ref()
@@ -12126,7 +12166,7 @@ review_scope = "repo"
             state_dir: state_dir.clone(),
             started_this_drain: Vec::new(),
             round_listing: None,
-            round_histories: Vec::new(),
+            round_histories: None,
         };
         assert!(
             host.blocked().is_none(),
@@ -12231,7 +12271,7 @@ review_scope = "repo"
             state_dir,
             started_this_drain: Vec::new(),
             round_listing: None,
-            round_histories: Vec::new(),
+            round_histories: None,
         };
         let settings = mv_engine::queue::DrainSettings {
             max_per_project: 1,
@@ -17366,6 +17406,69 @@ review_scope = "repo"
         assert!(record.contains("borrowed_critic=true"), "{record}");
         assert!(!record.contains("single_vendor_review=true"), "{record}");
         drop(guard);
+    }
+
+    #[test]
+    fn final_admission_refuses_foreign_history_for_off_pin_and_capped_seats() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        for capped in [false, true] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let foreign = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let config_path = write_grant_test_config(
+                cfg.path(),
+                10,
+                &format!(
+                    "[projects.demo]\npath = '{}'\nseat = \"seat-a\"\nmax_lanes = 2\n\
+                     [projects.demo.chains]\nscout = [\"seat-a\"]\n\
+                     [projects.shared]\npath = '{}'\n",
+                    project.display(),
+                    foreign.path().display(),
+                ),
+                &format!(
+                    "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\n\
+                     config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"chatgpt:b\"\n{}",
+                    cfg.path().join("account-b").display(),
+                    if capped {
+                        "[seats.seat-a]\nmax_lanes = 2\n"
+                    } else {
+                        ""
+                    },
+                ),
+            );
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+            let account = config.accounts[if capped { "seat-a" } else { "seat-b" }].clone();
+            let mut store = RealDispatchStore::for_seat(
+                config,
+                guard._dir.path().to_path_buf(),
+                "demo".into(),
+                project,
+                Role::Scout,
+                account,
+                "gpt-test".into(),
+                "20261221-scout-bbbbbb".into(),
+                "work".into(),
+                "test".into(),
+                false,
+            );
+            store.no_reconcile = true;
+            let log = foreign
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".multiverse/routing.log");
+            std::fs::create_dir_all(&log).unwrap();
+            let _lock = store.lock_fleet().unwrap();
+            let error = store.recheck_admission().unwrap_err().to_string();
+            assert!(
+                error.contains("while dispatching to \"demo\": routing history unreadable: "),
+                "{error}"
+            );
+            assert!(error.contains(log.to_str().unwrap()), "{error}");
+        }
     }
 
     #[test]
