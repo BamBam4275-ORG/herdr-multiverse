@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.64`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.65`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -127,8 +127,10 @@ What is real but short of full Python parity, specifically:
   refusing, rather than refusing generically. Seating reads one live
   `agent list` for capped seats' open counts, `accounts prefer` reorders
   the council chain, and a convened council prints per-seat result lines
-  before the tally. Remaining scope cut: no post-start grace-window credit
-  on that open count (`crates/mv-cli/src/commands/council.rs`).
+  before the tally. That listing fails closed: a failed reply, or one
+  without an `agents` array, leaves capped-seat capacity unknown, which
+  counts as full rather than as an empty fleet. Remaining scope cut: no
+  post-start grace-window credit on that open count (`crates/mv-cli/src/commands/council.rs`).
 - `multiverse dispatch --yes` drives the real
   `mv-engine::runner::dispatch` against the real Herdr runner, not a
   refusal; `--dry-run`'s planner (seat selection, breaker state,
@@ -138,8 +140,15 @@ What is real but short of full Python parity, specifically:
   agent names use the shared 32-char naming budget, and task-id collision
   rebind handles both branch/task-dir collisions (with predecessor
   supersede) and `--into` / `--from-revise` failed-to-start leftovers by
-  minting a `-N` suffix. The remaining scope cut is Python's
-  race-narrowing second dirty check immediately before closing a
+  minting a `-N` suffix. A dispatch that fails before its routing-log
+  record rolls back only what that attempt created under a task id it
+  proved unused beforehand: its task directory and, for a writer, the
+  fresh lane, branch, and base ref. A lane holding commits, tracked or
+  staged changes, or untracked or ignored files other than this
+  attempt's own unchanged ones, a lane a live pane is inside, or one
+  Herdr cannot list panes for is kept with its branch, with a warning;
+  an unreadable routing log keeps everything. The remaining scope cut
+  is Python's race-narrowing second dirty check immediately before closing a
   superseded predecessor pane (`crates/mv-cli/src/commands/dispatch.rs`). Landing a dispatch's
   first prompt now confirms the brief was actually submitted, not just
   pasted: `confirm_submitted` treats a `Working` agent as landed only
@@ -312,8 +321,13 @@ scout = ["claude"]
 ```
 
 The loader honors `<<PLACEHOLDER: ...>>` values (never guessing at
-one), and `multiverse config migrate` rewrites retired role keys in
-place, preserving comments, with a timestamped backup. See
+one). `multiverse config migrate --dry-run` previews the rewrite of
+retired role keys; `--backup` is required to write. Migration preflights
+the config and every project roster before the first write, preserves
+comments, file modes, symlinks, and CRLF/LF style (a file mixing both is
+refused with exit 3), and attempts rollback after a reported write error.
+There is no transaction journal, so a crash between files can leave a
+partial migration; recover from that run's retained backups. See
 [`docs/configuration.md`](docs/configuration.md) for file locations,
 environment variables, roster overrides, and the migration command.
 Upgrading from the Python reference? See
