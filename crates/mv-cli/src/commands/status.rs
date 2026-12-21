@@ -113,7 +113,7 @@ use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::github_freshness::{self, GithubFreshness};
 use mv_state::grant_store;
 use mv_state::heavy_store;
-use mv_state::index::{records as index_records, Selector};
+use mv_state::index::{LogSnapshot, Selector};
 use mv_state::log::LogRecord;
 use mv_state::pane_watch_store::PaneMap;
 use mv_state::paths::is_valid_task_id;
@@ -126,9 +126,9 @@ use super::board_data::{
 };
 use super::doctor::state_dir_from_config;
 use super::fleet_facts::{
-    configured_projects, cycle_stamps, cycling_and_parked, mail_state, owed_asks, project_short,
-    projects_in_declaration_order, seat_open_count, worker_counts, LiveAgent, MailState,
-    WorkerCounts,
+    configured_projects, cycle_stamps, cycling_and_parked, mail_state_from, owed_asks_from,
+    project_short, projects_in_declaration_order, seat_open_count, DamagedFold, LiveAgent,
+    MailState, ProjectMailFold, WorkerCounts,
 };
 use super::workers::GrantReservations;
 use crate::exit::Failure;
@@ -488,9 +488,10 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 mv_state::halt::format_project_halt_line(&name, &state)
             );
         }
-        let mut projects = projects(&config, None);
+        let histories = load_histories(&config);
+        let mut projects = projects_from_histories(&config, None, &histories);
         attach_github(&mut projects, &state_dir);
-        attach_degraded(&mut projects, &config, &state_dir);
+        attach_degraded(&mut projects, &histories, &state_dir);
         print!(
             "{}",
             render_text(&projects, queue_text_line(&state_dir, now).as_deref(), now,)
@@ -763,6 +764,49 @@ fn write_snapshot(state_dir: &Path, generation: u64, line: &str) -> Result<(), F
     write().map_err(|error| Failure::Operation(format!("could not write status snapshot: {error}")))
 }
 
+type Histories = HashMap<String, Result<LogSnapshot, mv_state::log::HistoryUnreadable>>;
+
+fn load_histories(config: &Config) -> Histories {
+    load_histories_with(config, |root| {
+        mv_state::log::read_history_for_root(root).map(|(_, snapshot)| snapshot)
+    })
+}
+
+fn load_histories_with(
+    config: &Config,
+    mut read: impl FnMut(&Path) -> Result<LogSnapshot, mv_state::log::HistoryUnreadable>,
+) -> Histories {
+    configured_projects(config)
+        .into_iter()
+        .map(|(project, root)| (project.name.clone(), read(&root)))
+        .collect()
+}
+
+fn history_snapshot<'a>(histories: &'a Histories, project: &Project) -> Option<&'a LogSnapshot> {
+    histories.get(&project.name)?.as_ref().ok()
+}
+
+fn project_mail_fold(project: &Project, snapshot: &LogSnapshot) -> (ProjectMailFold, u64) {
+    let log = mv_state::activity::ProjectLog::open_with_aliases(
+        &project.name,
+        &project.previous_names,
+        Path::new(project.path.value().unwrap()),
+    );
+    let (inbox, closes, high_water) = match std::str::from_utf8(&snapshot.bytes) {
+        Ok(text) => (
+            log.inbox_and_closes_from_text(text)
+                .map(|(inbox, _)| inbox)
+                .map_err(|_| DamagedFold),
+            mv_state::activity::ProjectLog::own_updates_and_closes_from_text(text)
+                .map(|(_, closes)| closes)
+                .map_err(|_| DamagedFold),
+            mv_state::activity::ProjectLog::high_water_seq_from_text(text),
+        ),
+        Err(_) => (Err(DamagedFold), Err(DamagedFold), 0),
+    };
+    (ProjectMailFold { inbox, closes }, high_water)
+}
+
 fn build(
     config: &Config,
     state_dir: &Path,
@@ -770,7 +814,68 @@ fn build(
     now: OffsetDateTime,
     read_pane: impl FnMut(&LiveAgent) -> Option<String>,
 ) -> StatusDoc {
-    let counts = agents.map(|live| worker_counts(config, live));
+    let histories = load_histories(config);
+    build_from_histories(config, state_dir, agents, now, read_pane, &histories)
+}
+
+fn build_from_histories(
+    config: &Config,
+    state_dir: &Path,
+    agents: Option<&[LiveAgent]>,
+    now: OffsetDateTime,
+    read_pane: impl FnMut(&LiveAgent) -> Option<String>,
+    histories: &Histories,
+) -> StatusDoc {
+    let task_histories: Vec<_> = configured_projects(config)
+        .into_iter()
+        .filter_map(|(project, root)| {
+            Some((
+                std::fs::canonicalize(root).ok()?,
+                project_tasks(project, histories)?,
+            ))
+        })
+        .fold(Vec::new(), |mut distinct, (root, tasks)| {
+            if !distinct.iter().any(|(seen, _)| *seen == root) {
+                distinct.push((root, tasks));
+            }
+            distinct
+        });
+    let counts = agents.map(|live| {
+        let mut statuses = HashMap::new();
+        let mut working = HashMap::new();
+        for agent in live {
+            for key in [&agent.name, &agent.pane_id]
+                .into_iter()
+                .filter(|key| !key.is_empty())
+            {
+                statuses.insert(key.clone(), agent.status.clone());
+                if agent.status == "working" {
+                    working.insert(key.clone(), agent.status.clone());
+                }
+            }
+        }
+        WorkerCounts {
+            live: super::dispatch::fleet_worker_count_from_tagged(
+                config,
+                task_histories.iter().flat_map(|(root, tasks)| {
+                    tasks.iter().map(move |task| (root.as_path(), task, true))
+                }),
+                Some(&statuses),
+            ),
+            working: super::dispatch::fleet_worker_count_from_tagged(
+                config,
+                task_histories.iter().flat_map(|(root, tasks)| {
+                    tasks
+                        .iter()
+                        .filter(|task| {
+                            super::dispatch::live_status_for_task(task, &working).is_some()
+                        })
+                        .map(move |task| (root.as_path(), task, true))
+                }),
+                Some(&working),
+            ),
+        }
+    });
     let unrecognized = agents.map(|live| {
         live.iter()
             .filter(|agent| {
@@ -797,17 +902,17 @@ fn build(
             halt: halt(state_dir),
             heavy_slots: heavy_slots(config, state_dir, now),
             grants: grants(state_dir, now),
-            own_queues: own_queues(config),
+            own_queues: own_queues(config, histories),
             dispatch_queue: dispatch_queue(state_dir, now),
         },
         seats: seats(config, state_dir, agents, now),
         projects: {
-            let mut list = projects(config, agents);
+            let mut list = projects_from_histories(config, agents, histories);
             attach_github(&mut list, state_dir);
-            attach_degraded(&mut list, config, state_dir);
+            attach_degraded(&mut list, histories, state_dir);
             list
         },
-        blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane)),
+        blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane, histories)),
     }
 }
 
@@ -1145,12 +1250,18 @@ enum Lane {
 /// never probed; the board probes before it checks, since its card also
 /// shows the dirty detail. [`LaneProbeCache`] keeps the probe to one per
 /// distinct lane, so `--into` tasks sharing a worktree ask git once.
+#[cfg(test)]
 fn project_lane_counts(root: &Path, agents: &[LiveAgent]) -> Lanes {
-    let records: Vec<LogRecord> = mv_state::log::routing_log_path_for_root(root)
-        .ok()
-        .and_then(|log_path| index_records(&log_path, Selector::Tasks).ok())
-        .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
-        .unwrap_or_default();
+    let (_, snapshot) = mv_state::log::read_history_for_root(root).unwrap();
+    project_lane_counts_from(root, agents, &snapshot)
+}
+
+fn project_lane_counts_from(root: &Path, agents: &[LiveAgent], snapshot: &LogSnapshot) -> Lanes {
+    let records: Vec<LogRecord> = snapshot
+        .records(Selector::Tasks)
+        .iter()
+        .filter_map(|r| r.parse().ok())
+        .collect();
     let events = index_task_events(&records);
     let mut newest_name = HashMap::new();
     for record in &records {
@@ -1359,24 +1470,19 @@ fn attach_github(projects: &mut [ProjectStatus], state_dir: &Path) {
 /// Card `20261218-b-79595e`: fill `degraded` from sweep's retry marker and
 /// the project's damaged routing-line count; left `None` when both are
 /// clear, so a healthy project's JSON and text are unchanged.
-fn attach_degraded(projects: &mut [ProjectStatus], config: &Config, state_dir: &Path) {
+fn attach_degraded(projects: &mut [ProjectStatus], histories: &Histories, state_dir: &Path) {
     for status in projects {
         let marker = mv_state::tasks::read_routing_retry(state_dir, &status.name);
         // An unreadable history has no damaged-line count to give; its
         // `error` already says why.
-        let damaged = if status.error.is_some() {
-            None
-        } else {
-            Some(
-                config
-                    .projects
-                    .get(&status.name)
-                    .and_then(|project| project.path.value())
-                    .map(|raw| mv_state::tasks::damaged_routing_lines(Path::new(raw)))
-                    .unwrap_or(0),
-            )
+        let damaged = match histories.get(&status.name) {
+            Some(Ok(snapshot)) => Some(mv_state::tasks::count_damaged_records(
+                &snapshot.records(Selector::All),
+            )),
+            Some(Err(_)) => None,
+            None => Some(0),
         };
-        if marker.is_none() && damaged.unwrap_or(0) == 0 {
+        if marker.is_none() && damaged == Some(0) {
             continue;
         }
         status.degraded = Some(Degraded {
@@ -1390,17 +1496,33 @@ fn attach_degraded(projects: &mut [ProjectStatus], config: &Config, state_dir: &
     }
 }
 
+#[cfg(test)]
 fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus> {
+    projects_from_histories(config, agents, &load_histories(config))
+}
+
+fn projects_from_histories(
+    config: &Config,
+    agents: Option<&[LiveAgent]>,
+    histories: &Histories,
+) -> Vec<ProjectStatus> {
     let view = projects_in_declaration_order(config);
     let (cycling, parked) = cycling_and_parked(config, &view, agents);
     let mut owed: HashMap<String, u32> = HashMap::new();
-    for ask in owed_asks(config, &view) {
+    let folds = view
+        .iter()
+        .filter_map(|project| {
+            let snapshot = history_snapshot(histories, project)?;
+            Some((project.name.clone(), project_mail_fold(project, snapshot).0))
+        })
+        .collect();
+    for ask in owed_asks_from(config, &view, &folds) {
         *owed.entry(ask.project).or_default() += 1;
     }
     view.iter()
         .map(|project| {
-            let mut status = project_status(project, agents, &cycling, &parked, &owed);
-            fill_placement(config, project, &mut status);
+            let mut status = project_status(project, agents, &cycling, &parked, &owed, histories);
+            fill_placement(config, project, &mut status, histories);
             status
         })
         .collect()
@@ -1412,10 +1534,10 @@ fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus>
 /// to the project (`.multiverse/routing.log`, or the hub's
 /// `.multiverse/mail/routing.log`), and the reason is one fixed phrase,
 /// never the OS error text or an absolute path.
-fn history_error(project: &Project) -> Option<String> {
+fn history_error(project: &Project, histories: &Histories) -> Option<String> {
     let root = Path::new(project.path.value()?);
-    let error = mv_state::log::probe_history_for_root(root).err()?;
-    Some(history_error_text(root, &error))
+    let error = histories.get(&project.name)?.as_ref().err()?;
+    Some(history_error_text(root, error))
 }
 
 /// [`history_error`]'s wording for one refusal.
@@ -1443,16 +1565,22 @@ fn history_error_text(root: &Path, error: &mv_state::log::HistoryUnreadable) -> 
 }
 
 /// A project's routing-log history, or `None` for a placeholder path.
-fn project_tasks(project: &Project) -> Option<Vec<mv_state::tasks::SweepTask>> {
-    project
-        .path
-        .value()
-        .map(|raw| mv_state::tasks::sweep_tasks(Path::new(raw)))
+fn project_tasks(project: &Project, histories: &Histories) -> Option<Vec<SweepTask>> {
+    let snapshot = history_snapshot(histories, project)?;
+    Some(mv_state::tasks::sweep_tasks_from(
+        Path::new(project.path.value()?),
+        &snapshot.records(Selector::Tasks),
+    ))
 }
 
 /// §4c: the project's placement keys and its own lanes per capped or
 /// pinned seat, counted the way dispatch enforces `seat_caps`.
-fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus) {
+fn fill_placement(
+    config: &Config,
+    project: &Project,
+    status: &mut ProjectStatus,
+    histories: &Histories,
+) {
     let placement = config.placement(&project.name);
     let mut seats: Vec<String> = placement.seat_caps.keys().cloned().collect();
     if let Some(pinned) = &placement.seat {
@@ -1466,7 +1594,7 @@ fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus
     } else if seats.is_empty() {
         Some(Vec::new())
     } else {
-        project_tasks(project).map(|tasks| {
+        project_tasks(project, histories).map(|tasks| {
             let lanes = super::dispatch::project_seat_lanes(config, &tasks);
             seats
                 .iter()
@@ -1479,7 +1607,7 @@ fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus
         })
     };
     status.borrowed_critics = status.error.is_none().then(|| {
-        borrowed_critic_tasks(project)
+        borrowed_critic_tasks_from(history_snapshot(histories, project))
             .into_iter()
             .map(|task| BorrowedCritic {
                 task,
@@ -1501,14 +1629,19 @@ fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus
 /// the feed or a terminal. Shared with the board's REVIEW card so both
 /// read the same records.
 pub(super) fn borrowed_critic_tasks(project: &Project) -> Vec<String> {
-    let is_hub = project.name == mv_state::activity::HUB_PROJECT_NAME;
-    project
+    let snapshot = project
         .path
         .value()
-        .and_then(|root| mv_state::log::routing_log_path(Path::new(root), is_hub).ok())
-        .map(|log_path| {
-            index_records(&log_path, Selector::Tasks)
-                .unwrap_or_default()
+        .and_then(|root| mv_state::log::read_history_for_root(Path::new(root)).ok())
+        .map(|(_, snapshot)| snapshot);
+    borrowed_critic_tasks_from(snapshot.as_ref())
+}
+
+fn borrowed_critic_tasks_from(snapshot: Option<&LogSnapshot>) -> Vec<String> {
+    snapshot
+        .map(|snapshot| {
+            snapshot
+                .records(Selector::Tasks)
                 .iter()
                 .filter_map(|indexed| {
                     let record = indexed.parse().ok()?;
@@ -1542,17 +1675,17 @@ fn dispatch_queue(state_dir: &Path, now: OffsetDateTime) -> Option<QueueStatusVi
 }
 
 /// §4c `fleet.own_queues`, in declaration order.
-fn own_queues(config: &Config) -> Vec<OwnQueue> {
+fn own_queues(config: &Config, histories: &Histories) -> Vec<OwnQueue> {
     projects_in_declaration_order(config)
         .iter()
         .filter_map(|project| {
             let placement = config.placement(&project.name);
             let max_lanes = placement.max_lanes?;
-            let used = if history_error(project).is_some() {
+            let used = if history_error(project, histories).is_some() {
                 None
             } else {
                 Some(
-                    project_tasks(project)
+                    project_tasks(project, histories)
                         .map(|tasks| super::dispatch::worker_lane_count(&tasks))
                         .unwrap_or(0),
                 )
@@ -1573,6 +1706,7 @@ fn project_status(
     cycling: &[&Project],
     parked: &std::collections::HashSet<String>,
     owed: &HashMap<String, u32>,
+    histories: &Histories,
 ) -> ProjectStatus {
     let nexus = match agents {
         None => Nexus::default(),
@@ -1614,25 +1748,35 @@ fn project_status(
     // Lanes, owed replies, unread mail and P1 backlog all fold the routing
     // log. When it exists but cannot be read, they stay `null` beside an
     // `error` naming the file, never the `0` an empty fold would give.
-    if let Some(error) = history_error(project) {
+    if let Some(error) = history_error(project, histories) {
         status.error = Some(error);
         return status;
     }
     if let Some(live) = agents {
         // Counts only, never a pane read; Herdr-`blocked` panes are read
         // once in `blocked()`.
-        status.lanes = project_lane_counts(root, live);
+        status.lanes =
+            project_lane_counts_from(root, live, history_snapshot(histories, project).unwrap());
     }
     status.owed_replies = Some(owed.get(&project.name).copied().unwrap_or(0));
-    status.unread_mail = match mail_state(project, root) {
+    let snapshot = history_snapshot(histories, project).unwrap();
+    let (mail, high_water) = project_mail_fold(project, snapshot);
+    status.unread_mail = match mail_state_from(root, &mail.inbox.unwrap_or_default(), high_water) {
         MailState::Unread(count) => Some(count),
         MailState::CursorAhead { .. } | MailState::Unreadable => None,
     };
     status.p1_open = Some(
-        mv_state::backlog::read_items(root, true)
-            .iter()
-            .filter(|item| item.priority == "P1")
-            .count() as u32,
+        mv_state::backlog::read_items_from(
+            &snapshot
+                .records(Selector::All)
+                .iter()
+                .filter_map(|r| r.parse().ok())
+                .collect::<Vec<_>>(),
+            true,
+        )
+        .iter()
+        .filter(|item| item.priority == "P1")
+        .count() as u32,
     );
     status
 }
@@ -1906,6 +2050,7 @@ fn blocked(
     agents: &[LiveAgent],
     now: OffsetDateTime,
     mut read_pane: impl FnMut(&LiveAgent) -> Option<String>,
+    histories: &Histories,
 ) -> Vec<BlockedEntry> {
     let blocked_agents: Vec<&LiveAgent> = agents
         .iter()
@@ -1921,8 +2066,9 @@ fn blocked(
     let history: Vec<(&Project, SweepTask)> = if needs_history {
         configured_projects(config)
             .into_iter()
-            .flat_map(|(project, root)| {
-                mv_state::tasks::sweep_tasks(&root)
+            .flat_map(|(project, _)| {
+                project_tasks(project, histories)
+                    .unwrap_or_default()
                     .into_iter()
                     .map(move |task| (project, task))
             })
@@ -3498,6 +3644,88 @@ path = "{project}"
         assert_eq!(github.behind, Some(3));
     }
 
+    #[test]
+    fn status_uses_one_checked_snapshot_after_a_routing_log_swap() {
+        for replacement in ["symlink", "fifo"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = one_project_config(dir.path());
+            let project = &config.projects["alpha"];
+            let root = PathBuf::from(project.path.value().unwrap());
+            config.placements.insert(
+                "alpha".into(),
+                mv_config::load::ProjectPlacement {
+                    queue: mv_config::load::ProjectQueue::Own,
+                    max_lanes: Some(2),
+                    ..Default::default()
+                },
+            );
+            let log = root.join(".multiverse/routing.log");
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let task = "20261221-scout-aaaaaa";
+            std::fs::write(&log, format!(
+                "2026-12-21T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\taccount=seat-one\tagent=alpha-scou-s1\tborrowed_critic=true\n\
+                 2026-12-21T00:00:01Z\tevent=started\ttask={task}\tpane=w1:p1\n"
+            )).unwrap();
+            let activity = mv_state::activity::ProjectLog::open("alpha", &root);
+            mv_state::activity::send_message(
+                &activity,
+                "ask",
+                "peer",
+                "alpha",
+                "question",
+                true,
+                None,
+                true,
+                &str::to_string,
+            )
+            .unwrap();
+            let mut reads = 0;
+            let histories = load_histories_with(&config, |root| {
+                reads += 1;
+                let (_, snapshot) = mv_state::log::read_history_for_root(root)?;
+                std::fs::remove_file(&log).unwrap();
+                if replacement == "symlink" {
+                    let other = root.join("other.log");
+                    std::fs::write(&other, "").unwrap();
+                    std::os::unix::fs::symlink(other, &log).unwrap();
+                } else {
+                    assert!(std::process::Command::new("mkfifo")
+                        .arg(&log)
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+                Ok(snapshot)
+            });
+            let agents = [live("w1:p1", "alpha-scou-s1", "blocked")];
+            let doc = build_from_histories(
+                &config,
+                dir.path(),
+                Some(&agents),
+                time::macros::datetime!(2026-12-21 00:05:00 UTC),
+                |_| None,
+                &histories,
+            );
+            let json = serde_json::to_value(doc).unwrap();
+            let project = &json["projects"][0];
+            assert_eq!(reads, 1);
+            assert!(project.get("error").is_none(), "{replacement}: {json}");
+            assert_eq!(project["owed_replies"], 1, "{replacement}: {json}");
+            assert_eq!(project["unread_mail"], 1, "{replacement}: {json}");
+            assert_eq!(project["lanes"]["blocked"], 1, "{replacement}: {json}");
+            assert_eq!(
+                project["borrowed_critics"][0]["task"], task,
+                "{replacement}: {json}"
+            );
+            assert_eq!(
+                json["fleet"]["own_queues"][0]["used"], 1,
+                "{replacement}: {json}"
+            );
+            assert_eq!(json["blocked"][0]["task"], task, "{replacement}: {json}");
+            assert!(project.get("degraded").is_none(), "{replacement}: {json}");
+        }
+    }
+
     /// Card `20261221-b-1996b4`: a routing log that exists but cannot be
     /// read nulls every history-derived field of that project and names
     /// the file in `error`, while a healthy sibling keeps its counts and
@@ -3582,6 +3810,11 @@ max_lanes = 2
                 .contains(&broken.display().to_string()),
             "no absolute path in the feed: {json}"
         );
+        assert!(broken_json["degraded"].is_object(), "{json}");
+        assert!(
+            broken_json["degraded"]["damaged_routing_lines"].is_null(),
+            "{json}"
+        );
         let healthy_json = project("healthy");
         assert!(healthy_json.get("error").is_none(), "{healthy_json}");
         assert_eq!(healthy_json["lanes"]["running"], 0, "{healthy_json}");
@@ -3608,7 +3841,7 @@ max_lanes = 2
         )
         .unwrap();
         let mut listed = projects(&config, None);
-        attach_degraded(&mut listed, &config, &state);
+        attach_degraded(&mut listed, &load_histories(&config), &state);
         let broken_status = listed.iter().find(|p| p.name == "broken").unwrap();
         assert_eq!(
             broken_status
@@ -3650,7 +3883,7 @@ max_lanes = 2
         let healthy_json = encode(&healthy).unwrap();
         assert!(!healthy_json.contains("degraded"), "{healthy_json}");
         let mut listed = projects(&config, None);
-        attach_degraded(&mut listed, &config, &state);
+        attach_degraded(&mut listed, &load_histories(&config), &state);
         assert!(!render_text(&listed, None, now).contains("degraded"));
 
         let good = mv_state::log::encode_versioned(
@@ -3697,7 +3930,7 @@ max_lanes = 2
         assert!(json.contains("\"herdr_ok\":false"), "{json}");
 
         let mut listed = projects(&config, None);
-        attach_degraded(&mut listed, &config, &state);
+        attach_degraded(&mut listed, &load_histories(&config), &state);
         let rendered = render_text(&listed, None, now);
         assert!(
             rendered.contains(

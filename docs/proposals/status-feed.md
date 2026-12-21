@@ -236,6 +236,27 @@ The seat limit is `cap`, the existing `accounts limit` cap; there is no separate
 
 **Unknown vs zero:** when `producer.herdr_ok` is false, every Herdr-derived field is `null`, never `0`. Those fields are `fleet.workers`, `fleet.working`, `fleet.unrecognized`, `nexus.alive`, `nexus.parked`, `lanes.*`, `seats[].open` and (once slice 2 lands) `blocked`. This matches `workers.rs:2609`, `board_data.rs:1163-1173`, and `status.rs:204-240,498-507`.
 
+Each configured project's routing history is read once through the checked
+reader for a status collection. An unreadable history adds `projects[].error`
+with `routing history unreadable: <project-relative file>: <fixed reason>`.
+The file is `.multiverse/routing.log` (or `.multiverse/mail/routing.log` for
+the hub); the reason is `is a directory`, `is a symlink`, `is not a regular
+file`, `permission denied`, or `could not be read`. No absolute path or OS
+error text is exposed. Readable projects omit `error`; a missing log is
+readable empty history.
+
+For that unreadable project, every history-derived project field is `null`:
+`lanes.running`, `lanes.blocked`, `lanes.awaiting`, `owed_replies`,
+`unread_mail`, `p1_open`, `seat_lanes`, and `borrowed_critics`. Its
+`fleet.own_queues[].used` is also `null`. `degraded` is present even without
+a routing retry marker, with `damaged_routing_lines: null`,
+`unrecorded_outcomes: 0`, and `retry_since: null` when no marker exists.
+Config placement, Nexus liveness, cycle sidecars, and healthy siblings
+remain available. A valid cursor ahead of readable history or an unreadable
+cursor also makes `unread_mail` null; a placeholder project path keeps its
+history counts and `seat_lanes` null.
+
+
 ### Freshness and staleness rules
 
 | Section | Clock | Budget | Rule |
@@ -414,7 +435,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 
 | Field | Meaning |
 |---|---|
-| `fleet.own_queues[]` | One entry per `queue = "own"` project, in declaration order: its open worker lanes (`used`) against its `max_lanes`, and its pinned `seat` or `null`. These lanes never count toward `fleet.max_concurrent`. `[]` when no project has its own queue |
+| `fleet.own_queues[]` | One entry per `queue = "own"` project, in declaration order: its open worker lanes (`used`, or `null` for unreadable history) against its `max_lanes`, and its pinned `seat` or `null`. These lanes never count toward `fleet.max_concurrent`. `[]` when no project has its own queue |
 | `fleet.dispatch_queue` | Live fleet dispatch-queue tickets: `waiting` is the live ticket count; `by_project` is one entry per project that currently has tickets (name order), with that project's live `waiting` and `wait_seconds_p50` / `wait_seconds_max` from live waits plus telemetry start events (nearest-rank median, same roll-up as `multiverse queue --json`). `null` only when the store is unreadable (same unknown-store convention as `fleet.grants` / `fleet.heavy_slots`); an empty queue is `{ "waiting": 0, "by_project": [] }`. The readable object shape is unchanged. Additive; `schema_version` stays 1. A state-file fact, so `producer.herdr_ok: false` does not null it. Plain `status` (not `--json`) prints `queue: unreadable (corrupt ticket <file>); multiverse queue cancel <id>` when the store is unreadable, so that case does not look like an empty queue |
 | `seats[].max_lanes` | `[seats.<seat>] max_lanes`, the operator ceiling; `null` when unset |
 | `seats[].effective_cap` | The cap dispatch enforces across every project: the lower of `cap` (the `accounts limit` state cap) and `max_lanes`; `null` when neither is set. Compare it with `seats[].open` for used/cap |
@@ -423,8 +444,10 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | `projects[].max_lanes` | The own-queue ceiling; `null` on the fleet queue |
 | `projects[].seat_caps` | The project's own ceiling per seat; `{}` when none |
 | `projects[].single_vendor_review` | `true` when the project is pinned and `borrow_critic` is off, so its Critic reviews on the pinned seat's own vendor |
-| `projects[].borrowed_critics` | Dispatch records that used the explicit cross-vendor Critic exception (`borrow_critic = true`), each `{ "task": "<id>", "borrowed_critic": true }`; `[]` when none |
-| `projects[].seat_lanes` | The project's open worker lanes on each capped or pinned seat (`used`) against its own cap (`cap`, `null` when only pinned); `[]` when it has neither; `null` when the project's path is a placeholder |
+| `projects[].error` | Omitted for readable history; otherwise the fixed, project-relative refusal described under Unknown vs zero. History-derived project fields and `fleet.own_queues[].used` become `null` |
+| `projects[].degraded` | Present for unreadable history, damaged lines, or a pending retry marker. `damaged_routing_lines` is the skipped-line count (`0` when none), or `null` for unreadable history. `unrecorded_outcomes` is the marker's outstanding task count (`0` without a marker); `retry_since` is its UTC timestamp or `null`. Unreadable history emits this object even without a marker |
+| `projects[].borrowed_critics` | Dispatch records that used the explicit cross-vendor Critic exception (`borrow_critic = true`), each `{ "task": "<id>", "borrowed_critic": true }`; `[]` when none, `null` for unreadable history |
+| `projects[].seat_lanes` | The project's open worker lanes on each capped or pinned seat (`used`) against its own cap (`cap`, `null` when only pinned); `[]` when it has neither; `null` when the project's path is a placeholder or its history is unreadable |
 
 Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file. They are not Herdr facts, so `producer.herdr_ok: false` does not null them.
 

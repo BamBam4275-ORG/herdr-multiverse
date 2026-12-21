@@ -1323,10 +1323,9 @@ mod current_pane_agents_tests {
 /// status file. A missing or unreadable log is "no history for any task",
 /// the same fail-open posture [`read_status`] already takes for one file.
 pub fn sweep_tasks(root: &Path) -> Vec<SweepTask> {
-    let records = crate::log::routing_log_path_for_root(root)
-        .and_then(|log_path| read_task_index_records(&log_path))
-        .unwrap_or_default();
-    sweep_tasks_from(root, &records)
+    crate::log::read_history_for_root(root)
+        .map(|(_, snapshot)| sweep_tasks_from(root, &snapshot.records(Selector::Tasks)))
+        .unwrap_or_default()
 }
 
 /// Like [`sweep_tasks`], folding an already-loaded task-selector snapshot
@@ -2538,7 +2537,33 @@ pub fn sweep_project_with_live(
     live: Option<&[LiveAgentStatus]>,
     agents: &mut impl AgentPanes,
 ) -> (SweepReport, Vec<SweepTask>) {
-    let mut tasks = sweep_tasks(root);
+    sweep_project_from_tasks(
+        root,
+        sweep_tasks(root),
+        dry_run,
+        lease_minutes,
+        lease_overrides,
+        now,
+        sleep_minutes,
+        live,
+        agents,
+    )
+}
+
+/// [`sweep_project_with_live`] using tasks folded from the caller's checked
+/// routing-history snapshot. Fresh write-time concurrency checks still run.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_project_from_tasks(
+    root: &Path,
+    mut tasks: Vec<SweepTask>,
+    dry_run: bool,
+    lease_minutes: u32,
+    lease_overrides: &HashMap<String, u32>,
+    now: OffsetDateTime,
+    sleep_minutes: i64,
+    live: Option<&[LiveAgentStatus]>,
+    agents: &mut impl AgentPanes,
+) -> (SweepReport, Vec<SweepTask>) {
     let in_progress_before = tasks.iter().filter(|task| !task.recorded).count();
     // Snapshot of which ids `in_progress_before` actually counted, taken
     // before `auto_supersede` mutates `tasks` in place below — a task

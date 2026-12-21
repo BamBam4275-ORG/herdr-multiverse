@@ -2837,6 +2837,14 @@ fn quota_pending(
     }
 }
 
+#[cfg(test)]
+type SweepObserver = Box<dyn FnOnce(&mv_state::tasks::SweepReport, &[String])>;
+
+#[cfg(test)]
+thread_local! {
+    static SWEEP_OBSERVER: std::cell::RefCell<Option<SweepObserver>> = const { std::cell::RefCell::new(None) };
+}
+
 fn run_with(
     args: &ArgMatches,
     agents: &mut impl AgentPanes,
@@ -2935,9 +2943,32 @@ fn run_with(
                 .map(|path| (p.name.clone(), path.to_path_buf(), p.previous_names.clone()))
         })
         .collect();
-    // One pass over every routing.log for unlinked-reply detection, not
-    // one per holder × peer × open ask.
-    let mail_index = mv_state::activity::MailIndex::load_with_aliases(&all_project_roots);
+    // One checked history read per configured project, shared by task and
+    // mail decisions. A failed peer read disables unlinked-reply detection.
+    let histories: HashMap<_, _> = all_project_roots
+        .iter()
+        .map(|(name, root, _)| {
+            (
+                name.clone(),
+                mv_state::log::read_history_for_root(root).map(|(_, snapshot)| snapshot),
+            )
+        })
+        .collect();
+    let mail_index = if histories.values().any(Result::is_err) {
+        None
+    } else {
+        mv_state::activity::MailIndex::from_snapshots(all_project_roots.iter().map(
+            |(name, root, aliases)| {
+                (
+                    name.as_str(),
+                    root.as_path(),
+                    aliases.as_slice(),
+                    histories[name].as_ref().unwrap(),
+                )
+            },
+        ))
+        .ok()
+    };
 
     // Python takes one `process_cwd_snapshot()` before the per-project
     // loop (`cli.py:12657`) and reuses it; tests inject a snapshot so the
@@ -3006,12 +3037,20 @@ fn run_with(
         // pass (reconcile, reclaim, nudges, backlog close), and go on with
         // the rest of the fleet. The drain below checks each ticket's
         // project the same way, so its queued starts wait too.
-        if let Err(error) = mv_state::log::probe_history_for_root(path) {
-            println!("{}", unreadable_history_line(&project.name, &error));
-            continue;
-        }
-        let (report, tasks) = mv_state::tasks::sweep_project_with_live(
+        let snapshot = match &histories[&project.name] {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                println!("{}", unreadable_history_line(&project.name, error));
+                continue;
+            }
+        };
+        let tasks = mv_state::tasks::sweep_tasks_from(
             path,
+            &snapshot.records(mv_state::index::Selector::Tasks),
+        );
+        let (report, tasks) = mv_state::tasks::sweep_project_from_tasks(
+            path,
+            tasks,
             dry_run,
             lease_minutes,
             &overrides,
@@ -3195,7 +3234,16 @@ fn run_with(
         // `tasks_snapshot_needs_reread`'s own doc comment for the nudge
         // leg's write, folded into this condition too.
         let tasks_snapshot = if tasks_snapshot_needs_reread(&report, &nudges) {
-            mv_state::tasks::sweep_tasks(path)
+            match mv_state::log::read_history_for_root(path) {
+                Ok((_, snapshot)) => mv_state::tasks::sweep_tasks_from(
+                    path,
+                    &snapshot.records(mv_state::index::Selector::Tasks),
+                ),
+                Err(error) => {
+                    println!("{}", unreadable_history_line(&project.name, &error));
+                    continue;
+                }
+            }
         } else {
             tasks.clone()
         };
@@ -3223,7 +3271,7 @@ fn run_with(
         // have already answered in words. Best-effort, like every other
         // leg in this loop — an unreadable log anywhere in the fleet
         // skips this one project's line rather than failing the pass.
-        if let Ok(index) = &mail_index {
+        if let Some(index) = &mail_index {
             let unlinked = mv_state::activity::find_unlinked_replies_indexed(&project.name, index);
             let (matched, possible): (Vec<_>, Vec<_>) =
                 unlinked.into_iter().partition(|item| item.references_ask);
@@ -3265,7 +3313,7 @@ fn run_with(
                 notes.push(format!("possibly answered by {}", named.join(", ")));
             }
         }
-        if let Some(behind) = mv_state::activity::mail_cursor_behind(path) {
+        if let Some(behind) = mv_state::activity::mail_cursor_behind_from_snapshot(path, snapshot) {
             notes.push(format!("mail cursor behind by {behind}"));
         }
         for note in lane_process_notes(
@@ -3275,6 +3323,10 @@ fn run_with(
             live.as_deref(),
         ) {
             notes.push(note);
+        }
+        #[cfg(test)]
+        if let Some(observe) = SWEEP_OBSERVER.with(|slot| slot.borrow_mut().take()) {
+            observe(&report, &notes);
         }
         println!("{}", project_summary_line(&project.name, &report, &notes));
         for task in &tasks_snapshot {
@@ -4097,6 +4149,100 @@ mod tests {
 
     fn load_sandbox(config_path: &std::path::Path) -> mv_config::load::Config {
         mv_config::load::load_config(config_path).unwrap()
+    }
+
+    #[test]
+    fn sweep_uses_checked_task_and_mail_snapshots_after_a_log_swap() {
+        struct SwapAgents {
+            log: PathBuf,
+            replacement: &'static str,
+            swapped: bool,
+        }
+        impl AgentPanes for SwapAgents {
+            fn list(&mut self) -> Vec<LiveAgent> {
+                if !self.swapped {
+                    self.swapped = true;
+                    std::fs::remove_file(&self.log).unwrap();
+                    if self.replacement == "symlink" {
+                        let other = self.log.with_extension("other");
+                        std::fs::write(&other, "").unwrap();
+                        std::os::unix::fs::symlink(other, &self.log).unwrap();
+                    } else {
+                        assert!(std::process::Command::new("mkfifo")
+                            .arg(&self.log)
+                            .status()
+                            .unwrap()
+                            .success());
+                    }
+                }
+                Vec::new()
+            }
+            fn close(&mut self, _: &str) -> bool {
+                panic!("no live pane to close")
+            }
+        }
+        for replacement in ["symlink", "fifo"] {
+            let _state = StateDirEnvGuard::new();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            let task = "20261221-scout-aaaaaa";
+            let task_dir = root.join(".multiverse/tasks").join(task);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(task_dir.join("status"), "done").unwrap();
+            std::fs::write(task_dir.join("result.md"), "settled").unwrap();
+            let log = root.join(".multiverse/routing.log");
+            std::fs::write(
+                &log,
+                format!("2026-12-21T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\n"),
+            )
+            .unwrap();
+            let activity = mv_state::activity::ProjectLog::open("sandbox", &root);
+            mv_state::activity::send_message(
+                &activity,
+                "ask",
+                "peer",
+                "sandbox",
+                "question",
+                true,
+                None,
+                true,
+                &str::to_string,
+            )
+            .unwrap();
+            mv_state::activity::write_marker(&root.join(".multiverse"), 1).unwrap();
+            let config = write_sandbox_config(&dir.path().join("config"), &root);
+            let mut agents = SwapAgents {
+                log,
+                replacement,
+                swapped: false,
+            };
+            let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let saw = observed.clone();
+            SWEEP_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |report, notes| {
+                    assert_eq!(report.in_progress_before, 1);
+                    assert_eq!(report.recorded, 1);
+                    assert!(
+                        notes.iter().any(|note| note == "mail cursor behind by 1"),
+                        "{notes:?}"
+                    );
+                    saw.set(true);
+                }))
+            });
+            run_with(
+                &matches(&["sweep", "--dry-run", "--config", config.to_str().unwrap()]),
+                &mut agents,
+                &mut NullHerdr,
+                &mut |_, _, _| Vec::new(),
+                ProcessProbe::Snapshot(Some(Vec::new())),
+            )
+            .unwrap();
+            assert!(agents.swapped);
+            assert!(
+                observed.get(),
+                "project was swept from its original history"
+            );
+        }
     }
 
     #[test]

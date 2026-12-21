@@ -1629,12 +1629,8 @@ fn rebind_free_task_id(
 /// be located or read: a caller about to delete something must not read
 /// that as "unrecorded". An absent log names nothing (`Some(false)`).
 fn routing_log_names_task_checked(project_root: &Path, task_id: &str) -> Option<bool> {
-    let log_path = mv_state::log::routing_log_path_for_root(project_root).ok()?;
-    let log = match std::fs::read_to_string(log_path) {
-        Ok(log) => log,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
-        Err(_) => return None,
-    };
+    let (_, snapshot) = mv_state::log::read_history_for_root(project_root).ok()?;
+    let log = std::str::from_utf8(&snapshot.bytes).ok()?;
     Some(log.lines().any(|line| {
         line.split('\t')
             .any(|field| field.strip_prefix("task=").is_some_and(|id| id == task_id))
@@ -3028,6 +3024,9 @@ fn to_engine_error(
         pin @ (engine_dispatch::DispatchError::SeatPinUnavailable { .. }
         | engine_dispatch::DispatchError::SeatPinExcluded { .. }) => {
             EngineError::Refused(pin.to_string())
+        }
+        history @ engine_dispatch::DispatchError::RoutingHistoryUnreadable(_) => {
+            EngineError::Refused(history.to_string())
         }
         // A fleet-cap refusal already leads with the `workers N/CAP` count
         // in `DispatchError`'s own `Display` (card `20261122-b-8a6be8`).
@@ -14323,6 +14322,54 @@ review_scope = "repo"
             "test".into(),
             false,
         )
+    }
+
+    #[test]
+    fn unrecorded_attempt_cleanup_keeps_artifacts_for_symlink_and_fifo_history() {
+        use std::io::{Read, Write};
+        for replacement in ["symlink", "fifo"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            let task = "20261221-builder-aaaaaa";
+            let task_dir = root.join(".multiverse/tasks").join(task);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(task_dir.join("brief.md"), "keep this brief").unwrap();
+            let log = root.join(".multiverse/routing.log");
+            let mut fifo = if replacement == "fifo" {
+                assert!(std::process::Command::new("mkfifo")
+                    .arg(&log)
+                    .status()
+                    .unwrap()
+                    .success());
+                let fd = rustix::fs::open(
+                    &log,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                )
+                .unwrap();
+                let mut file = std::fs::File::from(fd);
+                file.write_all(b"still unread\n").unwrap();
+                Some(file)
+            } else {
+                let other = dir.path().join("other.log");
+                std::fs::write(&other, "no task here\n").unwrap();
+                std::os::unix::fs::symlink(other, &log).unwrap();
+                None
+            };
+            let mut store = store_for(&root, dir.path(), Role::Builder, task);
+            store.claimed_task = Some(task.into());
+            assert_eq!(routing_log_names_task_checked(&root, task), None);
+            store.discard_unrecorded_attempt();
+            assert_eq!(
+                std::fs::read_to_string(task_dir.join("brief.md")).unwrap(),
+                "keep this brief"
+            );
+            if let Some(file) = fifo.as_mut() {
+                let mut bytes = [0; 64];
+                let read = file.read(&mut bytes).unwrap();
+                assert_eq!(&bytes[..read], b"still unread\n");
+            }
+        }
     }
 
     // -- card 20261102-b-82436e: reviewer-diff metadata and risk questions --

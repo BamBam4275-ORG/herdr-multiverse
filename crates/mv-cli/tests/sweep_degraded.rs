@@ -39,6 +39,68 @@ fn seed_settled_unrecorded(sandbox: &Sandbox) {
     .unwrap();
 }
 
+/// A valid frozen ticket that can start as soon as sweep drains.
+fn seed_queued_scout(sandbox: &Sandbox) -> String {
+    let task = "20261221-scout-eeeeee".to_string();
+    let ticket = mv_state::queue_store::Ticket {
+        schema_version: mv_state::queue_store::SCHEMA_VERSION,
+        task_id: task.clone(),
+        project: "sandbox".into(),
+        card: String::new(),
+        role: "scout".into(),
+        priority: 0,
+        enqueued_at: "2026-12-21T00:00:00Z".into(),
+        seat_chain: vec!["test-seat".into()],
+        prefer: Vec::new(),
+        pin: "unpinned".into(),
+        pool: "fleet".into(),
+        reviewing: Vec::new(),
+        into: None,
+        exclude_vendor: Vec::new(),
+        commits: Vec::new(),
+        scope: Vec::new(),
+        input: Vec::new(),
+        title: None,
+        column: None,
+        full: false,
+        from_revise: None,
+    };
+    let frozen = mv_engine::queue::FrozenRequest {
+        schema_version: mv_engine::queue::REQUEST_SCHEMA_VERSION,
+        project_path: sandbox.project.display().to_string(),
+        config_path: sandbox
+            .root
+            .join("config/config.toml")
+            .display()
+            .to_string(),
+        task: "Inspect the sandbox project".into(),
+        role: "scout".into(),
+        into: None,
+        from_revise: None,
+        inputs: Vec::new(),
+        scope: Vec::new(),
+        exclude_vendor: Vec::new(),
+        prefer: Vec::new(),
+        reviewing: Vec::new(),
+        commits: Vec::new(),
+        full: false,
+        column: None,
+        timeout_seconds: 5.0,
+        force: false,
+        title: None,
+        wait: false,
+        no_reconcile: true,
+    };
+    mv_engine::queue::enqueue(
+        &mv_state::queue_store::QueueStore::new(&sandbox.root.join("runtime")),
+        &ticket,
+        "# Inspect the sandbox project\n",
+        &frozen,
+    )
+    .unwrap();
+    task
+}
+
 fn routing_log(sandbox: &Sandbox) -> PathBuf {
     sandbox.project.join(".multiverse/routing.log")
 }
@@ -442,6 +504,11 @@ fn unreadable_history_skips_that_project_and_sweeps_the_rest() {
     ] {
         assert!(recipient[field].is_null(), "{field}: {doc}");
     }
+    assert!(recipient["degraded"].is_object(), "{doc}");
+    assert!(
+        recipient["degraded"]["damaged_routing_lines"].is_null(),
+        "{doc}"
+    );
     let sandbox_json = project_json(&doc, "sandbox");
     assert!(sandbox_json.get("error").is_none(), "{doc}");
     assert_eq!(sandbox_json["borrowed_critics"], serde_json::json!([]));
@@ -468,6 +535,7 @@ fn unreadable_history_skips_that_project_and_sweeps_the_rest() {
 fn a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty() {
     let sandbox = Sandbox::new();
     seed_settled_unrecorded(&sandbox);
+    let queued = seed_queued_scout(&sandbox);
     let fake = sandbox
         .command("true")
         .get_envs()
@@ -514,6 +582,29 @@ fn a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty() {
         "nothing recorded from a malformed listing"
     );
 
+    let queued_dir = sandbox.project.join(".multiverse/tasks").join(&queued);
+    assert!(!queued_dir.exists(), "no task directory before drain");
+    let store = mv_state::queue_store::QueueStore::new(&sandbox.root.join("runtime"));
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .waiting
+            .iter()
+            .map(|t| &t.ticket.task_id)
+            .collect::<Vec<_>>(),
+        [&queued]
+    );
+    assert!(!before.contains(&queued));
+    let fake_state: Value =
+        serde_json::from_slice(&fs::read(sandbox.root.join("fake-herdr.json")).unwrap()).unwrap();
+    assert!(
+        fake_state["agents"]
+            .as_array()
+            .is_none_or(|agents| agents.is_empty()),
+        "no Herdr start: {fake_state}"
+    );
+
     // The next tick with a well-formed listing retries and records it.
     let output = sandbox.cli(&["sweep"]);
     assert_code(&output, 0);
@@ -521,4 +612,34 @@ fn a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty() {
         summary_line(&stdout(&output), "sandbox"),
         "sandbox: in progress 1 -> 0, recorded 1, reclaimed 0"
     );
+    assert!(
+        store.snapshot().unwrap().waiting.is_empty(),
+        "the same ticket starts with a good listing"
+    );
+    assert!(queued_dir.join("brief.md").is_file());
+    assert!(fs::read_to_string(routing_log(&sandbox))
+        .unwrap()
+        .contains(&format!("event=dispatch\ttask={queued}")));
+}
+
+#[test]
+fn dispatch_refuses_unreadable_review_history_with_exit_one_and_the_path() {
+    let sandbox = Sandbox::new();
+    let log = routing_log(&sandbox);
+    fs::create_dir_all(&log).unwrap();
+    let output = sandbox.cli(&[
+        "dispatch",
+        sandbox.project.to_str().unwrap(),
+        "Review the task",
+        "--role",
+        "builder",
+        "--reviewing",
+        "20261221-builder-aaaaaa",
+        "--no-reconcile",
+        "--yes",
+    ]);
+    assert_code(&output, 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("routing history unreadable"), "{error}");
+    assert!(error.contains(&log.display().to_string()), "{error}");
 }
