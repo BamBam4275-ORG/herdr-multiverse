@@ -280,6 +280,7 @@ fn run_with_state(
         tags,
         episode_key,
         episode_state,
+        extra: Default::default(),
     };
     let priority = if args
         .get_one::<String>("priority")
@@ -411,6 +412,7 @@ mod tests {
             tags: Vec::new(),
             episode_key: None,
             episode_state: None,
+            extra: Default::default(),
         };
         assert!(!super::push(None, &record, "normal", &[]));
         assert_eq!(
@@ -434,6 +436,7 @@ mod tests {
             tags: Vec::new(),
             episode_key: None,
             episode_state: None,
+            extra: Default::default(),
         };
         let line = super::flush_line(&record, "sent");
         assert!(!line.contains('\u{1b}'));
@@ -507,6 +510,7 @@ mod tests {
             tags: Vec::new(),
             episode_key: None,
             episode_state: None,
+            extra: Default::default(),
         }
     }
 

@@ -967,6 +967,7 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
         tags: Vec::new(),
         episode_key: Some(key.to_string()),
         episode_state,
+        extra: Default::default(),
     };
     mv_state::notify::send(
         &state_dir,
@@ -2270,6 +2271,7 @@ fn push_quota_notify(config: &Config, key: &str, title: &str, body: &str, urgent
         tags: Vec::new(),
         episode_key: None,
         episode_state: None,
+        extra: Default::default(),
     };
     let _ = mv_state::notify::send(
         &state_dir,

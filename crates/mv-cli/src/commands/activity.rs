@@ -621,6 +621,7 @@ fn notify_ask_posted(args: &ArgMatches, to: &str, from: &str, body: &str) {
         tags: Vec::new(),
         episode_key: None,
         episode_state: None,
+        extra: Default::default(),
     };
     let outcome = super::notify::push_with_token_detailed(
         topic.as_deref(),
