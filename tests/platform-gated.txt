@@ -6,6 +6,7 @@ test && target_os = "linux"	crates/mv-cli/src/commands/stop.rs	tests::workspace_
 test && target_os = "linux"	crates/mv-cli/src/commands/workers.rs	tests::agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
 test && target_os = "linux"	crates/mv-cli/src/commands/workers.rs	tests::pane_read_survives_a_transient_executable_file_busy_on_the_herdr_binary
 test && target_os = "linux"	crates/mv-engine/src/runner/agy_trust.rs	tests::non_utf8_paths_cannot_borrow_trust_from_a_lossy_string
+test && target_os = "linux"	crates/mv-engine/src/test_scripts.rs	linux_exec_retries_after_the_last_writer_closes
 test && target_os = "linux"	crates/mv-herdr/src/run.rs	tests::run_retries_past_a_transient_executable_file_busy_and_still_succeeds
 test && target_os = "linux"	crates/mv-state/src/worktrees.rs	tests::process_cwd_skips_a_same_uid_non_dumpable_process
 test && target_os = "macos"	crates/mv-cli/src/commands/presence.rs	tests::macos_probe_actually_reads_hid_idle_time
