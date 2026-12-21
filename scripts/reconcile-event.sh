@@ -120,6 +120,13 @@ esac
 
 # Debounce rapid repeat wakes for the same task (e.g. status change immediately
 # followed by pane exit, or a dirty lane that reconcile keeps unrecorded).
+# The stamp check-and-update is serialized by an atomic per-task lock file
+# (a hard link to a pid file written first, so the lock never exists without
+# its owner's pid). Two concurrent events for one task therefore cannot both
+# read a stale stamp and both reconcile. An event that finds the lock held by
+# a live process exits 0: that holder either reconciles now or saw a fresh
+# stamp, so this wake is covered either way. A lock whose pid is gone is stale
+# and is replaced once.
 debounce_secs=${MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS:-5}
 case "$debounce_secs" in
     ''|*[!0-9]*) debounce_secs=5 ;;
@@ -129,6 +136,24 @@ if [ "$debounce_secs" -gt 0 ]; then
     mkdir -p "$stamp_dir"
     key=$(printf '%s' "${task_id:-$selector}" | LC_ALL=C tr -c 'A-Za-z0-9_.-' '_')
     stamp_file="$stamp_dir/task-$key.stamp"
+    lock_file="$stamp_file.lock"
+    lock_tmp="$lock_file.$$"
+    trap 'rm -f "$lock_tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' "$$" >"$lock_tmp"
+    if ! ln "$lock_tmp" "$lock_file" 2>/dev/null; then
+        holder=$(sed -n '1p' "$lock_file" 2>/dev/null || printf '')
+        case "$holder" in
+            ''|*[!0-9]*) holder= ;;
+        esac
+        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+            exit 0
+        fi
+        rm -f "$lock_file"
+        ln "$lock_tmp" "$lock_file" 2>/dev/null || exit 0
+    fi
+    trap 'rm -f "$lock_tmp" "$lock_file"' EXIT
+    rm -f "$lock_tmp"
     now=$(date +%s)
     if [ -r "$stamp_file" ]; then
         last=$(sed -n '1p' "$stamp_file" 2>/dev/null || printf '')
@@ -142,6 +167,8 @@ if [ "$debounce_secs" -gt 0 ]; then
     tmp_stamp="$stamp_file.tmp.$$"
     printf '%s\n' "$now" >"$tmp_stamp"
     mv "$tmp_stamp" "$stamp_file"
+    rm -f "$lock_file"
+    trap - EXIT HUP INT TERM
 fi
 
 unset MULTIVERSE_READ_ONLY

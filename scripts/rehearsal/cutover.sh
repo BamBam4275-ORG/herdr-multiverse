@@ -30,6 +30,8 @@
 #   [fake-herdr-binary]   defaults to target/release/fake-herdr under this
 #                         script's own repo root (build it first: `cargo
 #                         build --release -p mv-herdr --locked`)
+#                         While MV_TEST_FORBID_REAL_HERDR is set, it must
+#                         resolve to a file inside this checkout.
 #
 # Every project copied comes from <config-dir>/config.toml's own
 # `[projects.<key>]` `path = "..."` entries -- this script carries no
@@ -67,6 +69,41 @@ if [ ! -x "$FAKE_HERDR" ]; then
     echo "fake-herdr binary not found or not executable: $FAKE_HERDR" >&2
     echo "(build it first: cargo build --release -p mv-herdr --locked)" >&2
     exit 2
+fi
+# Test guard (the same rule as crates/mv-herdr/src/run.rs): while
+# MV_TEST_FORBID_REAL_HERDR is set to anything but empty or `0`, the
+# caller-supplied fake Herdr must resolve, symlinks followed, to a file
+# inside this checkout, so a real `herdr` passed in by mistake is refused
+# before any CLI invocation.
+forbids_real_herdr() {
+    herdr_guard=$(printf '%s' "${MV_TEST_FORBID_REAL_HERDR:-}" | tr -d ' \t\r\n')
+    [ -n "$herdr_guard" ] && [ "$herdr_guard" != 0 ]
+}
+resolve_file() {
+    herdr_target=$1
+    herdr_hops=0
+    while [ -h "$herdr_target" ]; do
+        herdr_hops=$((herdr_hops + 1))
+        [ "$herdr_hops" -le 40 ] || return 1
+        # shellcheck disable=SC2012 # POSIX has no readlink; parse ls's "-> target"
+        herdr_link=$(ls -ld -- "$herdr_target" | sed 's/^.* -> //')
+        case "$herdr_link" in
+            /*) herdr_target=$herdr_link ;;
+            *) herdr_target=$(dirname -- "$herdr_target")/$herdr_link ;;
+        esac
+    done
+    herdr_dir=$(CDPATH='' cd -- "$(dirname -- "$herdr_target")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "$herdr_dir" "$(basename -- "$herdr_target")"
+}
+if forbids_real_herdr; then
+    herdr_resolved=$(resolve_file "$FAKE_HERDR") || herdr_resolved=
+    case "$herdr_resolved" in
+        "$REPO_ROOT"/*) ;;
+        *)
+            echo "refusing fake-herdr binary $FAKE_HERDR: MV_TEST_FORBID_REAL_HERDR is set and it does not resolve inside this checkout ($REPO_ROOT)" >&2
+            exit 2
+            ;;
+    esac
 fi
 
 WORK_RAW=$(mktemp -d "${TMPDIR:-/tmp}/mv-cutover.XXXXXX")
@@ -150,15 +187,19 @@ list_projects() {
     ' "$CONFIG_DIR/config.toml"
 }
 
-PROJECT_PAIRS=$(list_projects)
-if [ -z "$PROJECT_PAIRS" ]; then
+# One key:abspath record per line, kept in a sandbox-owned file and read
+# back one whole line at a time (`while IFS= read -r`), never word-split:
+# a configured path such as "/srv/project with spaces" stays one record.
+PROJECTS_FILE="$WORK/map/projects.txt"
+list_projects >"$PROJECTS_FILE"
+if [ ! -s "$PROJECTS_FILE" ]; then
     echo "no [projects.*] path entries found in $CONFIG_DIR/config.toml" >&2
     exit 2
 fi
 
 echo "copying project .multiverse dirs (read-only source, worktrees/ contents listed not copied)..." >&2
 : >"$WORK/map/mapping.txt"
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     src=${pair#*:}
     if [ ! -d "$src" ]; then
@@ -168,7 +209,7 @@ for pair in $PROJECT_PAIRS; do
     dest="$WORK/projects/$key"
     copy_project "$src" "$dest"
     echo "$src=$dest" >>"$WORK/map/mapping.txt"
-done
+done 3<"$PROJECTS_FILE"
 
 mkdir -p "$WORK/projects/_unmapped/.multiverse"
 
@@ -292,7 +333,7 @@ else
 fi
 
 note "== step 4: multiverse start <project>, once per configured project =="
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     [ -d "$WORK/projects/$key" ] || continue
     label="start-$key"
@@ -314,7 +355,7 @@ for pair in $PROJECT_PAIRS; do
     else
         bad "$key: start printed no handoff line"
     fi
-done
+done 3<"$PROJECTS_FILE"
 
 note "== step 5: multiverse sweep --tick =="
 rc=$(run_step "sweep-tick" "" sweep --tick)

@@ -27,6 +27,13 @@ project, a real `config.toml`, or real Herdr — every script here except
   caller-supplied fake Herdr binary.
 - `seed-check/` — a standalone Rust crate; see its own README.
 
+When the test guard `MV_TEST_FORBID_REAL_HERDR` is set (any value but empty
+or `0`; `scripts/test_plugin.py` and every `cargo` run set it),
+`simulate-plugin-install.sh`, `cutover.sh`, `read_parity.sh` and
+`write_parity.sh` refuse (exit 2) a caller-supplied fake Herdr binary that
+does not resolve, symlinks followed, to a file inside this checkout, so a
+real `herdr` can never be passed in as the "fake".
+
 ## `live_smoke.sh` is the one exception — operator/hub only
 
 `live_smoke.sh` deliberately does **not** point `HERDR_BIN_PATH` at a fake
@@ -39,6 +46,21 @@ layer denies any command that invokes the real `herdr` executable outright
 `20261102-b-c3050e`), so the live-Herdr portion cannot complete end to end
 from inside a lane even when the script itself is correct and its
 `--dry-run`-equivalent setup (config/env shape) has been verified.
+
+It therefore fails closed: it refuses to start unless `MV_LIVE_SMOKE=1` is
+set **and** `--confirm-real-herdr` is passed, and it refuses outright
+whenever `MV_TEST_FORBID_REAL_HERDR` is set, so no test harness can reach
+it:
+
+```sh
+MV_LIVE_SMOKE=1 scripts/rehearsal/live_smoke.sh --confirm-real-herdr \
+    --bin target/release/multiverse [--real-claude-config] [--keep]
+```
+
+By default the dispatched `claude` seat gets a throwaway Claude config dir
+inside the sandbox, so nothing is written to your real `~/.claude`; that
+seat starts logged out. Pass `--real-claude-config` to use your real
+`${CLAUDE_CONFIG_DIR:-$HOME/.claude}` login for a full end-to-end pass.
 
 Run `live_smoke.sh` only from an operator/hub session that has real Herdr
 permission — never dispatch it as a lane's task. A lane that needs to

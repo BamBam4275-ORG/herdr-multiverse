@@ -26,6 +26,8 @@
 #   [fake-herdr-binary]  defaults to target/release/fake-herdr under this
 #                        script's own repo root (build it first: `cargo
 #                        build --release -p mv-herdr --locked`)
+#                        While MV_TEST_FORBID_REAL_HERDR is set, it must
+#                        resolve to a file inside this checkout.
 #
 # HARD SAFETY RULE this script exists to uphold: every path it reads from
 # outside this repo (<config-dir>, each project's `.multiverse`) is opened
@@ -72,6 +74,41 @@ if [ ! -x "$FAKE_HERDR" ]; then
     echo "(build it first: cargo build --release -p mv-herdr --locked)" >&2
     exit 2
 fi
+# Test guard (the same rule as crates/mv-herdr/src/run.rs): while
+# MV_TEST_FORBID_REAL_HERDR is set to anything but empty or `0`, the
+# caller-supplied fake Herdr must resolve, symlinks followed, to a file
+# inside this checkout, so a real `herdr` passed in by mistake is refused
+# before any CLI invocation.
+forbids_real_herdr() {
+    herdr_guard=$(printf '%s' "${MV_TEST_FORBID_REAL_HERDR:-}" | tr -d ' \t\r\n')
+    [ -n "$herdr_guard" ] && [ "$herdr_guard" != 0 ]
+}
+resolve_file() {
+    herdr_target=$1
+    herdr_hops=0
+    while [ -h "$herdr_target" ]; do
+        herdr_hops=$((herdr_hops + 1))
+        [ "$herdr_hops" -le 40 ] || return 1
+        # shellcheck disable=SC2012 # POSIX has no readlink; parse ls's "-> target"
+        herdr_link=$(ls -ld -- "$herdr_target" | sed 's/^.* -> //')
+        case "$herdr_link" in
+            /*) herdr_target=$herdr_link ;;
+            *) herdr_target=$(dirname -- "$herdr_target")/$herdr_link ;;
+        esac
+    done
+    herdr_dir=$(CDPATH='' cd -- "$(dirname -- "$herdr_target")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "$herdr_dir" "$(basename -- "$herdr_target")"
+}
+if forbids_real_herdr; then
+    herdr_resolved=$(resolve_file "$FAKE_HERDR") || herdr_resolved=
+    case "$herdr_resolved" in
+        "$REPO_ROOT"/*) ;;
+        *)
+            echo "refusing fake-herdr binary $FAKE_HERDR: MV_TEST_FORBID_REAL_HERDR is set and it does not resolve inside this checkout ($REPO_ROOT)" >&2
+            exit 2
+            ;;
+    esac
+fi
 if [ ! -f "$PYTHON_REPO/multiverse/cli.py" ]; then
     echo "no multiverse/cli.py under $PYTHON_REPO" >&2
     exit 2
@@ -103,11 +140,15 @@ echo "sandbox: $WORK" >&2
 # config file -- discovered rather than hardcoded, same as read_parity.sh,
 # so this script never carries a fixed list of real project names. Order
 # follows the file.
-PROJECT_PAIRS=$(python3 -P "$SCRIPT_DIR/discover_projects.py" "$CONFIG_DIR/config.toml")
-
+#
+# Kept one record per line in a sandbox-owned file and read back a whole
+# line at a time (`while IFS= read -r`), never word-split: a project
+# directory such as "project with spaces" stays one record.
 mkdir -p "$WORK/python/projects" "$WORK/rust/projects"
 mkdir -p "$WORK/python/home/.config/multiverse" "$WORK/rust/home/.config/multiverse"
 mkdir -p "$WORK/out" "$WORK/map"
+PROJECTS_FILE="$WORK/map/projects.txt"
+python3 -P "$SCRIPT_DIR/discover_projects.py" "$CONFIG_DIR/config.toml" >"$PROJECTS_FILE"
 
 # --- copy each project's .multiverse, minus worktree checkout contents ----
 # Identical to read_parity.sh's own `copy_project` (duplicated rather than
@@ -147,7 +188,7 @@ copy_project() {
 }
 
 echo "copying project .multiverse dirs (worktrees/ contents listed, not copied)..." >&2
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     dir=${pair#*:}
     src="$PROJECTS_ROOT/$dir"
@@ -159,7 +200,7 @@ for pair in $PROJECT_PAIRS; do
     copy_project "$src" "$WORK/rust/projects/$dir"
     echo "$src=$WORK/python/projects/$dir" >>"$WORK/map/python.txt"
     echo "$src=$WORK/rust/projects/$dir" >>"$WORK/map/rust.txt"
-done
+done 3<"$PROJECTS_FILE"
 
 # Safety net for any `[projects.*]` path the mapping above does not name
 # (e.g. herdr-multiverse) -- redirected to an empty placeholder rather than
@@ -196,7 +237,10 @@ env -i $BASE_ENV "$RUST_BIN" config migrate \
 # that reads a seat's `roles_allowed` fails with "unknown role" before it
 # does anything else. See read_parity.sh's own copy of this comment, and
 # this task's result.md, for the finding this stands in for.
-sed -i '' '/^roles_allowed = /{
+# Rewritten through a sandbox temp file and `mv`, not `sed -i` (whose
+# in-place flag differs between BSD and GNU/BusyBox sed).
+ROLES_CFG="$WORK/rust/home/.config/multiverse/config.toml"
+sed '/^roles_allowed = /{
 s/"explorer"/"scout"/g
 s/"librarian"/"archivist"/g
 s/"fixer"/"builder"/g
@@ -205,7 +249,8 @@ s/"oracle"/"seer"/g
 s/"designer"/"artisan"/g
 s/"observer"/"watcher"/g
 s/"orchestrator"/"nexus"/g
-}' "$WORK/rust/home/.config/multiverse/config.toml"
+}' "$ROLES_CFG" >"$ROLES_CFG.tmp"
+mv "$ROLES_CFG.tmp" "$ROLES_CFG"
 
 # A real, stateful fake-herdr binary (not read_parity.sh's nonexistent-path
 # trick): every command this script drives either never calls Herdr at all,
@@ -339,7 +384,7 @@ artisan:designer
 watcher:observer
 "
 
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     py_proj="$WORK/python/projects/$dir"
     rs_proj="$WORK/rust/projects/$dir"
@@ -355,28 +400,28 @@ for pair in $PROJECT_PAIRS; do
             "$WORK/out/python/$label.out" "$WORK/out/python/$label.err" "$py_exit" \
             "$WORK/out/rust/$label.out" "$WORK/out/rust/$label.err" "$rs_exit"
     done
-done
+done 3<"$PROJECTS_FILE"
 
 # --- sweep --dry-run (whole fleet, from the hub) ---------------------------
 record "sweep-dry-run" "sweep --dry-run" "$HUB_PY" "$HUB_RS" sweep --dry-run
 
 # --- worktrees <project> --prune --dry-run, every project ------------------
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     py_proj="$WORK/python/projects/$dir"
     rs_proj="$WORK/rust/projects/$dir"
     [ -d "$py_proj" ] || continue
     record "worktrees-prune-$dir" "worktrees . --prune --dry-run" "$py_proj" "$rs_proj" worktrees . --prune --dry-run
-done
+done 3<"$PROJECTS_FILE"
 
 # --- tasks --reconcile, every project ---------------------------------------
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     py_proj="$WORK/python/projects/$dir"
     rs_proj="$WORK/rust/projects/$dir"
     [ -d "$py_proj" ] || continue
     record "tasks-reconcile-$dir" "tasks --reconcile" "$py_proj" "$rs_proj" tasks --reconcile
-done
+done 3<"$PROJECTS_FILE"
 
 # --- backlog add -> annotate -> done, every project -------------------------
 # `add`/`annotate` need cwd to equal the project root exactly (see
@@ -385,7 +430,7 @@ done
 # independently, so it is captured from that side's own `add` output and fed
 # only to that side's own follow-ups -- there is no reason the two ids
 # would (or need to) match.
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     py_proj="$WORK/python/projects/$dir"
     rs_proj="$WORK/rust/projects/$dir"
@@ -418,7 +463,7 @@ for pair in $PROJECT_PAIRS; do
     else
         echo "WARNING: could not capture a backlog id from one or both sides for $dir (py=${py_id:-<none>} rs=${rs_id:-<none>}); skipping annotate/done probes for it -- see $WORK/out/{python,rust}/backlog-add-$dir.out" >&2
     fi
-done
+done 3<"$PROJECTS_FILE"
 
 # --- halt on / status / off, on the shared copy state dir -------------------
 # Run last, deliberately: both CLIs exempt a `--dry-run` dispatch from the
@@ -439,23 +484,28 @@ RP_PY_ROOTS="$WORK/python/home=<HOME>
 $WORK=<SANDBOX_ROOT>"
 RP_RS_ROOTS="$WORK/rust/home=<HOME>
 $WORK=<SANDBOX_ROOT>"
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     RP_PY_ROOTS="$RP_PY_ROOTS
 $WORK/python/projects/$dir=<PROJECT:$dir>"
     RP_RS_ROOTS="$RP_RS_ROOTS
 $WORK/rust/projects/$dir=<PROJECT:$dir>"
-done
+done 3<"$PROJECTS_FILE"
 RP_PY_ROOTS="$RP_PY_ROOTS
 $WORK/python/projects/_unmapped=<PROJECT:_unmapped>"
 RP_RS_ROOTS="$RP_RS_ROOTS
 $WORK/rust/projects/_unmapped=<PROJECT:_unmapped>"
 
 export RP_PY_ROOTS RP_RS_ROOTS
-python3 -P "$SCRIPT_DIR/compare.py" "$MANIFEST" | tee "$WORK/report-stdout.txt"
+# Each report is saved first, then printed, so a Python helper's own exit
+# status (a usage error or a traceback) is not hidden behind a successful
+# `tee`; the first failure becomes this script's exit status.
+report_status=0
+python3 -P "$SCRIPT_DIR/compare.py" "$MANIFEST" >"$WORK/report-stdout.txt" || report_status=$?
+cat "$WORK/report-stdout.txt"
 
 echo "diffing on-disk state left behind in each project copy..." >&2
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     py_proj="$WORK/python/projects/$dir"
     rs_proj="$WORK/rust/projects/$dir"
@@ -467,18 +517,32 @@ for pair in $PROJECT_PAIRS; do
     # comment above), every later offset/hash record in the index differs
     # too, in a cascade that is pure arithmetic, not a second behavioral
     # difference worth re-reporting line by line.
+    tree_status=0
     python3 -P "$SCRIPT_DIR/diff_trees.py" "$py_proj" "$rs_proj" \
-        --exclude '.multiverse/routing.log.index'
-done | tee "$WORK/report-project-files.txt"
+        --exclude '.multiverse/routing.log.index' || tree_status=$?
+    if [ "$report_status" -eq 0 ]; then
+        report_status=$tree_status
+    fi
+done 3<"$PROJECTS_FILE" >"$WORK/report-project-files.txt"
+cat "$WORK/report-project-files.txt"
 
 echo "diffing on-disk state left behind in the shared fleet config+state dir..." >&2
 # `config.toml`/`config.toml.bak-*` are excluded: they differ by this
 # script's own deliberate setup (only the Rust side is migrated, and only
 # `config migrate --backup` writes a backup file) -- not a command-driven
 # difference, see the KNOWN GAP WORKAROUND comment above.
+tree_status=0
 python3 -P "$SCRIPT_DIR/diff_trees.py" \
     "$WORK/python/home/.config/multiverse" "$WORK/rust/home/.config/multiverse" \
     --exclude 'config.toml' \
-    | tee "$WORK/report-hub-files.txt"
+    >"$WORK/report-hub-files.txt" || tree_status=$?
+cat "$WORK/report-hub-files.txt"
+if [ "$report_status" -eq 0 ]; then
+    report_status=$tree_status
+fi
 
 echo "full reports: $WORK/report-{stdout,project-files,hub-files}.txt (removed on exit unless WRITE_PARITY_KEEP=1)" >&2
+if [ "$report_status" -ne 0 ]; then
+    echo "a report helper failed (exit $report_status)" >&2
+    exit "$report_status"
+fi

@@ -21,6 +21,8 @@
 #   [fake-herdr-binary]  defaults to target/release/fake-herdr under this
 #                        script's own repo root (build it first: `cargo
 #                        build --release -p mv-herdr --locked`)
+#                        While MV_TEST_FORBID_REAL_HERDR is set, it must
+#                        resolve to a file inside this checkout.
 #
 # HARD SAFETY RULE this script exists to uphold: it never writes to
 # <config-dir>, never writes to any project's real .multiverse, and never
@@ -56,6 +58,41 @@ if [ ! -x "$FAKE_HERDR" ]; then
     echo "(build it first: cargo build --release -p mv-herdr --locked)" >&2
     exit 2
 fi
+# Test guard (the same rule as crates/mv-herdr/src/run.rs): while
+# MV_TEST_FORBID_REAL_HERDR is set to anything but empty or `0`, the
+# caller-supplied fake Herdr must resolve, symlinks followed, to a file
+# inside this checkout, so a real `herdr` passed in by mistake is refused
+# before any CLI invocation.
+forbids_real_herdr() {
+    herdr_guard=$(printf '%s' "${MV_TEST_FORBID_REAL_HERDR:-}" | tr -d ' \t\r\n')
+    [ -n "$herdr_guard" ] && [ "$herdr_guard" != 0 ]
+}
+resolve_file() {
+    herdr_target=$1
+    herdr_hops=0
+    while [ -h "$herdr_target" ]; do
+        herdr_hops=$((herdr_hops + 1))
+        [ "$herdr_hops" -le 40 ] || return 1
+        # shellcheck disable=SC2012 # POSIX has no readlink; parse ls's "-> target"
+        herdr_link=$(ls -ld -- "$herdr_target" | sed 's/^.* -> //')
+        case "$herdr_link" in
+            /*) herdr_target=$herdr_link ;;
+            *) herdr_target=$(dirname -- "$herdr_target")/$herdr_link ;;
+        esac
+    done
+    herdr_dir=$(CDPATH='' cd -- "$(dirname -- "$herdr_target")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "$herdr_dir" "$(basename -- "$herdr_target")"
+}
+if forbids_real_herdr; then
+    herdr_resolved=$(resolve_file "$FAKE_HERDR") || herdr_resolved=
+    case "$herdr_resolved" in
+        "$REPO_ROOT"/*) ;;
+        *)
+            echo "refusing fake-herdr binary $FAKE_HERDR: MV_TEST_FORBID_REAL_HERDR is set and it does not resolve inside this checkout ($REPO_ROOT)" >&2
+            exit 2
+            ;;
+    esac
+fi
 if [ ! -f "$PYTHON_REPO/multiverse/cli.py" ]; then
     echo "no multiverse/cli.py under $PYTHON_REPO" >&2
     exit 2
@@ -88,11 +125,15 @@ echo "sandbox: $WORK" >&2
 # configkey:dirname pairs, one per `[projects.<key>]` table in the given
 # config file -- discovered rather than hardcoded, so this script never
 # carries a fixed list of real project names. Order follows the file.
-PROJECT_PAIRS=$(python3 -P "$SCRIPT_DIR/discover_projects.py" "$CONFIG_DIR/config.toml")
-
+#
+# Kept one record per line in a sandbox-owned file and read back a whole
+# line at a time (`while IFS= read -r`), never word-split: a project
+# directory such as "project with spaces" stays one record.
 mkdir -p "$WORK/python/projects" "$WORK/rust/projects"
 mkdir -p "$WORK/python/home/.config/multiverse" "$WORK/rust/home/.config/multiverse"
 mkdir -p "$WORK/out" "$WORK/map"
+PROJECTS_FILE="$WORK/map/projects.txt"
+python3 -P "$SCRIPT_DIR/discover_projects.py" "$CONFIG_DIR/config.toml" >"$PROJECTS_FILE"
 
 # --- copy each project's .multiverse, minus worktree checkout contents ----
 copy_project() {
@@ -127,7 +168,7 @@ copy_project() {
 }
 
 echo "copying project .multiverse dirs (worktrees/ contents listed, not copied)..." >&2
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     dir=${pair#*:}
     src="$PROJECTS_ROOT/$dir"
@@ -139,7 +180,7 @@ for pair in $PROJECT_PAIRS; do
     copy_project "$src" "$WORK/rust/projects/$dir"
     echo "$src=$WORK/python/projects/$dir" >>"$WORK/map/python.txt"
     echo "$src=$WORK/rust/projects/$dir" >>"$WORK/map/rust.txt"
-done
+done 3<"$PROJECTS_FILE"
 
 # Safety net for any `[projects.*]` path the mapping above does not name
 # (e.g. herdr-multiverse) -- redirected to an empty placeholder rather than
@@ -182,7 +223,10 @@ env -i $BASE_ENV "$RUST_BIN" config migrate \
 # single project -- see this task's result.md for the finding this is
 # standing in for. Patched here, by hand, only so the rest of the read
 # matrix below can still be exercised against *this* copy.
-sed -i '' '/^roles_allowed = /{
+# Rewritten through a sandbox temp file and `mv`, not `sed -i` (whose
+# in-place flag differs between BSD and GNU/BusyBox sed).
+ROLES_CFG="$WORK/rust/home/.config/multiverse/config.toml"
+sed '/^roles_allowed = /{
 s/"explorer"/"scout"/g
 s/"librarian"/"archivist"/g
 s/"fixer"/"builder"/g
@@ -191,7 +235,8 @@ s/"oracle"/"seer"/g
 s/"designer"/"artisan"/g
 s/"observer"/"watcher"/g
 s/"orchestrator"/"nexus"/g
-}' "$WORK/rust/home/.config/multiverse/config.toml"
+}' "$ROLES_CFG" >"$ROLES_CFG.tmp"
+mv "$ROLES_CFG.tmp" "$ROLES_CFG"
 
 # A real, stateful fake-herdr binary, not a nonexistent-path stand-in: Python's
 # `accounts`/`review-policy`/`tasks` (cmd_accounts/cmd_review_policy/cmd_tasks,
@@ -303,7 +348,7 @@ record "review-policy" "review-policy" "$HUB_PY" "$HUB_RS" review-policy
 # every configured project).
 record "tasks-all" "tasks (no project, fleet-wide)" "$HUB_PY" "$HUB_RS" tasks
 
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     dir=${pair#*:}
     py_proj="$WORK/python/projects/$dir"
@@ -330,7 +375,7 @@ for pair in $PROJECT_PAIRS; do
         i=$((i + 1))
         record "result-$dir-$i" "result $t" "$py_proj" "$rs_proj" result "$t"
     done
-done
+done 3<"$PROJECTS_FILE"
 
 echo "normalizing and diffing..." >&2
 
@@ -338,19 +383,27 @@ RP_PY_ROOTS="$WORK/python/home=<HOME>
 $WORK=<SANDBOX_ROOT>"
 RP_RS_ROOTS="$WORK/rust/home=<HOME>
 $WORK=<SANDBOX_ROOT>"
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     dir=${pair#*:}
     RP_PY_ROOTS="$RP_PY_ROOTS
 $WORK/python/projects/$dir=<PROJECT:$dir>"
     RP_RS_ROOTS="$RP_RS_ROOTS
 $WORK/rust/projects/$dir=<PROJECT:$dir>"
-done
+done 3<"$PROJECTS_FILE"
 RP_PY_ROOTS="$RP_PY_ROOTS
 $WORK/python/projects/_unmapped=<PROJECT:_unmapped>"
 RP_RS_ROOTS="$RP_RS_ROOTS
 $WORK/rust/projects/_unmapped=<PROJECT:_unmapped>"
 
 export RP_PY_ROOTS RP_RS_ROOTS
-python3 -P "$SCRIPT_DIR/compare.py" "$MANIFEST" | tee "$WORK/report.txt"
+# Saved first, then printed, so compare.py's own exit status (a usage error
+# or a traceback) is not hidden behind a successful `tee`.
+report_status=0
+python3 -P "$SCRIPT_DIR/compare.py" "$MANIFEST" >"$WORK/report.txt" || report_status=$?
+cat "$WORK/report.txt"
 
 echo "full report: $WORK/report.txt (removed on exit unless READ_PARITY_KEEP=1)" >&2
+if [ "$report_status" -ne 0 ]; then
+    echo "compare.py failed (exit $report_status)" >&2
+    exit "$report_status"
+fi

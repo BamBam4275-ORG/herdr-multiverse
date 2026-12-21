@@ -9,7 +9,10 @@
 #
 # Herdr runs this from the plugin directory; derive paths from this script
 # the same way plugin-action.sh does. Talk to Herdr through HERDR_BIN_PATH
-# when set (Herdr injects it); otherwise the bare `herdr` token.
+# when set (Herdr injects it); otherwise the bare `herdr` token, unless the
+# test guard MV_TEST_FORBID_REAL_HERDR is set (any value but empty or `0`,
+# the same rule as mv-herdr's run.rs): then a bare `herdr` is refused with
+# exit 3 before anything runs, so a test can never reach a real Herdr on PATH.
 # POSIX sh. https://herdr.dev/tui/docs/plugins/#commands-and-environment
 set -eu
 
@@ -27,6 +30,11 @@ if [ -n "${HERDR_BIN_PATH:-}" ]; then
     HERDR=$HERDR_BIN_PATH
 else
     HERDR=herdr
+fi
+forbid_real_herdr=$(printf '%s' "${MV_TEST_FORBID_REAL_HERDR:-}" | tr -d ' \t\r\n')
+if [ "$HERDR" = herdr ] && [ -n "$forbid_real_herdr" ] && [ "$forbid_real_herdr" != 0 ]; then
+    echo "open-dashboard: refusing the bare \`herdr\` token: HERDR_BIN_PATH is unset/blank and MV_TEST_FORBID_REAL_HERDR forbids falling back to a real herdr on PATH" >&2
+    exit 3
 fi
 
 # stdin: `herdr pane list` JSON (compact or pretty). stdout: one

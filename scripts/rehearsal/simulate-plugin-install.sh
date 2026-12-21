@@ -30,6 +30,8 @@
 # <repo-checkout>     path to a herdr-multiverse git checkout (this repo).
 # <fake-herdr-binary>  path to an executable used as $HERDR_BIN_PATH for
 #                      every action invocation (e.g. mv-herdr's fake-herdr).
+#                      While MV_TEST_FORBID_REAL_HERDR is set, it must
+#                      resolve to a file inside this script's checkout.
 #
 # Leaves no trace outside a self-deleting mktemp -d work directory.
 
@@ -54,6 +56,44 @@ esac
 [ -f "$REPO/herdr-plugin.toml" ] || { echo "$REPO does not look like the plugin checkout (no herdr-plugin.toml)" >&2; exit 2; }
 [ -x "$FAKE_HERDR" ] || { echo "$FAKE_HERDR is not an executable file" >&2; exit 2; }
 
+# This script's own checkout, where a test-guarded fake Herdr must live.
+SELF_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
+# Test guard (the same rule as crates/mv-herdr/src/run.rs): while
+# MV_TEST_FORBID_REAL_HERDR is set to anything but empty or `0`, the
+# caller-supplied fake Herdr must resolve, symlinks followed, to a file
+# inside this checkout, so a real `herdr` passed in by mistake is refused
+# before any CLI invocation.
+forbids_real_herdr() {
+    herdr_guard=$(printf '%s' "${MV_TEST_FORBID_REAL_HERDR:-}" | tr -d ' \t\r\n')
+    [ -n "$herdr_guard" ] && [ "$herdr_guard" != 0 ]
+}
+resolve_file() {
+    herdr_target=$1
+    herdr_hops=0
+    while [ -h "$herdr_target" ]; do
+        herdr_hops=$((herdr_hops + 1))
+        [ "$herdr_hops" -le 40 ] || return 1
+        # shellcheck disable=SC2012 # POSIX has no readlink; parse ls's "-> target"
+        herdr_link=$(ls -ld -- "$herdr_target" | sed 's/^.* -> //')
+        case "$herdr_link" in
+            /*) herdr_target=$herdr_link ;;
+            *) herdr_target=$(dirname -- "$herdr_target")/$herdr_link ;;
+        esac
+    done
+    herdr_dir=$(CDPATH='' cd -- "$(dirname -- "$herdr_target")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "$herdr_dir" "$(basename -- "$herdr_target")"
+}
+if forbids_real_herdr; then
+    herdr_resolved=$(resolve_file "$FAKE_HERDR") || herdr_resolved=
+    case "$herdr_resolved" in
+        "$SELF_ROOT"/*) ;;
+        *)
+            echo "refusing fake-herdr binary $FAKE_HERDR: MV_TEST_FORBID_REAL_HERDR is set and it does not resolve inside this checkout ($SELF_ROOT)" >&2
+            exit 2
+            ;;
+    esac
+fi
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mv-plugin-rehearsal.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
@@ -67,16 +107,25 @@ mkdir -p "$PLUGIN_ROOT" "$CONFIG_DIR" "$STATE_DIR" "$HOME_DIR" "$PROJECT_DIR/.mu
 FAILED=0
 
 echo "== 1. cloning the tracked checkout into a temp plugin root =="
-if ! (cd "$REPO" && git archive HEAD) | tar -x -C "$PLUGIN_ROOT"; then
+# Archived to a file first: in a `git archive | tar -x` pipeline only tar's
+# status counts, and tar accepts the empty stream a failed archive leaves.
+if ! (cd "$REPO" && git archive -o "$WORK/plugin-root.tar" HEAD) ||
+    ! tar -x -C "$PLUGIN_ROOT" -f "$WORK/plugin-root.tar"; then
     echo "FAIL: could not archive $REPO into $PLUGIN_ROOT" >&2
     exit 1
 fi
 
 echo "== seeding an isolated project and config =="
-git -C "$PROJECT_DIR" init -q
-git \
-    -c user.name=rehearsal -c user.email=rehearsal@example.invalid -c commit.gpgsign=false \
-    -C "$PROJECT_DIR" commit --allow-empty -qm seed
+# `set -e` stays off (the action probes below exit nonzero on purpose), so
+# a failed seed must stop here explicitly rather than surface later as a
+# confusing fixture failure.
+if ! git -C "$PROJECT_DIR" init -q ||
+    ! git \
+        -c user.name=rehearsal -c user.email=rehearsal@example.invalid -c commit.gpgsign=false \
+        -C "$PROJECT_DIR" commit --allow-empty -qm seed; then
+    echo "FAIL: could not seed the isolated git project at $PROJECT_DIR" >&2
+    exit 1
+fi
 
 cat >"$CONFIG_DIR/config.toml" <<EOF
 [accounts.rehearsal-seat]
