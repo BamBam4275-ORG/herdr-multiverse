@@ -80,6 +80,8 @@ pub fn truncate_body(value: &str) -> String {
 /// project/title/message/tags/dedup_key, before any disk write or push —
 /// applied once, here, so every caller of [`send`] gets it for free rather
 /// than redacting at each call site.
+/// Unknown fields are already redacted by the newer writer that knows
+/// their meaning; the clone carries those values through unchanged.
 fn redact_record(record: &QueuedNotification) -> QueuedNotification {
     QueuedNotification {
         project: redact_text(&record.project),
@@ -431,6 +433,9 @@ pub struct QueuedNotification {
     /// queued alert whose episode has closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_state: Option<String>,
+    /// Fields from newer writers, kept unchanged across outbox rewrites.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One [`load_outbox_checked`] pass over an outbox or claim file.
@@ -467,8 +472,8 @@ impl OutboxRead {
 /// outbox line must not corrupt or abort loading the rest — but recording
 /// its number. A missing or empty file is empty; a final line without a
 /// newline is read normally. There is no per-line schema version: a
-/// record with an unknown extra field still parses (that field is not
-/// kept), and a record whose known fields do not fit is skipped. A
+/// record with unknown extra fields keeps their values across rewrites,
+/// and a record whose known fields do not fit is skipped. A
 /// symlink is followed, like the writers' own open; a directory or an
 /// unreadable file is an error naming the file.
 pub fn load_outbox_checked(path: &Path) -> io::Result<OutboxRead> {
@@ -2344,6 +2349,7 @@ mod tests {
             tags: Vec::new(),
             episode_key: None,
             episode_state: None,
+            extra: Default::default(),
         }
     }
 
@@ -2373,6 +2379,74 @@ mod tests {
         let records = load_outbox(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "ok");
+    }
+
+    #[test]
+    fn outbox_future_fields_survive_enqueue_and_flush_rewrite() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("notify-outbox.jsonl");
+        let line = concat!(
+            r#"{"message":"body","priority":"default","project":"demo-app","queued_at":"2026-11-02T00:00:00Z","tags":[],"title":"future","schema_version":2,"future_note":"already [REDACTED]","metadata":{"attempts":3,"labels":["one",true,null],"nested":{"note":"kept unchanged"}}}"#,
+            "\n",
+        );
+        let expected: serde_json::Value = serde_json::from_str(line).unwrap();
+        fs::write(&path, line).unwrap();
+
+        let records = load_outbox(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(serde_json::to_value(&records[0]).unwrap(), expected);
+
+        enqueue(&path, sample("demo-app", "new")).unwrap();
+        let records = load_outbox(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(serde_json::to_value(&records[0]).unwrap(), expected);
+
+        let mut pushed = Vec::new();
+        let replay = flush(dir.path(), &mut |record| {
+            pushed.push(serde_json::to_value(record).unwrap());
+            false // Keep both records queued, exercising the rewrite after redaction.
+        })
+        .unwrap();
+        assert_eq!(pushed.len(), 2);
+        assert_eq!(pushed[0], expected);
+        assert!(replay
+            .iter()
+            .all(|(_, result)| result.outcome == Outcome::Queued && result.unreachable));
+        let records = load_outbox(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(serde_json::to_value(&records[0]).unwrap(), expected);
+        assert_eq!(records[1].title, "new");
+    }
+
+    #[test]
+    fn outbox_current_records_round_trip_byte_identically() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("notify-outbox.jsonl");
+        let minimal = concat!(
+            r#"{"message": "body", "priority": "default", "project": "demo-app", "queued_at": "2026-11-02T00:00:00Z", "tags": [], "title": "current"}"#,
+            "\n",
+        );
+        let full = concat!(
+            r#"{"dedup_key": "key", "episode_key": "episode", "episode_state": "episodes.json", "kind": "down", "message": "body", "priority": "default", "project": "demo-app", "queued_at": "2026-11-02T00:00:00Z", "subject": "demo-app", "tags": ["one", "two"], "title": "current"}"#,
+            "\n",
+        );
+        let mut record = sample("demo-app", "current");
+        record.queued_at = "2026-11-02T00:00:00Z".into();
+        assert_eq!(serialize_outbox(&[record.clone()]), minimal.as_bytes());
+        record.dedup_key = Some("key".into());
+        record.kind = Some("down".into());
+        record.subject = Some("demo-app".into());
+        record.tags = vec!["one".into(), "two".into()];
+        record.episode_key = Some("episode".into());
+        record.episode_state = Some("episodes.json".into());
+        assert_eq!(serialize_outbox(&[record]), full.as_bytes());
+
+        let bytes = format!("{minimal}{full}").into_bytes();
+        fs::write(&path, &bytes).unwrap();
+        let records = load_outbox(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        save_outbox(&path, &records).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     fn corrupt_copies(dir: &Path, stem: &str) -> Vec<PathBuf> {
