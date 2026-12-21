@@ -13,6 +13,19 @@ use toml_edit::{Array, DocumentMut, Item, Key, Table, Value};
 
 use crate::error::ConfigError;
 
+/// Restore the original document's LF or CRLF endings after a TOML edit.
+/// Mixed LF/CRLF input is refused instead of silently normalizing it.
+pub fn restore_line_endings(original: &str, rendered: String) -> Option<String> {
+    let crlf = original.matches("\r\n").count();
+    if crlf == 0 {
+        return Some(rendered);
+    }
+    if crlf == original.matches('\n').count() {
+        return Some(rendered.replace("\r\n", "\n").replace('\n', "\r\n"));
+    }
+    None
+}
+
 /// Appends a new `[accounts.<name>]` block with the given scalar
 /// string fields, in document order, after everything already in the
 /// `[accounts]` table. Refuses if an account by that name already

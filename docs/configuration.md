@@ -2556,6 +2556,47 @@ multiverse config migrate [--config PATH] [--dry-run] [--backup]
 - Running it again against an already-migrated file reports nothing to do
   and writes neither a backup nor a new file.
 
+Migration preflights every changed config and roster, including its backup
+path, before writing. Each file's canonical `<target>.lock` sidecar is held
+while checking its planned identity and bytes, publishing, and attempting
+rollback. A file changed since planning is refused without overwriting it;
+earlier publications are rolled back. These are advisory locks for
+cooperating writers. An arbitrary external writer can still race a check
+or edit a file after publication.
+
+A config or roster may be a symlink to a file outside its config directory
+or project, including a dotfiles repository. Migration preserves the link
+and replaces its resolved target. The target must be a regular file owned
+by the current user on Unix, and two distinct named files may not resolve
+to the same target in one run. This trusts the operator-selected target
+and its containing directories; it does not restrict targets to the
+config directory or project. Backups sit next to the named config or
+roster link, contain the target's original bytes, and use mode `0600`.
+Forward writes and rollback preserve the target's original permission bits.
+
+Reported write errors trigger rollback attempts, including when the new
+bytes were published before a directory-fsync error. If publication is
+uncertain or rollback fails, the error names the retained backup. There is
+no transaction journal: a crash, kill, or host failure between files can
+leave a migrated prefix and an unmigrated suffix. After an interrupted run,
+use `config migrate --dry-run` to identify remaining role changes and compare
+**every** named config and roster with the backups from that generation.
+The CLI names backups `<file>.bak-<UTC timestamp>`; the library's
+`migrate_file` and `migrate_file_and_project_rosters` use `<file>.pre-rename`.
+A backup alone does not prove that its live file was published. To finish,
+review the dry-run and migrate the remaining files with `--backup` using a
+new timestamp, moving any colliding backup aside first. To undo, stop
+config/roster writers and restore each original from the same generation's
+backup to its resolved target, preserving the symlink and original mode.
+Keep the backups until all files load successfully; backups are private
+copies and do not themselves record the original mode.
+
+Config edits by `add`, `new`, `onboard`, `projects rename`, and `config
+migrate` preserve CRLF or LF endings. A changed file mixing CRLF and LF is
+refused with exit code 3; convert it to one style and retry. On a migration
+that needs changes, missing `--backup` still takes precedence with exit 1
+before rendering the edited files.
+
 ### Hub mail directory migration
 
 Ordinary projects keep their routing log directly under

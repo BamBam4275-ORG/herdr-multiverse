@@ -442,4 +442,30 @@ codex = \"m\"
         );
         assert_eq!(std::fs::read_to_string(&config).unwrap(), SEAT_AND_ROLE);
     }
+    /// `new` delegates registration to the same writer as `add`; exercise
+    /// that boundary without starting a fleet or mutating process env.
+    #[test]
+    fn new_registration_keeps_crlf_and_refuses_mixed_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = dir.path().join("config.toml");
+        let lf = "# keep\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n";
+        for original in [lf.replace('\n', "\r\n"), lf.replacen('\n', "\r\n", 1)] {
+            std::fs::write(&path, &original).unwrap();
+            let config = mv_config::load::load_config_str(&original, &path).unwrap();
+            let result = register(&path, &config, &project, "project", None, false);
+            if original.ends_with("\r\n") {
+                result.unwrap();
+                let edited = std::fs::read_to_string(&path).unwrap();
+                assert!(edited.starts_with(&original));
+                assert_eq!(edited.matches('\n').count(), edited.matches("\r\n").count());
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), 3);
+                assert!(error.to_string().contains("mixes CRLF and LF"), "{error}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
+        }
+    }
 }

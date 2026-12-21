@@ -20,12 +20,11 @@
 //! migrated on its own but with an untouched roster left a project
 //! unloadable after cutover, since `roster.rs` refuses a retired role
 //! key the same way the global config does. Each roster gets its own
-//! timestamped backup and its own atomic write, but the run as a whole is
-//! all-or-nothing (`mv_config::migrate::write_rewrites`, card
-//! `20261221-b-888ed4`): every file is parsed and every backup path
-//! checked before the first write, and a write that still fails partway
-//! restores the files already replaced. A symlinked config or roster stays
-//! a symlink; its target receives the migrated bytes.
+//! timestamped backup and its own atomic write. Every file and backup path
+//! is checked before the first write; reported write errors trigger rollback
+//! attempts (`mv_config::migrate::write_rewrites`). Interruption between
+//! files can leave a partial run requiring manual recovery from backups.
+//! A symlinked config or roster stays a symlink; its target receives the migrated bytes.
 
 use std::fs;
 use std::io::Write;
@@ -37,8 +36,8 @@ use toml_edit::DocumentMut;
 use mv_config::error::ConfigError;
 use mv_config::load::resolve_config_path_from_env;
 use mv_config::migrate::{
-    discover_project_roster_paths, migrate_role_keys, render_migrated, write_rewrites,
-    MigrationReport, Rewrite,
+    discover_project_roster_paths, migrate_role_keys, read_source, render_migrated, write_rewrites,
+    MigrationReport, Rewrite, Source,
 };
 use mv_core::time::now_stamp;
 
@@ -203,28 +202,32 @@ fn push_context(out: &mut String, line: &Line<'_>) {
 struct RosterMigration {
     path: PathBuf,
     original: String,
+    source: Source,
     /// The bytes a write would leave, line endings kept; empty when
-    /// `report` is.
+    /// `report` is, or when confirmation is missing.
     migrated: String,
     report: MigrationReport,
 }
 
-fn load_roster_migrations(roster_paths: Vec<PathBuf>) -> Result<Vec<RosterMigration>, Failure> {
+fn load_roster_migrations(
+    roster_paths: Vec<PathBuf>,
+    render: bool,
+) -> Result<Vec<RosterMigration>, Failure> {
     let mut out = Vec::with_capacity(roster_paths.len());
     for path in roster_paths {
-        let original = fs::read_to_string(&path)
-            .map_err(|e| to_failure(ConfigError::at(&path, format!("could not read: {e}"))))?;
+        let (original, source) = read_source(&path).map_err(to_failure)?;
         let mut doc: DocumentMut = original
             .parse()
             .map_err(|e| to_failure(ConfigError::at(&path, format!("malformed TOML: {e}"))))?;
         let report = migrate_role_keys(&mut doc);
-        let migrated = if report.is_empty() {
+        let migrated = if report.is_empty() || !render {
             String::new()
         } else {
             render_migrated(&path, &original, &doc).map_err(to_failure)?
         };
         out.push(RosterMigration {
             path,
+            source,
             original,
             migrated,
             report,
@@ -270,17 +273,16 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
     let backup = args.get_flag("backup");
     let path = resolve_path(args)?;
     // A run that may write holds `add`'s own `<config>.lock` sidecar across
-    // the whole read/migrate/backup/replace transaction, so a concurrent
-    // `add` either lands before this read or waits for this write — never
-    // appends to a file this run is about to replace with older bytes.
+    // initial read and plan, so a concurrent `add` can finish before this
+    // snapshot. The commit reacquires all file locks in sorted order and
+    // refuses a snapshot that became stale between those phases.
     let _lock = if backup && !dry_run {
         lock_config(&path)?
     } else {
         None
     };
 
-    let original = fs::read_to_string(&path)
-        .map_err(|e| to_failure(ConfigError::at(&path, format!("could not read: {e}"))))?;
+    let (original, source) = read_source(&path).map_err(to_failure)?;
     let mut doc = original
         .parse()
         .map_err(|e| to_failure(ConfigError::at(&path, format!("malformed TOML: {e}"))))?;
@@ -291,11 +293,18 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
     // works whether or not the global config itself needed a rewrite,
     // since a `[projects.<name>].path` value never changes shape across
     // the role-key rename.
-    let rosters = load_roster_migrations(discover_project_roster_paths(&original))?;
+    let rosters =
+        load_roster_migrations(discover_project_roster_paths(&original), dry_run || backup)?;
 
     if report.is_empty() && rosters.iter().all(|r| r.report.is_empty()) {
         let _ = writeln!(out, "{}: already on current role keys.", path.display());
         return Ok(());
+    }
+
+    if !backup && !dry_run {
+        return Err(Failure::Operation(
+            "config migrate requires --backup to write changes; use --dry-run to preview".into(),
+        ));
     }
 
     let migrated = if report.is_empty() {
@@ -323,12 +332,6 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
         return Ok(());
     }
 
-    if !backup {
-        return Err(Failure::Operation(
-            "config migrate requires --backup to write changes; use --dry-run to preview".into(),
-        ));
-    }
-
     // Plan every file before writing any (card `20261221-b-888ed4`):
     // `write_rewrites` checks every backup path and resolves every live
     // path first, then writes, and restores what it already wrote if a
@@ -336,10 +339,11 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
     // no longer leave the global config migrated and the rosters not.
     let mut rewrites = Vec::new();
     let mut summaries = Vec::new();
-    let planned = std::iter::once((&path, &original, migrated, &report, "config")).chain(
+    let planned = std::iter::once((&path, &source, &original, migrated, &report, "config")).chain(
         rosters.iter().map(|r| {
             (
                 &r.path,
+                &r.source,
                 &r.original,
                 r.migrated.clone(),
                 &r.report,
@@ -347,7 +351,7 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
             )
         }),
     );
-    for (file, original, migrated, report, noun) in planned {
+    for (file, file_source, original, migrated, report, noun) in planned {
         if report.is_empty() {
             continue;
         }
@@ -361,12 +365,16 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
         ));
         rewrites.push(Rewrite {
             path: file.clone(),
+            source: file_source.clone(),
             backup_path,
             original: original.clone(),
             migrated,
             noun,
         });
     }
+    // Release the planning lock before acquiring all target locks in sorted
+    // order. The transaction verifies the captured identity and bytes again.
+    drop(_lock);
     write_rewrites(&rewrites).map_err(to_failure)?;
 
     for summary in summaries {
@@ -813,7 +821,7 @@ reviewer = ["codex-work", "grok"]
         let roster_backups: Vec<_> = fs::read_dir(roster_path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "roster.toml")
+            .filter(|name| name != "roster.toml" && name != "roster.toml.lock")
             .collect();
         assert_eq!(
             roster_backups.len(),
@@ -984,7 +992,10 @@ reviewer = ["codex-work", "grok"]
             .collect();
         assert_eq!(config_dir_after, config_dir_before, "no config backup");
         assert_eq!(
-            names_in(fx.first.parent().unwrap()),
+            names_in(fx.first.parent().unwrap())
+                .into_iter()
+                .filter(|n| n != "roster.toml.lock")
+                .collect::<Vec<_>>(),
             first_dir_before,
             "no first-roster backup"
         );
@@ -1184,5 +1195,47 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
             migrated.contains("[projects.added]"),
             "the concurrent add was lost: {migrated}"
         );
+    }
+    #[test]
+    fn missing_backup_precedes_mixed_endings_in_config_and_roster() {
+        for roster_mixed in [false, true] {
+            let dir = TempDir::new("mixed-confirmation");
+            let project = dir.path().join("project/.multiverse");
+            fs::create_dir_all(&project).unwrap();
+            let path = dir.path().join("config.toml");
+            let content = format!(
+                "[roles.fixer]\n[projects.example]\npath = {:?}\n",
+                project.parent().unwrap().to_str().unwrap()
+            );
+            let content = if roster_mixed {
+                content
+            } else {
+                content.replacen('\n', "\r\n", 1)
+            };
+            fs::write(&path, &content).unwrap();
+            let roster = project.join("roster.toml");
+            let roster_content = if roster_mixed {
+                "[chains]\r\nfixer = []\n"
+            } else {
+                "[chains]\nfixer = []\n"
+            };
+            fs::write(&roster, roster_content).unwrap();
+            let args = matches(&["config", "migrate", "--config", path.to_str().unwrap()]);
+            let error = run(&args, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert!(error.to_string().contains("requires --backup"), "{error}");
+            let args = matches(&[
+                "config",
+                "migrate",
+                "--config",
+                path.to_str().unwrap(),
+                "--backup",
+            ]);
+            let error = run(&args, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.code(), 3);
+            assert!(error.to_string().contains("mixes CRLF and LF"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            assert_eq!(fs::read_to_string(&roster).unwrap(), roster_content);
+        }
     }
 }
