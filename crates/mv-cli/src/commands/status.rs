@@ -105,6 +105,7 @@ use time::OffsetDateTime;
 
 #[cfg(test)]
 use mv_board::card::{DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome};
+use mv_board::layout::sanitize_field;
 use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
 use mv_engine::breaker;
@@ -483,10 +484,7 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 Failure::Operation(format!("could not read project halt states: {error}"))
             })?
         {
-            println!(
-                "{}",
-                mv_state::halt::format_project_halt_line(&name, &state)
-            );
+            println!("{}", halt_text_line(&name, &state));
         }
         let histories = load_histories(&config);
         let mut projects = projects_from_histories(&config, None, &histories);
@@ -529,11 +527,22 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
+/// One plain-status halt line. The project name comes from a decoded file
+/// name and the reason is free text, so the whole line goes through
+/// [`sanitize_field`]: no raw control reaches the terminal and an embedded
+/// newline shows as a visible `\n`.
+fn halt_text_line(name: &str, state: &mv_state::halt::HaltState) -> String {
+    sanitize_field(&mv_state::halt::format_project_halt_line(name, state))
+}
+
 /// Plain `status`: each configured project's placement, its Critic-review
 /// policy, and any borrowed Critics, in declaration order. Config and
 /// routing logs only — Herdr is never asked, and nothing is written; the
 /// full feed stays `--json`. `queue_line` is appended when the dispatch
-/// queue has waiting tickets or is unreadable.
+/// queue has waiting tickets or is unreadable. Every untrusted field (seat,
+/// project name, history error, borrowed task, GitHub label, retry stamp,
+/// queue line) goes through [`sanitize_field`] before formatting, so only
+/// the structural newlines written here end a line; `--json` stays raw.
 fn render_text(
     projects: &[ProjectStatus],
     queue_line: Option<&str>,
@@ -546,7 +555,7 @@ fn render_text(
         for project in projects {
             let mut parts = Vec::new();
             if let Some(seat) = &project.seat {
-                parts.push(format!("seat {seat}"));
+                parts.push(format!("seat {}", sanitize_field(seat)));
             }
             parts.push(match project.max_lanes {
                 Some(max) => format!("{} queue (max {max} lanes)", project.queue),
@@ -557,17 +566,24 @@ fn render_text(
             } else if project.seat.is_some() {
                 parts.push("critic may borrow".to_owned());
             }
-            out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
+            out.push_str(&format!(
+                "  {}  {}\n",
+                sanitize_field(&project.name),
+                parts.join(" · ")
+            ));
             if let Some(error) = &project.error {
-                out.push_str(&format!("    degraded: {error}\n"));
+                out.push_str(&format!("    degraded: {}\n", sanitize_field(error)));
             }
             for borrowed in project.borrowed_critics.iter().flatten() {
-                out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
+                out.push_str(&format!(
+                    "    borrowed critic: {}\n",
+                    sanitize_field(&borrowed.task)
+                ));
             }
             if let Some(entry) = &project.github {
                 out.push_str(&format!(
                     "    github: {}\n",
-                    github_freshness::status_label(entry, now)
+                    sanitize_field(&github_freshness::status_label(entry, now))
                 ));
             }
             if let Some(degraded) = &project.degraded {
@@ -575,7 +591,7 @@ fn render_text(
                     out.push_str(&format!(
                         "    degraded: {} not recorded (routing append failed); retry pending since {}\n",
                         super::sweep::outcomes(degraded.unrecorded_outcomes as usize),
-                        degraded.retry_since.as_deref().unwrap_or("unknown"),
+                        sanitize_field(degraded.retry_since.as_deref().unwrap_or("unknown")),
                     ));
                 }
                 if let Some(damaged) = degraded.damaged_routing_lines.filter(|n| *n > 0) {
@@ -589,7 +605,7 @@ fn render_text(
         out
     };
     if let Some(line) = queue_line {
-        out.push_str(line);
+        out.push_str(&sanitize_field(line));
         out.push('\n');
     }
     out
@@ -3954,5 +3970,135 @@ max_lanes = 2
                 damaged_routing_lines: Some(3),
             })
         );
+    }
+
+    /// ESC (a CSI clear), CR, LF, BEL and a C1 CSI introducer.
+    const DIRTY: &str = "\x1b[2J\r\nX\x07\u{9b}31m";
+
+    fn taint(projects: &mut [ProjectStatus], suffix: &str, github: GithubFreshness) {
+        let project = &mut projects[0];
+        project.name = format!("alpha{suffix}");
+        project.seat = Some(format!("seat-one{suffix}"));
+        project.error = Some(format!(
+            "routing history unreadable: /p{suffix}: open failed"
+        ));
+        project.borrowed_critics = Some(vec![BorrowedCritic {
+            task: format!("20261221-critic-aaaaaa{suffix}"),
+            borrowed_critic: true,
+        }]);
+        project.github = Some(github);
+        project.degraded = Some(Degraded {
+            unrecorded_outcomes: 1,
+            retry_since: Some(format!("2026-12-21T00:00:00Z{suffix}")),
+            damaged_routing_lines: Some(2),
+        });
+    }
+
+    fn github(target: &str, error: Option<&str>) -> GithubFreshness {
+        GithubFreshness {
+            kind: github_freshness::GithubKind::Mirror,
+            target: target.into(),
+            local_sha: None,
+            remote_sha: None,
+            behind: Some(3),
+            ahead: None,
+            last_push_at: None,
+            last_export_at: None,
+            checked_at: "2026-12-21T00:00:00+00:00".into(),
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn assert_clean(text: &str) {
+        assert!(
+            text.chars().all(|c| c == '\n' || !c.is_control()),
+            "raw control in plain status: {text:?}"
+        );
+        assert!(!text.contains('\u{9b}'), "{text:?}");
+    }
+
+    /// Card `20261221-b-3a99e4`: every untrusted field in plain `status`
+    /// (seat, project name, history error, borrowed task, GitHub error and
+    /// target, retry stamp, queue line, halt line) goes through
+    /// `sanitize_field`, so no raw control byte reaches the terminal and a
+    /// field newline is a visible `\n`, never a new line. `--json` keeps the
+    /// raw values.
+    #[test]
+    fn plain_status_sanitizes_every_untrusted_field_and_json_stays_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = one_project_config(dir.path());
+        let now = time::macros::datetime!(2026-12-21 00:00:00 UTC);
+        let queue_clean = "queue: unreadable (/state/queue/t.json: bad)";
+        let queue_dirty = format!("queue: unreadable (/state/queue/t{DIRTY}.json: bad)");
+
+        for (clean_gh, dirty_gh) in [
+            (
+                github("origin/main", Some("timed out")),
+                github("origin/main", Some(&format!("timed out{DIRTY}"))),
+            ),
+            (
+                github("origin/main", None),
+                github(&format!("origin/main{DIRTY}"), None),
+            ),
+        ] {
+            let mut clean = projects(&config, None);
+            taint(&mut clean, "", clean_gh);
+            let mut dirty = projects(&config, None);
+            taint(&mut dirty, DIRTY, dirty_gh);
+
+            let clean_text = render_text(&clean, Some(queue_clean), now);
+            let dirty_text = render_text(&dirty, Some(&queue_dirty), now);
+            assert_clean(&dirty_text);
+            assert_eq!(
+                dirty_text.lines().count(),
+                clean_text.lines().count(),
+                "a field newline added a line:\n{dirty_text}"
+            );
+            let visible = "\\nX ";
+            for want in [
+                format!("  alpha{visible}  seat seat-one{visible} · "),
+                format!("    degraded: routing history unreadable: /p{visible}: open failed\n"),
+                format!("    borrowed critic: 20261221-critic-aaaaaa{visible}\n"),
+                format!("retry pending since 2026-12-21T00:00:00Z{visible}\n"),
+                format!("queue: unreadable (/state/queue/t{visible}.json: bad)\n"),
+            ] {
+                assert!(
+                    dirty_text.contains(&want),
+                    "missing {want:?} in {dirty_text:?}"
+                );
+            }
+            let github_line = dirty_text
+                .lines()
+                .find(|line| line.starts_with("    github: "))
+                .expect("github line");
+            assert!(github_line.contains(visible), "{github_line:?}");
+
+            // `--json` serializes the same structs untouched: raw, escaped
+            // only by JSON itself.
+            let json = serde_json::to_string(&dirty[0]).unwrap();
+            let raw = "\\u001b[2J\\r\\nX\\u0007\u{9b}31m";
+            for want in [
+                format!("\"name\":\"alpha{raw}\""),
+                format!("\"seat\":\"seat-one{raw}\""),
+                format!("\"task\":\"20261221-critic-aaaaaa{raw}\""),
+                format!("\"retry_since\":\"2026-12-21T00:00:00Z{raw}\""),
+                format!("\"error\":\"routing history unreadable: /p{raw}: open failed\""),
+            ] {
+                assert!(json.contains(&want), "missing {want:?} in {json}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_status_halt_line_is_sanitized() {
+        let state = mv_state::halt::HaltState {
+            halted: true,
+            reason: Some(format!("maintenance{DIRTY}")),
+            at: None,
+        };
+        let line = halt_text_line(&format!("sandbox{DIRTY}"), &state);
+        assert_clean(&line);
+        assert!(!line.contains('\n'), "{line:?}");
+        assert_eq!(line, "halted project sandbox\\nX : maintenance\\nX ");
     }
 }
