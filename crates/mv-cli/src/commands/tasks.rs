@@ -701,7 +701,12 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
 /// body, wired to the real [`HerdrAgents`] pane source. See `run_with`'s
 /// own doc comment for why the split exists.
 pub fn run(args: &ArgMatches) -> Result<(), Failure> {
-    run_with(args, &mut HerdrAgents)?;
+    let result = run_with(args, &mut HerdrAgents);
+    // A fleet pass reports unreadable projects while continuing the healthy
+    // projects. Its queue drain must still run before returning exit 1.
+    if !matches!(result, Ok(()) | Err(Failure::Reported(1))) {
+        return result;
+    }
     // Card `20261220-b-0c58c5`: name an unserved registered-suite request
     // and the host-job start command. Read-only, so `--read-only` too.
     if args.get_flag("reconcile") {
@@ -730,13 +735,15 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
         {
             if config_path.is_file() {
                 let scope = reconcile_scope(args);
-                for line in super::dispatch::drain_queue(&config_path, scope.as_deref()) {
+                for line in
+                    super::dispatch::drain_queue_for_reconcile(&config_path, scope.as_deref())
+                {
                     println!("{line}");
                 }
             }
         }
     }
-    Ok(())
+    result
 }
 
 /// The projects a successful `tasks --reconcile` ran for, which scope the
@@ -850,14 +857,27 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
         if reconcile && !read_only_mode(args) {
             sync_seat_outages_if_hub_in_scope(&config, &names, args);
         }
+        let mut failed = false;
         for project in &resolved {
             match project_path(project) {
-                Some(root) => list(root, Some(&project.name), args, agents, Some(&config))?,
+                Some(root) => {
+                    if let Err(error) = list(root, Some(&project.name), args, agents, Some(&config))
+                    {
+                        if !reconcile || resolved.len() == 1 {
+                            return Err(error);
+                        }
+                        eprintln!("{}: {error}", project.name);
+                        failed = true;
+                    }
+                }
                 None => {
                     println!("\n{}", project.name);
                     println!("    (path not yet configured)");
                 }
             }
+        }
+        if failed {
+            return Err(Failure::Reported(1));
         }
         return Ok(());
     }
@@ -891,14 +911,6 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
     // present (card `20261102-b-2691da`) — does the walk still apply.
     if let Ok(root) = current_project_root(args) {
         return list(&root, None, args, agents, None);
-    }
-    if reconcile {
-        return Err(Failure::Config(
-            "no project named, and cwd is outside every configured project: refusing to \
-             --reconcile the whole fleet silently. Name the project(s) to reconcile, or run \
-             this from inside one."
-                .to_string(),
-        ));
     }
     if close_stranded {
         return Err(Failure::Config(
@@ -1101,16 +1113,29 @@ fn list_configured_projects(
     args: &ArgMatches,
     agents: &mut impl AgentPanes,
 ) -> Result<(), Failure> {
+    let mut failed = false;
     for (name, project) in projects_in_declaration_order(config) {
         match project_path(project) {
-            Some(root) => list(root, Some(name), args, agents, Some(config))?,
+            Some(root) => {
+                if let Err(error) = list(root, Some(name), args, agents, Some(config)) {
+                    if !args.get_flag("reconcile") || config.projects.len() == 1 {
+                        return Err(error);
+                    }
+                    eprintln!("{name}: {error}");
+                    failed = true;
+                }
+            }
             None => {
                 println!("\n{name}");
                 println!("    (path not yet configured)");
             }
         }
     }
-    Ok(())
+    if failed {
+        Err(Failure::Reported(1))
+    } else {
+        Ok(())
+    }
 }
 
 /// Every row `list` would print for `root`, plus how many need attention —

@@ -214,19 +214,10 @@ fn checksum_trailer_matches(line: &str) -> bool {
         })
 }
 
-/// Whether an unterminated routing-log tail is a whole record a reader
-/// already accepts, so the next append completes its newline instead of
-/// quarantining it. A versioned record proves it is whole by its checksum
-/// (a newer-schema record too, while its trailer still checks); a legacy
-/// record needs a valid timestamp and an `event`, the least any routing
-/// fold reads. Anything else is a torn fragment.
+/// Only a validated v=1 envelope proves a routing tail is whole. Legacy
+/// TSV and unknown schemas cannot prove that later fields were not torn off.
 fn routing_tail_is_complete(line: &str) -> bool {
-    match parse(line) {
-        Ok(record) => {
-            record.versioned || (valid_timestamp(&record.when) && !record.event().is_empty())
-        }
-        Err(damaged) => damaged.future_version && checksum_trailer_matches(line),
-    }
+    parse(line).is_ok_and(|record| record.versioned)
 }
 
 /// Encode fields in caller-supplied order. Payload JSON encoding and redaction
@@ -1001,6 +992,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static APPEND_FAIL_AT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static APPEND_FAIL_SIDECAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SIDECAR_FAIL_AT: std::cell::Cell<Option<SidecarStep>> = const { std::cell::Cell::new(None) };
     static TORN_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1280,19 +1272,12 @@ impl AppendKind {
         }
     }
 
-    /// Whether an unterminated tail is a whole record this file's own
-    /// reader already accepts. Such a tail only lacks its newline: the
-    /// append completes it in place instead of quarantining it, so a
-    /// record every reader saw before the append is never lost by it.
+    /// Complete only self-verifying routing records or self-delimiting JSON.
+    /// Checksum-free TSV has no way to distinguish a whole line from a prefix.
     fn tail_is_complete_record(self, fragment: &[u8]) -> bool {
         match self {
             Self::Routing => std::str::from_utf8(fragment).is_ok_and(routing_tail_is_complete),
-            // `mail::parse_event_line` keeps a line with a timestamp column
-            // and a nonempty `event`; also require the timestamp to parse.
-            Self::MailEvents => std::str::from_utf8(fragment).is_ok_and(|line| {
-                let (when, fields) = split_fields(line);
-                valid_timestamp(when) && fields.get("event").is_some_and(|event| !event.is_empty())
-            }),
+            Self::MailEvents => false,
             // A JSON object cannot be cut short and still parse.
             Self::QueueTelemetry => serde_json::from_slice::<serde_json::Value>(fragment)
                 .is_ok_and(|value| value.is_object()),
@@ -1373,13 +1358,13 @@ fn sync_log_file(file: &File, kind: AppendKind) -> io::Result<()> {
 }
 
 /// If the log's last byte is not a newline, decide what the unterminated
-/// fragment after the last newline is. A whole record its reader already
-/// accepts ([`AppendKind::tail_is_complete_record`]) only lacks its
+/// fragment after the last newline is. A provably complete record
+/// ([`AppendKind::tail_is_complete_record`]) only lacks its
 /// newline, which is written here so the batch starts on a fresh line and
-/// the record survives. Anything else is torn: copy it to
-/// `<log>.torn-<unix-ts>` (mode 0600, fsynced, exact bytes) and truncate to
-/// the last complete record. Refuses with today's damaged-tail error when
-/// the sidecar cannot be written, so the evidence stays in the log.
+/// the record survives. Otherwise quarantine conservatively: copy it to
+/// `<log>.torn-<unix-ts>` (mode 0600, atomically published and directory-synced),
+/// then truncate to the last newline. Refuse with the damaged-tail error
+/// when durable publication fails, so the evidence stays in the log.
 fn recover_unterminated_tail(
     file: &mut File,
     path: &Path,
@@ -1460,27 +1445,22 @@ fn write_torn_sidecar(log_path: &Path, fragment: &[u8]) -> io::Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let dir = log_path.parent().unwrap_or_else(|| Path::new("."));
+    // The temp guard removes unpublished evidence on every error. A hard
+    // link publishes the fully synced inode atomically without clobbering.
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    temp.write_all(fragment)?;
+    temp.as_file().sync_all()?;
     let mut last_exists = None;
     for n in 0..32 {
         let path = torn_sidecar_path(log_path, stamp, n);
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                let result = (|| -> io::Result<()> {
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    file.write_all(fragment)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                if result.is_err() {
-                    drop(file);
-                    let _ = fs::remove_file(&path);
-                }
-                result?;
+        sidecar_fault(SidecarStep::Publish)?;
+        match fs::hard_link(temp.path(), &path) {
+            Ok(()) => {
+                sidecar_fault(SidecarStep::DirectorySync)?;
+                fsync_dir(dir)?;
                 return Ok(path);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1492,6 +1472,22 @@ fn write_torn_sidecar(log_path: &Path, fragment: &[u8]) -> io::Result<PathBuf> {
     Err(last_exists.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::AlreadyExists, "torn sidecar name exhausted")
     }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidecarStep {
+    Publish,
+    DirectorySync,
+}
+
+fn sidecar_fault(step: SidecarStep) -> io::Result<()> {
+    #[cfg(not(test))]
+    let _ = step;
+    #[cfg(test)]
+    if SIDECAR_FAIL_AT.with(std::cell::Cell::get) == Some(step) {
+        return Err(io::Error::other("injected sidecar publication failure"));
+    }
+    Ok(())
 }
 
 fn warn_torn_sidecar(log_path: &Path, sidecar: &Path, kind: AppendKind) {
@@ -2662,14 +2658,9 @@ pub(crate) mod tests {
     #[test]
     fn a_complete_record_without_a_newline_is_completed_not_quarantined() {
         let versioned = encode_versioned(WHEN, 7, "update", &[("project", "p")]).unwrap();
-        let future = {
-            let prefix = format!("{WHEN}\tv=2\tseq=9\tevent=update\tshape=new");
-            format!("{prefix}\tcrc32={}", crc32_hex(prefix.as_bytes()))
-        };
         for tail in [
-            versioned.clone(),
-            format!("{WHEN}\tevent=dispatch\ttask=t9\tbranch=main\trole=builder"),
-            future,
+            versioned,
+            encode_versioned(WHEN, 8, "result", &[("task", "t9")]).unwrap(),
         ] {
             let _ = take_torn_warnings();
             let project = TempProject::in_target();
@@ -2710,6 +2701,14 @@ pub(crate) mod tests {
         for fragment in [
             // A versioned record cut short: its checksum no longer matches.
             versioned.as_bytes()[..versioned.len() - 3].to_vec(),
+            // Even plausible whole legacy TSV is not self-verifying.
+            format!("{WHEN}\tevent=dispatch").into_bytes(),
+            format!("{WHEN}\tevent=dispatch\ttask=t9\tbranch=main").into_bytes(),
+            // Unknown schemas are not self-verifying to this reader.
+            {
+                let prefix = format!("{WHEN}\tv=2\tseq=9\tevent=update");
+                format!("{prefix}\tcrc32={}", crc32_hex(prefix.as_bytes())).into_bytes()
+            },
             // A legacy record cut inside its timestamp, and one before `event`.
             b"2026-11-02T12:0".to_vec(),
             format!("{WHEN}\ttask=t9\tev").into_bytes(),
@@ -2740,14 +2739,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mail_events_and_telemetry_complete_a_whole_tail_and_quarantine_a_torn_one() {
+    fn mail_tsv_is_quarantined_and_only_complete_telemetry_objects_are_completed() {
         let project = TempProject::in_target();
         let cases: [(&str, AppendKind, &[u8], bool); 4] = [
             (
                 "events",
                 AppendKind::MailEvents,
                 b"2026-12-18T00:00:00Z\tevent=delivered",
-                true,
+                false,
             ),
             (
                 "events-torn",
@@ -2790,6 +2789,73 @@ pub(crate) mod tests {
                 assert_eq!(take_torn_warnings().len(), 1, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn publication_failures_preserve_the_source_and_clean_up_temp_files() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SIDECAR_FAIL_AT.with(|slot| slot.set(None));
+            }
+        }
+        for step in [SidecarStep::Publish, SidecarStep::DirectorySync] {
+            for kind in [
+                AppendKind::Routing,
+                AppendKind::MailEvents,
+                AppendKind::QueueTelemetry,
+            ] {
+                let project = TempProject::in_target();
+                let path = project.0.join("log");
+                let source = b"complete\nunterminated fragment";
+                fs::write(&path, source).unwrap();
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                SIDECAR_FAIL_AT.with(|slot| slot.set(Some(step)));
+                let restore = Restore;
+                assert!(append_complete_lines_for(&mut file, &path, &["next"], kind).is_err());
+                drop(restore);
+                assert_eq!(fs::read(&path).unwrap(), source);
+                let sidecars = torn_sidecars(&path);
+                assert_eq!(
+                    sidecars.len(),
+                    usize::from(step == SidecarStep::DirectorySync)
+                );
+                for sidecar in &sidecars {
+                    assert_eq!(fs::read(sidecar).unwrap(), b"unterminated fragment");
+                    assert_eq!(
+                        fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(&project.0).unwrap().count(),
+                    1 + sidecars.len(),
+                    "no temp file survives"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn future_crlf_final_sequence_reserves_high_water_and_preserves_offsets() {
+        let project = TempProject::in_target();
+        let log = project.log();
+        let future = format!("{WHEN}\tv=2\tevent=update\tseq=5000\r\n");
+        fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        fs::write(log.path(), &future).unwrap();
+        let records = index::records(log.path(), Selector::All).unwrap();
+        assert_eq!(records[0].bytes, future.as_bytes());
+        assert_eq!(records[0].entry.seq, Some(5000));
+        assert_eq!(records[0].entry.length, future.len() as u64);
+        assert_eq!(records[0].parse().unwrap_err().seq, Some(5000));
+        let appended = log.append_versioned(WHEN, "update", &[]).unwrap();
+        assert_eq!(appended.seq, Some(5001));
+        let records = index::records(log.path(), Selector::All).unwrap();
+        assert_eq!(records[1].entry.offset, future.len() as u64);
     }
 
     #[test]

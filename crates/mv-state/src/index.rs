@@ -48,9 +48,8 @@ pub enum Selector {
 
 impl Selector {
     fn matches(self, entry: &IndexEntry) -> bool {
-        // The sidecar keeps a CRLF line's last field byte-for-byte, `\r`
-        // included (the index format is byte-stable); match it as the
-        // `\n` line `log::parse` decodes it to.
+        // Also accept older sidecars that retained a CRLF line's final `\r`.
+        // Newly scanned metadata normalizes the complete line terminator.
         let event = entry.event.strip_suffix('\r').unwrap_or(&entry.event);
         let item = entry.item.strip_suffix('\r').unwrap_or(&entry.item);
         match self {
@@ -312,6 +311,13 @@ struct Fingerprint {
     high_water_seq: u64,
 }
 
+/// Invalidate caches built before complete CRLF metadata normalization.
+/// The index and fingerprint schemas stay unchanged; old fingerprints fail
+/// identity validation and force a scan before a sequence can be allocated.
+fn metadata_hash(sampled: &[u8]) -> String {
+    format!("crlf-v2:{}", sha1_hex(sampled))
+}
+
 impl PartialEq for Fingerprint {
     fn eq(&self, other: &Self) -> bool {
         self.dev == other.dev
@@ -362,7 +368,7 @@ impl Snapshot {
         Fingerprint {
             dev: self.dev,
             ino: self.ino,
-            hash: sha1_hex(&sampled),
+            hash: metadata_hash(&sampled),
             boundary: boundary as u64,
             index_len: index.len,
             index_mtime_secs: index.mtime_secs,
@@ -446,7 +452,7 @@ impl BoundedView {
         Fingerprint {
             dev: self.dev,
             ino: self.ino,
-            hash: sha1_hex(&sampled),
+            hash: metadata_hash(&sampled),
             boundary: boundary as u64,
             index_len: index.len,
             index_mtime_secs: index.mtime_secs,
@@ -565,7 +571,10 @@ fn metadata(bytes: &[u8], ordinal: u64, offset: u64, previous: u64) -> IndexEntr
         Ok(text) => (Cow::Borrowed(text), false),
         Err(_) => (String::from_utf8_lossy(bytes), true),
     };
-    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
     let fields = IndexedFields::parse(line);
     let seq = fields.seq.and_then(|value| value.parse::<u64>().ok());
     IndexEntry {
@@ -695,7 +704,7 @@ pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
     let candidate = Fingerprint {
         dev: meta.dev(),
         ino: meta.ino(),
-        hash: sha1_hex(&sampled),
+        hash: metadata_hash(&sampled),
         boundary: fingerprint.boundary,
         index_len: index_stat.len,
         index_mtime_secs: index_stat.mtime_secs,
@@ -1575,7 +1584,10 @@ mod tests {
     /// as the reference the borrowed field pass must agree with.
     fn map_metadata(bytes: &[u8], ordinal: u64, offset: u64, previous: u64) -> IndexEntry {
         let text = String::from_utf8_lossy(bytes);
-        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let line = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text);
         let (_, fields) = split_fields(line);
         let seq = fields
             .get("seq")
@@ -1593,6 +1605,42 @@ mod tests {
             versioned: looks_versioned(&fields),
             invalid_utf8: std::str::from_utf8(bytes).is_err(),
         }
+    }
+
+    #[test]
+    fn pre_crlf_metadata_cache_cannot_reuse_a_future_records_sequence() {
+        let project = TempProject::new();
+        let log = project.log();
+        let guard = log.lock().unwrap();
+        let future = format!("{WHEN}\tv=2\tevent=update\tseq=5000\r\n");
+        fs::write(log.path(), &future).unwrap();
+        let snapshot = Snapshot::read(log.path()).unwrap();
+        // Reproduce the old parser's entry and its matching old fingerprint.
+        let mut entries = scan(&snapshot.bytes);
+        entries[0].seq = None;
+        entries[0].high_water_seq = 0;
+        write_index(log.path(), &snapshot, &entries).unwrap();
+        let mut fingerprint = read_fingerprint(log.path());
+        let bytes = &snapshot.bytes;
+        let mut sampled = bytes[..bytes.len().min(4096)].to_vec();
+        sampled.extend_from_slice(&bytes[bytes.len().saturating_sub(4096)..]);
+        fingerprint.hash = sha1_hex(&sampled);
+        fs::write(
+            fingerprint_path(log.path()),
+            json_bytes(&fingerprint).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(high_water_seq(log.path()).unwrap(), None);
+        assert_eq!(read_index(log.path()).unwrap(), None);
+        assert_eq!(
+            guard.append_versioned(WHEN, "update", &[]).unwrap().seq,
+            Some(5001)
+        );
+        assert_eq!(high_water_seq(log.path()).unwrap(), Some(5001));
+        let records = records(log.path(), Selector::All).unwrap();
+        assert_eq!(records[0].bytes, future.as_bytes());
+        assert_eq!(records[1].entry.offset, future.len() as u64);
     }
 
     #[test]

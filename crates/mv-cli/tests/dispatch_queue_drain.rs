@@ -1496,7 +1496,9 @@ fn unreadable_routing_log_keeps_queue_artifacts(into: bool, after_brief: bool) {
         }
         fs::rename(&log, &saved).unwrap();
         fs::create_dir(&log).unwrap();
-        reconcile(&sandbox)
+        let output = sandbox.cli(&["tasks", "--reconcile"]);
+        assert_code(&output, 1);
+        output
     };
     let dump = format!("{}\n{}", stdout(&output), stderr(&output));
     assert!(
@@ -1524,6 +1526,21 @@ fn unreadable_routing_log_keeps_queue_artifacts(into: bool, after_brief: bool) {
         }
     }
     assert_eq!(waiting(&sandbox), vec![task.clone()], "{dump}");
+    if !after_brief {
+        assert!(
+            stderr(&output).contains("routing history unreadable"),
+            "{dump}"
+        );
+        assert!(
+            stderr(&output).contains(&log.display().to_string()),
+            "{dump}"
+        );
+        assert!(
+            telemetry_for(&sandbox, &task, "skip").is_empty(),
+            "no drain on scoped failure: {dump}"
+        );
+        return;
+    }
     assert!(
         stdout(&output).contains("routing log could not be read"),
         "{dump}"
@@ -1536,6 +1553,77 @@ fn unreadable_routing_log_keeps_queue_artifacts(into: bool, after_brief: bool) {
         }),
         "{dump}"
     );
+}
+
+/// A damaged project must keep its artifacts while a healthy project's
+/// completed worker is reconciled, for named and outside-cwd fleet passes.
+#[test]
+fn fleet_reconcile_skips_unreadable_history_and_reconciles_healthy_project() {
+    for named in [false, true] {
+        let sandbox = Sandbox::new();
+        configure(&sandbox, 1, "", "");
+        fill_fleet(&sandbox, 1);
+        let task = queued_task(&scout(&sandbox, "Inspect the damaged project"));
+        let shared = queued_task(&dispatch_in(
+            &sandbox,
+            &sandbox.recipient,
+            &["Inspect the healthy project", "--role", "scout", "--yes"],
+        ));
+        free_fleet(&sandbox);
+        let state = sandbox.project.join(".multiverse");
+        let artifacts = state.join("tasks").join(&task);
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::write(artifacts.join("keep.txt"), "preserve").unwrap();
+        let log = state.join("routing.log");
+        if log.exists() {
+            fs::remove_file(&log).unwrap();
+        }
+        fs::create_dir(&log).unwrap();
+        running_lane(
+            &sandbox.recipient,
+            "shared",
+            "healthy-task",
+            "shared-scou-healthy",
+        );
+        let healthy = sandbox.recipient.join(".multiverse/tasks/healthy-task");
+        fs::create_dir_all(&healthy).unwrap();
+        fs::write(healthy.join("status"), "done\n").unwrap();
+        fs::write(healthy.join("result.md"), "# Result\nDone.\n").unwrap();
+        let args: &[&str] = if named {
+            &["tasks", "local", "shared", "--reconcile"]
+        } else {
+            &["tasks", "--reconcile"]
+        };
+        let output = sandbox.cli_in(&sandbox.root, args);
+        assert_code(&output, 1);
+        let dump = format!("{}\n{}", stdout(&output), stderr(&output));
+        assert!(
+            stderr(&output).contains("local: routing history unreadable"),
+            "{dump}"
+        );
+        assert!(
+            routing_log(&sandbox.recipient).contains("event=result\ttask=healthy-task"),
+            "{dump}"
+        );
+        assert_eq!(waiting(&sandbox), vec![task.clone()], "{dump}");
+        assert_eq!(
+            fs::read_to_string(artifacts.join("keep.txt")).unwrap(),
+            "preserve"
+        );
+        assert!(log.is_dir());
+        assert!(
+            started_pane(&sandbox.recipient, &shared).is_some(),
+            "{dump}"
+        );
+        assert!(
+            !fake_state(&sandbox)["agents"]
+                .as_array()
+                .is_some_and(|agents| agents.iter().any(|agent| agent["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("local-")))),
+            "{dump}"
+        );
+    }
 }
 
 /// Revert the pre-start checked decision to `unwrap_or(false)` and the

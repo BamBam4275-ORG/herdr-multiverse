@@ -7,7 +7,7 @@
 {"v":1,"ordinal":6,"offset":603,"length":53,"high_water_seq":9,"event":"started","task":"20261102-scout-bbbbbb","item":"","seq":null,"versioned":false,"invalid_utf8":false}
 {"v":1,"ordinal":7,"offset":656,"length":47,"high_water_seq":9,"event":"dispatch","task":"��-bad","item":"","seq":null,"versioned":false,"invalid_utf8":true}
 {"v":1,"ordinal":8,"offset":703,"length":32,"high_water_seq":9,"event":"message","task":"","item":"","seq":null,"versioned":true,"invalid_utf8":true}
-{"v":1,"ordinal":9,"offset":735,"length":55,"high_water_seq":9,"event":"result","task":"crlf-task\r","item":"","seq":null,"versioned":false,"invalid_utf8":false}
+{"v":1,"ordinal":9,"offset":735,"length":55,"high_water_seq":9,"event":"result","task":"crlf-task","item":"","seq":null,"versioned":false,"invalid_utf8":false}
 {"v":1,"ordinal":10,"offset":790,"length":74,"high_water_seq":9,"event":"backlog","task":"tab-free","item":"\"quoted\"\\path\u001b","seq":null,"versioned":true,"invalid_utf8":false}
 {"v":1,"ordinal":11,"offset":864,"length":46,"high_water_seq":12,"event":"close","task":"","item":"","seq":12,"versioned":true,"invalid_utf8":false}
 {"v":1,"ordinal":12,"offset":910,"length":65,"high_water_seq":12,"event":"message","task":"","item":"","seq":null,"versioned":true,"invalid_utf8":false}
