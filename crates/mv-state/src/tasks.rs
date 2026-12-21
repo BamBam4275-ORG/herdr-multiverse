@@ -9165,6 +9165,69 @@ mod tests {
         assert_eq!(std::fs::read_dir(&*state).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sweep_lock_refuses_a_symlinked_lock_path_and_leaves_its_target_untouched() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let state = temp_dir("sweep-lock-symlink");
+        let target = state.join("victim");
+        std::fs::write(&target, b"keep me\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = state.join("sweep.lock");
+        symlink(&target, &path).unwrap();
+
+        match try_acquire_sweep_lock(&state) {
+            Err(err) => assert_eq!(
+                err.raw_os_error(),
+                Some(rustix::io::Errno::LOOP.raw_os_error()),
+                "{err}"
+            ),
+            Ok(SweepLock::Acquired(_)) => panic!("took the sweep lock through a symlink"),
+            Ok(SweepLock::Held { .. }) => panic!("reported a symlink as a held sweep lock"),
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // With the symlink gone, the same state dir takes the lock normally.
+        std::fs::remove_file(&path).unwrap();
+        let _guard = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_lock_acquire_writes_its_marker_to_a_0600_file_and_releases_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = temp_dir("sweep-lock-mode");
+        let path = state.join("sweep.lock");
+        // A stale, longer marker at a loose mode: acquiring must replace
+        // it whole and tighten the file to 0600 through the descriptor.
+        std::fs::write(&path, "x".repeat(256)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let guard = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let marker: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(marker["pid"].as_u64(), Some(u64::from(std::process::id())));
+        assert_ne!(marker["since"].as_str().unwrap(), "unknown");
+
+        drop(guard);
+        let _again = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+    }
+
     #[test]
     fn sweep_lock_is_released_by_a_panic_or_an_early_return_while_held() {
         let state = temp_dir("sweep-lock-unwind");
