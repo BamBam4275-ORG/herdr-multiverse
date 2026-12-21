@@ -190,22 +190,106 @@ pub(super) struct Recognized<'c> {
     pub(super) seat: &'c str,
 }
 
-/// Resolve `name`'s role/seat short codes against `project`'s configured
-/// chains — a role is recognized when its current *or* its retired
-/// (pre-rename) config key starts with the name's role-short token
-/// (case-insensitively), and a seat is recognized when some account
-/// assigned to that chain entry has a matching `short`.
-///
-/// The legacy fallback matters for a live agent: Herdr may still be
-/// running one named before the role rename landed (`sandbox-expl-sb`,
-/// `expl` being Python's short code for what is now `scout`), and this
-/// command must still show it rather than silently dropping it from the
-/// table, the same way a history reader keeps accepting an old on-disk
-/// role name.
+/// Every configured worker's base agent name — the writer's own naming
+/// algorithm ([`mv_engine::runner::naming::agent_name`]) over each project,
+/// chain role (current and retired config key) and chain seat — keyed once
+/// so recognizing a live agent is a lookup, not a scan of every project,
+/// role and seat (`workers` used to repeat that scan, twice, per live
+/// agent). Each base keeps the first configuration that produced it, in
+/// the order the scan visited them, so the earliest match still wins.
+pub(super) struct WorkerNames<'c> {
+    config: &'c Config,
+    bases: HashMap<String, (usize, &'c str, Role, &'c str)>,
+}
+
+impl<'c> WorkerNames<'c> {
+    pub(super) fn new(config: &'c Config) -> Self {
+        #[cfg(test)]
+        NAME_INDEX_BUILDS.with(|count| count.set(count.get() + 1));
+        let mut bases = HashMap::new();
+        for project in config.projects.values() {
+            for (role, accounts) in &project.chains {
+                for account_name in accounts {
+                    let Some(account) = config.accounts.get(account_name) else {
+                        continue;
+                    };
+                    for key in [role.config_key(), role.legacy_config_key()] {
+                        let code = &key[..key.len().min(4)];
+                        let Ok(base) = mv_engine::runner::naming::agent_name(
+                            &project.name,
+                            code,
+                            None,
+                            &account.short,
+                            project.short.as_deref().unwrap_or(""),
+                        ) else {
+                            continue;
+                        };
+                        let order = bases.len();
+                        bases.entry(base).or_insert((
+                            order,
+                            project.name.as_str(),
+                            *role,
+                            account.name.as_str(),
+                        ));
+                    }
+                }
+            }
+        }
+        Self { config, bases }
+    }
+
+    /// Resolve `name`'s role/seat short codes against `project`'s
+    /// configured chains — a role is recognized when its current *or* its
+    /// retired (pre-rename) config key starts with the name's role-short
+    /// token (case-insensitively), and a seat is recognized when some
+    /// account assigned to that chain entry has a matching `short`.
+    ///
+    /// The legacy fallback matters for a live agent: Herdr may still be
+    /// running one named before the role rename landed (`sandbox-expl-sb`,
+    /// `expl` being Python's short code for what is now `scout`), and this
+    /// command must still show it rather than silently dropping it from
+    /// the table, the same way a history reader keeps accepting an old
+    /// on-disk role name.
+    pub(super) fn recognize(&self, name: &str) -> Option<(&'c str, Recognized<'c>)> {
+        // Names may use a configured project short or a truncated/hashed
+        // slug, and repeated sessions append a numeric instance (`-2`).
+        // Reuse the writer's naming algorithm before accepting the
+        // historical plain-name shape.
+        let numbered = name
+            .rsplit_once('-')
+            .filter(|(_, suffix)| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .and_then(|(base, _)| self.bases.get(base));
+        if let Some(&(_, project, role, seat)) = [self.bases.get(name), numbered]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(order, ..)| *order)
+        {
+            return Some((project, Recognized { role, seat }));
+        }
+        recognize_plain(self.config, name)
+    }
+
+    /// See [`is_dispatched_name`].
+    pub(super) fn is_dispatched(&self, name: &str) -> bool {
+        self.recognize(name)
+            .is_some_and(|(_, worker)| worker.role != Role::Nexus)
+    }
+}
+
+// Counts `WorkerNames` builds — a thread-local, like `board_data`'s probe
+// counters, so parallel tests never see each other's — proving a `workers`
+// report builds its lookup once, not once per live agent.
+#[cfg(test)]
+thread_local! {
+    static NAME_INDEX_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`WorkerNames::recognize`] for a single name, as a scan that stops at
+/// the first match instead of building the whole lookup; a caller with
+/// many names to recognize builds one [`WorkerNames`] instead.
 pub(super) fn recognize<'c>(config: &'c Config, name: &str) -> Option<(&'c str, Recognized<'c>)> {
-    // Names may use a configured project short or a truncated/hashed slug,
-    // and repeated sessions append a numeric instance. Reuse the writer's
-    // naming algorithm before accepting the historical plain-name shape.
     for project in config.projects.values() {
         for (role, accounts) in &project.chains {
             for account_name in accounts {
@@ -244,6 +328,12 @@ pub(super) fn recognize<'c>(config: &'c Config, name: &str) -> Option<(&'c str, 
             }
         }
     }
+    recognize_plain(config, name)
+}
+
+/// The historical `<project>-<role_short>-<seat_short>` shape, matched
+/// against `project`'s own chains once the writer's naming found nothing.
+fn recognize_plain<'c>(config: &'c Config, name: &str) -> Option<(&'c str, Recognized<'c>)> {
     let (project_name, role_short, seat_short) = split_dispatched_name(name)?;
     let project = config.projects.get(project_name)?;
     let role_short = role_short.to_ascii_lowercase();
@@ -273,6 +363,62 @@ pub(super) fn recognize<'c>(config: &'c Config, name: &str) -> Option<(&'c str, 
 /// The same worker recognition used by the table and backlog authority checks.
 pub(super) fn is_dispatched_name(config: &Config, name: &str) -> bool {
     recognize(config, name).is_some_and(|(_, worker)| worker.role != Role::Nexus)
+}
+
+/// Every Nexus session name, each mapped to the projects it is the Nexus
+/// for: a project's own name, and the (current or legacy) Nexus agent name
+/// its Nexus seat hosts for it ([`Config::nexus_account`]: the `seat` pin,
+/// else the interactive seat) — [`is_nexus_session_name`]'s and
+/// [`super::fleet_facts::is_live_nexus_name`]'s rule, keyed once per report
+/// instead of re-derived per live agent.
+pub(super) struct NexusNames<'c> {
+    names: HashMap<String, Vec<&'c str>>,
+}
+
+impl<'c> NexusNames<'c> {
+    pub(super) fn new(config: &'c Config) -> Self {
+        let mut names: HashMap<String, Vec<&'c str>> = HashMap::new();
+        for project in config.projects.values() {
+            names
+                .entry(project.name.clone())
+                .or_default()
+                .push(&project.name);
+            let Some(account) = config.nexus_account(&project.name) else {
+                continue;
+            };
+            let short = project.short.as_deref().unwrap_or("");
+            for nexus in [
+                mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
+                mv_engine::fleet_start::nexus_legacy_agent_name(
+                    &project.name,
+                    &account.short,
+                    short,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                names.entry(nexus).or_default().push(&project.name);
+            }
+        }
+        Self { names }
+    }
+
+    /// See [`is_nexus_session_name`].
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
+    /// Projects with a live Nexus pane among `agents` — the same predicate
+    /// board and check use, for every project in one pass.
+    fn live_projects(&self, agents: &[LiveAgent]) -> HashSet<&'c str> {
+        agents
+            .iter()
+            .filter_map(|agent| self.names.get(agent.name.as_str()))
+            .flatten()
+            .copied()
+            .collect()
+    }
 }
 
 /// Whether `name` is a Nexus session — a project's own name, or the
@@ -307,14 +453,6 @@ pub(super) fn is_nexus_session_name(config: &Config, name: &str) -> bool {
                 .any(|nexus| nexus == name)
             })
     })
-}
-
-/// Whether `agents` contains a live Nexus pane for `project` — the same
-/// predicate board and check use ([`super::fleet_facts::is_live_nexus_name`]).
-fn project_has_live_nexus(config: &Config, project: &Project, agents: &[LiveAgent]) -> bool {
-    agents
-        .iter()
-        .any(|agent| super::fleet_facts::is_live_nexus_name(config, project, &agent.name))
 }
 
 const DASH: &str = "\u{2014}";
@@ -1062,6 +1200,10 @@ fn build_report_with_histories(
         .collect();
     let mut seat_counts = BTreeMap::<&str, u32>::new();
     let mut project_counts = BTreeMap::<&str, u32>::new();
+    // Built once per report: per-agent recognition used to rescan every
+    // configured project, role and seat for each live agent.
+    let worker_names = WorkerNames::new(config);
+    let nexus_names = NexusNames::new(config);
 
     let (rows, worker_count, orchestrator_count) = match agents {
         Some(agents) => {
@@ -1088,11 +1230,11 @@ fn build_report_with_histories(
             // `commands::dispatch::fleet_worker_count`, the number dispatch
             // enforces (cards `20261116-b-ed6d3c`, `20261123-b-a80bc1`).
             for agent in agents {
-                if is_nexus_session_name(config, &agent.name) {
+                if nexus_names.contains(&agent.name) {
                     orchestrators += 1;
                     continue;
                 }
-                if !is_dispatched_name(config, &agent.name) {
+                if !worker_names.is_dispatched(&agent.name) {
                     continue;
                 }
                 let joined = latest_by_agent
@@ -1134,7 +1276,7 @@ fn build_report_with_histories(
                             |status| status.as_str().into(),
                         ),
                     });
-                } else if let Some((_project, recognized)) = recognize(config, &agent.name) {
+                } else if let Some((_project, recognized)) = worker_names.recognize(&agent.name) {
                     rows.push(WorkerRow {
                         role: recognized.role.config_key().into(),
                         seat: recognized.seat.into(),
@@ -1209,15 +1351,16 @@ fn build_report_with_histories(
         })
         .collect();
 
+    let live_nexus = agents.map(|live| nexus_names.live_projects(live));
     let projects = projects
         .iter()
         .map(|name| {
             let project = &config.projects[*name];
             let ceiling = project.max_slots.unwrap_or(config.max_concurrent);
             let open = agents.map(|_| project_counts.get(name.as_str()).copied().unwrap_or(0));
-            let dormant = agents.is_some_and(|live| {
-                !project.autostart && !project_has_live_nexus(config, project, live)
-            });
+            let dormant = live_nexus
+                .as_ref()
+                .is_some_and(|live| !project.autostart && !live.contains(project.name.as_str()));
             (name.to_string(), open, ceiling, dormant)
         })
         .collect();
@@ -2039,6 +2182,191 @@ seats: seat-b 0\n\
 projects: sandbox 0 open, ceiling 3\n\
 nexus sessions 0 (excluded from workers; they do not count against max_concurrent)";
         assert_eq!(output, expected);
+    }
+
+    /// `n` projects under `root`, every other one with a configured short,
+    /// each with a Scout and a Builder chain over two seats; the
+    /// interactive `seat-n` hosts every project's Nexus.
+    fn many_projects_config(n: usize, root: &Path) -> Config {
+        let mut text = String::from(
+            "[accounts.seat-n]\nkind = \"codex\"\nshort = \"sn\"\ninteractive = true\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:n\"\n\n\
+             [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\n\
+             [accounts.seat-c]\nkind = \"codex\"\nshort = \"sc\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:c\"\n\n\
+             [roles.scout]\nwrite_scope = \"none\"\neffort = \"low\"\n\
+             on_exhausted = \"degrade\"\nskills = []\n\n[roles.scout.models]\ncodex = \"gpt-test\"\n\n\
+             [roles.builder]\nwrite_scope = \"none\"\neffort = \"low\"\n\
+             on_exhausted = \"degrade\"\nskills = []\n\n[roles.builder.models]\ncodex = \"gpt-test\"\n\n",
+        );
+        for p in 0..n {
+            let dir = root.join(format!("proj-{p:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            text.push_str(&format!(
+                "[projects.proj-{p:03}]\npath = {:?}\n",
+                dir.to_str().unwrap()
+            ));
+            if p % 2 == 0 {
+                text.push_str(&format!("short = \"p{p}\"\n"));
+            }
+            text.push_str(&format!(
+                "\n[projects.proj-{p:03}.chains]\nscout = [\"seat-b\", \"seat-c\"]\nbuilder = [\"seat-c\"]\n\n"
+            ));
+        }
+        load_config_str(&text, Path::new("config.toml")).unwrap()
+    }
+
+    #[test]
+    fn indexed_worker_names_recognize_exactly_what_the_scan_did() {
+        let root = tempfile::tempdir().unwrap();
+        let config = many_projects_config(12, root.path());
+        let names = WorkerNames::new(&config);
+        let mut probes = vec![
+            String::new(),
+            "-".into(),
+            "-2".into(),
+            "nobody".into(),
+            "proj-001-scou-zz".into(),
+            "proj-001-SCOU-SB".into(),
+            "proj-001-scout-sb".into(),
+            "proj-001-nexu-sb".into(),
+        ];
+        for p in 0..12 {
+            for project in [format!("proj-{p:03}"), format!("p{p}")] {
+                for role in ["scou", "expl", "buil", "fixe", "nexu", "crit"] {
+                    for seat in ["sb", "sc", "sn", "SB", "zz"] {
+                        let base = format!("{project}-{role}-{seat}");
+                        for suffix in ["", "-2", "-10", "-", "-x", "-2-3"] {
+                            probes.push(format!("{base}{suffix}"));
+                        }
+                    }
+                }
+            }
+        }
+        for name in &probes {
+            let indexed = names
+                .recognize(name)
+                .map(|(project, worker)| (project, worker.role, worker.seat));
+            let scanned = recognize(&config, name)
+                .map(|(project, worker)| (project, worker.role, worker.seat));
+            assert_eq!(indexed, scanned, "{name:?}");
+            assert_eq!(
+                names.is_dispatched(name),
+                is_dispatched_name(&config, name),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nexus_names_match_the_shared_live_nexus_rule_for_every_project() {
+        let root = tempfile::tempdir().unwrap();
+        let config = many_projects_config(6, root.path());
+        let nexus = NexusNames::new(&config);
+        let mut probes: Vec<String> = vec!["nobody".into(), "proj-000-scou-sb".into()];
+        for project in config.projects.values() {
+            probes.push(project.name.clone());
+            let account = config.nexus_account(&project.name).unwrap();
+            let short = project.short.as_deref().unwrap_or("");
+            probes.extend(
+                [
+                    mv_engine::fleet_start::nexus_agent_name(&project.name, &account.short, short),
+                    mv_engine::fleet_start::nexus_legacy_agent_name(
+                        &project.name,
+                        &account.short,
+                        short,
+                    ),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+        for name in &probes {
+            let agents = [LiveAgent {
+                name: name.clone(),
+                ..Default::default()
+            }];
+            let live = nexus.live_projects(&agents);
+            let mut any = false;
+            for project in config.projects.values() {
+                let shared = super::super::fleet_facts::is_live_nexus_name(&config, project, name);
+                any |= shared;
+                assert_eq!(live.contains(project.name.as_str()), shared, "{name:?}");
+            }
+            assert_eq!(nexus.contains(name), any, "{name:?}");
+            assert_eq!(
+                nexus.contains(name),
+                is_nexus_session_name(&config, name),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// 200 projects and 1000 live agents (Scouts, numbered instances, and
+    /// each project's Nexus): one row per worker, every Nexus counted, and
+    /// the report's name lookups built once — never once per agent, which
+    /// made its recognition O(agents × configured names). The time bound is
+    /// a hang guard only: the shared `workers N/CAP` count in `dispatch.rs`
+    /// still recognizes per live name.
+    #[test]
+    fn large_fleet_report_builds_name_lookups_once_and_lists_every_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let config = many_projects_config(200, root.path());
+        let mut agents = Vec::new();
+        for project in config.projects.values() {
+            let account = config.nexus_account(&project.name).unwrap();
+            let short = project.short.as_deref().unwrap_or("");
+            agents.push(LiveAgent {
+                name: mv_engine::fleet_start::nexus_agent_name(
+                    &project.name,
+                    &account.short,
+                    short,
+                )
+                .unwrap(),
+                status: "idle".into(),
+                ..Default::default()
+            });
+            let prefix = if short.is_empty() {
+                project.name.as_str()
+            } else {
+                short
+            };
+            for i in 0..4 {
+                let instance = if i == 0 {
+                    String::new()
+                } else {
+                    format!("-{i}")
+                };
+                agents.push(LiveAgent {
+                    name: format!("{prefix}-scou-sc{instance}"),
+                    pane: format!("w{}:p{i}", project.name),
+                    status: "working".into(),
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(agents.len(), 1000);
+        let started = std::time::Instant::now();
+        NAME_INDEX_BUILDS.with(|count| count.set(0));
+        let report = build_report(&config, Some(&agents), &HashSet::new(), &HashMap::new());
+        assert_eq!(NAME_INDEX_BUILDS.with(std::cell::Cell::get), 1);
+        assert_eq!(report.orchestrator_count, Some(200));
+        let rows = report.rows.as_ref().unwrap();
+        assert_eq!(rows.len(), 800);
+        assert!(rows
+            .iter()
+            .all(|row| row.role == "scout" && row.seat == "seat-c"));
+        assert!(report.projects.iter().all(|(_, _, _, dormant)| !dormant));
+        let text = render_text(&report);
+        // Table header and rows, a blank line, then the four summary lines.
+        assert_eq!(text.lines().count(), 1 + rows.len() + 1 + 4, "{text}");
+        assert!(text.contains("nexus sessions 200 "), "{text}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "report over 1000 agents took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -470,7 +470,9 @@ fn render_columns_generic(
     layout: ColumnLayout,
 ) -> Vec<String> {
     let selected = layout.statuses.selected();
-    if selected.is_empty() {
+    // Nothing fits in zero columns; every box below floors to a 1-cell
+    // fragment otherwise.
+    if selected.is_empty() || layout.total_width == 0 {
         return Vec::new();
     }
     let n = selected.len();
@@ -861,6 +863,39 @@ mod tests {
         let cards: Vec<Card> = vec![backlog_card(&item(0, "x"))];
         for width in [0usize, 1, 2, 3, 4, 5] {
             let _ = render_columns(&cards, &cards, &cards, width, 10, true);
+        }
+    }
+
+    /// Width-zero policy: no lines at 0, and every line within the width
+    /// at 1, 2 and 500 columns, with and without a height budget.
+    #[test]
+    fn columns_render_nothing_at_zero_and_fit_at_extreme_widths() {
+        let cards: Vec<Card> = (0..4)
+            .map(|i| backlog_card(&item(i, "\u{9879}\u{76ee}\u{1F600}e\u{0301} wide title")))
+            .collect();
+        let mut layout = ColumnLayout {
+            total_width: 0,
+            limit: 10,
+            height: None,
+            color: true,
+            cards_per_row: CardsPerRow::Auto,
+            statuses: StatusFilter::all(),
+        };
+        for height in [None, Some(0), Some(1), Some(40)] {
+            layout.height = height;
+            layout.total_width = 0;
+            assert!(render_columns_with(&cards, &cards, &cards, layout).is_empty());
+            for width in [1usize, 2, 500] {
+                layout.total_width = width;
+                let lines = render_columns_with(&cards, &cards, &cards, layout);
+                assert!(!lines.is_empty(), "width {width} height {height:?}");
+                for line in &lines {
+                    assert!(
+                        visible_width(line) <= width,
+                        "width {width} height {height:?}: {line:?}"
+                    );
+                }
+            }
         }
     }
 
