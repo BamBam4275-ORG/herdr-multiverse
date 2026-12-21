@@ -344,7 +344,13 @@ fn validate_new_role(value: &str) -> Result<(), BacklogError> {
     }
     Role::from_config_key(value).map_err(|error| BacklogError::InvalidField {
         field: "role".into(),
-        reason: error.to_string(),
+        reason: match Role::from_any_config_key(value) {
+            Ok(role) => format!(
+                "retired role {value:?}; use {:?} instead",
+                role.config_key()
+            ),
+            Err(_) => error.to_string(),
+        },
     })?;
     Ok(())
 }
@@ -1592,6 +1598,51 @@ mod tests {
         let project = TempProject::new();
         let err = add(&project.0, "x", "example", "", None, None, None, "P0", None).unwrap_err();
         assert!(matches!(err, BacklogError::InvalidPriority { .. }));
+    }
+
+    #[test]
+    fn retired_roles_name_the_replacement_before_add_or_ask_writes() {
+        for (retired, current) in [
+            ("orchestrator", "nexus"),
+            ("explorer", "scout"),
+            ("fixer", "builder"),
+            ("librarian", "archivist"),
+            ("reviewer", "critic"),
+            ("oracle", "seer"),
+            ("designer", "artisan"),
+            ("observer", "watcher"),
+        ] {
+            let project = TempProject::new();
+            let add_error = add(
+                &project.0,
+                "x",
+                "example",
+                "",
+                None,
+                None,
+                Some(retired),
+                "P2",
+                None,
+            )
+            .unwrap_err();
+            let ask_error = ask(
+                &project.0,
+                "ship?",
+                &["yes".into(), "no".into()],
+                1,
+                "example",
+                "",
+                None,
+                Some(retired),
+                "P2",
+                None,
+            )
+            .unwrap_err();
+            let expected = format!("role: retired role {retired:?}; use {current:?} instead");
+            assert_eq!(add_error.to_string(), expected);
+            assert_eq!(ask_error.to_string(), expected);
+            assert!(!project.log().path().exists());
+        }
     }
 
     #[test]
