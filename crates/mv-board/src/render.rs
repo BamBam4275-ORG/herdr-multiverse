@@ -112,6 +112,29 @@ pub struct RenderOptions {
     pub statuses: StatusFilter,
 }
 
+/// Narrowest board [`render`], [`render_by_project`] and
+/// [`render_merged`] lay out: the width at which an empty column's box
+/// still reads `(none)` unclipped (4 cells of border and padding around a
+/// 6-cell body). Below it every card is border fragments, so the board
+/// prints [`TOO_SMALL`] instead.
+pub const MIN_BOARD_WIDTH: usize = 10;
+
+/// Fewest terminal rows an auto-packed board (`height: Some(_)`) lays out:
+/// one column's top border, a body row and its bottom border.
+pub const MIN_BOARD_HEIGHT: usize = 3;
+
+/// The board's only line when the terminal is below [`MIN_BOARD_WIDTH`]
+/// columns or [`MIN_BOARD_HEIGHT`] rows, clipped to the width like every
+/// other line (so it is empty at width 0).
+pub const TOO_SMALL: &str = "terminal too small";
+
+/// `Some` exactly when `options` leave no room for a board: one
+/// [`TOO_SMALL`] line, never wider than `options.width`.
+fn too_small(options: &RenderOptions) -> Option<Vec<String>> {
+    let short = options.height.is_some_and(|rows| rows < MIN_BOARD_HEIGHT);
+    (options.width < MIN_BOARD_WIDTH || short).then(|| vec![truncate(TOO_SMALL, options.width)])
+}
+
 fn render_accounts(health: &FleetHealth, width: usize) -> Vec<String> {
     if health.accounts.is_empty() {
         return Vec::new();
@@ -146,6 +169,9 @@ fn render_status(health: &FleetHealth, width: usize) -> Vec<String> {
 /// `cli.cmd_board`'s own print order (`print(account_lines)`, then
 /// `"\n{project.name}"` + `render()`, then `status_lines`).
 pub fn render(snapshot: &BoardSnapshot, options: &RenderOptions) -> Vec<String> {
+    if let Some(lines) = too_small(options) {
+        return lines;
+    }
     let mut out = render_accounts(&snapshot.fleet_health, options.width);
     out.push(String::new());
     out.push(project_heading(&snapshot.project, options.width));
@@ -209,6 +235,9 @@ fn project_columns(
 
 /// Stack project boards, with ACCOUNTS and STATUS printed once for the fleet.
 pub fn render_by_project(fleet: &FleetSnapshot, options: &RenderOptions) -> Vec<String> {
+    if let Some(lines) = too_small(options) {
+        return lines;
+    }
     let mut out = render_accounts(&fleet.fleet_health, options.width);
     let status = render_status(&fleet.fleet_health, options.width);
     let count = fleet.projects.len();
@@ -260,6 +289,9 @@ pub fn render_merged(fleet: &FleetSnapshot, options: &RenderOptions) -> Vec<Stri
     // Merged fleet view: accounts, then columns immediately (no per-project
     // heading), then the STATUS row — `cli.cmd_board`'s non-`--by-project`
     // branch.
+    if let Some(lines) = too_small(options) {
+        return lines;
+    }
     let mut out = render_accounts(&fleet.fleet_health, options.width);
 
     let mut blocked: Vec<PlacedCard> = Vec::new();
@@ -1014,5 +1046,243 @@ mod tests {
         assert!(joined.contains("panetext"), "{joined}");
         assert!(joined.contains("notelive"), "{joined}");
         assert!(joined.contains("project"), "{joined}");
+    }
+
+    /// Every section the board can print (ACCOUNTS, a project heading,
+    /// all three columns, and every STATUS card), each fed hostile text:
+    /// wide CJK, emoji, combining marks, and terminal escapes.
+    fn hostile_full_fleet(projects: usize, tasks_per_project: usize) -> FleetSnapshot {
+        use crate::status_cards::GrantEntry;
+        let hostile = "\u{9879}\u{76ee}\u{1F600}e\u{0301}\u{1b}]52;c;QUJDRA==\u{07}\u{9b}2K";
+        let mut out = Vec::new();
+        for p in 0..projects {
+            let tasks = (0..tasks_per_project)
+                .map(|t| {
+                    let outcome = match t % 3 {
+                        0 => Some(TaskOutcome::Blocked),
+                        _ => None,
+                    };
+                    let mut dispatched = task(
+                        &format!("20261102-fixer-{p:03}{t:04}"),
+                        outcome,
+                        Some(LiveAgentStatus::Running),
+                    );
+                    dispatched.title = Some(format!("{hostile} task {t}"));
+                    dispatched.agent = Some(hostile.into());
+                    dispatched
+                })
+                .collect();
+            let mut snapshot = project(&format!("{hostile}{p}"), tasks);
+            snapshot.github = Some(format!("gh {hostile}"));
+            snapshot.backlog = (0..3)
+                .map(|b| {
+                    backlog_item(
+                        &format!("20261102-b-{p:03}{b:03}"),
+                        &format!("{hostile} card {b}"),
+                        (b % 4) as u8,
+                        if b == 0 {
+                            crate::card::BacklogStatus::Asked
+                        } else {
+                            crate::card::BacklogStatus::Open
+                        },
+                    )
+                })
+                .collect();
+            out.push(snapshot);
+        }
+        let account = AccountSnapshot {
+            name: hostile.into(),
+            model: hostile.into(),
+            vendor: String::new(),
+            kind: String::new(),
+            state: AccountState::HalfOpen,
+            seats_open: Some(1),
+            seats_free: Some(1),
+            seats_total: Some(2),
+            over_cap: true,
+            detail: Some(hostile.into()),
+            quota_windows: vec![format!("5h: {hostile}")],
+            tokens_24h: Some(hostile.into()),
+            as_of: Some(hostile.into()),
+            grants: GrantsSnapshot::default(),
+            provider_error: Some(hostile.into()),
+        };
+        FleetSnapshot {
+            fleet_health: FleetHealth {
+                accounts: vec![account.clone(), account],
+                accounts_running: Some(1),
+                accounts_capacity: Some(4),
+                seats: Some(SeatsSnapshot {
+                    working: Some(1),
+                    live_agents: Some(1),
+                    open_seats: Some(1),
+                    seat_cap: 4,
+                    unrecognized: vec![hostile.into()],
+                }),
+                owed_replies: (0..projects)
+                    .map(|p| OwedReply {
+                        project: format!("{hostile}{p}"),
+                        sender: hostile.into(),
+                        seq: p as u64,
+                        wait_text: "3m".into(),
+                        warn: p % 2 == 0,
+                    })
+                    .collect(),
+                mail: vec![MailEntry {
+                    project: hostile.into(),
+                    unread: 2,
+                    last_look_age: Some(hostile.into()),
+                }],
+                last_cycle: vec![LastCycleEntry {
+                    project: hostile.into(),
+                    mail_at: Some("1m".into()),
+                    reconcile_at: None,
+                    backlog_at: Some(hostile.into()),
+                    overdue: true,
+                    parked: false,
+                    dormant: false,
+                }],
+                grants: GrantsSnapshot::Known(vec![GrantEntry {
+                    id: "grant-a".into(),
+                    project: hostile.into(),
+                    remaining: 1,
+                    used: 0,
+                    total: 1,
+                    expires_in: "1h".into(),
+                    seat: Some(hostile.into()),
+                    role: Some(hostile.into()),
+                }]),
+                review: vec![ReviewEntry {
+                    project: hostile.into(),
+                    seat: Some(hostile.into()),
+                    single_vendor_review: true,
+                    borrowed_critics: vec![hostile.into()],
+                }],
+            },
+            projects: out,
+        }
+    }
+
+    fn options(width: usize, height: Option<usize>) -> RenderOptions {
+        RenderOptions {
+            width,
+            height,
+            limit: 10,
+            color: true,
+            cards_per_row: CardsPerRow::Auto,
+            statuses: StatusFilter::all(),
+        }
+    }
+
+    /// Each of the three public renderers over one hostile fleet.
+    fn every_view(
+        fleet: &FleetSnapshot,
+        options: &RenderOptions,
+    ) -> Vec<(&'static str, Vec<String>)> {
+        let single = BoardSnapshot {
+            project: fleet.projects[0].clone(),
+            fleet_health: fleet.fleet_health.clone(),
+        };
+        vec![
+            ("render", render(&single, options)),
+            ("by_project", render_by_project(fleet, options)),
+            ("merged", render_merged(fleet, options)),
+        ]
+    }
+
+    /// Width-zero policy: below `MIN_BOARD_WIDTH` columns or
+    /// `MIN_BOARD_HEIGHT` rows the board is one `TOO_SMALL` line clipped to
+    /// the width (empty at 0); from the minimum up to 500 columns, every
+    /// section renders and no line is wider than the terminal.
+    #[test]
+    fn extreme_dimensions_render_too_small_or_fit_with_hostile_text() {
+        let fleet = hostile_full_fleet(2, 4);
+        for width in [0usize, 1, 2, 9, 10, 11, 40, 500] {
+            for height in [
+                None,
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(24),
+                Some(500),
+            ] {
+                let plain = RenderOptions {
+                    color: false,
+                    ..options(width, height)
+                };
+                for (_, lines) in every_view(&fleet, &plain) {
+                    assert_no_injected_escapes(&lines);
+                }
+                for (view, lines) in every_view(&fleet, &options(width, height)) {
+                    let at = format!("{view} at {width}x{height:?}");
+                    for line in &lines {
+                        assert!(visible_width(line) <= width, "{at}: {line:?}");
+                    }
+                    let short = height.is_some_and(|rows| rows < MIN_BOARD_HEIGHT);
+                    if width < MIN_BOARD_WIDTH || short {
+                        assert_eq!(lines, vec![truncate(TOO_SMALL, width)], "{at}");
+                    } else if width < 40 {
+                        // Titles clip at these widths; the board still lays out.
+                        assert!(lines.len() > 1, "{at}: {lines:?}");
+                    } else {
+                        let joined = lines.join("\n");
+                        for section in ["ACCOUNTS", "SEATS", "BLOCKED", "BACKLOG"] {
+                            assert!(joined.contains(section), "{at} lost {section}:\n{joined}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(truncate(TOO_SMALL, 0), "");
+        assert_eq!(truncate(TOO_SMALL, 1), "…");
+        assert_eq!(truncate(TOO_SMALL, 500), TOO_SMALL);
+    }
+
+    /// 200 projects and 5000 tasks: output stays bounded by the column
+    /// card limit (the merged view does not grow with the task count), and
+    /// the whole render finishes far inside a generous bound — a hang
+    /// guard against a quadratic regression, not a latency target.
+    #[test]
+    fn large_fleet_renders_bounded_output_in_bounded_time() {
+        let started = std::time::Instant::now();
+        let fleet = hostile_full_fleet(200, 25);
+        assert_eq!(
+            fleet.projects.iter().map(|p| p.tasks.len()).sum::<usize>(),
+            5000
+        );
+        // Already past every column's card limit, so only the STATUS row's
+        // per-project owed replies can still grow between the two.
+        let small = hostile_full_fleet(20, 25);
+        for width in [80usize, 500] {
+            let options = RenderOptions {
+                color: false,
+                ..options(width, None)
+            };
+            let merged = render_merged(&fleet, &options);
+            let merged_small = render_merged(&small, &options);
+            for line in &merged {
+                assert!(visible_width(line) <= width, "{line:?}");
+            }
+            // The columns are capped at `limit` cards plus a `+N more`
+            // footer each; one owed-reply line per extra project is the
+            // only growth.
+            let status_growth = 200 - 20;
+            assert!(
+                merged.len() <= merged_small.len() + status_growth,
+                "{} lines vs {} for the small fleet",
+                merged.len(),
+                merged_small.len()
+            );
+            assert!(merged.iter().any(|line| line.contains("more")));
+            let by_project = render_by_project(&fleet, &options);
+            let per_project = render_by_project(&small, &options).len() / 20;
+            assert!(by_project.len() <= per_project * 200 + status_growth);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "rendering 5000 tasks took {:?}",
+            started.elapsed()
+        );
     }
 }

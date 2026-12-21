@@ -2870,6 +2870,47 @@ pub(super) fn resolve_tasks_with(
     resolve_tasks_from(&records, root, agents, now, context)
 }
 
+/// One project resolve's live agents, keyed once so each task's pane and
+/// agent-name checks are lookups rather than scans of the whole listing
+/// (those scans made a large board O(tasks × agents)). Each lookup keeps
+/// the slice scan it replaced: the *first* agent on a pane, and whether
+/// *any* agent carries a name (or a name while Herdr reads it `blocked`).
+struct LiveAgentIndex<'a> {
+    by_pane: HashMap<&'a str, &'a LiveAgent>,
+    names: HashSet<&'a str>,
+    blocked_names: HashSet<&'a str>,
+}
+
+impl<'a> LiveAgentIndex<'a> {
+    fn new(agents: &'a [LiveAgent]) -> Self {
+        let mut index = Self {
+            by_pane: HashMap::with_capacity(agents.len()),
+            names: HashSet::with_capacity(agents.len()),
+            blocked_names: HashSet::new(),
+        };
+        for agent in agents {
+            index.by_pane.entry(agent.pane_id.as_str()).or_insert(agent);
+            index.names.insert(agent.name.as_str());
+            if agent.status == "blocked" {
+                index.blocked_names.insert(agent.name.as_str());
+            }
+        }
+        index
+    }
+
+    fn by_pane(&self, pane: &str) -> Option<&'a LiveAgent> {
+        self.by_pane.get(pane).copied()
+    }
+
+    fn has_name(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    fn has_blocked_name(&self, name: &str) -> bool {
+        self.blocked_names.contains(name)
+    }
+}
+
 fn resolve_tasks_from(
     records: &[LogRecord],
     root: &Path,
@@ -2878,6 +2919,8 @@ fn resolve_tasks_from(
     context: Option<(&Config, &str)>,
 ) -> Vec<DispatchedTaskSnapshot> {
     let events = index_task_events(records);
+    let agents = agents.map(LiveAgentIndex::new);
+    let agents = agents.as_ref();
     let mut newest_name = HashMap::new();
     for record in records {
         if record.event() == "dispatch" {
@@ -3113,7 +3156,7 @@ fn read_pane_visible(binary: &str, pane: &str) -> Option<String> {
 fn probe_task_prompt(
     task: &mut DispatchedTaskSnapshot,
     events: &TaskEvents<'_>,
-    agents: Option<&[LiveAgent]>,
+    agents: Option<&LiveAgentIndex<'_>>,
     config: &Config,
     binary: &str,
 ) {
@@ -3137,9 +3180,7 @@ fn probe_task_prompt(
     let Some(pane) = events.effective_pane() else {
         return;
     };
-    let Some(current) =
-        agents.and_then(|agents| agents.iter().find(|agent| &agent.pane_id == pane))
-    else {
+    let Some(current) = agents.and_then(|agents| agents.by_pane(pane)) else {
         return;
     };
     if current.status == "working" {
@@ -3230,7 +3271,7 @@ fn resolve_one_task(
     task_id: &str,
     root: &Path,
     events: &TaskEvents<'_>,
-    agents: Option<&[LiveAgent]>,
+    agents: Option<&LiveAgentIndex<'_>>,
     now: OffsetDateTime,
     legacy_owner: bool,
     lane_probe_cache: &mut LaneProbeCache,
@@ -3248,8 +3289,7 @@ fn resolve_one_task(
     // here is what keeps that crash window reading as a live pane instead
     // of a lying AWAITING (card `20261118-b-c328a3` M2).
     let pane = events.effective_pane().filter(|p| !p.is_empty());
-    let matched = agents
-        .and_then(|list| pane.and_then(|pane| list.iter().find(|agent| &agent.pane_id == pane)));
+    let matched = agents.and_then(|list| pane.and_then(|pane| list.by_pane(pane)));
     let branch = dispatch.and_then(|r| r.fields.get("branch").cloned());
     let dispatched_at = dispatch.and_then(|r| mv_core::time::parse_flexible(&r.when).ok());
     let started_at = events
@@ -3410,7 +3450,7 @@ fn resolve_one_task(
             && agents.is_some_and(|agents| {
                 recorded_agent
                     .as_deref()
-                    .is_some_and(|name| agents.iter().any(|agent| agent.name == name))
+                    .is_some_and(|name| agents.has_name(name))
             });
         match (agents, matched) {
             (Some(_), _) if legacy_live => live_status = Some(LiveAgentStatus::Running),
@@ -3496,12 +3536,9 @@ fn resolve_one_task(
             live_status,
             Some(LiveAgentStatus::Running | LiveAgentStatus::Stalled)
         ) {
-            let herdr_blocked = recorded_agent.as_deref().is_some_and(|name| {
-                agents.is_some_and(|list| {
-                    list.iter()
-                        .any(|agent| agent.status == "blocked" && agent.name == name)
-                })
-            });
+            let herdr_blocked = recorded_agent
+                .as_deref()
+                .is_some_and(|name| agents.is_some_and(|list| list.has_blocked_name(name)));
             if herdr_blocked {
                 live_status = Some(LiveAgentStatus::HerdrBlocked);
                 state_note = None;
@@ -8604,6 +8641,123 @@ path = "{}"
             header.lines().any(|line| line
                 == "alpha: degraded: routing append failed; 1 outcome not recorded; next sweep retries"),
             "{header}"
+        );
+    }
+
+    /// The index answers exactly what the slice scans it replaced did: the
+    /// first agent on a shared pane, any agent's name, and a name only
+    /// while some agent carrying it reads `blocked`.
+    #[test]
+    fn live_agent_index_keeps_first_pane_match_and_any_name_semantics() {
+        let agent = |pane: &str, name: &str, status: &str| LiveAgent {
+            pane_id: pane.into(),
+            name: name.into(),
+            status: status.into(),
+        };
+        let agents = [
+            agent("w1:p1", "first", "working"),
+            agent("w1:p1", "second", "blocked"),
+            agent("w2:p1", "first", "idle"),
+        ];
+        let index = LiveAgentIndex::new(&agents);
+        assert_eq!(
+            index.by_pane("w1:p1").map(|a| a.name.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            index.by_pane("w2:p1").map(|a| a.status.as_str()),
+            Some("idle")
+        );
+        assert!(index.by_pane("w3:p1").is_none());
+        assert!(index.has_name("first") && index.has_name("second"));
+        assert!(!index.has_name("third"));
+        assert!(index.has_blocked_name("second"));
+        assert!(!index.has_blocked_name("first"));
+    }
+
+    /// 200 projects, 5000 dispatched tasks and 5000 live agents through the
+    /// real snapshot path, then the merged render: every task resolves
+    /// against its own pane, the rendered output stays bounded by the column
+    /// card limit, and the whole frame finishes inside a generous hang guard
+    /// (per-task scans of the agent listing made this O(tasks × agents)).
+    #[test]
+    fn large_fleet_snapshot_resolves_every_task_and_renders_bounded_output() {
+        let root = temp_project("board-large-fleet");
+        let mut config = String::new();
+        let mut agents = Vec::new();
+        for p in 0..200 {
+            let project = root.join(format!("p{p:03}"));
+            std::fs::create_dir_all(project.join(".multiverse")).unwrap();
+            let mut log = String::new();
+            for t in 0..25 {
+                let task = format!("20000101-scout-{p:03}{t:03}");
+                let pane = format!("w{p}:p{t}");
+                let agent = format!("p{p:03}-scou-{t}");
+                log.push_str(&format!(
+                    "2000-01-01T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent={agent}\n\
+                     2000-01-01T00:00:01Z\tevent=started\ttask={task}\tpane={pane}\n"
+                ));
+                agents.push(format!(
+                    r#"{{"pane_id":"{pane}","name":"{agent}","agent_status":"working"}}"#
+                ));
+            }
+            std::fs::write(project.join(".multiverse/routing.log"), log).unwrap();
+            config.push_str(&format!(
+                "[projects.p{p:03}]\npath = {:?}\n",
+                project.to_str().unwrap()
+            ));
+        }
+        std::fs::write(
+            root.join("agents.json"),
+            format!(r#"{{"result":{{"agents":[{}]}}}}"#, agents.join(",")),
+        )
+        .unwrap();
+        let config = mv_config::load::load_config_str(&config, Path::new("config.toml")).unwrap();
+        let mut source = live_source(config, &root.join("state"));
+        source.read_only = true;
+        let fake = fake_board_herdr(
+            &root,
+            r#"cd "$(dirname "$0")" || exit 1
+case "$1 $2" in
+'agent list') cat agents.json ;;
+*) exit 1 ;;
+esac"#,
+        );
+        let started = std::time::Instant::now();
+        let (_, view) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+        let BoardView::Fleet(fleet) = view else {
+            panic!("expected the fleet view");
+        };
+        assert_eq!(fleet.projects.len(), 200);
+        let tasks: Vec<_> = fleet.projects.iter().flat_map(|p| &p.tasks).collect();
+        assert_eq!(tasks.len(), 5000);
+        assert!(
+            tasks
+                .iter()
+                .all(|task| task.live_status == Some(LiveAgentStatus::Running)),
+            "every task should match its own live pane"
+        );
+        let options = mv_board::render::RenderOptions {
+            width: 160,
+            height: None,
+            limit: 10,
+            color: false,
+            cards_per_row: mv_board::render::CardsPerRow::Auto,
+            statuses: mv_board::render::StatusFilter::all(),
+        };
+        let lines = mv_board::render::render_merged(&fleet, &options);
+        assert!(
+            lines.iter().any(|line| line.contains("+4990 more")),
+            "{}",
+            lines.join("\n")
+        );
+        assert!(lines.len() < 400, "{} lines", lines.len());
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "snapshot and render of 5000 tasks took {:?}",
+            started.elapsed()
         );
     }
 }

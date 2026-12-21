@@ -227,17 +227,24 @@ fn is_quit(event: &Event) -> bool {
 
 // Only this thread owns the terminal. The worker owns all source state and
 // sends completed frames; quitting never waits for a blocked source to return.
-fn watch_loop_with<B>(
-    terminal: &mut Terminal<B>,
+//
+// `draw_frame` is the loop's only terminal write ([`draw`] in [`run`]), passed
+// in so a test can record every frame drawn. `poll_every` is the cadence of
+// fresh renders between redraw decisions.
+//
+// A resize never repaints the previous frame: its lines were laid out for the
+// old size (the CLI's source probes the terminal width at the start of each
+// render). It asks the worker for a fresh render at once and forces that
+// frame to draw. A render already in flight when the resize lands may have
+// probed the old size, so its frame is dropped and another is requested.
+fn watch_loop_with(
+    mut draw_frame: impl FnMut(&[String]) -> io::Result<()>,
     mut source: impl BoardSource + Send + 'static,
     tick: Duration,
+    poll_every: Duration,
     mut read_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
     signal: impl Fn() -> Option<i32>,
-) -> io::Result<Option<i32>>
-where
-    B: Backend,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
+) -> io::Result<Option<i32>> {
     use std::sync::mpsc::{self, TryRecvError};
     use std::time::Instant;
 
@@ -259,8 +266,9 @@ where
         })?;
     request.send(()).map_err(io::Error::other)?;
     let mut pending = true;
+    // The in-flight render predates the latest resize: drop its frame.
+    let mut stale = false;
     let mut last_fingerprint = None;
-    let mut last_lines: Option<Vec<String>> = None;
     let mut next_refresh = Instant::now();
     let mut next_poll = Instant::now();
     loop {
@@ -272,8 +280,10 @@ where
                 WatchAction::Quit => return Ok(None),
                 WatchAction::Resize => {
                     last_fingerprint = None;
-                    if let Some(lines) = &last_lines {
-                        draw(terminal, lines)?;
+                    if pending {
+                        stale = true;
+                    } else {
+                        next_poll = Instant::now();
                     }
                 }
                 WatchAction::Ignore => {}
@@ -283,13 +293,16 @@ where
             Ok(Ok((lines, fingerprint))) => {
                 pending = false;
                 let current = Instant::now();
-                if redraw_due(last_fingerprint, fingerprint, current >= next_refresh) {
-                    draw(terminal, &lines)?;
-                    last_fingerprint = Some(fingerprint);
-                    next_refresh = current + tick;
+                if std::mem::take(&mut stale) {
+                    next_poll = current;
+                } else {
+                    if redraw_due(last_fingerprint, fingerprint, current >= next_refresh) {
+                        draw_frame(&lines)?;
+                        last_fingerprint = Some(fingerprint);
+                        next_refresh = current + tick;
+                    }
+                    next_poll = current + poll_every;
                 }
-                last_lines = Some(lines);
-                next_poll = current + Duration::from_secs(1).min(tick);
             }
             Ok(Err(panic)) => std::panic::resume_unwind(panic),
             Err(TryRecvError::Disconnected) => {
@@ -368,9 +381,10 @@ pub fn run(source: impl BoardSource + Send + 'static, tick: Duration) -> io::Res
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         watch_loop_with(
-            &mut terminal,
+            |lines| draw(&mut terminal, lines),
             source,
             tick,
+            Duration::from_secs(1).min(tick),
             |timeout| {
                 if event::poll(timeout)? {
                     Ok(Some(event::read()?))
@@ -436,13 +450,14 @@ mod tests {
             let watcher = std::thread::spawn(move || {
                 let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
                 let result = watch_loop_with(
-                    &mut terminal,
+                    |lines| draw(&mut terminal, lines),
                     Blocked {
                         entered,
                         release: wait,
                         finished,
                         first: true,
                     },
+                    Duration::from_millis(1),
                     Duration::from_millis(1),
                     |timeout| {
                         if started.try_recv().is_ok() {
@@ -574,6 +589,94 @@ for mode in ('early-error', 'error', 'panic'):
         );
     }
 
+    /// A resize asks for a fresh render at once (the regular poll here is
+    /// an hour away) and draws it even though its fingerprint is unchanged;
+    /// the previous frame is never repainted at the new size, and a render
+    /// that probed the old size before a second resize landed is dropped.
+    #[test]
+    fn resize_draws_a_fresh_render_at_the_new_size_never_the_old_layout() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Instant;
+
+        struct Probe {
+            width: Arc<AtomicUsize>,
+            polled: mpsc::Sender<usize>,
+            hold: mpsc::Receiver<()>,
+            polls: usize,
+        }
+        impl BoardSource for Probe {
+            fn poll(&mut self) -> (Vec<String>, Fingerprint) {
+                // Probe the size first, then do the slow read — the CLI
+                // source's own order.
+                let width = self.width.load(Ordering::SeqCst);
+                self.polls += 1;
+                let _ = self.polled.send(width);
+                if self.polls == 2 {
+                    let _ = self.hold.recv();
+                }
+                (vec![format!("w{width}")], 7)
+            }
+        }
+
+        let width = Arc::new(AtomicUsize::new(40));
+        let (polled_tx, polled) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let source = Probe {
+            width: Arc::clone(&width),
+            polled: polled_tx,
+            hold,
+            polls: 0,
+        };
+        let drawn = Rc::new(RefCell::new(Vec::<String>::new()));
+        let record = Rc::clone(&drawn);
+        let mut probed = Vec::new();
+        let mut step = 0;
+        // A hang guard, not a latency requirement.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let hour = Duration::from_secs(3600);
+        let result = watch_loop_with(
+            |lines| {
+                record.borrow_mut().push(lines.join("\n"));
+                Ok(())
+            },
+            source,
+            hour,
+            hour,
+            |timeout| {
+                if Instant::now() > deadline {
+                    return Ok(Some(Event::Key(KeyCode::Char('q').into())));
+                }
+                if let Ok(seen) = polled.recv_timeout(timeout) {
+                    probed.push(seen);
+                }
+                let frames = drawn.borrow().len();
+                Ok(match step {
+                    0 if frames == 1 => {
+                        step = 1;
+                        width.store(30, Ordering::SeqCst);
+                        Some(Event::Resize(30, 5))
+                    }
+                    1 if probed.len() == 2 => {
+                        // Render two probed 30 and is still running.
+                        step = 2;
+                        width.store(20, Ordering::SeqCst);
+                        release.send(()).unwrap();
+                        Some(Event::Resize(20, 5))
+                    }
+                    2 if frames == 2 => Some(Event::Key(KeyCode::Char('q').into())),
+                    _ => None,
+                })
+            },
+            || None,
+        );
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(probed, vec![40, 30, 20], "renders requested on resize");
+        assert_eq!(*drawn.borrow(), vec!["w40".to_string(), "w20".to_string()]);
+    }
+
     #[test]
     fn row10_watch_redraws_on_interval_even_with_an_unchanged_fingerprint() {
         assert!(!redraw_due(Some(1), 1, false));
@@ -695,7 +798,15 @@ for mode in ('early-error', 'error', 'panic'):
 
     #[test]
     fn draw_never_panics_at_a_1x1_or_very_wide_terminal() {
-        for (w, h) in [(1u16, 1u16), (2, 2), (400, 3)] {
+        for (w, h) in [
+            (0u16, 0u16),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (2, 2),
+            (400, 3),
+            (500, 1),
+        ] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
             let lines: Vec<String> = vec!["BLOCKED".into(), "(none)".into()];

@@ -4,6 +4,8 @@
 //! seat or has borrowed a Critic. Without either the row is exactly the
 //! four cards.
 
+use std::collections::HashMap;
+
 use crate::accounts::{AccountSnapshot, AccountState};
 use crate::layout::{
     box_bottom, box_text, box_top_with_title, card_row_dims, cell_width, ljust_visible, truncate,
@@ -168,13 +170,16 @@ fn owed_reply_card_lines(replies: &[OwedReply], width: usize) -> Vec<String> {
     // "<project>: N owed" line per project instead of one line per reply,
     // so a narrow card stays readable rather than showing mangled fragments.
     let lines: Vec<String> = if inner < 28 {
-        let mut counts: Vec<(String, u32)> = Vec::new();
+        // First-seen project order, counted through an index so a large
+        // inbox stays linear rather than rescanning `counts` per reply.
+        let mut counts: Vec<(&str, u32)> = Vec::new();
+        let mut index: HashMap<&str, usize> = HashMap::new();
         for reply in replies {
-            if let Some(entry) = counts.iter_mut().find(|(p, _)| p == &reply.project) {
-                entry.1 += 1;
-            } else {
-                counts.push((reply.project.clone(), 1));
-            }
+            let slot = *index.entry(reply.project.as_str()).or_insert_with(|| {
+                counts.push((reply.project.as_str(), 0));
+                counts.len() - 1
+            });
+            counts[slot].1 += 1;
         }
         counts
             .into_iter()
@@ -372,7 +377,7 @@ pub fn render_status_cards(
 }
 
 /// [`render_status_cards`] plus a trailing REVIEW card when `review` is
-/// non-empty.
+/// non-empty. Renders no lines at a `total_width` of 0.
 #[allow(clippy::too_many_arguments)]
 pub fn render_status_cards_with_review(
     seats: &SeatsSnapshot,
@@ -384,6 +389,11 @@ pub fn render_status_cards_with_review(
     review: &[ReviewEntry],
     total_width: usize,
 ) -> Vec<String> {
+    // Nothing fits in zero columns; the floors below would emit 1-cell
+    // card fragments.
+    if total_width == 0 {
+        return Vec::new();
+    }
     let show_grants = !matches!(grants, GrantsSnapshot::Known(entries) if entries.is_empty());
     let (cols, per_card) = card_row_dims(
         4 + usize::from(show_grants) + usize::from(!review.is_empty()),
@@ -508,6 +518,85 @@ mod tests {
                 assert!(cell_width(line) <= width.max(SECTION_CARD_MIN_WIDTH) * 4 + 4);
             }
         }
+    }
+
+    /// Width-zero policy: no lines at 0, and every line within the width
+    /// from 1 up to 500 columns with hostile text in every card.
+    #[test]
+    fn status_cards_render_nothing_at_zero_and_fit_at_extreme_widths() {
+        let hostile = "\u{9879}\u{76ee}\u{1F600}e\u{0301}\u{1b}]52;c;QUJDRA==\u{07}";
+        let replies = vec![OwedReply {
+            project: hostile.into(),
+            sender: hostile.into(),
+            seq: 1,
+            wait_text: hostile.into(),
+            warn: true,
+        }];
+        let mail = vec![MailEntry {
+            project: hostile.into(),
+            unread: 1,
+            last_look_age: Some(hostile.into()),
+        }];
+        let cycles = vec![LastCycleEntry {
+            project: hostile.into(),
+            mail_at: Some(hostile.into()),
+            reconcile_at: None,
+            backlog_at: None,
+            overdue: true,
+            parked: false,
+            dormant: false,
+        }];
+        let review = vec![ReviewEntry {
+            project: hostile.into(),
+            seat: Some(hostile.into()),
+            single_vendor_review: false,
+            borrowed_critics: vec![hostile.into()],
+        }];
+        let render = |width| {
+            render_status_cards_with_review(
+                &seats(),
+                &replies,
+                &mail,
+                &cycles,
+                &[],
+                &GrantsSnapshot::Unknown,
+                &review,
+                width,
+            )
+        };
+        assert_eq!(render(0), Vec::<String>::new());
+        for width in [1usize, 2, 500] {
+            let lines = render(width);
+            assert!(!lines.is_empty(), "width {width}");
+            for line in &lines {
+                assert!(cell_width(line) <= width, "width {width}: {line:?}");
+                assert!(!line.contains('\u{1b}'), "width {width}: {line:?}");
+            }
+        }
+    }
+
+    /// The narrow fold keeps first-seen project order and per-project
+    /// counts across a large inbox (5000 replies over 200 projects) — the
+    /// grouping is indexed, so this stays linear in the reply count.
+    #[test]
+    fn owed_replies_narrow_fold_keeps_first_seen_order_across_a_large_inbox() {
+        let replies: Vec<OwedReply> = (0..5000u64)
+            .map(|seq| OwedReply {
+                project: format!("p{:03}", (seq * 7) % 200),
+                sender: "s".into(),
+                seq,
+                wait_text: "1m".into(),
+                warn: false,
+            })
+            .collect();
+        // Inner width 27, one cell under the full-sentence floor.
+        let lines = owed_reply_card_lines(&replies, 31);
+        // Top border, 200 project lines, bottom border.
+        assert_eq!(lines.len(), 202);
+        assert!(lines[0].contains("OWED REPLIES (5000)"), "{}", lines[0]);
+        assert!(lines[1].contains("p000: 25 owed"), "{}", lines[1]);
+        assert!(lines[2].contains("p007: 25 owed"), "{}", lines[2]);
+        assert!(lines[200].contains("p193: 25 owed"), "{}", lines[200]);
     }
 
     #[test]
