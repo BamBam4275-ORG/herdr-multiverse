@@ -1,2 +1,0 @@
-- Refuse dispatch, queue, grant, reset, scratch, and task-correction decisions when their routing history cannot be read; report unreadable history in readiness and pane inspection output.
-- Keep unavailable configured project paths in fleet and seat-cap admission checks as refusals, while preserving the on-pin own-queue exemption for foreign project failures.

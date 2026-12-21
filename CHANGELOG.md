@@ -9,6 +9,40 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.69] - 2026-12-21
+
+### Changed
+
+- CI: a CI, Release, or conformance run whose only failures are jobs GitHub
+  cancelled after about 15 minutes without assigning a runner (seen on
+  `macos-latest`) now reruns its failed jobs automatically, up to two times,
+  through the new dispatch-only `rerun-runnerless.yml` workflow. Runs with a
+  real failure, a short manual or concurrency cancel, or a newer run on the
+  same branch are never rerun. Fork and Dependabot pull requests are skipped
+  (their token is read-only), and the rerun workflow runs only when
+  dispatched on `main`, at that commit. See
+  `docs/release/publishing-checklist.md`.
+
+### Fixed
+
+- Show unavailable project paths and unreadable capacity histories as a degraded board header with unknown worker and seat counts, without writing warnings over the watch screen.
+- CI: the `runnerless-rerun` hook in CI, Release, and conformance now fires
+  when a needed job fails or is cancelled. Its `if:` filter on
+  `needs.*.result` evaluated false on a `main` run whose `release-tests` job
+  GitHub cancelled without a runner, so no rerun was requested. The hook now
+  runs after every run (about 10 s on `ubuntu-latest`) and
+  `scripts/ci/rerun-runnerless.sh should-request` decides from
+  `NEEDS_JSON`, logging each needed job's result. See
+  `docs/release/publishing-checklist.md`.
+- Dispatch: own queues on their pinned seat can start and drain queued work
+  when another project's routing history is unreadable. Fleet queues,
+  off-pin seats, and shared seat caps still refuse unknown fleet history.
+- Dispatch and council: unreadable foreign history reports the dispatch
+  context without labeling the dispatching project as the broken source.
+- Refuse dispatch, queue, grant, reset, scratch, and task-correction decisions when their routing history cannot be read; report unreadable history in readiness and pane inspection output.
+- Keep unavailable configured project paths in fleet and seat-cap admission checks as refusals, while preserving the on-pin own-queue exemption for foreign project failures.
+- Dispatch and council refuse admission when project or fleet routing history cannot be read, including during seat waits. Lane reclaim, project rename, revise-brief loading, and result fallback also refuse unknown history. Health, Docker, and Nexus pane reports show a warning when skipping unreadable history.
+
 ## [0.1.68] - 2026-12-21
 
 ### Fixed
