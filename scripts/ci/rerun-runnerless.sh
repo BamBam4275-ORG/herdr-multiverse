@@ -7,6 +7,16 @@
 # run, or a run already on attempt MAX_ATTEMPT is never rerun.
 #
 # Usage:
+#   scripts/ci/rerun-runnerless.sh should-request
+#       The hook at the end of CI, Release, and conformance. Reads the
+#       hook's `needs` context from NEEDS_JSON (`${{ toJSON(needs) }}`,
+#       passed through env, never spliced into the script), prints each
+#       needed job's result, and exits 0 with "nothing to do" when every
+#       result is success or skipped. Otherwise it dispatches
+#       rerun-runnerless.yml on main for $GITHUB_RUN_ID in
+#       $GITHUB_REPOSITORY, which re-checks every job through the API before
+#       rerunning anything. Exits 2 on a missing or unreadable NEEDS_JSON or
+#       a bad run id. Needs gh and GH_TOKEN with actions: write.
 #   scripts/ci/rerun-runnerless.sh decide <run-attempt> < jobs.json
 #       Decide from a GET /repos/{repo}/actions/runs/{id}/jobs response.
 #       Prints "rerun: ..." and exits 0, or prints "skip: <reason>" and
@@ -133,8 +143,33 @@ rerun() {
     fi
 }
 
+# The hook's `if:` keeps only the safety guards. A `needs.*.result` filter
+# there evaluated false on a run whose release-tests job GitHub cancelled
+# without a runner (CI run 50883045580), so the decision is made here, where
+# it is logged and tested.
+should_request() {
+    [ -n "${NEEDS_JSON:-}" ] || die "rerun-runnerless: NEEDS_JSON must be set"
+    [ -n "${GITHUB_REPOSITORY:-}" ] || die "rerun-runnerless: GITHUB_REPOSITORY must be set"
+    is_count "${GITHUB_RUN_ID:-}" || die "rerun-runnerless: GITHUB_RUN_ID must be a positive integer: ${GITHUB_RUN_ID:-}"
+    results=$(printf '%s\n' "$NEEDS_JSON" | jq -r '
+        if type != "object" then error("needs is not an object") else . end
+        | to_entries[] | "\(.key): \(.value.result // "unknown")"
+    ') || die "rerun-runnerless: unreadable NEEDS_JSON"
+    [ -z "$results" ] || printf '%s\n' "$results"
+    red=$(printf '%s\n' "$NEEDS_JSON" | jq -r '
+        [.[] | .result // "unknown" | select(. != "success" and . != "skipped")] | length
+    ') || die "rerun-runnerless: unreadable NEEDS_JSON"
+    if [ "$red" -eq 0 ]; then
+        printf 'nothing to do: every needed job succeeded or was skipped\n'
+        return 0
+    fi
+    gh workflow run rerun-runnerless.yml --repo "$GITHUB_REPOSITORY" --ref main -f run_id="$GITHUB_RUN_ID"
+    printf 'requested rerun-runnerless.yml for run %s: %s needed job(s) not success or skipped\n' "$GITHUB_RUN_ID" "$red"
+}
+
 case ${1:-} in
+    should-request) shift; should_request ;;
     decide) shift; decide "$@" ;;
     rerun) shift; rerun "$@" ;;
-    *) die "usage: $0 decide <run-attempt> < jobs.json | $0 rerun <run-id>" ;;
+    *) die "usage: $0 should-request | $0 decide <run-attempt> < jobs.json | $0 rerun <run-id>" ;;
 esac

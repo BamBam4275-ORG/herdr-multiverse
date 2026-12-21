@@ -173,9 +173,21 @@ tags.
   15 minutes without a runner. This has been seen on `macos-latest`, and
   `timeout-minutes` does not apply because the job never started. CI,
   Release, and conformance each end with a `runnerless-rerun` job (`ubuntu-latest`,
-  `actions: write`) that `needs` every other job in its workflow. When any of
-  those failed or was cancelled, it runs `gh workflow run
-  rerun-runnerless.yml --ref main -f run_id=<run>`. It is skipped, not
+  `actions: write`, `contents: read`) that `needs` every other job in its
+  workflow. Its `if:` is `always()` plus the safety guards below and nothing
+  else, so it runs after every run of those workflows, costing about 10 s of
+  `ubuntu-latest` time each. It checks out the run's commit and runs
+  `scripts/ci/rerun-runnerless.sh should-request`, which reads the needed
+  jobs' results from `NEEDS_JSON` (`${{ toJSON(needs) }}`, passed through
+  env, never interpolated into the script) and prints each one. When every
+  result is `success` or `skipped` it logs "nothing to do"; otherwise it runs
+  `gh workflow run rerun-runnerless.yml --ref main -f run_id=<run>`. The
+  decision lives in the script because the earlier expression form
+  (`contains(needs.*.result, 'failure') || contains(needs.*.result,
+  'cancelled')` in `if:`) did not fire: on CI run 50883045580 (push to
+  `main` at `cafafff`), `release-tests` was cancelled after 15 minutes with
+  no runner and no steps, every other job succeeded, and the hook was
+  skipped with no `rerun-runnerless.yml` run created. It is skipped, not
   failed, for fork pull requests and for Dependabot (`github.actor` or the
   pull request's author is `dependabot[bot]`), because GitHub gives both a
   read-only token. Those runs get no automatic rerun; a human reruns a
@@ -196,9 +208,10 @@ tags.
   sooner (by a person or a concurrency group) is never rerun. After two
   automatic reruns a human decides. Keep each hook's `needs` list complete
   when adding a job; `python3 -B scripts/ci/test_rerun_runnerless.py`
-  (run by CI's `test` job) checks it, each hook's full `if:` guard, the
-  rerunner's main-only guard and pinned checkout, and the decision rules
-  offline with a fake `gh`. This uses `workflow_dispatch` rather than `workflow_run`, which
+  (run by CI's `test` job) checks it, each hook's full `if:` guard and its
+  env-only `NEEDS_JSON` step, the rerunner's main-only guard and pinned
+  checkout, and the `should-request` and rerun decision rules offline with
+  a fake `gh`. This uses `workflow_dispatch` rather than `workflow_run`, which
   the hygiene check below forbids.
 - **Dependabot** — see section 1. `scripts/ci/test_workflows.py` (wired
   into `scripts/test_plugin.py`) fails if a workflow names a self-hosted

@@ -258,22 +258,31 @@ jobs:
           rm -rf -- dist
 
   # GitHub cancels a hosted job left about 15 minutes without a runner
-  # (seen on macos-latest). When any job above failed or was cancelled, ask
+  # (seen on macos-latest). This hook runs after every run (about 10 s);
+  # rerun-runnerless.sh should-request reads the needed jobs' results from
+  # NEEDS_JSON and, when any failed or was cancelled, asks
   # rerun-runnerless.yml on main to rerun this run's failed jobs if, and only
-  # if, none of them ever got a runner. Keep `needs` listing every job.
+  # if, none of them ever got a runner. A `needs.*.result` filter in `if:`
+  # did not fire in production, so keep that decision in the script. Keep
+  # `needs` listing every job.
   runnerless-rerun:
     name: request runnerless rerun
     needs: [verify-version, build-linux, build-darwin, provenance, release]
     timeout-minutes: 5
-    if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      contents: read
     steps:
-      - name: Dispatch rerun-runnerless.yml for this run
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dispatch rerun-runnerless.yml if a needed job failed or was cancelled
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run rerun-runnerless.yml --repo "$GITHUB_REPOSITORY" --ref main -f run_id="$GITHUB_RUN_ID"
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: scripts/ci/rerun-runnerless.sh should-request
       - name: Clean workspace temp artifacts
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256

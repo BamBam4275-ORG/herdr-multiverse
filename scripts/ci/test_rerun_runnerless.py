@@ -4,7 +4,8 @@
 Feeds scripts/ci/rerun-runnerless.sh sample GitHub jobs JSON and checks the
 rerun/skip decision, then drives `rerun` mode against a fake `gh` on PATH
 that serves canned API responses and records every call. No network access
-and no real gh is used. Also checks that each hooked workflow's
+and no real gh is used. Also drives `should-request` (the hook) from
+NEEDS_JSON against a fake gh, and checks that each hooked workflow's
 `runnerless-rerun` job needs every other job in that workflow.
 
 Requires jq, as the script does. Run with:
@@ -30,26 +31,39 @@ WORKFLOWS = REPO / ".github/workflows"
 HOOKED = ("ci.yml", "release.yml", "conformance.yml")
 SLUG = "owner/repo"
 
-# The complete `if:` of each runnerless-rerun hook. Fork and Dependabot pull
-# requests get a read-only GITHUB_TOKEN, so the PR-triggered hooks must skip
-# them rather than fail their dispatch; Release has no pull_request trigger.
-_UPSTREAM_RED = "(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))"
+# The complete `if:` of each runnerless-rerun hook: always() plus the safety
+# guards only. Fork and Dependabot pull requests get a read-only
+# GITHUB_TOKEN, so the PR-triggered hooks must skip them rather than fail
+# their dispatch; Release has no pull_request trigger. Whether any needed job
+# failed is decided by `should-request` from NEEDS_JSON, not here: a
+# `needs.*.result` filter in this expression evaluated false on CI run
+# 50883045580, whose release-tests job was cancelled without a runner.
 _PR_HOOK_IF = (
     "always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'"
     " && github.actor != 'dependabot[bot]'"
     " && (github.event_name != 'pull_request'"
     " || (github.event.pull_request.head.repo.full_name == github.repository"
     " && github.event.pull_request.user.login != 'dependabot[bot]'))"
-    f" && {_UPSTREAM_RED}"
 )
 HOOK_IF = {
     "ci.yml": _PR_HOOK_IF,
     "conformance.yml": _PR_HOOK_IF,
-    "release.yml": (
-        "always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'"
-        f" && {_UPSTREAM_RED}"
-    ),
+    "release.yml": "always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'",
 }
+# The hook's dispatch step, verbatim: needs reaches the script only as
+# NEEDS_JSON in env, never spliced into the run: line.
+HOOK_STEP = """      - name: Dispatch rerun-runnerless.yml if a needed job failed or was cancelled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: scripts/ci/rerun-runnerless.sh should-request
+"""
+# Comments are stripped before comparing, so the version note is absent.
+HOOK_CHECKOUT = """      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+"""
+DISPATCH = "workflow run rerun-runnerless.yml --repo {slug} --ref main -f run_id={run_id}"
 # rerun-runnerless.yml holds actions: write, so it must run only on main.
 RERUNNER_IF = (
     "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
@@ -76,6 +90,12 @@ else
     echo "fake gh: no response for $method $1" >&2
     exit 1
 fi
+"""
+
+
+FAKE_GH_DISPATCH = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_DIR/calls.log"
+[ "$1" = workflow ] || { echo "fake gh: unexpected $*" >&2; exit 9; }
 """
 
 
@@ -299,6 +319,109 @@ class RerunModeTests(unittest.TestCase):
         self.assertEqual(self.posted(), [])
 
 
+def needs(**results):
+    """A `${{ toJSON(needs) }}` value, as GitHub renders it (indented)."""
+    return json.dumps({k.replace("_", "-"): {"result": r, "outputs": {}} for k, r in results.items()},
+                      indent=2)
+
+
+class ShouldRequestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="rerun-runnerless-hook-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        gh = bindir / "gh"
+        gh.write_text(FAKE_GH_DISPATCH)
+        gh.chmod(0o755)
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        self.env = dict(
+            os.environ,
+            PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            FAKE_GH_DIR=str(self.fake),
+            GITHUB_REPOSITORY=SLUG,
+            GITHUB_RUN_ID=str(RUN_ID),
+        )
+        self.env.pop("NEEDS_JSON", None)
+
+    def hook(self, needs_json=None, **env):
+        run_env = dict(self.env, **env)
+        if needs_json is not None:
+            run_env["NEEDS_JSON"] = needs_json
+        return subprocess.run(["sh", str(SCRIPT), "should-request"], env=run_env,
+                              capture_output=True, text=True, check=False)
+
+    def calls(self):
+        log = self.fake / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def assert_nothing_to_do(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("nothing to do", proc.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def assert_dispatched(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("nothing to do", proc.stdout)
+        self.assertEqual(self.calls(), [DISPATCH.format(slug=SLUG, run_id=RUN_ID)])
+        self.assertIn(f"requested rerun-runnerless.yml for run {RUN_ID}", proc.stdout)
+
+    def test_all_success_does_nothing(self):
+        proc = self.hook(needs(fmt="success", test="success", release_tests="success"))
+        self.assert_nothing_to_do(proc)
+        self.assertEqual(proc.stdout.splitlines()[:3],
+                         ["fmt: success", "test: success", "release-tests: success"])
+
+    def test_one_cancelled_dispatches(self):
+        # The shape of CI run 50883045580: release-tests cancelled without
+        # a runner, every other job green.
+        proc = self.hook(needs(fmt="success", darwin="success", release_tests="cancelled"))
+        self.assert_dispatched(proc)
+        self.assertIn("release-tests: cancelled", proc.stdout.splitlines())
+        self.assertIn("1 needed job(s)", proc.stdout)
+
+    def test_one_failure_dispatches(self):
+        proc = self.hook(needs(fmt="success", clippy="failure"))
+        self.assert_dispatched(proc)
+        self.assertIn("clippy: failure", proc.stdout.splitlines())
+
+    def test_mixed_skipped(self):
+        with self.subTest("success and skipped"):
+            self.assert_nothing_to_do(self.hook(needs(fmt="success", darwin="skipped", deny="skipped")))
+        with self.subTest("skipped and cancelled"):
+            proc = self.hook(needs(fmt="skipped", darwin="cancelled", deny="success"))
+            self.assert_dispatched(proc)
+            self.assertIn("darwin: cancelled", proc.stdout.splitlines())
+
+    def test_missing_result_dispatches(self):
+        # Anything not plainly green is the rerunner's call, not the hook's.
+        proc = self.hook(json.dumps({"fmt": {"result": "success"}, "odd": {}}))
+        self.assert_dispatched(proc)
+        self.assertIn("odd: unknown", proc.stdout.splitlines())
+
+    def test_bad_input_exits_2_without_dispatch(self):
+        for label, needs_json, env in (
+            ("unset", None, {}),
+            ("empty", "", {}),
+            ("not json", "not json", {}),
+            ("array", "[]", {}),
+            ("bad run id", needs(fmt="failure"), {"GITHUB_RUN_ID": "1;rm -rf /"}),
+            ("no repo", needs(fmt="failure"), {"GITHUB_REPOSITORY": ""}),
+        ):
+            with self.subTest(label):
+                proc = self.hook(needs_json, **env)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertNotIn("nothing to do", proc.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_dispatch_failure_fails_the_hook(self):
+        (self.tmp / "bin/gh").write_text("#!/bin/sh\nexit 1\n")
+        proc = self.hook(needs(fmt="cancelled"))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("requested", proc.stdout)
+
+
 class WorkflowHookTests(unittest.TestCase):
     def test_hook_needs_every_other_job(self):
         for name in HOOKED:
@@ -310,9 +433,32 @@ class WorkflowHookTests(unittest.TestCase):
                 needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", body)
                 self.assertIsNotNone(needs, body)
                 self.assertCountEqual([n.strip() for n in needs.group(1).split(",")], jobs)
-                self.assertIn("gh workflow run rerun-runnerless.yml", body)
-                self.assertIn("--ref main", body)
                 self.assertRegex(body, r"(?m)^      actions: write$")
+                # The job-level permissions replace the workflow's, so the
+                # checkout needs contents: read restated.
+                self.assertRegex(body, r"(?m)^      contents: read$")
+
+    def test_hook_passes_needs_through_env_only(self):
+        for name in HOOKED:
+            with self.subTest(workflow=name):
+                text = strip_yaml_comments((WORKFLOWS / name).read_text())
+                body = dict((j, b) for j, _, b in collect_jobs(text))["runnerless-rerun"]
+                self.assertIn(HOOK_CHECKOUT + HOOK_STEP, body)
+                # needs reaches the hook nowhere else: not in if:, not in a
+                # run: line, not in another env var.
+                self.assertEqual(body.count("needs"), 2, body)
+                self.assertEqual(body.count("toJSON("), 1, body)
+                for line in body.splitlines():
+                    if line.strip().startswith("run:"):
+                        self.assertNotIn("${{", line, f"{name}: {line.strip()}")
+
+    def test_should_request_dispatches_on_main(self):
+        script = SCRIPT.read_text()
+        self.assertIn(
+            'gh workflow run rerun-runnerless.yml --repo "$GITHUB_REPOSITORY"'
+            ' --ref main -f run_id="$GITHUB_RUN_ID"\n',
+            script,
+        )
 
     def test_hook_if_guard_is_exact(self):
         for name in HOOKED:
@@ -321,6 +467,7 @@ class WorkflowHookTests(unittest.TestCase):
                 body = dict((j, b) for j, _, b in collect_jobs(text))["runnerless-rerun"]
                 guards = re.findall(r"(?m)^    if: (.*)$", body)
                 self.assertEqual(guards, [HOOK_IF[name]])
+                self.assertNotIn("needs.", guards[0])
 
     def test_hooks_on_pull_requests_skip_dependabot(self):
         for name in ("ci.yml", "conformance.yml"):
