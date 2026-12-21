@@ -46,248 +46,11 @@ use mv_config::load::{Config, Project};
 use mv_config::roles::Role;
 use sha2::{Digest, Sha256};
 
+use super::board_data::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use super::doctor::{project_path, resolve_config_path, state_dir_from_config};
 use super::{herdr_command, run_herdr};
 use crate::exit::Failure;
 use mv_state::tasks::{AgentPanes, ReconcileRequest};
-
-// --- a minimal, read-only JSON reader (object/array/string/number/bool/null) ---
-// Just enough to walk `{"result": {"agents": [...]}}`; not a general-purpose
-// parser (no streaming, no error recovery beyond "this wasn't JSON").
-
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::String(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[Json]> {
-        match self {
-            Json::Array(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    fn as_object(&self) -> Option<&[(String, Json)]> {
-        match self {
-            Json::Object(entries) => Some(entries),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            bytes: text.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.bytes.get(self.pos), Some(b) if b.is_ascii_whitespace()) {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect(&mut self, b: u8) -> Option<()> {
-        if self.peek() == Some(b) {
-            self.pos += 1;
-            Some(())
-        } else {
-            None
-        }
-    }
-
-    fn parse(text: &'a str) -> Option<Json> {
-        let mut parser = Self::new(text);
-        let value = parser.parse_value()?;
-        parser.skip_ws();
-        if parser.pos == parser.bytes.len() {
-            Some(value)
-        } else {
-            None
-        }
-    }
-
-    fn parse_value(&mut self) -> Option<Json> {
-        self.skip_ws();
-        match self.peek()? {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
-            b'"' => self.parse_string().map(Json::String),
-            b't' => self.parse_literal("true", Json::Bool(true)),
-            b'f' => self.parse_literal("false", Json::Bool(false)),
-            b'n' => self.parse_literal("null", Json::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => None,
-        }
-    }
-
-    fn parse_literal(&mut self, literal: &str, value: Json) -> Option<Json> {
-        let end = self.pos + literal.len();
-        if self.bytes.get(self.pos..end) == Some(literal.as_bytes()) {
-            self.pos = end;
-            Some(value)
-        } else {
-            None
-        }
-    }
-
-    fn parse_number(&mut self) -> Option<Json> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while matches!(
-            self.peek(),
-            Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-        ) {
-            self.pos += 1;
-        }
-        std::str::from_utf8(&self.bytes[start..self.pos])
-            .ok()?
-            .parse::<f64>()
-            .ok()
-            .map(Json::Number)
-    }
-
-    fn parse_string(&mut self) -> Option<String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        loop {
-            let b = *self.bytes.get(self.pos)?;
-            self.pos += 1;
-            match b {
-                b'"' => return Some(out),
-                b'\\' => {
-                    let escape = *self.bytes.get(self.pos)?;
-                    self.pos += 1;
-                    match escape {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
-                                .ok()?;
-                            let code = u32::from_str_radix(hex, 16).ok()?;
-                            self.pos += 4;
-                            out.push(char::from_u32(code)?);
-                        }
-                        _ => return None,
-                    }
-                }
-                _ => {
-                    // Re-decode this byte (and any continuation bytes) as UTF-8
-                    // rather than assuming ASCII.
-                    let rest = &self.bytes[self.pos - 1..];
-                    let ch_len = utf8_len(b);
-                    let slice = rest.get(..ch_len)?;
-                    out.push_str(std::str::from_utf8(slice).ok()?);
-                    self.pos += ch_len - 1;
-                }
-            }
-        }
-    }
-
-    fn parse_array(&mut self) -> Option<Json> {
-        self.expect(b'[')?;
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Some(Json::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek()? {
-                b',' => {
-                    self.pos += 1;
-                }
-                b']' => {
-                    self.pos += 1;
-                    return Some(Json::Array(items));
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Option<Json> {
-        self.expect(b'{')?;
-        let mut entries = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(Json::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            self.expect(b':')?;
-            let value = self.parse_value()?;
-            entries.push((key, value));
-            self.skip_ws();
-            match self.peek()? {
-                b',' => {
-                    self.pos += 1;
-                }
-                b'}' => {
-                    self.pos += 1;
-                    return Some(Json::Object(entries));
-                }
-                _ => return None,
-            }
-        }
-    }
-}
-
-fn utf8_len(first_byte: u8) -> usize {
-    if first_byte & 0x80 == 0 {
-        1
-    } else if first_byte & 0xE0 == 0xC0 {
-        2
-    } else if first_byte & 0xF0 == 0xE0 {
-        3
-    } else {
-        4
-    }
-}
 
 // --- Herdr access -----------------------------------------------------
 
@@ -321,47 +84,26 @@ fn herdr_binary() -> String {
 /// One `herdr agent list` call, through the shared runner
 /// ([`super::run_herdr`]) so a transient spawn failure is retried rather
 /// than read as an unreachable Herdr. `None` means "could not get a
-/// trustworthy reply" (spawn failure, nonzero exit, non-JSON stdout, or
-/// JSON lacking a `result` object) — every caller renders that as `?`,
-/// never as zero.
+/// trustworthy reply" (spawn failure, nonzero exit, or a reply
+/// [`parse_herdr_listing`] rejects: non-JSON, no `result.agents` array, a
+/// record without a string `pane_id`, or a nameless record — the one kind
+/// whose occupancy is joined through its directory — without a string
+/// `cwd`) — every caller renders that as `?`, never as zero.
 fn fetch_live_agents(binary: &str) -> Option<Vec<LiveAgent>> {
     let output = run_herdr(mv_engine::mv_herdr::argv::agent_list(), binary).ok()?;
     if output.returncode != 0 {
         return None;
     }
-    let value = JsonParser::parse(output.stdout.trim())?;
-    let result = value.get("result")?.as_object()?;
-    let agents = result
-        .iter()
-        .find(|(k, _)| k == "agents")
-        .map(|(_, v)| v)
-        .and_then(Json::as_array)
-        .unwrap_or(&[]);
+    let records =
+        parse_herdr_listing(&output.stdout, HerdrListing::Agents, NeedsCwd::WhenUnnamed).ok()?;
     Some(
-        agents
-            .iter()
-            .map(|agent| LiveAgent {
-                name: agent
-                    .get("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                status: agent
-                    .get("agent_status")
-                    .and_then(Json::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned(),
-                pane: agent
-                    .get("pane_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                cwd: agent
-                    .get("foreground_cwd")
-                    .or_else(|| agent.get("cwd"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+        records
+            .into_iter()
+            .map(|record| LiveAgent {
+                name: record.name.unwrap_or_default(),
+                status: record.agent_status.unwrap_or_else(|| "unknown".to_owned()),
+                pane: record.pane_id,
+                cwd: record.foreground_cwd.or(record.cwd).unwrap_or_default(),
             })
             .collect(),
     )
@@ -2011,23 +1753,6 @@ mod tests {
     }
 
     #[test]
-    fn json_parser_reads_the_fixture_shape() {
-        let text = r#"{"result": {"agents": [{"agent": "codex", "agent_status": "working", "cwd": "/tmp/lane", "name": "sandbox-scou-sb", "pane_id": "w1:p1"}]}}"#;
-        let value = JsonParser::parse(text).unwrap();
-        let agents = value.get("result").unwrap().get("agents").unwrap();
-        assert_eq!(agents.as_array().unwrap().len(), 1);
-        assert_eq!(
-            agents.as_array().unwrap()[0].get("name").unwrap().as_str(),
-            Some("sandbox-scou-sb")
-        );
-    }
-
-    #[test]
-    fn json_parser_rejects_non_json() {
-        assert!(JsonParser::parse("not json at all").is_none());
-    }
-
-    #[test]
     fn regression_long_project_keeps_a_column_gap_and_the_header_field_count() {
         let rows = [WorkerRow {
             project: "LongExampleProjectNameXYZ".into(),
@@ -3495,7 +3220,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         let dir = tempfile::tempdir().unwrap();
         let fake = busy_fake_herdr(
             dir.path(),
-            r#"printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"sandbox-scou-sb","agent_status":"working"}]}}'"#,
+            r#"printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"sandbox-scou-sb","agent_status":"working","cwd":"/tmp/lane"}]}}'"#,
         );
 
         let agents = fetch_live_agents(fake.to_str().unwrap());
@@ -3505,6 +3230,75 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         assert_eq!(agents[0].name, "sandbox-scou-sb");
         assert_eq!(agents[0].status, "working");
         assert_eq!(agents[0].pane, "w1:p1");
+    }
+
+    /// Card `20261221-b-31fddd`: a parseable but malformed `agent list` is
+    /// unreadable (`?` counts), never zero live workers. A nameless record
+    /// needs a `cwd`, since lost-lease occupancy is joined through it.
+    /// Revert check: let `parse_herdr_listing` default a missing `agents`
+    /// to `[]`, skip the `pane_id` check, or pass `NeedsCwd::Never` here,
+    /// and the matching shape below reads as `Some`.
+    #[test]
+    fn a_malformed_agent_list_is_unreadable_not_zero_workers() {
+        for (shape, reply) in [
+            ("no agents key", r#"{"result":{}}"#),
+            ("agents not an array", r#"{"result":{"agents":{}}}"#),
+            ("record not an object", r#"{"result":{"agents":[null]}}"#),
+            (
+                "record without pane_id",
+                r#"{"result":{"agents":[{"name":"sandbox-scou-sb","agent_status":"working","cwd":"/tmp/lane"}]}}"#,
+            ),
+            (
+                "numeric pane_id",
+                r#"{"result":{"agents":[{"pane_id":1,"name":"sandbox-scou-sb","cwd":"/tmp/lane"}]}}"#,
+            ),
+            (
+                "record without cwd",
+                r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"","agent_status":"working"}]}}"#,
+            ),
+            (
+                "numeric cwd",
+                r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"","agent_status":"working","cwd":3}]}}"#,
+            ),
+        ] {
+            let (_dir, fake) = super::super::board_data::fake_herdr_in_target(&format!(
+                "printf '%s\\n' '{reply}'"
+            ));
+            assert_eq!(fetch_live_agents(fake.to_str().unwrap()), None, "{shape}");
+        }
+    }
+
+    /// Only an explicit empty array is zero live workers; a well-formed
+    /// record keeps its `foreground_cwd` in preference to `cwd`, and a
+    /// named record needs no `cwd` (`tests/single_seat_projects.rs` relies
+    /// on that).
+    #[test]
+    fn an_explicit_empty_agent_list_is_zero_workers() {
+        let (_dir, empty) = super::super::board_data::fake_herdr_in_target(
+            r#"printf '%s\n' '{"result":{"agents":[]}}'"#,
+        );
+        assert_eq!(fetch_live_agents(empty.to_str().unwrap()), Some(Vec::new()));
+
+        let (_dir, one) = super::super::board_data::fake_herdr_in_target(
+            r#"printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","cwd":"/a","foreground_cwd":"/a/b"}]}}'"#,
+        );
+        assert_eq!(
+            fetch_live_agents(one.to_str().unwrap()),
+            Some(vec![LiveAgent {
+                name: String::new(),
+                status: "unknown".into(),
+                pane: "w1:p1".into(),
+                cwd: "/a/b".into(),
+            }])
+        );
+
+        let (_dir, named) = super::super::board_data::fake_herdr_in_target(
+            r#"printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"sandbox-scou-sb","agent_status":"working"}]}}'"#,
+        );
+        assert_eq!(
+            fetch_live_agents(named.to_str().unwrap()).map(|agents| agents.len()),
+            Some(1)
+        );
     }
 
     /// Same card, for the stall watch's `pane read`: a busy binary must
