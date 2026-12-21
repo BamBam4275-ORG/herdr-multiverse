@@ -9,6 +9,43 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.64] - 2026-12-21
+
+### Changed
+
+- CLI: `backlog add` and `backlog ask` now reject retired role names on
+  write, printing an error such as `role: retired role "fixer"; use "builder" instead`
+  to stderr and exiting with code 1. The error names the replacement role;
+  reading old records is unchanged and still accepts retired role names.
+
+### Fixed
+
+- CLI: `board`, `status`, `workers` and queue-drain placement now reject a
+  malformed Herdr `agent list`/`pane list` reply instead of reading it as an
+  empty roster. A missing or non-array `agents`/`panes`, a record without a
+  string `pane_id`, or (where the caller reads it) a record without a string
+  `cwd` makes the board show "herdr unavailable" and skip reconciliation,
+  `workers` show unknown counts, and a queued ticket stay queued as
+  `placement-unknown` with the defect named on stderr, rather than opening a
+  new workspace. Only an explicit empty array counts as no agents.
+- CLI: `config migrate --backup` preflights changed config and roster files
+  and backup paths, checks live identities and bytes under per-file locks,
+  preserves modes, and attempts rollback after reported write errors,
+  including errors after publication. Uncertain or failed restores retain
+  recovery backups. Interruption between files can leave a partial migration;
+  recovery from per-file backups is documented in `docs/configuration.md`.
+- Config writers: `add`, `new`, `config migrate`, `onboard`'s merge, and
+  `projects rename` share CRLF preservation and refuse mixed CRLF/LF input
+  with exit code 3. Missing migration `--backup` keeps exit code 1 precedence.
+  Migration preserves config and roster symlinks, including targets outside
+  their named directory, requires regular targets owned by the current Unix
+  user, and refuses duplicate canonical targets in a run.
+- State: the fleet sweep lock no longer follows a symlink at
+  `<state_dir>/sweep.lock`. It now opens through `mv_core::lock`'s opener,
+  which refuses a symlink with `O_NOFOLLOW` (`ELOOP`) and fchmods the
+  descriptor to 0600, so acquiring the lock can no longer truncate and
+  overwrite the file a symlink points to.
+
 ## [0.1.63] - 2026-12-21
 
 ### Changed
