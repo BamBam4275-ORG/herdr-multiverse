@@ -499,6 +499,41 @@ impl std::fmt::Display for AgentListError {
     }
 }
 
+/// A listing failure with the last attempt's diagnostic, for user-facing
+/// surfaces that need more than the copyable [`AgentListError`] kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentListFailure {
+    /// Stable classification shared with admission and count callers.
+    pub kind: AgentListError,
+    /// Herdr's message when it completed non-zero with diagnostic output.
+    pub detail: Option<String>,
+}
+
+impl From<AgentListError> for AgentListFailure {
+    fn from(kind: AgentListError) -> Self {
+        Self { kind, detail: None }
+    }
+}
+
+impl std::fmt::Display for AgentListFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)?;
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+/// [`list_agents`] with the last non-zero attempt's diagnostic retained.
+/// Retry timing and roster validation are identical to [`list_agents`].
+pub fn list_agents_detailed() -> Result<CommandResult, AgentListFailure> {
+    list_agents_detailed_with(
+        Duration::from_secs_f64(LISTING_TIMEOUT_SECONDS),
+        LISTING_RETRY_BACKOFF,
+    )
+}
+
 /// Backoff between the first failed `agent list` and the single retry.
 const LISTING_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
@@ -524,6 +559,7 @@ pub fn list_agents() -> Result<CommandResult, AgentListError> {
 /// roster that omits a pane another drain just created.
 pub fn list_agents_fresh() -> Result<CommandResult, AgentListError> {
     list_agents_once(Duration::from_secs_f64(LISTING_TIMEOUT_SECONDS))
+        .map_err(|failure| failure.kind)
 }
 
 /// [`list_agents`] with an explicit timeout and retry backoff so tests can
@@ -532,6 +568,13 @@ pub fn list_agents_with(
     timeout: Duration,
     backoff: Duration,
 ) -> Result<CommandResult, AgentListError> {
+    list_agents_detailed_with(timeout, backoff).map_err(|failure| failure.kind)
+}
+
+fn list_agents_detailed_with(
+    timeout: Duration,
+    backoff: Duration,
+) -> Result<CommandResult, AgentListFailure> {
     match list_agents_once(timeout) {
         Ok(result) => Ok(result),
         Err(_) => {
@@ -541,20 +584,25 @@ pub fn list_agents_with(
     }
 }
 
-fn list_agents_once(timeout: Duration) -> Result<CommandResult, AgentListError> {
+fn list_agents_once(timeout: Duration) -> Result<CommandResult, AgentListFailure> {
     match run(&agent_list(), Some(timeout)) {
         Err(HerdrError::Timeout { timeout_secs, .. }) => {
-            Err(AgentListError::Timeout { timeout_secs })
+            Err(AgentListError::Timeout { timeout_secs }.into())
         }
         Err(
             HerdrError::MissingBinary { .. }
             | HerdrError::SpawnFailed { .. }
             | HerdrError::RealHerdrForbidden { .. },
-        ) => Err(AgentListError::Spawn),
+        ) => Err(AgentListError::Spawn.into()),
         Err(HerdrError::MalformedEnvelope { .. } | HerdrError::OutputTooLarge { .. }) => {
-            Err(AgentListError::Protocol)
+            Err(AgentListError::Protocol.into())
         }
-        Ok(result) => classify_agent_list_result(result),
+        Ok(result) => {
+            let detail = (result.returncode != EXIT_OK
+                && (!result.stderr.trim().is_empty() || !result.stdout.trim().is_empty()))
+            .then(|| result.message());
+            classify_agent_list_result(result).map_err(|kind| AgentListFailure { kind, detail })
+        }
     }
 }
 
@@ -611,6 +659,16 @@ mod tests {
         (nanos << 32) | u128::from(count)
     }
 
+    fn fake_herdr_dir() -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/fake-herdr/mv-herdr");
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
     fn make_executable(path: &std::path::Path) {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
@@ -618,11 +676,10 @@ mod tests {
     }
 
     /// Write a throwaway `#!/bin/sh` script with a literal, trusted body
-    /// and return its path. Left on disk for the OS to reap with the
-    /// rest of the temp directory; these are single-digit-KB text files
-    /// in a handful of tests.
+    /// and return its path inside this worktree's ignored target directory.
+    /// `write` closes the writable descriptor before a test can spawn it.
     fn fake_herdr_script(body: &str) -> std::path::PathBuf {
-        let mut path = std::env::temp_dir();
+        let mut path = fake_herdr_dir();
         path.push(format!(
             "mv-herdr-test-{}-{}",
             std::process::id(),
@@ -640,14 +697,14 @@ mod tests {
     /// `cat` reproduces the file exactly, with no escaping to get wrong.
     fn fake_herdr_printing(content: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let suffix = unique_suffix();
-        let mut data_path = std::env::temp_dir();
+        let mut data_path = fake_herdr_dir();
         data_path.push(format!(
             "mv-herdr-test-data-{}-{suffix}",
             std::process::id()
         ));
         std::fs::write(&data_path, content).unwrap();
 
-        let mut script_path = std::env::temp_dir();
+        let mut script_path = fake_herdr_dir();
         script_path.push(format!(
             "mv-herdr-test-script-{}-{suffix}",
             std::process::id()
@@ -709,6 +766,90 @@ mod tests {
         let result = run(&echo("not json"), None).unwrap();
         assert!(result.ok());
         assert_eq!(result.payload, None);
+    }
+
+    #[test]
+    fn truncated_json_is_a_protocol_failure_for_run_and_listing() {
+        let script = fake_herdr_script(r#"printf '%s' '{"result":{"agents":['"#);
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let result = run(&agent_list(), None).unwrap();
+        assert!(!result.ok());
+        assert_eq!(result.stdout, r#"{"result":{"agents":["#);
+        assert!(result.payload.is_none());
+        assert!(result.protocol_error.is_some());
+        assert_eq!(
+            list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err(),
+            AgentListError::Protocol
+        );
+        std::fs::remove_file(script).unwrap();
+    }
+
+    #[test]
+    fn harmless_stderr_noise_does_not_fail_a_valid_listing() {
+        let script = fake_herdr_script(
+            r#"printf '%s' '{"result":{"agents":[]}}'
+printf 'warning: optional feature unavailable\n' >&2"#,
+        );
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
+        assert!(result.ok());
+        assert_eq!(result.returncode, EXIT_OK);
+        assert_eq!(result.stderr, "warning: optional feature unavailable\n");
+        assert_eq!(
+            result.payload.unwrap()["result"]["agents"],
+            serde_json::json!([])
+        );
+        std::fs::remove_file(script).unwrap();
+    }
+
+    #[test]
+    fn nonzero_exit_preserves_plain_socket_stderr_and_status() {
+        let script = fake_herdr_script("printf '  herdr: socket unavailable  \n' >&2; exit 2");
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+
+        let result = run(&agent_list(), None).unwrap();
+        assert!(!result.ok());
+        assert_eq!(result.returncode, 2);
+        assert_eq!(result.stderr, "  herdr: socket unavailable  \n");
+        assert_eq!(result.message(), "herdr: socket unavailable");
+        assert!(result.protocol_error.is_none());
+        std::fs::remove_file(script).unwrap();
+    }
+
+    #[test]
+    fn detailed_listing_keeps_the_last_socket_diagnostic() {
+        let dir = fake_herdr_dir().join(format!("diagnostic-{}", unique_suffix()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = fake_herdr_counting(
+            &dir,
+            "printf 'first failure\\n' >&2; exit 1",
+            "printf 'herdr: socket unavailable\\n' >&2; exit 2",
+        );
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        let failure =
+            list_agents_detailed_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
+        assert_eq!(failure.kind, AgentListError::NonZeroExit);
+        assert_eq!(failure.detail.as_deref(), Some("herdr: socket unavailable"));
+        assert_eq!(
+            failure.to_string(),
+            "non-zero exit: herdr: socket unavailable"
+        );
+        assert_eq!(counted_calls(&dir), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn listing_output_cap_is_a_protocol_error() {
+        let (script, data) = fake_herdr_printing(&"x".repeat(MAX_OUTPUT_BYTES + 1));
+        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+        assert_eq!(
+            list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err(),
+            AgentListError::Protocol
+        );
+        std::fs::remove_file(script).unwrap();
+        std::fs::remove_file(data).unwrap();
     }
 
     #[test]
@@ -1137,7 +1278,7 @@ mod tests {
 
     #[test]
     fn run_errors_when_the_binary_is_not_executable() {
-        let mut path = std::env::temp_dir();
+        let mut path = fake_herdr_dir();
         path.push(format!(
             "mv-herdr-test-not-executable-{}",
             std::process::id()
@@ -1230,7 +1371,7 @@ mod tests {
         let mut pids = None;
         for _ in 0..TIMEOUT_KILL_ATTEMPTS {
             let suffix = unique_suffix();
-            let mut pidfile = std::env::temp_dir();
+            let mut pidfile = fake_herdr_dir();
             pidfile.push(format!("mv-herdr-pgid-{}-{suffix}", std::process::id()));
             let script = fake_herdr_script(&format!(
                 "sleep 60 &\nprintf '%s\\n%s\\n' \"$$\" \"$!\" > '{}'\nwait\n",
@@ -1527,7 +1668,7 @@ mod tests {
     /// once; the second attempt's roster is what the caller sees.
     #[test]
     fn list_agents_retries_once_after_a_nonzero_exit_and_returns_the_roster() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fake_herdr_dir().join(format!(
             "mv-herdr-list-retry-ok-{}-{}",
             std::process::id(),
             unique_suffix()
@@ -1554,7 +1695,7 @@ mod tests {
 
     #[test]
     fn list_agents_two_nonzero_exits_name_the_last_kind() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fake_herdr_dir().join(format!(
             "mv-herdr-list-retry-fail-{}-{}",
             std::process::id(),
             unique_suffix()
@@ -1574,7 +1715,7 @@ mod tests {
 
     #[test]
     fn list_agents_missing_agents_array_on_both_attempts_is_missing_agents() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fake_herdr_dir().join(format!(
             "mv-herdr-list-missing-{}-{}",
             std::process::id(),
             unique_suffix()
@@ -1658,7 +1799,7 @@ mod tests {
 
     #[test]
     fn list_agents_success_on_the_first_attempt_does_not_retry() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fake_herdr_dir().join(format!(
             "mv-herdr-list-once-{}-{}",
             std::process::id(),
             unique_suffix()
@@ -1680,7 +1821,7 @@ mod tests {
     /// is the answer, even when a second attempt would return a roster.
     #[test]
     fn list_agents_fresh_does_not_retry_a_nonzero_exit() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fake_herdr_dir().join(format!(
             "mv-herdr-list-fresh-{}-{}",
             std::process::id(),
             unique_suffix()

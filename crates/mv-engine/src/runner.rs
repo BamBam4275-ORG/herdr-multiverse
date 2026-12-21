@@ -4658,6 +4658,156 @@ mod tests {
         }
     }
 
+    fn transport_fixture() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/fake-herdr/runner");
+        fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    fn transport_command(path: &Path, body: &str) -> HerdrCommand {
+        crate::usage::test_scripts::write_script(path, format!("#!/bin/sh\n{body}\n"), 0o700);
+        let mut command = argv::agent_list();
+        command.argv[0] = path.to_string_lossy().into_owned();
+        command
+    }
+
+    #[test]
+    fn process_herdr_output_caps_reach_checked_as_typed_errors() {
+        let dir = transport_fixture();
+        let data = dir.path().join("huge-output");
+        let limit = argv::MAX_OUTPUT_BYTES;
+        fs::write(&data, vec![b'x'; limit + 1]).unwrap();
+        for redirect in ["", " >&2"] {
+            let command = transport_command(
+                &dir.path().join("herdr"),
+                &format!("cat {}{redirect}", quote(&data.to_string_lossy())),
+            );
+            let purpose = command.purpose.clone();
+            let error = checked(&mut ProcessHerdr, command, Duration::from_secs(5)).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains(&format!("more than {limit} bytes")));
+            match error {
+                RunnerError::Herdr(mv_herdr::error::HerdrError::OutputTooLarge {
+                    purpose: actual,
+                    limit_bytes,
+                }) => {
+                    assert_eq!(actual, purpose);
+                    assert_eq!(limit_bytes, limit);
+                }
+                other => panic!("expected typed output-cap error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn process_herdr_timeout_reaches_checked_as_a_typed_error() {
+        let dir = transport_fixture();
+        let command = transport_command(&dir.path().join("herdr"), "sleep 30");
+        let purpose = command.purpose.clone();
+        let timeout = Duration::from_millis(50);
+        let error = checked(&mut ProcessHerdr, command, timeout).unwrap_err();
+        assert!(error.to_string().contains("was killed"));
+        match error {
+            RunnerError::Herdr(mv_herdr::error::HerdrError::Timeout {
+                purpose: actual,
+                timeout_secs,
+            }) => {
+                assert_eq!(actual, purpose);
+                assert_eq!(timeout_secs, timeout.as_secs_f64());
+            }
+            other => panic!("expected typed timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn process_herdr_spawn_failures_reach_checked_with_binary_diagnostics() {
+        let dir = transport_fixture();
+        let script = dir.path().join("herdr");
+        let command = transport_command(&script, "exit 0");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+        for expected in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let error =
+                checked(&mut ProcessHerdr, command.clone(), Duration::from_secs(2)).unwrap_err();
+            assert!(error.to_string().contains(script.to_str().unwrap()));
+            assert!(error.to_string().contains("HERDR_BIN_PATH"));
+            match error {
+                RunnerError::Herdr(mv_herdr::error::HerdrError::MissingBinary {
+                    binary,
+                    source,
+                }) => {
+                    assert_eq!(binary, script.to_string_lossy());
+                    assert_eq!(source.kind(), expected);
+                }
+                other => panic!("expected typed spawn failure, got {other:?}"),
+            }
+            if script.exists() {
+                fs::remove_file(&script).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn process_herdr_failed_replies_reach_checked_as_diagnostic_refusals() {
+        let dir = transport_fixture();
+        for (body, diagnostic) in [
+            (
+                "printf 'herdr: socket unavailable\\n' >&2; exit 1",
+                "herdr: socket unavailable",
+            ),
+            (
+                r#"printf '%s' '{"result":{"agents":['"#,
+                "returned non-JSON output",
+            ),
+        ] {
+            let command = transport_command(&dir.path().join("herdr"), body);
+            let purpose = command.purpose.clone();
+            let error = checked(&mut ProcessHerdr, command, Duration::from_secs(2)).unwrap_err();
+            match error {
+                RunnerError::Refused(message) => {
+                    assert!(message.starts_with(&format!("{purpose}: ")), "{message}");
+                    assert!(message.contains(diagnostic), "{message}");
+                }
+                other => panic!("expected diagnostic refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn checked_retains_a_transient_spawn_failure_diagnostic() {
+        struct ResourceFailure;
+        impl Herdr for ResourceFailure {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                _: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                Err(mv_herdr::error::HerdrError::SpawnFailed {
+                    binary: command.argv[0].clone(),
+                    source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+                }
+                .into())
+            }
+        }
+        let command = HerdrCommand::new(vec!["isolated-fake-herdr".into()]);
+        let error = checked(&mut ResourceFailure, command, Duration::from_secs(2)).unwrap_err();
+        assert!(error.to_string().contains("transient host condition"));
+        match error {
+            RunnerError::Herdr(mv_herdr::error::HerdrError::SpawnFailed { binary, source }) => {
+                assert_eq!(binary, "isolated-fake-herdr");
+                assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock);
+            }
+            other => panic!("expected transient spawn failure, got {other:?}"),
+        }
+    }
+
     struct Guard {
         locks: Arc<AtomicU8>,
         bit: u8,

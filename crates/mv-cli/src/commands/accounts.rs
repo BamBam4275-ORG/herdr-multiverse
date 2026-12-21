@@ -795,18 +795,18 @@ fn project_roots(config: &Config) -> Vec<PathBuf> {
 
 /// Fail-open `herdr agent list` for [`LiveConfig::list`], using the shared
 /// retried listing helper. Returns the payload when the last attempt
-/// produced a usable `agents` array, or the failure kind of that last
-/// attempt so every capped seat resolves to unknown (never 0) with the
+/// produced a usable `agents` array, or the last attempt's failure kind and
+/// diagnostic so every capped seat resolves to unknown (never 0) with the
 /// cause named. Card `20261209-b-648fa2`.
 fn fetch_live_agent_list_payload(
-) -> Result<serde_json::Value, mv_engine::mv_herdr::run::AgentListError> {
-    let result = mv_engine::mv_herdr::run::list_agents()?;
+) -> Result<serde_json::Value, mv_engine::mv_herdr::run::AgentListFailure> {
+    let result = mv_engine::mv_herdr::run::list_agents_detailed()?;
     result
         .payload
-        .ok_or(mv_engine::mv_herdr::run::AgentListError::Protocol)
+        .ok_or(mv_engine::mv_herdr::run::AgentListError::Protocol.into())
 }
 
-fn herdr_unreachable_label(kind: Option<&mv_engine::mv_herdr::run::AgentListError>) -> String {
+fn herdr_unreachable_label(kind: Option<&mv_engine::mv_herdr::run::AgentListFailure>) -> String {
     match kind {
         Some(kind) => format!("Herdr unreachable: {kind}"),
         None => "Herdr unreachable".to_owned(),
@@ -883,7 +883,7 @@ impl AccountsSource for LiveConfig {
         let listing_error = live_agent_listing
             .as_ref()
             .and_then(|result| result.as_ref().err())
-            .copied();
+            .cloned();
         let live_agent_payload = live_agent_listing.and_then(Result::ok);
         let cap_counts = live_agent_payload
             .as_ref()
@@ -925,7 +925,7 @@ impl AccountsSource for LiveConfig {
                 &selector::HttpLocalLivenessProbe,
             );
             if live_open_count.is_none() {
-                if let Some(kind) = listing_error {
+                if let Some(kind) = &listing_error {
                     if state == "open: unknown (Herdr unreachable)" {
                         state = format!("open: unknown (Herdr unreachable: {kind})");
                     }
@@ -1041,7 +1041,7 @@ impl AccountsSource for LiveConfig {
                     &selector::HttpLocalLivenessProbe,
                 );
                 if sibling_live_open_count.is_none() {
-                    if let Some(kind) = listing_error {
+                    if let Some(kind) = &listing_error {
                         if sibling_state == "open: unknown (Herdr unreachable)" {
                             sibling_state = format!("open: unknown (Herdr unreachable: {kind})");
                         }
@@ -5947,11 +5947,18 @@ short = "c4"
     /// seats and reports every main and sibling count as unknown — never 0.
     #[test]
     fn listing_four_capped_same_vendor_seats_with_unreachable_herdr_shows_unknown_once() {
-        let marker = tempfile::NamedTempFile::new().unwrap();
+        let fake_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/fake-herdr/accounts");
+        std::fs::create_dir_all(&fake_root).unwrap();
+        let fixture = tempfile::tempdir_in(fake_root).unwrap();
+        let marker = tempfile::NamedTempFile::new_in(fixture.path()).unwrap();
         let script = tempfile::Builder::new()
             .prefix("mv-cli-fake-herdr-fail-")
             .suffix(".sh")
-            .tempfile()
+            .tempfile_in(fixture.path())
             .unwrap()
             .into_temp_path();
         std::fs::write(
@@ -5985,12 +5992,12 @@ short = "c4"
             assert!(
                 lines.iter().any(|l| l.starts_with(seat)
                     && l.contains(pool)
-                    && l.contains("open: unknown (Herdr unreachable: non-zero exit)")),
+                    && l.contains("open: unknown (Herdr unreachable: non-zero exit: herdr: socket unavailable)")),
                 "main row for {seat} must report unknown: {lines:#?}"
             );
             assert!(
                 lines.iter().any(|l| l.trim_start()
-                    == format!("⛁ open: unknown (cap: {cap}; Herdr unreachable: non-zero exit)")),
+                    == format!("⛁ open: unknown (cap: {cap}; Herdr unreachable: non-zero exit: herdr: socket unavailable)")),
                 "open line for {seat} must report unknown with cap {cap}: {lines:#?}"
             );
         }
@@ -5999,7 +6006,7 @@ short = "c4"
                 .iter()
                 .filter(|l| {
                     l.contains("↳ same vendor (codex):")
-                        && l.ends_with("— open: unknown (Herdr unreachable: non-zero exit)")
+                        && l.ends_with("— open: unknown (Herdr unreachable: non-zero exit: herdr: socket unavailable)")
                 })
                 .count(),
             12,
