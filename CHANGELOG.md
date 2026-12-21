@@ -9,6 +9,41 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.66] - 2026-12-21
+
+### Fixed
+
+- State: damaged singleton and queue-state files now follow a documented
+  policy (`docs/architecture.md`, "Damaged-state reader policy"). Dispatch and
+  heavy tickets, and heavy holders, still fail closed, but every error now
+  names the file. A symlinked, directory, or unreadable dispatch ticket is
+  refused instead of being followed or reported without a path. The gauge
+  store and queue telemetry fail open, with a warning that names the file
+  (telemetry also gives the skipped line numbers). The notification outbox
+  copies damaged bytes aside before a rewrite, never dropping them. Mail
+  event readers name each skipped line.
+- State: an unterminated checksummed v1 routing record or complete telemetry
+  JSON object is completed with a newline by the next append. Unterminated
+  legacy routing and mail-event TSV tails are always quarantined because
+  checksum-free prefixes cannot prove completeness. Quarantine publishes
+  exact bytes atomically without replacement, syncs the sidecar and parent
+  directory, then truncates and syncs the source. Publication failures leave
+  the source unchanged.
+- State: routing-log readers read a CRLF line as its LF equivalent. They skip
+  a record from a newer schema (`v=2` and above) instead of treating it as
+  fatal, and its sequence number is never reused. Index caches from the
+  earlier CRLF parser are rebuilt before allocating another sequence.
+- CLI: an unreadable `routing.log` (a directory, a symlink, mode 000) no
+  longer reads as an empty history. `tasks`, `tasks --reconcile`,
+  `backlog list` and backlog item lookup exit 1 naming the file. `tasks --reconcile`
+  continues healthy projects during a fleet reconcile, skips unreadable
+  projects and their queued starts, and exits 1 at the end. `board`
+  shows a "routing history unreadable ... reconcile skipped" header line and
+  skips reconcile for that project. `tasks` and `backlog list` name each
+  skipped routing line on stderr, and the board counts newer-schema lines
+  apart from damaged ones. Writers refuse a symlinked `routing.log`.
+- Project rename now refuses malformed Herdr listing records with a diagnostic; Council capacity treats malformed records as unknown so capped seats cannot be under-counted. Both use the shared strict listing parser in `mv-herdr`.
+
 ## [0.1.65] - 2026-12-21
 
 ### Added
