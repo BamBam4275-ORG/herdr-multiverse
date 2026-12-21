@@ -24,7 +24,7 @@ use thiserror::Error;
 
 /// Wire-format helpers and compatibility adapters shared with mail/notify.
 pub(crate) mod support {
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io;
     use std::path::Path;
     use std::sync::OnceLock;
@@ -161,11 +161,11 @@ pub(crate) mod support {
             #[cfg(not(unix))]
             fs::create_dir_all(dir)?;
         }
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
+        // The lock file itself goes through `mv_core::lock`'s opener: it
+        // refuses a symlink at `path` (`O_NOFOLLOW`, `ELOOP`) and fchmods
+        // the descriptor to 0600, so a symlinked lock path can never
+        // redirect a holder's truncate-and-stamp onto the file it names.
+        mv_core::lock::open_lock_file(path)
     }
 
     /// Hub-first, then alphabetical — the one true lock order
