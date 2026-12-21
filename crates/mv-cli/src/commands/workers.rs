@@ -2305,10 +2305,9 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
 
     /// 200 projects and 1000 live agents (Scouts, numbered instances, and
     /// each project's Nexus): one row per worker, every Nexus counted, and
-    /// the report's name lookups built once — never once per agent, which
-    /// made its recognition O(agents × configured names). The time bound is
-    /// a hang guard only: the shared `workers N/CAP` count in `dispatch.rs`
-    /// still recognizes per live name.
+    /// two constant worker-name index builds: one in the report and one
+    /// in dispatch's shared fleet occupancy count, never once per agent.
+    /// The time bound is a hang guard only.
     #[test]
     fn large_fleet_report_builds_name_lookups_once_and_lists_every_worker() {
         let root = tempfile::tempdir().unwrap();
@@ -2350,7 +2349,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         let started = std::time::Instant::now();
         NAME_INDEX_BUILDS.with(|count| count.set(0));
         let report = build_report(&config, Some(&agents), &HashSet::new(), &HashMap::new());
-        assert_eq!(NAME_INDEX_BUILDS.with(std::cell::Cell::get), 1);
+        assert_eq!(NAME_INDEX_BUILDS.with(std::cell::Cell::get), 2);
         assert_eq!(report.orchestrator_count, Some(200));
         let rows = report.rows.as_ref().unwrap();
         assert_eq!(rows.len(), 800);

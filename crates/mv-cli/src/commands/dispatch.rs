@@ -2242,6 +2242,8 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
     tagged: impl IntoIterator<Item = (&'a Path, &'a mv_state::tasks::SweepTask, bool)>,
     live_statuses: Option<&HashMap<String, String>>,
 ) -> engine_dispatch::OccupiedList {
+    let worker_names = super::workers::WorkerNames::new(config);
+    let nexus_names = super::workers::NexusNames::new(config);
     let own_projects = own_queue_projects(config);
     let mut projects_by_root: HashMap<&Path, Option<&str>> = HashMap::new();
     let tagged: Vec<(&Path, &mv_state::tasks::SweepTask, bool)> = tagged
@@ -2263,7 +2265,7 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
                     .or_else(|| {
                         task.agent
                             .as_deref()
-                            .and_then(|name| super::workers::recognize(config, name))
+                            .and_then(|name| worker_names.recognize(name))
                             .map(|(_, recognized)| recognized.seat)
                     })
                     .map_or_else(
@@ -2295,7 +2297,7 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
         .filter(|(_, task, _)| {
             task.agent.as_deref().is_none_or(|agent| {
                 latest_ordinal.get(agent).copied() == Some(task.dispatch_ordinal)
-                    && !super::workers::is_nexus_session_name(config, agent)
+                    && !nexus_names.contains(agent)
             })
         })
         .filter(|(_, task, _)| is_task_pane_still_open(config, task, live_statuses))
@@ -2330,13 +2332,15 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
         let untracked_panes = statuses
             .keys()
             .filter(|name| !latest_ordinal.contains_key(name.as_str()))
-            .filter(|name| !super::workers::is_nexus_session_name(config, name))
-            .filter(|name| super::workers::is_dispatched_name(config, name))
+            .filter(|name| !nexus_names.contains(name))
+            .filter(|name| worker_names.is_dispatched(name))
             .filter(|name| {
-                super::workers::recognize(config, name).is_none_or(|(project, recognized)| {
-                    !config.placement(project).is_own_queue()
-                        || seat_is_off_pin(config, project, recognized.seat)
-                })
+                worker_names
+                    .recognize(name)
+                    .is_none_or(|(project, recognized)| {
+                        !config.placement(project).is_own_queue()
+                            || seat_is_off_pin(config, project, recognized.seat)
+                    })
             })
             .count() as u32;
         untagged = untagged.saturating_add(untracked_panes);
@@ -12492,6 +12496,40 @@ review_scope = "repo"
              counted: 20261207-builder-aaaaaa, 20261207-builder-bbbbbb (+1 untagged)"
         );
         assert!(!refusal.contains("fleet-scou-sb"), "{refusal}");
+    }
+
+    /// Card 20261221-b-9df998: both name indexes are built before any
+    /// task or live-status iteration, independently of fleet size. Keep
+    /// the scanning helpers out of this shared count/cap path.
+    #[test]
+    fn fleet_worker_count_builds_name_indexes_once_before_iteration() {
+        let source = include_str!("dispatch.rs");
+        let occupancy = source
+            .split_once("pub(super) fn fleet_worker_occupancy_from_tagged<'a>(")
+            .unwrap()
+            .1
+            .split_once("/// Live `agent_status` for `task`.")
+            .unwrap()
+            .0;
+        let body = occupancy
+            .split_once(") -> engine_dispatch::OccupiedList {")
+            .unwrap()
+            .1
+            .trim_start();
+        assert!(body.starts_with(concat!(
+            "let worker_names = super::workers::WorkerNames::new(config);\n",
+            "    let nexus_names = super::workers::NexusNames::new(config);\n",
+        )));
+        for constructor in ["WorkerNames::new(", "NexusNames::new("] {
+            assert_eq!(occupancy.matches(constructor).count(), 1, "{constructor}");
+        }
+        for scan in [
+            "super::workers::recognize(",
+            "super::workers::is_dispatched_name(",
+            "super::workers::is_nexus_session_name(",
+        ] {
+            assert!(!occupancy.contains(scan), "per-name config scan: {scan}");
+        }
     }
 
     /// Critic `20261207-critic-6d67cb` / card `20261207-b-4cee5a`: an empty
