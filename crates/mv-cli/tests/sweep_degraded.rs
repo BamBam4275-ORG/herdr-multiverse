@@ -536,6 +536,8 @@ fn a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty() {
     let sandbox = Sandbox::new();
     seed_settled_unrecorded(&sandbox);
     let queued = seed_queued_scout(&sandbox);
+    let agents_before: Value =
+        serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
     let fake = sandbox
         .command("true")
         .get_envs()
@@ -597,11 +599,9 @@ fn a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty() {
     );
     assert!(!before.contains(&queued));
     let fake_state: Value =
-        serde_json::from_slice(&fs::read(sandbox.root.join("fake-herdr.json")).unwrap()).unwrap();
-    assert!(
-        fake_state["agents"]
-            .as_array()
-            .is_none_or(|agents| agents.is_empty()),
+        serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
+    assert_eq!(
+        fake_state["result"]["agents"], agents_before["result"]["agents"],
         "no Herdr start: {fake_state}"
     );
 

@@ -185,7 +185,8 @@ use mv_engine::runner::{
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
 use mv_state::tasks::{
-    close_merged_backlog_links, lane_task_id, AgentPanes, HerdrAgents, LiveAgentStatus, SweepTask,
+    close_merged_backlog_links_from_items, lane_task_id, AgentPanes, HerdrAgents, LiveAgentStatus,
+    SweepTask,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -3233,21 +3234,43 @@ fn run_with(
         // case) reuses `tasks` as Python's in-place `found` would. See
         // `tasks_snapshot_needs_reread`'s own doc comment for the nudge
         // leg's write, folded into this condition too.
-        let tasks_snapshot = if tasks_snapshot_needs_reread(&report, &nudges) {
-            match mv_state::log::read_history_for_root(path) {
-                Ok((_, snapshot)) => mv_state::tasks::sweep_tasks_from(
-                    path,
-                    &snapshot.records(mv_state::index::Selector::Tasks),
-                ),
-                Err(error) => {
-                    println!("{}", unreadable_history_line(&project.name, &error));
-                    continue;
+        let (tasks_snapshot, backlog_items) =
+            if !dry_run && tasks_snapshot_needs_reread(&report, &nudges) {
+                match mv_state::log::read_history_for_root(path) {
+                    Ok((_, snapshot)) => (
+                        mv_state::tasks::sweep_tasks_from(
+                            path,
+                            &snapshot.records(mv_state::index::Selector::Tasks),
+                        ),
+                        mv_state::backlog::read_items_from(
+                            &snapshot
+                                .records(mv_state::index::Selector::All)
+                                .iter()
+                                .filter_map(|record| record.parse().ok())
+                                .collect::<Vec<_>>(),
+                            false,
+                        ),
+                    ),
+                    Err(error) => {
+                        println!("{}", unreadable_history_line(&project.name, &error));
+                        continue;
+                    }
                 }
-            }
-        } else {
-            tasks.clone()
-        };
-        let merged_backlog = close_merged_backlog_links(path, &tasks_snapshot, !dry_run);
+            } else {
+                (
+                    tasks.clone(),
+                    mv_state::backlog::read_items_from(
+                        &snapshot
+                            .records(mv_state::index::Selector::All)
+                            .iter()
+                            .filter_map(|record| record.parse().ok())
+                            .collect::<Vec<_>>(),
+                        false,
+                    ),
+                )
+            };
+        let merged_backlog =
+            close_merged_backlog_links_from_items(path, &tasks_snapshot, &backlog_items, !dry_run);
         if !merged_backlog.is_empty() {
             let label = if dry_run { "would close" } else { "closed" };
             let named: Vec<String> = merged_backlog
@@ -3617,7 +3640,7 @@ mod tests {
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use mv_herdr::argv::HerdrCommand;
     use mv_herdr::envelope::CommandResult;
-    use mv_state::tasks::LiveAgent;
+    use mv_state::tasks::{close_merged_backlog_links, LiveAgent};
     use serde_json::json;
     use std::time::Duration;
 
@@ -4233,8 +4256,6 @@ mod tests {
                 &matches(&["sweep", "--dry-run", "--config", config.to_str().unwrap()]),
                 &mut agents,
                 &mut NullHerdr,
-                &mut |_, _, _| Vec::new(),
-                ProcessProbe::Snapshot(Some(Vec::new())),
             )
             .unwrap();
             assert!(agents.swapped);

@@ -3533,8 +3533,20 @@ pub fn close_merged_backlog_links(
     tasks: &[SweepTask],
     apply: bool,
 ) -> Vec<(String, String, bool)> {
-    let linked: Vec<_> = backlog::read_items(root, false)
-        .into_iter()
+    close_merged_backlog_links_from_items(root, tasks, &backlog::read_items(root, false), apply)
+}
+
+/// [`close_merged_backlog_links`] using backlog items folded from the
+/// caller's checked history snapshot. Applying a close still uses the
+/// backlog writer's fresh locked checks.
+pub fn close_merged_backlog_links_from_items(
+    root: &Path,
+    tasks: &[SweepTask],
+    items: &[backlog::BacklogItem],
+    apply: bool,
+) -> Vec<(String, String, bool)> {
+    let linked: Vec<_> = items
+        .iter()
         .filter(|item| !item.task_id.is_empty() && item.state != "done")
         .collect();
     if linked.is_empty() {

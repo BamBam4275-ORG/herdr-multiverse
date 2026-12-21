@@ -1936,7 +1936,9 @@ fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
             stdout(&output),
             stderr(&output)
         );
-        assert!(!fake_state(&sandbox)["agents"]
+        let agents: Value =
+            serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
+        assert!(!agents["result"]["agents"]
             .as_array()
             .unwrap()
             .iter()
