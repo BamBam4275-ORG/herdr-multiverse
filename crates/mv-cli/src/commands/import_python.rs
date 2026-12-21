@@ -22,6 +22,15 @@
 //! re-created on demand — the writing process's `flock` releases when it
 //! exits, so a copied lock carries no stale lock state, only a stale,
 //! meaningless file.
+//!
+//! This is an intentional full-copy surface, not a config editor: each
+//! file is copied byte for byte (no TOML parse, so CRLF and non-UTF-8
+//! bytes arrive unchanged), and `--force` replaces a destination wholesale
+//! rather than merging into it. An existing destination is replaced by an
+//! atomic rename, so a symlink there is replaced by a regular file and its
+//! old target is left alone; a dangling symlink is refused rather than
+//! written through. It takes no `config.toml.lock`: it is a one-shot
+//! cutover step, run before anything else writes the new install's config.
 
 use std::fs;
 use std::io::{self, Write};
@@ -564,5 +573,166 @@ mod tests {
         assert!(!output.contains("ntfy-topic"));
         assert!(!output.contains("halt"));
         assert!(!fixture.config_dir.join("ntfy-topic").exists());
+    }
+
+    // -- card 20261221-b-888ed4: the full-copy policy, pinned ----------
+
+    /// A config carrying every shape the editing surfaces preserve —
+    /// comments, blank lines, quoted keys, an inline table, an array of
+    /// tables — in CRLF form with a non-UTF-8 byte. import-python never
+    /// parses it, so every byte arrives unchanged.
+    const ODD_CONFIG: &[u8] = b"# header\r\n\r\nmax_concurrent = 3 # inline\r\n\
+\"quoted top\" = { n = 1 }\r\n[[hooks]]\r\nname = \"a\"\r\n\
+[projects.\"my project\"]\r\npath = \"/home/op/code/p\" # caf\xE9\r\n";
+
+    #[test]
+    fn the_config_is_copied_byte_for_byte_without_a_toml_parse() {
+        let _guard = serialized();
+        let fixture = layout();
+        fs::write(fixture.from.join("config.toml"), ODD_CONFIG).unwrap();
+
+        run_import(&fixture, &[]).unwrap();
+
+        assert_eq!(
+            fs::read(fixture.config_dir.join("config.toml")).unwrap(),
+            ODD_CONFIG
+        );
+    }
+
+    /// `--force` replaces the destination wholesale — nothing it held
+    /// survives, however it was laid out — because this is a copy, not a
+    /// merge.
+    #[test]
+    fn force_replaces_the_destination_wholesale_rather_than_merging() {
+        let _guard = serialized();
+        let fixture = layout();
+        fs::write(fixture.from.join("config.toml"), ODD_CONFIG).unwrap();
+        write(
+            &fixture.config_dir.join("config.toml"),
+            "# the new install's own comment\n[projects.kept]\npath = \"/home/op/kept\"\n",
+        );
+
+        let output = run_import(&fixture, &["--force"]).unwrap();
+
+        assert_eq!(
+            fs::read(fixture.config_dir.join("config.toml")).unwrap(),
+            ODD_CONFIG
+        );
+        assert!(output.contains("copied (overwrote): "), "{output}");
+    }
+
+    /// The overwrite is an atomic rename, not an in-place truncate: a
+    /// reader that opened the old file before the import still reads the
+    /// old bytes in full, and the path now names a new inode.
+    #[test]
+    #[cfg(unix)]
+    fn force_replaces_by_rename_so_an_open_reader_keeps_the_old_bytes() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let _guard = serialized();
+        let fixture = layout();
+        let dest = fixture.config_dir.join("config.toml");
+        fs::write(fixture.from.join("config.toml"), ODD_CONFIG).unwrap();
+        write(&dest, "old contents\n");
+        let before = fs::metadata(&dest).unwrap().ino();
+        let mut reader = fs::File::open(&dest).unwrap();
+
+        run_import(&fixture, &["--force"]).unwrap();
+
+        let mut held = String::new();
+        reader.read_to_string(&mut held).unwrap();
+        assert_eq!(held, "old contents\n");
+        assert_ne!(fs::metadata(&dest).unwrap().ino(), before);
+        assert_eq!(fs::read(&dest).unwrap(), ODD_CONFIG);
+    }
+
+    /// import-python takes no config lock: with `add`'s
+    /// `config.toml.lock` held, a `--force` import still completes at
+    /// once. It is a cutover step run before anything else writes the new
+    /// install's config, so this pins the documented policy rather than a
+    /// guarantee against a concurrent `add`.
+    #[test]
+    fn import_takes_no_config_lock() {
+        let _guard = serialized();
+        let fixture = layout();
+        let dest = fixture.config_dir.join("config.toml");
+        fs::write(fixture.from.join("config.toml"), ODD_CONFIG).unwrap();
+        write(&dest, "old contents\n");
+        let lock_path = fixture.config_dir.join("config.toml.lock");
+        let _held = mv_core::lock::acquire_default(&lock_path, "test").unwrap();
+
+        let started = std::time::Instant::now();
+        run_import(&fixture, &["--force"]).unwrap();
+
+        assert!(
+            started.elapsed() < mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+            "import must not wait on the config lock"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), ODD_CONFIG);
+    }
+
+    /// A destination that is a symlink counts as existing: refused
+    /// without `--force`; with it, the link itself is replaced by a
+    /// regular file and the file it pointed at is left untouched.
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_destination_is_refused_then_replaced_not_written_through() {
+        let _guard = serialized();
+        let fixture = layout();
+        let elsewhere = fixture.from.parent().unwrap().join("elsewhere.toml");
+        write(&elsewhere, "linked target\n");
+        let dest = fixture.config_dir.join("config.toml");
+        std::os::unix::fs::symlink(&elsewhere, &dest).unwrap();
+        fs::write(fixture.from.join("config.toml"), ODD_CONFIG).unwrap();
+
+        let error = run_import(&fixture, &[]).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(dest.symlink_metadata().unwrap().file_type().is_symlink());
+
+        run_import(&fixture, &["--force"]).unwrap();
+
+        assert!(dest.symlink_metadata().unwrap().file_type().is_file());
+        assert_eq!(fs::read(&dest).unwrap(), ODD_CONFIG);
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "linked target\n");
+    }
+
+    /// A dangling symlink at the destination is not followed: the
+    /// exclusive create refuses it, nothing is created where it points,
+    /// and the link is left as it was.
+    #[test]
+    #[cfg(unix)]
+    fn a_dangling_symlinked_destination_is_refused_not_followed() {
+        let _guard = serialized();
+        let fixture = layout();
+        let nowhere = fixture.from.parent().unwrap().join("nowhere.toml");
+        let dest = fixture.config_dir.join("config.toml");
+        std::os::unix::fs::symlink(&nowhere, &dest).unwrap();
+        fs::write(fixture.from.join("config.toml"), ODD_CONFIG).unwrap();
+
+        let error = run_import(&fixture, &[]).unwrap_err();
+
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains("could not write"), "{error}");
+        assert!(!nowhere.exists(), "must not write through the link");
+        assert_eq!(fs::read_link(&dest).unwrap(), nowhere);
+    }
+
+    /// A symlinked source is read through: the destination is a regular
+    /// file holding the link target's bytes.
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_source_is_copied_as_its_target_bytes() {
+        let _guard = serialized();
+        let fixture = layout();
+        let real = fixture.from.parent().unwrap().join("real-config.toml");
+        fs::write(&real, ODD_CONFIG).unwrap();
+        std::os::unix::fs::symlink(&real, fixture.from.join("config.toml")).unwrap();
+
+        run_import(&fixture, &[]).unwrap();
+
+        let dest = fixture.config_dir.join("config.toml");
+        assert!(dest.symlink_metadata().unwrap().file_type().is_file());
+        assert_eq!(fs::read(&dest).unwrap(), ODD_CONFIG);
     }
 }

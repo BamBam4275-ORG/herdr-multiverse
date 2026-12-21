@@ -20,8 +20,12 @@
 //! migrated on its own but with an untouched roster left a project
 //! unloadable after cutover, since `roster.rs` refuses a retired role
 //! key the same way the global config does. Each roster gets its own
-//! timestamped backup and its own atomic write, independent of the
-//! global config's.
+//! timestamped backup and its own atomic write, but the run as a whole is
+//! all-or-nothing (`mv_config::migrate::write_rewrites`, card
+//! `20261221-b-888ed4`): every file is parsed and every backup path
+//! checked before the first write, and a write that still fails partway
+//! restores the files already replaced. A symlinked config or roster stays
+//! a symlink; its target receives the migrated bytes.
 
 use std::fs;
 use std::io::Write;
@@ -32,8 +36,10 @@ use toml_edit::DocumentMut;
 
 use mv_config::error::ConfigError;
 use mv_config::load::resolve_config_path_from_env;
-use mv_config::migrate::{discover_project_roster_paths, migrate_role_keys, MigrationReport};
-use mv_core::atomic::{create_owner_read_write_only, write_atomic};
+use mv_config::migrate::{
+    discover_project_roster_paths, migrate_role_keys, render_migrated, write_rewrites,
+    MigrationReport, Rewrite,
+};
 use mv_core::time::now_stamp;
 
 use crate::exit::Failure;
@@ -55,12 +61,12 @@ fn filename_stamp() -> String {
     now_stamp().replace(['-', ':'], "").replace("+0000", "Z")
 }
 
-fn timestamped_backup_path(path: &Path) -> PathBuf {
+fn timestamped_backup_path(path: &Path, stamp: &str) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".bak-{}", filename_stamp()));
+    name.push(format!(".bak-{stamp}"));
     path.with_file_name(name)
 }
 
@@ -197,7 +203,9 @@ fn push_context(out: &mut String, line: &Line<'_>) {
 struct RosterMigration {
     path: PathBuf,
     original: String,
-    doc: DocumentMut,
+    /// The bytes a write would leave, line endings kept; empty when
+    /// `report` is.
+    migrated: String,
     report: MigrationReport,
 }
 
@@ -210,10 +218,15 @@ fn load_roster_migrations(roster_paths: Vec<PathBuf>) -> Result<Vec<RosterMigrat
             .parse()
             .map_err(|e| to_failure(ConfigError::at(&path, format!("malformed TOML: {e}"))))?;
         let report = migrate_role_keys(&mut doc);
+        let migrated = if report.is_empty() {
+            String::new()
+        } else {
+            render_migrated(&path, &original, &doc).map_err(to_failure)?
+        };
         out.push(RosterMigration {
             path,
             original,
-            doc,
+            migrated,
             report,
         });
     }
@@ -246,6 +259,13 @@ fn lock_config(path: &Path) -> Result<Option<mv_core::lock::LockGuard>, Failure>
 /// before its atomic rewrite. Output goes through `out` (not a bare
 /// `println!`) so tests can capture it without touching real stdout.
 pub fn run(args: &ArgMatches, out: &mut dyn Write) -> Result<(), Failure> {
+    run_at(args, out, &filename_stamp())
+}
+
+/// [`run`] with the backup-name stamp fixed by the caller: one stamp per
+/// run, so the global config and every roster share one backup generation
+/// and a test can predict each backup path exactly.
+fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Failure> {
     let dry_run = args.get_flag("dry-run");
     let backup = args.get_flag("backup");
     let path = resolve_path(args)?;
@@ -278,7 +298,11 @@ pub fn run(args: &ArgMatches, out: &mut dyn Write) -> Result<(), Failure> {
         return Ok(());
     }
 
-    let migrated = doc.to_string();
+    let migrated = if report.is_empty() {
+        String::new()
+    } else {
+        render_migrated(&path, &original, &doc).map_err(to_failure)?
+    };
 
     if dry_run {
         if !report.is_empty() {
@@ -291,9 +315,8 @@ pub fn run(args: &ArgMatches, out: &mut dyn Write) -> Result<(), Failure> {
             if roster.report.is_empty() {
                 continue;
             }
-            let roster_migrated = roster.doc.to_string();
             let old: Vec<&str> = roster.original.lines().collect();
-            let new: Vec<&str> = roster_migrated.lines().collect();
+            let new: Vec<&str> = roster.migrated.lines().collect();
             let ops = diff_lines(&old, &new);
             let _ = write!(out, "{}", render_diff(&roster.path, &ops));
         }
@@ -306,69 +329,45 @@ pub fn run(args: &ArgMatches, out: &mut dyn Write) -> Result<(), Failure> {
         ));
     }
 
+    // Plan every file before writing any (card `20261221-b-888ed4`):
+    // `write_rewrites` checks every backup path and resolves every live
+    // path first, then writes, and restores what it already wrote if a
+    // later write fails — so a collision on the last roster's backup can
+    // no longer leave the global config migrated and the rosters not.
+    let mut rewrites = Vec::new();
     let mut summaries = Vec::new();
-
-    if !report.is_empty() {
-        let backup_path = timestamped_backup_path(&path);
-        if backup_path.symlink_metadata().is_ok() {
-            return Err(to_failure(ConfigError::at(
-                &backup_path,
-                "already exists — migrate refuses to overwrite an existing backup; move it aside and re-run",
-            )));
-        }
-        create_owner_read_write_only(&backup_path, original.as_bytes()).map_err(|e| {
-            to_failure(ConfigError::at(
-                &backup_path,
-                format!("could not write backup: {e}"),
-            ))
-        })?;
-        write_atomic(&path, migrated.as_bytes()).map_err(|e| {
-            to_failure(ConfigError::at(
-                &path,
-                format!("could not write migrated config: {e}"),
-            ))
-        })?;
-        summaries.push(format!(
-            "{}: migrated {} key(s) ({}); backup at {}.",
-            path.display(),
-            report.renames.len(),
-            summarize(&report),
-            backup_path.display()
-        ));
-    }
-
-    for roster in &rosters {
-        if roster.report.is_empty() {
+    let planned = std::iter::once((&path, &original, migrated, &report, "config")).chain(
+        rosters.iter().map(|r| {
+            (
+                &r.path,
+                &r.original,
+                r.migrated.clone(),
+                &r.report,
+                "roster",
+            )
+        }),
+    );
+    for (file, original, migrated, report, noun) in planned {
+        if report.is_empty() {
             continue;
         }
-        let roster_migrated = roster.doc.to_string();
-        let backup_path = timestamped_backup_path(&roster.path);
-        if backup_path.symlink_metadata().is_ok() {
-            return Err(to_failure(ConfigError::at(
-                &backup_path,
-                "already exists — migrate refuses to overwrite an existing backup; move it aside and re-run",
-            )));
-        }
-        create_owner_read_write_only(&backup_path, roster.original.as_bytes()).map_err(|e| {
-            to_failure(ConfigError::at(
-                &backup_path,
-                format!("could not write backup: {e}"),
-            ))
-        })?;
-        write_atomic(&roster.path, roster_migrated.as_bytes()).map_err(|e| {
-            to_failure(ConfigError::at(
-                &roster.path,
-                format!("could not write migrated roster: {e}"),
-            ))
-        })?;
+        let backup_path = timestamped_backup_path(file, stamp);
         summaries.push(format!(
             "{}: migrated {} key(s) ({}); backup at {}.",
-            roster.path.display(),
-            roster.report.renames.len(),
-            summarize(&roster.report),
+            file.display(),
+            report.renames.len(),
+            summarize(report),
             backup_path.display()
         ));
+        rewrites.push(Rewrite {
+            path: file.clone(),
+            backup_path,
+            original: original.clone(),
+            migrated,
+            noun,
+        });
     }
+    write_rewrites(&rewrites).map_err(to_failure)?;
 
     for summary in summaries {
         let _ = writeln!(out, "{summary}");
@@ -865,6 +864,273 @@ reviewer = ["codex-work", "grok"]
             })
             .count();
         assert_eq!(config_backups, 0);
+    }
+
+    /// Every entry in `dir`, by file name, for "nothing new appeared"
+    /// assertions.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `path`'s inode on Unix (an atomic replace always changes it), so a
+    /// test can tell "never written" from "written, then restored".
+    #[cfg(unix)]
+    fn inode(path: &Path) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap())
+    }
+
+    #[cfg(not(unix))]
+    fn inode(_path: &Path) -> u64 {
+        0
+    }
+
+    /// A config plus two stale project rosters, in a fixed order.
+    struct TwoRosters {
+        config: PathBuf,
+        config_bytes: String,
+        first: PathBuf,
+        first_bytes: String,
+        second: PathBuf,
+        second_bytes: String,
+    }
+
+    fn config_with_two_stale_rosters(dir: &Path) -> TwoRosters {
+        let mut rosters = Vec::new();
+        for name in ["alpha", "beta"] {
+            let root = dir.join(name);
+            fs::create_dir_all(root.join(".multiverse")).unwrap();
+            let roster = root.join(".multiverse").join("roster.toml");
+            let bytes = format!("# {name} roster\n[chains]\nfixer = [\"claude-work\"]\n");
+            fs::write(&roster, &bytes).unwrap();
+            rosters.push((root, roster, bytes));
+        }
+        let config_bytes = format!(
+            "# fleet\n[roles.fixer]\nwrite_scope = \"declared\"\n\n\
+             [projects.alpha]\npath = \"{}\"\n\n[projects.beta]\npath = \"{}\"\n",
+            rosters[0].0.display(),
+            rosters[1].0.display(),
+        );
+        let config = write_config(dir, &config_bytes);
+        let (_, second, second_bytes) = rosters.pop().unwrap();
+        let (_, first, first_bytes) = rosters.pop().unwrap();
+        TwoRosters {
+            config,
+            config_bytes,
+            first,
+            first_bytes,
+            second,
+            second_bytes,
+        }
+    }
+
+    /// Card `20261221-b-888ed4`: a backup collision on the *second* roster
+    /// used to surface only after the global config and the first roster
+    /// had already been rewritten, leaving a half-migrated fleet. Every
+    /// backup path is now checked before the first write, so the refusal
+    /// leaves every file byte-identical — never even replaced — and
+    /// creates no backup. Revert check: move the collision check back into
+    /// the write loop and the config assertion below fails; drop only
+    /// `write_rewrites`'s up-front check and the inode assertion fails.
+    #[test]
+    fn a_later_roster_backup_collision_leaves_every_file_untouched() {
+        const STAMP: &str = "20261221T120000Z";
+        let dir = TempDir::new("collision");
+        let fx = config_with_two_stale_rosters(dir.path());
+        let stale_backup = fx.second.with_file_name(format!("roster.toml.bak-{STAMP}"));
+        fs::write(&stale_backup, "an earlier generation").unwrap();
+        let config_dir_before = names_in(dir.path());
+        let first_dir_before = names_in(fx.first.parent().unwrap());
+        let inodes_before = [inode(&fx.config), inode(&fx.first)];
+
+        let args = matches(&[
+            "config",
+            "migrate",
+            "--config",
+            fx.config.to_str().unwrap(),
+            "--backup",
+        ]);
+        let mut out = Vec::new();
+        let error = run_at(&args, &mut out, STAMP).unwrap_err();
+
+        assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert!(
+            error.to_string().contains(stale_backup.to_str().unwrap()),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("restored"), "{error}");
+        assert!(out.is_empty(), "no success summary may print");
+        assert_eq!(
+            [inode(&fx.config), inode(&fx.first)],
+            inodes_before,
+            "refused before any write, not written and rolled back"
+        );
+        assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
+        assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
+        assert_eq!(fs::read_to_string(&fx.second).unwrap(), fx.second_bytes);
+        assert_eq!(
+            fs::read_to_string(&stale_backup).unwrap(),
+            "an earlier generation"
+        );
+        let lock = "config.toml.lock".to_string();
+        let config_dir_after: Vec<String> = names_in(dir.path())
+            .into_iter()
+            .filter(|n| *n != lock)
+            .collect();
+        assert_eq!(config_dir_after, config_dir_before, "no config backup");
+        assert_eq!(
+            names_in(fx.first.parent().unwrap()),
+            first_dir_before,
+            "no first-roster backup"
+        );
+    }
+
+    fn backup_args(config: &Path) -> clap::ArgMatches {
+        matches(&[
+            "config",
+            "migrate",
+            "--config",
+            config.to_str().unwrap(),
+            "--backup",
+        ])
+    }
+
+    /// A malformed later roster refuses before the global config or the
+    /// earlier roster is written.
+    #[test]
+    fn a_later_malformed_roster_leaves_every_file_untouched() {
+        let dir = TempDir::new("malformed-roster");
+        let fx = config_with_two_stale_rosters(dir.path());
+        fs::write(&fx.second, "[chains\nfixer = [\"claude-work\"]\n").unwrap();
+
+        let error = run(&backup_args(&fx.config), &mut Vec::new()).unwrap_err();
+
+        assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("malformed TOML"), "{error}");
+        assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
+        assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
+        assert_eq!(names_in(fx.first.parent().unwrap()), ["roster.toml"]);
+    }
+
+    /// The combined fixture every config write surface pins (header,
+    /// inline and trailing comments, blank-line runs, quoted keys, inline
+    /// tables, an array of tables), in CRLF form, through the real CLI:
+    /// the output is the input with exactly the retired role names
+    /// changed and every `\r\n` kept.
+    #[test]
+    fn backup_changes_only_retired_role_bytes_and_keeps_crlf() {
+        let fixture = "# Fleet config — hand-kept header\n\n\n\
+max_concurrent = 3 # inline comment\n\
+\"quoted top\" = { note = \"fixer stays in an inline table\" }\n\n\
+[accounts.\"claude work\"] # quoted account key\n\
+roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
+[[hooks]] # array of tables\nname = \"first\"\n\n[[hooks]]\nname = \"second\"\n\n\
+# retired key, quoted\n[roles.\"observer\"] # header comment\nwrite_scope = \"none\"\n\n\
+[projects.\"my project\".chains]\ndesigner = [\"claude work\"]   # entry comment\n\
+# final trailing comment\n";
+        let expected = fixture
+            .replace("\"librarian\"", "\"archivist\"")
+            .replace("[roles.\"observer\"]", "[roles.watcher]")
+            .replace("designer = ", "artisan = ");
+        let dir = TempDir::new("crlf");
+        let path = write_config(dir.path(), &fixture.replace('\n', "\r\n"));
+
+        let mut out = Vec::new();
+        run_at(&backup_args(&path), &mut out, "20261221T120000Z").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            expected.replace('\n', "\r\n")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.toml.bak-20261221T120000Z")).unwrap(),
+            fixture.replace('\n', "\r\n")
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("migrated 3 key(s)"));
+    }
+
+    /// A roster mixing CRLF and LF is refused explicitly — in a dry run
+    /// as well as a writing one — and nothing is written.
+    #[test]
+    fn a_roster_with_mixed_line_endings_is_refused_before_any_write() {
+        let dir = TempDir::new("mixed");
+        let fx = config_with_two_stale_rosters(dir.path());
+        let mixed = "# roster\r\n[chains]\nfixer = [\"claude-work\"]\r\n";
+        fs::write(&fx.second, mixed).unwrap();
+
+        for flag in ["--dry-run", "--backup"] {
+            let args = matches(&[
+                "config",
+                "migrate",
+                "--config",
+                fx.config.to_str().unwrap(),
+                flag,
+            ]);
+            let error = run(&args, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.code(), 3, "{flag}: {error}");
+            assert!(error.to_string().contains("mixes CRLF and LF"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
+        assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
+        assert_eq!(fs::read_to_string(&fx.second).unwrap(), mixed);
+    }
+
+    #[test]
+    fn a_non_utf8_config_is_refused_and_left_byte_identical() {
+        let dir = TempDir::new("non-utf8");
+        let path = dir.path().join("config.toml");
+        let mut bytes = b"[roles.fixer]\nwrite_scope = \"declared\"\n# caf".to_vec();
+        bytes.extend([0xE9, b'\n']);
+        fs::write(&path, &bytes).unwrap();
+
+        let error = run(&backup_args(&path), &mut Vec::new()).unwrap_err();
+
+        assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("could not read"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let names: Vec<String> = names_in(dir.path())
+            .into_iter()
+            .filter(|n| n != "config.toml.lock")
+            .collect();
+        assert_eq!(names, ["config.toml"]);
+    }
+
+    /// A symlinked live config stays a symlink: its target receives the
+    /// migrated bytes, and the backup sits next to the link the operator
+    /// named. Revert check: hand `write_atomic` the link path rather than
+    /// its resolved target and the link becomes a regular file.
+    #[test]
+    #[cfg(unix)]
+    fn backup_keeps_a_symlinked_config_a_symlink() {
+        let dir = TempDir::new("symlink");
+        let real_dir = dir.path().join("dotfiles");
+        fs::create_dir(&real_dir).unwrap();
+        let target = real_dir.join("config.toml");
+        let original = "# kept\n[roles.fixer]\nwrite_scope = \"declared\"\n";
+        fs::write(&target, original).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        run_at(&backup_args(&link), &mut Vec::new(), "20261221T120000Z").unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "# kept\n[roles.builder]\nwrite_scope = \"declared\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.toml.bak-20261221T120000Z")).unwrap(),
+            original
+        );
+        assert_eq!(names_in(&real_dir), ["config.toml", "config.toml.lock"]);
     }
 
     /// Card `20261206-b-c52281` (a): a writing `migrate` takes `add`'s own
