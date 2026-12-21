@@ -43,3 +43,26 @@ jobs:
       - name: Clean workspace temp artifacts
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
+
+  # GitHub cancels a hosted job left about 15 minutes without a runner
+  # (seen on macos-latest). When any job above failed or was cancelled, ask
+  # rerun-runnerless.yml on main to rerun this run's failed jobs if, and only
+  # if, none of them ever got a runner. Keep `needs` listing every job.
+  # Fork and Dependabot pull requests get a read-only token, so they are
+  # left alone (skipped, not failed); a human reruns those.
+  runnerless-rerun:
+    name: request runnerless rerun
+    needs: [rust]
+    timeout-minutes: 5
+    if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch rerun-runnerless.yml for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run rerun-runnerless.yml --repo "$GITHUB_REPOSITORY" --ref main -f run_id="$GITHUB_RUN_ID"
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256

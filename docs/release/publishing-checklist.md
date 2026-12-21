@@ -168,6 +168,38 @@ tags.
   and release run on GitHub-hosted runners. A `concurrency` group keyed
   on the tag ref, with `cancel-in-progress: false`, prevents a re-pushed
   tag from racing a release already in flight.
+- **Runnerless-job reruns** (`.github/workflows/rerun-runnerless.yml`,
+  `workflow_dispatch` only): GitHub cancels a hosted job that waits about
+  15 minutes without a runner. This has been seen on `macos-latest`, and
+  `timeout-minutes` does not apply because the job never started. CI,
+  Release, and conformance each end with a `runnerless-rerun` job (`ubuntu-latest`,
+  `actions: write`) that `needs` every other job in its workflow. When any of
+  those failed or was cancelled, it runs `gh workflow run
+  rerun-runnerless.yml --ref main -f run_id=<run>`. It is skipped, not
+  failed, for fork pull requests and for Dependabot (`github.actor` or the
+  pull request's author is `dependabot[bot]`), because GitHub gives both a
+  read-only token. Those runs get no automatic rerun; a human reruns a
+  runnerless cancel on them. The dispatched job runs only when dispatched on
+  `main` (`github.ref == 'refs/heads/main'`); a manual dispatch at any other
+  ref skips it. It checks out that main commit (`github.sha`) and runs
+  `scripts/ci/rerun-runnerless.sh rerun <run>` from it. GitHub reads the
+  workflow file itself from the dispatched ref, so this guard stops branches
+  that carry it; it is not a boundary against someone with write access
+  who edits the workflow on their own branch. The script waits for the
+  run to complete and acts only on CI, Release, and conformance runs.
+  It leaves a run alone if a newer run of the same workflow exists for its
+  branch and event, because rerunning it would cancel that newer run through
+  the concurrency group. It calls the rerun-failed-jobs API only when the run
+  is on attempt 1 or 2 and every failed or cancelled job has an empty
+  `runner_name`, no steps, and at least 14 minutes between start and
+  completion. A job that ran on a runner, timed out, or was cancelled
+  sooner (by a person or a concurrency group) is never rerun. After two
+  automatic reruns a human decides. Keep each hook's `needs` list complete
+  when adding a job; `python3 -B scripts/ci/test_rerun_runnerless.py`
+  (run by CI's `test` job) checks it, each hook's full `if:` guard, the
+  rerunner's main-only guard and pinned checkout, and the decision rules
+  offline with a fake `gh`. This uses `workflow_dispatch` rather than `workflow_run`, which
+  the hygiene check below forbids.
 - **Dependabot** — see section 1. `scripts/ci/test_workflows.py` (wired
   into `scripts/test_plugin.py`) fails if a workflow names a self-hosted
   runner, if a `runs-on:` label is outside `{ubuntu-latest, macos-latest,
