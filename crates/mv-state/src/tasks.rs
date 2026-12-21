@@ -9083,4 +9083,163 @@ mod tests {
         assert_eq!(current_pane_agents_from(&tasks), current_pane_agents(&root));
         assert_eq!(current_pane_agents_from(&tasks), expected_before);
     }
+
+    // -----------------------------------------------------------------
+    // Fleet sweep lock: contention, marker fallback, I/O failure, and
+    // release by guard drop, panic, early return, and holder death.
+    // -----------------------------------------------------------------
+
+    fn sweep_acquired(lock: SweepLock) -> SweepLockGuard {
+        match lock {
+            SweepLock::Acquired(guard) => guard,
+            SweepLock::Held { pid, since } => {
+                panic!("sweep lock unexpectedly held by pid {pid} since {since}")
+            }
+        }
+    }
+
+    fn sweep_held(lock: SweepLock) -> (u64, String) {
+        match lock {
+            SweepLock::Acquired(_) => panic!("acquired a sweep lock that is already held"),
+            SweepLock::Held { pid, since } => (pid, since),
+        }
+    }
+
+    #[test]
+    fn sweep_lock_reports_held_with_the_holders_marker_until_its_guard_drops() {
+        let state = temp_dir("sweep-lock-held");
+        let first = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+        let marker: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state.join("sweep.lock")).unwrap())
+                .unwrap();
+        let since = marker["since"].as_str().unwrap().to_string();
+        assert_ne!(since, "unknown");
+
+        // `flock` locks an open file description, so a second open from
+        // this same process contends exactly as a second process would.
+        let (pid, held_since) = sweep_held(try_acquire_sweep_lock(&state).unwrap());
+        assert_eq!(pid, u64::from(std::process::id()));
+        assert_eq!(held_since, since);
+
+        drop(first);
+        let _second = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+    }
+
+    #[test]
+    fn sweep_lock_held_marker_falls_back_to_pid_0_and_unknown_when_malformed() {
+        let state = temp_dir("sweep-lock-malformed");
+        let _first = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+        for marker in ["not json\n", "{\"pid\": \"seven\", \"since\": 12}\n", ""] {
+            std::fs::write(state.join("sweep.lock"), marker).unwrap();
+            assert_eq!(
+                sweep_held(try_acquire_sweep_lock(&state).unwrap()),
+                (0, "unknown".to_string()),
+                "marker {marker:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched() {
+        let state = temp_dir("sweep-lock-dir");
+        let path = state.join("sweep.lock");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), "keep me").unwrap();
+
+        match try_acquire_sweep_lock(&state) {
+            Err(err) => assert_eq!(
+                err.raw_os_error(),
+                Some(rustix::io::Errno::ISDIR.raw_os_error()),
+                "{err}"
+            ),
+            Ok(SweepLock::Acquired(_)) => panic!("took a directory as the sweep lock"),
+            Ok(SweepLock::Held { .. }) => panic!("reported a directory as a held sweep lock"),
+        }
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_dir());
+        assert_eq!(
+            std::fs::read_to_string(path.join("inside")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&*state).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sweep_lock_is_released_by_a_panic_or_an_early_return_while_held() {
+        let state = temp_dir("sweep-lock-unwind");
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+            panic!("sweep pass panics while holding the lock");
+        });
+        assert!(unwound.is_err());
+        drop(sweep_acquired(try_acquire_sweep_lock(&state).unwrap()));
+
+        let pass = |state: &Path| -> std::io::Result<()> {
+            let _guard = sweep_acquired(try_acquire_sweep_lock(state)?);
+            std::fs::read_to_string(state.join("missing-input"))?;
+            Ok(())
+        };
+        assert!(pass(&state).is_err());
+        let _reacquired = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+    }
+
+    /// Env var [`sweep_lock_recovers_from_a_killed_holder_process`]'s
+    /// re-exec'd child checks: its value is the state dir whose sweep lock
+    /// it takes and keeps until killed.
+    const SWEEP_HOLD_VAR: &str = "MV_STATE_SWEEP_LOCK_TEST_HOLD_DIR";
+
+    #[test]
+    fn sweep_lock_recovers_from_a_killed_holder_process() {
+        if let Ok(state) = std::env::var(SWEEP_HOLD_VAR) {
+            let state = PathBuf::from(state);
+            let _guard = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+            std::fs::write(state.join("ready"), b"").unwrap();
+            // Never releases: only the parent's kill ends this child. The
+            // deadline only stops an orphan lingering, and exits without
+            // running the guard's drop either way.
+            thread::sleep(Duration::from_secs(120));
+            std::process::exit(3);
+        }
+
+        let state = temp_dir("sweep-lock-killed");
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tasks::tests::sweep_lock_recovers_from_a_killed_holder_process")
+            .arg("--nocapture")
+            .env(SWEEP_HOLD_VAR, &*state)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn helper child process");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !state.join("ready").exists() {
+            let exited = holder.try_wait().unwrap();
+            if exited.is_none() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let _ = holder.kill();
+            let output = holder.wait_with_output().unwrap();
+            panic!(
+                "holder child never took the sweep lock (exit {}); stderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let (pid, _) = sweep_held(try_acquire_sweep_lock(&state).unwrap());
+        assert_eq!(pid, u64::from(holder.id()));
+
+        holder.kill().unwrap();
+        assert!(!holder.wait().unwrap().success());
+
+        // The dead holder's marker is still on disk, but a stale marker
+        // never blocks: the next pass takes the lock and restamps it.
+        let _guard = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+        let marker: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state.join("sweep.lock")).unwrap())
+                .unwrap();
+        assert_eq!(marker["pid"].as_u64(), Some(u64::from(std::process::id())));
+    }
 }

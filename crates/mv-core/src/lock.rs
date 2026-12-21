@@ -572,4 +572,154 @@ mod tests {
         drop(inner);
         drop(outer);
     }
+
+    /// Env var [`a_killed_holder_process_releases_the_lock_to_a_new_process`]'s
+    /// re-exec'd children check: `hold:<path>` takes the lock and keeps it
+    /// until killed, `take:<path>` acquires it once and exits.
+    const DEATH_MODE_VAR: &str = "MV_CORE_LOCK_TEST_DEATH_MODE";
+
+    #[test]
+    fn a_killed_holder_process_releases_the_lock_to_a_new_process() {
+        // The lock is released only by `LockGuard::drop`, which a killed
+        // holder never runs. The kernel closing the dead holder's
+        // descriptor must still free the flock, or one crashed process
+        // would lock the fleet out until a human deleted the file.
+        if let Ok(mode) = std::env::var(DEATH_MODE_VAR) {
+            if let Some(path) = mode.strip_prefix("hold:") {
+                let path = PathBuf::from(path);
+                let _guard = acquire(&path, "test", Duration::from_secs(30)).unwrap();
+                fs::write(path.with_extension("ready"), b"").unwrap();
+                // Never releases: only the parent's kill ends this child.
+                // The deadline only stops an orphan lingering, and exits
+                // without running the guard's drop either way.
+                thread::sleep(Duration::from_secs(120));
+                std::process::exit(3);
+            }
+            if let Some(path) = mode.strip_prefix("take:") {
+                let path = PathBuf::from(path);
+                let guard = acquire(&path, "test", Duration::from_secs(10)).unwrap();
+                assert!(guard.file().is_some());
+                fs::write(path.with_extension("taken"), b"").unwrap();
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let spawn_child = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("lock::tests::a_killed_holder_process_releases_the_lock_to_a_new_process")
+                .arg("--nocapture")
+                .env(DEATH_MODE_VAR, format!("{mode}:{}", path.display()))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("failed to spawn helper child process")
+        };
+
+        let mut holder = spawn_child("hold");
+        let ready = path.with_extension("ready");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready.exists() {
+            let exited = holder.try_wait().unwrap();
+            if exited.is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let _ = holder.kill();
+            let output = holder.wait_with_output().unwrap();
+            panic!(
+                "holder child never acquired the lock (exit {}); stderr tail:\n{}",
+                output.status,
+                stderr_tail(&output.stderr, 40)
+            );
+        }
+
+        // The holder really holds it across processes before it dies.
+        let contended = acquire(&path, "test", Duration::from_millis(300));
+        assert!(
+            matches!(contended, Err(LockError::Timeout(_))),
+            "acquired a lock a live separate process holds"
+        );
+
+        holder.kill().unwrap();
+        let status = holder.wait().unwrap();
+        assert!(!status.success(), "holder exited cleanly instead of dying");
+
+        let taker = spawn_child("take").wait_with_output().unwrap();
+        assert!(
+            taker.status.success(),
+            "a new process could not take the dead holder's lock (exit {}); stderr tail:\n{}",
+            taker.status,
+            stderr_tail(&taker.stderr, 40)
+        );
+        assert!(path.with_extension("taken").exists());
+    }
+
+    #[test]
+    fn a_panic_while_holding_releases_the_lock_for_this_and_other_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+
+        let path_for_holder = path.clone();
+        let relocked_with_own_descriptor = thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(|| {
+                let _guard = acquire(&path_for_holder, "test", Duration::from_secs(5)).unwrap();
+                panic!("holder panics while holding the lock");
+            });
+            assert!(unwound.is_err());
+            // Unwinding dropped the guard, so this thread no longer counts
+            // as a holder: acquiring again must open and flock a descriptor
+            // of its own rather than hand back a no-op reentrant guard.
+            let again = acquire(&path_for_holder, "test", Duration::from_secs(5)).unwrap();
+            again.file().is_some()
+        })
+        .join()
+        .unwrap();
+        assert!(
+            relocked_with_own_descriptor,
+            "a panicked guard left its thread marked as still holding the lock"
+        );
+
+        let path_for_other = path.clone();
+        thread::spawn(move || acquire(&path_for_other, "test", Duration::from_millis(500)))
+            .join()
+            .unwrap()
+            .expect("another thread could not acquire after the holder panicked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), b"keep me\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        match acquire(&path, "test", Duration::from_secs(5)) {
+            Err(LockError::Io(err)) => {
+                assert_eq!(err.raw_os_error(), Some(Errno::ISDIR.raw_os_error()));
+            }
+            Ok(_guard) => panic!("acquired a lock on a directory"),
+            Err(other) => panic!("expected an io error, got {other:?}"),
+        }
+
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(path.join("inside")).unwrap(), b"keep me\n");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // A refused open must not leave the path marked as held, or the
+        // next acquire would "re-enter" without ever taking a lock.
+        fs::remove_file(path.join("inside")).unwrap();
+        fs::remove_dir(&path).unwrap();
+        let guard = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+        assert!(guard.file().is_some());
+    }
 }

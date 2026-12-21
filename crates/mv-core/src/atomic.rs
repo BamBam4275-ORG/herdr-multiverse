@@ -60,14 +60,43 @@ where
     })?;
 
     let mut tmp = NamedTempFile::new_in(dir)?;
+    fault(Step::Write)?;
     io::Write::write_all(&mut tmp, contents)?;
+    fault(Step::Mode)?;
     set_file_mode(tmp.as_file(), mode)?;
+    fault(Step::Sync)?;
     tmp.as_file().sync_all()?;
     before_persist(&tmp)?;
+    fault(Step::Rename)?;
     tmp.persist(path).map_err(|e| e.error)?;
 
+    fault(Step::FsyncDir)?;
     fsync_dir(dir)?;
     Ok(())
+}
+
+/// One fallible step of an atomic write, named so this module's unit tests
+/// can inject a failure, or a concurrent change, just before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Write,
+    Mode,
+    Sync,
+    Rename,
+    FsyncDir,
+}
+
+/// Test-only fault seam called before each [`Step`]. Outside `cfg(test)` it
+/// is an inlined `Ok(())`, so production runs exactly the unseamed sequence.
+#[cfg(not(test))]
+#[inline]
+fn fault(_step: Step) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn fault(step: Step) -> io::Result<()> {
+    tests::run_fault(step)
 }
 
 /// Create `dir` and atomically replace named files using held directory
@@ -182,11 +211,16 @@ fn write_atomic_files_nofollow_hook(
             }
         };
         let written = (|| -> io::Result<()> {
+            fault(Step::Write)?;
             io::Write::write_all(&mut temp, contents)?;
+            fault(Step::Mode)?;
             set_file_mode(&temp, *mode)?;
+            fault(Step::Sync)?;
             temp.sync_all()?;
             verify()?;
+            fault(Step::Rename)?;
             renameat(parent, temp_name.as_str(), parent, *name)?;
+            fault(Step::FsyncDir)?;
             parent.sync_all()?;
             verify()
         })();
@@ -381,6 +415,64 @@ fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    type FaultHook = Box<dyn FnMut(Step) -> io::Result<()>>;
+
+    thread_local! {
+        static FAULT: RefCell<Option<FaultHook>> = const { RefCell::new(None) };
+    }
+
+    /// [`fault`]'s test body: run this thread's installed hook, if any.
+    pub(super) fn run_fault(step: Step) -> io::Result<()> {
+        FAULT.with(|hook| match hook.borrow_mut().as_mut() {
+            Some(hook) => hook(step),
+            None => Ok(()),
+        })
+    }
+
+    /// Run `body` with `hook` called before every [`Step`] on this thread,
+    /// uninstalling it afterwards even if `body` panics.
+    fn with_fault<T>(
+        hook: impl FnMut(Step) -> io::Result<()> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        struct Uninstall;
+        impl Drop for Uninstall {
+            fn drop(&mut self) {
+                FAULT.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        FAULT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let _uninstall = Uninstall;
+        body()
+    }
+
+    /// A hook failing only the `nth` (0-based) occurrence of `step`.
+    fn fail_at(step: Step, nth: usize) -> impl FnMut(Step) -> io::Result<()> {
+        let mut seen = 0;
+        move |at| {
+            if at != step {
+                return Ok(());
+            }
+            seen += 1;
+            if seen == nth + 1 {
+                Err(io::Error::other(format!("injected {step:?} failure")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
 
     #[test]
     fn nofollow_cleanup_trims_empty_parents_but_keeps_root_and_neighbors() {
@@ -656,5 +748,219 @@ mod tests {
         let err = create_owner_read_write_only(&link, b"new").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&target).unwrap(), "victim");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_atomic_onto_a_directory_fails_the_rename_and_leaves_it_and_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), b"keep me").unwrap();
+
+        let err = write_atomic(&path, b"new").unwrap_err();
+
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::ISDIR.raw_os_error()),
+            "{err}"
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().is_dir());
+        assert_eq!(fs::read(path.join("inside")).unwrap(), b"keep me");
+        assert_eq!(entries(&path), ["inside"]);
+        assert_eq!(entries(dir.path()), ["store.json"]);
+    }
+
+    /// Every step up to and including the rename can fail without the
+    /// destination ever seeing the new bytes or mode, and the temp file
+    /// is removed on the way out.
+    #[test]
+    #[cfg(unix)]
+    fn write_atomic_failures_up_to_the_rename_keep_the_old_file_and_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for step in [Step::Write, Step::Mode, Step::Sync, Step::Rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.json");
+            write_atomic(&path, b"old").unwrap();
+
+            let err = with_fault(fail_at(step, 0), || {
+                write_atomic_with_mode(&path, b"new-and-longer", 0o644)
+            })
+            .unwrap_err();
+
+            assert_eq!(err.to_string(), format!("injected {step:?} failure"));
+            assert_eq!(fs::read(&path).unwrap(), b"old", "{step:?}");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{step:?}"
+            );
+            assert_eq!(entries(dir.path()), ["store.json"], "{step:?}");
+        }
+    }
+
+    /// A failed directory fsync comes after the rename: the whole new file
+    /// is already published, never a torn one, and the error still reaches
+    /// the caller so it knows durability is unconfirmed.
+    #[test]
+    fn write_atomic_directory_fsync_failure_is_reported_after_a_whole_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        write_atomic(&path, b"old").unwrap();
+
+        let err = with_fault(fail_at(Step::FsyncDir, 0), || {
+            write_atomic(&path, b"new-and-longer")
+        })
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "injected FsyncDir failure");
+        assert_eq!(fs::read(&path).unwrap(), b"new-and-longer");
+        assert_eq!(entries(dir.path()), ["store.json"]);
+    }
+
+    /// The documented partial publication, made explicit: files are
+    /// published one at a time, so a failure on the second file leaves the
+    /// first one already replaced. The failed file keeps its old bytes
+    /// unless its own rename already happened, its temp is removed, and
+    /// nothing outside the target directory changes.
+    #[test]
+    fn nofollow_batch_failure_on_a_later_file_keeps_earlier_publications_and_no_temp() {
+        for step in [
+            Step::Write,
+            Step::Mode,
+            Step::Sync,
+            Step::Rename,
+            Step::FsyncDir,
+        ] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let root = sandbox.path().canonicalize().unwrap();
+            let dir = root.join("bin");
+            let neighbor = root.join("neighbor");
+            fs::create_dir(&neighbor).unwrap();
+            fs::write(neighbor.join("second"), b"neighbor").unwrap();
+            write_atomic_files_nofollow(
+                &dir,
+                &[("first", b"old-1", 0o644), ("second", b"old-2", 0o644)],
+            )
+            .unwrap();
+
+            let err = with_fault(fail_at(step, 1), || {
+                write_atomic_files_nofollow(
+                    &dir,
+                    &[("first", b"new-1", 0o755), ("second", b"new-2", 0o755)],
+                )
+            })
+            .unwrap_err();
+
+            assert_eq!(err.to_string(), format!("injected {step:?} failure"));
+            assert_eq!(fs::read(dir.join("first")).unwrap(), b"new-1", "{step:?}");
+            let second: &[u8] = if step == Step::FsyncDir {
+                b"new-2"
+            } else {
+                b"old-2"
+            };
+            assert_eq!(fs::read(dir.join("second")).unwrap(), second, "{step:?}");
+            assert_eq!(entries(&dir), ["first", "second"], "{step:?}");
+            assert_eq!(fs::read(neighbor.join("second")).unwrap(), b"neighbor");
+            assert_eq!(entries(&root), ["bin", "neighbor"], "{step:?}");
+        }
+    }
+
+    /// The doc's concurrent-rename case mid-batch: the directory is swapped
+    /// for a replacement while the second file is being written. The batch
+    /// refuses, the first file stays published in the original (moved)
+    /// directory, the second file's temp is removed there, and the
+    /// replacement directory is never written.
+    #[test]
+    fn nofollow_batch_swap_mid_batch_refuses_with_partial_publication_in_the_original() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let dir = root.join("parent/bin");
+        write_atomic_files_nofollow(
+            &dir,
+            &[("first", b"old-1", 0o644), ("second", b"old-2", 0o644)],
+        )
+        .unwrap();
+        let moved = root.join("moved");
+        let replacement = root.join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("first"), b"victim-1").unwrap();
+        fs::write(replacement.join("second"), b"victim-2").unwrap();
+
+        let (swap_dir, swap_moved, swap_replacement) =
+            (dir.clone(), moved.clone(), replacement.clone());
+        let mut writes = 0;
+        let err = with_fault(
+            move |step| {
+                if step == Step::Write {
+                    writes += 1;
+                    if writes == 2 {
+                        fs::rename(&swap_dir, &swap_moved)?;
+                        fs::rename(&swap_replacement, &swap_dir)?;
+                    }
+                }
+                Ok(())
+            },
+            || {
+                write_atomic_files_nofollow(
+                    &dir,
+                    &[("first", b"new-1", 0o755), ("second", b"new-2", 0o755)],
+                )
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("directory changed"), "{err}");
+        assert_eq!(fs::read(moved.join("first")).unwrap(), b"new-1");
+        assert_eq!(fs::read(moved.join("second")).unwrap(), b"old-2");
+        assert_eq!(entries(&moved), ["first", "second"]);
+        assert_eq!(fs::read(dir.join("first")).unwrap(), b"victim-1");
+        assert_eq!(fs::read(dir.join("second")).unwrap(), b"victim-2");
+        assert_eq!(entries(&dir), ["first", "second"]);
+    }
+
+    /// Extends `nofollow_batch_refuses_symlinks_in_any_component` from the
+    /// first and final components to every one: a symlink at any depth of
+    /// `tree/a/b/c/bin` is refused even though the target holds the rest of
+    /// the path, so following it would have succeeded.
+    #[test]
+    fn nofollow_batch_refuses_a_symlink_at_every_intermediate_component() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let components = ["a", "b", "c", "bin"];
+        for linked in 0..components.len() {
+            let sandbox = tempfile::tempdir().unwrap();
+            let root = sandbox.path().canonicalize().unwrap();
+            let real: PathBuf = components[..linked]
+                .iter()
+                .fold(root.join("tree"), |path, name| path.join(name));
+            fs::create_dir_all(&real).unwrap();
+            let target = root.join("target");
+            let resolved: PathBuf = components[linked + 1..]
+                .iter()
+                .fold(target.clone(), |path, name| path.join(name));
+            fs::create_dir_all(&resolved).unwrap();
+            fs::set_permissions(&resolved, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&target, real.join(components[linked])).unwrap();
+            let dir = components
+                .iter()
+                .fold(root.join("tree"), |path, name| path.join(name));
+
+            // Refused while walking the components, before any descriptor
+            // on the target is held, not only by the later identity check.
+            let err = write_atomic_files_nofollow(&dir, &[("tool", b"changed", 0o755)])
+                .expect_err("followed a symlink");
+            assert!(
+                err.to_string().contains("not a real directory"),
+                "component {linked}: {err}"
+            );
+            assert!(entries(&resolved).is_empty(), "component {linked}");
+            assert_eq!(
+                fs::metadata(&resolved).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "component {linked}"
+            );
+        }
     }
 }

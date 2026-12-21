@@ -1906,6 +1906,69 @@ mod tests {
         assert!(acquired);
     }
 
+    #[test]
+    fn lifecycle_lock_is_released_when_its_holder_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let rewritten = thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(|| {
+                let _lock = acquire_lock_with_timeout(&state_dir, Duration::from_secs(5)).unwrap();
+                panic!("holder panics while holding the lifecycle lock");
+            });
+            assert!(unwound.is_err());
+            // This thread no longer counts as a holder: acquiring again
+            // takes a real descriptor, so it restamps the PID marker
+            // rather than returning as a silent reentrant no-op.
+            fs::write(lock_path(&state_dir), b"stale\n").unwrap();
+            let _lock = acquire_lock_with_timeout(&state_dir, Duration::from_secs(5)).unwrap();
+            fs::read_to_string(lock_path(&state_dir)).unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rewritten, format!("{}\n", std::process::id()));
+
+        let state_dir = dir.path().to_path_buf();
+        let acquired = thread::spawn(move || {
+            acquire_lock_with_timeout(&state_dir, Duration::from_millis(500)).is_ok()
+        })
+        .join()
+        .unwrap();
+        assert!(acquired, "another thread could not acquire after a panic");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lifecycle_lock_path_occupied_by_a_directory_maps_to_io_and_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = lock_path(dir.path());
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("inside"), b"keep me\n").unwrap();
+
+        match acquire_lock_with_timeout(dir.path(), Duration::from_secs(5)) {
+            Err(LifecycleManifestError::Io(err)) => assert_eq!(
+                err.raw_os_error(),
+                Some(rustix::io::Errno::ISDIR.raw_os_error()),
+                "{err}"
+            ),
+            Ok(_) => panic!("took a directory as the lifecycle lock"),
+            Err(other) => panic!("expected LifecycleManifestError::Io, got {other:?}"),
+        }
+        assert!(fs::symlink_metadata(&path).unwrap().is_dir());
+        assert_eq!(fs::read(path.join("inside")).unwrap(), b"keep me\n");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(lifecycle_dir(dir.path())).unwrap().count(), 1);
+
+        // A refused open leaves nothing marked held: once the directory
+        // is gone, the next acquire takes a real lock and stamps its PID.
+        fs::remove_file(path.join("inside")).unwrap();
+        fs::remove_dir(&path).unwrap();
+        let _lock = acquire_lock_with_timeout(dir.path(), Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn lock_pid_is_written_through_the_held_descriptor_not_the_path() {
