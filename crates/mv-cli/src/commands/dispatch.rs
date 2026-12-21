@@ -1679,6 +1679,25 @@ impl engine_dispatch::AccountLookup for ConfigAccounts<'_> {
     }
 }
 
+/// Stamp `task_id`'s owning lane as reviewed after a Critic started. The
+/// plan already refused unreadable history, so a log that became unreadable
+/// since then is a warning: the marker is skipped rather than written
+/// against `task_id` itself, which may not be the lane that was reviewed.
+fn record_reviewed_lane(project_root: &Path, task_id: &str, reviewed_commit: Option<&str>) {
+    match engine_dispatch::resolve_reviewing_lane_in_root(project_root, task_id) {
+        Ok(target) => {
+            mv_state::worktrees::record_reviewed(
+                project_root,
+                &target.lane_task_id,
+                reviewed_commit,
+            );
+        }
+        Err(error) => {
+            eprintln!("warning: review marker for {task_id:?} not recorded: {error}");
+        }
+    }
+}
+
 /// Read only this project's dispatch history; planning never creates an index.
 /// Also the live [`engine_dispatch::ReviewBudget`]: the rolling 24h Critic
 /// count comes from [`engine_dispatch::recent_reviewer_dispatch_count`].
@@ -1691,7 +1710,7 @@ impl engine_dispatch::RoutingLookup for ProjectRouting<'_> {
         &self,
         project: &str,
         task_id: &str,
-    ) -> Option<engine_dispatch::LoggedDispatch> {
+    ) -> Result<Option<engine_dispatch::LoggedDispatch>, mv_state::log::HistoryUnreadable> {
         engine_dispatch::ProjectLogRouting {
             project: self.project,
             root: self.root,
@@ -4726,15 +4745,7 @@ impl Engine for RealEngine {
                 ) {
                     let reviewed_commit = request.commits.last().map(String::as_str);
                     for task_id in &store.reviewing {
-                        let target = engine_dispatch::resolve_reviewing_lane_in_root(
-                            &store.project_root,
-                            task_id,
-                        );
-                        mv_state::worktrees::record_reviewed(
-                            &store.project_root,
-                            &target.lane_task_id,
-                            reviewed_commit,
-                        );
+                        record_reviewed_lane(&store.project_root, task_id, reviewed_commit);
                     }
                 }
                 // Python `cli.py:3791-3864`: `--wait` blocks here, after the
@@ -5146,11 +5157,10 @@ fn queued_brief(store: &mut RealDispatchStore, role_display: &str) -> Result<Str
 /// start any project's ticket. `scope` only shapes the output, per
 /// [`drain_lines`]: `None` (sweep, or the hub's widened reconcile) for the
 /// whole fleet, else the projects the triggering command was run for.
-pub(super) fn drain_queue(config_path: &Path, scope: Option<&[String]>) -> Vec<String> {
-    drain_queue_checked(config_path, scope, false)
-}
-
-/// Reconcile skips unreadable project histories before any ticket cleanup.
+///
+/// Both callers skip unreadable project histories before any ticket
+/// cleanup: such a project's tickets stay queued, named, and the rest of
+/// the fleet drains as usual.
 pub(super) fn drain_queue_for_reconcile(
     config_path: &Path,
     scope: Option<&[String]>,
@@ -6030,13 +6040,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         ) {
             let reviewed_commit = commits.last().map(String::as_str);
             for task_id in &store.reviewing {
-                let target =
-                    engine_dispatch::resolve_reviewing_lane_in_root(&store.project_root, task_id);
-                mv_state::worktrees::record_reviewed(
-                    &store.project_root,
-                    &target.lane_task_id,
-                    reviewed_commit,
-                );
+                record_reviewed_lane(&store.project_root, task_id, reviewed_commit);
             }
         }
         Ok(format!(
@@ -6507,7 +6511,8 @@ impl RealDispatchStore {
             &[]
         };
         for task in &self.reviewing {
-            let target = engine_dispatch::resolve_reviewing_lane_in_root(&self.project_root, task);
+            let target = engine_dispatch::resolve_reviewing_lane_in_root(&self.project_root, task)
+                .map_err(|error| RunnerError::Refused(format!("--reviewing {task:?}: {error}")))?;
             let lane = target.lane_task_id.as_str();
             parts.push(format!("\n### Lane {lane}"));
             if policy.scope == "diff" {
@@ -6757,9 +6762,12 @@ impl RealDispatchStore {
                 .iter()
                 .map(|task| {
                     engine_dispatch::resolve_reviewing_lane_in_root(&self.project_root, task)
-                        .lane_task_id
+                        .map(|target| target.lane_task_id)
+                        .map_err(|error| {
+                            RunnerError::Refused(format!("--reviewing {task:?}: {error}"))
+                        })
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             brief.review_scope_section = self.review_scope()?;
             let rp = &self.config.review_policy;
             brief.review_policy = format!(
@@ -10783,14 +10791,16 @@ review_scope = "repo"
             routing
                 .dispatch_for_task("sandbox", "lane")
                 .unwrap()
+                .unwrap()
                 .account
                 .as_deref(),
             Some("new")
         );
-        assert!(routing.dispatch_for_task("elsewhere", "lane").is_none());
-        assert!(routing.dispatch_for_task("sandbox", "unknown").is_none());
+        assert_eq!(routing.dispatch_for_task("elsewhere", "lane"), Ok(None));
+        assert_eq!(routing.dispatch_for_task("sandbox", "unknown"), Ok(None));
         assert!(routing
             .dispatch_for_task("sandbox", "missing-account")
+            .unwrap()
             .unwrap()
             .account
             .is_none());

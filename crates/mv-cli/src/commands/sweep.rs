@@ -157,6 +157,17 @@
 //! `<state>/routing-retry/<project>.json` (atomic
 //! write) until a later pass with a listing appends cleanly and clears it.
 //! See `degraded_notes`. Exit codes are unchanged.
+//!
+//! A malformed `agent list` reply (no `result.agents` array, a record that
+//! is not an object or has no string `pane_id`) is a failed listing too:
+//! [`mv_state::tasks::checked_live_agents`] reads it through mv-herdr's
+//! strict parser and names the reason on stderr. Without a listing the
+//! tick drains nothing (`queue: N waiting; drain skipped ...`) and the
+//! next tick retries. A project whose `routing.log` exists but cannot be
+//! read prints `<project>: degraded: routing history unreadable: <path>:
+//! <reason>; reconcile skipped` in place of its summary line and is
+//! skipped; the drain leaves that project's tickets queued, and the other
+//! projects are swept as usual.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -441,6 +452,25 @@ fn dirty_done_notes(
             ))
         })
         .collect()
+}
+
+/// A project whose routing history cannot be read: the board's own
+/// wording, in place of the summary line a pass would have printed.
+fn unreadable_history_line(project: &str, error: &mv_state::log::HistoryUnreadable) -> String {
+    format!("{project}: degraded: {error}; reconcile skipped")
+}
+
+/// The queue line for a tick that had no trustworthy Herdr listing, so it
+/// drained nothing: `None` when no ticket waits (or the store cannot be
+/// read, which the next drain reports itself), so a quiet queue stays
+/// quiet.
+fn drain_skipped_line(state_dir: &Path) -> Option<String> {
+    let snapshot = mv_state::queue_store::QueueStore::new(state_dir)
+        .snapshot()
+        .ok()?;
+    let waiting = snapshot.waiting.len();
+    (waiting > 0)
+        .then(|| format!("queue: {waiting} waiting; drain skipped (herdr listing unavailable)"))
 }
 
 /// `"1 outcome"` / `"2 outcomes"`.
@@ -2971,6 +3001,15 @@ fn run_with(
             // to sweep; `doctor` already flags this project separately.
             continue;
         };
+        // A routing log that exists but cannot be read must never fold as
+        // a project with no history: name it, skip this project's whole
+        // pass (reconcile, reclaim, nudges, backlog close), and go on with
+        // the rest of the fleet. The drain below checks each ticket's
+        // project the same way, so its queued starts wait too.
+        if let Err(error) = mv_state::log::probe_history_for_root(path) {
+            println!("{}", unreadable_history_line(&project.name, &error));
+            continue;
+        }
         let (report, tasks) = mv_state::tasks::sweep_project_with_live(
             path,
             dry_run,
@@ -3359,9 +3398,16 @@ fn run_with(
     // An empty queue is a no-op with no output; a halt, read-only mode, or
     // an unreachable Herdr starts nothing and keeps every ticket. A sweep
     // is the fleet's own pass, so its output is unscoped: every ticket's
-    // line, each naming its project.
+    // line, each naming its project. A ticket whose project history is
+    // unreadable stays queued, named. Without a trustworthy listing (a
+    // failed or malformed `agent list`) this tick makes no drain decision
+    // at all; the next tick retries.
     if !dry_run {
-        for line in super::dispatch::drain_queue(&config_path, None) {
+        if live.is_some() {
+            for line in super::dispatch::drain_queue_for_reconcile(&config_path, None) {
+                println!("{line}");
+            }
+        } else if let Some(line) = drain_skipped_line(&state_dir) {
             println!("{line}");
         }
     }

@@ -77,6 +77,16 @@
 //! under the project for each. A Herdr listing the status cycle could not
 //! get is `producer.herdr_ok: false`, as before.
 //!
+//! A project whose `routing.log` exists but cannot be read (a directory, a
+//! symlink, another non-regular file, a failed open) gets an `error`
+//! string, `routing history unreadable: <project-relative file>: <fixed
+//! reason>`, and every history-derived field is `null`: `lanes.*`,
+//! `owed_replies`, `unread_mail`, `p1_open`, `seat_lanes`,
+//! `borrowed_critics`, `degraded.damaged_routing_lines`, and its
+//! `fleet.own_queues[].used`. Never the `0` or `[]` an empty fold would
+//! give. The `error` key is absent for a readable history, so existing
+//! documents are unchanged; plain `status` prints it as a `degraded:` line.
+//!
 //! No-secrets rule (§5): the document carries names, counts, percentages,
 //! enums and UTC timestamps only. No path, URL, host, credential, account
 //! identity, pane/dialog/brief/mail text, `BlockingPrompt.quote`, free-text
@@ -198,7 +208,8 @@ struct Fleet {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct OwnQueue {
     project: String,
-    used: u32,
+    /// Open worker lanes; `null` when the project's history is unreadable.
+    used: Option<u32>,
     max_lanes: u32,
     seat: Option<String>,
 }
@@ -389,8 +400,9 @@ struct ProjectStatus {
     seat_caps: BTreeMap<String, u32>,
     /// A pinned project whose Critic reviews on the pinned seat's vendor.
     single_vendor_review: bool,
-    /// Dispatch records that used the explicit cross-vendor Critic exception.
-    borrowed_critics: Vec<BorrowedCritic>,
+    /// Dispatch records that used the explicit cross-vendor Critic exception;
+    /// `null` when the project's history is unreadable.
+    borrowed_critics: Option<Vec<BorrowedCritic>>,
     /// This project's lanes per capped or pinned seat; `null` when the
     /// project's history cannot be read (placeholder path).
     seat_lanes: Option<Vec<ProjectSeatLanes>>,
@@ -400,6 +412,12 @@ struct ProjectStatus {
     /// absent for a healthy project, so existing documents are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     degraded: Option<Degraded>,
+    /// Why the project's routing history could not be read
+    /// (`routing history unreadable: <path>: <reason>`). Every
+    /// history-derived field is then `null`, never `0` or `[]`. The key is
+    /// absent for a readable history, so existing documents are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 /// A project's routing history is incomplete: outcomes a sweep could not
@@ -411,8 +429,9 @@ struct Degraded {
     unrecorded_outcomes: u32,
     /// When the pending sweep retry began; `null` when none is pending.
     retry_since: Option<String>,
-    /// Routing lines that failed to parse and were skipped; `0` when none.
-    damaged_routing_lines: u32,
+    /// Routing lines that failed to parse and were skipped; `0` when none,
+    /// `null` when the history cannot be read at all.
+    damaged_routing_lines: Option<u32>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -538,7 +557,10 @@ fn render_text(
                 parts.push("critic may borrow".to_owned());
             }
             out.push_str(&format!("  {}  {}\n", project.name, parts.join(" · ")));
-            for borrowed in &project.borrowed_critics {
+            if let Some(error) = &project.error {
+                out.push_str(&format!("    degraded: {error}\n"));
+            }
+            for borrowed in project.borrowed_critics.iter().flatten() {
                 out.push_str(&format!("    borrowed critic: {}\n", borrowed.task));
             }
             if let Some(entry) = &project.github {
@@ -555,12 +577,10 @@ fn render_text(
                         degraded.retry_since.as_deref().unwrap_or("unknown"),
                     ));
                 }
-                if degraded.damaged_routing_lines > 0 {
+                if let Some(damaged) = degraded.damaged_routing_lines.filter(|n| *n > 0) {
                     out.push_str(&format!(
                         "    degraded: {}\n",
-                        super::board_data::damaged_lines_skipped(
-                            degraded.damaged_routing_lines as usize
-                        ),
+                        super::board_data::damaged_lines_skipped(damaged as usize),
                     ));
                 }
             }
@@ -1342,13 +1362,21 @@ fn attach_github(projects: &mut [ProjectStatus], state_dir: &Path) {
 fn attach_degraded(projects: &mut [ProjectStatus], config: &Config, state_dir: &Path) {
     for status in projects {
         let marker = mv_state::tasks::read_routing_retry(state_dir, &status.name);
-        let damaged = config
-            .projects
-            .get(&status.name)
-            .and_then(|project| project.path.value())
-            .map(|raw| mv_state::tasks::damaged_routing_lines(Path::new(raw)))
-            .unwrap_or(0);
-        if marker.is_none() && damaged == 0 {
+        // An unreadable history has no damaged-line count to give; its
+        // `error` already says why.
+        let damaged = if status.error.is_some() {
+            None
+        } else {
+            Some(
+                config
+                    .projects
+                    .get(&status.name)
+                    .and_then(|project| project.path.value())
+                    .map(|raw| mv_state::tasks::damaged_routing_lines(Path::new(raw)))
+                    .unwrap_or(0),
+            )
+        };
+        if marker.is_none() && damaged.unwrap_or(0) == 0 {
             continue;
         }
         status.degraded = Some(Degraded {
@@ -1357,7 +1385,7 @@ fn attach_degraded(projects: &mut [ProjectStatus], config: &Config, state_dir: &
                 .map(|marker| marker.tasks.len() as u32)
                 .unwrap_or(0),
             retry_since: marker.and_then(|marker| normalized_stamp(Some(&marker.since))),
-            damaged_routing_lines: damaged as u32,
+            damaged_routing_lines: damaged.map(|count| count as u32),
         });
     }
 }
@@ -1376,6 +1404,42 @@ fn projects(config: &Config, agents: Option<&[LiveAgent]>) -> Vec<ProjectStatus>
             status
         })
         .collect()
+}
+
+/// Why `project`'s routing history cannot be read, through the checked
+/// reader's own refusal; `None` for a readable or missing log and for a
+/// placeholder path. The no-secrets rule holds: the file is named relative
+/// to the project (`.multiverse/routing.log`, or the hub's
+/// `.multiverse/mail/routing.log`), and the reason is one fixed phrase,
+/// never the OS error text or an absolute path.
+fn history_error(project: &Project) -> Option<String> {
+    let root = Path::new(project.path.value()?);
+    let error = mv_state::log::probe_history_for_root(root).err()?;
+    Some(history_error_text(root, &error))
+}
+
+/// [`history_error`]'s wording for one refusal.
+fn history_error_text(root: &Path, error: &mv_state::log::HistoryUnreadable) -> String {
+    let file = error
+        .path
+        .strip_prefix(root)
+        .ok()
+        .filter(|relative| relative.starts_with(".multiverse"))
+        .map(|relative| relative.display().to_string())
+        .unwrap_or_else(|| ".multiverse/routing.log".to_string());
+    let reason = &error.reason;
+    let reason = if reason.starts_with("is a directory") {
+        "is a directory"
+    } else if reason.starts_with("is a symlink") {
+        "is a symlink"
+    } else if reason.starts_with("is not a regular file") {
+        "is not a regular file"
+    } else if reason.contains("ermission denied") {
+        "permission denied"
+    } else {
+        "could not be read"
+    };
+    format!("routing history unreadable: {file}: {reason}")
 }
 
 /// A project's routing-log history, or `None` for a placeholder path.
@@ -1397,7 +1461,9 @@ fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus
         }
     }
     seats.sort();
-    status.seat_lanes = if seats.is_empty() {
+    status.seat_lanes = if status.error.is_some() {
+        None
+    } else if seats.is_empty() {
         Some(Vec::new())
     } else {
         project_tasks(project).map(|tasks| {
@@ -1412,13 +1478,15 @@ fn fill_placement(config: &Config, project: &Project, status: &mut ProjectStatus
                 .collect()
         })
     };
-    status.borrowed_critics = borrowed_critic_tasks(project)
-        .into_iter()
-        .map(|task| BorrowedCritic {
-            task,
-            borrowed_critic: true,
-        })
-        .collect();
+    status.borrowed_critics = status.error.is_none().then(|| {
+        borrowed_critic_tasks(project)
+            .into_iter()
+            .map(|task| BorrowedCritic {
+                task,
+                borrowed_critic: true,
+            })
+            .collect()
+    });
     status.single_vendor_review = placement.single_vendor_review();
     status.queue = placement.queue.as_str();
     status.max_lanes = placement.max_lanes;
@@ -1480,9 +1548,15 @@ fn own_queues(config: &Config) -> Vec<OwnQueue> {
         .filter_map(|project| {
             let placement = config.placement(&project.name);
             let max_lanes = placement.max_lanes?;
-            let used = project_tasks(project)
-                .map(|tasks| super::dispatch::worker_lane_count(&tasks))
-                .unwrap_or(0);
+            let used = if history_error(project).is_some() {
+                None
+            } else {
+                Some(
+                    project_tasks(project)
+                        .map(|tasks| super::dispatch::worker_lane_count(&tasks))
+                        .unwrap_or(0),
+                )
+            };
             Some(OwnQueue {
                 project: project.name.clone(),
                 used,
@@ -1525,16 +1599,25 @@ fn project_status(
         max_lanes: None,
         seat_caps: BTreeMap::new(),
         single_vendor_review: false,
-        borrowed_critics: Vec::new(),
+        borrowed_critics: Some(Vec::new()),
         seat_lanes: None,
         github: None,
         degraded: None,
+        error: None,
     };
     let Some(raw_path) = project.path.value() else {
         return status;
     };
     let root = Path::new(raw_path);
     status.passdown_state = Some(passdown_state(root));
+    status.last_cycle_at = last_cycle_at(root);
+    // Lanes, owed replies, unread mail and P1 backlog all fold the routing
+    // log. When it exists but cannot be read, they stay `null` beside an
+    // `error` naming the file, never the `0` an empty fold would give.
+    if let Some(error) = history_error(project) {
+        status.error = Some(error);
+        return status;
+    }
     if let Some(live) = agents {
         // Counts only, never a pane read; Herdr-`blocked` panes are read
         // once in `blocked()`.
@@ -1551,7 +1634,6 @@ fn project_status(
             .filter(|item| item.priority == "P1")
             .count() as u32,
     );
-    status.last_cycle_at = last_cycle_at(root);
     status
 }
 
@@ -3416,6 +3498,135 @@ path = "{project}"
         assert_eq!(github.behind, Some(3));
     }
 
+    /// Card `20261221-b-1996b4`: a routing log that exists but cannot be
+    /// read nulls every history-derived field of that project and names
+    /// the file in `error`, while a healthy sibling keeps its counts and
+    /// gets no `error` key. Revert check: drop the `history_error` early
+    /// return in `project_status` (or the gates in `fill_placement` and
+    /// `own_queues`) and the unreadable project reads `0`/`[]` again.
+    #[test]
+    fn unreadable_routing_history_is_null_with_an_error_never_zero() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mv-cli-status-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(&base).unwrap();
+        let broken = dir.path().join("broken");
+        let healthy = dir.path().join("healthy");
+        for root in [&broken, &healthy] {
+            std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        }
+        // A directory where the log should be: exists, cannot be read.
+        std::fs::create_dir(broken.join(".multiverse/routing.log")).unwrap();
+        std::fs::write(healthy.join(".multiverse/routing.log"), "").unwrap();
+        let toml = format!(
+            r#"
+[accounts.seat-one]
+kind = "codex"
+short = "s1"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[projects.broken]
+path = "{broken}"
+seat = "seat-one"
+queue = "own"
+max_lanes = 2
+
+[projects.healthy]
+path = "{healthy}"
+seat = "seat-one"
+queue = "own"
+max_lanes = 2
+"#,
+            broken = broken.display(),
+            healthy = healthy.display(),
+        );
+        let config = mv_config::load::load_config_str(&toml, &dir.path().join("config.toml"))
+            .expect("fixture config");
+        let state = dir.path().join("state");
+        let now = time::macros::datetime!(2026-12-21 00:00:00 UTC);
+        let doc = build(&config, &state, Some(&[][..]), now, |_| None);
+        let json: serde_json::Value = serde_json::from_str(&encode(&doc).unwrap()).unwrap();
+        let project = |name: &str| {
+            json["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|project| project["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let broken_json = project("broken");
+        assert_eq!(
+            broken_json["error"],
+            "routing history unreadable: .multiverse/routing.log: is a directory",
+            "{json}"
+        );
+        for field in [
+            "owed_replies",
+            "unread_mail",
+            "p1_open",
+            "seat_lanes",
+            "borrowed_critics",
+        ] {
+            assert!(broken_json[field].is_null(), "{field}: {broken_json}");
+        }
+        for lane in ["running", "blocked", "awaiting"] {
+            assert!(
+                broken_json["lanes"][lane].is_null(),
+                "{lane}: {broken_json}"
+            );
+        }
+        assert!(
+            !encode(&doc)
+                .unwrap()
+                .contains(&broken.display().to_string()),
+            "no absolute path in the feed: {json}"
+        );
+        let healthy_json = project("healthy");
+        assert!(healthy_json.get("error").is_none(), "{healthy_json}");
+        assert_eq!(healthy_json["lanes"]["running"], 0, "{healthy_json}");
+        assert_eq!(healthy_json["p1_open"], 0, "{healthy_json}");
+        assert_eq!(healthy_json["borrowed_critics"], serde_json::json!([]));
+        let own = json["fleet"]["own_queues"].as_array().unwrap();
+        let used = |name: &str| {
+            own.iter()
+                .find(|queue| queue["project"] == name)
+                .map(|queue| queue["used"].clone())
+                .unwrap()
+        };
+        assert!(used("broken").is_null(), "{json}");
+        assert_eq!(used("healthy"), 0, "{json}");
+
+        // A retry marker still shows, but the damaged-line count is
+        // unknown, not zero.
+        mv_state::tasks::write_routing_retry(
+            &state,
+            "broken",
+            &["20261221-builder-aaaaaa".to_string()],
+            "append failed",
+            now,
+        )
+        .unwrap();
+        let mut listed = projects(&config, None);
+        attach_degraded(&mut listed, &config, &state);
+        let broken_status = listed.iter().find(|p| p.name == "broken").unwrap();
+        assert_eq!(
+            broken_status
+                .degraded
+                .as_ref()
+                .unwrap()
+                .damaged_routing_lines,
+            None
+        );
+        let rendered = render_text(&listed, None, now);
+        assert!(
+            rendered.contains(
+                "    degraded: routing history unreadable: .multiverse/routing.log: is a directory\n"
+            ),
+            "{rendered}"
+        );
+    }
+
     /// Card `20261218-b-79595e`: a pending sweep retry marker and damaged
     /// routing lines both show in `--json` (`projects[].degraded`) and in
     /// plain text; a healthy project has neither the key nor a line, and
@@ -3471,7 +3682,7 @@ path = "{project}"
             Some(Degraded {
                 unrecorded_outcomes: 2,
                 retry_since: Some("2026-12-17T23:00:00Z".to_string()),
-                damaged_routing_lines: 3,
+                damaged_routing_lines: Some(3),
             })
         );
         let json = encode(&doc).unwrap();
@@ -3507,7 +3718,7 @@ path = "{project}"
             Some(Degraded {
                 unrecorded_outcomes: 0,
                 retry_since: None,
-                damaged_routing_lines: 3,
+                damaged_routing_lines: Some(3),
             })
         );
     }

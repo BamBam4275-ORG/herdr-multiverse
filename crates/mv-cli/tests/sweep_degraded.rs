@@ -389,3 +389,136 @@ fn a_healthy_fleet_prints_no_degraded_output() {
     assert_code(&output, 0);
     assert!(!stdout(&output).contains("degraded"), "{}", stdout(&output));
 }
+
+/// Card `20261221-b-1996b4`: one project's `routing.log` exists but cannot
+/// be read. Sweep names it in place of that project's summary line, skips
+/// its reconcile, and still reconciles the healthy project (exit 0);
+/// `status --json` nulls the unreadable project's history fields beside an
+/// `error` naming the file, never `0` or `[]`; plain `status` prints it.
+/// Revert check: drop the `probe_history_for_root` skip in sweep's project
+/// loop and `recipient` prints an ordinary `in progress 0 -> 0` line.
+#[test]
+fn unreadable_history_skips_that_project_and_sweeps_the_rest() {
+    let sandbox = Sandbox::new();
+    seed_settled_unrecorded(&sandbox);
+    let broken = sandbox.recipient.join(".multiverse/routing.log");
+    fs::create_dir_all(&broken).unwrap();
+
+    let output = sandbox.cli(&["sweep"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(
+        text.lines().any(|line| line
+            == format!(
+                "recipient: degraded: routing history unreadable: {}: is a directory; \
+                 reconcile skipped",
+                broken.display()
+            )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("recipient: in progress"),
+        "no summary from an unread fold: {text}"
+    );
+    assert_eq!(
+        summary_line(&text, "sandbox"),
+        "sandbox: in progress 1 -> 0, recorded 1, reclaimed 0",
+        "the healthy project is still swept"
+    );
+    assert!(broken.is_dir(), "the unreadable log is left as it was");
+
+    let doc = status_json(&sandbox);
+    let recipient = project_json(&doc, "recipient");
+    assert_eq!(
+        recipient["error"], "routing history unreadable: .multiverse/routing.log: is a directory",
+        "{doc}"
+    );
+    for field in [
+        "owed_replies",
+        "unread_mail",
+        "p1_open",
+        "seat_lanes",
+        "borrowed_critics",
+    ] {
+        assert!(recipient[field].is_null(), "{field}: {doc}");
+    }
+    let sandbox_json = project_json(&doc, "sandbox");
+    assert!(sandbox_json.get("error").is_none(), "{doc}");
+    assert_eq!(sandbox_json["borrowed_critics"], serde_json::json!([]));
+    assert_eq!(sandbox_json["p1_open"], 0, "{doc}");
+
+    let output = sandbox.cli(&["status"]);
+    assert_code(&output, 0);
+    assert!(
+        stdout(&output).contains(
+            "    degraded: routing history unreadable: .multiverse/routing.log: is a directory\n"
+        ),
+        "{}",
+        stdout(&output)
+    );
+}
+
+/// Card `20261221-b-136511`: an `agent list` reply that exits 0 but is
+/// malformed (here a record with no string `pane_id`) is a failed listing,
+/// not an empty roster: sweep reconciles nothing, says so on the summary
+/// line, and names the reason on stderr. Revert check: put back the
+/// `filter_map` + `unwrap_or_default` reader in `HerdrAgents::list_checked`
+/// and the settled task is recorded against a roster Herdr never gave.
+#[test]
+fn a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty() {
+    let sandbox = Sandbox::new();
+    seed_settled_unrecorded(&sandbox);
+    let fake = sandbox
+        .command("true")
+        .get_envs()
+        .find(|(key, _)| *key == "HERDR_BIN_PATH")
+        .and_then(|(_, value)| value.map(PathBuf::from))
+        .expect("the sandbox names its fake Herdr");
+    let wrapper = sandbox.root.join("malformed-herdr.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = agent ] && [ \"$2\" = list ]; then\n  \
+             printf '%s\\n' '{{\"result\":{{\"agents\":[{{\"name\":\"ghost\"}}]}}}}'\n  exit 0\nfi\n\
+             exec \"{}\" \"$@\"\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&wrapper, 0o700);
+    let before = fs::read_to_string(routing_log(&sandbox)).unwrap();
+
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("HERDR_BIN_PATH", &wrapper)
+        .args(["sweep"])
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert_eq!(
+        summary_line(&text, "sandbox"),
+        "sandbox: in progress 1 -> 1, recorded 0, reclaimed 0; \
+         degraded: herdr listing unavailable; reconcile skipped"
+    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains(
+            "warning: herdr listing unavailable: herdr agent list's agents[0] has no string \"pane_id\""
+        ),
+        "{errors}"
+    );
+    assert_eq!(
+        fs::read_to_string(routing_log(&sandbox)).unwrap(),
+        before,
+        "nothing recorded from a malformed listing"
+    );
+
+    // The next tick with a well-formed listing retries and records it.
+    let output = sandbox.cli(&["sweep"]);
+    assert_code(&output, 0);
+    assert_eq!(
+        summary_line(&stdout(&output), "sandbox"),
+        "sandbox: in progress 1 -> 0, recorded 1, reclaimed 0"
+    );
+}
