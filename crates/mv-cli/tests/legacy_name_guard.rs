@@ -26,6 +26,7 @@
 mod support;
 
 use std::fs;
+use std::io::Write;
 
 use serde_json::Value;
 use support::{assert_code, stderr, stdout, Sandbox};
@@ -185,25 +186,37 @@ fn seed_legacy_dispatch_history(sandbox: &Sandbox) -> [String; 3] {
 }
 
 /// A backlog card whose `role` field was recorded under an old config key
-/// — the CLI's own `backlog add --role fixer` refuses that spelling on new
-/// input (`retired_role_inputs_exit_three_and_hint_at_current_names`,
-/// `cli_workflows.rs`), so this goes through `mv_state::backlog::add`
-/// directly, the same way `support::Sandbox::seed_task` writes a legacy
-/// routing-log line by hand instead of driving it through the CLI.
+/// — both the CLI and `mv_state::backlog::add` refuse that spelling on new
+/// input, so append its stored record directly, the same way
+/// `support::Sandbox::seed_task` writes legacy dispatch history by hand.
+/// Keep the versioned envelope and JSON string fields used by `backlog::add`.
 fn seed_legacy_backlog_card(sandbox: &Sandbox) -> String {
-    let item = mv_state::backlog::add(
-        &sandbox.project,
-        "Legacy-authored backlog card",
-        "sandbox",
-        "recorded before the role-key rename",
-        None,
-        None,
-        Some("fixer"),
-        "P2",
-        None,
+    let item = "20250101-b-abcdef";
+    let record = mv_state::log::encode_versioned(
+        "2025-01-01T00:00:00+00:00",
+        1,
+        "backlog",
+        &[
+            ("item", item),
+            ("state", "open"),
+            ("priority", "P2"),
+            ("title", "\"Legacy-authored backlog card\""),
+            ("why", "\"recorded before the role-key rename\""),
+            ("role", "fixer"),
+            ("by", "sandbox"),
+        ],
     )
-    .expect("role is just a free-form historical string on this write path");
-    item.item
+    .unwrap();
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(sandbox.project.join(".multiverse/routing.log"))
+        .unwrap();
+    writeln!(log, "{record}").unwrap();
+    let stored = mv_state::backlog::read_items(&sandbox.project, false);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].item, item);
+    assert_eq!(stored[0].role, "fixer");
+    item.to_string()
 }
 
 /// `.multiverse/orchestrator.md` — the pre-rename seed filename — present
@@ -313,6 +326,8 @@ fn board_all_read_only_never_leaks_a_retired_role_name() {
     let output = sandbox.cli(&["board", "--all", "--read-only"]);
     assert_code(&output, 0);
     let text = stdout(&output);
+    assert!(text.contains("Legacy-authored backlog card"), "{text}");
+    assert!(text.contains("builder"), "{text}");
     assert_no_retired_words("board --all --read-only (stdout)", &text);
     assert_no_retired_words("board --all --read-only (stderr)", &stderr(&output));
 
@@ -336,6 +351,9 @@ fn board_all_read_only_no_color_never_leaks_a_retired_role_name() {
     let output = sandbox.cli(&["board", "--all", "--read-only", "--no-color"]);
     assert_code(&output, 0);
     assert_surface_clean("board --all --read-only --no-color", &output);
+    let text = stdout(&output);
+    assert!(text.contains("Legacy-authored backlog card"), "{text}");
+    assert!(text.contains("builder"), "{text}");
 }
 
 #[test]
@@ -347,6 +365,9 @@ fn board_single_project_never_leaks_a_retired_role_name() {
     let output = sandbox.cli(&["board", "sandbox", "--read-only"]);
     assert_code(&output, 0);
     assert_surface_clean("board sandbox --read-only", &output);
+    let text = stdout(&output);
+    assert!(text.contains("Legacy-authored backlog card"), "{text}");
+    assert!(text.contains("builder"), "{text}");
 }
 
 // ---------------------------------------------------------------------
