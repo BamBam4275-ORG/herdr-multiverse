@@ -27,6 +27,7 @@ use std::path::Path;
 
 use time::{OffsetDateTime, UtcOffset};
 
+use mv_config::roles::Role;
 use mv_core::error::InvalidIdentifierError;
 use mv_core::id::is_valid_identifier;
 use mv_core::redact::redact_text;
@@ -335,6 +336,23 @@ fn validate_source(value: &str) -> Result<(), BacklogError> {
             reason: format!("{value:?} must be 1-64 ASCII characters, starting with a letter or digit; only letters, digits, '.', '_', '-' and '#' are allowed"),
         })
     }
+}
+
+fn validate_new_role(value: &str) -> Result<(), BacklogError> {
+    if !is_valid_identifier(value) {
+        return Err(invalid_identifier("role", value));
+    }
+    Role::from_config_key(value).map_err(|error| BacklogError::InvalidField {
+        field: "role".into(),
+        reason: match Role::from_any_config_key(value) {
+            Ok(role) => format!(
+                "retired role {value:?}; use {:?} instead",
+                role.config_key()
+            ),
+            Err(_) => error.to_string(),
+        },
+    })?;
+    Ok(())
 }
 
 fn is_valid_calendar_date(year: i64, month: u32, day: u32) -> bool {
@@ -819,6 +837,8 @@ pub fn read_items_from(records: &[LogRecord], open_only: bool) -> Vec<BacklogIte
 // ---------------------------------------------------------------------------
 
 /// Append one new, open backlog item to `project_root`'s own log.
+/// `role`, when supplied, must be a current role key; history reads keep
+/// accepting retired spellings without rewriting their stored values.
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     project_root: &Path,
@@ -843,9 +863,7 @@ pub fn add(
         validate_source(s)?;
     }
     if let Some(r) = role {
-        if !is_valid_identifier(r) {
-            return Err(invalid_identifier("role", r));
-        }
+        validate_new_role(r)?;
     }
     let due_value = match due {
         Some(d) if !d.is_empty() => {
@@ -1199,6 +1217,7 @@ fn validate_options(options: &[String], recommendation: u32) -> Result<Vec<Strin
 /// Append one new item straight into `asked` state: a question that exists
 /// on the board in BLOCKED the instant it is written, never passing
 /// through `open` at all.
+/// `role`, when supplied, must be a current role key, as in [`add`].
 #[allow(clippy::too_many_arguments)]
 pub fn ask(
     project_root: &Path,
@@ -1224,9 +1243,7 @@ pub fn ask(
         validate_source(s)?;
     }
     if let Some(r) = role {
-        if !is_valid_identifier(r) {
-            return Err(invalid_identifier("role", r));
-        }
+        validate_new_role(r)?;
     }
     let options_value = validate_options(options, recommendation)?;
 
@@ -1581,6 +1598,51 @@ mod tests {
         let project = TempProject::new();
         let err = add(&project.0, "x", "example", "", None, None, None, "P0", None).unwrap_err();
         assert!(matches!(err, BacklogError::InvalidPriority { .. }));
+    }
+
+    #[test]
+    fn retired_roles_name_the_replacement_before_add_or_ask_writes() {
+        for (retired, current) in [
+            ("orchestrator", "nexus"),
+            ("explorer", "scout"),
+            ("fixer", "builder"),
+            ("librarian", "archivist"),
+            ("reviewer", "critic"),
+            ("oracle", "seer"),
+            ("designer", "artisan"),
+            ("observer", "watcher"),
+        ] {
+            let project = TempProject::new();
+            let add_error = add(
+                &project.0,
+                "x",
+                "example",
+                "",
+                None,
+                None,
+                Some(retired),
+                "P2",
+                None,
+            )
+            .unwrap_err();
+            let ask_error = ask(
+                &project.0,
+                "ship?",
+                &["yes".into(), "no".into()],
+                1,
+                "example",
+                "",
+                None,
+                Some(retired),
+                "P2",
+                None,
+            )
+            .unwrap_err();
+            let expected = format!("role: retired role {retired:?}; use {current:?} instead");
+            assert_eq!(add_error.to_string(), expected);
+            assert_eq!(ask_error.to_string(), expected);
+            assert!(!project.log().path().exists());
+        }
     }
 
     #[test]
