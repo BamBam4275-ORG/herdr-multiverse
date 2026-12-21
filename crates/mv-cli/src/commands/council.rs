@@ -2007,13 +2007,13 @@ mod tests {
                         "result": {
                             "agents": [
                                 // Collision suffix: last segment is "2", not "ca".
-                                {"name": "proj-coun-ca-2", "agent_status": "working"},
+                                {"pane_id": "w1:p1", "name": "proj-coun-ca-2", "agent_status": "working"},
                                 // Same account, unknown — must not count.
-                                {"name": "proj-coun-ca", "agent_status": "unknown"},
+                                {"pane_id": "w1:p2", "name": "proj-coun-ca", "agent_status": "unknown"},
                                 // Name ends in a real short, but this lane never dispatched it.
-                                {"name": "a-human-pane-ca", "agent_status": "working"},
-                                {"name": "proj-coun-cb", "agent_status": "blocked"},
-                                {"name": "proj-coun-cb-idle", "agent_status": "idle"},
+                                {"pane_id": "w1:p3", "name": "a-human-pane-ca", "agent_status": "working"},
+                                {"pane_id": "w1:p4", "name": "proj-coun-cb", "agent_status": "blocked"},
+                                {"pane_id": "w1:p5", "name": "proj-coun-cb-idle", "agent_status": "idle"},
                             ]
                         }
                     })),
@@ -2089,7 +2089,7 @@ mod tests {
                     payload: Some(serde_json::json!({
                         "result": {
                             "agents": [
-                                {"name": "proj-buil-ca", "agent_status": "working"},
+                                {"pane_id": "w1:p6", "name": "proj-buil-ca", "agent_status": "working"},
                             ]
                         }
                     })),
@@ -2195,7 +2195,7 @@ mod tests {
                     payload: Some(serde_json::json!({
                         "result": {
                             "agents": [
-                                {"name": "proj-buil-ca-2", "agent_status": "working"},
+                                {"pane_id": "w1:p7", "name": "proj-buil-ca-2", "agent_status": "working"},
                             ]
                         }
                     })),
@@ -2233,7 +2233,7 @@ mod tests {
                     payload: Some(serde_json::json!({
                         "result": {
                             "agents": [
-                                {"name": "proj-buil-zz", "agent_status": "working"},
+                                {"pane_id": "w1:p8", "name": "proj-buil-zz", "agent_status": "working"},
                             ]
                         }
                     })),
@@ -2323,7 +2323,7 @@ mod tests {
                     payload: Some(serde_json::json!({
                         "result": {
                             "agents": [
-                                {"name": "proj-coun-ca-2", "agent_status": "working"},
+                                {"pane_id": "w1:p9", "name": "proj-coun-ca-2", "agent_status": "working"},
                             ]
                         }
                     })),
