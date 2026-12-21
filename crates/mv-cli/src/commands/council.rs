@@ -1268,9 +1268,12 @@ mod tests {
             &None,
         )
         .unwrap_err();
-        assert!(matches!(&error, EngineError::Refused(_)));
-        assert!(error.to_string().contains("routing history unreadable"));
-        assert!(error.to_string().contains("demo"));
+        let message = match error {
+            EngineError::Refused(message) => message,
+            other => panic!("expected Refused, got {other:?}"),
+        };
+        assert!(message.contains("routing history unreadable"), "{message}");
+        assert!(message.contains("demo"), "{message}");
     }
 
     /// Backlog `20261108-b-49556b`: `RealEngine::resolve` (`council.rs`

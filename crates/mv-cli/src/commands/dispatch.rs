@@ -8953,9 +8953,12 @@ mod tests {
         let error = fleet_capacity_snapshot(&config, "demo", None).unwrap_err();
         assert_eq!(error.path, log);
         let refusal = to_engine_error(error.into(), "Scout", "demo");
-        assert!(matches!(&refusal, EngineError::Refused(_)));
-        assert!(refusal.to_string().contains("demo"));
-        assert!(refusal.to_string().contains("routing history unreadable"));
+        let message = match refusal {
+            EngineError::Refused(message) => message,
+            other => panic!("expected Refused, got {other:?}"),
+        };
+        assert!(message.contains("demo"), "{message}");
+        assert!(message.contains("routing history unreadable"), "{message}");
         assert!(live_project_open(root.path(), &config, None).is_err());
         assert!(project_worker_lanes(root.path()).is_err());
         assert!(fleet_worker_occupancy(&config, None).is_err());
