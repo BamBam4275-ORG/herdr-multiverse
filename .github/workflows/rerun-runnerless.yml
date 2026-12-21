@@ -1,0 +1,44 @@
+name: rerun runnerless
+
+# Dispatched on main by the `runnerless-rerun` job at the end of CI, Release,
+# and conformance when one of their jobs failed or was cancelled. GitHub
+# cancels a hosted job that waited about 15 minutes without a runner (seen
+# on macos-latest); this reruns the failed jobs only when every one of them
+# was cancelled that way, at most twice per run. The decision rules live in
+# scripts/ci/rerun-runnerless.sh; see docs/release/publishing-checklist.md.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI, Release, or conformance run id to check
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rerun-runnerless-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: rerun jobs cancelled without a runner
+    timeout-minutes: 15
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rerun only if every failed job never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: scripts/ci/rerun-runnerless.sh rerun "$RUN_ID"
+      - name: Clean workspace temp artifacts
+        if: always()
+        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256

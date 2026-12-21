@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Runnerless-job rerun regressions.
+
+Feeds scripts/ci/rerun-runnerless.sh sample GitHub jobs JSON and checks the
+rerun/skip decision, then drives `rerun` mode against a fake `gh` on PATH
+that serves canned API responses and records every call. No network access
+and no real gh is used. Also checks that each hooked workflow's
+`runnerless-rerun` job needs every other job in that workflow.
+
+Requires jq, as the script does. Run with:
+    python3 -B scripts/ci/test_rerun_runnerless.py
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_workflows import collect_jobs, strip_yaml_comments
+
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts/ci/rerun-runnerless.sh"
+WORKFLOWS = REPO / ".github/workflows"
+HOOKED = ("ci.yml", "release.yml", "conformance.yml")
+SLUG = "owner/repo"
+RUN_ID = 50850992946
+
+FAKE_GH = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_DIR/calls.log"
+[ "$1" = api ] || { echo "fake gh: unexpected $*" >&2; exit 9; }
+shift
+method=GET
+if [ "$1" = -X ]; then method=$2; shift 2; fi
+key=$(printf '%s %s' "$method" "$1" | tr -c 'A-Za-z0-9' '_')
+count_file="$FAKE_GH_DIR/$key.count"
+n=$(cat "$count_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$count_file"
+if [ -f "$FAKE_GH_DIR/$key.$n" ]; then
+    cat "$FAKE_GH_DIR/$key.$n"
+elif [ -f "$FAKE_GH_DIR/$key" ]; then
+    cat "$FAKE_GH_DIR/$key"
+else
+    echo "fake gh: no response for $method $1" >&2
+    exit 1
+fi
+"""
+
+
+def job(name, conclusion, runner="", steps=0, queued_minutes=15):
+    """A GitHub jobs-API entry; runner="" and steps=0 is runnerless."""
+    end = f"2026-12-21T10:{queued_minutes:02d}:00Z"
+    return {
+        "name": name,
+        "status": "completed" if conclusion else "in_progress",
+        "conclusion": conclusion,
+        "runner_name": runner,
+        "steps": [{"name": f"step {i}"} for i in range(steps)],
+        "created_at": "2026-12-21T10:00:00Z",
+        "started_at": "2026-12-21T10:00:00Z",
+        "completed_at": end if conclusion else None,
+    }
+
+
+def real(name, conclusion="success"):
+    return job(name, conclusion, runner="GitHub Actions 7", steps=5, queued_minutes=4)
+
+
+RUNNERLESS = [
+    real("fmt"),
+    real("test"),
+    job("real macOS releases", "cancelled"),
+    job("darwin macos crates", "cancelled"),
+    job("request runnerless rerun", "success", runner="GitHub Actions 2", steps=2, queued_minutes=1),
+]
+
+
+def decide(jobs, attempt="1", raw=None):
+    stdin = raw if raw is not None else json.dumps({"total_count": len(jobs), "jobs": jobs})
+    return subprocess.run(
+        ["sh", str(SCRIPT), "decide", str(attempt)],
+        input=stdin, capture_output=True, text=True, check=False,
+    )
+
+
+def api_key(method, path):
+    return re.sub(r"[^A-Za-z0-9]", "_", f"{method} {path}")
+
+
+class DecideTests(unittest.TestCase):
+    def assert_rerun(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stdout.startswith("rerun: "), proc.stdout)
+
+    def assert_skip(self, proc, needle):
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stdout.startswith("skip: "), proc.stdout)
+        self.assertIn(needle, proc.stdout)
+
+    def test_all_runnerless_reruns(self):
+        proc = decide(RUNNERLESS)
+        self.assert_rerun(proc)
+        self.assertIn("2 job(s)", proc.stdout)
+        self.assertIn("real macOS releases, darwin macos crates", proc.stdout)
+
+    def test_runnerless_failure_conclusion_and_null_fields_rerun(self):
+        entry = job("build (aarch64-apple-darwin)", "failure")
+        entry["runner_name"] = None
+        entry["steps"] = None
+        self.assert_rerun(decide([real("verify"), entry]))
+
+    def test_mixed_real_failure_never_reruns(self):
+        proc = decide(RUNNERLESS + [real("clippy", "failure")])
+        self.assert_skip(proc, "clippy failure after running on a runner")
+
+    def test_cancelled_after_running_never_reruns(self):
+        proc = decide([real("darwin macos crates", "cancelled")])
+        self.assert_skip(proc, "after running on a runner")
+
+    def test_steps_without_runner_name_never_reruns(self):
+        proc = decide([job("darwin", "cancelled", steps=1)])
+        self.assert_skip(proc, "after running on a runner")
+
+    def test_timed_out_never_reruns(self):
+        proc = decide([job("darwin", "timed_out")])
+        self.assert_skip(proc, "concluded timed_out")
+
+    def test_short_cancel_is_a_person_or_concurrency_not_github(self):
+        proc = decide([job("darwin", "cancelled", queued_minutes=3)])
+        self.assert_skip(proc, "after 180s, under 840s")
+
+    def test_attempt_limit(self):
+        self.assert_rerun(decide(RUNNERLESS, attempt=2))
+        self.assert_skip(decide(RUNNERLESS, attempt=3), "attempt 3 reached the limit of 3")
+        self.assert_skip(decide(RUNNERLESS, attempt=4), "attempt 4")
+
+    def test_nothing_failed(self):
+        self.assert_skip(decide([real("fmt"), real("skipped", "skipped")]), "no failed or cancelled jobs")
+
+    def test_open_job(self):
+        self.assert_skip(decide(RUNNERLESS + [job("slow", None)]), "job still running: slow")
+
+    def test_bad_input_exits_2(self):
+        for attempt, raw in (("1", "not json"), ("1", '{"jobs": 3}'), ("x", None), ("0", None), ("", None)):
+            with self.subTest(attempt=attempt, raw=raw):
+                proc = decide(RUNNERLESS, attempt=attempt, raw=raw)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stdout, "")
+
+
+class RerunModeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="rerun-runnerless-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        gh = bindir / "gh"
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        self.env = dict(
+            os.environ,
+            PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            FAKE_GH_DIR=str(self.fake),
+            GITHUB_REPOSITORY=SLUG,
+            MV_RERUN_POLL_SECONDS="0",
+            MV_RERUN_POLL_LIMIT="3",
+        )
+        self.run_api = f"repos/{SLUG}/actions/runs/{RUN_ID}"
+
+    def serve(self, method, path, body, seq=None):
+        name = api_key(method, path) + (f".{seq}" if seq else "")
+        (self.fake / name).write_text(json.dumps(body))
+
+    def serve_run(self, status="completed", conclusion="failure", attempt=1,
+                  path=".github/workflows/ci.yml", seq=None, newest=RUN_ID, jobs=RUNNERLESS):
+        run = {
+            "id": RUN_ID, "status": status, "conclusion": conclusion,
+            "run_attempt": attempt, "path": path, "workflow_id": 42,
+            "head_branch": "feature/a&b", "event": "push",
+        }
+        self.serve("GET", self.run_api, run, seq)
+        self.serve("GET", f"repos/{SLUG}/actions/workflows/42/runs?branch=feature%2Fa%26b&event=push&per_page=1",
+                   {"workflow_runs": [{"id": newest}]})
+        self.serve("GET", f"{self.run_api}/jobs?filter=latest&per_page=100", {"jobs": jobs})
+        self.serve("POST", f"{self.run_api}/rerun-failed-jobs", {})
+
+    def rerun(self, run_id=RUN_ID):
+        return subprocess.run(["sh", str(SCRIPT), "rerun", str(run_id)], env=self.env,
+                              capture_output=True, text=True, check=False)
+
+    def calls(self):
+        log = self.fake / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def posted(self):
+        return [c for c in self.calls() if c.startswith("api -X POST")]
+
+    def test_waits_for_completion_then_reruns(self):
+        self.serve_run()
+        self.serve_run(status="in_progress", conclusion=None, seq=1)
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("rerun: 2 job(s)", proc.stdout)
+        self.assertEqual(self.posted(), [f"api -X POST {self.run_api}/rerun-failed-jobs"])
+        self.assertEqual(self.calls().count(f"api {self.run_api}"), 2)
+
+    def test_release_path_with_ref_suffix_reruns(self):
+        self.serve_run(path=".github/workflows/release.yml@refs/tags/v0.1.67", attempt=2)
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(self.posted()), 1)
+
+    def test_real_failure_is_not_rerun(self):
+        self.serve_run(jobs=RUNNERLESS + [real("test (linux)", "failure")])
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("skip: test (linux) failure after running on a runner", proc.stdout)
+        self.assertEqual(self.posted(), [])
+
+    def test_attempt_three_is_not_rerun(self):
+        self.serve_run(attempt=3)
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("skip: run attempt 3", proc.stdout)
+        self.assertEqual(self.posted(), [])
+
+    def test_superseded_run_is_not_rerun(self):
+        self.serve_run(newest=RUN_ID + 1)
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"superseded by run {RUN_ID + 1}", proc.stdout)
+        self.assertEqual(self.posted(), [])
+
+    def test_other_workflow_is_not_rerun(self):
+        self.serve_run(path=".github/workflows/rerun-runnerless.yml")
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("not CI, Release, or conformance", proc.stdout)
+        self.assertEqual(self.posted(), [])
+
+    def test_successful_run_is_not_rerun(self):
+        self.serve_run(conclusion="success")
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("succeeded", proc.stdout)
+        self.assertEqual(self.posted(), [])
+
+    def test_never_completing_run_fails_without_rerun(self):
+        self.serve_run(status="queued", conclusion=None)
+        proc = self.rerun()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("still 'queued' after 3 polls", proc.stderr)
+        self.assertEqual(self.posted(), [])
+
+    def test_invalid_run_id_never_calls_gh(self):
+        for bad in ("", "12x", "0", "1;rm -rf /"):
+            with self.subTest(run_id=bad):
+                proc = self.rerun(bad)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_api_error_fails_without_rerun(self):
+        proc = self.rerun()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.posted(), [])
+
+
+class WorkflowHookTests(unittest.TestCase):
+    def test_hook_needs_every_other_job(self):
+        for name in HOOKED:
+            with self.subTest(workflow=name):
+                text = strip_yaml_comments((WORKFLOWS / name).read_text())
+                jobs = {job_id: body for job_id, _, body in collect_jobs(text)}
+                self.assertIn("runnerless-rerun", jobs)
+                body = jobs.pop("runnerless-rerun")
+                needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", body)
+                self.assertIsNotNone(needs, body)
+                self.assertCountEqual([n.strip() for n in needs.group(1).split(",")], jobs)
+                self.assertIn("gh workflow run rerun-runnerless.yml", body)
+                self.assertIn("--ref main", body)
+                self.assertRegex(body, r"(?m)^      actions: write$")
+
+    def test_rerunner_is_dispatch_only_and_runs_the_script(self):
+        text = (WORKFLOWS / "rerun-runnerless.yml").read_text()
+        self.assertIn("  workflow_dispatch:\n", text)
+        self.assertIn('scripts/ci/rerun-runnerless.sh rerun "$RUN_ID"', text)
+        # The dispatch input reaches the shell only through env, never as
+        # an expression spliced into a run: line.
+        for name in HOOKED + ("rerun-runnerless.yml",):
+            for line in (WORKFLOWS / name).read_text().splitlines():
+                if "rerun-runnerless" in line and line.strip().startswith("run:"):
+                    self.assertNotIn("${{", line, f"{name}: {line.strip()}")
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    if shutil.which("jq") is None:
+        sys.exit("test_rerun_runnerless: jq is required")
+    unittest.main()
