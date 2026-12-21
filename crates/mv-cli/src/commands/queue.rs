@@ -30,8 +30,21 @@ fn list(args: &ArgMatches, json: bool) -> Result<(), Failure> {
     let config = load_config(args)?;
     let state_dir = state_dir_from_config(&config.source_path);
     let store = QueueStore::new(&state_dir);
+    // Tickets fail closed (exit 1 naming the file); telemetry only feeds
+    // wait/ETA display, so it fails open with a one-line warning.
     let snapshot = store.snapshot().map_err(store_failure)?;
-    let telemetry = store.read_telemetry().unwrap_or_default();
+    let telemetry = match store.read_telemetry_checked() {
+        Ok(read) => {
+            if let Some(warning) = read.warning() {
+                eprintln!("{warning}");
+            }
+            read.events
+        }
+        Err(error) => {
+            eprintln!("{}", telemetry_unreadable_warning(&error));
+            Vec::new()
+        }
+    };
     let start_waits: Vec<u64> = telemetry
         .iter()
         .filter(|event| event.event == TelemetryKind::Start)
@@ -212,6 +225,12 @@ fn store_failure(error: StoreError) -> Failure {
         }
         other => Failure::Operation(format!("dispatch queue: {other}")),
     }
+}
+
+/// Stderr line for a telemetry file that exists but cannot be read: the
+/// listing still prints, with wait and ETA figures unknown.
+fn telemetry_unreadable_warning(error: &StoreError) -> String {
+    format!("warning: dispatch-queue telemetry: {error}; wait and ETA figures show as unknown")
 }
 
 fn json_failure(error: serde_json::Error) -> Failure {
