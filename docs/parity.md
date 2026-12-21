@@ -1264,7 +1264,16 @@ Rust about: Rewrite retired role keys to their current names in place
 | Flag | Shape | Help |
 |---|---|---|
 | `--dry-run` | flag | Show the plan without performing the operation |
-| `--backup` | flag | Write a timestamped backup, then migrate in place |
+| `--backup` | flag | Required to write: back up each changed file with a timestamp, then migrate it in place |
+
+`--backup` is required; without it (and without `--dry-run`) the command
+exits 1. Before the first write it preflights every changed config,
+roster, and backup path; it preserves symlinks (replacing the resolved
+target), file modes, and CRLF/LF endings, and a changed file mixing
+both exits 3. A reported write error triggers a rollback attempt. There
+is no transaction journal, so a crash between files can leave a partial
+run; recovery from that run's backups is documented in
+[Migrations](configuration.md#migrations).
 
 ## Behavioral parity (conformance and diff-fuzz)
 

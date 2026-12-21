@@ -69,7 +69,10 @@ channel, without waiting to be asked again.
 A first prompt that never landed (`failed-to-start`) is over. Read the pane,
 close it, then recover with a new task id: re-dispatch, or for a writer use
 `dispatch --into <failed-task> --yes`. Never re-prompt the same task after
-`event=result`.
+`event=result`. A dispatch that failed before recording anything has no
+`failed-to-start` record: it rolled back only what it proved was that
+attempt's own. Read its warning, inspect any task dir or lane it says it
+kept, and never assume cleanup happened when it warned.
 
 If a lane stopped mid-task and its pane is still live, leave the canned
 finish/resume nudges to `sweep`; do not hand-type a replacement prompt.

@@ -271,6 +271,17 @@ landed. Running it again against an already-migrated file is a safe
 no-op: it reports `already on current role keys` and writes neither a
 new backup nor a new file.
 
+Before the first write, migration preflights every changed config,
+roster, and backup path. It preserves each symlink (replacing the
+link's target, not the link), file mode, and CRLF/LF style; a file that
+mixes CRLF and LF is refused with exit 3. A reported write error
+triggers a rollback attempt; if publication is uncertain or rollback
+fails, the error names the retained backup. There is no transaction
+journal: a crash or kill between files can leave a partial migration.
+Use `--dry-run` and the same-generation backups to finish or restore
+every file; see [Migrations](configuration.md#migrations) for the
+recovery steps.
+
 The bare `--dry-run`/`--backup` commands above are the standalone-default
 shape; a Herdr-managed install repeats them with the same `--config
 "$(herdr plugin config-dir multiverse)/config.toml"` shown earlier, and
