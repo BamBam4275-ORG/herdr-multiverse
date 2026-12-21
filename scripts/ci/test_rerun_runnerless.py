@@ -21,7 +21,7 @@ import sys
 import tempfile
 import unittest
 
-from test_workflows import collect_jobs, strip_yaml_comments
+from test_workflows import collect_jobs, collect_on_events, strip_yaml_comments
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -29,6 +29,32 @@ SCRIPT = REPO / "scripts/ci/rerun-runnerless.sh"
 WORKFLOWS = REPO / ".github/workflows"
 HOOKED = ("ci.yml", "release.yml", "conformance.yml")
 SLUG = "owner/repo"
+
+# The complete `if:` of each runnerless-rerun hook. Fork and Dependabot pull
+# requests get a read-only GITHUB_TOKEN, so the PR-triggered hooks must skip
+# them rather than fail their dispatch; Release has no pull_request trigger.
+_UPSTREAM_RED = "(contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))"
+_PR_HOOK_IF = (
+    "always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'"
+    " && github.actor != 'dependabot[bot]'"
+    " && (github.event_name != 'pull_request'"
+    " || (github.event.pull_request.head.repo.full_name == github.repository"
+    " && github.event.pull_request.user.login != 'dependabot[bot]'))"
+    f" && {_UPSTREAM_RED}"
+)
+HOOK_IF = {
+    "ci.yml": _PR_HOOK_IF,
+    "conformance.yml": _PR_HOOK_IF,
+    "release.yml": (
+        "always() && github.repository == 'BamBam4275-ORG/herdr-multiverse'"
+        f" && {_UPSTREAM_RED}"
+    ),
+}
+# rerun-runnerless.yml holds actions: write, so it must run only on main.
+RERUNNER_IF = (
+    "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
+    " && github.ref == 'refs/heads/main'"
+)
 RUN_ID = 50850992946
 
 FAKE_GH = r"""#!/bin/sh
@@ -287,6 +313,35 @@ class WorkflowHookTests(unittest.TestCase):
                 self.assertIn("gh workflow run rerun-runnerless.yml", body)
                 self.assertIn("--ref main", body)
                 self.assertRegex(body, r"(?m)^      actions: write$")
+
+    def test_hook_if_guard_is_exact(self):
+        for name in HOOKED:
+            with self.subTest(workflow=name):
+                text = strip_yaml_comments((WORKFLOWS / name).read_text())
+                body = dict((j, b) for j, _, b in collect_jobs(text))["runnerless-rerun"]
+                guards = re.findall(r"(?m)^    if: (.*)$", body)
+                self.assertEqual(guards, [HOOK_IF[name]])
+
+    def test_hooks_on_pull_requests_skip_dependabot(self):
+        for name in ("ci.yml", "conformance.yml"):
+            with self.subTest(workflow=name):
+                self.assertIn("pull_request", collect_on_events((WORKFLOWS / name).read_text()))
+                self.assertIn("github.actor != 'dependabot[bot]'", HOOK_IF[name])
+                self.assertIn("github.event.pull_request.user.login != 'dependabot[bot]'", HOOK_IF[name])
+
+    def test_rerunner_runs_only_on_main_at_the_dispatched_sha(self):
+        text = strip_yaml_comments((WORKFLOWS / "rerun-runnerless.yml").read_text())
+        jobs = collect_jobs(text)
+        self.assertEqual([j for j, _, _ in jobs], ["rerun"])
+        body = jobs[0][2]
+        self.assertEqual(re.findall(r"(?m)^    if: (.*)$", body), [RERUNNER_IF])
+        # Every checkout pins the verified main commit, not a moving ref.
+        checkouts = re.findall(
+            r"(?m)^      - uses: actions/checkout@\S+.*\n((?:        .*\n)*)", body,
+        )
+        self.assertEqual(len(checkouts), 1, body)
+        self.assertIn("          ref: ${{ github.sha }}\n", checkouts[0])
+        self.assertIn("          persist-credentials: false\n", checkouts[0])
 
     def test_rerunner_is_dispatch_only_and_runs_the_script(self):
         text = (WORKFLOWS / "rerun-runnerless.yml").read_text()

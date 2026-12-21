@@ -175,9 +175,17 @@ tags.
   Release, and conformance each end with a `runnerless-rerun` job (`ubuntu-latest`,
   `actions: write`) that `needs` every other job in its workflow. When any of
   those failed or was cancelled, it runs `gh workflow run
-  rerun-runnerless.yml --ref main -f run_id=<run>`. It is skipped for fork
-  pull requests, whose token is read-only. The dispatched job runs
-  `scripts/ci/rerun-runnerless.sh rerun <run>` from `main`. It waits for the
+  rerun-runnerless.yml --ref main -f run_id=<run>`. It is skipped, not
+  failed, for fork pull requests and for Dependabot (`github.actor` or the
+  pull request's author is `dependabot[bot]`), because GitHub gives both a
+  read-only token. Those runs get no automatic rerun; a human reruns a
+  runnerless cancel on them. The dispatched job runs only when dispatched on
+  `main` (`github.ref == 'refs/heads/main'`); a manual dispatch at any other
+  ref skips it. It checks out that main commit (`github.sha`) and runs
+  `scripts/ci/rerun-runnerless.sh rerun <run>` from it. GitHub reads the
+  workflow file itself from the dispatched ref, so this guard stops branches
+  that carry it; it is not a boundary against someone with write access
+  who edits the workflow on their own branch. The script waits for the
   run to complete and acts only on CI, Release, and conformance runs.
   It leaves a run alone if a newer run of the same workflow exists for its
   branch and event, because rerunning it would cancel that newer run through
@@ -188,8 +196,9 @@ tags.
   sooner (by a person or a concurrency group) is never rerun. After two
   automatic reruns a human decides. Keep each hook's `needs` list complete
   when adding a job; `python3 -B scripts/ci/test_rerun_runnerless.py`
-  (run by CI's `test` job) checks it and the decision rules offline with a
-  fake `gh`. This uses `workflow_dispatch` rather than `workflow_run`, which
+  (run by CI's `test` job) checks it, each hook's full `if:` guard, the
+  rerunner's main-only guard and pinned checkout, and the decision rules
+  offline with a fake `gh`. This uses `workflow_dispatch` rather than `workflow_run`, which
   the hygiene check below forbids.
 - **Dependabot** — see section 1. `scripts/ci/test_workflows.py` (wired
   into `scripts/test_plugin.py`) fails if a workflow names a self-hosted

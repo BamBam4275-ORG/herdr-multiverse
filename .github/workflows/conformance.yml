@@ -48,12 +48,13 @@ jobs:
   # (seen on macos-latest). When any job above failed or was cancelled, ask
   # rerun-runnerless.yml on main to rerun this run's failed jobs if, and only
   # if, none of them ever got a runner. Keep `needs` listing every job.
-  # Fork pull requests get a read-only token, so they are left alone.
+  # Fork and Dependabot pull requests get a read-only token, so they are
+  # left alone (skipped, not failed); a human reruns those.
   runnerless-rerun:
     name: request runnerless rerun
     needs: [rust]
     timeout-minutes: 5
-    if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     permissions:
       actions: write

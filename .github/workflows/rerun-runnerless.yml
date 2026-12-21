@@ -6,6 +6,8 @@ name: rerun runnerless
 # on macos-latest); this reruns the failed jobs only when every one of them
 # was cancelled that way, at most twice per run. The decision rules live in
 # scripts/ci/rerun-runnerless.sh; see docs/release/publishing-checklist.md.
+# The job holds actions: write, so it runs only when dispatched on main and
+# checks out exactly that main commit; a dispatch at any other ref skips.
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +27,7 @@ jobs:
   rerun:
     name: rerun jobs cancelled without a runner
     timeout-minutes: 15
-    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
+    if: github.repository == 'BamBam4275-ORG/herdr-multiverse' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -33,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Rerun only if every failed job never got a runner
         env:
