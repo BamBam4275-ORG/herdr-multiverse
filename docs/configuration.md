@@ -1661,6 +1661,39 @@ that daemonizes keeps the slot until it exits. That shows as `orphaned` in
 no lease; `remote_max_runtime` is a wrapper-side bound on the process
 group it started. The state directory must be on a local filesystem,
 because `flock` over a network filesystem does not give these guarantees.
+Inheritance is deliberate: closing the slot descriptor in the child would
+free the slot while a build's own subprocesses still run, so the plugin
+leaves every descendant holding it and attributes the slot instead.
+
+Each holder record names its admission: `request_id`, `admitted_at`, and
+the admitted ticket's `project`, `task_id`, `role`, and redacted `label`,
+plus the wrapper's `pid` and `cwd` and the wrapped command's `pgid`. An
+unbounded run's command stays in the wrapper's process group, so `pgid` is
+that group; a bounded remote run or registered suite starts its own group,
+and the wrapper rewrites `pgid` to it right after the spawn. Records written
+before these fields existed hold only `request_id` and `admitted_at` and
+still read; their orphans show no attribution.
+
+**Finding and stopping an orphaned slot holder.** `heavy status` prints one
+`orphan slot <k>` entry per orphaned slot: the last admission's label,
+project, task, and age, then its recorded `pgid` with a read-only liveness
+probe (`alive`, `empty`, or `unprobed`), the wrapper pid, and the cwd.
+`heavy status --json` puts the same facts in each pool's `orphans[]` (with
+`slot_lock`, `pid`, `pgid_alive`, and `cwd`). The probe is `kill(-pgid, 0)`,
+which delivers nothing; the plugin never signals an orphan. To end one:
+
+1. List the group with `ps -o pid,ppid,etime,command -g <pgid>`. Confirm
+   every process in it belongs to the stale job. An unbounded run shares
+   its caller's group, so a still-running agent shell or tool command can
+   be in it too.
+2. Confirm who holds the lock itself with `lsof <slot_lock>` (for example
+   `lsof <state dir>/heavy/local.slot.lock`). A survivor that called
+   `setsid` has left the recorded group (`pgid` reads `empty` while the
+   slot stays held), and `lsof` is the only way to find it.
+3. If the whole group is the stale job, stop it with `kill -TERM -<pgid>`;
+   otherwise `kill -TERM <pid>` each holder `lsof` listed. The kernel frees
+   the slot when the last descriptor closes, and `heavy status` stops
+   reporting the orphan.
 
 Queue access anchors `heavy/` and its subdirectories to open directory
 descriptors. Symlinked queue directories and symlinked, hard-linked, or
@@ -1696,7 +1729,9 @@ works under `MULTIVERSE_READ_ONLY=1` when those paths are accessible. The
 executable plus its first argument when that argument is not a flag, and
 labels are redacted before they are stored. `status --json` reports the
 same queue as `fleet.heavy_slots`, adding `external` for a `host_lock`
-held outside this queue; `build_host` is never emitted.
+held outside this queue; `build_host` is never emitted. Its `orphans[]`
+carries an orphan's identity, `pgid`, and `pgid_alive`, but no `pid`,
+`cwd`, or slot path.
 
 ### Running the heavy_suite integration tests
 

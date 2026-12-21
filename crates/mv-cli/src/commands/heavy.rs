@@ -239,6 +239,23 @@ fn age(stamp: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Read-only liveness probe of a recorded process group: `kill(-pgid, 0)`
+/// checks existence and permission and delivers nothing. `EPERM` means a
+/// member exists under another user. `None` for group `0` or `1` (never a
+/// job's own group) or an unexpected probe error. Nothing in this plugin
+/// ever sends a real signal to an orphan's group.
+pub(crate) fn process_group_alive(pgid: u32) -> Option<bool> {
+    let pid = i32::try_from(pgid)
+        .ok()
+        .filter(|raw| *raw > 1)
+        .and_then(Pid::from_raw)?;
+    match test_kill_process_group(pid) {
+        Ok(()) | Err(Errno::PERM) => Some(true),
+        Err(Errno::SRCH) => Some(false),
+        Err(_) => None,
+    }
+}
+
 fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failure> {
     let projected = heavy_store::project_pools(state, &config.heavy).map_err(operation)?;
     let grants = heavy_store::active_grants(state).map_err(operation)?;
@@ -279,6 +296,27 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                 "task": ticket.task_id, "role": ticket.role,
                 "label": mv_core::redact::redact(&ticket.label),
                 "queued_at": ticket.queued_at, "position": waiter.position})
+            })
+            .collect();
+        // An orphan's ticket is gone; its slot's last holder record names it.
+        let orphans: Vec<Value> = pool
+            .orphans
+            .iter()
+            .map(|orphan| {
+                let holder = orphan.holder.as_ref();
+                let pgid = holder.and_then(|holder| holder.pgid);
+                json!({"slot": orphan.slot,
+                "slot_lock": heavy_store::slot_path_at(state, pool.pool, orphan.slot),
+                "request_id": holder.map(|holder| &holder.request_id),
+                "project": holder.and_then(|holder| holder.project.as_ref()),
+                "task": holder.and_then(|holder| holder.task_id.as_ref()),
+                "role": holder.and_then(|holder| holder.role.as_ref()),
+                "label": holder.and_then(|holder| holder.label.as_deref()).map(mv_core::redact::redact),
+                "since": holder.map(|holder| &holder.admitted_at),
+                "age_s": holder.map(|holder| age(&holder.admitted_at)),
+                "pid": holder.and_then(|holder| holder.pid),
+                "pgid": pgid, "pgid_alive": pgid.and_then(process_group_alive),
+                "cwd": holder.and_then(|holder| holder.cwd.as_ref())})
             })
             .collect();
         let mut names: BTreeSet<&str> = config.projects.keys().map(String::as_str).collect();
@@ -322,6 +360,7 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
             "external": pool.external,
             "holders": holders,
             "waiting": waiting,
+            "orphans": orphans,
             "projects": projects,
         });
         if pool.pool == "local" {
@@ -411,9 +450,51 @@ fn status(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failur
                     waiter["label"].as_str().unwrap()
                 );
             }
+            for orphan in pool["orphans"].as_array().unwrap() {
+                print_orphan(orphan);
+            }
         }
     }
     Ok(())
+}
+
+/// Two or three lines naming an orphaned slot's last admission and where an
+/// operator looks next. Read-only: the plugin never signals the holder.
+fn print_orphan(orphan: &Value) {
+    let text = |key: &str| orphan[key].as_str().unwrap_or("-").to_owned();
+    let lock = text("slot_lock");
+    if orphan["request_id"].is_null() {
+        println!(
+            "  orphan slot {}: no admission record; inspect: lsof {lock}",
+            orphan["slot"]
+        );
+        return;
+    }
+    println!(
+        "  orphan slot {}: {} (project {}, task {}; admitted {}s ago)",
+        orphan["slot"],
+        orphan["label"].as_str().unwrap_or("(unlabelled)"),
+        text("project"),
+        text("task"),
+        orphan["age_s"]
+    );
+    let Some(pgid) = orphan["pgid"].as_u64() else {
+        println!("    pgid unrecorded; inspect: lsof {lock}");
+        return;
+    };
+    let alive = match orphan["pgid_alive"].as_bool() {
+        Some(true) => "alive",
+        Some(false) => "empty",
+        None => "unprobed",
+    };
+    println!(
+        "    pgid {pgid} ({alive}); wrapper pid {}; cwd {}",
+        orphan["pid"]
+            .as_u64()
+            .map_or_else(|| "-".to_owned(), |pid| pid.to_string()),
+        text("cwd")
+    );
+    println!("    inspect: ps -g {pgid}; lsof {lock} (never signalled by the plugin)");
 }
 
 struct LocalMinFreeReading {
@@ -752,7 +833,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     if let Some(signal) = signals.take() {
         return Err(Failure::Reported(signal_exit_code(signal)));
     }
-    let slot = slot.expect("admitted before spawning");
+    let mut slot = slot.expect("admitted before spawning");
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     if let Some(alias) = build_host {
@@ -791,6 +872,14 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         .transpose();
     let mut child =
         child.map_err(|error| operation(format!("could not start command: {error}")))?;
+    if remote_bound.is_some() {
+        // The child leads its own group; attribute an orphan to that group,
+        // not the wrapper's. Best effort: the slot is already held and
+        // attribution failing must not abandon a running command.
+        if let Err(error) = slot.record_pgid(child.id()) {
+            eprintln!("heavy: could not record the command's process group: {error}");
+        }
+    }
     // Always reap our child before reporting a restoration error. Unbounded
     // runs stay in the wrapper's process group (no process_group(0), avoiding
     // SIGTTIN on interactive commands like ssh); SIGINT/SIGTERM received by
@@ -3521,7 +3610,7 @@ fn serve_suite(
         )
         .map_err(|e| store_operation(state, e))?;
         let mut last_position = None;
-        let slot = loop {
+        let mut slot = loop {
             if let Some(signal) = signals.take().or_else(|| claim.cancel()) {
                 return Err(Failure::Reported(signal_exit_code(signal)));
             }
@@ -3589,6 +3678,9 @@ fn serve_suite(
             restored_script.and(restored_slot),
         )
         .map_err(operation)?;
+        // The suite leads its own group. Attribution is best effort and
+        // never fails a running suite.
+        let _ = slot.record_pgid(child.child.id());
         let stdout = child.child.stdout.take().expect("piped suite stdout");
         let stderr = child.child.stderr.take().expect("piped suite stderr");
         let out_file = claim.out.try_clone().map_err(operation)?;
