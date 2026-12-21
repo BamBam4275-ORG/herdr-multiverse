@@ -146,7 +146,7 @@ Slice 1 (`multiverse status --json`, `crates/mv-cli/src/commands/status.rs`) imp
     "heavy_slots": {
       "pools": [
         { "pool": "local", "capacity": 1, "held": 0, "orphaned": false, "external": false,
-          "holders": [], "waiting": [] }
+          "holders": [], "waiting": [], "orphans": [] }
       ]
     }
   },
@@ -365,9 +365,14 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
                      "since": "2026-12-06T18:00:05Z", "age_s": 312 } ],
       "waiting": [ { "request_id": "h-80c100000000", "project": "project-b", "task": null,
                      "role": null, "label": "cargo doc",
-                     "queued_at": "2026-12-06T18:03:00Z", "position": 1 } ] },
-    { "pool": "remote", "capacity": 1, "held": 0, "orphaned": false, "external": false,
-      "holders": [], "waiting": [] }
+                     "queued_at": "2026-12-06T18:03:00Z", "position": 1 } ],
+      "orphans": [] },
+    { "pool": "remote", "capacity": 1, "held": 1, "orphaned": true, "external": false,
+      "holders": [], "waiting": [],
+      "orphans": [ { "slot": 0, "request_id": "h-91d200000000", "project": "project-c",
+                     "task": "20261206-builder-cccccc", "role": "builder", "label": "cargo test",
+                     "since": "2026-12-06T17:40:00Z", "age_s": 1517,
+                     "pgid": 48213, "pgid_alive": true } ] }
   ]
 }
 ```
@@ -381,6 +386,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | `external` | Local only: the configured `[heavy] host_lock` is held by something outside this fleet's queue (a manual `flock` user or another state dir) while every slot is free. Such a holder is reported here, never as `orphaned` |
 | `holders[]` | One admitted ticket per held slot: `request_id`, `project`, `task`, `role` (current config name), `label` (redacted, cut to 120 characters), `since` (admission, RFC 3339 `Z`), and `age_s` at `generated_at` |
 | `waiting[]` | Live queued tickets in FIFO order: the same identity fields, `queued_at`, and 1-based `position` |
+| `orphans[]` | One entry per slot counted in `orphaned`, in slot order, attributed by that slot's last holder record (the ticket is gone once its wrapper exits): `slot` index, the last admission's `request_id`, `project`, `task`, `role`, `label` (redacted, cut to 120 characters), `since`, `age_s`, the wrapped command's recorded `pgid`, and `pgid_alive` (`kill(-pgid, 0)`, which delivers nothing: `true` while any process remains in that group, `false` once it is empty, `null` when no `pgid` was recorded). Every field but `slot` is `null` when the slot has no holder record; a record written before attribution existed carries only `request_id` and `since`. Empty unless `orphaned`. How an operator finds and stops the holder: `docs/configuration.md`, "Slot lifetime" |
 
 **Unknown vs idle:**
 
@@ -389,7 +395,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 - No `<state>/heavy/` directory reads as idle pools (`held: 0`, no holders or waiters); so does a missing `host_lock` file.
 - Heavy slots are state-file facts, not Herdr facts. `producer.herdr_ok: false` does not null them.
 
-**No-secrets contract:** no pid, path, host, or build-host alias is emitted, and a label is the short label `heavy run` stored (by default the program name and its first non-flag argument, never the full argv), redacted again and cut to 120 characters. A probe briefly takes a shared lock on each ticket, the slot, and the host lock and releases it at once; that can delay a waiter's nonblocking attempt by one poll interval and never reorders the queue.
+**No-secrets contract:** no path, host, or build-host alias is emitted, and no pid except an orphaned slot's recorded `pgid` (`heavy status --json` adds the wrapper `pid`, `cwd`, and slot lock path; the feed does not). A label is the short label `heavy run` stored (by default the program name and its first non-flag argument, never the full argv), redacted again and cut to 120 characters. A probe briefly takes a shared lock on each ticket, the slot, and the host lock and releases it at once; that can delay a waiter's nonblocking attempt by one poll interval and never reorders the queue.
 
 ## 4c. Seat placement fields
 

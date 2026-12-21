@@ -526,6 +526,160 @@ fn killing_wrapper_keeps_slot_until_its_inheriting_child_exits() {
     );
 }
 
+/// An orphan (wrapper killed, its inheriting child still holding the slot,
+/// its ticket gone) names its last admission in `heavy status` text and
+/// JSON and in the feed, with the recorded process group. The group is only
+/// probed with signal 0: the surviving child, which traps every catchable
+/// signal, never sees one.
+#[test]
+fn an_orphaned_slot_names_its_last_admission_and_process_group() {
+    use std::os::unix::process::CommandExt;
+    let sandbox = Sandbox::new("");
+    let started = sandbox.path("orphan-started");
+    let release = sandbox.path("orphan-release");
+    let signalled = sandbox.path("orphan-signalled");
+    let script = "trap 'echo signalled >> \"$3\"' HUP INT QUIT USR1 USR2 TERM ALRM; \
+        printf '%s' $$ > \"$1\"; n=0; while [ ! -f \"$2\" ]; do n=$((n+1)); \
+        [ \"$n\" -lt \"$HANG_GUARD_POLLS\" ] || exit 98; sleep 0.02; done";
+    let task = "20261221-builder-abcdef";
+    let wrapper = sandbox.spawn_command(
+        sandbox
+            .command(&[
+                "heavy",
+                "run",
+                "--task",
+                task,
+                "--label",
+                "orphan-job",
+                "--",
+                "sh",
+                "-c",
+                script,
+                "gate",
+                started.to_str().unwrap(),
+                release.to_str().unwrap(),
+                signalled.to_str().unwrap(),
+            ])
+            // Its own group, so the recorded pgid is the wrapper's pid and
+            // the probe cannot see this test's own group.
+            .process_group(0),
+    );
+    until(|| started.exists());
+    let wrapper_pid = wrapper.pid().as_raw_nonzero().get();
+    let mut gate = Gate {
+        release,
+        running: wrapper,
+    };
+    gate.running.kill();
+    let child: i32 = fs::read_to_string(&started).unwrap().parse().unwrap();
+
+    let snapshot = sandbox.status();
+    let pool = local(&snapshot);
+    assert_eq!(pool["held"], 1);
+    assert_eq!(pool["orphaned"], true);
+    assert_eq!(pool["holders"], serde_json::json!([]));
+    let orphan = &pool["orphans"][0];
+    assert_eq!(pool["orphans"].as_array().unwrap().len(), 1);
+    assert_eq!(orphan["slot"], 0);
+    assert_eq!(orphan["project"], "sandbox");
+    assert_eq!(orphan["task"], task);
+    assert_eq!(orphan["role"], "builder");
+    assert_eq!(orphan["label"], "orphan-job");
+    assert_eq!(orphan["pid"], wrapper_pid);
+    assert_eq!(orphan["pgid"], wrapper_pid);
+    assert_eq!(orphan["pgid_alive"], true, "the child is still in it");
+    assert!(orphan["age_s"].is_u64());
+    assert!(orphan["request_id"].as_str().unwrap().starts_with("h-"));
+    let project = fs::canonicalize(sandbox.path("project")).unwrap();
+    assert_eq!(orphan["cwd"], project.to_str().unwrap());
+    assert!(
+        orphan["slot_lock"]
+            .as_str()
+            .unwrap()
+            .ends_with("/heavy/local.slot.lock"),
+        "{orphan}"
+    );
+
+    let text = sandbox.status_text();
+    assert!(text.contains("; orphaned"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "orphan slot 0: orphan-job (project sandbox, task {task}; admitted "
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "pgid {wrapper_pid} (alive); wrapper pid {wrapper_pid}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&format!("ps -g {wrapper_pid}")), "{text}");
+
+    let feed = sandbox.fleet_status();
+    let feed_orphan = &feed["fleet"]["heavy_slots"]["pools"][0]["orphans"][0];
+    for key in [
+        "request_id",
+        "project",
+        "task",
+        "role",
+        "label",
+        "pgid",
+        "pgid_alive",
+    ] {
+        assert_eq!(feed_orphan[key], orphan[key], "{key}");
+    }
+    assert!(feed_orphan.get("cwd").is_none(), "the feed emits no path");
+    assert!(
+        feed_orphan.get("pid").is_none(),
+        "the feed emits no wrapper pid"
+    );
+
+    // Read-only by design: three probes later the child is alive and was
+    // never signalled.
+    let child_pid = rustix::process::Pid::from_raw(child).unwrap();
+    assert!(rustix::process::test_kill_process(child_pid).is_ok());
+    assert!(!signalled.exists(), "a status probe signalled the holder");
+
+    gate.release();
+    until(|| local(&sandbox.status())["held"] == 0);
+    assert_eq!(local(&sandbox.status())["orphans"], serde_json::json!([]));
+    assert!(!signalled.exists());
+}
+
+/// A bounded remote run starts its command in a new process group, so the
+/// holder record is updated to that group after the spawn: an orphan it
+/// leaves is attributed to the child's group, not the wrapper's.
+#[test]
+fn a_bounded_remote_orphan_records_the_childs_own_process_group() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_runtime = '1h'\n");
+    let mut gate = sandbox.hold_pool("remote", "grouped");
+    let child: u64 = fs::read_to_string(sandbox.path("grouped-started"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let wrapper = u64::try_from(gate.running.pid().as_raw_nonzero().get()).unwrap();
+    let holder = sandbox.path("state/heavy/remote.holder.json");
+    // The wrapper records the group just after the spawn; wait for it
+    // before killing the wrapper, which would otherwise race that write.
+    until(|| {
+        fs::read(&holder)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|record| record["pgid"] == child)
+    });
+    gate.running.kill();
+    let snapshot = sandbox.status();
+    let orphan = &remote_pool(&snapshot)["orphans"][0];
+    assert_eq!(orphan["label"], "grouped");
+    assert_eq!(orphan["pid"], wrapper);
+    assert_eq!(orphan["pgid"], child);
+    assert_ne!(orphan["pgid"], orphan["pid"]);
+    assert_eq!(orphan["pgid_alive"], true);
+    gate.release();
+    until(|| remote_pool(&sandbox.status())["held"] == 0);
+}
+
 #[test]
 fn killing_the_wrapped_child_releases_the_slot() {
     let sandbox = Sandbox::new("");

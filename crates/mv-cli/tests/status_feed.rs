@@ -530,6 +530,18 @@ const SHAPE: &str = r#"{
         "label": "string",
         "queued_at": "string|null",
         "position": "number"
+      }],
+      "orphans": [{
+        "slot": "number",
+        "request_id": "string|null",
+        "project": "string|null",
+        "task": "string|null",
+        "role": "string|null",
+        "label": "string|null",
+        "since": "string|null",
+        "age_s": "number|null",
+        "pgid": "number|null",
+        "pgid_alive": "bool|null"
       }]
     }]},
     "grants": "object|null",
@@ -1052,7 +1064,7 @@ fn corrupt_dispatch_queue_is_null_not_empty() {
 fn idle_heavy_slots() -> Value {
     serde_json::json!({"pools": [{
         "pool": "local", "capacity": 1, "held": 0, "orphaned": false, "external": false,
-        "holders": [], "waiting": []
+        "holders": [], "waiting": [], "orphans": []
     }]})
 }
 
@@ -1149,6 +1161,60 @@ fn heavy_slots_report_an_orphaned_slot() {
     assert_eq!(local["orphaned"], true);
     assert_eq!(local["external"], false);
     assert_eq!(local["holders"], serde_json::json!([]));
+    assert_eq!(
+        local["orphans"],
+        serde_json::json!([{"slot": 0, "request_id": null, "project": null, "task": null,
+            "role": null, "label": null, "since": null, "age_s": null,
+            "pgid": null, "pgid_alive": null}]),
+        "no holder record: nothing to attribute"
+    );
+}
+
+/// An orphaned slot is attributed from its holder record: the last
+/// admission's identity and recorded `pgid`, with no pid, cwd or path. A
+/// record written before attribution existed (only `request_id` and
+/// `admitted_at`) still reads, with every other field `null`.
+#[test]
+fn heavy_slots_attribute_an_orphan_from_its_holder_record() {
+    let fleet = fleet(0);
+    let heavy = fleet.state.join("heavy");
+    fs::create_dir_all(&heavy).unwrap();
+    let _slot = hold_exclusive(&heavy.join("local.slot.lock"));
+    let holder = heavy.join("local.holder.json");
+    fs::write(
+        &holder,
+        r#"{"schema_version":1,"request_id":"h-0123456789ab","admitted_at":"2026-12-21T02:00:00Z"}"#,
+    )
+    .unwrap();
+    let (_, doc) = fleet.status(false);
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+    let orphan = &doc["fleet"]["heavy_slots"]["pools"][0]["orphans"][0];
+    assert_eq!(orphan["request_id"], "h-0123456789ab");
+    assert_eq!(orphan["since"], "2026-12-21T02:00:00Z");
+    assert!(orphan["age_s"].is_u64());
+    for key in ["project", "task", "role", "label", "pgid", "pgid_alive"] {
+        assert!(orphan[key].is_null(), "old record {key}: {orphan}");
+    }
+
+    // A group number no process can hold: probed, never signalled, empty.
+    fs::write(
+        &holder,
+        r#"{"schema_version":1,"request_id":"h-0123456789ab","admitted_at":"2026-12-21T02:00:00Z",
+        "project":"alpha","task_id":"20261221-builder-aaaaaa","role":"builder",
+        "label":"token=secret-value cargo","pid":2147483646,"pgid":2147483646,"cwd":"/canary/cwd"}"#,
+    )
+    .unwrap();
+    let (output, doc) = fleet.status(false);
+    check_shape(&serde_json::from_str(SHAPE).unwrap(), &doc, "$");
+    let orphan = &doc["fleet"]["heavy_slots"]["pools"][0]["orphans"][0];
+    assert_eq!(orphan["project"], "alpha");
+    assert_eq!(orphan["task"], "20261221-builder-aaaaaa");
+    assert_eq!(orphan["role"], "builder");
+    assert_eq!(orphan["pgid"], 2147483646u32);
+    assert_eq!(orphan["pgid_alive"], false);
+    let text = stdout(&output);
+    assert!(!text.contains("secret-value"), "label not redacted: {text}");
+    assert!(!text.contains("/canary/cwd"), "cwd leaked: {text}");
 }
 
 /// Compact `serde_json::to_string` of `HeavySlots` as `status --json` emits
@@ -1158,8 +1224,8 @@ fn heavy_slots_report_an_orphaned_slot() {
 ///
 /// The live-holder case (`heavy_slots_report_the_live_holder_and_waiters_in_queue_order`)
 /// is skipped: its `since` / `age_s` values move with the clock.
-const HEAVY_SLOTS_IDLE_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":0,"orphaned":false,"external":false,"holders":[],"waiting":[]}]}"#;
-const HEAVY_SLOTS_ORPHANED_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":1,"orphaned":true,"external":false,"holders":[],"waiting":[]}]}"#;
+const HEAVY_SLOTS_IDLE_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":0,"orphaned":false,"external":false,"holders":[],"waiting":[],"orphans":[]}]}"#;
+const HEAVY_SLOTS_ORPHANED_JSON: &str = r#""heavy_slots":{"pools":[{"pool":"local","capacity":1,"held":1,"orphaned":true,"external":false,"holders":[],"waiting":[],"orphans":[{"slot":0,"request_id":null,"project":null,"task":null,"role":null,"label":null,"since":null,"age_s":null,"pgid":null,"pgid_alive":null}]}]}"#;
 
 /// Slice `"heavy_slots":{...}` out of compact `status --json` stdout by
 /// counting braces outside strings. Never re-serialize parsed JSON.
@@ -1265,7 +1331,7 @@ fn heavy_slots_report_an_external_host_lock_holder_not_an_orphan() {
         pools[1],
         serde_json::json!({
             "pool": "remote", "capacity": 1, "held": 0, "orphaned": false, "external": false,
-            "holders": [], "waiting": []
+            "holders": [], "waiting": [], "orphans": []
         })
     );
     assert!(!host_lock.exists(), "status must not create the host lock");

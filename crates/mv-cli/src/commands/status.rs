@@ -49,7 +49,9 @@
 //! with `[heavy] build_host`) reports capacity, held, holders and waiters;
 //! no `heavy/` directory reads as an idle pool, while an unreadable or
 //! corrupt heavy store is `null`, never an idle pool. An external holder of
-//! the configured `[heavy] host_lock` is `external`, not `orphaned`.
+//! the configured `[heavy] host_lock` is `external`, not `orphaned`. Each
+//! orphaned slot is listed in `orphans[]` with its last admission's identity
+//! and recorded `pgid`, plus a signal-0 liveness probe of that group.
 //!
 //! `fleet.grants` (§4a) is a state-file fact, so Herdr being down never
 //! nulls it. Grants are read from an atomic snapshot without taking or
@@ -248,6 +250,9 @@ struct HeavyPool {
     external: bool,
     holders: Vec<HeavyHolder>,
     waiting: Vec<HeavyWaiter>,
+    /// One entry per orphaned slot, attributed by the slot's last holder
+    /// record; empty unless `orphaned`.
+    orphans: Vec<HeavyOrphan>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -259,6 +264,25 @@ struct HeavyHolder {
     label: String,
     since: Option<String>,
     age_s: Option<u64>,
+}
+
+/// Every identity field is `null` when the slot has no holder record, and
+/// all but `request_id` and `since` are `null` for a record written before
+/// attribution existed.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct HeavyOrphan {
+    slot: u32,
+    request_id: Option<String>,
+    project: Option<String>,
+    task: Option<String>,
+    role: Option<String>,
+    label: Option<String>,
+    since: Option<String>,
+    age_s: Option<u64>,
+    /// The wrapped command's recorded process group.
+    pgid: Option<u32>,
+    /// `kill(-pgid, 0)`: whether any process is still in that group.
+    pgid_alive: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -837,8 +861,9 @@ fn halt_view(state: mv_state::halt::HaltState) -> Halt {
 /// D4 `fleet.heavy_slots`: one entry per configured pool, from the
 /// lock-free store snapshot plus a read-only probe of `[heavy] host_lock`.
 /// Any store or probe error is `None`: a broken store must never read as an
-/// idle pool. Labels are redacted and cut like a halt reason; no pid, path,
-/// or build-host alias is emitted.
+/// idle pool. Labels are redacted and cut like a halt reason; no path or
+/// build-host alias is emitted, and no pid except an orphaned slot's
+/// recorded `pgid` (probed with signal 0 only, never signalled).
 fn heavy_slots(config: &Config, state_dir: &Path, now: OffsetDateTime) -> Option<HeavySlots> {
     let projected = heavy_store::project_pools(state_dir, &config.heavy).ok()?;
     let label = |raw: &str| {
@@ -883,6 +908,34 @@ fn heavy_slots(config: &Config, state_dir: &Path, now: OffsetDateTime) -> Option
                     position: waiter.position,
                 })
                 .collect();
+            let orphans = pool
+                .orphans
+                .into_iter()
+                .map(|orphan| {
+                    let holder = orphan.holder;
+                    let since = holder
+                        .as_ref()
+                        .and_then(|holder| breaker::parse_stored_timestamp(&holder.admitted_at));
+                    let pgid = holder.as_ref().and_then(|holder| holder.pgid);
+                    HeavyOrphan {
+                        slot: orphan.slot,
+                        role: holder
+                            .as_ref()
+                            .and_then(|holder| role(holder.role.as_ref())),
+                        label: holder
+                            .as_ref()
+                            .and_then(|holder| holder.label.as_deref())
+                            .map(label),
+                        request_id: holder.as_ref().map(|holder| holder.request_id.clone()),
+                        project: holder.as_ref().and_then(|holder| holder.project.clone()),
+                        task: holder.and_then(|holder| holder.task_id),
+                        since: since.map(rfc3339_z),
+                        age_s: since.map(|then| (now - then).whole_seconds().max(0) as u64),
+                        pgid,
+                        pgid_alive: pgid.and_then(super::heavy::process_group_alive),
+                    }
+                })
+                .collect();
             HeavyPool {
                 pool: pool.pool,
                 capacity: pool.capacity,
@@ -891,6 +944,7 @@ fn heavy_slots(config: &Config, state_dir: &Path, now: OffsetDateTime) -> Option
                 external: pool.external,
                 holders,
                 waiting,
+                orphans,
             }
         })
         .collect();

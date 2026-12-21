@@ -15,12 +15,20 @@
 //! ```text
 //! heavy/heavy.lock                  short mutex: ticket creation, reaping, admission
 //! heavy/<pool>.slot.lock            slot 0; exclusive flock held for the job's lifetime
-//! heavy/<pool>.holder.json          slot 0's last admission (request_id, admitted_at)
+//! heavy/<pool>.holder.json          slot 0's last admission (request_id, admitted_at, attribution)
 //! heavy/<pool>.slot-<k>.lock        slots 1..N-1
 //! heavy/<pool>.holder-<k>.json      slots 1..N-1 last admission
 //! heavy/grants/<project>.json       per-pool extra slots and expiry
 //! heavy/tickets/<pool>/<seq:012>-<request_id>.json   one per live waiter or holder
 //! ```
+//!
+//! A holder record also carries the admitted ticket's `project`, `task_id`,
+//! `role` and `label`, the wrapper's `pid`, the wrapped command's `pgid`, and
+//! the wrapper's `cwd`. The ticket is gone once its wrapper exits, so these
+//! fields are what attributes an orphaned slot ([`PoolSnapshot::orphans`]).
+//! They are optional: a record written before they existed still reads, with
+//! no attribution. They are for display only; nothing probes or signals them
+//! here.
 //!
 //! Slot 0 keeps today's file names so capacity 1 is the same layout. Each
 //! waiter holds an exclusive `flock` on its own ticket through a
@@ -63,6 +71,7 @@ use std::time::{Duration, Instant};
 use mv_config::roles::Role;
 use rustix::fs::{flock, statvfs, FlockOperation};
 use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
+use rustix::process::getpgrp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -135,14 +144,38 @@ pub struct TicketRecord {
     pub deadline: Option<String>,
 }
 
-/// `<pool>.holder.json`: current only while `request_id`'s ticket is live
-/// and the slot is held.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `<pool>.holder.json`: a slot's last admission. Current only while
+/// `request_id`'s ticket is live and the slot is held; while the slot stays
+/// held after that ticket is gone, it attributes the orphan. Every field
+/// after `admitted_at` is optional, so a record written before they existed
+/// (only `request_id` and `admitted_at`) still reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HolderRecord {
-    schema_version: u32,
-    request_id: String,
-    admitted_at: String,
+pub struct HolderRecord {
+    pub schema_version: u32,
+    pub request_id: String,
+    pub admitted_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The ticket's short, already redacted label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The admitting wrapper's pid. For display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The wrapped command's process group: the wrapper's own group at
+    /// admission, replaced through [`SlotGuard::record_pgid`] when the
+    /// wrapper starts the command in a new group. For display and read-only
+    /// probing only; the store never signals it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgid: Option<u32>,
+    /// The admitting wrapper's working directory, when it is UTF-8 text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// `<state>/heavy`.
@@ -181,7 +214,9 @@ fn holder_name(pool: &str, index: u32) -> String {
     }
 }
 
-fn slot_path_at(state_dir: &Path, pool: &str, index: u32) -> PathBuf {
+/// Slot `index`'s lock file: [`slot_path`] for `0`, `<pool>.slot-<k>.lock`
+/// otherwise. For display, such as naming an orphaned slot for `lsof`.
+pub fn slot_path_at(state_dir: &Path, pool: &str, index: u32) -> PathBuf {
     heavy_dir(state_dir).join(slot_name(pool, index))
 }
 
@@ -810,13 +845,29 @@ impl Ticket {
                 schema_version: SCHEMA_VERSION,
                 request_id: self.record.request_id.clone(),
                 admitted_at: mv_core::time::now_stamp(),
+                project: self.record.project.clone(),
+                task_id: self.record.task_id.clone(),
+                role: self.record.role.clone(),
+                label: Some(self.record.label.clone()),
+                pid: Some(self.record.pid),
+                pgid: u32::try_from(getpgrp().as_raw_nonzero().get())
+                    .ok()
+                    .filter(|pgid| *pgid > 1),
+                cwd: std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| cwd.to_str().map(str::to_owned))
+                    .filter(|cwd| !bad_text(cwd)),
             };
-            let mut bytes = serde_json::to_vec_pretty(&holder)?;
-            bytes.push(b'\n');
+            let name = holder_name(self.pool(), index);
             // On failure `file` is dropped, its only descriptor, so the slot is
             // released before the error returns.
-            queue.root.write(&holder_name(self.pool(), index), &bytes)?;
-            return Ok(AdmitAttempt::Admitted(SlotGuard { file }));
+            queue.root.write(&name, &holder_bytes(&holder)?)?;
+            return Ok(AdmitAttempt::Admitted(SlotGuard {
+                file,
+                state_dir: self.state_dir.clone(),
+                holder_name: name,
+                holder: Box::new(holder),
+            }));
         }
         Ok(AdmitAttempt::Waiting(WaitReason::Queue))
     }
@@ -845,9 +896,34 @@ impl Drop for Ticket {
 #[derive(Debug)]
 pub struct SlotGuard {
     file: File,
+    state_dir: PathBuf,
+    holder_name: String,
+    // Boxed so `AdmitAttempt::Admitted` stays small.
+    holder: Box<HolderRecord>,
 }
 
 impl SlotGuard {
+    /// Replace the holder record's `pgid` with the group the wrapper just
+    /// started the command in (`Command::process_group(0)`), so an orphan
+    /// left by that command is attributed to its own group. Only this
+    /// slot's owner writes its holder record, and the write is an atomic
+    /// rename, so no lock is taken. Attribution only: the slot's liveness is
+    /// still its `flock`, and nothing here probes or signals the group.
+    pub fn record_pgid(&mut self, pgid: u32) -> Result<(), StoreError> {
+        if pgid <= 1 {
+            return Err(invalid("invalid process group"));
+        }
+        let mut holder = (*self.holder).clone();
+        holder.pgid = Some(pgid);
+        let queue = Queue::open(&self.state_dir, false)?
+            .ok_or_else(|| invalid("heavy directory disappeared"))?;
+        queue
+            .root
+            .write(&self.holder_name, &holder_bytes(&holder)?)?;
+        *self.holder = holder;
+        Ok(())
+    }
+
     /// Clear `FD_CLOEXEC` so a child spawned after this call inherits the
     /// slot and keeps it held until it exits. The flag is per-descriptor and
     /// process-wide, so any child spawned from any thread afterwards inherits
@@ -878,6 +954,20 @@ pub struct PoolSnapshot {
     pub holders: Vec<HolderSnapshot>,
     /// Live tickets not holding a slot, in queue order.
     pub waiting: Vec<WaiterSnapshot>,
+    /// Every held slot counted in `orphaned`, in slot order.
+    pub orphans: Vec<OrphanSnapshot>,
+}
+
+/// A slot held with no live admitted ticket, attributed by the slot's last
+/// holder record. That record names the last admission, which is the
+/// orphan's owner except while a new holder is caught between taking a
+/// reused slot and recording it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanSnapshot {
+    /// Slot index: `0` is `<pool>.slot.lock`, `k` is `<pool>.slot-<k>.lock`.
+    pub slot: u32,
+    /// `None` when the slot has no holder record at all.
+    pub holder: Option<HolderRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -910,6 +1000,8 @@ pub struct PoolProjection {
     pub external: bool,
     pub holders: Vec<HolderSnapshot>,
     pub waiting: Vec<WaiterSnapshot>,
+    /// Attribution for each orphaned slot; empty unless `orphaned`.
+    pub orphans: Vec<OrphanSnapshot>,
 }
 
 /// Lock-free projection of every configured pool (`local` always, `remote`
@@ -945,9 +1037,9 @@ pub fn project_pools(
         // `heavy run` takes the host lock for the local pool only, after the
         // slot; with every slot free, whoever holds it is outside the queue.
         let external = name == "local" && host_held && slot_held == 0;
-        let (orphaned, holders, waiting) = match snap {
-            Some(pool) => (pool.orphaned, pool.holders, pool.waiting),
-            None => (false, Vec::new(), Vec::new()),
+        let (orphaned, holders, waiting, orphans) = match snap {
+            Some(pool) => (pool.orphaned, pool.holders, pool.waiting, pool.orphans),
+            None => (false, Vec::new(), Vec::new(), Vec::new()),
         };
         pools.push(PoolProjection {
             pool: name,
@@ -957,6 +1049,7 @@ pub fn project_pools(
             external,
             holders,
             waiting,
+            orphans,
         });
     }
     Ok(pools)
@@ -1023,15 +1116,18 @@ fn snapshot_pool(
         read_holder(root, &holder_name(pool, index))?;
     }
     let mut holders = Vec::new();
+    let mut orphans = Vec::new();
     let mut held = 0u32;
-    let mut orphaned = false;
     for index in list_slot_indices(root, pool)? {
         if probe_file(root.open_file(&slot_name(pool, index), false)?)? != Some(true) {
             continue;
         }
         held += 1;
         let Some(holder) = read_holder(root, &holder_name(pool, index))? else {
-            orphaned = true;
+            orphans.push(OrphanSnapshot {
+                slot: index,
+                holder: None,
+            });
             continue;
         };
         if let Some(position) = live
@@ -1043,7 +1139,10 @@ fn snapshot_pool(
                 admitted_at: holder.admitted_at,
             });
         } else {
-            orphaned = true;
+            orphans.push(OrphanSnapshot {
+                slot: index,
+                holder: Some(holder),
+            });
         }
     }
     let waiting = live
@@ -1057,9 +1156,10 @@ fn snapshot_pool(
     Ok(PoolSnapshot {
         pool: pool.to_string(),
         held,
-        orphaned,
+        orphaned: !orphans.is_empty(),
         holders,
         waiting,
+        orphans,
     })
 }
 
@@ -1415,10 +1515,34 @@ fn read_holder(root: &QueueDir, name: &str) -> Result<Option<HolderRecord>, Stor
     }
     if !mv_core::id::is_valid_identifier(&holder.request_id)
         || mv_core::time::parse_flexible(&holder.admitted_at).is_err()
+        || holder.project.as_deref().is_some_and(bad_text)
+        || holder.label.as_deref().is_some_and(bad_text)
+        || holder.cwd.as_deref().is_some_and(bad_text)
+        || holder
+            .task_id
+            .as_deref()
+            .is_some_and(|task| !mv_core::id::is_valid_identifier(task))
+        || holder
+            .role
+            .as_deref()
+            .is_some_and(|role| Role::from_any_config_key(role).is_err())
+        || holder.pid == Some(0)
+        || holder.pgid.is_some_and(|pgid| pgid <= 1)
     {
         return Err(invalid("invalid holder record"));
     }
     Ok(Some(holder))
+}
+
+fn holder_bytes(holder: &HolderRecord) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = serde_json::to_vec_pretty(holder)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Empty, blank, or containing a control character: never a display value.
+fn bad_text(text: &str) -> bool {
+    text.trim().is_empty() || text.chars().any(char::is_control)
 }
 
 fn parse_ticket(bytes: &[u8]) -> Result<TicketRecord, StoreError> {
@@ -1431,7 +1555,6 @@ fn validate_ticket(record: &TicketRecord) -> Result<(), StoreError> {
     if record.schema_version != SCHEMA_VERSION {
         return Err(StoreError::UnsupportedSchema(record.schema_version));
     }
-    let bad_text = |text: &str| text.trim().is_empty() || text.chars().any(char::is_control);
     if !mv_core::id::is_valid_identifier(&record.request_id)
         || !is_valid_pool(&record.pool)
         || bad_text(&record.label)
@@ -1680,6 +1803,7 @@ mod tests {
                                 schema_version: SCHEMA_VERSION,
                                 request_id: ticket.request_id().to_string(),
                                 admitted_at: mv_core::time::now_stamp(),
+                                ..HolderRecord::default()
                             })
                             .unwrap(),
                         ),
@@ -2382,6 +2506,151 @@ mod tests {
     }
 
     #[test]
+    fn an_orphaned_slot_is_attributed_from_its_holder_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = enqueue(
+            dir.path(),
+            "local",
+            TicketMeta {
+                project: Some("alpha".into()),
+                task_id: Some("20261221-builder-aaaaaa".into()),
+                role: Some("builder".into()),
+                label: "cargo test".into(),
+                deadline: None,
+            },
+        )
+        .unwrap();
+        let request_id = a.request_id().to_string();
+        let guard = a.try_admit(1).unwrap().unwrap();
+        let inherited = guard.file.try_clone().unwrap();
+        drop(guard);
+        drop(a);
+        let pool = &snapshot(dir.path()).unwrap().pools[0];
+        assert!(pool.orphaned);
+        assert!(pool.holders.is_empty());
+        assert_eq!(pool.orphans.len(), 1);
+        assert_eq!(pool.orphans[0].slot, 0);
+        let holder = pool.orphans[0].holder.as_ref().expect("attributed orphan");
+        assert_eq!(holder.request_id, request_id);
+        assert_eq!(holder.project.as_deref(), Some("alpha"));
+        assert_eq!(holder.task_id.as_deref(), Some("20261221-builder-aaaaaa"));
+        assert_eq!(holder.role.as_deref(), Some("builder"));
+        assert_eq!(holder.label.as_deref(), Some("cargo test"));
+        assert_eq!(holder.pid, Some(std::process::id()));
+        let own_group = getpgrp().as_raw_nonzero().get() as u32;
+        assert_eq!(holder.pgid, Some(own_group).filter(|pgid| *pgid > 1));
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(holder.cwd.as_deref(), cwd.to_str());
+        drop(inherited);
+        let pool = &snapshot(dir.path()).unwrap().pools[0];
+        assert!(!pool.orphaned);
+        assert!(pool.orphans.is_empty(), "a free slot is never an orphan");
+    }
+
+    #[test]
+    fn an_old_format_holder_record_still_reads_without_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = queue(dir.path(), "live");
+        let slot = File::create(slot_path(dir.path(), "local")).unwrap();
+        flock(&slot, FlockOperation::LockExclusive).unwrap();
+        let stamp = mv_core::time::now_stamp();
+        let old = |request_id: &str| {
+            format!(
+                "{{\n  \"schema_version\": 1,\n  \"request_id\": \"{request_id}\",\n  \"admitted_at\": \"{stamp}\"\n}}\n"
+            )
+        };
+        // Its ticket is live: an ordinary holder, exactly as before.
+        fs::write(holder_path(dir.path(), "local"), old(ticket.request_id())).unwrap();
+        let pool = &snapshot(dir.path()).unwrap().pools[0];
+        assert!(!pool.orphaned);
+        assert_eq!(pool.holders[0].ticket, *ticket.record());
+        assert_eq!(pool.holders[0].admitted_at, stamp);
+        // Its ticket is gone: an orphan with no attribution, never an error.
+        fs::write(holder_path(dir.path(), "local"), old("h-000000000000")).unwrap();
+        let pool = &snapshot(dir.path()).unwrap().pools[0];
+        assert!(pool.orphaned);
+        assert_eq!(
+            pool.orphans,
+            vec![OrphanSnapshot {
+                slot: 0,
+                holder: Some(HolderRecord {
+                    schema_version: 1,
+                    request_id: "h-000000000000".into(),
+                    admitted_at: stamp.clone(),
+                    ..HolderRecord::default()
+                }),
+            }]
+        );
+        // No record at all is still an orphan, with nothing to attribute.
+        fs::remove_file(holder_path(dir.path(), "local")).unwrap();
+        let pool = &snapshot(dir.path()).unwrap().pools[0];
+        assert_eq!(
+            pool.orphans,
+            vec![OrphanSnapshot {
+                slot: 0,
+                holder: None
+            }]
+        );
+    }
+
+    #[test]
+    fn record_pgid_replaces_only_the_recorded_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ticket = queue(dir.path(), "grouped");
+        let mut guard = ticket.try_admit(1).unwrap().unwrap();
+        let before: HolderRecord =
+            serde_json::from_slice(&fs::read(holder_path(dir.path(), "local")).unwrap()).unwrap();
+        guard.record_pgid(424_242).unwrap();
+        let after: HolderRecord =
+            serde_json::from_slice(&fs::read(holder_path(dir.path(), "local")).unwrap()).unwrap();
+        assert_eq!(after.pgid, Some(424_242));
+        assert_eq!(
+            HolderRecord {
+                pgid: before.pgid,
+                ..after
+            },
+            before
+        );
+        assert!(guard.record_pgid(1).is_err(), "group 1 is never recorded");
+        assert!(guard.record_pgid(0).is_err());
+        let mode = fs::metadata(holder_path(dir.path(), "local"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn invalid_holder_attribution_is_a_snapshot_error() {
+        for (field, value) in [
+            ("project", serde_json::json!(" ")),
+            ("label", serde_json::json!("a\u{1b}[2J")),
+            ("cwd", serde_json::json!("/x\ny")),
+            ("task_id", serde_json::json!("../escape")),
+            ("role", serde_json::json!("no-such-role")),
+            ("pid", serde_json::json!(0)),
+            ("pgid", serde_json::json!(1)),
+            ("pgid", serde_json::json!(0)),
+            ("unknown_field", serde_json::json!("x")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(heavy_dir(dir.path())).unwrap();
+            let mut record = serde_json::json!({
+                "schema_version": 1,
+                "request_id": "h-000000000000",
+                "admitted_at": mv_core::time::now_stamp(),
+            });
+            record[field] = value;
+            fs::write(
+                holder_path(dir.path(), "local"),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+            assert!(snapshot(dir.path()).is_err(), "{field} accepted: {record}");
+        }
+    }
+
+    #[test]
     fn inheritable_fd_clears_close_on_exec() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = queue(dir.path(), "a");
@@ -2459,6 +2728,7 @@ mod tests {
                     schema_version: SCHEMA_VERSION,
                     request_id: previous.request_id().to_string(),
                     admitted_at: mv_core::time::now_stamp(),
+                    ..HolderRecord::default()
                 };
                 fs::write(
                     holder_path(dir.path(), "remote"),
@@ -2479,6 +2749,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             request_id: ticket.request_id().to_string(),
             admitted_at: mv_core::time::now_stamp(),
+            ..HolderRecord::default()
         };
         fs::write(
             holder_path(dir.path(), "remote"),
