@@ -1709,6 +1709,13 @@ snapshots inspect all pools and skip dot-names in `tickets/`. This protects
 filesystem access once every binary sharing the queue on the host has been
 upgraded. It does not authenticate the contents of records written by a lane.
 
+Queue readers ignore unknown fields within a schema version, so newer
+binaries can add optional fields while sharing the queue with older readers.
+A change that an older reader could misinterpret must bump `schema_version`;
+readers still refuse unsupported versions and validate all known fields.
+Readers leave foreign records unchanged, including fields they do not know.
+Already released binaries with stricter readers still need an upgrade.
+
 New tickets use no-replace rename on Linux and macOS when the filesystem
 supports it. Otherwise, the destination is checked under `heavy.lock` before
 rename; that mutex serializes cooperating ticket publishers, so an existing
