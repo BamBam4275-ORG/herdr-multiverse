@@ -434,6 +434,23 @@ mod tests {
     }
 
     #[test]
+    fn terminal_safety_plain_field_uses_board_escape_parser() {
+        let dirty = "visible\x1b]52;c;secret\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[2J\x1b[4A\x07\u{9b}2J\0\nnext";
+        let clean = crate::layout::sanitize_field(dirty);
+        assert!(clean.chars().all(|c| !c.is_control()), "{clean:?}");
+        assert_eq!(clean, "visiblelink  \\nnext");
+        assert_eq!(crate::layout::sanitize_field(&clean), clean);
+        assert_eq!(
+            crate::layout::sanitize_field("ordinary café 🦀"),
+            "ordinary café 🦀"
+        );
+        assert_eq!(
+            crate::layout::sanitize_field("a\r\nb\u{2028}c\u{2029}d\te"),
+            "a\\nb\\nc\\nd e"
+        );
+    }
+
+    #[test]
     fn render_never_overflows_and_project_color_is_stable() {
         let a = project(
             "alpha",

@@ -648,14 +648,14 @@ fn scope_header(projects: &[Project]) -> String {
     if projects.len() == 1 {
         format!(
             "project: {} only (one-project view; --all for the fleet)",
-            projects[0].name
+            mv_board::layout::sanitize_field(&projects[0].name)
         )
     } else {
         format!(
             "projects: {}",
             projects
                 .iter()
-                .map(|p| p.name.as_str())
+                .map(|p| mv_board::layout::sanitize_field(&p.name))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -1061,7 +1061,8 @@ impl LiveSource {
                     };
                     return Err(Failure::Config(format!(
                         "no such project: {}; configured: {known} (see `multiverse projects`)",
-                        unknown.join(", ")
+                        mv_board::layout::sanitize_field(&unknown.join(", ")),
+                        known = mv_board::layout::sanitize_field(&known)
                     )));
                 }
                 let header = scope_header(&projects);
@@ -1931,7 +1932,10 @@ impl LiveSource {
                 };
                 // Card `20261218-b-79595e`: per-project degraded state joins
                 // the Herdr banner in the header's warning area.
-                let mut warnings: Vec<String> = banner.into_iter().collect();
+                let mut warnings: Vec<String> = banner
+                    .into_iter()
+                    .map(|line| mv_board::layout::sanitize_field(&line))
+                    .collect();
                 warnings.extend(self.degraded_lines(&projects, &reconcile_failed));
                 let banner = (!warnings.is_empty()).then(|| warnings.join("\n"));
                 let header = match (banner, header) {
@@ -1945,7 +1949,11 @@ impl LiveSource {
                     })?;
                 let lines: Vec<String> = project_halts
                     .iter()
-                    .map(|(name, state)| mv_state::halt::format_project_halt_line(name, state))
+                    .map(|(name, state)| {
+                        mv_board::layout::sanitize_field(&mv_state::halt::format_project_halt_line(
+                            name, state,
+                        ))
+                    })
                     .collect();
                 let header = if lines.is_empty() {
                     header
@@ -2016,6 +2024,9 @@ impl LiveSource {
             }
         }
         lines
+            .into_iter()
+            .map(|line| mv_board::layout::sanitize_field(&line))
+            .collect()
     }
 }
 
@@ -4194,6 +4205,29 @@ mod tests {
         ];
         assert_eq!(super::super::fleet_facts::seat_open_count(&agents, "cx"), 1);
         assert_eq!(super::super::fleet_facts::seat_open_count(&agents, "cl"), 0);
+    }
+
+    #[test]
+    fn terminal_safety_board_scope_header() {
+        let dirty = "visible\x1b]52;c;secret\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[2J\x1b[4A\x07\u{9b}2J\0\nnext";
+        let project = Project {
+            name: dirty.into(),
+            path: mv_config::placeholder::MaybePlaceholder::parse("/tmp"),
+            chains: Default::default(),
+            short: None,
+            lane_setup: None,
+            min_slots: 0,
+            max_slots: None,
+            autostart: true,
+            previous_names: Vec::new(),
+        };
+        for projects in [vec![project.clone()], vec![project.clone(), project]] {
+            let header = scope_header(&projects);
+            assert!(header.chars().all(|c| !c.is_control()), "{header:?}");
+            assert!(header.contains("visiblelink"), "{header:?}");
+            assert!(header.contains("\\nnext"), "{header:?}");
+            assert!(!header.contains("secret"), "{header:?}");
+        }
     }
 
     #[test]

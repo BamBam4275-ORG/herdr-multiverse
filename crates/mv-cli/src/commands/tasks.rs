@@ -43,6 +43,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+use mv_board::layout::sanitize_field;
 use mv_config::roles::Role;
 use mv_engine::breaker::{self, BreakerKind};
 use mv_engine::limits;
@@ -251,16 +252,16 @@ fn display_row(row: &Row) -> (String, Option<String>) {
     let marker = if row.flagged { "  * " } else { "    " };
     let line = format!(
         "{marker}{:ID_WIDTH$} {:ROLE_WIDTH$} {:ACCOUNT_WIDTH$} {:STATE_WIDTH$} {}",
-        mv_board::layout::sanitize_title(&row.task_id),
-        mv_board::layout::sanitize_title(&row.role),
-        mv_board::layout::sanitize_title(&row.account),
-        mv_board::layout::sanitize_title(row.state),
-        mv_board::layout::sanitize_title(&row.suffix),
+        sanitize_field(&row.task_id),
+        sanitize_field(&row.role),
+        sanitize_field(&row.account),
+        sanitize_field(row.state),
+        sanitize_field(&row.suffix),
     );
     let note = row
         .note
         .as_deref()
-        .map(|note| format!("      {}", mv_board::layout::sanitize_title(note)));
+        .map(|note| format!("      {}", sanitize_field(note)));
     (line, note)
 }
 
@@ -417,7 +418,7 @@ fn resolve_single_project(args: &ArgMatches, flag: &str, verb: &str) -> Result<P
             return Err(Failure::Config(format!(
                 "{flag} {verb} one project; name exactly one (got {}: {}).",
                 explicit.len(),
-                explicit.join(", ")
+                sanitize_field(&explicit.join(", "))
             )));
         }
         let config = super::load_config(args)?;
@@ -443,7 +444,7 @@ fn known_lines(when_by_ordinal: &std::collections::BTreeMap<u64, String>) -> Str
     }
     when_by_ordinal
         .iter()
-        .map(|(ordinal, when)| format!("  - line {ordinal} ({when})"))
+        .map(|(ordinal, when)| format!("  - line {ordinal} ({})", sanitize_field(when)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -469,14 +470,12 @@ pub(super) fn python_repr(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
             c => out.push(c),
         }
     }
     out.push(quote);
-    out
+    sanitize_field(&out)
 }
 
 /// Mirrors `mv_state::tasks`'s own injection guard at the flag boundary, so
@@ -536,7 +535,7 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
         ("--state", state.as_str()),
     ] {
         if let Some(message) = invalid_log_field(flag, value) {
-            eprintln!("tasks: {message}");
+            eprintln!("tasks: {message}", message = sanitize_field(&message));
             return Err(Failure::Reported(UNKNOWN));
         }
     }
@@ -544,7 +543,8 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
     if reason.is_empty() {
         return Err(Failure::Operation(format!(
             "refusing to supersede {task}@line {supersedes} with no reason: a correction with \
-             no evidence is the same unsupported assertion this mechanism exists to fix"
+             no evidence is the same unsupported assertion this mechanism exists to fix",
+            task = sanitize_field(&task)
         )));
     }
     let root = resolve_single_project(args, "--supersede", "corrects one record in")?;
@@ -556,7 +556,8 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Operation(format!(
             "{task} has no outcome record at line {supersedes} to supersede.\nknown outcome \
              record lines for {task}:\n{}",
-            known_lines(&targets.when_by_ordinal)
+            known_lines(&targets.when_by_ordinal),
+            task = sanitize_field(&task)
         )));
     };
     let attempted = (status.clone(), state.clone());
@@ -565,7 +566,9 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
             println!(
                 "{task}@line {supersedes_ord}: already superseded with status={} state={} — \
                  nothing to write.",
-                existing.0, existing.1
+                sanitize_field(&existing.0),
+                sanitize_field(&existing.1),
+                task = sanitize_field(&task)
             );
             return Ok(());
         }
@@ -578,7 +581,12 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
             "{task}@line {supersedes_ord} ({when}) was already superseded with \
              status={} state={}; refusing to also record status={} state={} for the same \
              target — supersede the corrector instead, not the same target twice",
-            existing.0, existing.1, attempted.0, attempted.1
+            sanitize_field(&existing.0),
+            sanitize_field(&existing.1),
+            sanitize_field(&attempted.0),
+            sanitize_field(&attempted.1),
+            task = sanitize_field(&task),
+            when = sanitize_field(&when)
         )));
     }
 
@@ -589,11 +597,18 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
         .get(&supersedes_ord)
         .cloned()
         .unwrap_or_default();
-    println!("{task}@line {supersedes_ord}");
-    println!("  current:  when={when} status={current_status} state={current_state}");
+    println!("{task}@line {supersedes_ord}", task = sanitize_field(&task));
+    println!(
+        "  current:  when={when} status={current_status} state={current_state}",
+        when = sanitize_field(&when),
+        current_status = sanitize_field(&current_status),
+        current_state = sanitize_field(&current_state)
+    );
     println!(
         "  proposed: status={status} state={state} reason={} revisions={revisions}",
-        python_repr(&reason)
+        python_repr(&reason),
+        status = sanitize_field(&status),
+        state = sanitize_field(&state)
     );
 
     if !yes || read_only_mode(args) {
@@ -611,11 +626,17 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
         revisions,
         None,
     )
-    .map_err(|e| Failure::Operation(e.to_string()))?;
+    .map_err(|e| Failure::Operation(sanitize_field(&e.to_string())))?;
     if appended {
-        println!("  recorded the correction for {task}@line {supersedes_ord}.");
+        println!(
+            "  recorded the correction for {task}@line {supersedes_ord}.",
+            task = sanitize_field(&task)
+        );
     } else {
-        println!("  already recorded; nothing written for {task}@line {supersedes_ord}.");
+        println!(
+            "  already recorded; nothing written for {task}@line {supersedes_ord}.",
+            task = sanitize_field(&task)
+        );
     }
     // Card 20261122-b-40cb46: a correction to `done` also brings the lane's
     // own status file into line with the routing log, when the worktree
@@ -625,12 +646,17 @@ fn supersede(args: &ArgMatches) -> Result<(), Failure> {
     // already-recorded correction repairs a file a hand edit left behind.
     if status == "done" {
         match mv_state::worktrees::rewrite_lane_status(&root, &task, &status) {
-            Ok(Some(path)) => println!("  rewrote {} to done.", path.display()),
+            Ok(Some(path)) => println!(
+                "  rewrote {} to done.",
+                sanitize_field(&path.display().to_string())
+            ),
             Ok(None) => {}
             Err(error) => {
                 return Err(Failure::Operation(format!(
                     "recorded the correction for {task}@line {supersedes_ord}, but could not \
-                     rewrite its lane status file: {error}"
+                     rewrite its lane status file: {error}",
+                    task = sanitize_field(&task),
+                    error = sanitize_field(&error.to_string())
                 )))
             }
         }
@@ -654,7 +680,7 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
     let yes = args.get_flag("yes");
 
     if let Some(message) = invalid_log_field("--acknowledge", &task) {
-        eprintln!("tasks: {message}");
+        eprintln!("tasks: {message}", message = sanitize_field(&message));
         return Err(Failure::Reported(UNKNOWN));
     }
 
@@ -667,7 +693,8 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Operation(format!(
             "{task} has no outcome record at line {acknowledges} to acknowledge.\nknown \
              outcome record lines for {task}:\n{}",
-            known_lines(&targets.when_by_ordinal)
+            known_lines(&targets.when_by_ordinal),
+            task = sanitize_field(&task)
         )));
     };
 
@@ -678,8 +705,16 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
         .get(&acknowledges_ord)
         .cloned()
         .unwrap_or_default();
-    println!("{task}@line {acknowledges_ord}");
-    println!("  current: when={when} status={current_status} state={current_state}");
+    println!(
+        "{task}@line {acknowledges_ord}",
+        task = sanitize_field(&task)
+    );
+    println!(
+        "  current: when={when} status={current_status} state={current_state}",
+        when = sanitize_field(&when),
+        current_status = sanitize_field(&current_status),
+        current_state = sanitize_field(&current_state)
+    );
 
     if !yes || read_only_mode(args) {
         println!("  dry run: nothing was written. Add --yes to record this acknowledgement.");
@@ -688,11 +723,17 @@ fn acknowledge(args: &ArgMatches) -> Result<(), Failure> {
 
     let appended =
         mv_state::tasks::append_acknowledge_if_absent(&root, &task, acknowledges_ord, None)
-            .map_err(|e| Failure::Operation(e.to_string()))?;
+            .map_err(|e| Failure::Operation(sanitize_field(&e.to_string())))?;
     if appended {
-        println!("  recorded the acknowledgement for {task}@line {acknowledges_ord}.");
+        println!(
+            "  recorded the acknowledgement for {task}@line {acknowledges_ord}.",
+            task = sanitize_field(&task)
+        );
     } else {
-        println!("  already recorded; nothing written for {task}@line {acknowledges_ord}.");
+        println!(
+            "  already recorded; nothing written for {task}@line {acknowledges_ord}.",
+            task = sanitize_field(&task)
+        );
     }
     Ok(())
 }
@@ -717,7 +758,7 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
                 scope.as_deref(),
                 std::time::SystemTime::now(),
             ) {
-                println!("{line}");
+                println!("{line}", line = sanitize_field(&line));
             }
         }
     }
@@ -738,7 +779,7 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
                 for line in
                     super::dispatch::drain_queue_for_reconcile(&config_path, scope.as_deref())
                 {
-                    println!("{line}");
+                    println!("{line}", line = sanitize_field(&line));
                 }
             }
         }
@@ -843,7 +884,9 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(Failure::Config(format!(
-                "no such project: {unknown}; configured: {known} (see `multiverse projects`)"
+                "no such project: {unknown}; configured: {known} (see `multiverse projects`)",
+                unknown = sanitize_field(&unknown),
+                known = sanitize_field(&known)
             )));
         }
         let names: Vec<String> = resolved.iter().map(|p| p.name.clone()).collect();
@@ -851,7 +894,7 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
             return Err(Failure::Config(format!(
                 "--task reconciles one task in one project; name exactly one (got {}: {}).",
                 names.len(),
-                names.join(", ")
+                sanitize_field(&names.join(", "))
             )));
         }
         if reconcile && !read_only_mode(args) {
@@ -866,12 +909,16 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
                         if !reconcile || resolved.len() == 1 {
                             return Err(error);
                         }
-                        eprintln!("{}: {error}", project.name);
+                        eprintln!(
+                            "{}: {error}",
+                            sanitize_field(&project.name),
+                            error = sanitize_field(&error.to_string())
+                        );
                         failed = true;
                     }
                 }
                 None => {
-                    println!("\n{}", project.name);
+                    println!("{}", project_heading(&project.name));
                     println!("    (path not yet configured)");
                 }
             }
@@ -891,7 +938,8 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
         // Found via `conformance/diff_fuzz.py` seed 9000.
         println!(
             "(cwd is inside project '{name}' — scoping to it. Name other projects, or run \
-             from outside any project, for the whole fleet.)"
+             from outside any project, for the whole fleet.)",
+            name = sanitize_field(&name)
         );
         let config = super::load_config(args).ok();
         return list(&root, Some(&name), args, agents, config.as_ref());
@@ -991,22 +1039,9 @@ fn inspect_pane(
     } else {
         mv_state::tasks::safe_lane_root(&root, lane).unwrap_or_else(|| root.clone())
     };
-    println!("task: {}", task.task_id);
-    println!("project: {project}");
-    println!("role: {}", display_role(&task.role));
-    println!("status: {status} ({state})");
-    println!(
-        "card: {}",
-        if cards.is_empty() {
-            DASH.into()
-        } else {
-            cards.join(", ")
-        }
-    );
-    println!("worktree: {}", worktree.display());
-    println!("pane: {}", task.pane.as_deref().unwrap_or(DASH));
-    println!("agent: {}", task.agent.as_deref().unwrap_or(DASH));
-    println!("reclaim preview (snapshot; nothing is closed):");
+    for line in inspect_lines(&task, &project, status, state, &cards, &worktree) {
+        println!("{line}");
+    }
     reclaimable_and_report(
         &root,
         args,
@@ -1016,6 +1051,60 @@ fn inspect_pane(
         Some(&task.task_id),
     );
     Ok(())
+}
+
+fn inspect_lines(
+    task: &SweepTask,
+    project: &str,
+    status: &str,
+    state: &str,
+    cards: &[String],
+    worktree: &Path,
+) -> Vec<String> {
+    vec![
+        format!("task: {}", task.task_id),
+        format!("project: {project}"),
+        format!("role: {}", display_role(&task.role)),
+        format!("status: {status} ({state})"),
+        format!(
+            "card: {}",
+            if cards.is_empty() {
+                DASH.into()
+            } else {
+                cards.join(", ")
+            }
+        ),
+        format!("worktree: {}", worktree.display()),
+        format!("pane: {}", task.pane.as_deref().unwrap_or(DASH)),
+        format!("agent: {}", task.agent.as_deref().unwrap_or(DASH)),
+        "reclaim preview (snapshot; nothing is closed):".to_string(),
+    ]
+    .into_iter()
+    .map(|line| sanitize_field(&line))
+    .collect()
+}
+
+fn project_heading(name: &str) -> String {
+    format!("\n{}", sanitize_field(name))
+}
+
+fn backlog_line(item: &mv_state::backlog::BacklogItem) -> String {
+    sanitize_field(&format!(
+        "    {} {} {}",
+        item.item, item.priority, item.title
+    ))
+}
+
+fn orphan_pane_line(orphan: &LiveAgentStatus) -> String {
+    sanitize_field(&format!(
+        "  orphan pane {} (agent {}): no task record — close it in Herdr if it is not yours",
+        orphan.pane_id,
+        orphan.name.as_deref().unwrap_or("")
+    ))
+}
+
+fn seat_outage_fenced_line(names: &str) -> String {
+    sanitize_field(&format!("  fenced: {names}"))
 }
 
 /// Every configured project's task list, one after another — the fleet
@@ -1077,7 +1166,8 @@ fn refuse_task_unless_one_project(
     }
     let names = config.project_order.join(", ");
     Err(Failure::Config(format!(
-        "--task reconciles one task in one project; name exactly one (got {count}: {names})."
+        "--task reconciles one task in one project; name exactly one (got {count}: {names}).",
+        names = sanitize_field(&names)
     )))
 }
 
@@ -1121,12 +1211,16 @@ fn list_configured_projects(
                     if !args.get_flag("reconcile") || config.projects.len() == 1 {
                         return Err(error);
                     }
-                    eprintln!("{name}: {error}");
+                    eprintln!(
+                        "{name}: {error}",
+                        name = sanitize_field(name),
+                        error = sanitize_field(&error.to_string())
+                    );
                     failed = true;
                 }
             }
             None => {
-                println!("\n{name}");
+                println!("{}", project_heading(name));
                 println!("    (path not yet configured)");
             }
         }
@@ -1453,9 +1547,9 @@ impl<A: AgentPanes> AgentPanes for ObservedAgents<'_, A> {
 /// skip (damaged, or from a newer schema), naming the file and line.
 fn report_history(root: &Path) -> Result<(), Failure> {
     let warnings = mv_state::log::check_history(root)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
+        .map_err(|error| Failure::Operation(sanitize_field(&error.to_string())))?;
     for warning in warnings {
-        eprintln!("{warning}");
+        eprintln!("{warning}", warning = sanitize_field(&warning.to_string()));
     }
     Ok(())
 }
@@ -1541,16 +1635,20 @@ fn list(
             // so a blank line always precedes the project header when the
             // project has anything to show. Found via
             // `conformance/diff_fuzz.py` seed 9000.
-            println!("\n{name}");
+            println!("{}", project_heading(name));
         }
         for (item, evidence, _) in &merged_backlog {
-            println!(" backlog {item} closed (evidence {evidence})");
+            println!(
+                " backlog {item} closed (evidence {evidence})",
+                item = sanitize_field(item),
+                evidence = sanitize_field(evidence)
+            );
         }
         for row in &rows {
             let (line, note) = display_row(row);
-            println!("{line}");
+            println!("{line}", line = sanitize_field(&line));
             if let Some(note) = note {
-                println!("{note}");
+                println!("{note}", note = sanitize_field(&note));
             }
             probe_blocking_prompt(root, row, args, agents, config, live.as_deref(), &events);
         }
@@ -1587,7 +1685,7 @@ fn list(
     if !open_items.is_empty() {
         println!("  open backlog:");
         for item in &open_items {
-            println!("    {} {} {}", item.item, item.priority, item.title);
+            println!("{}", backlog_line(item));
         }
     }
     if needs_look > 0 {
@@ -1628,7 +1726,7 @@ fn close_stranded_and_report(
         println!(
             "  refusing to close {} task(s) with a live agent — not stranded: {}",
             live_agent_rows.len(),
-            live_agent_rows.join(", ")
+            sanitize_field(&live_agent_rows.join(", "))
         );
     }
 
@@ -1645,7 +1743,10 @@ fn close_stranded_and_report(
         };
         println!(
             "  {verb} {} as {} (state={})\n      evidence: {}",
-            closure.task_id, closure.status, closure.state, closure.evidence
+            sanitize_field(&closure.task_id),
+            closure.status,
+            sanitize_field(closure.state),
+            sanitize_field(&closure.evidence)
         );
     }
     if !closures.is_empty() && !apply {
@@ -1751,10 +1852,11 @@ fn reclaimable_and_report(
         if let Some(reason) = kept_because {
             println!(
                 "  kept {} ({}, agent={}, pane={}) — {reason}",
-                candidate.task_id,
-                display_role(&candidate.role),
+                sanitize_field(&candidate.task_id),
+                sanitize_field(&display_role(&candidate.role)),
                 python_repr(candidate.agent.as_deref().unwrap_or("")),
-                python_repr(&candidate.pane)
+                python_repr(&candidate.pane),
+                reason = sanitize_field(reason)
             );
             continue;
         }
@@ -1773,8 +1875,8 @@ fn reclaimable_and_report(
         // Found via `conformance/diff_fuzz.py` seed 50015.
         println!(
             "  {verb} {} ({}, agent={}, pane={})",
-            candidate.task_id,
-            display_role(&candidate.role),
+            sanitize_field(&candidate.task_id),
+            sanitize_field(&display_role(&candidate.role)),
             python_repr(candidate.agent.as_deref().unwrap_or("")),
             python_repr(&candidate.pane)
         );
@@ -1786,7 +1888,7 @@ fn reclaimable_and_report(
         }
         if verb == "closed" || !apply {
             for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, &ancestors) {
-                println!("{note}");
+                println!("{note}", note = sanitize_field(&note));
             }
         }
     }
@@ -1799,8 +1901,8 @@ fn reclaimable_and_report(
         for candidate in &stale {
             println!(
                 "    {} ({}, agent={}, pane={})",
-                candidate.task_id,
-                display_role(&candidate.role),
+                sanitize_field(&candidate.task_id),
+                sanitize_field(&display_role(&candidate.role)),
                 python_repr(candidate.agent.as_deref().unwrap_or("")),
                 python_repr(&candidate.pane)
             );
@@ -1815,7 +1917,7 @@ fn reclaimable_and_report(
             // lane a close just made — leftovers are listed so the operator
             // can end them by hand.
             for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, &ancestors) {
-                println!("  {note}");
+                println!("  {note}", note = sanitize_field(&note));
             }
         }
     }
@@ -1933,7 +2035,7 @@ fn redeliver_trust_dialogs_and_report(
         &mv_engine::runner::Timing::default(),
     );
     for note in super::sweep::trust_redeliver_notes(&actions, !apply) {
-        println!("  {note}");
+        println!("  {note}", note = sanitize_field(&note));
     }
 }
 
@@ -1982,7 +2084,7 @@ fn reconcile_and_report(
     };
     let print_report = |outcome: &mv_state::tasks::ReconcileOutcome| {
         for line in reconcile_report_lines(outcome) {
-            println!("{line}");
+            println!("{line}", line = sanitize_field(&line));
         }
     };
     let current_panes = if let Some(tasks) = sweep.tasks {
@@ -2138,12 +2240,7 @@ fn report_orphan_panes(
         .collect();
     orphans.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
     for orphan in orphans {
-        println!(
-            "  orphan pane {} (agent {}): no task record — close it in Herdr if it is not \
-             yours",
-            orphan.pane_id,
-            orphan.name.as_deref().unwrap_or("")
-        );
+        println!("{}", orphan_pane_line(orphan));
     }
 }
 
@@ -2340,7 +2437,8 @@ fn sync_seat_outages_if_hub_in_scope(
     if let Err(err) = sync_seat_outages(config, hub_root) {
         println!(
             "\nseat outage sync ({}): {err}",
-            mv_state::activity::HUB_PROJECT_NAME
+            mv_state::activity::HUB_PROJECT_NAME,
+            err = sanitize_field(&err)
         );
     }
 }
@@ -2398,7 +2496,7 @@ fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Resul
             "\nseat outage sync ({})",
             mv_state::activity::HUB_PROJECT_NAME
         );
-        println!("  fenced: {names}");
+        println!("{}", seat_outage_fenced_line(&names));
         let body = format!("SEAT OUT FENCED: {names}");
         let mut recipients = Vec::new();
         for (project_name, project) in &config.projects {
@@ -2433,7 +2531,10 @@ fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Resul
     }
     for (id, reason) in &skipped {
         let _ = id;
-        println!("  seat report not actioned: {reason}");
+        println!(
+            "  seat report not actioned: {reason}",
+            reason = sanitize_field(reason)
+        );
     }
     if let Some(seq) = page.through_seq {
         let _ = activity::acknowledge(&state_dir, &log, seq, page.messages.len() as u64);
@@ -2466,7 +2567,7 @@ fn recheck_fenced_seats(config: &mv_config::load::Config, breaker_dir: &Path) {
         }
     }
     if !recovered.is_empty() {
-        println!("  recovered: {}", recovered.join(", "));
+        println!("  recovered: {}", sanitize_field(&recovered.join(", ")));
     }
 }
 
@@ -2530,6 +2631,117 @@ mod tests {
                 None => std::env::remove_var("MULTIVERSE_CONFIG"),
             }
         }
+    }
+
+    const TERMINAL_ATTACK: &str = "visible\x1b]52;c;secret\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[2J\x1b[4A\x07\u{9b}2J\0\nnext";
+
+    fn assert_safe_field_output(text: &str) {
+        assert!(
+            text.chars().all(|c| !c.is_control() || c == '\n'),
+            "{text:?}"
+        );
+        assert!(text.contains("visiblelink"), "{text:?}");
+        assert!(text.contains("\\nnext"), "{text:?}");
+        assert!(!text.contains("secret"), "{text:?}");
+    }
+
+    #[test]
+    fn terminal_safety_tasks_repr() {
+        let rendered = python_repr(TERMINAL_ATTACK);
+        assert!(rendered.chars().all(|c| !c.is_control()), "{rendered:?}");
+        assert!(rendered.contains("\\nnext"), "{rendered:?}");
+        assert_eq!(python_repr("ordinary text"), "'ordinary text'");
+    }
+
+    #[test]
+    fn terminal_safety_tasks_scope_error() {
+        let args = matches(&["tasks", TERMINAL_ATTACK, "other"]);
+        let error =
+            resolve_single_project(&args, "--acknowledge", "marks one record in").unwrap_err();
+        assert_eq!(error.code(), 3);
+        assert_safe_field_output(&error.to_string());
+        assert_eq!(error.to_string().lines().count(), 1);
+    }
+
+    #[test]
+    fn terminal_safety_tasks_list() {
+        let root = temp_dir("terminal-list");
+        let mut item = mv_state::backlog::add(
+            &root,
+            "ordinary title",
+            "nexus",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        item.item = TERMINAL_ATTACK.into();
+        item.priority = TERMINAL_ATTACK.into();
+        item.title = TERMINAL_ATTACK.into();
+        let heading = project_heading(TERMINAL_ATTACK);
+        assert_safe_field_output(&heading);
+        assert_eq!(heading.lines().count(), 2);
+        let line = backlog_line(&item);
+        assert_safe_field_output(&line);
+        assert_eq!(line.lines().count(), 1);
+        let (row, note) = display_row(&Row {
+            task_id: TERMINAL_ATTACK.into(),
+            role: TERMINAL_ATTACK.into(),
+            account: TERMINAL_ATTACK.into(),
+            state: "recorded",
+            suffix: TERMINAL_ATTACK.into(),
+            flagged: false,
+            note: Some(TERMINAL_ATTACK.into()),
+        });
+        assert_safe_field_output(&row);
+        assert_safe_field_output(&note.unwrap());
+        assert_eq!(row.lines().count(), 1);
+    }
+
+    #[test]
+    fn terminal_safety_tasks_inspect() {
+        let root = temp_dir("terminal-inspect");
+        seed_started(&root, "20260101-builder-aaaaaa", "pane");
+        let mut task = mv_state::tasks::sweep_tasks(&root).pop().unwrap();
+        task.task_id = TERMINAL_ATTACK.into();
+        task.role = TERMINAL_ATTACK.into();
+        task.pane = Some(TERMINAL_ATTACK.into());
+        task.agent = Some(TERMINAL_ATTACK.into());
+        let lines = inspect_lines(
+            &task,
+            TERMINAL_ATTACK,
+            "done",
+            "recorded",
+            &[TERMINAL_ATTACK.into()],
+            Path::new(TERMINAL_ATTACK),
+        );
+        for (index, line) in lines.iter().enumerate() {
+            if ![3, 8].contains(&index) {
+                assert_safe_field_output(line);
+            }
+            assert_eq!(line.lines().count(), 1, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_safety_tasks_orphan() {
+        let line = orphan_pane_line(&LiveAgentStatus {
+            pane_id: TERMINAL_ATTACK.into(),
+            name: Some(TERMINAL_ATTACK.into()),
+            status: None,
+        });
+        assert_safe_field_output(&line);
+        assert_eq!(line.lines().count(), 1);
+    }
+
+    #[test]
+    fn terminal_safety_tasks_outage() {
+        let line = seat_outage_fenced_line(&format!("pool — {TERMINAL_ATTACK}"));
+        assert_safe_field_output(&line);
+        assert_eq!(line.lines().count(), 1);
     }
 
     #[test]
