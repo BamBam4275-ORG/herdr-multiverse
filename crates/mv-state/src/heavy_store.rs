@@ -77,7 +77,9 @@ use sha2::{Digest, Sha256};
 
 use crate::heavy_dir::QueueDir;
 
-/// Current on-disk schema of tickets and holder records.
+/// Current on-disk schema of tickets and holder records. Additive optional
+/// fields keep this version; incompatible changes must bump it. Readers
+/// ignore unknown fields but still refuse unsupported versions.
 pub const SCHEMA_VERSION: u32 = 1;
 
 const SEQ_WIDTH: usize = 12;
@@ -131,7 +133,6 @@ pub struct TicketMeta {
 /// and `deadline` mirror `lifecycle::HeavySlotQueueEntry`. Admission time is
 /// kept in the holder record, never here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TicketRecord {
     pub schema_version: u32,
     pub request_id: String,
@@ -156,7 +157,6 @@ pub struct TicketRecord {
 /// after `admitted_at` is optional, so a record written before they existed
 /// (only `request_id` and `admitted_at`) still reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HolderRecord {
     pub schema_version: u32,
     pub request_id: String,
@@ -1221,7 +1221,6 @@ fn live_project_counts(
 /// Extra project slots in each pool until `expires_at` (RFC 3339).
 /// A new grant replaces all fields of the previous one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectGrant {
     pub project: String,
     pub local_slots: u32,
@@ -2659,6 +2658,103 @@ mod tests {
     }
 
     #[test]
+    fn same_schema_extensions_survive_snapshot_and_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut held = enqueue_capped(state, "local", project_meta("alpha"), 1, 1).unwrap();
+        let _guard = held.try_admit(2).unwrap().unwrap();
+        let grant = set_grant(state, "alpha", 1, 0, Duration::from_secs(60)).unwrap();
+        let extend = |path: &Path| {
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            record["future_field"] = serde_json::json!({"nested": [null, true, 7, "value"]});
+            let bytes = serde_json::to_vec(&record).unwrap();
+            // Keep the ticket's locked inode alive.
+            fs::write(path, &bytes).unwrap();
+            bytes
+        };
+        let holder = holder_path(state, "local");
+        let holder_bytes = extend(&holder);
+        let held_bytes = extend(&held.path);
+        let grant_path = grant_path(state, "alpha").unwrap();
+        let grant_bytes = extend(&grant_path);
+
+        let pool = &snapshot(state).unwrap().pools[0];
+        assert_eq!(pool.holders[0].ticket, *held.record());
+        assert_eq!(active_grants(state).unwrap()["alpha"], grant);
+
+        // Enqueue counts live foreign tickets and locked holders, then reads
+        // the grant. Admission reads all three again for project allowances.
+        let mut waiter = enqueue_capped(state, "local", project_meta("alpha"), 1, 1).unwrap();
+        let waiter_bytes = extend(&waiter.path);
+        let pool = &snapshot(state).unwrap().pools[0];
+        assert_eq!(pool.waiting[0].ticket, *waiter.record());
+        let mut admitted = waiter
+            .try_admit(2)
+            .unwrap()
+            .expect("grant permits admission");
+        admitted.record_pgid(424_242).unwrap();
+        assert_eq!(snapshot(state).unwrap().pools[0].holders.len(), 2);
+
+        // Readers never rewrite foreign records. The pgid update writes only
+        // the new slot owner's in-memory holder, leaving these bytes intact.
+        for (path, bytes) in [
+            (&holder, holder_bytes),
+            (&held.path, held_bytes),
+            (&grant_path, grant_bytes),
+            (&waiter.path, waiter_bytes),
+        ] {
+            assert_eq!(fs::read(path).unwrap(), bytes, "{} changed", path.display());
+        }
+    }
+
+    #[test]
+    fn future_schema_extensions_are_refused_by_snapshot_and_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut held = enqueue_capped(state, "local", project_meta("alpha"), 1, 1).unwrap();
+        let _guard = held.try_admit(2).unwrap().unwrap();
+        let mut waiter = enqueue_capped(state, "local", project_meta("beta"), 1, 1).unwrap();
+        let holder = holder_path(state, "local");
+        for path in [&holder, &held.path] {
+            let original = fs::read(path).unwrap();
+            let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            record["schema_version"] = serde_json::json!(2);
+            record["future_field"] = serde_json::json!(true);
+            let bytes = serde_json::to_vec(&record).unwrap();
+            fs::write(path, &bytes).unwrap();
+            if path == &holder {
+                assert!(matches!(
+                    parse_holder(&bytes),
+                    Err(StoreError::UnsupportedSchema(2))
+                ));
+            } else {
+                let record: TicketRecord = serde_json::from_slice(&bytes).unwrap();
+                assert!(matches!(
+                    validate_ticket(&record),
+                    Err(StoreError::UnsupportedSchema(2))
+                ));
+            }
+            for error in [
+                snapshot(state).unwrap_err(),
+                waiter.try_admit(2).unwrap_err(),
+                enqueue_capped(state, "local", project_meta("beta"), 1, 1).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(
+                        &error,
+                        StoreError::CorruptRecord { reason, .. }
+                            if reason == &StoreError::UnsupportedSchema(2).to_string()
+                    ),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            fs::write(path, original).unwrap();
+        }
+    }
+
+    #[test]
     fn invalid_holder_attribution_is_a_snapshot_error() {
         for (field, value) in [
             ("project", serde_json::json!(" ")),
@@ -2669,7 +2765,6 @@ mod tests {
             ("pid", serde_json::json!(0)),
             ("pgid", serde_json::json!(1)),
             ("pgid", serde_json::json!(0)),
-            ("unknown_field", serde_json::json!("x")),
         ] {
             let dir = tempfile::tempdir().unwrap();
             fs::create_dir(heavy_dir(dir.path())).unwrap();
@@ -2862,16 +2957,12 @@ mod tests {
         let path = tickets_dir(dir.path(), "local").join("000000000001-h-000000000000.json");
         let mut wrong_schema: serde_json::Value = serde_json::from_slice(&good).unwrap();
         wrong_schema["schema_version"] = serde_json::json!(2);
-        let mut extra = wrong_schema.clone();
-        extra["schema_version"] = serde_json::json!(1);
-        extra["priority"] = serde_json::json!(9);
         for text in [
             "{".to_string(),
             String::new(),
             "null".into(),
             "{}".into(),
             wrong_schema.to_string(),
-            extra.to_string(),
             // Valid JSON whose request_id disagrees with the file name.
             String::from_utf8(good.clone()).unwrap(),
         ] {
