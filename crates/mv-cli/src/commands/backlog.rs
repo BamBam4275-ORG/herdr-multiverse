@@ -53,6 +53,16 @@ fn fail_terminal(e: BacklogError) -> Failure {
     }
 }
 
+/// `backlog::read_items`, except that a routing log which exists but
+/// cannot be read (a directory, a symlink, mode 000, ...) fails with exit
+/// 1 naming the file instead of reading as an empty backlog — where every
+/// token would otherwise resolve to "no such item".
+fn read_items_checked(root: &Path) -> Result<Vec<BacklogItem>, Failure> {
+    mv_state::log::probe_history_for_root(root)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
+    Ok(backlog::read_items(root, false))
+}
+
 /// Token resolution only ever fails with `UnknownItem`/`AmbiguousItem`
 /// (`backlog::resolve_item_id`'s only two error returns), and every one of
 /// `cli.py`'s `show`/`done`/`reopen`/`annotate`/`reprioritize`/`mark-asked`/
@@ -63,7 +73,7 @@ fn fail_terminal(e: BacklogError) -> Failure {
 /// seed 0: `backlog reopen` on an already-open item returned exit 1 here,
 /// exit 3 in the frozen oracle.
 fn resolve(root: &Path, token: &str) -> Result<String, Failure> {
-    let items = backlog::read_items(root, false);
+    let items = read_items_checked(root)?;
     let ids: Vec<&str> = items.iter().map(|i| i.item.as_str()).collect();
     backlog::resolve_item_id(ids, token).map_err(|e| Failure::ItemLookup(e.to_string()))
 }
@@ -75,7 +85,7 @@ fn resolve(root: &Path, token: &str) -> Result<String, Failure> {
 /// (another sweep tick, another seat's `done`/`reopen`) could use to remove
 /// or renumber the item in between the two reads.
 fn resolve_item(root: &Path, token: &str) -> Result<BacklogItem, Failure> {
-    let items = backlog::read_items(root, false);
+    let items = read_items_checked(root)?;
     let ids: Vec<&str> = items.iter().map(|i| i.item.as_str()).collect();
     let id =
         backlog::resolve_item_id(ids, token).map_err(|e| Failure::ItemLookup(e.to_string()))?;
@@ -541,6 +551,13 @@ fn list(args: &ArgMatches) -> Result<(), Failure> {
         let Some(root) = project.path.value().map(PathBuf::from) else {
             continue;
         };
+        // An unreadable routing log is not an empty backlog: fail naming
+        // the file (exit 1). Lines the fold skips are named on stderr.
+        let warnings = mv_state::log::check_history(&root)
+            .map_err(|error| Failure::Operation(error.to_string()))?;
+        for warning in warnings {
+            eprintln!("{warning}");
+        }
         let mut items: Vec<BacklogItem> = backlog::read_items(&root, false);
         if done_only {
             items.retain(|item| item.state == "done");
@@ -1167,6 +1184,58 @@ mod tests {
         let projects = resolve_list_projects(&config, &args).unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "a");
+    }
+
+    /// Card `20261221-b-75433e`: a routing log that exists but cannot be
+    /// read fails `backlog list` and item resolution with exit 1 naming the
+    /// file, instead of an empty list or "no such item" (exit 3).
+    #[test]
+    fn unreadable_routing_history_fails_backlog_list_and_resolve_naming_the_file() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/mv-cli-tests")
+            .join(format!("backlog-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = TempDir(base);
+        let (_config, project_a, _b) = two_project_config(&dir);
+        let config_path = dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!("[projects.a]\npath = \"{}\"\n", project_a.display()),
+        )
+        .unwrap();
+        let item = backlog::add(&project_a, "kept", "a", "", None, None, None, "P2", None).unwrap();
+        let log = project_a.join(".multiverse/routing.log");
+        let kept = project_a.join(".multiverse/kept.log");
+        std::fs::rename(&log, &kept).unwrap();
+        for shape in ["directory", "symlink"] {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_dir(&log);
+            if shape == "directory" {
+                std::fs::create_dir(&log).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&kept, &log).unwrap();
+            }
+            let config_arg = config_path.display().to_string();
+            let args = backlog_subcommand_matches(
+                &["backlog", "list", "--config", &config_arg, "a"],
+                "list",
+            );
+            let failure = list(&args).unwrap_err();
+            assert_eq!(failure.code(), crate::exit::ERROR, "{shape}");
+            let message = failure.to_string();
+            assert!(
+                message.contains("routing history unreadable")
+                    && message.contains(&log.display().to_string()),
+                "{shape}: {message}"
+            );
+            let failure = resolve(&project_a, &item.item).unwrap_err();
+            assert_eq!(failure.code(), crate::exit::ERROR, "{shape}: {failure}");
+        }
+        // The real file again: the item lists and resolves.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::rename(&kept, &log).unwrap();
+        assert_eq!(resolve(&project_a, &item.item).unwrap(), item.item);
     }
 
     /// Same message and exit code as before this task: an unresolvable

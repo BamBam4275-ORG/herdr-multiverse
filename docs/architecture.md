@@ -80,11 +80,40 @@ Mail `events` and dispatch-queue `telemetry.jsonl` use the routing log's
 shared append recovery. Mail holds `events.lock` and syncs all file metadata;
 telemetry holds `queue.lock` and uses `sync_data`. A failed write or sync
 truncates the attempted append back to its starting offset. Before appending,
-an unterminated tail is copied to a synced `0600` `<file>.torn-<timestamp>`
-sidecar, then removed from the source, with one stderr warning. If preserving
-the fragment fails, the append is refused and the source bytes are unchanged.
-Readers retain their tolerant, silent handling of damaged lines. Telemetry
-errors remain warnings to queue operations, so a committed ticket survives.
+an unterminated tail that is a whole record its reader already accepts only
+lacks its newline: the append writes that newline and then its own records,
+so the tail is kept in place and no sidecar is made. For the routing log
+that means a `v=1` record whose checksum holds (or a newer-`v` record whose
+`crc32` trailer still checks), or a legacy record with a valid timestamp and
+an `event`. For mail `events` it means a valid timestamp and an `event`, and
+for telemetry a JSON object. Any other unterminated tail is torn: it is copied
+byte for byte to a synced `0600` `<file>.torn-<timestamp>` sidecar, then
+removed from the source, with one stderr warning. If preserving the fragment
+fails, the append is refused and the source bytes are unchanged. Either way
+the next record starts on a fresh line, never joined to the old tail.
+Telemetry errors remain warnings to queue operations, so a committed ticket
+survives. The routing log, its index and its lock are opened with
+`O_NOFOLLOW`, so a symlinked `routing.log` is never appended through.
+
+Routing-log readers decode a `\r\n` line as its `\n` equivalent. The sidecar
+index still stores such a line's fields byte for byte, keeping its format
+stable, and selectors match them in normalized form. A versioned record
+whose `v` is an integer above 1 comes from a newer schema. Readers skip it
+without failing, and its `seq` still counts toward the next sequence. The
+other damaged lines (a bad checksum, invalid UTF-8, a torn tail) are skipped
+the same way, so the good records around them stay usable. `tasks` and
+`backlog list` name each skipped line on stderr
+(`warning: routing log <path> line <n>: ...`) and word newer-schema records
+differently from damage. The board counts both in its header. A
+`routing.log` that exists but cannot be read is never treated as an empty
+history. That covers a directory, a symlink (refused without being followed,
+whatever its target), another non-regular file, or a failed open such as
+mode 000. `tasks`, `tasks --reconcile`, `backlog list` and backlog item
+lookup fail with exit 1 and `routing history unreadable: <path>: <reason>`,
+as `activity` already does. The board still renders (exit 0) with that line
+plus `reconcile skipped` in its header and does not reconcile that project,
+the same posture as `herdr unavailable`. A missing `routing.log` is still a
+project with no history.
 
 ## Commands
 

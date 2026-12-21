@@ -48,13 +48,16 @@ pub enum Selector {
 
 impl Selector {
     fn matches(self, entry: &IndexEntry) -> bool {
+        // The sidecar keeps a CRLF line's last field byte-for-byte, `\r`
+        // included (the index format is byte-stable); match it as the
+        // `\n` line `log::parse` decodes it to.
+        let event = entry.event.strip_suffix('\r').unwrap_or(&entry.event);
+        let item = entry.item.strip_suffix('\r').unwrap_or(&entry.item);
         match self {
             Self::All => true,
-            Self::Tasks => TASK_EVENTS.contains(&entry.event.as_str()),
-            Self::Backlog => {
-                !entry.item.is_empty() && matches!(entry.event.as_str(), "backlog" | "annotation")
-            }
-            Self::Updates => entry.event == "update",
+            Self::Tasks => TASK_EVENTS.contains(&event),
+            Self::Backlog => !item.is_empty() && matches!(event, "backlog" | "annotation"),
+            Self::Updates => event == "update",
             Self::Versioned => entry.versioned,
         }
     }
@@ -133,10 +136,8 @@ impl IndexedRecord {
     /// Parses this record's raw bytes as a log record, surfacing invalid
     /// UTF-8 or a malformed line as a `DamagedRecord` instead of panicking.
     pub fn parse(&self) -> Result<LogRecord, DamagedRecord> {
-        let line = std::str::from_utf8(&self.bytes).map_err(|_| DamagedRecord {
-            reason: "invalid UTF-8".into(),
-            seq: self.entry.seq,
-        })?;
+        let line = std::str::from_utf8(&self.bytes)
+            .map_err(|_| DamagedRecord::new("invalid UTF-8", self.entry.seq))?;
         crate::log::parse(line)
     }
 }

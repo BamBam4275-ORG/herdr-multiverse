@@ -54,6 +54,22 @@ pub struct DamagedRecord {
     /// the failure was detected — lets callers report which record in the
     /// log is damaged even though the record itself is being rejected.
     pub seq: Option<u64>,
+    /// Whether the record declares a newer envelope version (`v=2` or
+    /// above) than this reader decodes. Such a record is not damage:
+    /// readers skip it with a warning so a newer writer never bricks an
+    /// older reader, and the board counts it apart from damaged lines.
+    pub future_version: bool,
+}
+
+impl DamagedRecord {
+    /// A damaged (not newer-schema) record with `reason` and `seq`.
+    pub fn new(reason: impl Into<String>, seq: Option<u64>) -> Self {
+        Self {
+            reason: reason.into(),
+            seq,
+            future_version: false,
+        }
+    }
 }
 
 /// The storage codec deliberately leaves role names and event payloads opaque.
@@ -110,20 +126,38 @@ pub(crate) fn looks_versioned(fields: &BTreeMap<String, String>) -> bool {
             .is_some_and(|event| VERSIONED_EVENTS.contains(&event.as_str()))
 }
 
+/// Drop one line terminator. `\r\n` reads as its `\n` equivalent, so a log
+/// that passed through a CRLF-translating tool decodes unchanged.
+fn strip_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
 /// Decode a legacy record or validate the shared v=1 envelope.
-/// CRC is checked over the original UTF-8 bytes, before any normalization.
+/// CRC is checked over the original UTF-8 bytes, before any normalization;
+/// the only normalization is reading a `\r\n` terminator as `\n`.
+///
+/// A versioned record whose `v` is an integer above 1 comes from a newer
+/// writer: it is rejected with [`DamagedRecord::future_version`] set, so a
+/// reader can skip it with a warning instead of counting it as damage.
 pub fn parse(line: &str) -> Result<LogRecord, DamagedRecord> {
-    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = strip_line_ending(line);
     let (when, fields) = split_fields(line);
     let seq = fields.get("seq").and_then(|value| value.parse().ok());
     let versioned = looks_versioned(&fields);
-    let damaged = |reason: &str| DamagedRecord {
-        reason: reason.to_owned(),
-        seq,
-    };
+    let damaged = |reason: &str| DamagedRecord::new(reason, seq);
     if versioned {
-        if fields.get("v").map(String::as_str) != Some("1") {
-            return Err(damaged("missing or unsupported version"));
+        match fields.get("v").map(String::as_str) {
+            Some("1") => {}
+            Some(version) if is_future_version(version) => {
+                return Err(DamagedRecord {
+                    reason: format!("newer schema version v={version}"),
+                    seq,
+                    future_version: true,
+                });
+            }
+            _ => return Err(damaged("missing or unsupported version")),
         }
         if seq.is_none() {
             return Err(damaged("missing or invalid nonnegative sequence"));
@@ -146,13 +180,10 @@ pub fn parse(line: &str) -> Result<LogRecord, DamagedRecord> {
                 return Err(damaged("empty or duplicate field"));
             }
         }
-        let Some((prefix, checksum)) = line.rsplit_once("\tcrc32=") else {
+        if !line.contains("\tcrc32=") {
             return Err(damaged("missing checksum trailer"));
-        };
-        if checksum.len() != 8
-            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !checksum.eq_ignore_ascii_case(&crc32_hex(prefix.as_bytes()))
-        {
+        }
+        if !checksum_trailer_matches(line) {
             return Err(damaged("checksum mismatch or invalid trailer"));
         }
     }
@@ -164,6 +195,40 @@ pub fn parse(line: &str) -> Result<LogRecord, DamagedRecord> {
     })
 }
 
+/// `v=2` and above: a decimal integer greater than the one version this
+/// reader decodes. Anything else in `v` is damage, not a newer schema.
+fn is_future_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.bytes().all(|byte| byte.is_ascii_digit())
+        && version.parse::<u64>().map_or(true, |version| version > 1)
+}
+
+/// Whether `line` (without its terminator) ends in a well-formed
+/// `\tcrc32=<8 hex>` trailer matching the crc32 of everything before it.
+fn checksum_trailer_matches(line: &str) -> bool {
+    line.rsplit_once("\tcrc32=")
+        .is_some_and(|(prefix, checksum)| {
+            checksum.len() == 8
+                && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && checksum.eq_ignore_ascii_case(&crc32_hex(prefix.as_bytes()))
+        })
+}
+
+/// Whether an unterminated routing-log tail is a whole record a reader
+/// already accepts, so the next append completes its newline instead of
+/// quarantining it. A versioned record proves it is whole by its checksum
+/// (a newer-schema record too, while its trailer still checks); a legacy
+/// record needs a valid timestamp and an `event`, the least any routing
+/// fold reads. Anything else is a torn fragment.
+fn routing_tail_is_complete(line: &str) -> bool {
+    match parse(line) {
+        Ok(record) => {
+            record.versioned || (valid_timestamp(&record.when) && !record.event().is_empty())
+        }
+        Err(damaged) => damaged.future_version && checksum_trailer_matches(line),
+    }
+}
+
 /// Encode fields in caller-supplied order. Payload JSON encoding and redaction
 /// belong to the owning module; tabs/newlines here must already be escaped.
 pub fn encode_versioned(
@@ -173,10 +238,10 @@ pub fn encode_versioned(
     fields: &[(&str, &str)],
 ) -> Result<String, DamagedRecord> {
     if !valid_timestamp(when) || event.is_empty() || event.contains(['=', '\t', '\r', '\n']) {
-        return Err(DamagedRecord {
-            reason: "invalid timestamp or unsafe event".into(),
-            seq: Some(seq),
-        });
+        return Err(DamagedRecord::new(
+            "invalid timestamp or unsafe event",
+            Some(seq),
+        ));
     }
     let mut line = format!("{when}\tv=1\tseq={seq}\tevent={event}");
     for (key, value) in fields {
@@ -184,10 +249,10 @@ pub fn encode_versioned(
             || key.contains(['=', '\t', '\r', '\n'])
             || value.contains(['\t', '\r', '\n'])
         {
-            return Err(DamagedRecord {
-                reason: "unsafe field in routing record".into(),
-                seq: Some(seq),
-            });
+            return Err(DamagedRecord::new(
+                "unsafe field in routing record",
+                Some(seq),
+            ));
         }
         line.push('\t');
         line.push_str(key);
@@ -793,6 +858,119 @@ impl ProjectLog {
     }
 }
 
+/// A routing log that exists but cannot be read as history: a directory,
+/// a symlink, another non-regular file, or a read that failed (mode 000,
+/// I/O error). A command that reports history must fail on this rather
+/// than show the empty view a missing log would give.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("routing history unreadable: {}: {reason}", path.display())]
+pub struct HistoryUnreadable {
+    /// The `routing.log` path (or, when the path itself could not be
+    /// resolved, the project's `.multiverse/` directory).
+    pub path: PathBuf,
+    /// Why it could not be read.
+    pub reason: String,
+}
+
+/// Whether `path` can be read as routing history, without reading it:
+/// `Ok(true)` for a regular file that opens, `Ok(false)` for a missing log
+/// (a project with no history yet). A symlink at `path` is refused without
+/// being followed, as is a directory or any other non-regular file, and a
+/// failed open (mode 000, ...) is refused too.
+pub fn probe_history(path: &Path) -> Result<bool, HistoryUnreadable> {
+    let unreadable = |reason: String| HistoryUnreadable {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let file_type = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unreadable(error.to_string())),
+    };
+    if file_type.is_symlink() {
+        return Err(unreadable("is a symlink; refusing to follow it".into()));
+    }
+    if file_type.is_dir() {
+        return Err(unreadable("is a directory".into()));
+    }
+    if !file_type.is_file() {
+        return Err(unreadable("is not a regular file".into()));
+    }
+    File::open(path).map_err(|error| unreadable(error.to_string()))?;
+    Ok(true)
+}
+
+/// [`probe_history`] for `project_root`'s own routing log.
+pub fn probe_history_for_root(project_root: &Path) -> Result<bool, HistoryUnreadable> {
+    probe_history(&history_path_for_root(project_root)?)
+}
+
+fn history_path_for_root(project_root: &Path) -> Result<PathBuf, HistoryUnreadable> {
+    routing_log_path_for_root(project_root).map_err(|error| HistoryUnreadable {
+        path: project_root.join(".multiverse"),
+        reason: error.to_string(),
+    })
+}
+
+/// Read `path` as routing history for a command that must tell an
+/// unreadable log apart from an empty one: [`probe_history`]'s refusals,
+/// else the bytes. A missing log is an empty snapshot.
+pub fn read_history(path: &Path) -> Result<index::LogSnapshot, HistoryUnreadable> {
+    if !probe_history(path)? {
+        return Ok(index::LogSnapshot {
+            key: None,
+            bytes: Vec::new(),
+        });
+    }
+    index::LogSnapshot::read(path).map_err(|error| HistoryUnreadable {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })
+}
+
+/// [`read_history`] for `project_root`'s own routing log, resolving the
+/// hub's `mail/` layout the same way every reader does.
+pub fn read_history_for_root(
+    project_root: &Path,
+) -> Result<(PathBuf, index::LogSnapshot), HistoryUnreadable> {
+    let path = history_path_for_root(project_root)?;
+    let snapshot = read_history(&path)?;
+    Ok((path, snapshot))
+}
+
+/// One stderr-ready warning per line that routing folds skip, naming the
+/// log and the 1-based line: damaged lines (bad checksum, invalid UTF-8,
+/// a torn tail, ...) and newer-schema records, worded apart so an
+/// operator can tell lost history from history this build cannot read.
+/// Empty for a healthy log.
+pub fn history_warnings(path: &Path, records: &[index::IndexedRecord]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|record| {
+            let damaged = record.parse().err()?;
+            let what = if damaged.future_version {
+                "skipped a record from a newer schema"
+            } else {
+                "skipped a damaged record"
+            };
+            Some(format!(
+                "warning: routing log {} line {}: {what} ({})",
+                path.display(),
+                record.entry.ordinal + 1,
+                damaged.reason
+            ))
+        })
+        .collect()
+}
+
+/// Check `project_root`'s routing history before a command reports or
+/// reconciles from it: the warnings [`history_warnings`] gives for every
+/// skipped line, or [`HistoryUnreadable`] when the log cannot be read.
+pub fn check_history(project_root: &Path) -> Result<Vec<String>, HistoryUnreadable> {
+    let (path, snapshot) = read_history_for_root(project_root)?;
+    Ok(history_warnings(&path, &snapshot.records(Selector::All)))
+}
+
 /// Read the newest `event=dispatch` record for `task_id` from
 /// `project_root`'s `routing.log` without creating an index or
 /// writing anything to disk. Returns `None` when the log is absent,
@@ -1101,6 +1279,25 @@ impl AppendKind {
             Self::QueueTelemetry => "queue telemetry",
         }
     }
+
+    /// Whether an unterminated tail is a whole record this file's own
+    /// reader already accepts. Such a tail only lacks its newline: the
+    /// append completes it in place instead of quarantining it, so a
+    /// record every reader saw before the append is never lost by it.
+    fn tail_is_complete_record(self, fragment: &[u8]) -> bool {
+        match self {
+            Self::Routing => std::str::from_utf8(fragment).is_ok_and(routing_tail_is_complete),
+            // `mail::parse_event_line` keeps a line with a timestamp column
+            // and a nonempty `event`; also require the timestamp to parse.
+            Self::MailEvents => std::str::from_utf8(fragment).is_ok_and(|line| {
+                let (when, fields) = split_fields(line);
+                valid_timestamp(when) && fields.get("event").is_some_and(|event| !event.is_empty())
+            }),
+            // A JSON object cannot be cut short and still parse.
+            Self::QueueTelemetry => serde_json::from_slice::<serde_json::Value>(fragment)
+                .is_ok_and(|value| value.is_object()),
+        }
+    }
 }
 
 /// The shared append transaction. The caller holds the file's writer lock
@@ -1175,10 +1372,14 @@ fn sync_log_file(file: &File, kind: AppendKind) -> io::Result<()> {
     kind.sync(file)
 }
 
-/// If the log's last byte is not a newline, copy the unterminated fragment
-/// to `<log>.torn-<unix-ts>` (mode 0600, fsynced) and truncate to the last
-/// complete record. Refuses with today's damaged-tail error when the
-/// sidecar cannot be written, so the evidence stays in the log.
+/// If the log's last byte is not a newline, decide what the unterminated
+/// fragment after the last newline is. A whole record its reader already
+/// accepts ([`AppendKind::tail_is_complete_record`]) only lacks its
+/// newline, which is written here so the batch starts on a fresh line and
+/// the record survives. Anything else is torn: copy it to
+/// `<log>.torn-<unix-ts>` (mode 0600, fsynced, exact bytes) and truncate to
+/// the last complete record. Refuses with today's damaged-tail error when
+/// the sidecar cannot be written, so the evidence stays in the log.
 fn recover_unterminated_tail(
     file: &mut File,
     path: &Path,
@@ -1199,14 +1400,18 @@ fn recover_unterminated_tail(
     let mut fragment = vec![0u8; (len - keep) as usize];
     file.seek(SeekFrom::Start(keep))?;
     file.read_exact(&mut fragment)?;
+    if kind.tail_is_complete_record(&fragment) {
+        // Every caller opens the file for append, so this lands at EOF.
+        // A later batch failure rolls back to `len + 1`, keeping the
+        // completed record; the batch's own sync makes it durable.
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+        return Ok(len + 1);
+    }
     let sidecar = match write_torn_sidecar(path, &fragment) {
         Ok(sidecar) => sidecar,
         Err(_) => {
-            return Err(DamagedRecord {
-                reason: "existing log has an unterminated tail".into(),
-                seq: None,
-            }
-            .into());
+            return Err(DamagedRecord::new("existing log has an unterminated tail", None).into());
         }
     };
     file.set_len(keep)?;
@@ -1304,10 +1509,10 @@ fn warn_torn_sidecar(log_path: &Path, sidecar: &Path, kind: AppendKind) {
 fn validate_append_line(line: &str) -> Result<&str, DamagedRecord> {
     let line = line.strip_suffix('\n').unwrap_or(line);
     if line.contains(['\n', '\r']) || line.is_empty() {
-        return Err(DamagedRecord {
-            reason: "append requires exactly one nonempty line".into(),
-            seq: None,
-        });
+        return Err(DamagedRecord::new(
+            "append requires exactly one nonempty line",
+            None,
+        ));
     }
     parse(line)?;
     Ok(line)
@@ -1341,6 +1546,10 @@ fn ensure_state_dir(path: &Path) -> io::Result<()> {
     ensure_single_dir(path)
 }
 
+/// Open (creating 0600) a private routing-log, index or lock file. The
+/// final path component must not be a symlink (`O_NOFOLLOW`, `ELOOP`): a
+/// symlinked `routing.log` is refused by readers too
+/// ([`read_history`]), so no writer may append through one either.
 pub(crate) fn private_file(path: &Path, append: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
@@ -1349,6 +1558,7 @@ pub(crate) fn private_file(path: &Path, append: bool) -> io::Result<File> {
         .write(true)
         .append(append)
         .mode(0o600)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
         .open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -1379,6 +1589,26 @@ pub(crate) mod tests {
             loop {
                 let path = std::env::temp_dir().join(format!(
                     "mv-state-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("temporary project: {error}"),
+                }
+            }
+        }
+
+        /// Like [`Self::new`], but under the workspace's own git-ignored
+        /// `target/` rather than the shared system temp directory.
+        pub(crate) fn in_target() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mv-state-tests");
+            fs::create_dir_all(&base).unwrap();
+            loop {
+                let path = base.join(format!(
+                    "p-{}-{}",
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
@@ -2417,5 +2647,301 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    // -- Card 20261221-b-75433e: routing history damage ------------------
+
+    fn routing_records(log: &ProjectLog) -> Vec<LogRecord> {
+        index::records(log.path(), Selector::All)
+            .unwrap()
+            .iter()
+            .filter_map(|record| record.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_complete_record_without_a_newline_is_completed_not_quarantined() {
+        let versioned = encode_versioned(WHEN, 7, "update", &[("project", "p")]).unwrap();
+        let future = {
+            let prefix = format!("{WHEN}\tv=2\tseq=9\tevent=update\tshape=new");
+            format!("{prefix}\tcrc32={}", crc32_hex(prefix.as_bytes()))
+        };
+        for tail in [
+            versioned.clone(),
+            format!("{WHEN}\tevent=dispatch\ttask=t9\tbranch=main\trole=builder"),
+            future,
+        ] {
+            let _ = take_torn_warnings();
+            let project = TempProject::in_target();
+            let log = project.log();
+            log.append(&result_line("t1")).unwrap();
+            let mut before = fs::read(log.path()).unwrap();
+            before.extend_from_slice(tail.as_bytes());
+            fs::write(log.path(), &before).unwrap();
+            let readable_before = index::records(log.path(), Selector::All).unwrap().len();
+            assert_eq!(readable_before, 2, "readers see the tail before the append");
+
+            log.append(&result_line("t2")).unwrap();
+
+            assert!(torn_sidecars(log.path()).is_empty(), "{tail}");
+            assert!(take_torn_warnings().is_empty(), "{tail}");
+            let mut expected = before.clone();
+            expected.push(b'\n');
+            expected.extend_from_slice(result_line("t2").as_bytes());
+            expected.push(b'\n');
+            assert_eq!(fs::read(log.path()).unwrap(), expected, "{tail}");
+            let lines = index::records(log.path(), Selector::All).unwrap();
+            assert_eq!(lines.len(), 3, "{tail}");
+            assert_eq!(lines[1].bytes, format!("{tail}\n").into_bytes());
+            let tasks: Vec<_> = routing_records(&log)
+                .iter()
+                .filter_map(|record| record.fields.get("task").cloned())
+                .collect();
+            assert!(tasks.contains(&"t1".to_string()) && tasks.contains(&"t2".to_string()));
+            // The rebuilt index agrees with the completed file.
+            let indexed = index::read_index(log.path()).unwrap().expect("trusted");
+            assert_eq!(indexed.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_torn_tail_is_quarantined_byte_exact_and_never_joins_the_next_record() {
+        let versioned = encode_versioned(WHEN, 7, "update", &[("project", "p")]).unwrap();
+        for fragment in [
+            // A versioned record cut short: its checksum no longer matches.
+            versioned.as_bytes()[..versioned.len() - 3].to_vec(),
+            // A legacy record cut inside its timestamp, and one before `event`.
+            b"2026-11-02T12:0".to_vec(),
+            format!("{WHEN}\ttask=t9\tev").into_bytes(),
+            // Invalid UTF-8.
+            b"2026-11-02T12:00:00+00:00\tevent=dispatch\ttask=\xff".to_vec(),
+        ] {
+            let _ = take_torn_warnings();
+            let project = TempProject::in_target();
+            let log = project.log();
+            log.append(&result_line("t1")).unwrap();
+            let complete = fs::read(log.path()).unwrap();
+            let mut before = complete.clone();
+            before.extend_from_slice(&fragment);
+            fs::write(log.path(), &before).unwrap();
+
+            log.append(&result_line("t2")).unwrap();
+
+            let sidecars = torn_sidecars(log.path());
+            assert_eq!(sidecars.len(), 1, "{fragment:?}");
+            assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
+            let mut expected = complete.clone();
+            expected.extend_from_slice(result_line("t2").as_bytes());
+            expected.push(b'\n');
+            assert_eq!(fs::read(log.path()).unwrap(), expected, "{fragment:?}");
+            assert_eq!(routing_records(&log).len(), 2);
+            assert_eq!(take_torn_warnings().len(), 1);
+        }
+    }
+
+    #[test]
+    fn mail_events_and_telemetry_complete_a_whole_tail_and_quarantine_a_torn_one() {
+        let project = TempProject::in_target();
+        let cases: [(&str, AppendKind, &[u8], bool); 4] = [
+            (
+                "events",
+                AppendKind::MailEvents,
+                b"2026-12-18T00:00:00Z\tevent=delivered",
+                true,
+            ),
+            (
+                "events-torn",
+                AppendKind::MailEvents,
+                b"2026-12-18T00:0",
+                false,
+            ),
+            (
+                "telemetry.jsonl",
+                AppendKind::QueueTelemetry,
+                br#"{"event":"queued","task":"t1"}"#,
+                true,
+            ),
+            (
+                "telemetry-torn.jsonl",
+                AppendKind::QueueTelemetry,
+                br#"{"event":"queued","ta"#,
+                false,
+            ),
+        ];
+        for (name, kind, tail, complete) in cases {
+            let _ = take_torn_warnings();
+            let path = project.0.join(name);
+            fs::write(&path, tail).unwrap();
+            let mut file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            append_complete_lines_for(&mut file, &path, &["next"], kind).unwrap();
+            let after = fs::read(&path).unwrap();
+            if complete {
+                let mut expected = tail.to_vec();
+                expected.extend_from_slice(b"\nnext\n");
+                assert_eq!(after, expected, "{name}");
+                assert!(torn_sidecars(&path).is_empty(), "{name}");
+            } else {
+                assert_eq!(after, b"next\n", "{name}");
+                assert_eq!(fs::read(&torn_sidecars(&path)[0]).unwrap(), tail);
+                assert_eq!(take_torn_warnings().len(), 1, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn crlf_lines_read_as_their_lf_equivalent() {
+        let versioned = encode_versioned(WHEN, 3, "update", &[("project", "p")]).unwrap();
+        let record = parse(&format!("{versioned}\r\n")).unwrap();
+        assert_eq!(record, parse(&versioned).unwrap());
+        let legacy = parse(&format!("{WHEN}\ttask=t1\tevent=result\r\n")).unwrap();
+        assert_eq!(legacy.event(), "result");
+        assert_eq!(legacy.fields["task"], "t1");
+        // Only a whole `\r\n` terminator is normalized: a stray `\r` inside
+        // a versioned record still fails its checksum.
+        assert!(parse(&format!("{versioned}\r")).is_err());
+
+        // The selectors match a legacy CRLF line by its normalized event,
+        // and the CRLF records fold beside LF ones.
+        let project = TempProject::in_target();
+        let log = project.log();
+        let text = format!(
+            "{WHEN}\ttask=t1\tevent=dispatch\r\n{versioned}\r\n{}\n",
+            result_line("t1")
+        );
+        fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        fs::write(log.path(), text).unwrap();
+        let tasks = index::records(log.path(), Selector::Tasks).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|record| record.parse().is_ok()));
+        assert_eq!(
+            index::records(log.path(), Selector::Updates).unwrap().len(),
+            1
+        );
+        assert!(history_warnings(
+            log.path(),
+            &index::records(log.path(), Selector::All).unwrap()
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_future_schema_version_is_skipped_with_a_warning_not_damage() {
+        let future =
+            parse(&format!("{WHEN}\tv=2\tseq=4\tevent=update\tcrc32=00000000")).unwrap_err();
+        assert!(future.future_version, "{future:?}");
+        assert_eq!(future.seq, Some(4));
+        for version in ["", "0", "1x", "-2", "two"] {
+            let damaged = parse(&format!(
+                "{WHEN}\tv={version}\tseq=4\tevent=update\tcrc32=00000000"
+            ))
+            .unwrap_err();
+            assert!(!damaged.future_version, "v={version}");
+        }
+        assert!(
+            !parse(&format!("{WHEN}\tseq=4\tevent=update"))
+                .unwrap_err()
+                .future_version
+        );
+
+        let project = TempProject::in_target();
+        let log = project.log();
+        log.append(&result_line("t1")).unwrap();
+        let mut text = fs::read_to_string(log.path()).unwrap();
+        text.push_str(&format!(
+            "{WHEN}\tv=3\tseq=50\tevent=update\tcrc32=00000000\n"
+        ));
+        text.push_str("2026-11-02T12:00:00+00:00\tv=1\tseq=51\tevent=update\tcrc32=00000000\n");
+        fs::write(log.path(), text).unwrap();
+        let warnings = history_warnings(
+            log.path(),
+            &index::records(log.path(), Selector::All).unwrap(),
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let path = log.path().display().to_string();
+        assert!(warnings[0].contains(&path) && warnings[0].contains("line 2"));
+        assert!(warnings[0].contains("newer schema"), "{}", warnings[0]);
+        assert!(warnings[1].contains("line 3") && warnings[1].contains("damaged"));
+        // The next sequence never reuses one a skipped record already holds.
+        let appended = log.append_versioned(WHEN, "update", &[]).unwrap();
+        assert_eq!(appended.seq, Some(52));
+    }
+
+    #[test]
+    fn read_history_tells_unreadable_apart_from_empty() {
+        let project = TempProject::in_target();
+        let log = project.log();
+        assert_eq!(read_history(log.path()).unwrap().bytes, b"");
+        assert_eq!(probe_history(log.path()), Ok(false));
+        assert_eq!(check_history(&project.0), Ok(Vec::new()));
+        let dir = log.path().parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(log.path(), b"").unwrap();
+        assert_eq!(read_history(log.path()).unwrap().bytes, b"");
+        assert_eq!(probe_history(log.path()), Ok(true));
+        fs::remove_file(log.path()).unwrap();
+
+        let target = dir.join("elsewhere.log");
+        fs::write(&target, format!("{}\n", result_line("t1"))).unwrap();
+        let other_dir = dir.join("elsewhere");
+        fs::create_dir(&other_dir).unwrap();
+        for (setup, expect) in [
+            (0, "is a directory"),
+            (1, "is a symlink"),
+            (2, "is a symlink"),
+            (3, "ermission denied"),
+        ] {
+            let _ = fs::remove_file(log.path());
+            let _ = fs::remove_dir(log.path());
+            match setup {
+                0 => fs::create_dir(log.path()).unwrap(),
+                1 => std::os::unix::fs::symlink(&target, log.path()).unwrap(),
+                2 => std::os::unix::fs::symlink(&other_dir, log.path()).unwrap(),
+                _ => {
+                    fs::write(log.path(), b"").unwrap();
+                    fs::set_permissions(log.path(), fs::Permissions::from_mode(0o000)).unwrap();
+                    if File::open(log.path()).is_ok() {
+                        // A privileged user reads mode 000 anyway; nothing to
+                        // assert about a denial that cannot happen here.
+                        eprintln!("skipping mode-000 case: running with read override");
+                        continue;
+                    }
+                }
+            }
+            let error = read_history(log.path()).unwrap_err();
+            assert_eq!(error.path, log.path(), "case {setup}");
+            assert!(error.reason.contains(expect), "case {setup}: {error}");
+            assert!(error
+                .to_string()
+                .contains(&log.path().display().to_string()));
+            assert!(probe_history(log.path()).is_err(), "case {setup}");
+            assert_eq!(
+                check_history(&project.0).unwrap_err(),
+                error,
+                "case {setup}"
+            );
+        }
+        let _ = fs::set_permissions(log.path(), fs::Permissions::from_mode(0o600));
+    }
+
+    #[test]
+    fn writers_refuse_a_symlinked_routing_log() {
+        let project = TempProject::in_target();
+        let log = project.log();
+        let dir = log.path().parent().unwrap().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere.log");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, log.path()).unwrap();
+        let error = log.append(&result_line("t1")).unwrap_err();
+        assert!(matches!(error, LogError::Io(_)), "{error:?}");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"",
+            "nothing appended through it"
+        );
     }
 }

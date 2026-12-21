@@ -852,8 +852,15 @@ struct ProjectEntry {
     high_water: u64,
     /// Routing lines every fold above skipped because they failed to
     /// parse — shown in the board header so an incomplete history is
-    /// labelled as such (card `20261218-b-79595e`).
+    /// labelled as such (card `20261218-b-79595e`). Newer-schema records
+    /// are counted in `future_lines` instead.
     damaged_lines: usize,
+    /// Versioned records from a newer schema (`v=2`+) the folds skipped.
+    future_lines: usize,
+    /// Why `routing.log` exists but could not be read (a directory, a
+    /// symlink, mode 000, ...). The folds above are then empty, which the
+    /// header must label rather than show as a project with no history.
+    history_unreadable: Option<String>,
 }
 
 /// Per-`LiveSource` cache of [`ProjectEntry`] values. One instance serves
@@ -949,26 +956,27 @@ impl FrameCache {
 }
 
 fn load_project_entry(project: &Project, root: &Path, now: Instant, poll: u64) -> ProjectEntry {
-    let snapshot = match mv_state::log::routing_log_path_for_root(root) {
-        Ok(path) => {
-            #[cfg(test)]
-            note_log_load();
-            LogSnapshot::read(&path).unwrap_or_else(|_| LogSnapshot {
+    #[cfg(test)]
+    note_log_load();
+    // An unreadable log folds as empty, but is labelled in the header and
+    // skips reconcile instead of reading as a project with no history.
+    let (snapshot, history_unreadable) = match mv_state::log::read_history_for_root(root) {
+        Ok((_, snapshot)) => (snapshot, None),
+        Err(error) => (
+            LogSnapshot {
                 key: None,
                 bytes: Vec::new(),
-            })
-        }
-        Err(_) => LogSnapshot {
-            key: None,
-            bytes: Vec::new(),
-        },
+            },
+            Some(error.to_string()),
+        ),
     };
     let task_indexed = snapshot.records(Selector::Tasks);
     let task_records: Vec<LogRecord> = task_indexed.iter().filter_map(|r| r.parse().ok()).collect();
     let all_indexed = snapshot.records(Selector::All);
     // Every damaged line is skipped by the folds here, task history
     // included; count them rather than dropping them silently.
-    let damaged_lines = mv_state::tasks::count_damaged_records(&all_indexed);
+    let future_lines = mv_state::tasks::count_future_version_records(&all_indexed);
+    let damaged_lines = mv_state::tasks::count_damaged_records(&all_indexed) - future_lines;
     let all_records: Vec<LogRecord> = all_indexed.iter().filter_map(|r| r.parse().ok()).collect();
     let backlog = backlog::read_items_from(&all_records, false);
     let log = mv_state::activity::ProjectLog::open_with_aliases(
@@ -999,6 +1007,8 @@ fn load_project_entry(project: &Project, root: &Path, now: Instant, poll: u64) -
         closes,
         high_water,
         damaged_lines,
+        future_lines,
+        history_unreadable,
     }
 }
 
@@ -1958,6 +1968,13 @@ impl LiveSource {
                             let Some(root) = project.path.value().map(Path::new) else {
                                 continue;
                             };
+                            // Never reconcile from history that cannot be
+                            // read: its empty fold would look like a
+                            // project with nothing recorded. The header
+                            // names the condition (`degraded_lines`).
+                            if mv_state::log::probe_history_for_root(root).is_err() {
+                                continue;
+                            }
                             let mut panes = BoardAgents {
                                 binary,
                                 first: Some(agent_statuses(live)),
@@ -2082,16 +2099,38 @@ impl LiveSource {
                     super::sweep::outcomes(marker.tasks.len()),
                 ));
             }
-            let damaged = self.project_fold(project, &root).damaged_lines;
-            if damaged > 0 {
+            let fold = self.project_fold(project, &root);
+            if let Some(reason) = &fold.history_unreadable {
+                lines.push(format!(
+                    "{}: degraded: {reason}; reconcile skipped",
+                    project.name,
+                ));
+            }
+            if fold.damaged_lines > 0 {
                 lines.push(format!(
                     "{}: {}",
                     project.name,
-                    damaged_lines_skipped(damaged)
+                    damaged_lines_skipped(fold.damaged_lines)
+                ));
+            }
+            if fold.future_lines > 0 {
+                lines.push(format!(
+                    "{}: {}",
+                    project.name,
+                    future_lines_skipped(fold.future_lines)
                 ));
             }
         }
         lines
+    }
+}
+
+/// `"1 routing line from a newer schema skipped"` / `"2 routing lines ..."`.
+fn future_lines_skipped(count: usize) -> String {
+    if count == 1 {
+        "1 routing line from a newer schema skipped".to_string()
+    } else {
+        format!("{count} routing lines from a newer schema skipped")
     }
 }
 
@@ -5365,6 +5404,110 @@ esac"#,
             };
             assert_eq!(snapshot.project.tasks.len(), 2, "{shape}");
         }
+    }
+
+    fn target_project(tag: &str) -> TempDir {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/mv-cli-tests")
+            .join(format!("board-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    /// Card `20261221-b-75433e`: a routing log that exists but cannot be
+    /// read renders the board (exit 0) with a "history unreadable" header
+    /// naming the file, and skips reconcile — exactly as a trusted, empty
+    /// Herdr roster would otherwise have reconciled the history behind it.
+    /// Revert check: drop the `probe_history_for_root` skip and the
+    /// symlink target gains `event=result` lines.
+    #[test]
+    fn unreadable_routing_history_labels_the_board_and_skips_reconcile() {
+        for shape in ["directory", "symlink"] {
+            let root = target_project(&format!("unreadable-{shape}"));
+            let (log, history) = reconcilable_project(&root);
+            let kept = root.join(".multiverse/kept.log");
+            std::fs::rename(&log, &kept).unwrap();
+            if shape == "directory" {
+                std::fs::create_dir(&log).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&kept, &log).unwrap();
+            }
+            let source = reconciling_source(&root);
+            let (_dir, fake) = fake_herdr_in_target(r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+
+            let (header, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+
+            let header = header.unwrap_or_default();
+            assert!(
+                header.contains("routing history unreadable")
+                    && header.contains(&log.display().to_string())
+                    && header.contains("reconcile skipped"),
+                "{shape}: {header}"
+            );
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), history, "{shape}");
+            assert!(
+                !root.join(".multiverse/orchestrator-pass").exists(),
+                "{shape}"
+            );
+            let BoardView::Project(snapshot) = view else {
+                panic!("{shape}: one project")
+            };
+            assert!(snapshot.project.tasks.is_empty(), "{shape}");
+        }
+    }
+
+    /// Card `20261221-b-75433e`: good records around a damaged line, a
+    /// newer-schema record and a CRLF line all render; the header counts
+    /// the damaged and newer-schema lines apart.
+    #[test]
+    fn damaged_and_newer_schema_lines_are_labelled_and_good_records_render() {
+        let root = target_project("damaged-future-crlf");
+        let first = "20000101-scout-aaaaaa";
+        let second = "20000101-scout-bbbbbb";
+        task_dir(&root, first);
+        task_dir(&root, second);
+        let damaged = mv_state::log::encode_versioned(
+            "2000-01-01T00:00:00Z",
+            1,
+            "update",
+            &[("project", "demo")],
+        )
+        .unwrap()
+        .replace("project=demo", "project=d3mo");
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2000-01-01T00:00:00Z\tevent=dispatch\ttask={first}\trole=scout\taccount=seat\n\
+                 {damaged}\n\
+                 2000-01-01T00:00:00Z\tv=2\tseq=5\tevent=update\tcrc32=00000000\n\
+                 2000-01-01T00:00:00Z\tevent=dispatch\ttask={second}\trole=scout\taccount=seat\r\n"
+            ),
+        )
+        .unwrap();
+        let source = reconciling_source(&root);
+        let (_dir, fake) = fake_herdr_in_target("exit 1");
+
+        let (header, view) = source
+            .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+            .unwrap();
+
+        let header = header.unwrap_or_default();
+        assert!(
+            header.contains("demo: 1 damaged routing line skipped"),
+            "{header}"
+        );
+        assert!(
+            header.contains("demo: 1 routing line from a newer schema skipped"),
+            "{header}"
+        );
+        assert!(!header.contains("history unreadable"), "{header}");
+        let BoardView::Project(snapshot) = view else {
+            panic!("one project")
+        };
+        assert_eq!(snapshot.project.tasks.len(), 2);
     }
 
     /// The other side of the test above: only an explicit empty array is
