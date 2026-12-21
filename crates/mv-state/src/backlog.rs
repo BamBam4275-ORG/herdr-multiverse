@@ -804,12 +804,22 @@ fn with_project_lock<T>(
 /// Independent of wall-clock time: overdue is a badge computed later
 /// from a caller-supplied `today`, never inside this fold.
 pub fn read_items(project_root: &Path, open_only: bool) -> Vec<BacklogItem> {
-    let path = ProjectLog::new(project_root).path().to_path_buf();
-    let records = match load_records(&path) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-    read_items_from(&records, open_only)
+    read_items_checked(project_root, open_only).unwrap_or_default()
+}
+
+/// Fold one checked history snapshot. Missing logs are empty; unreadable
+/// logs must be surfaced by callers that gate dispatch or resolve item ids.
+pub fn read_items_checked(
+    project_root: &Path,
+    open_only: bool,
+) -> Result<Vec<BacklogItem>, crate::log::HistoryUnreadable> {
+    let (_, snapshot) = crate::log::read_history_for_root(project_root)?;
+    let records = snapshot
+        .records(crate::index::Selector::All)
+        .iter()
+        .filter_map(|record| record.parse().ok())
+        .collect::<Vec<_>>();
+    Ok(read_items_from(&records, open_only))
 }
 
 /// Like [`read_items`], folding an already-loaded record snapshot instead
@@ -1428,6 +1438,17 @@ mod tests {
     }
 
     // --- json round trip -----------------------------------------------------
+
+    #[test]
+    fn read_items_checked_refuses_unreadable_history() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_items_checked(root.path(), false).unwrap().is_empty());
+        let path = root.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(&path).unwrap();
+        let error = read_items_checked(root.path(), true).unwrap_err();
+        assert_eq!(error.path, path);
+        assert!(error.to_string().contains("routing history unreadable"));
+    }
 
     #[test]
     fn json_encode_escapes_non_ascii_with_surrogate_pairs() {

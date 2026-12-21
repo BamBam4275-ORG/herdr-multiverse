@@ -108,7 +108,7 @@ pub(super) fn cap_counts(
         &serde_json::json!({"result": {"agents": agents}}),
         now,
     )
-    .expect("constructed a valid agents array")
+    .unwrap_or_default()
 }
 
 /// Informational session total for the status feed, never cap admission.
@@ -158,9 +158,21 @@ pub(super) fn worker_counts(config: &Config, agents: &[LiveAgent]) -> WorkerCoun
             }
         }
     }
-    WorkerCounts {
-        live: super::dispatch::fleet_open_counts(config, "", Some(&live_statuses)).0,
-        working: super::dispatch::fleet_working_count(config, &working),
+    let counts = super::dispatch::fleet_open_counts(config, "", Some(&live_statuses)).and_then(
+        |(live, _)| {
+            super::dispatch::fleet_working_count(config, &working)
+                .map(|working| WorkerCounts { live, working })
+        },
+    );
+    match counts {
+        Ok(counts) => counts,
+        Err(error) => {
+            eprintln!("warning: {error}");
+            WorkerCounts {
+                live: 0,
+                working: 0,
+            }
+        }
     }
 }
 

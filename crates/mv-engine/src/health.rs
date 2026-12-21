@@ -361,6 +361,7 @@ fn project_and_task_from_cwd(
 /// overwrite matches Python's declaration-order walk.
 fn logged_by_agent_and_pane(
     config: &mv_config::load::Config,
+    note: &mut impl FnMut(&str),
 ) -> (HashMap<String, LoggedTask>, HashMap<String, LoggedTask>) {
     let mut by_agent = HashMap::new();
     let mut by_pane = HashMap::new();
@@ -376,7 +377,14 @@ fn logged_by_agent_and_pane(
         let Some(path) = project.path.value() else {
             continue;
         };
-        for task in mv_state::tasks::sweep_tasks(Path::new(path)) {
+        let tasks = match mv_state::tasks::sweep_tasks_checked(Path::new(path)) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                note(&format!("warning: project {name:?}: {error}"));
+                continue;
+            }
+        };
+        for task in tasks {
             let logged = LoggedTask {
                 project: project.name.clone(),
                 task_id: if task.task_id.is_empty() {
@@ -445,7 +453,7 @@ fn scan_with(
             ]
         })
         .unwrap_or_default();
-    let (by_agent, by_pane) = logged_by_agent_and_pane(config);
+    let (by_agent, by_pane) = logged_by_agent_and_pane(config, &mut |note| eprintln!("{note}"));
     let mut problems = Vec::new();
     for agent in agents {
         let name = agent
@@ -561,6 +569,21 @@ mod tests {
             mv_config::load::load_config_str(&content, std::path::Path::new("config.toml"))
                 .unwrap();
         (root, config)
+    }
+
+    #[test]
+    fn logged_tasks_skip_unreadable_history_without_panicking() {
+        let (root, config) = config();
+        std::fs::create_dir_all(root.path().join(".multiverse/routing.log")).unwrap();
+        let mut notes = Vec::new();
+        let (agents, panes) =
+            logged_by_agent_and_pane(&config, &mut |note| notes.push(note.to_string()));
+        assert!(agents.is_empty());
+        assert!(panes.is_empty());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("routing history unreadable"));
+        assert!(notes[0].contains("sandbox"));
+        assert!(notes[0].contains("routing.log"));
     }
 
     /// Like [`config`], plus one `codex` account whose default `short`

@@ -1555,10 +1555,10 @@ fn unreadable_routing_log_keeps_queue_artifacts(into: bool, after_brief: bool) {
     );
 }
 
-/// A damaged project must keep its artifacts while a healthy project's
-/// completed worker is reconciled, for named and outside-cwd fleet passes.
+/// A damaged project keeps its artifacts while a healthy completed worker
+/// is reconciled. Unknown fleet occupancy prevents either queued start.
 #[test]
-fn fleet_reconcile_skips_unreadable_history_and_reconciles_healthy_project() {
+fn fleet_reconcile_skips_unreadable_history_and_refuses_new_admission() {
     for named in [false, true] {
         let sandbox = Sandbox::new();
         configure(&sandbox, 1, "", "");
@@ -1594,6 +1594,8 @@ fn fleet_reconcile_skips_unreadable_history_and_reconciles_healthy_project() {
         } else {
             &["tasks", "--reconcile"]
         };
+        let agents_before: Value =
+            serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
         let output = sandbox.cli_in(&sandbox.root, args);
         assert_code(&output, 1);
         let dump = format!("{}\n{}", stdout(&output), stderr(&output));
@@ -1605,23 +1607,25 @@ fn fleet_reconcile_skips_unreadable_history_and_reconciles_healthy_project() {
             routing_log(&sandbox.recipient).contains("event=result\ttask=healthy-task"),
             "{dump}"
         );
-        assert_eq!(waiting(&sandbox), vec![task.clone()], "{dump}");
+        assert_eq!(
+            waiting(&sandbox),
+            vec![task.clone(), shared.clone()],
+            "{dump}"
+        );
         assert_eq!(
             fs::read_to_string(artifacts.join("keep.txt")).unwrap(),
             "preserve"
         );
         assert!(log.is_dir());
         assert!(
-            started_pane(&sandbox.recipient, &shared).is_some(),
-            "{dump}"
+            started_pane(&sandbox.recipient, &shared).is_none(),
+            "unknown fleet occupancy must refuse the healthy project's new work: {dump}"
         );
-        assert!(
-            !fake_state(&sandbox)["agents"]
-                .as_array()
-                .is_some_and(|agents| agents.iter().any(|agent| agent["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("local-")))),
-            "{dump}"
+        let agents_after: Value =
+            serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
+        assert_eq!(
+            agents_after["result"]["agents"], agents_before["result"]["agents"],
+            "no Herdr start: {agents_after}\n{dump}"
         );
     }
 }
@@ -1946,4 +1950,56 @@ fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
                 .as_str()
                 .is_some_and(|name| name.contains("buil"))));
     }
+}
+
+/// A broken history source must not look like zero occupied lanes, even
+/// for an uncapped dry run or a project other than the dispatch target.
+#[test]
+fn direct_dispatch_refuses_unreadable_history_in_any_project() {
+    for shared in [false, true] {
+        for dry_run in [false, true] {
+            let sandbox = Sandbox::new();
+            configure(&sandbox, 10, "", "");
+            let (root, project) = if shared {
+                (&sandbox.recipient, "shared")
+            } else {
+                (&sandbox.project, "local")
+            };
+            let log = root.join(".multiverse/routing.log");
+            fs::create_dir_all(&log).unwrap();
+            let mut args = vec!["Inspect this isolated project", "--role", "scout", "--yes"];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let output = dispatch(&sandbox, &args);
+            assert_code(&output, 1);
+            let error = stderr(&output);
+            assert!(error.contains("routing history unreadable"), "{error}");
+            assert!(error.contains(log.to_str().unwrap()), "{error}");
+            assert!(error.contains(project), "{error}");
+            assert!(log.is_dir());
+            assert!(waiting(&sandbox).is_empty());
+        }
+    }
+}
+
+#[test]
+fn direct_dispatch_refuses_unreadable_history_with_project_seat_caps() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, "", "[projects.local.seat_caps]\nseat-a = 1");
+    let log = sandbox.project.join(".multiverse/routing.log");
+    fs::create_dir_all(&log).unwrap();
+    let output = dispatch(
+        &sandbox,
+        &[
+            "Inspect this isolated project",
+            "--role",
+            "scout",
+            "--yes",
+            "--dry-run",
+        ],
+    );
+    assert_code(&output, 1);
+    assert!(stderr(&output).contains("routing history unreadable"));
+    assert!(waiting(&sandbox).is_empty());
 }

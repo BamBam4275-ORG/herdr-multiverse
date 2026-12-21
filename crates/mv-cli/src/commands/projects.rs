@@ -100,6 +100,9 @@ fn run_rename(args: &ArgMatches) -> Result<(), Failure> {
     let outcome = execute_rename(&request, &mut herdr).map_err(|err| match err {
         RenameError::Config(msg) => Failure::Config(msg),
         RenameError::Refused(msg) => Failure::Operation(msg),
+        error @ RenameError::RoutingHistoryUnreadable { .. } => {
+            Failure::Operation(error.to_string())
+        }
     })?;
 
     if outcome.dry_run {

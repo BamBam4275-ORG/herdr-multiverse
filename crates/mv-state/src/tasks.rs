@@ -1320,12 +1320,18 @@ mod current_pane_agents_tests {
 }
 
 /// Every task `root`'s routing log knows about, joined with each one's own
-/// status file. A missing or unreadable log is "no history for any task",
-/// the same fail-open posture [`read_status`] already takes for one file.
+/// status file. Compatibility reader for advisory callers: a missing or
+/// unreadable log is empty. Admission and lifecycle gates must use
+/// [`sweep_tasks_checked`] instead.
 pub fn sweep_tasks(root: &Path) -> Vec<SweepTask> {
-    crate::log::read_history_for_root(root)
-        .map(|(_, snapshot)| sweep_tasks_from(root, &snapshot.records(Selector::Tasks)))
-        .unwrap_or_default()
+    sweep_tasks_checked(root).unwrap_or_default()
+}
+
+/// Read tasks without treating an unreadable routing log as empty history.
+/// A missing log is still an empty project.
+pub fn sweep_tasks_checked(root: &Path) -> Result<Vec<SweepTask>, crate::log::HistoryUnreadable> {
+    let (_, snapshot) = crate::log::read_history_for_root(root)?;
+    Ok(sweep_tasks_from(root, &snapshot.records(Selector::Tasks)))
 }
 
 /// Like [`sweep_tasks`], folding an already-loaded task-selector snapshot
@@ -3005,17 +3011,6 @@ pub fn count_future_version_records(records: &[IndexedRecord]) -> usize {
         .iter()
         .filter(|record| record.parse().is_err_and(|damaged| damaged.future_version))
         .count()
-}
-
-/// [`count_damaged_records`] over `root`'s whole routing log; `0` when the
-/// log is missing or unreadable (an unreadable log is reported elsewhere).
-pub fn damaged_routing_lines(root: &Path) -> usize {
-    let Ok(log_path) = crate::log::routing_log_path_for_root(root) else {
-        return 0;
-    };
-    index_records(&log_path, Selector::All)
-        .map(|records| count_damaged_records(&records))
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------
@@ -6521,43 +6516,19 @@ mod tests {
         let all = index_records(log.path(), Selector::All).unwrap();
         assert_eq!(count_damaged_records(&all), 2);
         assert_eq!(count_future_version_records(&all), 1);
-        assert_eq!(damaged_routing_lines(&project.0), 2);
         let next = log.append_versioned(when, "update", &[]).unwrap();
         assert_eq!(next.seq, Some(51));
     }
 
     #[test]
-    fn damaged_routing_lines_counts_only_lines_readers_skip() {
-        let root = temp_dir("damaged-lines");
-        assert_eq!(
-            damaged_routing_lines(&root),
-            0,
-            "a missing log is not damaged"
-        );
-        let good = crate::log::encode_versioned(
-            "2026-01-01T00:00:00Z",
-            1,
-            "update",
-            &[("project", "sandbox")],
-        )
-        .unwrap();
-        let corrupt = good.replace("project=sandbox", "project=sandboz");
-        let mut log = String::from(UNRECORDED_LOG);
-        log.push_str(&format!("{good}\n{corrupt}\n"));
-        write(&root.join(".multiverse/routing.log"), &log);
-        assert_eq!(damaged_routing_lines(&root), 1);
-
-        let mut bytes = log.into_bytes();
-        bytes.extend_from_slice(b"2026-01-01T00:00:00Z\tevent=result\ttask=\xff\n");
-        std::fs::write(root.join(".multiverse/routing.log"), bytes).unwrap();
-        assert_eq!(
-            damaged_routing_lines(&root),
-            2,
-            "invalid UTF-8 is damaged too"
-        );
-
-        write(&root.join(".multiverse/routing.log"), UNRECORDED_LOG);
-        assert_eq!(damaged_routing_lines(&root), 0, "a healthy log counts zero");
+    fn sweep_tasks_checked_refuses_unreadable_history() {
+        let root = temp_dir("checked-history");
+        assert!(sweep_tasks_checked(&root).unwrap().is_empty());
+        let path = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&path).unwrap();
+        let error = sweep_tasks_checked(&root).unwrap_err();
+        assert_eq!(error.path, path);
+        assert!(error.to_string().contains("routing history unreadable"));
     }
 
     // -- finding 4: `expire_awaiting` (lease expiry) ---------------------

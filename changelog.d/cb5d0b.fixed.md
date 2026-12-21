@@ -1,0 +1,1 @@
+- Dispatch and council refuse admission when project or fleet routing history cannot be read, including during seat waits. Lane reclaim, project rename, revise-brief loading, and result fallback also refuse unknown history. Health, Docker, and Nexus pane reports show a warning when skipping unreadable history.

@@ -1920,12 +1920,12 @@ pub(super) fn live_project_open(
     project_root: &Path,
     config: &Config,
     live_statuses: Option<&HashMap<String, String>>,
-) -> u32 {
-    mv_state::tasks::sweep_tasks(project_root)
+) -> Result<u32, mv_state::log::HistoryUnreadable> {
+    Ok(mv_state::tasks::sweep_tasks_checked(project_root)?
         .iter()
         .filter(|task| !task.recorded && task.file_status.is_none())
         .filter(|task| is_task_pane_still_open(config, task, live_statuses))
-        .count() as u32
+        .count() as u32)
 }
 
 /// Whether a `SweepTask::role` (current or retired config key) is Nexus —
@@ -1977,9 +1977,9 @@ pub(super) fn fleet_open_counts(
     config: &Config,
     current_project: &str,
     live_statuses: Option<&HashMap<String, String>>,
-) -> (u32, Vec<(String, u32)>) {
-    let snapshot = fleet_capacity_snapshot(config, current_project, live_statuses);
-    (snapshot.occupied.total(), snapshot.other_floor_gaps)
+) -> Result<(u32, Vec<(String, u32)>), mv_state::log::HistoryUnreadable> {
+    let snapshot = fleet_capacity_snapshot(config, current_project, live_statuses)?;
+    Ok((snapshot.occupied.total(), snapshot.other_floor_gaps))
 }
 
 /// Occupancy plus other-project floor gaps from a single fleet-histories
@@ -1998,8 +1998,8 @@ pub(super) fn fleet_capacity_snapshot(
     config: &Config,
     current_project: &str,
     live_statuses: Option<&HashMap<String, String>>,
-) -> FleetCapacitySnapshot {
-    let histories = fleet_histories(config);
+) -> Result<FleetCapacitySnapshot, mv_state::log::HistoryUnreadable> {
+    let histories = fleet_histories(config)?;
     let mut other_floor_gaps = Vec::new();
     for (name, project) in &config.projects {
         if name == current_project || config.placement(name).is_own_queue() {
@@ -2019,10 +2019,10 @@ pub(super) fn fleet_capacity_snapshot(
             other_floor_gaps.push((name.clone(), gap));
         }
     }
-    FleetCapacitySnapshot {
+    Ok(FleetCapacitySnapshot {
         occupied: fleet_occupancy(config, &histories, live_statuses),
         other_floor_gaps,
-    }
+    })
 }
 
 /// Occupancy behind [`fleet_open_counts`]: sorted brief task ids plus a
@@ -2032,8 +2032,12 @@ pub(super) fn fleet_capacity_snapshot(
 pub(super) fn fleet_worker_occupancy(
     config: &Config,
     live_statuses: Option<&HashMap<String, String>>,
-) -> engine_dispatch::OccupiedList {
-    fleet_occupancy(config, &fleet_histories(config), live_statuses)
+) -> Result<engine_dispatch::OccupiedList, mv_state::log::HistoryUnreadable> {
+    Ok(fleet_occupancy(
+        config,
+        &fleet_histories(config)?,
+        live_statuses,
+    ))
 }
 
 /// A project's `path`, canonicalized; `None` for a placeholder or a path
@@ -2059,7 +2063,9 @@ pub(super) fn fleet_histories_reads() -> u32 {
 
 /// Every resolvable project's task history, once per distinct root — two
 /// config entries naming the same checkout must not count its lanes twice.
-fn fleet_histories(config: &Config) -> Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)> {
+fn fleet_histories(
+    config: &Config,
+) -> Result<Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)>, mv_state::log::HistoryUnreadable> {
     #[cfg(test)]
     FLEET_HISTORIES_READS.with(|count| count.set(count.get() + 1));
     let mut histories: Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)> = Vec::new();
@@ -2070,10 +2076,13 @@ fn fleet_histories(config: &Config) -> Vec<(PathBuf, Vec<mv_state::tasks::SweepT
         if histories.iter().any(|(seen, _)| *seen == root) {
             continue;
         }
-        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let tasks = mv_state::tasks::sweep_tasks_checked(&root).map_err(|mut error| {
+            error.reason = format!("project {:?}: {}", project.name, error.reason);
+            error
+        })?;
         histories.push((root, tasks));
     }
-    histories
+    Ok(histories)
 }
 
 /// [`fleet_worker_count_from_tagged`] over [`fleet_histories`], with
@@ -2094,9 +2103,12 @@ fn fleet_occupancy(
 
 /// Working fleet workers, using the same deduplicated histories and queue
 /// tags as capacity, restricted to panes currently reported working.
-pub(super) fn fleet_working_count(config: &Config, working: &HashMap<String, String>) -> u32 {
-    let histories = fleet_histories(config);
-    fleet_worker_count_from_tagged(
+pub(super) fn fleet_working_count(
+    config: &Config,
+    working: &HashMap<String, String>,
+) -> Result<u32, mv_state::log::HistoryUnreadable> {
+    let histories = fleet_histories(config)?;
+    Ok(fleet_worker_count_from_tagged(
         config,
         histories.iter().flat_map(|(root, tasks)| {
             tasks
@@ -2105,7 +2117,7 @@ pub(super) fn fleet_working_count(config: &Config, working: &HashMap<String, Str
                 .map(move |task| (root.as_path(), task, true))
         }),
         Some(working),
-    )
+    ))
 }
 
 /// Whether a seat borrows fleet capacity from outside this project's pin.
@@ -2172,8 +2184,12 @@ fn holds_worker_lane(task: &mv_state::tasks::SweepTask) -> bool {
 /// project's lanes.
 /// Foreign councillors also hold fleet slots; the project's lane ceiling
 /// still covers its whole council, as it does at convene admission.
-pub(super) fn project_worker_lanes(project_root: &Path) -> u32 {
-    worker_lane_count(&mv_state::tasks::sweep_tasks(project_root))
+pub(super) fn project_worker_lanes(
+    project_root: &Path,
+) -> Result<u32, mv_state::log::HistoryUnreadable> {
+    Ok(worker_lane_count(&mv_state::tasks::sweep_tasks_checked(
+        project_root,
+    )?))
 }
 
 /// [`project_worker_lanes`] over an already-read history.
@@ -2548,7 +2564,7 @@ fn agent_status_by_name(result: &CommandResult) -> HashMap<String, String> {
 /// seat's cap.
 #[cfg(test)]
 fn latest_tasks_by_agent(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
-    mv_engine::seatstate::latest_cap_tasks(config)
+    mv_engine::seatstate::latest_cap_tasks(config).unwrap()
 }
 
 /// Seat-cap / fleet occupancy join key for a routing-log task: agent name
@@ -2595,14 +2611,22 @@ fn grace_open_counts(
 /// is full; `Some` otherwise, even if no seat is open. Startup grace is
 /// folded in here so every caller sees the post-start grace window
 /// without having to ask for it separately.
-fn live_open_counts(config: &Config) -> Option<HashMap<String, u32>> {
+fn live_open_counts(
+    config: &Config,
+) -> Result<Option<HashMap<String, u32>>, mv_state::log::HistoryUnreadable> {
+    // Read even if Herdr is unavailable: unknown history is not a free seat.
+    mv_engine::seatstate::latest_cap_tasks(config)?;
     match live_agent_listing() {
         Ok(result) => {
-            checked_agent_statuses(&result).map(|_| open_counts_from_listing(config, &result))
+            if checked_agent_statuses(&result).is_some() {
+                Ok(Some(open_counts_from_listing(config, &result)?))
+            } else {
+                Ok(None)
+            }
         }
         Err(kind) => {
             warn_unknown_seat_count(Some(kind));
-            None
+            Ok(None)
         }
     }
 }
@@ -2623,18 +2647,19 @@ fn warn_unknown_seat_count(kind: Option<AgentListError>) {
 }
 
 /// [`live_open_counts`]'s fold of an already-fetched `agent list` reply.
-fn open_counts_from_listing(config: &Config, result: &CommandResult) -> HashMap<String, u32> {
-    result
-        .payload
-        .as_ref()
-        .and_then(|payload| {
-            mv_engine::seatstate::cap_counts_from_payload(
-                config,
-                payload,
-                time::OffsetDateTime::now_utc(),
-            )
-        })
-        .unwrap_or_default()
+fn open_counts_from_listing(
+    config: &Config,
+    result: &CommandResult,
+) -> Result<HashMap<String, u32>, mv_state::log::HistoryUnreadable> {
+    let Some(payload) = result.payload.as_ref() else {
+        return mv_engine::seatstate::latest_cap_tasks(config).map(|_| HashMap::new());
+    };
+    Ok(mv_engine::seatstate::cap_counts_from_payload_checked(
+        config,
+        payload,
+        time::OffsetDateTime::now_utc(),
+    )?
+    .unwrap_or_default())
 }
 
 /// One chain entry's config, joined with the live seatstate reads
@@ -3030,7 +3055,7 @@ fn to_engine_error(
             EngineError::Refused(pin.to_string())
         }
         history @ engine_dispatch::DispatchError::RoutingHistoryUnreadable(_) => {
-            EngineError::Refused(history.to_string())
+            EngineError::Refused(format!("project {project:?}: {history}"))
         }
         // A fleet-cap refusal already leads with the `workers N/CAP` count
         // in `DispatchError`'s own `Display` (card `20261122-b-8a6be8`).
@@ -3970,9 +3995,10 @@ impl RealEngine {
         // per chain read (history only, no Herdr call).
         let project_seat_lanes_now = || {
             if placement.seat_caps.is_empty() {
-                std::collections::BTreeMap::new()
+                Ok(std::collections::BTreeMap::new())
             } else {
-                project_seat_lanes(&config, &mv_state::tasks::sweep_tasks(&project_root))
+                mv_state::tasks::sweep_tasks_checked(&project_root)
+                    .map(|tasks| project_seat_lanes(&config, &tasks))
             }
         };
 
@@ -3997,7 +4023,8 @@ impl RealEngine {
         // Card 20261102-b-15ee38: one live `agent list` call, made only
         // when at least one chain entry is actually capped — see
         // `live_open_counts`/`seat_from_account`'s own doc comments.
-        let read_chain = |pin: bool| -> Vec<Seat> {
+        let read_chain = |pin: bool| -> Result<Vec<Seat>, mv_state::log::HistoryUnreadable> {
+            mv_state::log::probe_history_for_root(&project_root)?;
             let quota = dispatch_quota_snapshot(&config, &config_dir);
             let needs_open_counts = chain_names.iter().any(|name| {
                 quota
@@ -4013,15 +4040,17 @@ impl RealEngine {
             let live_counts = if !needs_open_counts {
                 None
             } else if let Some(listing) = round_listing {
-                listing.as_ref().ok().and_then(|result| {
-                    checked_agent_statuses(result)
-                        .map(|_| open_counts_from_listing(&config, result))
-                })
+                listing
+                    .as_ref()
+                    .ok()
+                    .filter(|result| checked_agent_statuses(result).is_some())
+                    .map(|result| open_counts_from_listing(&config, result))
+                    .transpose()?
             } else {
-                live_open_counts(&config)
+                live_open_counts(&config)?
             };
-            let seat_lanes = project_seat_lanes_now();
-            chain_names
+            let seat_lanes = project_seat_lanes_now()?;
+            Ok(chain_names
                 .iter()
                 .map(|name| {
                     let mut seat = seat_from_account(
@@ -4051,9 +4080,10 @@ impl RealEngine {
                     }
                     seat
                 })
-                .collect()
+                .collect())
         };
-        let seats: Vec<Seat> = read_chain(true);
+        let seats: Vec<Seat> = read_chain(true)
+            .map_err(|error| to_engine_error(error.into(), &role_display, &project_name))?;
 
         let role_settings = config.roles.get(&role);
         let on_exhausted = role_settings
@@ -4100,31 +4130,31 @@ impl RealEngine {
         let round_live = round_listing
             .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         let fleet_capacity = || {
-            let snapshot = fleet_capacity_snapshot(&config, &project_name, round_live.as_ref());
-            engine_dispatch::FleetCapacityInputs {
+            let snapshot = fleet_capacity_snapshot(&config, &project_name, round_live.as_ref())?;
+            Ok::<_, mv_state::log::HistoryUnreadable>(engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
                 fleet_open: snapshot.occupied.total(),
-                project_open: live_project_open(&project_root, &config, round_live.as_ref()),
+                project_open: live_project_open(&project_root, &config, round_live.as_ref())?,
                 project_min_slots: project.min_slots,
                 project_max_slots: project.max_slots,
                 other_floor_gaps: snapshot.other_floor_gaps,
                 occupied: snapshot.occupied,
                 batch_count: 1,
-            }
+            })
         };
         let mut capacity_source = || {
             if ignore_capacity {
-                return mv_engine::queue::unbounded_capacity_inputs();
+                return Ok(mv_engine::queue::unbounded_capacity_inputs());
             }
-            let mut inputs = fleet_capacity();
+            let mut inputs = fleet_capacity()?;
             // Card 20261207-b-540d0a: an own queue checks its own lanes
             // against its own `max_lanes`, never the fleet's count.
             if let Some(max_lanes) = placement.max_lanes {
-                return engine_dispatch::own_queue_capacity_inputs(
+                return Ok(engine_dispatch::own_queue_capacity_inputs(
                     &inputs,
-                    project_worker_lanes(&project_root),
+                    project_worker_lanes(&project_root)?,
                     max_lanes,
-                );
+                ));
             }
             // Card 20261116-b-8b5b22: the conservative count above already
             // matches today's behavior and costs no Herdr round trip — pay
@@ -4153,13 +4183,13 @@ impl RealEngine {
                 engine_dispatch::check_fleet_capacity_with_grants(&inputs, &view).is_err();
             if needs_live_recount && round_listing.is_none() {
                 let live_statuses = live_agent_statuses();
-                let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref());
+                let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref())?;
                 inputs.fleet_open = occupied.total();
                 inputs.occupied = occupied;
                 inputs.project_open =
-                    live_project_open(&project_root, &config, live_statuses.as_ref());
+                    live_project_open(&project_root, &config, live_statuses.as_ref())?;
             }
-            inputs
+            Ok(inputs)
         };
         // Card 20261013-b-531383 / `cli.py:3401-3405`: a dry run never
         // waits on a capped seat regardless of `--wait-for-seat`; a real
@@ -4253,7 +4283,12 @@ impl RealEngine {
         // than paying for a second `agent list` straight away. Card
         // 20261123-b-03108f: later polls drop the admission pins too.
         let mut first_chain = Some(seats.clone());
-        let mut chain_source = || first_chain.take().unwrap_or_else(|| read_chain(false));
+        let mut chain_source = || {
+            first_chain
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| read_chain(false))
+        };
         let load_grant_view = || -> engine_dispatch::GrantCapacityView {
             let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
             let view = engine_dispatch::grant_capacity_view(
@@ -4270,7 +4305,7 @@ impl RealEngine {
             }
         };
         let mut sleeper = TallyingSleeper::default();
-        let selection = engine_dispatch::plan_dispatch_with_quota_and_grants(
+        let selection = engine_dispatch::plan_dispatch_checked_with_quota_and_grants(
             &req,
             &routing,
             &ConfigAccounts(&config),
@@ -4298,14 +4333,19 @@ impl RealEngine {
                 ) => engine_dispatch::DispatchError::SeatPinUnavailable {
                     project: project_name.clone(),
                     seat: seat.clone(),
-                    limit: pinned_seat_limit_text(
-                        &config,
-                        &config_dir,
-                        seat,
-                        &placement,
-                        seats.first(),
-                        &project_seat_lanes_now(),
-                    ),
+                    limit: match project_seat_lanes_now() {
+                        Ok(lanes) => pinned_seat_limit_text(
+                            &config,
+                            &config_dir,
+                            seat,
+                            &placement,
+                            seats.first(),
+                            &lanes,
+                        ),
+                        Err(error) => {
+                            return to_engine_error(error.into(), &role_display, &project_name)
+                        }
+                    },
                     reason: match &e {
                         engine_dispatch::DispatchError::ChainExhausted(chain_err) => {
                             render_chain_exhausted(chain_err, &role_display, &project_name)
@@ -4342,7 +4382,8 @@ impl RealEngine {
         // `plan` and `dispatch` both call this), until `backlog done
         // <item> --evidence ...` closes it; there is no `--force`-style
         // escape, matching `AnsweredItemsUnclosedError`'s own docstring.
-        let unclosed = engine_dispatch::unclosed_answered_items(&project_root);
+        let unclosed = engine_dispatch::unclosed_answered_items(&project_root)
+            .map_err(|error| to_engine_error(error, &role_display, &project_name))?;
         if !unclosed.is_empty() {
             return Err(EngineError::NeedsConfig(
                 engine_dispatch::answered_items_unclosed_message(&project_name, &unclosed),
@@ -4363,10 +4404,12 @@ impl RealEngine {
             && !ignore_capacity
             && seat_is_off_pin(&config, &project_name, &selection.seat.name)
         {
-            let mut fleet = fleet_capacity();
+            let mut fleet = fleet_capacity()
+                .map_err(|error| to_engine_error(error.into(), &role_display, &project_name))?;
             if check_off_pin_fleet_capacity(&fleet, 1).is_err() && round_listing.is_none() {
                 let live_statuses = live_agent_statuses();
-                let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref());
+                let occupied = fleet_worker_occupancy(&config, live_statuses.as_ref())
+                    .map_err(|error| to_engine_error(error.into(), &role_display, &project_name))?;
                 fleet.fleet_open = occupied.total();
                 fleet.occupied = occupied;
             }
@@ -5205,6 +5248,7 @@ fn drain_queue_checked(
         state_dir,
         started_this_drain: Vec::new(),
         round_listing: None,
+        round_histories: Vec::new(),
     };
     let report = match mv_engine::queue::drain(&store, settings, &mut host) {
         Ok(report) => report,
@@ -5638,6 +5682,9 @@ struct RealDrainHost {
     /// first listing; `Some(Err)` is a failed listing that already ended
     /// the round as blocked, kept so a later count still fails closed.
     round_listing: Option<Result<CommandResult, AgentListError>>,
+    /// Checked once before probing; fairness uses this snapshot, never an
+    /// empty fallback on a failed read. Admission still re-reads under lock.
+    round_histories: Vec<(PathBuf, Vec<mv_state::tasks::SweepTask>)>,
 }
 
 /// A drained ticket started and countable, waiting for its prompt.
@@ -5680,9 +5727,11 @@ impl RealDrainHost {
     }
 
     /// Fleet occupancy plus workers this drain already started.
-    fn occupancy_including_drain_starts(&mut self) -> engine_dispatch::OccupiedList {
+    fn occupancy_including_drain_starts(
+        &mut self,
+    ) -> Result<engine_dispatch::OccupiedList, mv_state::log::HistoryUnreadable> {
         let live = self.round_live_statuses();
-        let occupied = fleet_worker_occupancy(&self.config, live.as_ref());
+        let occupied = fleet_worker_occupancy(&self.config, live.as_ref())?;
         let extra: Vec<String> = self
             .started_this_drain
             .iter()
@@ -5690,18 +5739,21 @@ impl RealDrainHost {
             .filter(|id| !occupied.task_ids.iter().any(|seen| seen == id))
             .collect();
         if extra.is_empty() {
-            occupied
+            Ok(occupied)
         } else {
             let mut ids = occupied.task_ids;
             ids.extend(extra);
-            engine_dispatch::OccupiedList::new(ids, occupied.untagged)
+            Ok(engine_dispatch::OccupiedList::new(ids, occupied.untagged))
         }
     }
 
     /// Why a fleet ticket must wait: the fleet is at `max_concurrent`,
     /// counting workers started earlier in this drain.
     fn fleet_full_reason(&mut self) -> Option<String> {
-        let occupied = self.occupancy_including_drain_starts();
+        let occupied = match self.occupancy_including_drain_starts() {
+            Ok(occupied) => occupied,
+            Err(error) => return Some(error.to_string()),
+        };
         let running = occupied.total();
         (running >= self.config.max_concurrent).then(|| {
             compact_reason(
@@ -5804,7 +5856,16 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         match live_agent_listing_fresh() {
             Ok(result) => {
                 self.round_listing = Some(Ok(result));
-                None
+                match fleet_histories(&self.config) {
+                    Ok(histories) => {
+                        self.round_histories = histories;
+                        None
+                    }
+                    Err(error) => {
+                        self.round_histories.clear();
+                        Some(error.to_string())
+                    }
+                }
             }
             Err(kind) => {
                 self.round_listing = Some(Err(kind));
@@ -5860,8 +5921,11 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         else {
             return 0;
         };
-        let tasks = mv_state::tasks::sweep_tasks(&root);
         let live = self.round_live_statuses();
+        let Some((_, tasks)) = self.round_histories.iter().find(|(seen, _)| *seen == root) else {
+            // Only unresolved projects are absent after a successful begin_round.
+            return 0;
+        };
         let occupied = fleet_worker_occupancy_from_tagged(
             &self.config,
             tasks.iter().map(|task| (root.as_path(), task, true)),
@@ -7755,6 +7819,9 @@ impl DispatchStore for RealDispatchStore {
     /// `cli.py:3502-3525`, which this port's broader reconcile/reclaim pass
     /// below still skips under that flag.
     fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+        mv_state::log::check_history(&self.project_root).map_err(|error| {
+            RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
+        })?;
         if let Some(reason) =
             mv_state::halt::project_halt_refusal(&self.config_dir, &self.project_name)
         {
@@ -7865,7 +7932,8 @@ impl DispatchStore for RealDispatchStore {
             now_unix,
         );
         let snapshot =
-            fleet_capacity_snapshot(&self.config, &self.project_name, live_statuses.as_ref());
+            fleet_capacity_snapshot(&self.config, &self.project_name, live_statuses.as_ref())
+                .map_err(|error| RunnerError::Refused(error.to_string()))?;
         let project = &self.config.projects[&self.project_name];
         let mut capacity = engine_dispatch::FleetCapacityInputs {
             max_concurrent: self.config.max_concurrent,
@@ -7874,7 +7942,10 @@ impl DispatchStore for RealDispatchStore {
                 &self.project_root,
                 &self.config,
                 live_statuses.as_ref(),
-            ),
+            )
+            .map_err(|error| {
+                RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
+            })?,
             project_min_slots: project.min_slots,
             project_max_slots: project.max_slots,
             other_floor_gaps: snapshot.other_floor_gaps,
@@ -7893,7 +7964,8 @@ impl DispatchStore for RealDispatchStore {
             Some(max_lanes) => {
                 capacity = engine_dispatch::own_queue_capacity_inputs(
                     &capacity,
-                    project_worker_lanes(&self.project_root),
+                    project_worker_lanes(&self.project_root)
+                        .map_err(|error| RunnerError::Refused(error.to_string()))?,
                     max_lanes,
                 );
                 engine_dispatch::own_queue_grant_view(&grant_view)
@@ -7956,7 +8028,9 @@ impl DispatchStore for RealDispatchStore {
             .as_ref()
             .ok()
             .filter(|_| live_statuses.is_some())
-            .map(|result| open_counts_from_listing(&self.config, result));
+            .map(|result| open_counts_from_listing(&self.config, result))
+            .transpose()
+            .map_err(|error| RunnerError::Refused(error.to_string()))?;
         let mut seat = seat_from_account(
             &self.account,
             &self.config_dir,
@@ -7974,7 +8048,8 @@ impl DispatchStore for RealDispatchStore {
         if let Some(project_cap) = placement.seat_caps.get(&self.account.name).copied() {
             let project_lanes = project_seat_lanes(
                 &self.config,
-                &mv_state::tasks::sweep_tasks(&self.project_root),
+                &mv_state::tasks::sweep_tasks_checked(&self.project_root)
+                    .map_err(|error| RunnerError::Refused(error.to_string()))?,
             )
             .get(&self.account.name)
             .copied()
@@ -8859,6 +8934,34 @@ mod tests {
                 None => std::env::remove_var("MULTIVERSE_CONFIG"),
             }
         }
+    }
+
+    #[test]
+    fn capacity_readers_refuse_unreadable_project_history() {
+        let root = tempfile::tempdir().unwrap();
+        let config = load::load_config_str(
+            &format!(
+                "[projects.demo]\npath = {:?}\n",
+                root.path().to_string_lossy()
+            ),
+            &root.path().join("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(live_project_open(root.path(), &config, None).unwrap(), 0);
+        let log = root.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let error = fleet_capacity_snapshot(&config, "demo", None).unwrap_err();
+        assert_eq!(error.path, log);
+        let refusal = to_engine_error(error.into(), "Scout", "demo");
+        let message = match refusal {
+            EngineError::Refused(message) => message,
+            other => panic!("expected Refused, got {other:?}"),
+        };
+        assert!(message.contains("demo"), "{message}");
+        assert!(message.contains("routing history unreadable"), "{message}");
+        assert!(live_project_open(root.path(), &config, None).is_err());
+        assert!(project_worker_lanes(root.path()).is_err());
+        assert!(fleet_worker_occupancy(&config, None).is_err());
     }
 
     #[test]
@@ -11408,7 +11511,7 @@ review_scope = "repo"
         .unwrap();
         let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
-        assert_eq!(live_project_open(root, &config, None), 1);
+        assert_eq!(live_project_open(root, &config, None).unwrap(), 1);
 
         std::fs::write(
             root.join(".multiverse/routing.log"),
@@ -11416,7 +11519,7 @@ review_scope = "repo"
              2020-01-01T01:00:00+00:00\tevent=result\ttask=20250101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
         )
         .unwrap();
-        assert_eq!(live_project_open(root, &config, None), 0);
+        assert_eq!(live_project_open(root, &config, None).unwrap(), 0);
     }
 
     #[test]
@@ -11440,13 +11543,13 @@ review_scope = "repo"
         .unwrap();
         let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
-        assert_eq!(live_project_open(root, &config, None), 0);
+        assert_eq!(live_project_open(root, &config, None).unwrap(), 0);
 
         // Without a live listing, the fleet count remains conservative
         // even with a terminal status file. A live reading can exclude a
         // settled lane without recording its outcome.
         assert_eq!(
-            fleet_open_counts(&config, "", None).0,
+            fleet_open_counts(&config, "", None).unwrap().0,
             1,
             "without a live listing a terminal status must not free a slot"
         );
@@ -11477,18 +11580,18 @@ review_scope = "repo"
         );
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(
-            live_project_open(root, &config, None),
+            live_project_open(root, &config, None).unwrap(),
             1,
             "a missing listing must count a stranded task"
         );
         assert_eq!(
-            live_project_open(root, &config, Some(&HashMap::new())),
+            live_project_open(root, &config, Some(&HashMap::new())).unwrap(),
             0,
             "an empty listing must free a stranded task past grace"
         );
         let live = HashMap::from([("sandbox-buil-st".into(), "done".into())]);
         assert_eq!(
-            live_project_open(root, &config, Some(&live)),
+            live_project_open(root, &config, Some(&live)).unwrap(),
             1,
             "a listed pane still holds the project slot, whatever its status"
         );
@@ -11518,19 +11621,29 @@ review_scope = "repo"
         );
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
         let mut live = HashMap::from([("project-buil-ts".into(), "done".into())]);
-        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
         for status in ["done", "blocked", "failed"] {
             std::fs::write(task_dir.join("status"), status).unwrap();
-            assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 0);
-            assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 0);
-            assert_eq!(fleet_open_counts(&config, "", None).0, 1);
+            assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 0);
+            assert_eq!(
+                fleet_open_counts(&config, "", Some(&HashMap::new()))
+                    .unwrap()
+                    .0,
+                0
+            );
+            assert_eq!(fleet_open_counts(&config, "", None).unwrap().0, 1);
             live.insert("project-buil-ts".into(), "working".into());
-            assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+            assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
             live.insert("project-buil-ts".into(), "done".into());
         }
         std::fs::write(task_dir.join("status"), "unrecognized").unwrap();
-        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
-        assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 1);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
+        assert_eq!(
+            fleet_open_counts(&config, "", Some(&HashMap::new()))
+                .unwrap()
+                .0,
+            1
+        );
     }
 
     #[test]
@@ -11553,11 +11666,11 @@ review_scope = "repo"
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
-        let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, "here", None);
+        let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, "here", None).unwrap();
         assert_eq!(fleet_open, 1);
         assert_eq!(other_floor_gaps, vec![("there".to_string(), 1)]);
 
-        let (_, no_gaps) = fleet_open_counts(&config, "there", None);
+        let (_, no_gaps) = fleet_open_counts(&config, "there", None).unwrap();
         assert!(
             no_gaps.is_empty(),
             "the dispatched project's own floor is never listed as an 'other' gap"
@@ -11588,7 +11701,7 @@ review_scope = "repo"
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         reset_fleet_histories_reads();
-        let _ = fleet_capacity_snapshot(&config, "here", None);
+        let _ = fleet_capacity_snapshot(&config, "here", None).unwrap();
         assert_eq!(
             fleet_histories_reads(),
             1,
@@ -11620,9 +11733,9 @@ review_scope = "repo"
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
-        let snapshot = fleet_capacity_snapshot(&config, "here", None);
-        let occupied = fleet_worker_occupancy(&config, None);
-        let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, "here", None);
+        let snapshot = fleet_capacity_snapshot(&config, "here", None).unwrap();
+        let occupied = fleet_worker_occupancy(&config, None).unwrap();
+        let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, "here", None).unwrap();
         assert_eq!(snapshot.occupied, occupied);
         assert_eq!(snapshot.occupied.total(), fleet_open);
         assert_eq!(snapshot.other_floor_gaps, other_floor_gaps);
@@ -11651,7 +11764,7 @@ review_scope = "repo"
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         // One worker pane, one busy Nexus pane: allowed under a cap of 2.
-        let (fleet_open, _) = fleet_open_counts(&config, "here", None);
+        let (fleet_open, _) = fleet_open_counts(&config, "here", None).unwrap();
         assert_eq!(
             fleet_open, 1,
             "the busy Nexus pane must not count toward the fleet cap"
@@ -11676,7 +11789,7 @@ review_scope = "repo"
              2020-01-01T00:00:01+00:00\tevent=dispatch\ttask=20250101-builder-cccccc\tproject=here\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n",
         )
         .unwrap();
-        let (fleet_open, _) = fleet_open_counts(&config, "here", None);
+        let (fleet_open, _) = fleet_open_counts(&config, "here", None).unwrap();
         assert_eq!(fleet_open, 2);
         inputs.fleet_open = fleet_open;
         assert!(engine_dispatch::check_fleet_capacity(&inputs).is_err());
@@ -11706,7 +11819,7 @@ review_scope = "repo"
         // No live listing at all (Herdr unreachable): the task still
         // counts, even though its agent is absent from every (nonexistent)
         // listing, because an unknown must never free a slot.
-        let (fleet_open, _) = fleet_open_counts(&config, "here", None);
+        let (fleet_open, _) = fleet_open_counts(&config, "here", None).unwrap();
         assert_eq!(
             fleet_open, 1,
             "a failed live listing must count an unrecorded task conservatively, not free its slot"
@@ -11768,7 +11881,7 @@ review_scope = "repo"
         let _guard = HerdrEnvGuard::set(&script);
         let config = listing_config(dir.path());
 
-        let counts = live_open_counts(&config);
+        let counts = live_open_counts(&config).unwrap();
         assert!(
             counts.is_some(),
             "retry success must yield counts, not unknown"
@@ -11788,7 +11901,7 @@ review_scope = "repo"
         let _guard = HerdrEnvGuard::set(&script);
         let config = listing_config(dir.path());
 
-        assert!(live_open_counts(&config).is_none());
+        assert!(live_open_counts(&config).unwrap().is_none());
         assert_eq!(
             unknown_seat_count_warning(Some(AgentListError::NonZeroExit)),
             "warning: open-agent count unreadable (Herdr unreachable: non-zero exit); \
@@ -11822,7 +11935,7 @@ review_scope = "repo"
         );
         let live_statuses = listing.ok().as_ref().and_then(checked_agent_statuses);
         assert!(live_statuses.is_none());
-        let (fleet_open, _) = fleet_open_counts(&config, "here", live_statuses.as_ref());
+        let (fleet_open, _) = fleet_open_counts(&config, "here", live_statuses.as_ref()).unwrap();
         assert_eq!(
             fleet_open, 1,
             "a missing agents array must not free the unrecorded task's slot"
@@ -12013,6 +12126,7 @@ review_scope = "repo"
             state_dir: state_dir.clone(),
             started_this_drain: Vec::new(),
             round_listing: None,
+            round_histories: Vec::new(),
         };
         assert!(
             host.blocked().is_none(),
@@ -12117,6 +12231,7 @@ review_scope = "repo"
             state_dir,
             started_this_drain: Vec::new(),
             round_listing: None,
+            round_histories: Vec::new(),
         };
         let settings = mv_engine::queue::DrainSettings {
             max_per_project: 1,
@@ -12309,15 +12424,15 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let (config, live) = waiting_on_shell_fleet(dir.path());
 
-        let (live_open, _) = fleet_open_counts(&config, "", Some(&live));
+        let (live_open, _) = fleet_open_counts(&config, "", Some(&live)).unwrap();
         assert_eq!(
             live_open, 5,
             "only unsettled lanes hold capacity on a live listing"
         );
-        let (conservative_open, _) = fleet_open_counts(&config, "", None);
+        let (conservative_open, _) = fleet_open_counts(&config, "", None).unwrap();
         assert_eq!(conservative_open, 6);
 
-        let occupied = fleet_worker_occupancy(&config, Some(&live));
+        let occupied = fleet_worker_occupancy(&config, Some(&live)).unwrap();
         assert_eq!(
             occupied,
             engine_dispatch::OccupiedList {
@@ -12364,14 +12479,14 @@ review_scope = "repo"
         // lane disappearing past startup grace frees one more slot.
         let mut gone = live.clone();
         gone.remove("delta-buil-cl-6");
-        assert_eq!(fleet_open_counts(&config, "", Some(&gone)).0, 5);
+        assert_eq!(fleet_open_counts(&config, "", Some(&gone)).unwrap().0, 5);
         gone.remove("delta-buil-cl-5");
-        assert_eq!(fleet_open_counts(&config, "", Some(&gone)).0, 4);
+        assert_eq!(fleet_open_counts(&config, "", Some(&gone)).unwrap().0, 4);
         // Herdr's done/idle status alone never establishes completion.
         // A terminal file on a still-working lane cannot free capacity.
         let mut working = live.clone();
         working.insert("delta-buil-cl-6".into(), "working".into());
-        assert_eq!(fleet_open_counts(&config, "", Some(&working)).0, 6);
+        assert_eq!(fleet_open_counts(&config, "", Some(&working)).unwrap().0, 6);
     }
 
     /// A reissued agent name: an older done-unrecorded dispatch and the
@@ -12402,8 +12517,8 @@ review_scope = "repo"
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([("here-buil-st".to_string(), "working".to_string())]);
 
-        assert_eq!(fleet_open_counts(&config, "", None).0, 1);
-        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+        assert_eq!(fleet_open_counts(&config, "", None).unwrap().0, 1);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
     }
 
     /// Card `20261207-b-4cee5a`: occupancy labels (and therefore the
@@ -12461,7 +12576,7 @@ review_scope = "repo"
             ("own-scou-sa".into(), "working".into()),
             ("fleet-scou-sb".into(), "working".into()),
         ]);
-        let occupied = fleet_worker_occupancy(&config, Some(&live));
+        let occupied = fleet_worker_occupancy(&config, Some(&live)).unwrap();
         assert_eq!(
             occupied,
             engine_dispatch::OccupiedList {
@@ -12474,7 +12589,7 @@ review_scope = "repo"
             "{occupied:?}"
         );
         assert_eq!(
-            fleet_open_counts(&config, "", Some(&live)).0,
+            fleet_open_counts(&config, "", Some(&live)).unwrap().0,
             occupied.total()
         );
         let refusal =
@@ -12725,10 +12840,15 @@ review_scope = "repo"
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([("w1:p9".into(), "working".into())]);
-        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
-        assert_eq!(fleet_working_count(&config, &live), 1);
-        assert_eq!(fleet_open_counts(&config, "", Some(&HashMap::new())).0, 0);
-        assert_eq!(fleet_working_count(&config, &HashMap::new()), 0);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
+        assert_eq!(fleet_working_count(&config, &live).unwrap(), 1);
+        assert_eq!(
+            fleet_open_counts(&config, "", Some(&HashMap::new()))
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(fleet_working_count(&config, &HashMap::new()).unwrap(), 0);
     }
 
     #[test]
@@ -12772,10 +12892,10 @@ review_scope = "repo"
             Some("?? .multiverse/\n"),
         );
         let live = HashMap::from([("here-buil-st".into(), "done".into())]);
-        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 0);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 0);
 
         std::fs::write(lane.join("untracked.rs"), "// unfinished\n").unwrap();
-        assert_eq!(fleet_open_counts(&config, "", Some(&live)).0, 1);
+        assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
     }
 
     /// Critic 97b294: `cached_lane_porcelain` returning None for an
@@ -12810,14 +12930,14 @@ review_scope = "repo"
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([("here-buil-st".into(), "done".into())]);
         assert_eq!(
-            fleet_open_counts(&config, "", Some(&live)).0,
+            fleet_open_counts(&config, "", Some(&live)).unwrap().0,
             1,
             "unreadable porcelain on an existing lane must not free a slot"
         );
 
         std::fs::remove_dir_all(root.join(".multiverse/worktrees").join(task)).unwrap();
         assert_eq!(
-            fleet_open_counts(&config, "", Some(&live)).0,
+            fleet_open_counts(&config, "", Some(&live)).unwrap().0,
             0,
             "a gone worktree is never dirty by omission"
         );
@@ -13294,7 +13414,7 @@ review_scope = "repo"
             "a failed listing must not free a pane-only task"
         );
         assert_eq!(
-            fleet_open_counts(&config, "", None).0,
+            fleet_open_counts(&config, "", None).unwrap().0,
             1,
             "fleet occupancy must keep the pane-only slot when the listing fails"
         );
@@ -17350,7 +17470,7 @@ review_scope = "repo"
                 .map(|h| usize::from(h.join().unwrap()))
                 .sum::<usize>();
             assert_eq!(admitted, 1, "{placement}");
-            assert_eq!(project_worker_lanes(&project), 1, "{placement}");
+            assert_eq!(project_worker_lanes(&project).unwrap(), 1, "{placement}");
         }
         drop(guard);
     }
@@ -17418,7 +17538,11 @@ review_scope = "repo"
                 1,
                 "{placement}{seats}"
             );
-            assert_eq!(project_worker_lanes(&project), 1, "{placement}{seats}");
+            assert_eq!(
+                project_worker_lanes(&project).unwrap(),
+                1,
+                "{placement}{seats}"
+            );
         }
         drop(guard);
     }
@@ -17492,7 +17616,7 @@ review_scope = "repo"
         assert_eq!(
             projects
                 .iter()
-                .map(|p| project_worker_lanes(p))
+                .map(|p| project_worker_lanes(p).unwrap())
                 .sum::<u32>(),
             1
         );

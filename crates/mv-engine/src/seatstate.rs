@@ -106,15 +106,34 @@ pub fn cap_counts_from_payload(
     payload: &serde_json::Value,
     now: time::OffsetDateTime,
 ) -> Option<HashMap<String, u32>> {
-    let agents =
-        parse_herdr_listing(&payload.to_string(), HerdrListing::Agents, NeedsCwd::Never).ok()?;
+    match cap_counts_from_payload_checked(config, payload, now) {
+        Ok(counts) => counts,
+        Err(error) => {
+            eprintln!("warning: {error}");
+            None
+        }
+    }
+}
+
+/// Admission version of [`cap_counts_from_payload`]: unknown history is an
+/// error, while an unavailable live listing remains an unknown count.
+pub fn cap_counts_from_payload_checked(
+    config: &Config,
+    payload: &serde_json::Value,
+    now: time::OffsetDateTime,
+) -> Result<Option<HashMap<String, u32>>, mv_state::log::HistoryUnreadable> {
+    let latest = latest_cap_tasks(config)?;
+    let Ok(agents) =
+        parse_herdr_listing(&payload.to_string(), HerdrListing::Agents, NeedsCwd::Never)
+    else {
+        return Ok(None);
+    };
     let statuses = agent_status_by_name(&agents);
-    let latest = latest_cap_tasks(config);
     let mut counts = working_cap_counts(&statuses, &latest, config);
     for (short, count) in startup_cap_counts(config, &statuses, &latest, now) {
         *counts.entry(short).or_default() += count;
     }
-    Some(counts)
+    Ok(Some(counts))
 }
 
 /// Cap status used by the accounts display and selector refusal text.
@@ -150,7 +169,9 @@ fn agent_status_by_name(agents: &[HerdrRecord]) -> HashMap<String, String> {
 }
 
 /// Newest routing-log task per occupancy key across configured projects.
-pub fn latest_cap_tasks(config: &Config) -> HashMap<String, mv_state::tasks::SweepTask> {
+pub fn latest_cap_tasks(
+    config: &Config,
+) -> Result<HashMap<String, mv_state::tasks::SweepTask>, mv_state::log::HistoryUnreadable> {
     let mut latest: HashMap<String, mv_state::tasks::SweepTask> = HashMap::new();
     for project in config.projects.values() {
         let Some(raw) = project.path.value() else {
@@ -159,7 +180,10 @@ pub fn latest_cap_tasks(config: &Config) -> HashMap<String, mv_state::tasks::Swe
         let Ok(root) = std::fs::canonicalize(raw) else {
             continue;
         };
-        let mut tasks = mv_state::tasks::sweep_tasks(&root);
+        let mut tasks = mv_state::tasks::sweep_tasks_checked(&root).map_err(|mut error| {
+            error.reason = format!("project {:?}: {}", project.name, error.reason);
+            error
+        })?;
         tasks.sort_by_key(|task| task.dispatch_ordinal);
         for task in tasks {
             if let Some(key) = occupancy_join_key(&task) {
@@ -167,7 +191,7 @@ pub fn latest_cap_tasks(config: &Config) -> HashMap<String, mv_state::tasks::Swe
             }
         }
     }
-    latest
+    Ok(latest)
 }
 
 fn strip_instance_suffix<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
@@ -355,9 +379,22 @@ fn occupancy_join_key(task: &mv_state::tasks::SweepTask) -> Option<&str> {
 /// splits (card `20261211-b-28f68b`). Used by informational pane reports;
 /// worker cap consumers use [`cap_counts_from_payload`].
 pub fn nexus_agent_names(project_roots: &[PathBuf]) -> HashSet<String> {
+    nexus_agent_names_with_notes(project_roots, |note| eprintln!("{note}"))
+}
+
+fn nexus_agent_names_with_notes(
+    project_roots: &[PathBuf],
+    mut note: impl FnMut(&str),
+) -> HashSet<String> {
     let mut latest: HashMap<String, (u64, bool)> = HashMap::new();
     for root in project_roots {
-        let mut tasks = mv_state::tasks::sweep_tasks(root);
+        let mut tasks = match mv_state::tasks::sweep_tasks_checked(root) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                note(&format!("warning: {error}"));
+                continue;
+            }
+        };
         tasks.sort_by_key(|task| task.dispatch_ordinal);
         for task in tasks {
             let Some(key) = occupancy_join_key(&task) else {
@@ -792,6 +829,62 @@ mod tests {
             ),
             r#"{"auth_env_key": "LOCAL_API_KEY", "base_url": "http://localhost:1234/v1", "cap": 1, "kind": "codex", "model": "model", "open": 0, "provider": "local\"provider", "seat": "local"}"#
         );
+    }
+
+    #[test]
+    fn checked_cap_snapshot_never_frees_an_unreadable_project() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[projects.demo]\npath = {:?}\n",
+                root.path().to_string_lossy()
+            ),
+            &root.path().join("config.toml"),
+        )
+        .unwrap();
+        let payload = serde_json::json!({"result": {"agents": []}});
+        assert!(cap_counts_from_payload_checked(
+            &config,
+            &payload,
+            time::OffsetDateTime::UNIX_EPOCH
+        )
+        .unwrap()
+        .unwrap()
+        .is_empty());
+        std::fs::create_dir(&path).unwrap();
+        let error =
+            cap_counts_from_payload_checked(&config, &payload, time::OffsetDateTime::UNIX_EPOCH)
+                .unwrap_err();
+        assert_eq!(error.path, path);
+        assert!(error.to_string().contains("demo"));
+        assert!(latest_cap_tasks(&config).is_err());
+        assert!(
+            cap_counts_from_payload(&config, &payload, time::OffsetDateTime::UNIX_EPOCH).is_none()
+        );
+    }
+
+    #[test]
+    fn nexus_names_skip_unreadable_projects_and_keep_healthy_history() {
+        let unreadable = tempfile::tempdir().unwrap();
+        let healthy = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(unreadable.path().join(".multiverse/routing.log")).unwrap();
+        std::fs::create_dir_all(healthy.path().join(".multiverse")).unwrap();
+        std::fs::write(healthy.path().join(".multiverse/routing.log"),
+            "2026-12-21T00:00:00Z\tevent=dispatch\ttask=20261221-nexus-aaaaaa\trole=nexus\tagent=demo-nexus-sa\n").unwrap();
+        let mut notes = Vec::new();
+        let names = nexus_agent_names_with_notes(
+            &[
+                unreadable.path().to_path_buf(),
+                healthy.path().to_path_buf(),
+            ],
+            |note| notes.push(note.to_string()),
+        );
+        assert_eq!(names, HashSet::from(["demo-nexus-sa".to_string()]));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("routing history unreadable"));
+        assert!(notes[0].contains(unreadable.path().to_str().unwrap()));
     }
 
     #[test]

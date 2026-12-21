@@ -58,10 +58,10 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
     use mv_state::tasks::{self, TaskRef};
 
     let refused = |reason: String| format!("cannot reclaim lane {lane:?}: {reason}");
+    let tasks = tasks::sweep_tasks_checked(root).map_err(|error| refused(error.to_string()))?;
     let live = agents.list_checked().ok_or_else(|| {
         refused("Herdr could not confirm the lane's recorded panes; nothing was closed".into())
     })?;
-    let tasks = tasks::sweep_tasks(root);
     let mut reclaimed = 0;
     for task in tasks
         .iter()
@@ -1823,7 +1823,7 @@ fn wait_for_fleet_capacity(
     on_wait: &mut dyn FnMut(&str),
 ) -> Result<f64, DispatchError> {
     wait_for_fleet_capacity_with_grants(
-        capacity,
+        &mut || Ok(capacity()),
         &|| GrantCapacityView::default(),
         timeout,
         already_waited,
@@ -1835,7 +1835,7 @@ fn wait_for_fleet_capacity(
 }
 
 fn wait_for_fleet_capacity_with_grants(
-    capacity: &mut dyn FnMut() -> FleetCapacityInputs,
+    capacity: &mut dyn FnMut() -> Result<FleetCapacityInputs, HistoryUnreadable>,
     grants: &dyn Fn() -> GrantCapacityView,
     timeout: Option<f64>,
     already_waited: f64,
@@ -1846,7 +1846,7 @@ fn wait_for_fleet_capacity_with_grants(
     let mut waited = already_waited.max(0.0);
     loop {
         let view = grants();
-        match check_fleet_capacity_with_grants(&capacity(), &view) {
+        match check_fleet_capacity_with_grants(&capacity()?, &view) {
             Ok(ordinary_ok) => return Ok((waited, ordinary_ok, view)),
             Err(err) => {
                 if let Some(timeout) = timeout {
@@ -1970,6 +1970,39 @@ pub fn plan_dispatch_with_quota_and_grants(
     quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
     grants: &dyn Fn() -> GrantCapacityView,
 ) -> Result<Selection, DispatchError> {
+    plan_dispatch_checked_with_quota_and_grants(
+        req,
+        routing,
+        accounts,
+        budget,
+        &mut || Ok(capacity()),
+        &mut || Ok(chain_source()),
+        halt,
+        breaker,
+        sleeper,
+        now,
+        quota,
+        grants,
+    )
+}
+
+/// Dispatch planning with fallible capacity and live seat-chain reads.
+/// Unknown history refuses immediately, including during a wait poll.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_dispatch_checked_with_quota_and_grants(
+    req: &DispatchRequest,
+    routing: &dyn RoutingLookup,
+    accounts: &dyn AccountLookup,
+    budget: &dyn ReviewBudget,
+    capacity: &mut dyn FnMut() -> Result<FleetCapacityInputs, HistoryUnreadable>,
+    chain_source: &mut dyn FnMut() -> Result<Vec<Seat>, HistoryUnreadable>,
+    halt: &dyn HaltQuery,
+    breaker: &dyn BreakerQuery,
+    sleeper: &mut dyn selector::Sleeper,
+    now: Instant,
+    quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
+    grants: &dyn Fn() -> GrantCapacityView,
+) -> Result<Selection, DispatchError> {
     check_halt(
         halt,
         HaltCheck {
@@ -1998,7 +2031,7 @@ pub fn plan_dispatch_with_quota_and_grants(
         )?
     } else {
         let view = grants();
-        let ordinary_ok = check_fleet_capacity_with_grants(&capacity(), &view)?;
+        let ordinary_ok = check_fleet_capacity_with_grants(&capacity()?, &view)?;
         (req.already_waited, ordinary_ok, view)
     };
     check_reviewer_preconditions(
@@ -2068,7 +2101,7 @@ pub fn plan_dispatch_with_quota_and_grants(
         // A timed-out seat wait reports the whole dispatch's wait (card
         // `20261123-b-853616`), not only the seat-level part of it — the
         // same budget [`DispatchError::CapacityWaitTimedOut`] counts.
-        selector::select_or_wait_with_quota_preference_and_grants(
+        selector::select_or_wait_checked_with_quota_preference_and_grants(
             &params,
             breaker,
             chain_source,
@@ -2079,13 +2112,16 @@ pub fn plan_dispatch_with_quota_and_grants(
             active_grant_rules,
         )
         .map_err(|err| match err {
-            WaitError::TimedOut { error, waited_secs } => {
+            selector::CheckedWaitError::Source(error) => {
+                DispatchError::RoutingHistoryUnreadable(error)
+            }
+            selector::CheckedWaitError::Wait(WaitError::TimedOut { error, waited_secs }) => {
                 DispatchError::Wait(WaitError::TimedOut {
                     error,
                     waited_secs: waited + waited_secs,
                 })
             }
-            other => DispatchError::Wait(other),
+            selector::CheckedWaitError::Wait(other) => DispatchError::Wait(other),
         })
     } else {
         Ok(selector::select_with_quota_preference_and_grants(
@@ -2139,11 +2175,11 @@ pub fn recent_reviewer_dispatch_count(
 /// punish the project for that wait.
 pub fn unclosed_answered_items(
     project_root: &std::path::Path,
-) -> Vec<mv_state::backlog::BacklogItem> {
-    mv_state::backlog::read_items(project_root, false)
+) -> Result<Vec<mv_state::backlog::BacklogItem>, DispatchError> {
+    Ok(mv_state::backlog::read_items_checked(project_root, false)?
         .into_iter()
         .filter(|item| item.state == "asked" && mv_state::backlog::has_human_annotation(item))
-        .collect()
+        .collect())
 }
 
 /// `AnsweredItemsUnclosedError`'s own message (`dispatch.py:360-369`),
@@ -2172,6 +2208,48 @@ pub fn answered_items_unclosed_message(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn reclaim_into_lane_refuses_unreadable_history_without_closing() {
+        struct Panes {
+            closed: usize,
+        }
+        impl mv_state::tasks::AgentPanes for Panes {
+            fn list(&mut self) -> Vec<mv_state::tasks::LiveAgent> {
+                Vec::new()
+            }
+            fn close(&mut self, _: &str) -> bool {
+                self.closed += 1;
+                true
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut panes = Panes { closed: 0 };
+        let error = reclaim_into_lane(
+            root.path(),
+            "20261221-builder-aaaaaa",
+            &mut panes,
+            |_, _| panic!("must not consider closing"),
+        )
+        .unwrap_err();
+        assert!(error.contains("routing history unreadable"), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert_eq!(panes.closed, 0);
+    }
+
+    #[test]
+    fn answered_items_refuse_unreadable_history() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(unclosed_answered_items(root.path()).unwrap().is_empty());
+        let path = root.path().join(".multiverse/routing.log");
+        std::fs::create_dir_all(&path).unwrap();
+        let error = unclosed_answered_items(root.path()).unwrap_err();
+        assert!(
+            matches!(&error, DispatchError::RoutingHistoryUnreadable(history) if history.path == path)
+        );
+    }
 
     #[test]
     fn background_work_uses_the_seat_kinds_own_classifier() {
@@ -3752,6 +3830,74 @@ mod tests {
             "workers 12/10: 12 agent(s) already running and max_concurrent is 10; nothing was \
              started (gave up after waiting 45s with --wait-for-seat)"
         );
+    }
+
+    #[test]
+    fn checked_plan_propagates_history_error_during_seat_wait() {
+        let mut full = plain_seat("capped");
+        full.cap = Some(1);
+        full.open_count = Some(1);
+        let chain = [full];
+        let mut req = base_wait_req(&chain, true, false);
+        req.policy = FallbackPolicy::Queue;
+        let routing = FakeRouting {
+            entries: HashMap::new(),
+        };
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut polls = 0;
+        let error = checked_history_error();
+        let result = plan_dispatch_checked_with_quota_and_grants(
+            &req,
+            &routing,
+            &fake_accounts(),
+            &FakeBudget(0),
+            &mut || Ok(capacity()),
+            &mut || {
+                polls += 1;
+                if polls == 1 {
+                    Ok(chain.to_vec())
+                } else {
+                    Err(error.clone())
+                }
+            },
+            &FakeHalt(Ok(None)),
+            &AlwaysOpenBreaker,
+            &mut sleeper,
+            Instant::now(),
+            &|| None,
+            &|| GrantCapacityView::default(),
+        );
+        assert!(
+            matches!(result, Err(DispatchError::RoutingHistoryUnreadable(history)) if history == error)
+        );
+        assert_eq!(polls, 2);
+        assert_eq!(sleeper.calls.len(), 1);
+    }
+
+    fn checked_history_error() -> HistoryUnreadable {
+        HistoryUnreadable {
+            path: "project/.multiverse/routing.log".into(),
+            reason: "is a directory".into(),
+        }
+    }
+
+    #[test]
+    fn checked_capacity_wait_propagates_history_error_without_sleeping() {
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let error = checked_history_error();
+        let result = wait_for_fleet_capacity_with_grants(
+            &mut || Err(error.clone()),
+            &|| GrantCapacityView::default(),
+            Some(60.0),
+            0.0,
+            1.0,
+            &mut sleeper,
+            &mut |_| panic!("must not wait"),
+        );
+        assert!(
+            matches!(result, Err(DispatchError::RoutingHistoryUnreadable(history)) if history == error)
+        );
+        assert!(sleeper.calls.is_empty());
     }
 
     /// Card `20261123-b-31b32b`: a `--wait-for-seat` dispatch whose only

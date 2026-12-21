@@ -55,10 +55,13 @@ fn list(args: &ArgMatches, json: bool) -> Result<(), Failure> {
     let free_slots = if start_waits.len() >= 3 {
         match super::dispatch::live_agent_statuses() {
             None => None,
-            Some(live) => {
-                let occupied = super::dispatch::fleet_worker_occupancy(&config, Some(&live));
-                Some(config.max_concurrent.saturating_sub(occupied.total()))
-            }
+            Some(live) => match super::dispatch::fleet_worker_occupancy(&config, Some(&live)) {
+                Ok(occupied) => Some(config.max_concurrent.saturating_sub(occupied.total())),
+                Err(error) => {
+                    eprintln!("warning: {error}");
+                    None
+                }
+            },
         }
     } else {
         None
