@@ -59,10 +59,12 @@ use mv_config::roles::Role;
 use mv_core::atomic::{fsync_dir, write_atomic};
 use mv_core::lock;
 use mv_herdr::argv;
+use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::{
     breaker_store, grant_store, heavy_store, lifecycle, notify, notify_episodes, queue_store, tasks,
 };
+#[cfg(test)]
 use serde_json::Value;
 use toml_edit::DocumentMut;
 
@@ -723,37 +725,21 @@ pub fn find_running_lanes(
                 result.message()
             )));
         }
-        let agents = result
-            .payload
-            .as_ref()
-            .and_then(|p| p.get("result"))
-            .and_then(|r| r.get("agents"))
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                unavailable("`herdr agent list` reply has no result.agents array".to_string())
-            })?;
+        let payload = result.payload.as_ref().ok_or_else(|| {
+            unavailable("`herdr agent list` reply has no result.agents array".to_string())
+        })?;
+        let agents =
+            parse_herdr_listing(&payload.to_string(), HerdrListing::Agents, NeedsCwd::Always)
+                .map_err(unavailable)?;
         {
             let canonical_wt_root = project_root
                 .and_then(|r| fs::canonicalize(r).ok())
                 .map(|r| r.join(".multiverse").join("worktrees"));
             for agent in &agents {
-                let name = agent
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let pane_id = agent
-                    .get("pane_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let status = agent
-                    .get("agent_status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let cwd = agent
-                    .get("foreground_cwd")
-                    .or_else(|| agent.get("cwd"))
-                    .and_then(Value::as_str);
+                let name = agent.name.as_deref().unwrap_or_default();
+                let pane_id = agent.pane_id.as_str();
+                let status = agent.agent_status.as_deref().unwrap_or("unknown");
+                let cwd = agent.foreground_cwd.as_deref().or(agent.cwd.as_deref());
 
                 if is_nexus_agent(config, project_name, name) {
                     continue;
@@ -1847,6 +1833,7 @@ mod tests {
             "name": name,
             "pane_id": pane_id,
             "agent_status": "idle",
+            "cwd": "/",
         })
     }
 
@@ -2214,6 +2201,126 @@ mod tests {
             wait: None,
         };
         (tmp, req)
+    }
+
+    /// Run the real subprocess adapter in isolated child processes so no
+    /// process-wide Herdr/environment override can race another unit test.
+    #[test]
+    fn strict_listing_callers_reject_malformed_records() {
+        const CHILD: &str = "MV_STRICT_LISTING_CALLER";
+        if let Ok(caller) = std::env::var(CHILD) {
+            let (_tmp, req) = lane_fixture();
+            let expected = std::env::var("MV_STRICT_LISTING_DEFECT").unwrap();
+            let valid = expected.is_empty();
+            let mut herdr = crate::runner::ProcessHerdr;
+            if caller == "rename" {
+                let before = fs::read(&req.config_path).unwrap();
+                let result = execute_rename(&req, &mut herdr);
+                if valid {
+                    assert!(result.is_ok(), "empty listing: {result:?}");
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, RenameError::Refused(_)), "{error}");
+                    assert!(error.to_string().contains(&expected), "{error}");
+                    assert_eq!(fs::read(&req.config_path).unwrap(), before);
+                    assert!(!req.state_dir.join("backups").exists());
+                }
+            } else {
+                let config = load::load_config_str("", &req.config_path).unwrap();
+                let reply = herdr.call(&argv::agent_list(), LISTING_TIMEOUT).unwrap();
+                assert!(reply.ok());
+                let counts = crate::seatstate::cap_counts_from_payload(
+                    &config,
+                    reply.payload.as_ref().unwrap(),
+                    time::OffsetDateTime::now_utc(),
+                );
+                if valid {
+                    assert_eq!(counts, Some(std::collections::HashMap::new()));
+                } else {
+                    assert_eq!(
+                        counts, None,
+                        "malformed listing must leave capacity unknown"
+                    );
+                }
+            }
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fake-herdr");
+        fs::create_dir_all(&root).unwrap();
+        let fake = root.join("herdr");
+        crate::usage::test_scripts::write_script(
+            &fake,
+            r#"#!/bin/sh
+case "$*" in
+  *"agent list"*) printf '%s\n' "$MV_STRICT_LISTING_REPLY" ;;
+  *"workspace list"*) printf '%s\n' '{"result":{"workspaces":[]}}' ;;
+  *"pane list"*) printf '%s\n' '{"result":{"panes":[]}}' ;;
+  *) exit 99 ;;
+esac
+"#,
+            0o700,
+        );
+        let sandbox = tempfile::tempdir_in(&root).unwrap();
+        let mut failures = Vec::new();
+        for caller in ["rename", "capacity"] {
+            for (shape, reply, reason) in [
+                ("missing-array", r#"{"result":{}}"#, "no \"agents\" array"),
+                (
+                    "non-array",
+                    r#"{"result":{"agents":{}}}"#,
+                    "no \"agents\" array",
+                ),
+                (
+                    "non-object",
+                    r#"{"result":{"agents":[7]}}"#,
+                    "agents[0] is not an object",
+                ),
+                (
+                    "missing-pane",
+                    r#"{"result":{"agents":[{"name":"worker","cwd":"/"}]}}"#,
+                    "no string \"pane_id\"",
+                ),
+                (
+                    "numeric-pane",
+                    r#"{"result":{"agents":[{"pane_id":7,"name":"worker","cwd":"/"}]}}"#,
+                    "no string \"pane_id\"",
+                ),
+                (
+                    "missing-cwd",
+                    r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"worker"}]}}"#,
+                    "no string \"cwd\"",
+                ),
+                (
+                    "numeric-cwd",
+                    r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"worker","cwd":7}]}}"#,
+                    "no string \"cwd\"",
+                ),
+                ("empty", r#"{"result":{"agents":[]}}"#, ""),
+            ] {
+                // Capacity reads identity/status, never cwd. A named
+                // agent without cwd is still a valid cap observation.
+                if caller == "capacity" && shape.ends_with("cwd") {
+                    continue;
+                }
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "fleet_start::project_rename::tests::strict_listing_callers_reject_malformed_records", "--nocapture"])
+                    .env(CHILD, caller)
+                    .env("MV_STRICT_LISTING_REPLY", reply)
+                    .env("MV_STRICT_LISTING_DEFECT", reason)
+                    .env("HERDR_BIN_PATH", &fake)
+                    .env("HOME", sandbox.path())
+                    .env("HERDR_PLUGIN_CONFIG_DIR", sandbox.path().join("config"))
+                    .env("HERDR_PLUGIN_STATE_DIR", sandbox.path().join("state"))
+                    .output().unwrap();
+                if !output.status.success() {
+                    failures.push(format!(
+                        "{caller}/{shape}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

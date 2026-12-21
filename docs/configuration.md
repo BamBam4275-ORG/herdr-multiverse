@@ -662,9 +662,11 @@ moves its repository directory while keeping history and open cards intact:
   (unfinished routing-log task, live non-Nexus Herdr worker pane, or live
   heavy-slot ticket); `--wait <dur>` polls until none are running or times out
   (exit 1). Lane discovery fails closed: if `herdr agent list` cannot be
-  reached, exits nonzero, or returns no `result.agents` array, or the
-  heavy-slot state cannot be read, the rename refuses rather than assuming
-  idle. Refuses if `<new>` is invalid, reserved (`multiverse`), or already
+  reached, exits nonzero, returns no `result.agents` array, or includes a
+  non-object record or a record without a string `pane_id` or `cwd`, the
+  rename refuses with a message naming the defect. An unreadable heavy-slot
+  state also refuses the rename. Only an explicit empty agents array
+  establishes an empty live roster. Refuses if `<new>` is invalid, reserved (`multiverse`), or already
   configured, or if `--path` targets an existing path or another filesystem.
   `--path` also refuses (exit 1, including `--dry-run`) while any waiting
   dispatch-queue ticket still names `<old>` (frozen requests keep the old

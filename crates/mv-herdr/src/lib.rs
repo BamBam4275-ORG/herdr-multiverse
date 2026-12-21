@@ -6,5 +6,6 @@
 pub mod argv;
 pub mod envelope;
 pub mod error;
+pub mod listing;
 pub mod run;
 pub mod shapes;
