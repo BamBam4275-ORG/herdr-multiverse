@@ -412,6 +412,15 @@ pub fn sanitize_multiline(s: &str) -> String {
     sanitize_chars(s, true)
 }
 
+/// Sanitize a plain terminal field with the board's escape parser. Embedded
+/// newlines (including Unicode line separators) become visible `\n` escapes;
+/// callers add structural line breaks after formatting their fields.
+pub fn sanitize_field(s: &str) -> String {
+    sanitize_multiline(s)
+        .replace('\n', "\\n")
+        .replace('\t', " ")
+}
+
 /// Clip `s` to at most `max_width` cells, appending `"…"` when it had to
 /// clip. Untrusted input is sanitized first so a zero-width ESC sequence
 /// cannot ride through the clip unchanged. Never returns a string wider

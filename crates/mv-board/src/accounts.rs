@@ -240,8 +240,11 @@ pub fn account_section_header(running: Option<u32>, capacity: Option<u32>, width
 /// token detail to a floor-width squeeze — confirmed against the real
 /// fleet's 6+ configured accounts, which did exactly that at the fixed
 /// 80-column placeholder width (this task's `result.md`).
+///
+/// Nothing fits in zero columns, so a `total_width` of 0 renders no lines;
+/// any wider width keeps every line within it.
 pub fn render_account_cards(accounts: &[AccountSnapshot], total_width: usize) -> Vec<String> {
-    if accounts.is_empty() {
+    if accounts.is_empty() || total_width == 0 {
         return Vec::new();
     }
     let (cols, per_card) = card_row_dims(
@@ -376,6 +379,27 @@ mod tests {
             let lines = render_account_cards(&accounts, width);
             for line in &lines {
                 assert!(cell_width(line) <= width, "width {width}: {line:?}");
+            }
+        }
+    }
+
+    /// Width-zero policy: no lines at 0 (the 1-cell floor used to emit a
+    /// visible border cell there), and every line within the width from 1
+    /// up to 500 columns, hostile wide/combining text included.
+    #[test]
+    fn account_cards_render_nothing_at_zero_and_fit_at_extreme_widths() {
+        let hostile = "\u{9879}\u{76ee}\u{1F600}e\u{0301}\u{1b}]52;c;QUJDRA==\u{07}";
+        let mut wide = account(hostile);
+        wide.model = hostile.into();
+        wide.detail = Some(hostile.into());
+        let accounts = vec![wide, account("codex")];
+        assert_eq!(render_account_cards(&accounts, 0), Vec::<String>::new());
+        for width in [1usize, 2, 500] {
+            let lines = render_account_cards(&accounts, width);
+            assert!(!lines.is_empty(), "width {width}");
+            for line in &lines {
+                assert!(cell_width(line) <= width, "width {width}: {line:?}");
+                assert!(!line.contains('\u{1b}'), "width {width}: {line:?}");
             }
         }
     }
