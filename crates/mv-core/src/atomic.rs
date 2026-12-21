@@ -99,6 +99,34 @@ fn fault(step: Step) -> io::Result<()> {
     tests::run_fault(step)
 }
 
+/// Open a resolved migration target without following a final symlink or
+/// blocking on a FIFO. Only regular files owned by the current Unix user
+/// are accepted. Callers may resolve an operator-selected symlink first.
+pub fn open_owned_regular(path: &Path) -> io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    validate_migration_target(&metadata, rustix::process::getuid().as_raw())?;
+    Ok(file)
+}
+
+fn validate_migration_target(metadata: &fs::Metadata, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() {
+        return Err(io::Error::other("migration target must be a regular file"));
+    }
+    if metadata.uid() != uid {
+        return Err(io::Error::other(
+            "migration target must be owned by the current user",
+        ));
+    }
+    Ok(())
+}
+
 /// Create `dir` and atomically replace named files using held directory
 /// descriptors. Every component of this absolute path must be a real directory,
 /// never a symlink. New directories and the final directory have mode `0700`.
@@ -962,5 +990,22 @@ mod tests {
                 "component {linked}"
             );
         }
+    }
+    #[test]
+    fn migration_target_requires_a_regular_file_and_matching_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "original").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        validate_migration_target(&metadata, metadata.uid()).unwrap();
+        let error =
+            validate_migration_target(&metadata, metadata.uid().wrapping_add(1)).unwrap_err();
+        assert!(error.to_string().contains("owned by the current user"));
+        assert!(open_owned_regular(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("regular file"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
     }
 }

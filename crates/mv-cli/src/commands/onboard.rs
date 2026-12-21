@@ -391,7 +391,7 @@ fn run_with(
     // projects, comments, and hand-set models survive, and it is backed
     // up before the write. Only a TOML parse failure stops here — onboard
     // will not overwrite a file it cannot read back.
-    let existing = read_existing(&config_path)?;
+    let (existing, existing_text) = split_existing(read_existing_text(&config_path)?);
     let kept = existing.as_ref().map(kept_accounts).unwrap_or_default();
     let mut merge_approved = options.yes;
     if let Some(doc) = &existing {
@@ -495,6 +495,7 @@ fn run_with(
         &kinds,
         model_ids.as_ref(),
     )?;
+    let rendered = keep_line_endings(&config_path, existing_text.as_deref(), rendered)?;
     if merge && !dropped.is_empty() {
         writeln!(
             out,
@@ -608,7 +609,7 @@ fn run_with(
         let lock_target = canonical_config_path_for_lock(&config_path)?;
         let lock = add::lock_config(&lock_target)?;
 
-        let latest = read_existing(&config_path)?;
+        let (latest, latest_text) = split_existing(read_existing_text(&config_path)?);
         if !merge && latest.is_some() {
             return Err(Failure::Config(format!(
                 "{} appeared while onboarding; nothing written. Re-run onboard",
@@ -652,6 +653,8 @@ fn run_with(
             &effective_kinds,
             model_ids.as_ref(),
         )?;
+        let final_rendered =
+            keep_line_endings(&config_path, latest_text.as_deref(), final_rendered)?;
         let final_loaded = load::load_config_str(&final_rendered, &config_path)
             .map_err(|error| Failure::Config(error.to_string()))?;
         let final_servable = recommended_chain_lines(&final_loaded).is_some();
@@ -763,18 +766,50 @@ fn run_with(
     Ok(())
 }
 
-/// The existing config's document, or `None` when there is no file yet.
-/// A file that is not TOML is refused rather than replaced.
-fn read_existing(config_path: &Path) -> Result<Option<DocumentMut>, Failure> {
+/// The existing config's document and the text it was parsed from (so the
+/// merged rendering can keep that text's line endings,
+/// [`keep_line_endings`]), or `None` when there is no file yet. A file
+/// that is not UTF-8 or not TOML is refused rather than replaced.
+fn read_existing_text(config_path: &Path) -> Result<Option<(DocumentMut, String)>, Failure> {
     if !config_path.is_file() {
         return Ok(None);
     }
     let text = std::fs::read_to_string(config_path).map_err(|error| {
         Failure::Operation(format!("could not read {}: {error}", config_path.display()))
     })?;
-    text.parse().map(Some).map_err(|error| {
-        Failure::Config(format!(
+    match text.parse() {
+        Ok(doc) => Ok(Some((doc, text))),
+        Err(error) => Err(Failure::Config(format!(
             "{} exists but is not valid TOML, so onboard will not touch it: {error}\nFix or move it, then re-run onboard.",
+            config_path.display()
+        ))),
+    }
+}
+
+fn split_existing(read: Option<(DocumentMut, String)>) -> (Option<DocumentMut>, Option<String>) {
+    match read {
+        Some((doc, text)) => (Some(doc), Some(text)),
+        None => (None, None),
+    }
+}
+
+/// `rendered` with the existing config's line endings kept: a CRLF
+/// config stays CRLF, merged lines included
+/// (`mv_config::migrate::restore_line_endings`). One that mixes CRLF and
+/// LF is refused before anything is written, rather than having every
+/// line ending rewritten. A fresh config (no `existing`) is written as
+/// rendered.
+fn keep_line_endings(
+    config_path: &Path,
+    existing: Option<&str>,
+    rendered: String,
+) -> Result<String, Failure> {
+    let Some(existing) = existing else {
+        return Ok(rendered);
+    };
+    mv_config::migrate::restore_line_endings(existing, rendered).ok_or_else(|| {
+        Failure::Config(format!(
+            "{} mixes CRLF and LF line endings, so onboard will not rewrite it; convert it to one style, then re-run onboard.",
             config_path.display()
         ))
     })
@@ -4032,5 +4067,243 @@ claude = \"concurrent-model\"
             i += 1;
         }
         out
+    }
+
+    // -- card 20261221-b-888ed4: exact bytes, line endings, symlinks ----
+
+    /// An existing config with every hand-kept shape onboard must not
+    /// disturb: a header block, a blank-line run, a quoted account key with
+    /// an inline comment, an array of tables (an unknown key the loader
+    /// only warns about), an inline `models` table, and a trailing comment.
+    const HAND_KEPT: &str = "# my header\n\n\n\
+[accounts.\"already\"] # quoted, inline comment\n\
+kind = \"codex\"\n\
+config_dir_var = \"CODEX_HOME\"\n\
+config_dir = \"/home/op/.codex\"\n\
+pool = \"codex:a\"\n\n\
+[[notes]] # array of tables\ntext = \"one\"\n\n[[notes]]\ntext = \"two\"\n\n\
+[roles.scout]\n\
+write_scope = \"none\"\n\
+models = { codex = \"my-model\" } # inline table\n\
+# trailing comment\n";
+
+    /// The one hand-kept line a merge rewrites: the inline `models` table
+    /// gains the new kinds' placeholders, keeping its hand-set entry, its
+    /// spacing, and its comment.
+    const HAND_KEPT_MODELS_BEFORE: &str = "models = { codex = \"my-model\" } # inline table";
+    const HAND_KEPT_MODELS_AFTER: &str = "models = { codex = \"my-model\" , \
+claude = \"<<PLACEHOLDER: claude model id for the fast/cheap tier>>\", \
+grok = \"<<PLACEHOLDER: grok model id for the fast/cheap tier>>\" } # inline table";
+
+    /// Line-level LCS between `old` and `new`, each line keeping its own
+    /// ending so a lost `\r` counts as a change: `(removed, added)`, the
+    /// latter as indices into `new`'s lines.
+    fn line_changes<'a>(old: &'a str, new: &'a str) -> (Vec<&'a str>, Vec<usize>) {
+        let a: Vec<&str> = old.split_inclusive('\n').collect();
+        let b: Vec<&str> = new.split_inclusive('\n').collect();
+        let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i][j] = if a[i] == b[j] {
+                    lcs[i + 1][j + 1] + 1
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        let (mut removed, mut added) = (Vec::new(), Vec::new());
+        while i < a.len() || j < b.len() {
+            if i < a.len() && j < b.len() && a[i] == b[j] {
+                i += 1;
+                j += 1;
+            } else if j < b.len() && (i == a.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+                added.push(j);
+                j += 1;
+            } else {
+                removed.push(a[i]);
+                i += 1;
+            }
+        }
+        (removed, added)
+    }
+
+    /// A `--yes` merge into [`HAND_KEPT`], in LF and in CRLF form, keeps
+    /// every original line byte for byte (line ending included) except the
+    /// one inline `models` line, and every line it adds sits under a new
+    /// seat's `[accounts.*]` table or a `[roles.*]` table. Revert check:
+    /// drop `keep_line_endings` and the CRLF pass reports every line
+    /// removed.
+    #[test]
+    fn a_merge_keeps_every_hand_kept_byte_but_the_documented_keys() {
+        for eol in ["\n", "\r\n"] {
+            let env = Env::new();
+            let config = env.config_path();
+            let original = HAND_KEPT.replace('\n', eol);
+            fs::write(&config, &original).unwrap();
+
+            run_onboard(&[
+                "onboard",
+                "--non-interactive",
+                "--yes",
+                "--config",
+                config.to_str().unwrap(),
+            ])
+            .unwrap();
+
+            let merged = fs::read_to_string(&config).unwrap();
+            let (removed, added) = line_changes(&original, &merged);
+            assert_eq!(
+                removed,
+                [format!("{HAND_KEPT_MODELS_BEFORE}{eol}")],
+                "{eol:?}: {merged}"
+            );
+            let lines: Vec<&str> = merged.split_inclusive('\n').collect();
+            assert!(
+                lines.iter().all(|line| line.ends_with(eol)),
+                "{eol:?}: every line keeps the file's ending: {merged:?}"
+            );
+            let mut header = "";
+            let mut added_lines = added.iter().peekable();
+            for (index, line) in lines.iter().enumerate() {
+                let text = line.trim_end();
+                if text.starts_with('[') {
+                    header = text;
+                }
+                if added_lines.next_if_eq(&&index).is_none() {
+                    continue;
+                }
+                let documented = [
+                    "[accounts.claude-personal]",
+                    "[accounts.chatgpt-personal]",
+                    "[accounts.grok]",
+                ]
+                .contains(&header)
+                    || header.starts_with("[roles.");
+                assert!(documented, "{eol:?}: line {text:?} added under {header:?}");
+            }
+            assert!(
+                merged.contains(&format!("{HAND_KEPT_MODELS_AFTER}{eol}")),
+                "{merged}"
+            );
+            let backups = backups(env.dir.path());
+            assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+        }
+    }
+
+    /// A config mixing CRLF and LF has no one ending to keep, so the merge
+    /// is refused before anything — backup included — is written.
+    #[test]
+    fn a_config_with_mixed_line_endings_is_refused_untouched() {
+        let env = Env::new();
+        let config = env.config_path();
+        let mixed = HAND_KEPT.replacen('\n', "\r\n", 1);
+        fs::write(&config, &mixed).unwrap();
+
+        let err = run_onboard(&[
+            "onboard",
+            "--non-interactive",
+            "--yes",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(err.code(), NEEDS_CONFIG);
+        assert!(err.to_string().contains("mixes CRLF and LF"), "{err}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), mixed);
+        assert!(backups(env.dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_refused_untouched() {
+        let env = Env::new();
+        let config = env.config_path();
+        let mut bytes = HAND_KEPT.as_bytes().to_vec();
+        bytes.extend(b"# caf\xE9\n");
+        fs::write(&config, &bytes).unwrap();
+
+        let err = run_onboard(&[
+            "onboard",
+            "--non-interactive",
+            "--yes",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(err.code(), 1, "{err}");
+        assert!(err.to_string().contains("could not read"), "{err}");
+        assert_eq!(fs::read(&config).unwrap(), bytes);
+        assert!(backups(env.dir.path()).is_empty());
+    }
+
+    /// A symlinked config stays a symlink through a merge: the link's
+    /// target receives the merged bytes. Revert check: hand
+    /// `write_atomic` the link path instead of its canonical target and
+    /// the link becomes a regular file.
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_config_stays_a_symlink_through_a_merge() {
+        let env = Env::new();
+        let real_dir = env.dir.path().join("dotfiles");
+        fs::create_dir(&real_dir).unwrap();
+        let target = real_dir.join("config.toml");
+        fs::write(&target, HAND_KEPT).unwrap();
+        let link = env.config_path();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        run_onboard(&[
+            "onboard",
+            "--non-interactive",
+            "--yes",
+            "--config",
+            link.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        let merged = fs::read_to_string(&target).unwrap();
+        assert!(merged.contains("[accounts.claude-personal]"), "{merged}");
+        assert!(merged.starts_with("# my header\n\n\n[accounts.\"already\"]"));
+    }
+
+    /// No config yet, in a directory that does not exist yet: onboard
+    /// creates the directory (mode `0700`) and writes the example-derived
+    /// config, header comment first.
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_config_is_created_from_the_example_in_a_new_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = Env::new();
+        let config = env
+            .dir
+            .path()
+            .join("fresh")
+            .join("nested")
+            .join("config.toml");
+
+        run_onboard(&[
+            "onboard",
+            "--non-interactive",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(
+            text.starts_with("# Herdr Multiverse — example configuration"),
+            "{text}"
+        );
+        assert!(!text.contains('\r'));
+        let mode = fs::metadata(config.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(backups(config.parent().unwrap()).is_empty());
     }
 }

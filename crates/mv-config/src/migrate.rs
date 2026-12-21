@@ -224,18 +224,13 @@ fn rename_roles_allowed_values_in(
 /// writes a `<path>.pre-rename` sibling holding the original bytes
 /// before replacing `path` with the migrated text.
 ///
-/// The live-file replacement goes through [`mv_core::atomic::write_atomic`]
-/// (same-directory temp file, fsync, rename): a kill or ENOSPC mid-write
-/// leaves `path` exactly as it was, never truncated (finding 5). The
-/// `.pre-rename` backup write goes through
-/// [`mv_core::atomic::create_owner_read_write_only`] — mode `0600` set at
-/// creation rather than chmod'd after, matching the live file's own
-/// permissions regardless of umask — not
-/// [`mv_core::atomic::write_atomic`]'s crash-atomic rename dance: it
-/// happens first, before the live file is touched at
-/// all, and `original` is already held in memory, so a partial *backup*
-/// write is recoverable (re-run the migrator) rather than load-bearing
-/// the way the live write is.
+/// The write itself is [`write_rewrites`]: the backup goes through
+/// [`mv_core::atomic::create_owner_read_write_only`] (mode `0600` set at
+/// creation, refusing anything already at that path) and the live-file
+/// replacement through [`mv_core::atomic::write_atomic_with_mode`]
+/// (same-directory temp file, fsync, rename). A reported error can occur
+/// after publication; rollback is attempted and uncertain backups retained. A symlinked `path`
+/// stays a symlink: the migrated bytes replace its resolved target.
 ///
 /// If anything already exists at the `.pre-rename` path — file, symlink,
 /// or broken symlink, checked with [`Path::symlink_metadata`] so a
@@ -245,30 +240,302 @@ fn rename_roles_allowed_values_in(
 /// original with a since-remigrated one, and writing through a symlink
 /// at that path would land wherever the link pointed instead.
 pub fn migrate_file(path: &Path) -> Result<MigrationReport, ConfigError> {
-    let original = fs::read_to_string(path)
-        .map_err(|e| ConfigError::at(path, format!("could not read: {e}")))?;
+    let (report, rewrite) = plan_pre_rename(path)?;
+    if let Some(rewrite) = rewrite {
+        write_rewrites(&[rewrite])?;
+    }
+    Ok(report)
+}
+
+/// Reads, parses and migrates `path`, returning its report and — when
+/// the report is non-empty — the [`Rewrite`] that would apply it with a
+/// `.pre-rename` backup. Writes nothing.
+fn plan_pre_rename(path: &Path) -> Result<(MigrationReport, Option<Rewrite>), ConfigError> {
+    let (original, source) = read_source(path)?;
+    plan_pre_rename_source(path, original, source)
+}
+
+fn plan_pre_rename_source(
+    path: &Path,
+    original: String,
+    source: Source,
+) -> Result<(MigrationReport, Option<Rewrite>), ConfigError> {
     let mut doc: DocumentMut = original
         .parse()
         .map_err(|e| ConfigError::at(path, format!("malformed TOML: {e}")))?;
 
     let report = migrate_role_keys(&mut doc);
     if report.is_empty() {
-        return Ok(report);
+        return Ok((report, None));
+    }
+    let rewrite = Rewrite {
+        path: path.to_path_buf(),
+        source,
+        backup_path: backup_path_for(path),
+        migrated: render_migrated(path, &original, &doc)?,
+        original,
+        noun: "config",
+    };
+    Ok((report, Some(rewrite)))
+}
+
+/// `doc` rendered for writing back over `original`, read from `path`,
+/// with `original`'s line endings kept ([`restore_line_endings`]). A file
+/// that mixes `\r\n` and bare `\n` is refused, since no single ending
+/// reproduces it.
+pub fn render_migrated(
+    path: &Path,
+    original: &str,
+    doc: &DocumentMut,
+) -> Result<String, ConfigError> {
+    restore_line_endings(original, doc.to_string()).ok_or_else(|| {
+        ConfigError::at(
+            path,
+            "mixes CRLF and LF line endings — migrate refuses to rewrite every line ending; convert the file to one style and re-run",
+        )
+    })
+}
+
+// Keep the existing entry point for onboard and project rename.
+pub use crate::edit::restore_line_endings;
+
+/// The resolved target, Unix identity, and permissions captured with the
+/// bytes at planning time. A replacement inode is refused even if its bytes
+/// match. Advisory sidecar locks only coordinate cooperating writers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    target: PathBuf,
+    identity: (u64, u64),
+    mode: u32,
+}
+
+/// Read an operator-selected config or roster and capture its identity.
+/// Symlinks may resolve outside the named directory; targets must be regular
+/// files owned by the current user. No writes or locks are performed here.
+pub fn read_source(path: &Path) -> Result<(String, Source), ConfigError> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let read = || -> std::io::Result<_> {
+        let target = fs::canonicalize(path)?;
+        let mut file = mv_core::atomic::open_owned_regular(&target)?;
+        let metadata = file.metadata()?;
+        let mut bytes = String::new();
+        file.read_to_string(&mut bytes)?;
+        Ok((
+            bytes,
+            Source {
+                target,
+                identity: (metadata.dev(), metadata.ino()),
+                mode: metadata.permissions().mode() & 0o7777,
+            },
+        ))
+    };
+    read().map_err(|e| ConfigError::at(path, format!("could not read migration target: {e}")))
+}
+
+/// One file a migration run will replace, decided in full — migrated
+/// bytes and backup path — before any file is written. See
+/// [`write_rewrites`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewrite {
+    /// The file as the operator named it. Messages print this path; a
+    /// symlink here is kept, and its resolved target is what gets
+    /// replaced.
+    pub path: PathBuf,
+    /// Identity and mode captured by [`read_source`] with `original`.
+    pub source: Source,
+    /// Where the original bytes are copied before the live write. Must
+    /// not exist yet.
+    pub backup_path: PathBuf,
+    /// The bytes read from `path`, kept for the backup and for rollback.
+    pub original: String,
+    /// The migrated bytes that replace `path`'s target.
+    pub migrated: String,
+    /// What `path` is, for the write-failure message: `"config"` or
+    /// `"roster"`.
+    pub noun: &'static str,
+}
+
+const BACKUP_EXISTS: &str =
+    "already exists — migrate refuses to overwrite an existing backup; move it aside and re-run";
+
+/// Preflight every file and backup before publishing any rewrite. Each
+/// resolved target's `<target>.lock` sidecar is held through validation,
+/// publication and rollback. Live identity, mode and bytes must still match
+/// the plan immediately before each write.
+///
+/// Reported write errors trigger an attempt to restore every published file,
+/// including the current one after a post-rename directory-fsync error.
+/// Uncertain states or failed restores retain their backups and are reported.
+/// Interruption between files can leave a partial migration: there is no
+/// transaction journal. Recover using the per-file backups. Advisory locks
+/// do not exclude arbitrary external writers or close every filesystem race.
+pub fn write_rewrites(rewrites: &[Rewrite]) -> Result<(), ConfigError> {
+    write_rewrites_with(rewrites, |_| {}, mv_core::atomic::write_atomic_with_mode)
+}
+
+fn write_rewrites_with(
+    rewrites: &[Rewrite],
+    mut before_commit: impl FnMut(usize),
+    mut write: impl FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    // Deterministic ordering prevents two overlapping transactions from
+    // waiting on one another's locks. Reentrant locks also support callers
+    // that already hold a target's sidecar.
+    let mut targets: Vec<_> = rewrites.iter().map(|r| r.source.target.clone()).collect();
+    targets.sort();
+    if targets.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ConfigError::new("duplicate canonical migration target"));
+    }
+    let mut locks = Vec::new();
+    for target in targets {
+        let mut sidecar = target.into_os_string();
+        sidecar.push(".lock");
+        locks.push(
+            mv_core::lock::acquire_default(Path::new(&sidecar), "config migrate")
+                .map_err(|e| ConfigError::new(e.to_string()))?,
+        );
+    }
+    for (i, rewrite) in rewrites.iter().enumerate() {
+        verify_original(rewrite)?;
+        let backup = &rewrite.backup_path;
+        match backup.symlink_metadata() {
+            Ok(_) => return Err(ConfigError::at(backup, BACKUP_EXISTS)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ConfigError::at(
+                    backup,
+                    format!("could not inspect backup: {e}"),
+                ))
+            }
+        }
+        if rewrites[..i].iter().any(|r| r.backup_path == *backup) {
+            return Err(ConfigError::at(backup, BACKUP_EXISTS));
+        }
     }
 
-    let backup_path = backup_path_for(path);
-    if backup_path.symlink_metadata().is_ok() {
+    for (i, rewrite) in rewrites.iter().enumerate() {
+        before_commit(i);
+        let result = verify_original(rewrite).and_then(|()| create_backup(rewrite));
+        if let Err(error) = result {
+            let failures = roll_back(&rewrites[..i], &mut write);
+            return Err(with_rollback_note(error, i, &failures));
+        }
+        if let Err(e) = write(
+            &rewrite.source.target,
+            rewrite.migrated.as_bytes(),
+            rewrite.source.mode,
+        ) {
+            let mut applied = i;
+            let mut uncertainty = Vec::new();
+            // Err does not say whether rename happened. Inspect before
+            // deciding to restore or remove the current file's backup.
+            match read_source(&rewrite.path) {
+                Ok((bytes, source))
+                    if source.target == rewrite.source.target && bytes == rewrite.migrated =>
+                {
+                    applied += 1;
+                }
+                Ok((bytes, source)) if source == rewrite.source && bytes == rewrite.original => {
+                    let _ = fs::remove_file(&rewrite.backup_path);
+                }
+                _ => uncertainty.push(format!(
+                    "{} has uncertain publication state; original retained in {}",
+                    rewrite.path.display(),
+                    rewrite.backup_path.display()
+                )),
+            }
+            let error = ConfigError::at(
+                &rewrite.path,
+                format!("could not write migrated {}: {e}", rewrite.noun),
+            );
+            let mut failures = roll_back(&rewrites[..applied], &mut write);
+            failures.extend(uncertainty);
+            return Err(with_rollback_note(error, applied, &failures));
+        }
+    }
+    Ok(())
+}
+
+fn verify_original(rewrite: &Rewrite) -> Result<(), ConfigError> {
+    let (bytes, source) = read_source(&rewrite.path)?;
+    if source != rewrite.source || bytes != rewrite.original {
         return Err(ConfigError::at(
-            &backup_path,
-            "already exists — migrate refuses to overwrite an existing backup; move it aside and re-run",
+            &rewrite.path,
+            "changed since migration planning; refusing to overwrite the live file",
         ));
     }
-    mv_core::atomic::create_owner_read_write_only(&backup_path, original.as_bytes())
-        .map_err(|e| ConfigError::at(&backup_path, format!("could not write backup: {e}")))?;
-    mv_core::atomic::write_atomic(path, doc.to_string().as_bytes())
-        .map_err(|e| ConfigError::at(path, format!("could not write migrated config: {e}")))?;
+    Ok(())
+}
 
-    Ok(report)
+fn create_backup(rewrite: &Rewrite) -> Result<(), ConfigError> {
+    let backup = &rewrite.backup_path;
+    if let Err(e) =
+        mv_core::atomic::create_owner_read_write_only(backup, rewrite.original.as_bytes())
+    {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(ConfigError::at(backup, BACKUP_EXISTS));
+        }
+        return Err(ConfigError::at(
+            backup,
+            format!("could not write backup: {e}; any partial backup was retained"),
+        ));
+    }
+    Ok(())
+}
+
+/// Restore newest first, preserving modes and keeping originals whenever
+/// restoration fails or an external writer has changed the live bytes.
+fn roll_back(
+    applied: &[Rewrite],
+    write: &mut impl FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for rewrite in applied.iter().rev() {
+        let restore = || -> std::io::Result<()> {
+            let (bytes, source) =
+                read_source(&rewrite.path).map_err(|e| std::io::Error::other(e.to_string()))?;
+            if source.target != rewrite.source.target || bytes != rewrite.migrated {
+                return Err(std::io::Error::other("live file changed after publication"));
+            }
+            Ok(())
+        };
+        match restore().and_then(|()| {
+            write(
+                &rewrite.source.target,
+                rewrite.original.as_bytes(),
+                rewrite.source.mode,
+            )
+        }) {
+            Ok(()) => {
+                let _ = fs::remove_file(&rewrite.backup_path);
+            }
+            Err(e) => failures.push(format!(
+                "{} could not be restored ({e}); its original is in {}",
+                rewrite.path.display(),
+                rewrite.backup_path.display()
+            )),
+        }
+    }
+    failures
+}
+
+fn with_rollback_note(error: ConfigError, applied: usize, failures: &[String]) -> ConfigError {
+    if applied == 0 && failures.is_empty() {
+        return error;
+    }
+    if failures.is_empty() {
+        return ConfigError::new(format!(
+            "{}; restored the {applied} file(s) this run had already migrated",
+            error.message()
+        ));
+    }
+    ConfigError::new(format!(
+        "{}; rollback incomplete: {}",
+        error.message(),
+        failures.join("; ")
+    ))
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
@@ -293,7 +560,10 @@ fn backup_path_for(path: &Path) -> PathBuf {
 /// unrelated validation problem in some *other* project should not
 /// block migrating every project whose own `path` is fine. A
 /// placeholder or non-absolute `path` is skipped, the same way
-/// `load_config` would never resolve one into a real directory.
+/// `load_config` would never resolve one into a real directory. Two
+/// projects naming the same roster path yield it once, under
+/// the first spelling. Distinct paths resolving to one target are refused
+/// by the write transaction.
 pub fn discover_project_roster_paths(config_content: &str) -> Vec<PathBuf> {
     let Ok(root) = config_content.parse::<toml::value::Table>() else {
         return Vec::new();
@@ -303,6 +573,7 @@ pub fn discover_project_roster_paths(config_content: &str) -> Vec<PathBuf> {
     };
 
     let mut out = Vec::new();
+    let mut seen = Vec::new();
     for project in projects.values() {
         let Some(table) = project.as_table() else {
             continue;
@@ -314,7 +585,11 @@ pub fn discover_project_roster_paths(config_content: &str) -> Vec<PathBuf> {
             continue;
         }
         let roster_path = Path::new(path).join(".multiverse").join("roster.toml");
-        if roster_path.is_file() {
+        if roster_path.symlink_metadata().is_err() {
+            continue;
+        }
+        if !seen.contains(&roster_path) {
+            seen.push(roster_path.clone());
             out.push(roster_path);
         }
     }
@@ -328,17 +603,25 @@ pub fn discover_project_roster_paths(config_content: &str) -> Vec<PathBuf> {
 pub fn migrate_file_and_project_rosters(
     path: &Path,
 ) -> Result<(MigrationReport, Vec<(PathBuf, MigrationReport)>), ConfigError> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| ConfigError::at(path, format!("could not read: {e}")))?;
+    let (content, source) = read_source(path)?;
     let roster_paths = discover_project_roster_paths(&content);
 
-    let config_report = migrate_file(path)?;
-
+    // Plan every file before writing any (card `20261221-b-888ed4`): an
+    // unreadable or malformed roster, or one whose backup path is taken,
+    // must refuse before the global config changes.
+    let mut rewrites = Vec::new();
+    let (config_report, config_rewrite) = plan_pre_rename_source(path, content, source)?;
+    rewrites.extend(config_rewrite);
     let mut roster_reports = Vec::with_capacity(roster_paths.len());
     for roster_path in roster_paths {
-        let report = migrate_file(&roster_path)?;
+        let (report, rewrite) = plan_pre_rename(&roster_path)?;
+        rewrites.extend(rewrite.map(|r| Rewrite {
+            noun: "roster",
+            ..r
+        }));
         roster_reports.push((roster_path, report));
     }
+    write_rewrites(&rewrites)?;
 
     Ok((config_report, roster_reports))
 }
@@ -663,7 +946,11 @@ reviewer = ["claude-work"]
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
-            .filter(|name| name != "config.toml" && name != "config.toml.pre-rename")
+            .filter(|name| {
+                name != "config.toml"
+                    && name != "config.toml.pre-rename"
+                    && name != "config.toml.lock"
+            })
             .collect();
         assert!(leftovers.is_empty(), "leftover temp file(s): {leftovers:?}");
 
@@ -737,5 +1024,702 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
         let migrated_roster =
             fs::read_to_string(project_root.join(".multiverse").join("roster.toml")).unwrap();
         assert!(migrated_roster.contains("builder = [\"claude-work\"]"));
+    }
+
+    // -- card 20261221-b-888ed4: exact bytes, edge cases, all-or-nothing --
+
+    /// Every TOML shape an operator's hand-kept config can carry, around
+    /// every surface the migrator rewrites: a header block, inline and
+    /// trailing comments, blank-line runs, a quoted retired key, quoted
+    /// unrelated keys, inline tables (one holding a retired *word* that
+    /// is not a role key and must stay), and an array of tables.
+    const COMBINED_FIXTURE: &str = r#"# Fleet config — hand-kept header
+# second header line, then two blank lines
+
+
+max_concurrent = 3 # inline comment on a top-level key
+"quoted top" = { note = "fixer stays inside an inline table", n = 1 }
+
+[accounts."claude work"] # quoted account key
+kind = "claude"
+config_dir = "/home/op/.config/claude-work"
+roles_allowed = [ "explorer",   "builder" ] # odd spacing kept
+
+[[hooks]] # array of tables
+name = "first"
+argv = ["true", "fixer"]
+
+[[hooks]]
+name = "second"
+
+# retired key, spelled quoted
+[roles."fixer"] # trailing comment on the header
+write_scope = "declared"
+models = { default = "fixer-model" } # inline table inside a role
+
+[roles.council]
+write_scope = "none"
+
+[projects."my project"]
+path = "/home/op/code/my-project"
+
+[projects."my project".chains]
+oracle = ["claude work"]   # trailing comment on an entry
+"council" = ["claude work"]
+# final trailing comment
+"#;
+
+    /// [`COMBINED_FIXTURE`] after migration, written out by hand: the
+    /// only bytes that differ are the three retired role names.
+    const COMBINED_MIGRATED: &str = r#"# Fleet config — hand-kept header
+# second header line, then two blank lines
+
+
+max_concurrent = 3 # inline comment on a top-level key
+"quoted top" = { note = "fixer stays inside an inline table", n = 1 }
+
+[accounts."claude work"] # quoted account key
+kind = "claude"
+config_dir = "/home/op/.config/claude-work"
+roles_allowed = [ "scout",   "builder" ] # odd spacing kept
+
+[[hooks]] # array of tables
+name = "first"
+argv = ["true", "fixer"]
+
+[[hooks]]
+name = "second"
+
+# retired key, spelled quoted
+[roles.builder] # trailing comment on the header
+write_scope = "declared"
+models = { default = "fixer-model" } # inline table inside a role
+
+[roles.council]
+write_scope = "none"
+
+[projects."my project"]
+path = "/home/op/code/my-project"
+
+[projects."my project".chains]
+seer = ["claude work"]   # trailing comment on an entry
+"council" = ["claude work"]
+# final trailing comment
+"#;
+
+    #[test]
+    fn migrate_file_changes_only_the_retired_role_bytes_of_a_combined_fixture() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, COMBINED_FIXTURE).unwrap();
+
+        let report = migrate_file(&path).unwrap();
+
+        let renames: Vec<_> = report
+            .renames
+            .iter()
+            .map(|r| (r.location.as_str(), r.old_key.as_str(), r.new_key.as_str()))
+            .collect();
+        assert_eq!(
+            renames,
+            vec![
+                ("roles", "fixer", "builder"),
+                ("projects.my project.chains", "oracle", "seer"),
+                ("accounts.claude work.roles_allowed", "explorer", "scout"),
+            ]
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), COMBINED_MIGRATED);
+        assert_eq!(
+            fs::read(dir.path().join("config.toml.pre-rename")).unwrap(),
+            COMBINED_FIXTURE.as_bytes()
+        );
+    }
+
+    /// CRLF line endings are preserved byte for byte: the only bytes that
+    /// change are the retired role names, and no `\r\n` is lost or added.
+    #[test]
+    fn migrate_file_preserves_every_crlf_byte() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let crlf = COMBINED_FIXTURE.replace('\n', "\r\n");
+        fs::write(&path, &crlf).unwrap();
+
+        migrate_file(&path).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            COMBINED_MIGRATED.replace('\n', "\r\n")
+        );
+    }
+
+    /// A file mixing CRLF and LF has no one ending that reproduces it,
+    /// so it is refused rather than silently normalised.
+    #[test]
+    fn migrate_file_refuses_mixed_line_endings_without_touching_the_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mixed = "# header\r\n[roles.fixer]\nwrite_scope = \"declared\"\r\n";
+        fs::write(&path, mixed).unwrap();
+
+        let err = migrate_file(&path).unwrap_err();
+
+        assert!(err.to_string().contains("mixes CRLF and LF"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), mixed);
+        assert!(!dir.path().join("config.toml.pre-rename").exists());
+    }
+
+    #[test]
+    fn restore_line_endings_keeps_lf_restores_crlf_and_refuses_mixed() {
+        assert_eq!(
+            restore_line_endings("a = 1\n", "a = 1\nb = 2\n".into()).as_deref(),
+            Some("a = 1\nb = 2\n")
+        );
+        // New lines toml_edit added take the file's CRLF too.
+        assert_eq!(
+            restore_line_endings("a = 1\r\n", "a = 1\nb = 2\n".into()).as_deref(),
+            Some("a = 1\r\nb = 2\r\n")
+        );
+        assert_eq!(
+            restore_line_endings("a = 1\r\n", "a = 1\r\nb = 2\n".into()).as_deref(),
+            Some("a = 1\r\nb = 2\r\n"),
+            "an already-CRLF line is not doubled"
+        );
+        assert_eq!(
+            restore_line_endings("a = 1\r\nb = 2\n", String::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn migrate_file_refuses_non_utf8_without_touching_the_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut bytes = b"[roles.fixer]\nwrite_scope = \"declared\"\n# caf".to_vec();
+        bytes.extend([0xE9, b'\n']);
+        fs::write(&path, &bytes).unwrap();
+
+        let err = migrate_file(&path).unwrap_err();
+
+        assert!(err.to_string().contains("could not read"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!dir.path().join("config.toml.pre-rename").exists());
+    }
+
+    #[test]
+    fn migrate_file_refuses_malformed_toml_without_touching_the_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let bytes = "[roles.fixer]\nwrite_scope = \"declared\n";
+        fs::write(&path, bytes).unwrap();
+
+        let err = migrate_file(&path).unwrap_err();
+
+        assert!(err.to_string().contains("malformed TOML"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        assert!(!dir.path().join("config.toml.pre-rename").exists());
+    }
+
+    /// A symlinked live config stays a symlink: the migrated bytes land
+    /// in its target, and the backup sits next to the link the operator
+    /// named. Revert check: write to `path` instead of its resolved
+    /// target and the link is replaced by a regular file.
+    #[test]
+    #[cfg(unix)]
+    fn migrate_file_keeps_a_symlinked_config_a_symlink() {
+        let dir = tempdir().unwrap();
+        let real_dir = dir.path().join("dotfiles");
+        fs::create_dir(&real_dir).unwrap();
+        let target = real_dir.join("config.toml");
+        let original = "[roles.fixer]\nwrite_scope = \"declared\"\n";
+        fs::write(&target, original).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        migrate_file(&link).unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "[roles.builder]\nwrite_scope = \"declared\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.toml.pre-rename")).unwrap(),
+            original
+        );
+        assert!(!real_dir.join("config.toml.pre-rename").exists());
+    }
+
+    /// A config naming two stale project rosters, `alpha` then `beta`.
+    /// Returns `(config, alpha roster, beta roster)` paths.
+    fn config_with_two_stale_rosters(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let mut rosters = Vec::new();
+        for name in ["alpha", "beta"] {
+            let root = dir.join(name);
+            fs::create_dir_all(root.join(".multiverse")).unwrap();
+            let roster = root.join(".multiverse").join("roster.toml");
+            fs::write(&roster, "[chains]\nfixer = [\"claude-work\"]\n").unwrap();
+            rosters.push(roster);
+        }
+        let config = dir.join("config.toml");
+        fs::write(
+            &config,
+            format!(
+                "[roles.fixer]\nwrite_scope = \"declared\"\n\n\
+                 [projects.alpha]\npath = \"{}\"\n\n[projects.beta]\npath = \"{}\"\n",
+                dir.join("alpha").display(),
+                dir.join("beta").display(),
+            ),
+        )
+        .unwrap();
+        let beta = rosters.pop().unwrap();
+        let alpha = rosters.pop().unwrap();
+        (config, alpha, beta)
+    }
+
+    /// Each file's bytes and, on Unix, its inode: an atomic replace
+    /// changes the inode even when a rollback restores the bytes, so an
+    /// equal snapshot proves the file was never written at all.
+    fn snapshot(paths: &[&Path]) -> Vec<(Vec<u8>, u64)> {
+        paths
+            .iter()
+            .map(|p| (fs::read(p).unwrap(), inode(p)))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn inode(path: &Path) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap())
+    }
+
+    #[cfg(not(unix))]
+    fn inode(_path: &Path) -> u64 {
+        0
+    }
+
+    /// Card `20261221-b-888ed4`: the second roster's `.pre-rename` is
+    /// taken. The refusal must come before the global config or the
+    /// first roster is written — not written and then rolled back.
+    /// Revert check: drop `write_rewrites`'s up-front backup check and the
+    /// inodes change (and, without the rollback too, the bytes).
+    #[test]
+    fn a_later_roster_backup_collision_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let (config, alpha, beta) = config_with_two_stale_rosters(dir.path());
+        let taken = beta.with_file_name("roster.toml.pre-rename");
+        fs::write(&taken, "an earlier generation").unwrap();
+        let before = snapshot(&[&config, &alpha, &beta]);
+
+        let err = migrate_file_and_project_rosters(&config).unwrap_err();
+
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(!err.to_string().contains("restored"), "{err}");
+        assert_eq!(snapshot(&[&config, &alpha, &beta]), before);
+        assert!(!dir.path().join("config.toml.pre-rename").exists());
+        assert!(!alpha.with_file_name("roster.toml.pre-rename").exists());
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "an earlier generation");
+    }
+
+    #[test]
+    fn a_later_malformed_roster_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let (config, alpha, beta) = config_with_two_stale_rosters(dir.path());
+        fs::write(&beta, "[chains\nfixer = [\"claude-work\"]\n").unwrap();
+        let before = snapshot(&[&config, &alpha, &beta]);
+
+        let err = migrate_file_and_project_rosters(&config).unwrap_err();
+
+        assert!(err.to_string().contains("malformed TOML"), "{err}");
+        assert_eq!(snapshot(&[&config, &alpha, &beta]), before);
+        assert!(!dir.path().join("config.toml.pre-rename").exists());
+        assert!(!alpha.with_file_name("roster.toml.pre-rename").exists());
+    }
+
+    /// A pre-publication error on a later file restores the prefix and
+    /// removes the current backup only after verifying the original state.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_later_write_restores_every_earlier_file() {
+        let dir = tempdir().unwrap();
+        let mut rewrites = [
+            rewrite_fixture(dir.path(), "config.toml"),
+            rewrite_fixture(dir.path(), "roster.toml"),
+        ];
+        for rewrite in &mut rewrites {
+            set_mode(rewrite);
+        }
+        let mut calls = 0;
+        let error = write_rewrites_with(
+            &rewrites,
+            |_| {},
+            |path, bytes, mode| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(std::io::Error::other("injected before publication"));
+                }
+                mv_core::atomic::write_atomic_with_mode(path, bytes, mode)
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("could not write migrated roster"),
+            "{message}"
+        );
+        assert!(message.contains("restored the 1 file(s)"), "{message}");
+        for rewrite in rewrites {
+            assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.original);
+            assert_mode(&rewrite.path, 0o640);
+            assert!(!rewrite.backup_path.exists());
+        }
+    }
+
+    #[test]
+    fn two_rewrites_sharing_a_backup_path_refuse_before_writing() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.toml");
+        let b = dir.path().join("b.toml");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let shared = dir.path().join("shared.bak");
+        let rewrite = |path: &Path, original: &str| Rewrite {
+            path: path.to_path_buf(),
+            source: read_source(path).unwrap().1,
+            backup_path: shared.clone(),
+            original: original.into(),
+            migrated: "migrated".into(),
+            noun: "config",
+        };
+
+        let err = write_rewrites(&[rewrite(&a, "a"), rewrite(&b, "b")]).unwrap_err();
+
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        assert!(!shared.exists());
+    }
+
+    #[test]
+    fn two_projects_sharing_a_root_discover_its_roster_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("shared");
+        fs::create_dir_all(root.join(".multiverse")).unwrap();
+        fs::write(root.join(".multiverse/roster.toml"), "[chains]\n").unwrap();
+        let config = format!(
+            "[projects.one]\npath = \"{0}\"\n\n[projects.two]\npath = \"{0}\"\n",
+            root.display()
+        );
+
+        let found = discover_project_roster_paths(&config);
+
+        assert_eq!(found, vec![root.join(".multiverse/roster.toml")]);
+    }
+    fn rewrite_fixture(dir: &Path, name: &str) -> Rewrite {
+        let path = dir.join(name);
+        fs::write(&path, "[chains]\nfixer = []\n").unwrap();
+        let (original, source) = read_source(&path).unwrap();
+        Rewrite {
+            backup_path: backup_path_for(&path),
+            path,
+            source,
+            original,
+            migrated: "[chains]\nbuilder = []\n".into(),
+            noun: "roster",
+        }
+    }
+
+    fn set_mode(rewrite: &mut Rewrite) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rewrite.path, fs::Permissions::from_mode(0o640)).unwrap();
+        rewrite.source = read_source(&rewrite.path).unwrap().1;
+    }
+
+    fn assert_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+
+    #[test]
+    fn success_keeps_original_modes_and_private_backups() {
+        let dir = tempdir().unwrap();
+        let mut rewrites = [
+            rewrite_fixture(dir.path(), "config.toml"),
+            rewrite_fixture(dir.path(), "roster.toml"),
+        ];
+        for rewrite in &mut rewrites {
+            set_mode(rewrite);
+        }
+        write_rewrites(&rewrites).unwrap();
+        for rewrite in rewrites {
+            assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.migrated);
+            assert_eq!(
+                fs::read_to_string(&rewrite.backup_path).unwrap(),
+                rewrite.original
+            );
+            assert_mode(&rewrite.path, 0o640);
+            assert_mode(&rewrite.backup_path, 0o600);
+        }
+    }
+
+    // Atomic's own FsyncDir test pins the underlying ordering. This writer
+    // seam returns the same error after a whole publish, once on the first
+    // file and once on a later file, without global environment hooks.
+    #[test]
+    fn directory_fsync_errors_on_first_and_later_writes_restore_current_file() {
+        for fail_on in [0, 1] {
+            let dir = tempdir().unwrap();
+            let mut rewrites = [
+                rewrite_fixture(dir.path(), "config.toml"),
+                rewrite_fixture(dir.path(), "roster.toml"),
+            ];
+            for rewrite in &mut rewrites {
+                set_mode(rewrite);
+            }
+            let mut calls = 0;
+            let error = write_rewrites_with(
+                &rewrites,
+                |_| {},
+                |path, bytes, mode| {
+                    mv_core::atomic::write_atomic_with_mode(path, bytes, mode)?;
+                    let call = calls;
+                    calls += 1;
+                    if call == fail_on {
+                        Err(std::io::Error::other(
+                            "injected directory fsync failure after publication",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("injected directory fsync failure"),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("restored the {} file(s)", fail_on + 1)),
+                "{message}"
+            );
+            for rewrite in rewrites {
+                assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.original);
+                assert_mode(&rewrite.path, 0o640);
+                assert!(!rewrite.backup_path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_rollback_keeps_backup_and_reports_recovery_path() {
+        let dir = tempdir().unwrap();
+        let mut rewrite = rewrite_fixture(dir.path(), "config.toml");
+        set_mode(&mut rewrite);
+        let error = write_rewrites_with(
+            std::slice::from_ref(&rewrite),
+            |_| {},
+            |path, bytes, mode| {
+                if bytes == rewrite.original.as_bytes() {
+                    return Err(std::io::Error::other("injected rollback failure"));
+                }
+                mv_core::atomic::write_atomic_with_mode(path, bytes, mode)?;
+                Err(std::io::Error::other("injected directory fsync failure"))
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("rollback incomplete"), "{message}");
+        assert!(message.contains("injected rollback failure"), "{message}");
+        assert!(
+            message.contains(&rewrite.backup_path.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.migrated);
+        assert_eq!(
+            fs::read_to_string(&rewrite.backup_path).unwrap(),
+            rewrite.original
+        );
+        assert_mode(&rewrite.path, 0o640);
+        assert_mode(&rewrite.backup_path, 0o600);
+    }
+
+    #[test]
+    fn uncertain_publication_keeps_external_bytes_and_backup_even_on_first_write() {
+        let dir = tempdir().unwrap();
+        let mut rewrite = rewrite_fixture(dir.path(), "config.toml");
+        set_mode(&mut rewrite);
+        let error = write_rewrites_with(
+            std::slice::from_ref(&rewrite),
+            |_| {},
+            |path, _, _| {
+                fs::write(path, "external edit")?;
+                Err(std::io::Error::other("injected write failure"))
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("uncertain publication state"), "{message}");
+        assert!(
+            message.contains(&rewrite.backup_path.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), "external edit");
+        assert_eq!(
+            fs::read_to_string(&rewrite.backup_path).unwrap(),
+            rewrite.original
+        );
+        assert_mode(&rewrite.path, 0o640);
+        assert_mode(&rewrite.backup_path, 0o600);
+    }
+
+    #[test]
+    fn later_roster_edit_between_planning_and_commit_survives_and_rolls_back_prefix() {
+        let dir = tempdir().unwrap();
+        let mut rewrites = [
+            rewrite_fixture(dir.path(), "config.toml"),
+            rewrite_fixture(dir.path(), "roster.toml"),
+        ];
+        for rewrite in &mut rewrites {
+            set_mode(rewrite);
+        }
+        let error = write_rewrites_with(
+            &rewrites,
+            |i| {
+                if i == 1 {
+                    fs::write(&rewrites[1].path, "# external edit\n[chains]\nfixer = []\n")
+                        .unwrap();
+                }
+            },
+            mv_core::atomic::write_atomic_with_mode,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("changed since migration planning"),
+            "{message}"
+        );
+        assert!(message.contains("restored the 1 file(s)"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&rewrites[0].path).unwrap(),
+            rewrites[0].original
+        );
+        assert_eq!(
+            fs::read_to_string(&rewrites[1].path).unwrap(),
+            "# external edit\n[chains]\nfixer = []\n"
+        );
+        for rewrite in rewrites {
+            assert!(!rewrite.backup_path.exists());
+            assert_mode(&rewrite.path, 0o640);
+        }
+    }
+
+    #[test]
+    fn replacement_inode_with_identical_bytes_is_refused() {
+        let dir = tempdir().unwrap();
+        let rewrite = rewrite_fixture(dir.path(), "roster.toml");
+        mv_core::atomic::write_atomic(&rewrite.path, rewrite.original.as_bytes()).unwrap();
+        let before = snapshot(&[&rewrite.path]);
+        let error = write_rewrites(std::slice::from_ref(&rewrite)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed since migration planning"),
+            "{error}"
+        );
+        assert_eq!(snapshot(&[&rewrite.path]), before);
+        assert!(!rewrite.backup_path.exists());
+    }
+
+    #[test]
+    fn outside_config_and_roster_symlinks_are_allowed_but_duplicate_targets_refuse() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        fs::create_dir(&dotfiles).unwrap();
+        let mut rewrites = [
+            rewrite_fixture(&dotfiles, "config.toml"),
+            rewrite_fixture(&dotfiles, "roster.toml"),
+        ];
+        for (i, rewrite) in rewrites.iter_mut().enumerate() {
+            let named = dir.path().join(format!("project-{i}/.multiverse"));
+            fs::create_dir_all(&named).unwrap();
+            let link = named.join("linked.toml");
+            symlink(&rewrite.path, &link).unwrap();
+            rewrite.path = link;
+            rewrite.backup_path = backup_path_for(&rewrite.path);
+        }
+        let mut duplicate = rewrites[0].clone();
+        duplicate.path = dir.path().join("alias.toml");
+        symlink(&rewrites[0].path, &duplicate.path).unwrap();
+        duplicate.backup_path = backup_path_for(&duplicate.path);
+        let error = write_rewrites(&[rewrites[0].clone(), duplicate]).unwrap_err();
+        assert!(error.to_string().contains("duplicate canonical"), "{error}");
+        assert!(!rewrites[0].backup_path.exists());
+        write_rewrites(&rewrites).unwrap();
+        for rewrite in rewrites {
+            assert!(rewrite
+                .path
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.migrated);
+            assert_eq!(
+                fs::read_to_string(&rewrite.backup_path).unwrap(),
+                rewrite.original
+            );
+        }
+    }
+
+    #[test]
+    fn link_to_a_directory_is_refused_without_backup() {
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let error = migrate_file(&link).unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error}");
+        assert!(!backup_path_for(&link).exists());
+    }
+    #[test]
+    fn library_migration_waits_for_a_roster_sidecar_and_refuses_a_stale_plan() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempdir().unwrap();
+        let rewrite = rewrite_fixture(dir.path(), "roster.toml");
+        let sidecar = rewrite.path.with_file_name("roster.toml.lock");
+        let guard = mv_core::lock::acquire_default(&sidecar, "test roster writer").unwrap();
+        let worker_rewrite = rewrite.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            result_tx.send(write_rewrites(&[worker_rewrite])).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = result_rx.recv_timeout(Duration::from_millis(150));
+        fs::write(&rewrite.path, "# cooperating edit\n[chains]\nfixer = []\n").unwrap();
+        drop(guard);
+        let result = early.as_ref().ok().cloned().unwrap_or_else(|| {
+            result_rx
+                .recv_timeout(mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+                .unwrap()
+        });
+        worker.join().unwrap();
+        assert!(early.is_err(), "library migration bypassed the roster lock");
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed since migration planning"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&rewrite.path).unwrap(),
+            "# cooperating edit\n[chains]\nfixer = []\n"
+        );
+        assert!(!rewrite.backup_path.exists());
     }
 }

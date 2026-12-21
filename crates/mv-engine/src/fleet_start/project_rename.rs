@@ -1011,7 +1011,16 @@ fn build_plan(
         .map(|p| p.to_string_lossy().into_owned());
     let config_changes = edit::rename_project(&mut doc, old, new, new_path_str.as_deref())
         .map_err(|e| RenameError::Config(e.to_string()))?;
-    let new_config_text = doc.to_string();
+    // `toml_edit` renders every line break as `\n`; keep a CRLF config
+    // CRLF, and refuse one that mixes both rather than rewriting every
+    // line ending (card `20261221-b-888ed4`).
+    let new_config_text = mv_config::migrate::restore_line_endings(&config_text, doc.to_string())
+        .ok_or_else(|| {
+            RenameError::Config(format!(
+                "refusing rename: {} mixes CRLF and LF line endings; convert it to one style and re-run",
+                canonical_config.display()
+            ))
+        })?;
     // Validate edited config before touching anything!
     load::load_config_str(&new_config_text, canonical_config).map_err(|e| {
         RenameError::Config(format!(
@@ -3267,5 +3276,160 @@ mod tests {
         let cfg = fs::read_to_string(&config_path).unwrap();
         assert!(cfg.contains("[projects.renamed]"), "{cfg}");
         assert!(!cfg.contains("[projects.local]"), "{cfg}");
+    }
+
+    // -- card 20261221-b-888ed4: exact bytes, line endings, symlinks ----
+
+    /// A config dir, state dir, and the two project roots
+    /// [`hand_kept_config`] names.
+    struct HandKept {
+        _tmp: tempfile::TempDir,
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+        alpha: String,
+        gamma: String,
+    }
+
+    fn hand_kept_dirs() -> HandKept {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        let alpha = tmp.path().join("alpha");
+        let gamma = tmp.path().join("gamma");
+        for dir in [&config_dir, &state_dir, &alpha, &gamma] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        HandKept {
+            config_dir,
+            state_dir,
+            alpha: alpha.to_string_lossy().into_owned(),
+            gamma: gamma.to_string_lossy().into_owned(),
+            _tmp: tmp,
+        }
+    }
+
+    /// Every hand-kept shape around the renamed project: a header block
+    /// and blank-line run, an array of tables (an unknown key the loader
+    /// only warns about), a dashboard array, a quoted project key with an
+    /// inline comment, a padded trailing comment, an inline table, a
+    /// quoted pairs sender with padded array spacing, and a trailing
+    /// comment. `renamed` gives the text after `alpha -> beta`, written
+    /// out by hand.
+    fn hand_kept_config(dirs: &HandKept, renamed: bool) -> String {
+        let (name, header, previous) = if renamed {
+            ("beta", "beta", "previous_names = [\"alpha\"]\n")
+        } else {
+            ("alpha", "\"alpha\"", "")
+        };
+        format!(
+            "# fleet header\n\n\n\
+[[notes]] # array of tables\ntext = \"one\"\n\n[[notes]]\ntext = \"two\"\n\n\
+[board]\ndashboard_tab = [\"{name}\", \"gamma\"] # inline comment\n\n\
+[projects.{header}] # quoted key\n\
+path = {alpha:?}   # path comment\n\
+github = {{ remote = \"origin\", branch = \"main\" }} # inline table\n\
+{previous}\n\
+[projects.gamma]\npath = {gamma:?}\n\n\
+[activity.pairs]\n{name} = [\"gamma\"]\n\"gamma\" = [ \"{name}\" ] # quoted sender\n\
+# trailing comment\n",
+            alpha = dirs.alpha,
+            gamma = dirs.gamma,
+        )
+    }
+
+    fn rename_alpha_to_beta(config_path: PathBuf, state_dir: PathBuf) -> RenameRequest {
+        RenameRequest {
+            config_path,
+            state_dir,
+            old_name: "alpha".into(),
+            new_name: "beta".into(),
+            new_path: None,
+            dry_run: false,
+            wait: None,
+        }
+    }
+
+    /// A successful rename, in LF and in CRLF form, changes exactly the
+    /// project's own key, its `previous_names`, and the targeted
+    /// references — every other byte, line endings included, is the
+    /// original's. Revert check: drop `restore_line_endings` and the CRLF
+    /// pass comes back LF-only.
+    #[test]
+    fn a_rename_changes_only_the_project_name_and_its_references() {
+        for eol in ["\n", "\r\n"] {
+            let dirs = hand_kept_dirs();
+            let config_path = dirs.config_dir.join("config.toml");
+            fs::write(
+                &config_path,
+                hand_kept_config(&dirs, false).replace('\n', eol),
+            )
+            .unwrap();
+
+            let req = rename_alpha_to_beta(config_path.clone(), dirs.state_dir.clone());
+            execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+
+            assert_eq!(
+                fs::read_to_string(&config_path).unwrap(),
+                hand_kept_config(&dirs, true).replace('\n', eol),
+                "{eol:?}"
+            );
+        }
+    }
+
+    /// A config mixing CRLF and LF is refused before any write.
+    #[test]
+    fn a_rename_refuses_a_config_with_mixed_line_endings() {
+        let dirs = hand_kept_dirs();
+        let config_path = dirs.config_dir.join("config.toml");
+        let mixed = hand_kept_config(&dirs, false).replacen('\n', "\r\n", 1);
+        fs::write(&config_path, &mixed).unwrap();
+
+        let req = rename_alpha_to_beta(config_path.clone(), dirs.state_dir.clone());
+        let err = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+
+        assert!(
+            matches!(&err, RenameError::Config(m) if m.contains("mixes CRLF and LF")),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), mixed);
+    }
+
+    #[test]
+    fn a_rename_refuses_a_non_utf8_config_untouched() {
+        let dirs = hand_kept_dirs();
+        let config_path = dirs.config_dir.join("config.toml");
+        let mut bytes = hand_kept_config(&dirs, false).into_bytes();
+        bytes.extend(b"# caf\xE9\n");
+        fs::write(&config_path, &bytes).unwrap();
+
+        let req = rename_alpha_to_beta(config_path.clone(), dirs.state_dir.clone());
+        let err = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+
+        assert!(matches!(err, RenameError::Config(_)), "{err}");
+        assert_eq!(fs::read(&config_path).unwrap(), bytes);
+    }
+
+    /// A symlinked config stays a symlink: the rename lands in the link's
+    /// target. Revert check: write the request's `config_path` instead of
+    /// the canonical path and the link becomes a regular file.
+    #[test]
+    fn a_rename_through_a_symlinked_config_keeps_the_link() {
+        let dirs = hand_kept_dirs();
+        let real_dir = dirs.config_dir.join("dotfiles");
+        fs::create_dir(&real_dir).unwrap();
+        let target = real_dir.join("config.toml");
+        fs::write(&target, hand_kept_config(&dirs, false)).unwrap();
+        let link = dirs.config_dir.join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let req = rename_alpha_to_beta(link.clone(), dirs.state_dir.clone());
+        execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            hand_kept_config(&dirs, true)
+        );
     }
 }

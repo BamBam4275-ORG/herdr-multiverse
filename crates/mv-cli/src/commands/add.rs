@@ -295,7 +295,12 @@ fn write_project_table(
         println!("config error: {message}");
         Failure::Reported(NEEDS_CONFIG)
     })?;
-    let new_contents = doc.to_string();
+    let new_contents = edit::restore_line_endings(&text, doc.to_string()).ok_or_else(|| {
+        Failure::Config(format!(
+            "{} mixes CRLF and LF line endings; convert the file to one style and re-run",
+            config_path.display()
+        ))
+    })?;
 
     // Validate before writing: the edited text must load, hold exactly the
     // projects it held before plus this one, and name this one at this path.
@@ -565,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn register_normalizes_crlf_to_lf_without_other_changes() {
+    fn register_preserves_crlf_without_other_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let before = REGISTRATION_FIXTURE.replace('\n', "\r\n");
@@ -573,10 +578,39 @@ mod tests {
         let config = mv_config::load::load_config(&path).unwrap();
         let project = Path::new("/home/op/new.repo");
         register(&path, &config, project, "new.repo", None, false).unwrap();
-        // Pin today's toml_edit policy: CRLF becomes LF across the entire
-        // document. Apart from that normalization, only the block is added.
-        let expected = registration_expected(REGISTRATION_FIXTURE, project, false);
+        let expected =
+            registration_expected(REGISTRATION_FIXTURE, project, false).replace('\n', "\r\n");
         assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
+    fn register_refuses_mixed_line_endings_without_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = REGISTRATION_FIXTURE.replacen('\n', "\r\n", 1);
+        std::fs::write(&path, &before).unwrap();
+        let config = mv_config::load::load_config(&path).unwrap();
+        let error = register(
+            &path,
+            &config,
+            Path::new("/home/op/new.repo"),
+            "new.repo",
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), NEEDS_CONFIG);
+        let message = error.to_string();
+        assert!(
+            message.contains("mixes CRLF and LF line endings"),
+            "{message}"
+        );
+        assert!(
+            message.contains("convert the file to one style and re-run"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before.as_bytes());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1351,5 +1385,36 @@ claude = "m"
             Some(project_dir.as_path()),
             "{text}"
         );
+    }
+    #[test]
+    fn register_preserves_crlf_and_refuses_mixed_endings_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("new-project");
+        std::fs::create_dir(&project).unwrap();
+        let config_path = dir.path().join("config.toml");
+        let lf = "# comment\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n";
+        for (original, valid) in [
+            (lf.replace('\n', "\r\n"), true),
+            (lf.replacen('\n', "\r\n", 1), false),
+        ] {
+            std::fs::write(&config_path, &original).unwrap();
+            let config = mv_config::load::load_config_str(&original, &config_path).unwrap();
+            let result = register(&config_path, &config, &project, "new-project", None, false);
+            if valid {
+                result.unwrap();
+                let rendered = std::fs::read_to_string(&config_path).unwrap();
+                assert!(rendered.starts_with(&original));
+                assert!(rendered.contains("[projects.new-project]\r\n"));
+                assert_eq!(
+                    rendered.matches('\n').count(),
+                    rendered.matches("\r\n").count()
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), 3);
+                assert!(error.to_string().contains("mixes CRLF and LF"), "{error}");
+                assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            }
+        }
     }
 }

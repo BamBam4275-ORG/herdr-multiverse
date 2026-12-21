@@ -282,30 +282,59 @@ codex = \"m\"
         use super::super::add::{registration_expected, REGISTRATION_FIXTURE};
         let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
         for command in ["add", "new"] {
-            for before in [
-                REGISTRATION_FIXTURE.to_owned(),
-                REGISTRATION_FIXTURE.replace('\n', "\r\n"),
+            for (label, before) in [
+                ("lf", REGISTRATION_FIXTURE.to_owned()),
+                ("crlf", REGISTRATION_FIXTURE.replace('\n', "\r\n")),
+                ("mixed", REGISTRATION_FIXTURE.replacen('\n', "\r\n", 1)),
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let config = dir.path().join("config.toml");
                 let project = dir.path().join("new.repo");
-                std::fs::write(&config, before).unwrap();
+                std::fs::write(&config, &before).unwrap();
                 if command == "add" {
                     init_git_repo(&project);
                 }
                 let args = registration_args(command, &config, &project);
                 let args = args.subcommand_matches(command).unwrap();
-                if command == "new" {
-                    run(args).unwrap();
-                    assert!(has_commits(&project), "new must finish git initialization");
+                let result = if command == "new" {
+                    run(args)
                 } else {
-                    super::super::add::run(args).unwrap();
+                    super::super::add::run(args)
+                };
+                if label == "mixed" {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code(), crate::exit::NEEDS_CONFIG, "{command}");
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("mixes CRLF and LF line endings"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains("convert the file to one style and re-run"),
+                        "{message}"
+                    );
+                    assert_eq!(
+                        std::fs::read(&config).unwrap(),
+                        before.as_bytes(),
+                        "{command}"
+                    );
+                    continue;
+                }
+                result.unwrap();
+                if command == "new" {
+                    assert!(has_commits(&project), "new must finish git initialization");
                 }
                 let canonical = std::fs::canonicalize(&project).unwrap();
+                let expected = registration_expected(REGISTRATION_FIXTURE, &canonical, true);
+                let expected = if label == "crlf" {
+                    expected.replace('\n', "\r\n")
+                } else {
+                    expected
+                };
                 assert_eq!(
                     std::fs::read(&config).unwrap(),
-                    registration_expected(REGISTRATION_FIXTURE, &canonical, true).as_bytes(),
-                    "{command}"
+                    expected.as_bytes(),
+                    "{command}: {label}"
                 );
             }
         }
@@ -551,5 +580,31 @@ codex = \"m\"
             "dry-run must not create the project directory"
         );
         assert_eq!(std::fs::read_to_string(&config).unwrap(), SEAT_AND_ROLE);
+    }
+    /// `new` delegates registration to the same writer as `add`; exercise
+    /// that boundary without starting a fleet or mutating process env.
+    #[test]
+    fn new_registration_keeps_crlf_and_refuses_mixed_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = dir.path().join("config.toml");
+        let lf = "# keep\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n";
+        for original in [lf.replace('\n', "\r\n"), lf.replacen('\n', "\r\n", 1)] {
+            std::fs::write(&path, &original).unwrap();
+            let config = mv_config::load::load_config_str(&original, &path).unwrap();
+            let result = register(&path, &config, &project, "project", None, false);
+            if original.ends_with("\r\n") {
+                result.unwrap();
+                let edited = std::fs::read_to_string(&path).unwrap();
+                assert!(edited.starts_with(&original));
+                assert_eq!(edited.matches('\n').count(), edited.matches("\r\n").count());
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), 3);
+                assert!(error.to_string().contains("mixes CRLF and LF"), "{error}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
+        }
     }
 }
