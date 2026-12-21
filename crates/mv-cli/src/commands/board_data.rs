@@ -28,6 +28,8 @@
 //! to stderr, which `board --watch` would overdraw. A `routing.log` that is
 //! not UTF-8 reads as `mail unreadable` on the MAIL card, never an empty
 //! inbox (card `20261221-b-558966`).
+//! Unavailable project paths or unreadable capacity histories leave worker
+//! and seat counts unknown with an in-frame degraded note, never stderr.
 //!
 //! Remaining resolution details:
 //!
@@ -750,6 +752,10 @@ pub(super) fn gauge_degraded_line(warning: &str) -> String {
     )
 }
 
+fn counts_degraded_line(error: &mv_state::log::HistoryUnreadable) -> String {
+    format!("degraded: {error}; worker and seat counts unknown")
+}
+
 /// [`breaker::pool_status`] against a gauge map this poll already read.
 /// `pool_status` re-reads the store through `mv_state::gauge::load`, which
 /// prints a damaged store's warning on stderr; the board and `status`
@@ -1161,7 +1167,11 @@ impl LiveSource {
     ) -> AccountSnapshot {
         let gauges = load_gauges(&self.state_dir).map;
         let mut poll_tokens = HashMap::new();
-        let counts = agents.map(|list| super::fleet_facts::cap_counts(&self.config, list, now));
+        let counts = agents.and_then(|list| {
+            super::fleet_facts::cap_counts(&self.config, list, now)
+                .ok()
+                .flatten()
+        });
         self.account_snapshot_with(
             account,
             counts.as_ref(),
@@ -1445,25 +1455,28 @@ impl LiveSource {
     /// failed — the SEATS card still renders then (card
     /// `20261102-b-48f352`), with `live_agents`/`open_seats` left `None`
     /// rather than guessed at zero; `seat_cap` is config and stays known
-    /// either way, matching `board.py`'s `WorkersSnapshot`.
-    fn seats_snapshot(&self, agents: Option<&[LiveAgent]>) -> SeatsSnapshot {
+    /// either way, matching `board.py`'s `WorkersSnapshot`. Unreadable
+    /// capacity history also leaves counts unknown and returns a header note.
+    fn seats_snapshot(&self, agents: Option<&[LiveAgent]>) -> (SeatsSnapshot, Option<String>) {
         let seat_cap = self.config.max_concurrent;
-        let Some(agents) = agents else {
-            return SeatsSnapshot {
-                working: None,
-                live_agents: None,
-                open_seats: None,
-                seat_cap,
-                unrecognized: Vec::new(),
-            };
-        };
-        let WorkerCounts { live, working } = worker_counts(&self.config, agents);
-        SeatsSnapshot {
-            working: Some(working),
-            live_agents: Some(live),
-            open_seats: Some(seat_cap.saturating_sub(live)),
+        let mut snapshot = SeatsSnapshot {
+            working: None,
+            live_agents: None,
+            open_seats: None,
             seat_cap,
             unrecognized: Vec::new(),
+        };
+        let Some(agents) = agents else {
+            return (snapshot, None);
+        };
+        match worker_counts(&self.config, agents) {
+            Ok(WorkerCounts { live, working }) => {
+                snapshot.working = Some(working);
+                snapshot.live_agents = Some(live);
+                snapshot.open_seats = Some(seat_cap.saturating_sub(live));
+                (snapshot, None)
+            }
+            Err(error) => (snapshot, Some(counts_degraded_line(&error))),
         }
     }
 
@@ -1474,19 +1487,18 @@ impl LiveSource {
         agents: Option<&[LiveAgent]>,
         now: OffsetDateTime,
     ) -> FleetHealth {
-        self.fleet_health_and_gauge_warning(view, agents, now).0
+        self.fleet_health_and_warnings(view, agents, now).0
     }
 
-    /// The ACCOUNTS/SEATS/MAIL/... fleet health for one poll, plus the
-    /// damaged gauge store's warning from that poll's one
-    /// [`load_gauges`] read (`None` for a healthy or missing store, or when
-    /// no account is configured and the store is not read at all).
-    fn fleet_health_and_gauge_warning(
+    /// The ACCOUNTS/SEATS/MAIL/... fleet health for one poll, plus header
+    /// warnings for a damaged gauge store or unreadable capacity history.
+    /// A shared worker/seat history failure adds just one note.
+    fn fleet_health_and_warnings(
         &self,
         view: &[Project],
         agents: Option<&[LiveAgent]>,
         now: OffsetDateTime,
-    ) -> (FleetHealth, Option<String>) {
+    ) -> (FleetHealth, Vec<String>) {
         let as_of = clock_hhmm(now);
         let mut accounts: Vec<&Account> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1509,7 +1521,21 @@ impl LiveSource {
         } else {
             load_gauges(&self.state_dir)
         };
-        let cap_counts = agents.map(|list| super::fleet_facts::cap_counts(&self.config, list, now));
+        let mut warnings: Vec<String> = gauge_warning
+            .as_deref()
+            .map(gauge_degraded_line)
+            .into_iter()
+            .collect();
+        let cap_counts =
+            agents.and_then(
+                |list| match super::fleet_facts::cap_counts(&self.config, list, now) {
+                    Ok(counts) => counts,
+                    Err(error) => {
+                        warnings.push(counts_degraded_line(&error));
+                        None
+                    }
+                },
+            );
         let mut poll_tokens = HashMap::new();
         let accounts = accounts
             .iter()
@@ -1533,7 +1559,13 @@ impl LiveSource {
         // whether Herdr answered, and `board.py` keeps rendering the SEATS
         // card with `?` placeholders rather than dropping the whole row
         // when the live listing failed (card `20261102-b-48f352`).
-        let seats = Some(self.seats_snapshot(agents));
+        let (seats, warning) = self.seats_snapshot(agents);
+        if let Some(warning) = warning {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        let seats = Some(seats);
         let (cycling, parked) = cycling_and_parked(&self.config, view, agents);
         let cycling_names: HashSet<String> = cycling.iter().map(|p| p.name.clone()).collect();
         let herdr_ok = agents.is_some();
@@ -1552,7 +1584,7 @@ impl LiveSource {
             grants: grants_snapshot(reservations.as_ref(), now),
             review: self.review_entries(view),
         };
-        (health, gauge_warning)
+        (health, warnings)
     }
 
     /// The REVIEW card: each project in view pinned to one seat, or with
@@ -1970,8 +2002,8 @@ impl LiveSource {
                         }
                     }
                 }
-                let (fleet_health, gauge_warning) =
-                    self.fleet_health_and_gauge_warning(&projects, agents.as_deref(), now);
+                let (fleet_health, fleet_warnings) =
+                    self.fleet_health_and_warnings(&projects, agents.as_deref(), now);
                 let view = if projects.len() == 1 {
                     BoardView::Project(BoardSnapshot {
                         project: self.project_snapshot(
@@ -1999,7 +2031,7 @@ impl LiveSource {
                 // fleet line here, never stderr under the alternate screen.
                 let mut warnings: Vec<String> = banner
                     .into_iter()
-                    .chain(gauge_warning.as_deref().map(gauge_degraded_line))
+                    .chain(fleet_warnings)
                     .map(|line| mv_board::layout::sanitize_field(&line))
                     .collect();
                 warnings.extend(self.degraded_lines(&projects, &reconcile_failed));
@@ -4268,17 +4300,22 @@ mod tests {
     #[test]
     fn seats_snapshot_counts_only_recognized_workers() {
         let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         let config = mv_config::load::load_config_str(
-            "[accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:test\"\n[projects.sandbox]\npath = \"/tmp/sandbox\"\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
+            &format!(
+                "[accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = {0:?}\npool = \"codex:test\"\n[projects.sandbox]\npath = {0:?}\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
+                root.to_str().unwrap(),
+            ),
             Path::new("config.toml"),
         ).unwrap();
-        let source = live_source(config, dir.path());
+        let source = live_source(config, &root);
         let mut agents = vec![LiveAgent {
             pane_id: "w1:p1".into(),
             name: "sandbox-worker-cx".into(),
             status: "working".into(),
         }];
-        let empty = source.seats_snapshot(Some(&agents));
+        let (empty, warning) = source.seats_snapshot(Some(&agents));
+        assert_eq!(warning, None);
         assert_eq!(empty.live_agents, Some(0));
         assert_eq!(empty.working, Some(0));
         assert!(empty.unrecognized.is_empty());
@@ -4287,7 +4324,8 @@ mod tests {
             name: "sandbox-scou-cx".into(),
             status: "working".into(),
         });
-        let snapshot = source.seats_snapshot(Some(&agents));
+        let (snapshot, warning) = source.seats_snapshot(Some(&agents));
+        assert_eq!(warning, None);
         assert_eq!(snapshot.live_agents, Some(1));
         assert_eq!(snapshot.working, Some(1));
     }
@@ -8932,6 +8970,123 @@ esac"#,
         assert!(
             stdout.contains("1 passed"),
             "the child must have run exactly this test:\n{stdout}"
+        );
+        assert!(stderr.is_empty(), "board wrote to stderr:\n{stderr}");
+    }
+
+    /// Capacity reads cover the whole fleet even in a one-project view.
+    /// Neither the worker reader nor the account-cap reader may print a
+    /// history error over the watch screen or turn it into a zero count.
+    #[test]
+    fn board_frame_over_unavailable_capacity_history_writes_nothing_to_stderr() {
+        const CHILD: &str = "MV_CLI_BOARD_CAPACITY_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for shape in ["missing", "directory"] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let demo = root.join("demo");
+                // Exercise header sanitization as well as path reporting.
+                let gone = root.join("gone\npath");
+                let codex_home = root.join("codex-home");
+                for path in [&demo, &gone, &codex_home] {
+                    std::fs::create_dir_all(path).unwrap();
+                }
+                let demo = demo.canonicalize().unwrap();
+                let gone = gone.canonicalize().unwrap();
+                let codex_home = codex_home.canonicalize().unwrap();
+                let state_dir = root.join("state");
+                let config = mv_config::load::load_config_str(
+                    &format!(
+                        "[projects.demo]\npath = {:?}\n[projects.gone]\npath = {:?}\n\
+                         [accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\npool = \"codex:test\"\n\
+                         config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\n",
+                        demo.to_str().unwrap(),
+                        gone.to_str().unwrap(),
+                        codex_home.to_str().unwrap(),
+                    ),
+                    Path::new("config.toml"),
+                )
+                .unwrap();
+                mv_engine::seatstate::set_cap(&state_dir, "seat", Some(2)).unwrap();
+                let mut source = live_source(config, &state_dir);
+                source.read_only = true;
+                let (_fake_dir, fake) =
+                    fake_herdr_in_target(r#"printf '%s\n' '{"result":{"agents":[]}}'"#);
+                let _herdr = HerdrEnvGuard::set(&fake);
+                let scope = BoardScope::Named(vec!["demo".to_string()]);
+                // A real project with no routing.log is known empty.
+                let (header, view) = source
+                    .snapshot_with(&scope, fake.to_str().unwrap())
+                    .unwrap();
+                assert!(!header.unwrap_or_default().contains("degraded:"));
+                assert_eq!(fleet_health_of(&view).accounts_running, Some(0));
+
+                let failed_path = if shape == "missing" {
+                    std::fs::remove_dir(&gone).unwrap();
+                    gone.clone()
+                } else {
+                    let log = gone.join(".multiverse/routing.log");
+                    std::fs::create_dir_all(&log).unwrap();
+                    log
+                };
+                for scope in [scope, BoardScope::All] {
+                    let (header, view) = source
+                        .snapshot_with(&scope, fake.to_str().unwrap())
+                        .unwrap();
+                    let header = header.unwrap();
+                    let notes: Vec<_> = header
+                        .lines()
+                        .filter(|line| line.contains("worker and seat counts unknown"))
+                        .collect();
+                    assert_eq!(notes.len(), 1, "{shape}: {header}");
+                    assert!(notes[0].starts_with("degraded: routing history unreadable:"));
+                    assert!(
+                        notes[0].contains(&mv_board::layout::sanitize_field(
+                            &failed_path.display().to_string()
+                        )),
+                        "{shape}: {header}"
+                    );
+                    assert_eq!(notes[0], mv_board::layout::sanitize_field(notes[0]));
+                    let health = fleet_health_of(&view);
+                    assert_eq!(health.accounts_running, None);
+                    assert_eq!(health.accounts_capacity, Some(source.config.max_concurrent));
+                    let seats = health.seats.as_ref().unwrap();
+                    assert_eq!(seats.live_agents, None);
+                    assert_eq!(seats.working, None);
+                    assert_eq!(seats.open_seats, None);
+                    assert_eq!(seats.seat_cap, source.config.max_concurrent);
+                    assert_eq!(health.accounts[0].seats_open, None);
+                    assert_eq!(health.accounts[0].seats_free, None);
+                    assert_eq!(health.accounts[0].seats_total, Some(2));
+                    assert!(!demo.join(".multiverse").exists());
+                    if shape == "missing" {
+                        assert!(!gone.exists());
+                    }
+                }
+            }
+            return;
+        }
+        // As in the gauge regression above, libtest capture must be
+        // disabled in a child to observe real eprintln! writes.
+        let path = module_path!();
+        let name = format!(
+            "{}::board_frame_over_unavailable_capacity_history_writes_nothing_to_stderr",
+            path.split_once("::").map_or(path, |(_, rest)| rest)
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child did not run this test:\n{stdout}"
         );
         assert!(stderr.is_empty(), "board wrote to stderr:\n{stderr}");
     }

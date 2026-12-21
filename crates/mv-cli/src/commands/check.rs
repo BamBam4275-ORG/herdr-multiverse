@@ -2070,10 +2070,15 @@ mod tests {
     #[test]
     fn open_count_readers_report_unreadable_history() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().join("sandbox");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let root = root.canonicalize().unwrap();
+        let other = other.canonicalize().unwrap();
         let log = root.join(".multiverse/routing.log");
         fs::create_dir_all(&log).unwrap();
-        let config = two_project_config(&root, &root);
+        let config = two_project_config(&root, &other);
         assert_eq!(needs_live_open_counts(&config).unwrap_err().path, log);
         assert_eq!(project_open_agents(&config, &[]).unwrap_err().path, log);
     }
