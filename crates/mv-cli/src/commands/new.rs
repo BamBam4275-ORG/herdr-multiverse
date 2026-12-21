@@ -252,6 +252,116 @@ pool = \"codex:a\"
 codex = \"m\"
 ";
 
+    fn registration_args(command: &str, config: &Path, project: &Path) -> clap::ArgMatches {
+        let mut argv = vec![
+            "multiverse".to_owned(),
+            "--config".to_owned(),
+            config.display().to_string(),
+            command.to_owned(),
+        ];
+        if command == "new" {
+            argv.extend([
+                "new.repo".to_owned(),
+                "--path".to_owned(),
+                project.display().to_string(),
+                "--yes".to_owned(),
+            ]);
+        } else {
+            argv.extend([
+                project.display().to_string(),
+                "--name".to_owned(),
+                "new.repo".to_owned(),
+            ]);
+        }
+        argv.extend(["--seat".to_owned(), "seat".to_owned()]);
+        crate::args::command().try_get_matches_from(argv).unwrap()
+    }
+
+    #[test]
+    fn add_and_new_preserve_combined_fixture_bytes() {
+        use super::super::add::{registration_expected, REGISTRATION_FIXTURE};
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        for command in ["add", "new"] {
+            for before in [
+                REGISTRATION_FIXTURE.to_owned(),
+                REGISTRATION_FIXTURE.replace('\n', "\r\n"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = dir.path().join("config.toml");
+                let project = dir.path().join("new.repo");
+                std::fs::write(&config, before).unwrap();
+                if command == "add" {
+                    init_git_repo(&project);
+                }
+                let args = registration_args(command, &config, &project);
+                let args = args.subcommand_matches(command).unwrap();
+                if command == "new" {
+                    run(args).unwrap();
+                    assert!(has_commits(&project), "new must finish git initialization");
+                } else {
+                    super::super::add::run(args).unwrap();
+                }
+                let canonical = std::fs::canonicalize(&project).unwrap();
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    registration_expected(REGISTRATION_FIXTURE, &canonical, true).as_bytes(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_and_new_refuse_bad_config_before_touching_the_project() {
+        for command in ["add", "new"] {
+            for (label, before) in [
+                ("malformed", Some(b"# keep\n[broken\n".as_slice())),
+                ("non-utf8", Some(b"# keep \xff\n".as_slice())),
+                ("missing", None),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = dir.path().join("config.toml");
+                let project = dir.path().join("new.repo");
+                if let Some(before) = before {
+                    std::fs::write(&config, before).unwrap();
+                }
+                let args = registration_args(command, &config, &project);
+                let args = args.subcommand_matches(command).unwrap();
+                let error = if command == "new" {
+                    run(args)
+                } else {
+                    super::super::add::run(args)
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    crate::exit::NEEDS_CONFIG,
+                    "{command}: {label}: {error}"
+                );
+                if let Some(before) = before {
+                    assert_eq!(
+                        std::fs::read(&config).unwrap(),
+                        before,
+                        "{command}: {label}"
+                    );
+                } else {
+                    assert!(!config.exists(), "missing config must stay missing");
+                }
+                assert!(!project.exists(), "{command}: {label} created a project");
+                let names: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert!(
+                    names
+                        .iter()
+                        .all(|name| name == "config.toml" || name == "config.toml.lock"),
+                    "writer leftovers: {names:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn resumable_leftover_allows_git_and_gitignore_only() {
         // `tempfile::tempdir()` removes this on drop, including on panic
@@ -352,10 +462,10 @@ codex = \"m\"
         // window). A locked `new` must not touch the file until we drop.
         let held_until = Instant::now() + Duration::from_secs(1);
         while Instant::now() < held_until {
-            let text = std::fs::read_to_string(&config).unwrap();
-            assert!(
-                !text.contains("[projects.project-a]") && !text.contains("[projects.project-b]"),
-                "new/add wrote while the config lock was held: {text}"
+            assert_eq!(
+                std::fs::read(&config).unwrap(),
+                SEAT_AND_ROLE.as_bytes(),
+                "new/add changed config bytes while the lock was held"
             );
             assert!(
                 new_rx.try_recv().is_err(),

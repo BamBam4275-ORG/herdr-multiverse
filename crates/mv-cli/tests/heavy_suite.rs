@@ -1916,9 +1916,100 @@ fn loader_variables_refuse_before_any_ticket_or_script() {
 fn forged_request(dir: &Path, content: &str) -> fs::File {
     private_directory(dir);
     let lock = fs::File::create(dir.join("broker.lock")).unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    // The previous loop iteration dropped its File and serve() joined its
+    // child. A parallel test's fork can still retain that File until exec,
+    // though, so wait for release before reusing the exchange directory.
+    wait_for_forged_broker_lock(Duration::from_secs(15), || {
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "broker.lock acquisition failed for request step {content:?} in {}: \
+             {error:?} (errno={}); preceding holder's request step={:?}",
+            dir.display(),
+            error.raw_os_error(),
+            fs::read_to_string(dir.join("request")).ok(),
+        )
+    });
     fs::write(dir.join("request"), content).unwrap();
     lock
+}
+
+fn wait_for_forged_broker_lock(
+    timeout: Duration,
+    mut try_lock: impl FnMut() -> Result<(), rustix::io::Errno>,
+) -> Result<(), rustix::io::Errno> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match try_lock() {
+            Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
+#[test]
+fn forged_broker_lock_waits_for_a_retained_descriptor_to_close() {
+    use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
+    let temp = target_temp();
+    let path = temp.path().join("broker.lock");
+    let previous = fs::File::create(&path).unwrap();
+    flock(&previous, NonBlockingLockExclusive).unwrap();
+    let mut inherited = Some(previous.try_clone().unwrap());
+    drop(previous);
+    let next = fs::File::open(path).unwrap();
+    let mut attempts = 0;
+    wait_for_forged_broker_lock(Duration::from_secs(15), || {
+        attempts += 1;
+        let result = flock(&next, NonBlockingLockExclusive);
+        if attempts == 1 {
+            assert_eq!(result, Err(rustix::io::Errno::AGAIN));
+            drop(inherited.take());
+        }
+        result
+    })
+    .unwrap();
+    assert!(attempts >= 2);
+}
+
+#[test]
+fn forged_broker_unlock_releases_retained_descriptors() {
+    use rustix::fs::{flock, FlockOperation};
+    let temp = target_temp();
+    let previous = forged_request(temp.path(), "abc-1\n");
+    let inherited = previous.try_clone().unwrap();
+    flock(&previous, FlockOperation::Unlock).unwrap();
+    drop(previous);
+    let next = fs::File::open(temp.path().join("broker.lock")).unwrap();
+    assert_eq!(
+        flock(&next, FlockOperation::NonBlockingLockExclusive),
+        Ok(())
+    );
+    drop(inherited);
+}
+
+#[test]
+fn forged_broker_lock_returns_errno_at_deadline_or_on_other_errors() {
+    use rustix::io::Errno;
+    for (timeout, error) in [
+        (Duration::ZERO, Errno::AGAIN),
+        (Duration::from_secs(15), Errno::BADF),
+    ] {
+        let mut attempts = 0;
+        assert_eq!(
+            wait_for_forged_broker_lock(timeout, || {
+                attempts += 1;
+                Err(error)
+            }),
+            Err(error),
+        );
+        assert_eq!(attempts, 1);
+    }
 }
 
 fn serve(fixture: &Fixture) -> Output {
@@ -2003,7 +2094,16 @@ fn supervisor_ignores_malformed_symlinked_and_abandoned_requests() {
     }
     fs::remove_dir_all(&dir).unwrap();
     // A request whose broker no longer holds its lock has nobody to answer.
-    drop(forged_request(&dir, "abc-1\n"));
+    let abandoned = forged_request(&dir, "abc-1\n");
+    // Unlock all duplicate descriptors too, including any inherited by a
+    // parallel test's child, so this request is abandoned before serve().
+    rustix::fs::flock(&abandoned, rustix::fs::FlockOperation::Unlock).unwrap_or_else(|error| {
+        panic!(
+            "abandoned request step abc-1 broker unlock: {error:?} (errno={})",
+            error.raw_os_error()
+        )
+    });
+    drop(abandoned);
     code(&serve(&fixture), 0);
     assert!(!dir.join("abc-1.out").exists());
     fs::remove_dir_all(&dir).unwrap();

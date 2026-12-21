@@ -200,8 +200,14 @@ fn flock_file(
 /// the lock — or its mode change — onto another file. The `0600` mode is
 /// applied to the opened descriptor (`fchmod`), never by path, and is
 /// best-effort: a filesystem that refuses it still gets a working lock.
+///
+/// The file is opened read + append and is neither truncated nor locked
+/// here: [`acquire`] flocks it, and a caller that keeps its own lock
+/// (`mv-state`'s non-blocking sweep lock, say) can reuse this opener and
+/// then truncate (`set_len(0)`) before writing a marker through the
+/// returned descriptor. Missing parent directories are not created.
 #[cfg(unix)]
-fn open_lock_file(path: &Path) -> io::Result<File> {
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
     use rustix::fs::{fchmod, Mode, OFlags};
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -216,8 +222,10 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Open (creating if needed) the lock file itself, read + append; see the
+/// unix variant for the symlink refusal and `0600` mode applied there.
 #[cfg(not(unix))]
-fn open_lock_file(path: &Path) -> io::Result<File> {
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .read(true)
