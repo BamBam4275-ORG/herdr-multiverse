@@ -834,14 +834,17 @@ mod tests {
     #[test]
     fn checked_cap_snapshot_never_frees_an_unreadable_project() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(".multiverse/routing.log");
+        // The cap reader canonicalizes project roots; on macOS the tempdir
+        // sits under the /var -> /private/var symlink.
+        let root_path = root.path().canonicalize().unwrap();
+        let path = root_path.join(".multiverse/routing.log");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let config = mv_config::load::load_config_str(
             &format!(
                 "[projects.demo]\npath = {:?}\n",
-                root.path().to_string_lossy()
+                root_path.to_string_lossy()
             ),
-            &root.path().join("config.toml"),
+            &root_path.join("config.toml"),
         )
         .unwrap();
         let payload = serde_json::json!({"result": {"agents": []}});
