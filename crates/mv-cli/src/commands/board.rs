@@ -248,7 +248,10 @@ fn render_view(view: &BoardView, options: &RenderOptions, by_project: bool) -> V
         BoardView::Project(snapshot) => render::render(snapshot, options),
         BoardView::Fleet(snapshot) if by_project => render::render_by_project(snapshot, options),
         BoardView::Fleet(snapshot) => render::render_merged(snapshot, options),
-        BoardView::Message(lines) => lines.clone(),
+        BoardView::Message(lines) => lines
+            .iter()
+            .map(|line| mv_board::layout::sanitize_field(line))
+            .collect(),
     }
 }
 
@@ -532,6 +535,54 @@ mod tests {
             corner_age: Some("1m".into()),
             agent: None,
         }
+    }
+
+    #[test]
+    fn terminal_safety_board_message_one_shot_and_watch() {
+        const DIRTY: &str = "visible\x1b]52;c;secret\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[2J\x1b[4A\x07\u{9b}2J\0\nnext";
+        let source = || Fixed(|| BoardView::Message(vec![DIRTY.into(), "second line".into()]));
+        let mut output = Vec::new();
+        run_with_io(
+            &matches(&["board", "--no-color"]),
+            source(),
+            &LiveWatch::default(),
+            false,
+            false,
+            || 80,
+            || 24,
+            &mut output,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.chars().all(|c| !c.is_control() || c == '\n'),
+            "{output:?}"
+        );
+        assert_eq!(output.lines().count(), 2, "{output:?}");
+        assert!(output.contains("visiblelink"), "{output:?}");
+        assert!(output.contains("\\nnext"), "{output:?}");
+        assert!(!output.contains("secret"), "{output:?}");
+        struct CheckWatch(String);
+        impl BoardWatchLoop for CheckWatch {
+            fn watch(
+                &self,
+                mut render: Box<dyn FnMut() -> Result<BoardFrame, Failure> + Send>,
+            ) -> Result<(), Failure> {
+                assert_eq!(render()?.lines.join("\n") + "\n", self.0);
+                Ok(())
+            }
+        }
+        run_with_io(
+            &matches(&["board", "--watch", "--no-color"]),
+            source(),
+            &CheckWatch(output),
+            false,
+            false,
+            || 80,
+            || 24,
+            &mut Vec::new(),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -517,7 +517,7 @@ fn render_table(rows: &[WorkerRow]) -> String {
             .map(|cell| {
                 // Keep each sanitized cell a single whitespace-delimited field,
                 // including elapsed ages such as "2 min" and empty metadata.
-                let cell = mv_board::layout::sanitize_title(cell)
+                let cell = mv_board::layout::sanitize_field(cell)
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join("-");
@@ -742,7 +742,7 @@ impl GrantReservations {
             let expiry = time::OffsetDateTime::from_unix_timestamp(grant.expires_at)
                 .map(mv_core::time::format_seconds_utc)
                 .unwrap_or_else(|_| grant.expires_at.to_string());
-            lines.push(mv_board::layout::sanitize_title(&format!(
+            lines.push(mv_board::layout::sanitize_field(&format!(
                 "  grant {}: project {}, remaining {}, used {}/{}, expires {}, seat {}, role {} (active)",
                 grant.id, grant.project, grant.remaining_lanes, grant.consumed_lanes,
                 grant.total_lanes, expiry, grant.seat.as_deref().unwrap_or("any"),
@@ -917,6 +917,9 @@ fn placement_lines(report: &PlacementReport) -> Vec<String> {
         ));
     }
     lines
+        .into_iter()
+        .map(|line| mv_board::layout::sanitize_field(&line))
+        .collect()
 }
 
 /// [`PlacementReport`]'s three top-level `--json` keys, each preceded by
@@ -1304,7 +1307,9 @@ fn render_text(report: &WorkersReport) -> String {
     );
 
     sections.push(format!(
-        "{worker_line}\n{seat_line}\n{project_line}\n{orchestrator_line}"
+        "{worker_line}\n{}\n{}\n{orchestrator_line}",
+        mv_board::layout::sanitize_field(&seat_line),
+        mv_board::layout::sanitize_field(&project_line),
     ));
     if let Some(placement) = &report.placement {
         let lines = placement_lines(placement);
@@ -1477,7 +1482,9 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
 /// `conformance/diff_fuzz.py` seed 9004.
 fn halt_banner(state: &mv_state::halt::HaltState) -> Option<String> {
     if state.halted {
-        Some(mv_state::halt::format_halt_line(state))
+        Some(mv_board::layout::sanitize_field(
+            &mv_state::halt::format_halt_line(state),
+        ))
     } else {
         None
     }
@@ -1676,11 +1683,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     if !config_path.is_file() {
         return Err(Failure::Config(format!(
             "no config file found at {}; run `multiverse doctor`",
-            config_path.display()
+            mv_board::layout::sanitize_field(&config_path.display().to_string())
         )));
     }
     let config = mv_config::load::load_config(&config_path)
-        .map_err(|error| Failure::Config(error.to_string()))?;
+        .map_err(|error| Failure::Config(mv_board::layout::sanitize_field(&error.to_string())))?;
 
     let state_dir = state_dir_from_config(&config_path);
     let halt_state = mv_state::halt::read_halt_state(&state_dir);
@@ -1750,6 +1757,69 @@ mod tests {
             Path::new("config.toml"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn terminal_safety_workers_plain_and_json() {
+        let dirty = "visible\x1b]52;c;secret\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[2J\x1b[4A\x07\u{9b}2J\0\nnext";
+        let mut report = build_report(&config(), Some(&[]), &HashSet::new(), &HashMap::new());
+        report.seats = vec![(dirty.into(), Some(0))];
+        report.projects = vec![(dirty.into(), Some(0), 3, false)];
+        report.github.insert(dirty.into(), dirty.into());
+        report.placement = Some(PlacementReport {
+            seat_caps: vec![(dirty.into(), Some(0), 3)],
+            project_seats: vec![(dirty.into(), dirty.into(), 0, Some(3), true)],
+            own_queues: vec![(dirty.into(), 0, 3, Some(dirty.into()))],
+        });
+        let halt = mv_state::halt::HaltState {
+            halted: false,
+            reason: None,
+            at: None,
+        };
+        let json_before = render_json(&report, &halt);
+        let plain = render_text(&report);
+        assert!(
+            plain.chars().all(|c| !c.is_control() || c == '\n'),
+            "{plain:?}"
+        );
+        for line in plain.lines().filter(|line| line.contains("visible")) {
+            assert!(line.contains("visiblelink"), "{line:?}");
+            assert!(line.contains("\\nnext"), "{line:?}");
+        }
+        assert!(!plain.contains("secret"), "{plain:?}");
+        assert_eq!(plain.matches("\\nnext").count(), 8, "{plain:?}");
+        assert_eq!(render_json(&report, &halt), json_before);
+        let value: serde_json::Value = serde_json::from_str(&json_before).unwrap();
+        assert!(json_before.contains("\\u001b"));
+        assert_eq!(value["seats"][0]["name"], dirty);
+        assert_eq!(value["projects"][0]["name"], dirty);
+        assert_eq!(value["projects"][0]["github"], dirty);
+        let rows = [WorkerRow {
+            project: dirty.into(),
+            task: dirty.into(),
+            role: dirty.into(),
+            seat: dirty.into(),
+            status: dirty.into(),
+            outcome: dirty.into(),
+            age: dirty.into(),
+            ..Default::default()
+        }];
+        let table = render_table(&rows);
+        assert!(
+            table.chars().all(|c| !c.is_control() || c == '\n'),
+            "{table:?}"
+        );
+        assert_eq!(table.lines().count(), 2, "{table:?}");
+        assert_eq!(table.matches("\\nnext").count(), 7, "{table:?}");
+        let banner = halt_banner(&mv_state::halt::HaltState {
+            halted: true,
+            at: Some(dirty.into()),
+            reason: Some(dirty.into()),
+        })
+        .unwrap();
+        assert!(banner.chars().all(|c| !c.is_control()), "{banner:?}");
+        assert!(banner.contains("visiblelink"), "{banner:?}");
+        assert!(banner.contains("\\nnext"), "{banner:?}");
     }
 
     #[test]
