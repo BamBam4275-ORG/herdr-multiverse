@@ -1594,6 +1594,8 @@ fn fleet_reconcile_skips_unreadable_history_and_refuses_new_admission() {
         } else {
             &["tasks", "--reconcile"]
         };
+        let agents_before: Value =
+            serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
         let output = sandbox.cli_in(&sandbox.root, args);
         assert_code(&output, 1);
         let dump = format!("{}\n{}", stdout(&output), stderr(&output));
@@ -1619,13 +1621,11 @@ fn fleet_reconcile_skips_unreadable_history_and_refuses_new_admission() {
             started_pane(&sandbox.recipient, &shared).is_none(),
             "unknown fleet occupancy must refuse the healthy project's new work: {dump}"
         );
-        assert!(
-            !fake_state(&sandbox)["agents"]
-                .as_array()
-                .is_some_and(|agents| agents.iter().any(|agent| agent["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("local-")))),
-            "{dump}"
+        let agents_after: Value =
+            serde_json::from_slice(&sandbox.herdr(&["agent", "list"]).stdout).unwrap();
+        assert_eq!(
+            agents_after["result"]["agents"], agents_before["result"]["agents"],
+            "no Herdr start: {agents_after}\n{dump}"
         );
     }
 }
