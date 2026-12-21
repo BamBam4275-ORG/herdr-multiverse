@@ -33,9 +33,12 @@ decision. Your job is to carry it out well — not to revisit it, improve on it,
 or discover a better one along the way.
 
 Before any live CLI run that could reach Herdr — including `multiverse start`,
-dispatch, or a plugin action — export `HERDR_BIN_PATH` to a fake Herdr binary.
+dispatch, or a plugin action — export `HERDR_BIN_PATH` to a fake Herdr binary
+written inside your own worktree, e.g. `"$PWD/target/fake-herdr/herdr"`
+(`target/` is git-ignored), never under `/tmp` or another shared directory.
 Do not let a live run fall back to the real `herdr` command or its default
-socket.
+socket. `multiverse heavy run` itself does not reach Herdr and needs no fake;
+the command it wraps still follows this rule.
 
 ## Your write scope is a boundary, not a suggestion
 
